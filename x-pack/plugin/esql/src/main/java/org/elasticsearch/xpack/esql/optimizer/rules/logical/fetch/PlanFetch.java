@@ -7,26 +7,42 @@
 
 package org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch;
 
+import org.elasticsearch.TransportVersion;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.xpack.esql.approximation.ApproximationPlan;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
+import org.elasticsearch.xpack.esql.expression.Foldables;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.First;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.FirstDocId;
 import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToString;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
+import org.elasticsearch.xpack.esql.plan.GeneratingPlan;
+import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.DocPreserving;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn.ExecuteLocation;
 import org.elasticsearch.xpack.esql.plan.logical.Fetch;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.PipelineBreaker;
@@ -36,21 +52,30 @@ import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags.FetchPhaseMode;
+import org.elasticsearch.xpack.esql.plugin.QuerySnapshots;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
+import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.OptionalLong;
+import java.util.Set;
 
 import static org.elasticsearch.transport.RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
 import static org.elasticsearch.transport.RemoteClusterAware.isRemoteIndexName;
 
 /**
- * Plans the fetch phase for a {@code LIMIT} or {@code TopN} that the data nodes and the coordinator both apply.
+ * Plans the fetch phase for a {@code TopN} that the data nodes and the coordinator both apply.
  * <p>
- * A <em>cut</em> is a {@code LIMIT} or a {@code TopN}: a pipeline breaker that only decides which rows survive. The
- * mapper runs the cut on every data node and once more on the coordinator over what they send. The global top N is
- * always among the top N rows of every part, but only the coordinator's cut knows the global winners.
+ * A <em>cut</em> is a {@code TopN}: a pipeline breaker that only decides which rows survive. The mapper runs the cut on
+ * every data node and once more on the coordinator over what they send. The global top N is always among the top N rows
+ * of every part, but only the coordinator's cut knows the global winners.
+ * <p>
+ * A plain {@code LIMIT} keeps loading its columns eagerly. A data node stops reading after {@code LIMIT} rows, and without
+ * a filter the coordinator queries only a few nodes at a time, so the coordinator drops few of the rows the data nodes
+ * load. The fetch would add a round trip and save little.
  * <p>
  * Without the fetch phase every data node loads each column the query returns for every row that survives its own
  * cut, and the coordinator keeps only the global winners. With it the data nodes send the {@code _doc} of each row
@@ -78,23 +103,68 @@ import static org.elasticsearch.transport.RemoteClusterAware.isRemoteIndexName;
  * and {@code ts} across it. The data nodes plan their side as they plan any other. Node-level late materialization cuts
  * the rows of a node's shards once more, and loads the eager columns the cut doesn't read for the survivors only.
  * <p>
- * {@link #demand} decides which columns cross the exchange as values. {@link #shape} lists the plans the rule accepts.
- * Both are about correctness only. {@link #paysOff} then decides whether an accepted plan is likely faster with the
- * fetch phase. Every other plan keeps loading its columns eagerly, unchanged, and the rule logs why at debug level.
+ * {@link #shape} finds where the fetch goes and the relation it reads by following {@code _doc} up from the relations,
+ * see {@link #carryDocs}, then checks that the plan is one the fetch phase supports today. {@link #demand} decides which
+ * columns cross the exchange as values. Both are about correctness only. {@link #paysOff} then decides whether an
+ * accepted plan is likely faster with the fetch phase. Every other plan keeps loading its columns eagerly, unchanged, and
+ * the rule logs why at debug level.
  * <p>
- * {@link EsqlFlags#fetchPhaseMode()} turns the rule on. {@link FetchPhaseMode#ALWAYS} skips {@link #paysOff}. The rule
- * runs in the last batch of the logical optimizer, so no other logical rule needs to know {@link Fetch}.
+ * The rows of a {@code FORK} come from its branches, and each branch cuts its own rows like a plan of one input. The
+ * merge passes {@code _doc} on when every branch carries one, so the fetch goes above the first cut after the merge. Each
+ * branch runs as an execution of its own, which may end before that fetch starts. So the documents name the readers of
+ * the query's snapshot, which stay open until the query ends, and the rule plans such a fetch only for a query that can
+ * take a snapshot, see {@link QuerySnapshots#available}.
+ * <p>
+ * {@code FUSE} groups the rows of the branches by {@code _id} and {@code _index}, so the rows of a group are one
+ * document, once for each branch that found it, and takes the {@code FIRST} of every other column. The aggregation keeps
+ * the first {@code _doc} of each group, see {@link #carryDocs}, and the fetch loads the value of the document instead of
+ * that {@code FIRST}. {@code FROM idx METADATA _id, _index, _score | FORK (...) (...) | FUSE | SORT _score DESC
+ * | LIMIT 10 | KEEP a, b, _score} becomes:
+ * <pre>{@code
+ * Project[a, b, _score]
+ * \_Fetch[_doc, fetched=[a, b]]
+ *   \_TopN[_score DESC, 10]
+ *     \_Aggregate[BY _id, _index: FIRST_DOC_ID(_doc) AS _doc, SUM(_score) AS _score]
+ *       \_FuseScoreEval[_score, _fork]
+ *         \_Fork[_doc, _id, _index, _score, _fork]
+ * }</pre>
+ * <p>
+ * {@link #mode} turns the rule on and picks its mode. {@link FetchPhaseMode#ALWAYS} skips {@link #paysOff}. The rule
+ * runs in the last batch of the logical optimizer, so no other logical rule needs to know {@link Fetch}. Query
+ * approximation checks the optimized plan again and turns it into plans that sample the rows. It doesn't know
+ * {@link Fetch} either, so an approximated plan stays eager.
  */
 public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan, LogicalOptimizerContext> {
     private static final Logger logger = LogManager.getLogger(PlanFetch.class);
 
+    /**
+     * The transport version every node needs before a coordinator plans a fetch phase. It names the newest wire format
+     * the fetch phase depends on: the fetch request. Every node that reads it also reads the detached {@code _doc} of the
+     * exchange and keeps the reader contexts a data node request asks for.
+     */
+    public static final TransportVersion PLANNER_MINIMUM = TransportVersion.fromName("esql_fetch_action");
+
+    /**
+     * The transport version every node needs before a coordinator plans a fetch that reads the readers of the query's
+     * snapshot. A data node without it refuses to send documents without fetch contexts of its own.
+     */
+    public static final TransportVersion SNAPSHOT_MINIMUM = TransportVersion.fromName("esql_fetch_on_snapshot");
+
     @Override
     public LogicalPlan apply(LogicalPlan plan, LogicalOptimizerContext context) {
-        FetchPhaseMode mode = context.flags().fetchPhaseMode();
+        FetchPhaseMode mode = mode(context.flags().fetchPhaseMode(), context.configuration().pragmas().fetchPhase());
         if (mode == FetchPhaseMode.DISABLED) {
             return plan;
         }
-        Shape shape = shape(plan);
+        if (context.minimumVersion().supports(PLANNER_MINIMUM) == false) {
+            // the query still runs, eagerly, also when it asks for the fetch phase
+            return declined(plan, "a node of the cluster can't read fetch requests");
+        }
+        if (ApproximationPlan.is(plan)) {
+            // approximation checks the optimized plan again and fails on a Fetch
+            return declined(plan, "the query is approximated");
+        }
+        Shape shape = shape(plan, context.minimumVersion(), context.configuration());
         if (mode == FetchPhaseMode.AUTO && shape instanceof Candidate candidate) {
             shape = paysOff(candidate);
         }
@@ -102,6 +172,20 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             case Declined declined -> declined(plan, declined.reason());
             case Candidate candidate -> rewrite(plan, candidate);
         };
+    }
+
+    /**
+     * The mode the rule plans a query with. The pragma decides when the query sets it: {@code true} plans the fetch for
+     * every plan that can use it, {@code false} for none. Without the pragma the mode of the cluster decides.
+     *
+     * @param clusterMode the mode the cluster setting gives, see {@link EsqlFlags#fetchPhaseMode()}
+     * @param pragma      the {@code fetch_phase} pragma, {@code null} when the query does not set it
+     */
+    static FetchPhaseMode mode(FetchPhaseMode clusterMode, @Nullable Boolean pragma) {
+        if (pragma != null) {
+            return pragma ? FetchPhaseMode.ALWAYS : FetchPhaseMode.DISABLED;
+        }
+        return clusterMode;
     }
 
     private static LogicalPlan declined(LogicalPlan plan, String reason) {
@@ -119,81 +203,758 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
 
     private sealed interface Shape permits Declined, Candidate {}
 
-    private record Declined(String reason) implements Shape {}
+    /** What the checks of one branch of a {@code FORK} found: the branch, or why the plan stays eager. */
+    private sealed interface BranchShape permits Declined, Branch {}
+
+    private record Declined(String reason) implements Shape, BranchShape {}
 
     /**
      * A plan the rule can rewrite.
      *
-     * @param cut the cut the data nodes and the coordinator both apply
+     * @param cut          the cut the fetch goes above
+     * @param rowsOfTheCut what takes the place of the cut: the cut over an input that carries {@code doc}, see
+     *                     {@link #carryDocs}, and that no longer sends the deferred columns across the exchange
+     * @param doc          the {@code _doc} column that reaches the cut
+     * @param relation     the relation that authorizes the fetch: the one whose output holds {@code doc}, or the one of
+     *                     the first branch of a {@code FORK}, since every branch reads the same indices
+     * @param eager        the columns of the cut that keep crossing the exchange as values
+     * @param fetched      the columns the fetch loads, each under the id and the name of the column of the cut it replaces,
+     *                     see {@link #standingFor}
+     * @param relabeled    columns computed from the fetched ones right after the fetch, under the ids of the columns of
+     *                     the cut they replace. Each takes the name of a fetched column, and hides it.
+     * @param branchRows   how many rows the cuts of the branches of a {@code FORK} keep together at most, or empty if the
+     *                     rows of the cut come from no {@code FORK}
      */
-    private record Candidate(UnaryPlan cut, EsRelation relation, Demand demand) implements Shape {}
+    private record Candidate(
+        UnaryPlan cut,
+        LogicalPlan rowsOfTheCut,
+        Attribute doc,
+        EsRelation relation,
+        List<Attribute> eager,
+        List<Attribute> fetched,
+        List<Alias> relabeled,
+        OptionalLong branchRows
+    ) implements Shape {}
 
     /**
-     * The plans the fetch phase supports. From the root down, the plan is one chain of commands over one relation:
-     * <ol>
-     *     <li>commands above the cut that can run on the coordinator, see {@link #isSupportedAfterCut},</li>
-     *     <li>the cut, the {@code TopN} or {@code LIMIT} closest to the relation that isn't local,</li>
-     *     <li>commands between the cut and the relation that keep the document of each row and run on the data nodes,
-     *     see {@link #isSupportedBeforeCut},</li>
-     *     <li>one {@code STANDARD} or {@code TIME_SERIES} relation, on the local cluster,</li>
-     *     <li>no column named {@code _doc}, the name of the document column the rule adds,</li>
-     *     <li>at least one column the query only needs after the cut, and that can be fetched.</li>
-     * </ol>
+     * Finds where the fetch goes and the relation it reads, then checks that the plan is one the fetch phase supports.
+     * <p>
+     * One fetch serves every row the query returns, so it goes where all of them pass: on the commands of one input
+     * that end the plan. It goes right above the cut closest to the rows' source, and a later cut runs over the fetched
+     * rows. Every relation produces a {@code _doc} column of its own, and the projections keep it, see
+     * {@link #carryDocs}. The {@code _doc} that reaches the cut names the document of each of its rows, and the relation
+     * whose output holds it is the one the fetch reads. A command that drops {@code _doc} before the cut, like an
+     * aggregation whose groups aren't documents, keeps the plan eager.
+     * <p>
+     * The fetch phase supports only some of those plans today:
+     * <ul>
+     *     <li>the commands after the cut can run on the coordinator, see {@link #isSupportedAfterCut},</li>
+     *     <li>the commands before the cut form one chain down to the relation and run on the data nodes, see
+     *     {@link #isSupportedBeforeCut}, or down to a {@code FORK}, see {@link #mergeShape},</li>
+     *     <li>the relation is {@code STANDARD} or {@code TIME_SERIES}, on the local cluster,</li>
+     *     <li>no column is named {@code _doc}, the name of the document column the rule adds,</li>
+     *     <li>at least one column the query only needs after the cut can be fetched.</li>
+     * </ul>
      * Nothing between the cut and the relation breaks the pipeline, so the mapper copies the cut to the data nodes and
      * puts the only exchange of the plan right below the coordinator's copy. A plan that already fetches is left as it
      * is. Any other plan keeps loading its columns eagerly, which is always correct.
+     *
+     * @param minimumVersion the oldest transport version of the nodes of the query
+     * @param configuration  the configuration of the query, which the functions the rule adds take
      */
-    private static Shape shape(LogicalPlan plan) {
-        List<UnaryPlan> chain = new ArrayList<>();
-        LogicalPlan leaf = plan;
-        while (leaf instanceof UnaryPlan unary) {
-            if (unary instanceof Fetch) {
-                return new Declined("the plan already fetches");
-            }
-            chain.add(unary);
-            leaf = unary.child();
+    private static Shape shape(LogicalPlan plan, TransportVersion minimumVersion, Configuration configuration) {
+        if (plan.anyMatch(node -> node instanceof Fetch)) {
+            return new Declined("the plan already fetches");
         }
-        if (leaf.children().isEmpty() == false) {
-            return new Declined("[" + leaf.nodeName() + "] combines several plans");
+        if (namesADocColumn(plan)) {
+            return new Declined("the query names a column [_doc]");
         }
-        if (leaf instanceof EsRelation == false) {
-            return new Declined("[" + leaf.nodeName() + "] is not an index relation");
-        }
-        EsRelation relation = (EsRelation) leaf;
 
-        int cutIndex = chain.size() - 1;
-        while (cutIndex >= 0 && isCut(chain.get(cutIndex)) == false) {
+        List<UnaryPlan> end = new ArrayList<>();
+        LogicalPlan source = plan;
+        while (source instanceof UnaryPlan unary) {
+            end.add(unary);
+            source = unary.child();
+        }
+        int cutIndex = end.size() - 1;
+        while (cutIndex >= 0 && isCut(end.get(cutIndex)) == false) {
             cutIndex--;
         }
         if (cutIndex < 0) {
-            return new Declined("no [LIMIT] or [TopN] cuts the rows");
+            return new Declined(
+                source.children().isEmpty() ? "no [TopN] cuts the rows" : "no [TopN] cuts the rows of [" + source.nodeName() + "]"
+            );
         }
-        for (UnaryPlan node : chain.subList(0, cutIndex)) {
+        for (UnaryPlan node : end.subList(0, cutIndex)) {
             if (isSupportedAfterCut(node) == false) {
                 return new Declined("[" + node.nodeName() + "] runs after the cut");
             }
         }
-        for (UnaryPlan node : chain.subList(cutIndex + 1, chain.size())) {
-            if (isSupportedBeforeCut(node) == false) {
-                return new Declined("[" + node.nodeName() + "] runs before the cut");
+        UnaryPlan cut = end.get(cutIndex);
+
+        LogicalPlan input = carryDocs(cut.child());
+        List<Attribute> docs = docs(input.output());
+        if (docs.isEmpty()) {
+            LogicalPlan dropping = dropsTheDocs(input);
+            return new Declined(
+                dropping == null
+                    ? "no index relation produces the rows of the cut"
+                    : "[" + dropping.nodeName() + "] drops [_doc] before the cut"
+            );
+        }
+
+        List<UnaryPlan> beforeTheCut = new ArrayList<>();
+        LogicalPlan leaf = cut.child();
+        while (leaf instanceof UnaryPlan unary) {
+            beforeTheCut.add(unary);
+            leaf = unary.child();
+        }
+        // an aggregation whose groups are documents keeps the first _doc of each group, see carryDocs
+        Aggregate byDocument = aggregationByDocument(beforeTheCut);
+        if (leaf instanceof Fork fork) {
+            // one _doc reaches the cut from the merge, see carryDocs
+            assert docs.size() == 1 : "several [_doc] reach the cut: " + docs;
+            return mergeShape(plan, cut, beforeTheCut, byDocument, fork, input, docs.getFirst(), minimumVersion, configuration);
+        }
+        for (UnaryPlan command : beforeTheCut) {
+            if (isSupportedBeforeCut(command) == false) {
+                return new Declined("[" + command.nodeName() + "] runs before the cut");
             }
         }
+        if (leaf.children().isEmpty() == false) {
+            return new Declined("[" + leaf.nodeName() + "] combines several plans");
+        }
+        // one chain over one relation
+        assert docs.size() == 1 : "several [_doc] reach the cut: " + docs;
+        Attribute doc = docs.getFirst();
+        EsRelation relation = relationOf(input, doc);
+        Declined unsupported = unsupported(relation);
+        if (unsupported != null) {
+            return unsupported;
+        }
+
+        Demand demand = demand(plan, cut, relation);
+        if (demand.deferred().isEmpty()) {
+            return new Declined("the cut reads every column, or the others cannot be fetched");
+        }
+        // the input carries _doc from the relation up. Nothing above the narrowed cut reads the deferred columns from it,
+        // so they don't cross the exchange
+        Project narrowed = new Project(cut.source(), cut.replaceChild(input), CollectionUtils.prependToCopy(doc, demand.eager()));
+        return new Candidate(cut, narrowed, doc, relation, demand.eager(), demand.deferred(), List.of(), OptionalLong.empty());
+    }
+
+    /** Why the fetch phase can't read {@code relation} yet, or {@code null} if it can. */
+    @Nullable
+    private static Declined unsupported(EsRelation relation) {
         if (relation.indexMode() != IndexMode.STANDARD && relation.indexMode() != IndexMode.TIME_SERIES) {
             return new Declined("[" + relation.indexMode() + "] relation");
         }
         if (isLocal(relation) == false) {
             return new Declined("the relation reads a remote cluster");
         }
-        if (namesADocColumn(plan)) {
-            return new Declined("the query names a column [_doc]");
+        return null;
+    }
+
+    /**
+     * One branch of a {@code FORK}.
+     *
+     * @param root            the projection that ends the branch, whose output lines up with the merge's
+     * @param relation        the relation the branch reads
+     * @param limit           how many rows the cut of the branch keeps at most
+     * @param demand          the columns the branch would defer on its own, see {@link #demand}
+     * @param readAfterTheCut the columns the branch reads between its cut and its root, other than to pass them on, and
+     *                        the ones it overwrites there, see {@link #readOrOverwritten}
+     */
+    private record Branch(Project root, EsRelation relation, int limit, Demand demand, AttributeSet readAfterTheCut)
+        implements
+            BranchShape {}
+
+    /**
+     * Checks a plan whose cut reads the rows of a {@code FORK}, and splits the columns of the merge.
+     * <p>
+     * The commands between the merge and the cut run on the coordinator, so they must keep the tie of each row to its
+     * document, see {@link #carriesDocOnTheCoordinator}. One aggregation whose groups are documents may run there too,
+     * see {@link #aggregationByDocument}. Each branch must look like a plan the fetch
+     * phase supports on its own: a projection on top, then commands a detached {@code _doc} passes through, then a cut
+     * and, below it, the commands and the relation of {@link #shape}. One fetch loads the documents of every branch, so
+     * every branch must read the same indices.
+     * <p>
+     * A column of the merge is fetched when all of these hold:
+     * <ul>
+     *     <li>every branch defers it on its own, see {@link #demand}, and passes it on after its cut without reading or
+     *     overwriting it, see {@link #readOrOverwritten},</li>
+     *     <li>it is the same field, or the same metadata, like {@code _source}, in every branch, so the document gives
+     *     the same value whatever branch found it,</li>
+     *     <li>nothing between the merge and the cut reads or overwrites it, nor does the cut read it. The aggregation by
+     *     document may read it through one aggregate that takes any value of the group, see {@link #takesAnyValueOf}, if
+     *     nothing between the aggregation and the cut reads or overwrites that aggregate, nor does the cut read it. The
+     *     fetch then loads the value under the id of the aggregate.</li>
+     * </ul>
+     * The branches no longer send a column the fetch loads, nor one that nothing after the cut reads. The merge drops
+     * both, and the aggregation by document drops the aggregates that read them.
+     *
+     * @param beforeTheCut  the commands between the cut and the merge, from the cut down
+     * @param byDocument    the aggregation by document among them, or {@code null}, see {@link #aggregationByDocument}
+     * @param input         the input of the cut, carrying {@code doc} through the merge, see {@link #carryDocs}
+     * @param doc           the {@code _doc} column that reaches the cut
+     * @param configuration the configuration of the query, which the functions the rule adds take
+     */
+    private static Shape mergeShape(
+        LogicalPlan plan,
+        UnaryPlan cut,
+        List<UnaryPlan> beforeTheCut,
+        @Nullable Aggregate byDocument,
+        Fork fork,
+        LogicalPlan input,
+        Attribute doc,
+        TransportVersion minimumVersion,
+        Configuration configuration
+    ) {
+        if (QuerySnapshots.available(plan, minimumVersion) == false) {
+            return new Declined("the fetch of a [FORK] needs a snapshot, which the query can't take");
+        }
+        if (minimumVersion.supports(SNAPSHOT_MINIMUM) == false) {
+            return new Declined("a node of the cluster can't fetch from the query's snapshot");
+        }
+        for (UnaryPlan command : beforeTheCut) {
+            if (command != byDocument && carriesDocOnTheCoordinator(command) == false) {
+                return new Declined("[" + command.nodeName() + "] runs between the cut and the [FORK]");
+            }
+        }
+        List<Branch> branches = new ArrayList<>(fork.children().size());
+        for (LogicalPlan child : fork.children()) {
+            switch (branch(child, fork.output().size())) {
+                case Declined declined -> {
+                    return declined;
+                }
+                case Branch branch -> branches.add(branch);
+            }
+        }
+        EsRelation relation = branches.getFirst().relation();
+        for (Branch branch : branches) {
+            EsRelation other = branch.relation();
+            if (other.indexPattern().equals(relation.indexPattern()) == false
+                || localIndices(other).equals(localIndices(relation)) == false) {
+                return new Declined("the branches of the [FORK] read different indices");
+            }
         }
 
-        UnaryPlan cut = chain.get(cutIndex);
-        Demand demand = demand(plan, cut, relation);
-        if (demand.deferred().isEmpty()) {
-            return new Declined("the cut reads every column, or the others cannot be fetched");
+        AttributeSet requiredAfterTheCut = requiredAfterCut(plan, cut);
+        Reads reads = Reads.of(beforeTheCut, cut, byDocument);
+        Set<Integer> dropped = new HashSet<>();
+        AttributeSet.Builder droppedColumns = AttributeSet.builder();
+        List<Attribute> eager = new ArrayList<>();
+        List<Attribute> fetched = new ArrayList<>();
+        List<Alias> relabeled = new ArrayList<>();
+        for (int position = 0; position < fork.output().size(); position++) {
+            Attribute merged = fork.output().get(position);
+            Attribute column = sameDeferredColumn(branches, position);
+            if (column == null || reads.ofTheMerge().contains(merged)) {
+                eager.add(merged);
+                continue;
+            }
+            // the column the cut and the commands after it know this one by, or null if nothing after the merge reads it
+            Attribute replaced = merged;
+            if (byDocument != null) {
+                List<NamedExpression> uses = byDocument.aggregates()
+                    .stream()
+                    .filter(aggregate -> aggregate.references().contains(merged))
+                    .map(NamedExpression.class::cast)
+                    .toList();
+                if (uses.size() > 1 || (uses.size() == 1 && takesAnyValueOf(uses.getFirst(), merged) == false)) {
+                    eager.add(merged);
+                    continue;
+                }
+                replaced = uses.isEmpty() ? null : uses.getFirst().toAttribute();
+                if (replaced != null && reads.ofTheAggregate().contains(replaced)) {
+                    eager.add(merged);
+                    continue;
+                }
+            }
+            if (replaced == null || requiredAfterTheCut.contains(replaced) == false) {
+                dropped.add(position);
+                droppedColumns.add(merged);
+                continue;
+            }
+            // FIRST returns keyword for a text field. TO_STRING passes the values of the fetched text column on as they are.
+            boolean relabel = column.dataType() == DataType.TEXT && replaced.dataType() == DataType.KEYWORD;
+            if (relabel == false && replaced.dataType() != column.dataType()) {
+                assert false : "[" + replaced + "] stands for [" + column + "] with another type";
+                eager.add(merged);
+                continue;
+            }
+            Attribute standing = standingFor(column, replaced, relabel ? new NameId() : replaced.id());
+            if (standing == null) {
+                eager.add(merged);
+                continue;
+            }
+            dropped.add(position);
+            droppedColumns.add(merged);
+            fetched.add(standing);
+            if (relabel) {
+                ToString keyword = new ToString(replaced.source(), standing, configuration);
+                relabeled.add(new Alias(replaced.source(), replaced.name(), keyword, replaced.id()));
+            }
         }
-        return new Candidate(cut, relation, demand);
+        if (fetched.isEmpty()) {
+            return new Declined("the cuts read every column, or the others cannot be fetched");
+        }
+        AttributeSet notMerged = droppedColumns.build();
+        LogicalPlan narrowed = input.transformUp(Fork.class, carried -> withoutColumns(carried, dropped))
+            .transformUp(Aggregate.class, aggregate -> withoutTheAggregatesOf(aggregate, notMerged));
+        OptionalLong branchRows = OptionalLong.of(branches.stream().mapToLong(Branch::limit).sum());
+        return new Candidate(cut, cut.replaceChild(narrowed), doc, relation, eager, fetched, relabeled, branchRows);
+    }
+
+    /**
+     * {@code column}, the field a fetch loads, under the name of the aggregate {@code replaced} that it stands for and the
+     * given id, or {@code null} if it can't carry another name.
+     * <p>
+     * A plan merges the columns a command adds with the ones of its input by name. A fetched column that kept the name
+     * of its field would vanish behind a command after the fetch that adds a column of that name, like
+     * {@code EVAL first_name = ...} after {@code STATS name = FIRST(first_name, null)}. Under the name of its aggregate
+     * it can only clash with the columns of the aggregation itself, whose names are unique.
+     * <p>
+     * A field attribute carries another name as a synthetic one, which keeps loading its own field, see
+     * {@link FieldAttribute#fieldName}. A metadata column is known by its name, so it keeps it. For the same reason a
+     * field doesn't take the name of a metadata column: the data node reads a field named {@code _timeseries} back as
+     * the time-series metadata, whatever field it loads.
+     */
+    @Nullable
+    private static Attribute standingFor(Attribute column, Attribute replaced, NameId id) {
+        if (column.name().equals(replaced.name())) {
+            return column.withId(id);
+        }
+        if (MetadataAttribute.isSupported(replaced.name()) || MetadataAttribute.isTimeSeriesAttributeName(replaced.name())) {
+            return null;
+        }
+        if (column instanceof FieldAttribute field && field.getClass() == FieldAttribute.class) {
+            return new FieldAttribute(
+                field.source(),
+                field.parentName(),
+                field.qualifier(),
+                replaced.name(),
+                field.field(),
+                field.nullable(),
+                id,
+                true
+            );
+        }
+        return null;
+    }
+
+    /**
+     * The columns that the commands between the cut and the merge, and the cut itself, read before the fetch. A column a
+     * command overwrites counts as read, see {@link #readOrOverwritten}.
+     *
+     * @param ofTheMerge     the merged columns they read. With an aggregation by document, the ones the commands below it
+     *                       read, and its groupings. Its aggregates read merged columns too, see {@link #mergeShape}.
+     * @param ofTheAggregate the columns of the aggregation by document that the commands above it read, and the cut
+     */
+    private record Reads(AttributeSet ofTheMerge, AttributeSet ofTheAggregate) {
+        /**
+         * @param beforeTheCut the commands between the cut and the merge, from the cut down
+         * @param byDocument   the aggregation by document among them, or {@code null}
+         */
+        static Reads of(List<UnaryPlan> beforeTheCut, UnaryPlan cut, @Nullable Aggregate byDocument) {
+            AttributeSet.Builder ofTheMerge = AttributeSet.builder();
+            AttributeSet.Builder ofTheAggregate = AttributeSet.builder().addAll(cut.references());
+            boolean belowTheAggregate = byDocument == null;
+            for (UnaryPlan command : beforeTheCut) {
+                if (command == byDocument) {
+                    byDocument.groupings().forEach(grouping -> ofTheMerge.addAll(grouping.references()));
+                    belowTheAggregate = true;
+                } else if (belowTheAggregate) {
+                    ofTheMerge.addAll(readOrOverwritten(command));
+                } else {
+                    ofTheAggregate.addAll(readOrOverwritten(command));
+                }
+            }
+            if (byDocument == null) {
+                // without the aggregation every column the cut and the commands above the merge read is a merged one
+                ofTheMerge.addAll(ofTheAggregate.build());
+            }
+            return new Reads(ofTheMerge.build(), ofTheAggregate.build());
+        }
+    }
+
+    /**
+     * The columns {@code command} reads, and the ones it writes under the id of a column of its input. Such a column
+     * holds the value the command wrote, not the one of the document. {@code RERANK rating = ...} over a {@code double}
+     * column {@code rating} writes its score that way, and its references list only the columns it ranks. The command
+     * runs before the fetch, which would load the value of the document in place of the score, so the column counts as
+     * read.
+     */
+    private static AttributeSet readOrOverwritten(UnaryPlan command) {
+        AttributeSet references = command.references();
+        if (command instanceof GeneratingPlan<?> generating) {
+            AttributeSet input = command.child().outputSet();
+            List<Attribute> overwritten = generating.generatedAttributes().stream().filter(input::contains).toList();
+            if (overwritten.isEmpty() == false) {
+                return AttributeSet.builder().addAll(references).addAll(overwritten).build();
+            }
+        }
+        return references;
+    }
+
+    /**
+     * Whether {@code aggregate} takes any value of {@code merged} in its group, like the {@code FIRST} that {@code FUSE}
+     * adds for each column: no sort, and at most a filter that keeps the rows with a value. The rows of a group are one
+     * document, so any row gives the value the fetch loads.
+     */
+    private static boolean takesAnyValueOf(NamedExpression aggregate, Attribute merged) {
+        if (aggregate instanceof Alias alias && alias.child() instanceof First first) {
+            boolean anyValue = first.sort().dataType() == DataType.NULL && first.hasWindow() == false;
+            boolean keepsTheRowsWithAValue = first.hasFilter() == false
+                || (first.filter() instanceof IsNotNull isNotNull && isNotNull.field().semanticEquals(merged));
+            return first.field().semanticEquals(merged) && anyValue && keepsTheRowsWithAValue;
+        }
+        return false;
+    }
+
+    /** {@code aggregate} without the aggregates that read {@code columns}, which the merge no longer passes on. */
+    private static Aggregate withoutTheAggregatesOf(Aggregate aggregate, AttributeSet columns) {
+        List<NamedExpression> kept = new ArrayList<>(aggregate.aggregates().size());
+        for (NamedExpression expression : aggregate.aggregates()) {
+            if (expression.references().stream().noneMatch(columns::contains)) {
+                kept.add(expression);
+            }
+        }
+        return kept.size() == aggregate.aggregates().size() ? aggregate : aggregate.with(aggregate.groupings(), kept);
+    }
+
+    /**
+     * Checks one branch of a {@code FORK}: a projection on top, then commands that a detached {@code _doc} passes through,
+     * then a cut and, below it, the commands and the relation a plan of its own would need, see {@link #shape}.
+     */
+    private static BranchShape branch(LogicalPlan child, int forkWidth) {
+        if (child instanceof Project == false) {
+            return new Declined("a [FORK] branch does not end in a projection");
+        }
+        Project root = (Project) child;
+        if (root.output().size() != forkWidth) {
+            assert false : "branch output " + root.output() + " doesn't line up with the merge";
+            return new Declined("a [FORK] branch doesn't line up with the merge");
+        }
+        List<UnaryPlan> chain = new ArrayList<>();
+        LogicalPlan leaf = root;
+        while (leaf instanceof UnaryPlan unary) {
+            chain.add(unary);
+            leaf = unary.child();
+        }
+        if (leaf instanceof EsRelation == false) {
+            return new Declined("a [FORK] branch reads [" + leaf.nodeName() + "] instead of an index relation");
+        }
+        EsRelation relation = (EsRelation) leaf;
+        Declined unsupported = unsupported(relation);
+        if (unsupported != null) {
+            return unsupported;
+        }
+        int cutIndex = chain.size() - 1;
+        while (cutIndex >= 0 && isCut(chain.get(cutIndex)) == false) {
+            cutIndex--;
+        }
+        if (cutIndex < 0) {
+            return new Declined("no [TopN] cuts the rows of a [FORK] branch");
+        }
+        AttributeSet.Builder readAfterTheCut = AttributeSet.builder();
+        for (UnaryPlan command : chain.subList(0, cutIndex)) {
+            if (carriesDocOnTheCoordinator(command) == false) {
+                return new Declined("[" + command.nodeName() + "] runs after the cut of a [FORK] branch");
+            }
+            if (command instanceof Project project) {
+                // a projection reads only the columns it computes from, not the ones it passes on
+                for (NamedExpression projection : project.projections()) {
+                    if (projection instanceof Attribute == false) {
+                        readAfterTheCut.addAll(projection.references());
+                    }
+                }
+            } else {
+                readAfterTheCut.addAll(readOrOverwritten(command));
+            }
+        }
+        for (UnaryPlan command : chain.subList(cutIndex + 1, chain.size())) {
+            if (isSupportedBeforeCut(command) == false) {
+                return new Declined("[" + command.nodeName() + "] runs before the cut of a [FORK] branch");
+            }
+        }
+        UnaryPlan cut = chain.get(cutIndex);
+        return new Branch(root, relation, limitOf(cut), demand(root, cut, relation), readAfterTheCut.build());
+    }
+
+    /**
+     * Whether a detached {@code _doc} passes through {@code command} on the coordinator, after the cut of a branch or
+     * the merge: a command of one input that keeps every row tied to its document, see {@link DocPreserving}.
+     */
+    private static boolean carriesDocOnTheCoordinator(UnaryPlan command) {
+        return command instanceof DocPreserving && isSupportedAfterCut(command);
+    }
+
+    /**
+     * The column of the documents that every branch carries at {@code position} and would defer, as the first branch
+     * names it, or {@code null} when a branch reads it after its cut, computes it, or carries another column there.
+     */
+    @Nullable
+    private static Attribute sameDeferredColumn(List<Branch> branches, int position) {
+        Attribute first = null;
+        for (Branch branch : branches) {
+            Attribute column = branch.root().output().get(position);
+            if (AttributeSet.of(branch.demand().deferred()).contains(column) == false || branch.readAfterTheCut().contains(column)) {
+                return null;
+            }
+            if (first == null) {
+                first = column;
+            } else if (sameColumnOfTheDocument(first, column) == false) {
+                return null;
+            }
+        }
+        return first;
+    }
+
+    /**
+     * Whether two columns the fetch can load give the same value for a document: the same field or the same metadata.
+     * {@link Fetchability} accepts no other attribute. If it ever does, the column stays eager rather than failing the query.
+     */
+    private static boolean sameColumnOfTheDocument(Attribute one, Attribute other) {
+        if (one.getClass() != other.getClass() || one.dataType() != other.dataType()) {
+            return false;
+        }
+        return switch (one) {
+            case FieldAttribute field -> field.fieldName().equals(((FieldAttribute) other).fieldName());
+            case MetadataAttribute metadata -> metadata.name().equals(other.name());
+            default -> {
+                assert false : "the fetch can't load [" + one + "]";
+                yield false;
+            }
+        };
+    }
+
+    /**
+     * {@code fork}, which carries {@code _doc} first, without the merged columns at {@code positions}, and its branches
+     * without the columns they send there. The commands of a branch keep those columns, and {@code ProjectAwayColumns}
+     * leaves them on the data nodes, since the root of the branch no longer passes them on.
+     *
+     * @param positions positions in the output of the merge without {@code _doc}
+     */
+    private static Fork withoutColumns(Fork fork, Set<Integer> positions) {
+        List<LogicalPlan> branches = new ArrayList<>(fork.children().size());
+        for (LogicalPlan branch : fork.children()) {
+            Project root = (Project) branch;
+            branches.add(root.withProjections(withoutPositions(root.projections(), positions)));
+        }
+        return fork.replaceSubPlansAndOutput(branches, withoutPositions(fork.output(), positions));
+    }
+
+    /** {@code columns}, which start with {@code _doc}, without the ones at {@code positions}, counted after {@code _doc}. */
+    private static <T> List<T> withoutPositions(List<T> columns, Set<Integer> positions) {
+        List<T> kept = new ArrayList<>(columns.size() - positions.size());
+        kept.add(columns.getFirst());
+        for (int position = 0; position < columns.size() - 1; position++) {
+            if (positions.contains(position) == false) {
+                kept.add(columns.get(position + 1));
+            }
+        }
+        return kept;
+    }
+
+    /**
+     * {@code plan} with a {@code _doc} column of its own on every relation, which every projection keeps. A command
+     * that passes the columns of its input on passes {@code _doc} on, so a {@code _doc} names the document of each row
+     * wherever it still is. A command with an output of its own, like an aggregation, drops it.
+     * <p>
+     * A {@code FORK} lines the columns of its branches up by position, and each branch ends in a projection, which puts
+     * the {@code _doc} of the branch first. When every branch carries one, the merge passes a {@code _doc} of its own on,
+     * first too, which names the document of each row whatever branch found it. Otherwise it drops them.
+     * <p>
+     * An aggregation whose groups are documents, like the one of {@code FUSE}, keeps the first {@code _doc} of each
+     * group, first too, see {@link #groupsByDocument}. Every row of a group names the same document.
+     * <p>
+     * Every column named {@code _doc} is one the rule adds, see {@link #namesADocColumn}.
+     */
+    static LogicalPlan carryDocs(LogicalPlan plan) {
+        return plan.transformUp(LogicalPlan.class, node -> {
+            if (node instanceof EsRelation relation) {
+                return relation.withAttributes(CollectionUtils.prependToCopy(newDoc(), relation.output()));
+            }
+            if (node instanceof Project project) {
+                return keepDocs(project);
+            }
+            if (node instanceof Fork fork) {
+                return passADoc(fork);
+            }
+            if (node instanceof Aggregate aggregate) {
+                return keepTheFirstDoc(aggregate);
+            }
+            return node;
+        });
+    }
+
+    /** {@code project} with the {@code _doc} columns of its input first. */
+    private static Project keepDocs(Project project) {
+        List<Attribute> docs = docs(project.child().output());
+        if (docs.isEmpty()) {
+            return project;
+        }
+        List<NamedExpression> projections = new ArrayList<>(docs.size() + project.projections().size());
+        projections.addAll(docs);
+        projections.addAll(project.projections());
+        return project.withProjections(projections);
+    }
+
+    /** {@code fork} with a {@code _doc} of its own first, if every branch carries exactly one, first. */
+    private static Fork passADoc(Fork fork) {
+        if (fork.children().isEmpty()) {
+            return fork;
+        }
+        for (LogicalPlan branch : fork.children()) {
+            List<Attribute> output = branch.output();
+            if (output.size() != fork.output().size() + 1 || docs(output).equals(List.of(output.getFirst())) == false) {
+                return fork;
+            }
+        }
+        return fork.replaceSubPlansAndOutput(fork.children(), CollectionUtils.prependToCopy(newDoc(), fork.output()));
+    }
+
+    /** {@code aggregate} with the first {@code _doc} of each group first, if its input carries one and its groups are documents. */
+    private static Aggregate keepTheFirstDoc(Aggregate aggregate) {
+        List<Attribute> docs = docs(aggregate.child().output());
+        if (docs.size() != 1 || groupsByDocument(aggregate) == false) {
+            return aggregate;
+        }
+        Attribute doc = docs.getFirst();
+        List<NamedExpression> aggregates = new ArrayList<>(aggregate.aggregates().size() + 1);
+        aggregates.add(new Alias(aggregate.source(), doc.name(), new FirstDocId(aggregate.source(), doc)));
+        aggregates.addAll(aggregate.aggregates());
+        return aggregate.with(aggregate.child(), aggregate.groupings(), aggregates);
+    }
+
+    /**
+     * The first aggregation among {@code commands} whose groups are documents, see {@link #groupsByDocument}, or
+     * {@code null}. It passes the first {@code _doc} of each group on, see {@link #carryDocs}, so the merge of a
+     * {@code FORK} may run below it, see {@link #mergeShape}. Over a plain relation it still runs before the cut, which
+     * {@link #isSupportedBeforeCut} declines.
+     */
+    @Nullable
+    private static Aggregate aggregationByDocument(List<UnaryPlan> commands) {
+        for (UnaryPlan command : commands) {
+            if (command instanceof Aggregate aggregate && groupsByDocument(aggregate)) {
+                return aggregate;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Whether every group of {@code aggregate} is one document: it groups by the {@code _id} and the {@code _index} of
+     * the documents its rows come from, and by nothing else. A key that can hold several values, like
+     * {@code FUSE KEY BY _id, _index, tags}, gives a row several groups, which {@link FirstDocId} can't take. Only a
+     * plain {@link Aggregate} counts, not a subclass like the one of {@code TS}.
+     * <p>
+     * Like {@code FUSE}, which documents that its key columns must be unique, this assumes that {@code _id} and
+     * {@code _index} name one document. Custom routing can put one {@code _id} on two shards of an index. Their group
+     * then holds two documents. The eager plan takes each column from whichever document has a value, so the row can mix
+     * the two. {@link FirstDocId} keeps one document, and the fetch loads every column from it.
+     */
+    private static boolean groupsByDocument(Aggregate aggregate) {
+        if (aggregate.getClass() != Aggregate.class) {
+            return false;
+        }
+        boolean byId = false;
+        boolean byIndex = false;
+        for (Expression grouping : aggregate.groupings()) {
+            if (grouping instanceof Attribute key && holdsMetadata(aggregate.child(), key, IdFieldMapper.NAME)) {
+                byId = true;
+            } else if (grouping instanceof Attribute key && holdsMetadata(aggregate.child(), key, MetadataAttribute.INDEX)) {
+                byIndex = true;
+            } else {
+                return false;
+            }
+        }
+        return byId && byIndex;
+    }
+
+    /**
+     * Whether {@code column} of {@code plan} holds the metadata {@code name} of the document each row comes from, as the
+     * relations produce it. A command that passes a column on keeps its id, and one that computes a column gives it an id
+     * of its own, so the column is followed down by id, through the projections that rename it, and by position into
+     * every branch of a {@code FORK}.
+     */
+    private static boolean holdsMetadata(LogicalPlan plan, Attribute column, String name) {
+        if (plan instanceof EsRelation relation) {
+            return column instanceof MetadataAttribute && column.name().equals(name) && relation.outputSet().contains(column);
+        }
+        if (plan instanceof Fork fork) {
+            int position = positionOf(fork.output(), column);
+            if (position < 0 || fork.children().isEmpty()) {
+                return false;
+            }
+            for (LogicalPlan branch : fork.children()) {
+                if (holdsMetadata(branch, branch.output().get(position), name) == false) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (plan instanceof Project project) {
+            for (NamedExpression projection : project.projections()) {
+                if (projection.id().equals(column.id())) {
+                    Expression passed = projection instanceof Alias alias ? alias.child() : projection;
+                    return passed instanceof Attribute attribute && holdsMetadata(project.child(), attribute, name);
+                }
+            }
+            return false;
+        }
+        if (plan instanceof UnaryPlan unary) {
+            return unary.child().outputSet().contains(column) && holdsMetadata(unary.child(), column, name);
+        }
+        return false;
+    }
+
+    /** The position of {@code column} among {@code columns}, by id, or {@code -1}. */
+    private static int positionOf(List<Attribute> columns, Attribute column) {
+        for (int position = 0; position < columns.size(); position++) {
+            if (columns.get(position).id().equals(column.id())) {
+                return position;
+            }
+        }
+        return -1;
+    }
+
+    private static Attribute newDoc() {
+        return new FieldAttribute(Source.EMPTY, null, null, EsQueryExec.DOC_ID_FIELD.getName(), EsQueryExec.DOC_ID_FIELD);
+    }
+
+    /** The {@code _doc} columns among {@code attributes}. */
+    private static List<Attribute> docs(List<Attribute> attributes) {
+        String docName = EsQueryExec.DOC_ID_FIELD.getName();
+        return attributes.stream().filter(attribute -> attribute.name().equals(docName)).toList();
+    }
+
+    /** The command of {@code plan} that drops the {@code _doc} of its input, or {@code null} if no relation adds one. */
+    @Nullable
+    private static LogicalPlan dropsTheDocs(LogicalPlan plan) {
+        for (LogicalPlan child : plan.children()) {
+            if (docs(child.output()).isEmpty() == false) {
+                return plan;
+            }
+        }
+        for (LogicalPlan child : plan.children()) {
+            LogicalPlan dropping = dropsTheDocs(child);
+            if (dropping != null) {
+                return dropping;
+            }
+        }
+        return null;
+    }
+
+    /** The relation whose output holds {@code doc}: the documents it names are the ones of this relation. */
+    private static EsRelation relationOf(LogicalPlan plan, Attribute doc) {
+        List<EsRelation> relations = plan.collect(EsRelation.class)
+            .stream()
+            .filter(relation -> relation.outputSet().contains(doc))
+            .toList();
+        assert relations.size() == 1 : "[" + doc + "] comes from " + relations;
+        return relations.getFirst();
     }
 
     /**
@@ -201,28 +962,73 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * sending the deferred columns of the rows the data nodes keep and the coordinator drops. It costs one more round
      * trip after the coordinator cut, which nothing overlaps. With few or small deferred columns the round trip costs
      * more than it saves.
+     * <p>
+     * Once the round trip is paid, the fetch defers every column {@link #demand} allows, not only the large ones.
+     */
+    private static Shape paysOff(Candidate candidate) {
+        return candidate.branchRows().isPresent()
+            ? paysOffAfterAFork(candidate, candidate.branchRows().getAsLong())
+            : paysOffOverOneRelation(candidate);
+    }
+
+    /**
+     * {@link #paysOff} for a cut over the rows of one relation.
      * <ul>
-     *     <li>The cut must be a {@code TopN}. A data node stops reading after {@code LIMIT} rows, and without a
-     *     filter the coordinator queries only a few nodes at a time, so an eager {@code LIMIT} loads few rows that the
-     *     coordinator drops.</li>
      *     <li>The relation must have more than one shard. The data node that holds a single shard cuts its rows down to
      *     the global winners, and node-level late materialization already loads the deferred columns of those only.</li>
      *     <li>The fetch must defer {@code _source}. It is usually the largest column per row and the most expensive to
      *     load, stored or synthetic, so skipping it for the dropped rows is what pays for the round trip.</li>
      * </ul>
-     * Once the round trip is paid, the fetch defers every column {@link #demand} allows, not only {@code _source}.
      */
-    private static Shape paysOff(Candidate candidate) {
-        if (candidate.cut() instanceof TopN == false) {
-            return new Declined("a [LIMIT] cut leaves too few dropped rows to pay for the fetch");
-        }
+    private static Shape paysOffOverOneRelation(Candidate candidate) {
         if (hasOneShard(candidate.relation())) {
             return new Declined("the relation has one shard, whose node loads the deferred columns of the winners only");
         }
-        if (candidate.demand().deferred().stream().noneMatch(attribute -> attribute.dataType() == DataType.SOURCE)) {
+        if (candidate.fetched().stream().noneMatch(attribute -> attribute.dataType() == DataType.SOURCE)) {
             return new Declined("the fetch defers no [_source], so it saves too little to pay for its round trip");
         }
         return candidate;
+    }
+
+    /**
+     * {@link #paysOff} for a cut over the rows of a {@code FORK}.
+     * <ul>
+     *     <li>The branches must keep at least twice the rows of the cut. When they fill their limits, the cut drops at least
+     *     half of the rows whose columns the eager plan loads.</li>
+     *     <li>The fetch must load {@code _source} or a {@code text} field. A {@code text} field has no doc values, so the
+     *     eager plan usually parses the {@code _source} of every row for it. {@code FUSE} can't return {@code _source}, so
+     *     with it a {@code text} field is the only large column.</li>
+     * </ul>
+     * One shard is enough, unlike for {@link #paysOffOverOneRelation}. Its data node cuts the rows of each branch, but only
+     * the coordinator cuts them again after the merge.
+     *
+     * @param branchRows how many rows the branches keep together at most
+     */
+    private static Shape paysOffAfterAFork(Candidate candidate, long branchRows) {
+        long rowsOfTheCut = limitOf(candidate.cut());
+        if (branchRows < 2 * rowsOfTheCut) {
+            return new Declined(
+                "the branches of the [FORK] keep ["
+                    + branchRows
+                    + "] rows, fewer than twice the ["
+                    + rowsOfTheCut
+                    + "] rows of the cut, so the fetch saves too little to pay for its round trip"
+            );
+        }
+        if (candidate.fetched().stream().noneMatch(PlanFetch::isLarge)) {
+            return new Declined("the fetch loads no [_source] or [text] field, so it saves too little to pay for its round trip");
+        }
+        return candidate;
+    }
+
+    private static boolean isLarge(Attribute fetched) {
+        return fetched.dataType() == DataType.SOURCE || fetched.dataType() == DataType.TEXT;
+    }
+
+    /** How many rows {@code cut} keeps at most. Every cut is a {@code TopN}, see {@link #isCut}. */
+    private static int limitOf(UnaryPlan cut) {
+        TopN topN = (TopN) cut;
+        return Foldables.limitValue(topN.limit(), topN.sourceText());
     }
 
     /** Whether the shards of the relation add up to one. An index that doesn't report its shards counts as 0, unknown. */
@@ -320,9 +1126,12 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         }
     }
 
-    /** A local {@code LIMIT} or {@code TopN} only cuts the rows of one node, so it doesn't pick the global winners. */
+    /**
+     * A local {@code TopN} only cuts the rows of one node, so it doesn't pick the global winners. A plain {@code LIMIT}
+     * is no cut, see the documentation of the class.
+     */
     private static boolean isCut(LogicalPlan node) {
-        return (node instanceof TopN topN && topN.local() == false) || (node instanceof Limit limit && limit.local() == false);
+        return node instanceof TopN topN && topN.local() == false;
     }
 
     /**
@@ -372,43 +1181,24 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     private static LogicalPlan rewrite(LogicalPlan plan, Candidate candidate) {
-        // the data drivers produce _doc next to the eager columns, and every projection before the cut keeps it
-        Attribute doc = new FieldAttribute(Source.EMPTY, null, null, EsQueryExec.DOC_ID_FIELD.getName(), EsQueryExec.DOC_ID_FIELD);
         UnaryPlan cut = candidate.cut();
-        LogicalPlan beforeTheCut = cut.child()
-            .transformUp(EsRelation.class, relation -> relation.withAttributes(CollectionUtils.prependToCopy(doc, relation.output())));
-        beforeTheCut = beforeTheCut.transformUp(Project.class, project -> {
-            List<NamedExpression> projections = new ArrayList<>(project.projections().size() + 1);
-            projections.add(doc);
-            projections.addAll(project.projections());
-            return project.withProjections(projections);
-        });
-        if (beforeTheCut.outputSet().contains(doc) == false) {
-            assert false : "a command before the cut drops [_doc]: " + beforeTheCut;
-            return declined(plan, "a command before the cut drops [_doc]");
-        }
-
-        // nothing above the narrowed cut reads the deferred columns from it, so they don't cross the exchange
-        Project narrowed = new Project(
-            cut.source(),
-            cut.replaceChild(beforeTheCut),
-            CollectionUtils.prependToCopy(doc, candidate.demand().eager())
-        );
         Fetch fetch = new Fetch(
             cut.source(),
-            narrowed,
-            doc,
-            candidate.demand().deferred(),
+            candidate.rowsOfTheCut(),
+            candidate.doc(),
+            candidate.fetched(),
             candidate.relation().indexPattern(),
             localIndices(candidate.relation())
         );
 
+        LogicalPlan afterTheFetch = candidate.relabeled().isEmpty() ? fetch : new Eval(cut.source(), fetch, candidate.relabeled());
+
         // the query returns what it returned before, never _doc
-        LogicalPlan rewritten = plan.transformDown(LogicalPlan.class, node -> node == cut ? fetch : node);
+        LogicalPlan rewritten = plan.transformDown(LogicalPlan.class, node -> node == cut ? afterTheFetch : node);
         if (sameIds(rewritten.output(), plan.output()) == false) {
             rewritten = new Project(plan.source(), rewritten, plan.output());
         }
-        logger.debug("fetch phase planned: eager {}, deferred {}", candidate.demand().eager(), candidate.demand().deferred());
+        logger.debug("fetch phase planned: eager {}, deferred {}", candidate.eager(), candidate.fetched());
         return rewritten;
     }
 

@@ -305,6 +305,30 @@ public class IndexVersions {
     public static final IndexVersion UNMAPPED_SINK_ON_STRICT_COLUMNAR = def(9_130_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion DOC_VALUES_NO_OP_IN_COLUMNAR = def(9_131_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion DOC_VALUES_NO_OP_IN_COLUMNAR_ALL_MAPPERS = def(9_132_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_PLAIN_SKIP_INDEX = def(9_133_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion ROUTING_DOC_VALUES_NO_OP_IN_COLUMNAR = def(9_134_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_REJECTS_NESTED_INCLUDE_IN_PARENT = def(9_135_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion INDEX_SORT_EXPRESSION = def(9_136_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion GEOMETRY_DOC_VALUES_V2 = def(9_137_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion EXPONENTIAL_HISTOGRAM_NO_DOT_EXPANSION = def(9_138_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion MIN_HASH_INDEX_PARAM_BOUNDS = def(9_139_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_IGNORES_DYNAMIC_FALSE = def(9_140_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion DENSE_VECTOR_ENCODED_VECTOR_REQUIRES_DIMS = def(9_141_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_DROPS_NULL_ELEMENTS = def(9_142_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_IP_FIELD = def(9_143_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_VALUES_LENGTH = def(9_144_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion DISK_BBQ_ES970_FORMAT = def(9_145_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_ID_FIELD = def(9_146_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_NO_NULL_SLOTS = def(9_147_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER = def(9_148_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_IGNORES_ENABLED_FALSE = def(9_149_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_MEMBERSHIP_FILTER = def(9_150_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion TIME_BASED_MERGE_POLICY_REQUIRES_DATA_STREAM = def(9_151_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_RANGE_ARRAY_ORDER = def(9_152_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_WILDCARD_PAYLOAD = def(9_153_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_PLAIN_CHUNK_RANGE_SKIP = def(9_154_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_IGNORES_DYNAMIC_BEYOND_LIMIT = def(9_155_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_PLAIN_SKIP_LIST = def(9_156_0_00, Version.LUCENE_10_5_2);
 
     /*
      * STOP! READ THIS FIRST! No, really,

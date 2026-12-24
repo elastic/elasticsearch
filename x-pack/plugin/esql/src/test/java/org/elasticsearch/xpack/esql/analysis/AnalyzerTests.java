@@ -32,6 +32,7 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlightIndexKey;
+import org.elasticsearch.xpack.esql.approximation.ApproximationSettings;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.AnalyzedTextExpression;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -43,9 +44,11 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MapExpression;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedMetadataAttributeExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedTimestamp;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.regex.RLikePatternList;
@@ -64,6 +67,7 @@ import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.enrich.ResolvedEnrichPolicy;
+import org.elasticsearch.xpack.esql.expression.OnlySurrogateExpression;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.FilteredExpression;
@@ -83,7 +87,15 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDateNan
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDatetime;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDenseVector;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToInteger;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToIntegerBase;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToIntegerSurrogate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToIp;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToIpLeadingZerosDecimal;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToIpLeadingZerosOctal;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToIpLeadingZerosRejected;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToLong;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToLongBase;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToLongSurrogate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToString;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToText;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.Concat;
@@ -107,6 +119,9 @@ import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.parser.QueryParams;
+import org.elasticsearch.xpack.esql.plan.IndexPattern;
+import org.elasticsearch.xpack.esql.plan.QuerySettings;
+import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Dissect;
@@ -122,6 +137,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Lookup;
+import org.elasticsearch.xpack.esql.plan.logical.MvExpand;
 import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.RegisteredDomain;
@@ -133,13 +149,17 @@ import org.elasticsearch.xpack.esql.plan.logical.UriParts;
 import org.elasticsearch.xpack.esql.plan.logical.UserAgent;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.FuseScoreEval;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Completion;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Decision;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
 import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.MarkJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.session.Configuration;
+import org.elasticsearch.xpack.esql.session.ConfigurationBuilder;
+import org.elasticsearch.xpack.esql.session.ExemplarsSettings;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.junit.After;
 
@@ -147,6 +167,7 @@ import java.io.IOException;
 import java.time.Instant;
 import java.time.Period;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -266,6 +287,72 @@ public class AnalyzerTests extends AnalyzerTestCase {
 
     public void testFailOnUnresolvedIndex() {
         analyzer().addIndex("idx", IndexResolution.invalid("Unknown index [idx]")).error("FROM idx", containsString("Unknown index [idx]"));
+    }
+
+    /**
+     * The analyzer types each known {@code METADATA} name: the relation's last columns, in the order written, of the registered type
+     * and with the name's own token as source.
+     */
+    public void testKnownMetadataNamesResolveInDeclaredOrder() {
+        LogicalPlan plan = analyzer().addDefaultIndex().query("FROM test METADATA _index, _id");
+        List<EsRelation> relations = plan.collect(EsRelation.class);
+        assertThat(relations, hasSize(1));
+        List<Attribute> output = relations.get(0).output();
+        List<Attribute> metadata = output.subList(output.size() - 2, output.size());
+        assertThat(metadata.stream().map(Attribute::name).toList(), contains(MetadataAttribute.INDEX, "_id"));
+        for (Attribute attribute : metadata) {
+            MetadataAttribute typed = as(attribute, MetadataAttribute.class);
+            MetadataAttribute registered = as(MetadataAttribute.create(Source.EMPTY, typed.name()), MetadataAttribute.class);
+            assertThat(typed.dataType(), equalTo(registered.dataType()));
+            assertThat(typed.searchable(), equalTo(registered.searchable()));
+            assertThat(typed.source().text(), equalTo(typed.name()));
+        }
+        assertThat(metadata.get(0).source().columnNumber(), equalTo(20));
+        assertThat(metadata.get(1).source().columnNumber(), equalTo(28));
+    }
+
+    /**
+     * A missing index reports only itself: a known {@code METADATA} name next to it adds no line of its own.
+     */
+    public void testUnresolvedIndexWithKnownMetadataReportsOnlyTheIndex() {
+        analyzer().addIndex("missing", IndexResolution.notFound("missing"))
+            .error("FROM missing METADATA _index", equalTo("Found 1 problem\nline 1:1: Unknown index [missing]"));
+    }
+
+    /**
+     * A known {@code METADATA} name that reaches the analyzer unresolved is typed there, so a missing index next to it still reports
+     * only itself.
+     */
+    public void testUnresolvedIndexTypesKnownMetadataName() {
+        UnresolvedRelation relation = new UnresolvedRelation(
+            Source.EMPTY,
+            new IndexPattern(Source.EMPTY, "missing"),
+            false,
+            List.of(new UnresolvedMetadataAttributeExpression(Source.EMPTY, MetadataAttribute.INDEX)),
+            IndexMode.STANDARD,
+            null,
+            "FROM"
+        );
+        var analyzer = analyzer().addIndex("missing", IndexResolution.notFound("missing")).buildAnalyzer();
+        VerificationException e = expectThrows(VerificationException.class, () -> analyzer.analyze(relation));
+        assertThat(e.getMessage(), equalTo("Found 1 problem\nline -1:-1: Unknown index [missing]"));
+    }
+
+    /**
+     * A missing index with an unknown and a pattern {@code METADATA} name next to a known one: the known name adds no line, each of
+     * the others adds one.
+     */
+    public void testUnresolvedIndexWithUnknownMetadataReportsEachUnknownName() {
+        analyzer().addIndex("missing", IndexResolution.notFound("missing"))
+            .error(
+                "FROM missing METADATA _index, _bogus",
+                equalTo("Found 2 problems\nline 1:1: Unknown index [missing]\nline 1:31: Unresolved metadata pattern [_bogus]")
+            );
+        analyzer().addIndex("missing", IndexResolution.notFound("missing"))
+            .error(
+                "FROM missing METADATA _ind*",
+                equalTo("Found 2 problems\nline 1:1: Unknown index [missing]\nline 1:23: Unresolved metadata pattern [_ind*]")
+            );
     }
 
     public void testIndexWithClusterResolution() {
@@ -1409,6 +1496,227 @@ public class AnalyzerTests extends AnalyzerTestCase {
         }
     }
 
+    public void testImplicitLimitOnDescribeIsTheNumberOfColumns() {
+        int columns = basic().query("from test | limit 0").output().size();
+        for (String query : List.of(
+            "from test | describe",
+            "from test | describe | keep name, type",
+            "from test | describe | where type == \"keyword\" | eval n = name | sort name",
+            "from test | describe | dissect name \"%{a}_%{b}\""
+        )) {
+            var limit = as(basic().query(query), Limit.class);
+            assertThat(query, as(limit.limit(), Literal.class).value(), equalTo(columns));
+        }
+    }
+
+    public void testImplicitLimitOnDescribeWithApproximation() {
+        String query = "from test | stats c = count() | describe";
+        var analyzer = basic().configuration(
+            configuration(query).withSetting(QuerySettings.APPROXIMATION, new ApproximationSettings(10000, 0.9))
+        );
+        var limit = as(analyzer.query(query), Limit.class);
+        // c, its confidence interval and whether it is certified
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(3));
+        assertThat(as(limit.child(), LocalRelation.class).supplier().get().getPositionCount(), equalTo(3));
+    }
+
+    public void testImplicitLimitAfterDescribeAddingRows() {
+        for (String query : List.of("from test | describe | mv_expand unit", "from test | describe | stats c = count(*) by unit")) {
+            var limit = as(basic().query(query), Limit.class);
+            assertThat(query, as(limit.limit(), Literal.class).value(), equalTo(DEFAULT_LIMIT));
+        }
+    }
+
+    /**
+     * The implicit limit of DESCRIBE goes above the user's LIMIT, which stays, also when streaming with no other implicit limit.
+     */
+    public void testImplicitLimitOnDescribeAndLimit() {
+        int columns = basic().query("from test | limit 0").output().size();
+        for (int explicit : List.of(1, MAX_LIMIT + 1)) {
+            for (String query : List.of(
+                "from test | describe | limit " + explicit,
+                "from test | describe | sort name | limit " + explicit
+            )) {
+                for (TestAnalyzer analyzer : List.of(basic(), withUnlimitedResults(basic(), query))) {
+                    var limit = as(analyzer.query(query), Limit.class);
+                    assertThat(query, as(limit.limit(), Literal.class).value(), equalTo(columns));
+                    limit = as(limit.child(), Limit.class);
+                    assertThat(query, as(limit.limit(), Literal.class).value(), equalTo(explicit));
+                }
+            }
+        }
+    }
+
+    private TestAnalyzer withUnlimitedResults(TestAnalyzer analyzer, String query) {
+        return analyzer.configuration(configuration(query).withUnlimitedResults(true));
+    }
+
+    public void testUnlimitedResultsAddsNoImplicitLimit() {
+        String query = "from test";
+        var plan = withUnlimitedResults(basic(), query).query(query);
+        as(plan, EsRelation.class);
+
+        query = "from test | where emp_no > 10 | keep emp_no";
+        var keep = as(withUnlimitedResults(basic(), query).query(query), Project.class);
+        var filter = as(keep.child(), Filter.class);
+        as(filter.child(), EsRelation.class);
+    }
+
+    public void testUnlimitedResultsDoesNotCapAnExplicitLimit() {
+        String query = "from test | limit " + (MAX_LIMIT + 1);
+        var limit = as(withUnlimitedResults(basic(), query).query(query), Limit.class);
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(MAX_LIMIT + 1));
+        as(limit.child(), EsRelation.class);
+    }
+
+    /**
+     * With {@code SET exemplars} the analyzed metrics query is replaced by the exemplars query, so its SORT is never executed and the
+     * unbounded SORT check does not apply. Without exemplars the same query is still rejected.
+     */
+    public void testUnlimitedResultsWithExemplarsAcceptsAnUnboundedSort() {
+        String query = "TS test | STATS avg = AVG(network.bytes_in) BY host | SORT avg";
+        for (ExemplarsSettings settings : List.of(ExemplarsSettings.ENABLED, new ExemplarsSettings(true, 2, false))) {
+            Configuration configuration = new ConfigurationBuilder(configuration(query)).unlimitedResults(true)
+                .resolvedSettings(ResolvedSettings.EMPTY.withOverride(QuerySettings.EXEMPLARS, settings))
+                .build();
+            // query() fails the test if the analysis reports any verification failure
+            assertNotNull(tsdb().configuration(configuration).query(query));
+        }
+
+        withUnlimitedResults(tsdb(), query).error(query, containsString("without a LIMIT is not supported"));
+    }
+
+    public void testUnlimitedResultsRejectsAnUnboundedSort() {
+        for (var queryAndSort : List.of(
+            Map.entry("from test | sort salary", "sort salary"),
+            Map.entry("from test | sort salary | keep salary", "sort salary"),
+            Map.entry("from test | limit 5 | mv_expand languages | sort emp_no", "sort emp_no"),
+            Map.entry("from test | describe | mv_expand unit | sort name", "sort name")
+        )) {
+            String query = queryAndSort.getKey();
+            withUnlimitedResults(basic(), query).error(
+                query,
+                containsString(
+                    "SORT ["
+                        + queryAndSort.getValue()
+                        + "] without a LIMIT is not supported by [_query/stream] with [store] set to [none]: "
+                        + "add a LIMIT after the SORT, or remove the SORT"
+                )
+            );
+        }
+    }
+
+    /** An unresolved column is reported by the Verifier, not hidden by the unbounded SORT check. */
+    public void testUnlimitedResultsReportsAnUnknownColumnInAnUnboundedSort() {
+        String query = "from test | sort nonexistent";
+        withUnlimitedResults(basic(), query).error(
+            query,
+            allOf(containsString("Unknown column [nonexistent]"), not(containsString("without a LIMIT is not supported")))
+        );
+    }
+
+    public void testUnlimitedResultsRejectsASortAfterAnInferenceCommand() {
+        String query = """
+            FROM books METADATA _score
+            | RERANK "food" ON title WITH { "inference_id" : "reranking-inference-id" }
+            | SORT title
+            """;
+        withUnlimitedResults(books(), query).error(
+            query,
+            containsString(
+                "SORT [SORT title] without a LIMIT is not supported by [_query/stream] with [store] set to [none]: "
+                    + "add a LIMIT after the SORT, or remove the SORT"
+            )
+        );
+    }
+
+    /** The row limit of an inference command bounds a SORT before it, so the SORT is not unbounded. */
+    public void testUnlimitedResultsAcceptsASortBoundedByAnInferenceCommand() {
+        String query = """
+            FROM books METADATA _score
+            | SORT _score DESC
+            | RERANK "food" ON title WITH { "inference_id" : "reranking-inference-id" }
+            """;
+        var rerank = as(withUnlimitedResults(books(), query).query(query), Rerank.class);
+        as(rerank.child(), OrderBy.class);
+
+        query = """
+            FROM books METADATA _score
+            | SORT _score DESC
+            | COMPLETION CONCAT("Translate this text in French\\n", description) WITH { "inference_id" : "completion-inference-id" }
+            """;
+        var completion = as(withUnlimitedResults(books(), query).query(query), Completion.class);
+        as(completion.child(), OrderBy.class);
+    }
+
+    public void testUnlimitedResultsAcceptsASortThatIsBoundedOrRedundant() {
+        String query = "from test | sort salary | limit 10";
+        var limit = as(withUnlimitedResults(basic(), query).query(query), Limit.class);
+        as(limit.child(), OrderBy.class);
+
+        query = "from test | sort salary | stats c = count(*) by gender";
+        as(withUnlimitedResults(basic(), query).query(query), Aggregate.class);
+    }
+
+    /** A SORT whose input is capped by a LIMIT sees at most that many rows, so it gets a LIMIT of that value, as on _query. */
+    public void testUnlimitedResultsBoundsASortOverALimit() {
+        for (var queryAndLimit : List.of(
+            Map.entry("from test | limit 2 | sort salary", 2),
+            Map.entry("from test | limit 2 | where emp_no > 10 | eval x = salary | sort salary", 2),
+            Map.entry("from test | sort salary | limit 5 | sort emp_no", 5)
+        )) {
+            String query = queryAndLimit.getKey();
+            var limit = as(withUnlimitedResults(basic(), query).query(query), Limit.class);
+            assertThat(query, as(limit.limit(), Literal.class).value(), equalTo(queryAndLimit.getValue()));
+            as(limit.child(), OrderBy.class);
+        }
+
+        // The LIMIT goes directly above the SORT, not at the root, as MV_EXPAND after the SORT adds rows.
+        String query = "from test | limit 2 | sort salary | mv_expand languages";
+        var mvExpand = as(withUnlimitedResults(basic(), query).query(query), MvExpand.class);
+        var limit = as(mvExpand.child(), Limit.class);
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(2));
+        as(limit.child(), OrderBy.class);
+    }
+
+    public void testUnlimitedResultsBoundsASortAfterDescribe() {
+        int columns = basic().query("from test | limit 0").output().size();
+        for (String query : List.of(
+            "from test | describe | sort name",
+            "from test | describe | where type == \"keyword\" | eval n = name | sort name"
+        )) {
+            var limit = as(withUnlimitedResults(basic(), query).query(query), Limit.class);
+            assertThat(query, as(limit.limit(), Literal.class).value(), equalTo(columns));
+            as(limit.child(), OrderBy.class);
+        }
+    }
+
+    public void testUnlimitedResultsTimeSeriesWithoutLimitHasNoImplicitTimestampSort() {
+        String query = "TS test | KEEP @timestamp, host";
+        var keep = as(withUnlimitedResults(tsdb(), query).query(query), Project.class);
+        as(keep.child(), EsRelation.class);
+    }
+
+    public void testUnlimitedResultsTimeSeriesKeepsImplicitTimestampSortUnderALimitThatIsNotLast() {
+        String query = "TS test | LIMIT 5 | KEEP @timestamp, host";
+        var keep = as(withUnlimitedResults(tsdb(), query).query(query), Project.class);
+        var limit = as(keep.child(), Limit.class);
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(5));
+        var orderBy = as(limit.child(), OrderBy.class);
+        assertThat(orderBy.order(), hasSize(1));
+        assertThat(orderBy.order().get(0).direction(), equalTo(Order.OrderDirection.DESC));
+        assertThat(as(orderBy.order().get(0).child(), FieldAttribute.class).name(), equalTo("@timestamp"));
+    }
+
+    public void testUnlimitedResultsTimeSeriesKeepsImplicitTimestampSortUnderTheUsersLimit() {
+        String query = "TS test | KEEP @timestamp, host | LIMIT 5";
+        var limit = as(withUnlimitedResults(tsdb(), query).query(query), Limit.class);
+        var orderBy = as(limit.child(), OrderBy.class);
+        assertThat(orderBy.order(), hasSize(1));
+        assertThat(orderBy.order().get(0).direction(), equalTo(Order.OrderDirection.DESC));
+        assertThat(as(orderBy.order().get(0).child(), FieldAttribute.class).name(), equalTo("@timestamp"));
+    }
+
     public void testImplicitDefaultLimitAfterLimitBy() {
         var plan = basic().query("from test | limit 1 by emp_no");
 
@@ -1416,6 +1724,52 @@ public class AnalyzerTests extends AnalyzerTestCase {
         assertThat(as(defaultLimit.limit(), Literal.class).value(), equalTo(DEFAULT_LIMIT));
         var limitBy = as(defaultLimit.child(), LimitBy.class);
         assertThat(Expressions.names(limitBy.groupings()), contains("emp_no"));
+    }
+
+    public void testImplicitDefaultLimitWithLimitOnlyInSubquery() {
+        for (String query : List.of(
+            "from test | where emp_no in (from test | sort emp_no | limit 5 | keep emp_no)",
+            "from test | where emp_no not in (from test | sort emp_no | limit 5 | keep emp_no)"
+        )) {
+            var limit = as(basic().query(query), Limit.class);
+            assertThat(query, as(limit.limit(), Literal.class).value(), equalTo(DEFAULT_LIMIT));
+            assertWarnings("No limit defined, adding default limit of [" + DEFAULT_LIMIT + "]");
+        }
+    }
+
+    public void testImplicitMaxLimitWithLimitBeforeInSubquery() {
+        var limit = as(basic().query("from test | limit 5 | where emp_no in (from test | keep emp_no)"), Limit.class);
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(MAX_LIMIT));
+    }
+
+    public void testImplicitDefaultLimitWithTimeSeriesAggregationOnlyInSubquery() {
+        var plan = analyzer().addK8s().query("""
+            from k8s
+            | where cluster in (ts k8s | stats m = max(rate(network.total_bytes_in)) by cluster | keep cluster)
+            """);
+        var limit = as(plan, Limit.class);
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(DEFAULT_LIMIT));
+        assertWarnings("No limit defined, adding default limit of [" + DEFAULT_LIMIT + "]");
+    }
+
+    public void testImplicitMaxLimitWithTimeSeriesAggregationOnlyInSubquery() {
+        var plan = analyzer().addK8s().query("""
+            from k8s
+            | where cluster in (ts k8s | stats m = max(rate(network.total_bytes_in)) by cluster | keep cluster)
+            | limit 20000
+            """);
+        var limit = as(plan, Limit.class);
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(MAX_LIMIT));
+    }
+
+    public void testImplicitTimeSeriesDefaultLimitWithLimitOnlyInSubquery() {
+        var plan = analyzer().addK8s().query("""
+            ts k8s
+            | stats mx = max(network.bytes_in) where cluster in (from k8s | keep cluster | limit 1) by cluster
+            """);
+        var limit = as(plan, Limit.class);
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(DEFAULT_TIMESERIES_LIMIT));
+        assertThat(takeResponseWarnings(), hasSize(0));
     }
 
     private static final String[] COMPARISONS = new String[] { "==", "!=", "<", "<=", ">", ">=" };
@@ -3585,8 +3939,8 @@ public class AnalyzerTests extends AnalyzerTestCase {
         Map<String, IndexFieldCapabilities> stdFields = Map.of("@timestamp", timestamp, "status", metricField, "bytes_in", counter);
         return new FieldCapabilitiesResponse(
             List.of(
-                new FieldCapabilitiesIndexResponse("ts_index", "hash_a", tsFields, false, IndexMode.TIME_SERIES, 0, 0, 0, 0),
-                new FieldCapabilitiesIndexResponse("std_index", "hash_b", stdFields, false, IndexMode.STANDARD, 0, 0, 0, 0)
+                new FieldCapabilitiesIndexResponse("ts_index", "hash_a", tsFields, false, IndexMode.TIME_SERIES, 0, 0, 0, 0, null),
+                new FieldCapabilitiesIndexResponse("std_index", "hash_b", stdFields, false, IndexMode.STANDARD, 0, 0, 0, 0, null)
             ),
             List.of()
         );
@@ -3995,6 +4349,57 @@ public class AnalyzerTests extends AnalyzerTestCase {
     }
 
     /**
+     * The {@code leading_zeros} option of {@code TO_IP} selects the conversion used for each type of a union-typed field, both when
+     * the field is the input and when it's converted first, as in {@code value::keyword}.
+     */
+    public void testToIpOptionsOnUnionType() {
+        FieldCapabilitiesResponse caps = new FieldCapabilitiesResponse(
+            List.of(
+                fieldCapabilitiesIndexResponse("foo", fieldResponseMap("value", "ip")),
+                fieldCapabilitiesIndexResponse("bar", fieldResponseMap("value", "keyword"))
+            ),
+            List.of()
+        );
+        Map<String, Class<? extends Expression>> conversionByOption = Map.of(
+            "octal",
+            ToIpLeadingZerosOctal.class,
+            "decimal",
+            ToIpLeadingZerosDecimal.class,
+            "reject",
+            ToIpLeadingZerosRejected.class
+        );
+        for (Map.Entry<String, Class<? extends Expression>> entry : conversionByOption.entrySet()) {
+            String options = "{\"leading_zeros\": \"" + entry.getKey() + "\"}";
+
+            LogicalPlan direct = analyzer().addIndex(mergedResolution("foo,bar", caps))
+                .query("FROM foo, bar | EVAL x = TO_IP(value, " + options + ")");
+            List<UnionTypeEsField> unionFields = new ArrayList<>();
+            direct.forEachDown(EsRelation.class, relation -> {
+                for (Attribute attribute : relation.output()) {
+                    if (attribute instanceof FieldAttribute field && field.field() instanceof UnionTypeEsField union) {
+                        unionFields.add(union);
+                    }
+                }
+            });
+            assertThat(unionFields, hasSize(1));
+            assertThat(unionFields.get(0).getConversionExpressions(), not(hasSize(0)));
+            assertThat(unionFields.get(0).getConversionExpressions(), everyItem(instanceOf(entry.getValue())));
+
+            LogicalPlan nested = analyzer().addIndex(mergedResolution("foo,bar", caps))
+                .query("FROM foo, bar | EVAL x = TO_IP(value::keyword, " + options + ")");
+            List<ToIp> conversions = new ArrayList<>();
+            nested.forEachExpressionDown(ToIp.class, conversions::add);
+            assertThat(conversions, hasSize(1));
+            assertThat(conversions.get(0).children(), hasSize(2));
+            assertThat(conversions.get(0).children().get(1), instanceOf(MapExpression.class));
+            assertThat(
+                ToIp.LeadingZeros.from((MapExpression) conversions.get(0).children().get(1)),
+                equalTo(ToIp.LeadingZeros.from(entry.getKey()))
+            );
+        }
+    }
+
+    /**
      * TO_TEXT only accepts {@code keyword}/{@code text} inputs (see {@code ToText#EVALUATORS}). When
      * a union-typed field has a leg outside that set (here {@code ip} vs {@code keyword}), the
      * conversion function can't resolve every leg, so the field falls through to the generic
@@ -4023,6 +4428,144 @@ public class AnalyzerTests extends AnalyzerTestCase {
             );
     }
 
+    private static FieldCapabilitiesResponse unionOfValueTypes(String fooType, String barType) {
+        return new FieldCapabilitiesResponse(
+            List.of(
+                fieldCapabilitiesIndexResponse("foo", fieldResponseMap(Map.of("value", fooType, "base", "integer"))),
+                fieldCapabilitiesIndexResponse("bar", fieldResponseMap(Map.of("value", barType, "base", "integer")))
+            ),
+            List.of()
+        );
+    }
+
+    /**
+     * {@code TO_LONG(x, base)} and {@code TO_INTEGER(x, base)} on a field that is keyword and text across indices convert it per
+     * type like any other conversion, keeping the constant base in every per-type conversion.
+     */
+    public void testConversionWithBaseOnUnionOfStringTypes() {
+        FieldCapabilitiesResponse caps = unionOfValueTypes("keyword", "text");
+        Map<String, Class<? extends Expression>> conversionClasses = Map.of("TO_LONG", ToLongBase.class, "TO_INTEGER", ToIntegerBase.class);
+        for (Map.Entry<String, Class<? extends Expression>> function : conversionClasses.entrySet()) {
+            for (String base : List.of("16", "8 + 8", "TO_INTEGER(\"16\")")) {
+                LogicalPlan plan = analyzer().addIndex(mergedResolution("foo,bar", caps))
+                    .query("FROM foo, bar | EVAL x = " + function.getKey() + "(value, " + base + ")");
+
+                List<UnionTypeEsField> unionFields = new ArrayList<>();
+                plan.forEachDown(EsRelation.class, relation -> {
+                    for (Attribute attribute : relation.output()) {
+                        if (attribute instanceof FieldAttribute fa && fa.field() instanceof UnionTypeEsField union) {
+                            unionFields.add(union);
+                        }
+                    }
+                });
+                assertThat(unionFields, hasSize(1));
+                Collection<Expression> conversions = unionFields.get(0).getConversionExpressions();
+                assertThat(conversions, hasSize(2));
+                for (Expression conversion : conversions) {
+                    assertThat(conversion, instanceOf(function.getValue()));
+                    assertThat(conversion.children(), hasSize(2));
+                    // The only attribute is the loaded field, the base is a constant that can be evaluated while loading.
+                    assertThat(conversion.references(), hasSize(1));
+                    assertTrue(conversion.children().get(1).foldable());
+                    // The conversion is serialized with the field, so there can't be surrogates left in the base
+                    conversion.children()
+                        .get(1)
+                        .forEachDown(Expression.class, e -> assertThat(e, not(instanceOf(OnlySurrogateExpression.class))));
+                }
+            }
+        }
+    }
+
+    /**
+     * A base is only for strings, so a field that is not only keyword and text across indices is a type conflict, like for any
+     * other conversion that doesn't support all of the types. Converting it to a string first works.
+     */
+    public void testConversionWithBaseOnUnionWithNonStringTypeFails() {
+        FieldCapabilitiesResponse caps = unionOfValueTypes("keyword", "long");
+        for (String function : List.of("TO_LONG", "TO_INTEGER")) {
+            analyzer().addIndex(mergedResolution("foo,bar", caps))
+                .error(
+                    "FROM foo, bar | EVAL x = " + function + "(value, 16)",
+                    containsString("Cannot use field [value] due to ambiguities being mapped as [2] incompatible types")
+                );
+            // Without a base the same union is fine, as longs can be converted.
+            analyzer().addIndex(mergedResolution("foo,bar", caps)).query("FROM foo, bar | EVAL x = " + function + "(value)");
+
+            LogicalPlan plan = analyzer().addIndex(mergedResolution("foo,bar", caps))
+                .query("FROM foo, bar | EVAL x = " + function + "(value::keyword, 16)");
+            List<Expression> conversions = new ArrayList<>();
+            plan.forEachExpressionDown(ToLongSurrogate.class, conversions::add);
+            plan.forEachExpressionDown(ToIntegerSurrogate.class, conversions::add);
+            assertThat(conversions, hasSize(1));
+            assertThat(conversions.get(0).children(), hasSize(2));
+            assertThat(conversions.get(0).children().get(1).sourceText(), equalTo("16"));
+        }
+    }
+
+    /**
+     * {@code TO_LONG(x)} and {@code TO_INTEGER(x)} on a union with a small numeric type, like {@code short}, resolve every type: the
+     * {@code short} is widened when converting. The conversions are serialized with the field, so none can be left as a surrogate.
+     */
+    public void testConversionOnUnionWithSmallNumericType() {
+        FieldCapabilitiesResponse caps = unionOfValueTypes("short", "long");
+        Map<String, Class<? extends Expression>> conversionClasses = Map.of("TO_LONG", ToLong.class, "TO_INTEGER", ToInteger.class);
+        for (Map.Entry<String, Class<? extends Expression>> function : conversionClasses.entrySet()) {
+            LogicalPlan plan = analyzer().addIndex(mergedResolution("foo,bar", caps))
+                .query("FROM foo, bar | EVAL x = " + function.getKey() + "(value)");
+
+            List<UnionTypeEsField> unionFields = new ArrayList<>();
+            plan.forEachDown(EsRelation.class, relation -> {
+                for (Attribute attribute : relation.output()) {
+                    if (attribute instanceof FieldAttribute fa && fa.field() instanceof UnionTypeEsField union) {
+                        unionFields.add(union);
+                    }
+                }
+            });
+            assertThat(unionFields, hasSize(1));
+            Collection<Expression> conversions = unionFields.get(0).getConversionExpressions();
+            assertThat(conversions, hasSize(2));
+            assertThat(conversions, everyItem(instanceOf(function.getValue())));
+            assertThat(conversions, everyItem(not(instanceOf(OnlySurrogateExpression.class))));
+        }
+    }
+
+    /**
+     * The conversions of a union run while loading the field, where other fields aren't available, so the base has to be a constant.
+     */
+    public void testConversionWithNonConstantBaseOnUnionFails() {
+        FieldCapabilitiesResponse caps = unionOfValueTypes("keyword", "text");
+        for (String function : List.of("TO_LONG", "TO_INTEGER")) {
+            for (String base : List.of("base", "base + 1", "COUNT(*)")) {
+                String query = "FROM foo, bar | EVAL x = " + function + "(value, " + base + ")";
+                analyzer().addIndex(mergedResolution("foo,bar", caps))
+                    .error(
+                        query,
+                        containsString(
+                            "["
+                                + function
+                                + "(value, "
+                                + base
+                                + ")] can't convert a field with multiple types if its other arguments are not constants"
+                        )
+                    );
+            }
+        }
+    }
+
+    /**
+     * An invalid base is reported as for a field of a single type, instead of failing while building the per-type conversions.
+     */
+    public void testConversionWithInvalidBaseOnUnionFails() {
+        FieldCapabilitiesResponse caps = unionOfValueTypes("keyword", "text");
+        for (String function : List.of("TO_LONG", "TO_INTEGER")) {
+            analyzer().addIndex(mergedResolution("foo,bar", caps))
+                .error(
+                    "FROM foo, bar | EVAL x = " + function + "(value, 1.5)",
+                    containsString("second argument of [" + function + "(value, 1.5)] must be [integer], found value [1.5] type [double]")
+                );
+        }
+    }
+
     public void testValidFuse() {
         LogicalPlan plan = basic().query("""
              from test metadata _id, _index, _score
@@ -4037,7 +4580,7 @@ public class AnalyzerTests extends AnalyzerTestCase {
         assertThat(aggregate.groupings().size(), equalTo(2));
 
         FuseScoreEval scoreEval = as(aggregate.child(), FuseScoreEval.class);
-        assertThat(scoreEval.score(), instanceOf(ReferenceAttribute.class));
+        assertThat(scoreEval.score(), instanceOf(MetadataAttribute.class));
         assertThat(scoreEval.score().name(), equalTo("_score"));
         assertThat(scoreEval.discriminator(), instanceOf(ReferenceAttribute.class));
         assertThat(scoreEval.discriminator().name(), equalTo("_fork"));
@@ -4102,7 +4645,7 @@ public class AnalyzerTests extends AnalyzerTestCase {
 
     private LogicalPlan analyzeWithEmptyFieldCapsResponse(String query) throws IOException {
         List<FieldCapabilitiesIndexResponse> idxResponses = List.of(
-            new FieldCapabilitiesIndexResponse("idx", "idx", Map.of(), true, IndexMode.STANDARD, 0, 0, 0, 0)
+            new FieldCapabilitiesIndexResponse("idx", "idx", Map.of(), true, IndexMode.STANDARD, 0, 0, 0, 0, null)
         );
         IndexResolution resolution = mergedResolution("test*", new FieldCapabilitiesResponse(idxResponses, List.of()));
         return analyzer().addIndex(resolution).query(query);
@@ -4791,6 +5334,80 @@ public class AnalyzerTests extends AnalyzerTestCase {
             FROM books METADATA _score
             | RERANK rerank_score = 42 ON title WITH { "inference_id" : "reranking-inference-id" }
             """, containsString("query must be a valid string in RERANK, found [42]"));
+    }
+
+    public void testResolveDecision() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        LogicalPlan plan = decisionBooks().query("""
+            FROM books
+            | DECISION fiction = PREDICATE("Is this fiction?"), era = CHOICE("Which era?", ["old", "new"])
+              ON title, year WITH { "inference_id" : "decision-inference-id", "confidence": true }
+            """);
+
+        Decision decision = as(as(plan, Limit.class).child(), Decision.class);
+        assertThat(decision.inferenceId(), equalTo(string("decision-inference-id")));
+        assertThat(decision.inputFields().stream().map(f -> f.child().dataType()).toList(), contains(DataType.TEXT, DataType.KEYWORD));
+        List<String> output = Expressions.names(decision.output());
+        assertThat(output.subList(output.size() - 3, output.size()), contains("fiction", "era", "era_confidence"));
+    }
+
+    public void testResolveDecisionNonStringInputsAreConvertedToString() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        for (String inputs : List.of("year", "title, year")) {
+            LogicalPlan plan = decisionBooks().query(
+                "FROM books | DECISION recent = PREDICATE(\"Is this recent?\") ON "
+                    + inputs
+                    + " WITH { \"inference_id\" : \"decision-inference-id\" }"
+            );
+
+            Decision decision = as(as(plan, Limit.class).child(), Decision.class);
+            as(decision.inputFields().getLast().child(), ToString.class);
+        }
+    }
+
+    public void testResolveDecisionInvalidTaskType() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        decisionBooks().error(
+            """
+                FROM books
+                | DECISION p = PREDICATE("P?") ON title WITH { "inference_id" : "completion-inference-id" }
+                """,
+            containsString("cannot use inference endpoint [completion-inference-id] with task type [completion] within a Decision command.")
+        );
+    }
+
+    public void testDecisionConfidenceColumnNameClash() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        String with = " WITH { \"inference_id\" : \"decision-inference-id\", \"confidence\" : true }";
+        decisionBooks().error(
+            "FROM books | DECISION era = CHOICE(\"Era?\", [\"old\", \"new\"]), era_confidence = PREDICATE(\"Sure?\") ON title" + with,
+            containsString("DECISION confidence column [era_confidence] has the same name as question [era_confidence]")
+        );
+        decisionBooks().error(
+            "FROM books | EVAL era_confidence = 1 | DECISION era = SCORE(\"Era?\", [\"old\", \"new\"]) ON title" + with,
+            containsString("DECISION confidence column [era_confidence] has the same name as an existing column; rename that column")
+        );
+        // Without the option there is no confidence column, so nothing clashes
+        decisionBooks().query("""
+            FROM books
+            | EVAL era_confidence = 1
+            | DECISION era = CHOICE("Era?", ["old", "new"]) ON title WITH { "inference_id" : "decision-inference-id" }
+            """);
+    }
+
+    /**
+     * A single input that only resolves after implicit casting is not converted to a string, so it is rejected.
+     */
+    public void testDecisionSingleInputMustBeString() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        decisionBooks().error("""
+            FROM books
+            | DECISION p = PREDICATE("P?") ON d = "2024-01-01" + 1 day WITH { "inference_id" : "decision-inference-id" }
+            """, containsString("DECISION input [d] must be a string, found [datetime]; use TO_STRING"));
+    }
+
+    private TestAnalyzer decisionBooks() {
+        return books().minimumTransportVersion(minimumVersionAtLeast(Decision.ESQL_DECISION_COMMAND));
     }
 
     public void testResolveCompletionInferenceId() {
@@ -6243,6 +6860,19 @@ public class AnalyzerTests extends AnalyzerTestCase {
             );
     }
 
+    // With two groupings of the same name the last wins, so the aggregates refer to it and not to the first (#165753).
+    public void testGroupingTwiceByTheSameNameResolvesToTheLast() {
+        var plan = defaultMapping().query("from test | stats y = count(x) by x = emp_no, x = languages");
+        Aggregate aggregate = plan.collect(Aggregate.class).getFirst();
+        NameId last = as(aggregate.groupings().get(1), Alias.class).id();
+        // Only the references inside y: STATS adds an output reference for each grouping, which would satisfy a check over all of them.
+        Alias y = as(aggregate.aggregates().stream().filter(a -> a.name().equals("y")).findFirst().orElseThrow(), Alias.class);
+        List<NameId> referenced = new ArrayList<>();
+        y.child().forEachDown(ReferenceAttribute.class, reference -> referenced.add(reference.id()));
+        assertThat(referenced.isEmpty(), is(false));
+        assertThat(referenced, everyItem(equalTo(last)));
+    }
+
     public void testGroupingOverridesInStats() {
         defaultMapping().error("""
             from test
@@ -6256,6 +6886,68 @@ public class AnalyzerTests extends AnalyzerTestCase {
             from test
             | inline stats MIN(salary) BY x = languages, x = x + 1
             """, containsString("Found 1 problem\n" + "line 2:50: Unknown column [x]"));
+    }
+
+    /**
+     * An {@code INLINE STATS} has each grouping with a name of its own a second time, in its aggregates. That copy is the grouping,
+     * so a name in it is a column of the input, also when the grouping has that name, and whatever the type of the grouping.
+     */
+    public void testInlineStatsGroupingWithTheNameOfAColumnItReads() {
+        for (String grouping : List.of(
+            "emp_no = emp_no + 1",
+            "first_name = LENGTH(first_name)",
+            "salary = emp_no > salary",
+            "first_name = CONCAT(first_name, last_name), last_name = CONCAT(last_name, first_name)",
+            "emp_no = emp_no + 1, emp_no = emp_no + 2"
+        )) {
+            String query = "FROM test | INLINE STATS c = COUNT(*), m = MAX(languages) BY " + grouping + " | SORT languages | KEEP c";
+            LogicalPlan plan = defaultMapping().query(query);
+            Aggregate aggregate = as(plan.collect(InlineStats.class).getFirst().child(), Aggregate.class);
+            List<? extends NamedExpression> copies = aggregate.aggregates().subList(2, aggregate.aggregates().size());
+            assertThat(query, copies, equalTo(aggregate.groupings()));
+            for (Expression g : aggregate.groupings()) {
+                for (Attribute read : g.references()) {
+                    assertThat(query, read, instanceOf(FieldAttribute.class));
+                }
+            }
+        }
+    }
+
+    /**
+     * The same in a branch: of a FORK, in a subquery and in the body of a view. Their outputs are aligned by name and type, which
+     * needs the grouping, and its copy in the aggregates, to be resolved.
+     */
+    public void testInlineStatsGroupingWithTheNameOfAColumnItReadsInBranches() {
+        String inlineStats = "INLINE STATS c = COUNT(*) BY first_name = LENGTH(first_name)";
+        for (String query : List.of(
+            "FROM test | FORK (WHERE emp_no > 10020 | " + inlineStats + ") (WHERE emp_no <= 10003 | " + inlineStats + ")",
+            "FROM test, (FROM test | " + inlineStats + " | RENAME first_name AS len) | KEEP emp_no, first_name, len, c",
+            "FROM v | SORT emp_no | KEEP emp_no, first_name, c"
+        )) {
+            LogicalPlan plan = defaultMapping().addView("v", "FROM test | " + inlineStats).query(query);
+            List<InlineStats> found = plan.collect(InlineStats.class);
+            assertThat(query, found.isEmpty(), is(false));
+            for (InlineStats inline : found) {
+                Aggregate aggregate = as(inline.child(), Aggregate.class);
+                assertThat(query, aggregate.aggregates().getLast(), equalTo(aggregate.groupings().getFirst()));
+                assertThat(query, aggregate.output().getLast().dataType(), equalTo(DataType.INTEGER));
+            }
+        }
+    }
+
+    /**
+     * A FORK branch whose grouping has another type than the column of its name, which the other branch outputs, fails for
+     * INLINE STATS like it does for STATS.
+     */
+    public void testForkBranchWithGroupingOfAnotherTypeThanTheColumnOfItsName() {
+        for (String command : List.of("STATS", "INLINE STATS")) {
+            defaultMapping().error(
+                "FROM test | FORK (WHERE emp_no > 10020 | "
+                    + command
+                    + " c = COUNT(*) BY first_name = LENGTH(first_name)) (WHERE emp_no <= 10003)",
+                containsString("Column [first_name] has conflicting data types in FORK branches: [KEYWORD] and [INTEGER]")
+            );
+        }
     }
 
     public void testInlineStatsStats() {
@@ -7370,7 +8062,6 @@ public class AnalyzerTests extends AnalyzerTestCase {
         assertThat(join.right().outputSet(), not(hasItem(key)));
         assertThat(fieldNames(plan.output()), not(hasItem(ResolveHighlightIndexKey.INDEX_KEY_NAME)));
 
-        assumeTrue("requires subquery in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         plan = booksWithConflictingTitleAnalyzer().query("FROM (FROM books* | WHERE MATCH(title, \"ring\")) | HIGHLIGHT \"ring\" ON title");
         assertNotNull(soleHighlight(plan).indexKey());
         assertThat(fieldNames(plan.output()), not(hasItem(ResolveHighlightIndexKey.INDEX_KEY_NAME)));

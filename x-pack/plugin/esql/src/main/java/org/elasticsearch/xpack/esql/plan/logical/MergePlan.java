@@ -14,7 +14,17 @@ import org.elasticsearch.xpack.esql.analysis.InSubqueryResolver;
 import org.elasticsearch.xpack.esql.capabilities.PostAnalysisPlanVerificationAware;
 import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.common.Failures;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
+import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Expressions;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
@@ -22,6 +32,7 @@ import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -29,10 +40,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.function.Predicate;
+import java.util.stream.IntStream;
 
 import static org.elasticsearch.xpack.esql.analysis.Analyzer.NO_FIELDS;
 import static org.elasticsearch.xpack.esql.core.expression.Expressions.keepExistingUnsupportedAttributes;
-import static org.elasticsearch.xpack.esql.core.expression.Expressions.toReferenceAttributesPreservingIds;
 
 /**
  * N-ary logical plan whose children are independently planned branches and whose output is the
@@ -198,13 +209,206 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
      * their columns, in their order.
      */
     protected List<Attribute> refreshedOutput() {
-        List<Attribute> converted = toReferenceAttributesPreservingIds(mergeColumns(children(), output()), this.output());
+        List<Attribute> merged = mergeColumns(children(), output());
+        List<Attribute> converted = toReferenceAttributesPreservingIds(children(), merged, output());
         // LOAD_ALL stamps _unmapped_fields; preserve type-conflict UnsupportedAttributes that union-type resolution Eval-null'd in
         // children.
         if (unmappedFieldsAttributeFromChildren() != null) {
             converted = keepExistingUnsupportedAttributes(converted, this.output());
         }
         return withUnmappedFieldsAttributeFromChildren(converted);
+    }
+
+    /**
+     * Similar to {@link Expressions#toReferenceAttributesPreservingIds}, except {@code _score} column is converted to
+     * a {@code MetadataAttribute} based on the {@code branches} that produced it.
+
+     * @param branches the branches as they will be after this output is installed, which may differ from {@link #children()}
+     *                 while the analyzer is still aligning them
+     * @param mergedColumns the merged columns to convert into output attributes
+     * @param existingOutput the MergePlan's output before the branches changed, whose ids to preserve
+     */
+    public static List<Attribute> toReferenceAttributesPreservingIds(
+        List<LogicalPlan> branches,
+        List<? extends NamedExpression> mergedColumns,
+        List<Attribute> existingOutput
+    ) {
+        // Several branches may hold different nested fields under one name
+        boolean keepNestedFields = branches.size() == 1;
+        return withScoreAttributeFromChildren(
+            branches,
+            Expressions.toReferenceAttributesPreservingIds(mergedColumns, existingOutput, keepNestedFields)
+        );
+    }
+
+    /**
+     * Re-classes the merged {@code _score} column of {@code converted} according to what the {@code branches} put in it.
+     * <p>
+     * The class is decided from all branches, not just the first one {@link #outputUnion} keeps for the name,
+     * because the column's provenance differs per branch:
+     * <ul>
+     *   <li>a branch that asked for {@code METADATA _score} contributes the live score;</li>
+     *   <li>a branch whose {@code _score} holds nothing but nulls has no say: branch alignment filled the column in because
+     *   a sibling has it, or the user wrote {@code EVAL _score = null}, and either way its rows stay {@code null} through
+     *   later scoring (see {@code ScoreOperator});</li>
+     *   <li>any other branch computed its own {@code _score}, which later scoring must not add to.</li>
+     * </ul>
+     * The merged column is a {@link MetadataAttribute} when at least one branch contributes the live score and none computed
+     * its own, and a reference otherwise. The id is preserved either way, so the alignment projections in the branches and
+     * the plans above the merge keep resolving against it.
+     *
+     * @param branches the branches of the MergePlan
+     * @param converted the merged columns, with the {@code _score} column as a reference attribute
+     */
+    public static List<Attribute> withScoreAttributeFromChildren(List<LogicalPlan> branches, List<Attribute> converted) {
+        int index = IntStream.range(0, converted.size())
+            .filter(i -> converted.get(i).name().equals(MetadataAttribute.SCORE))
+            .findFirst()
+            .orElse(-1);
+        if (index < 0) {
+            return converted;
+        }
+
+        boolean live = false;
+        boolean userDefined = false;
+        for (LogicalPlan branch : branches) {
+            switch (branchScore(branch)) {
+                case USER_DEFINED -> userDefined = true;
+                case LIVE -> live = true;
+                case EMPTY -> {
+                }
+            }
+        }
+        Attribute merged = converted.get(index);
+        boolean asMetadata = live && userDefined == false;
+        if (asMetadata == MetadataAttribute.isScoreAttribute(merged)) {
+            return converted;
+        }
+        Attribute replacement = asMetadata
+            ? new MetadataAttribute(
+                merged.source(),
+                MetadataAttribute.SCORE,
+                merged.dataType(),
+                merged.nullable(),
+                merged.id(),
+                merged.synthetic(),
+                false
+            )
+            : new ReferenceAttribute(
+                merged.source(),
+                null,
+                MetadataAttribute.SCORE,
+                merged.dataType(),
+                merged.nullable(),
+                merged.id(),
+                merged.synthetic()
+            );
+        List<Attribute> result = new ArrayList<>(converted);
+        result.set(index, replacement);
+        return result;
+    }
+
+    /** What a branch puts in its {@code _score} column, see {@link #withScoreAttributeFromChildren}. */
+    private enum BranchScore {
+        LIVE,
+        EMPTY,
+        USER_DEFINED
+    }
+
+    private static BranchScore branchScore(LogicalPlan branch) {
+        for (Attribute attr : branch.output()) {
+            if (attr.name().equals(MetadataAttribute.SCORE)) {
+                if (MetadataAttribute.isScoreAttribute(attr)) {
+                    return BranchScore.LIVE;
+                }
+                return producesOnlyNull(branch).test(attr) ? BranchScore.EMPTY : BranchScore.USER_DEFINED;
+            }
+        }
+        // this branch does not define a _score column.
+        return BranchScore.EMPTY;
+    }
+
+    /**
+     * Whether a column of {@code branch}'s output holds nothing but nulls. A column written as an explicit
+     * {@code EVAL x = null} is indistinguishable from one inserted by Analyzer rules (such as {@code InjectOuterMetadataForSubqueries}),
+     * so both are treated alike.
+     * <p>
+     * Matched on the attribute's id rather than its name: a branch may assign the name more than once, and only the
+     * assignment this attribute came from decides what the branch outputs. Matching by name would let an assignment
+     * a later one shadows answer for the column. The assignment is looked for in {@link Eval}s and, since the optimizer
+     * folds an alignment {@link Eval} into the {@link Project} above it, in {@link Project}s as well.
+     * <p>
+     * Null-only values are followed through the branch, bottom-up: an alias of a null-only attribute is null-only too,
+     * which covers {@code RENAME} and {@code EVAL x = y}, and a nested {@link MergePlan}'s output column is null-only
+     * when that column is null-only in every one of its branches. A nested union whose branches all null-fill a column
+     * outputs it as a fresh attribute that no alias defines, so without the latter it would look like a computed value.
+     * A {@link FillNull} clears the mark from a column it fills, which carries a non-null value from there on even though the
+     * command keeps the column's id until the optimizer expands it.
+     * <p>
+     * Walks {@code branch} once, so build one predicate per branch and test every column of a wide branch against it.
+     */
+    public static Predicate<Attribute> producesOnlyNull(LogicalPlan branch) {
+        Set<NameId> onlyNull = new HashSet<>();
+        branch.forEachUp(plan -> {
+            switch (plan) {
+                case Eval eval -> eval.fields().forEach(alias -> markIfOnlyNull(alias, onlyNull));
+                case Project project -> project.projections().forEach(ne -> {
+                    if (ne instanceof Alias alias) {
+                        markIfOnlyNull(alias, onlyNull);
+                    }
+                });
+                case MergePlan merge -> {
+                    if (merge.children().isEmpty() == false) {
+                        // A name is null-only if no branch outputs it as a non-null column. A branch that lacks the name
+                        // entirely contributes nulls, so it neither adds to nor removes from the result.
+                        Set<String> nullsFromMerge = new HashSet<>();
+                        Set<String> nonNullNames = new HashSet<>();
+                        for (LogicalPlan child : merge.children()) {
+                            for (Attribute childAttr : child.output()) {
+                                if (onlyNull.contains(childAttr.id())) {
+                                    nullsFromMerge.add(childAttr.name());
+                                } else {
+                                    nonNullNames.add(childAttr.name());
+                                }
+                            }
+                        }
+                        nullsFromMerge.removeAll(nonNullNames);
+                        for (Attribute out : merge.output()) {
+                            if (nullsFromMerge.contains(out.name())) {
+                                onlyNull.add(out.id());
+                            }
+                        }
+                    }
+                }
+                case FillNull fillNull -> fillNull.child().output().forEach(attr -> {
+                    // FILLNULL replaces the nulls of a column with a non-null value, so a column it fills is no longer null-only.
+                    // The command keeps the column's id until the optimizer expands it, so the id marked below is the one to clear.
+                    if (fillNull.fills(attr)) {
+                        onlyNull.remove(attr.id());
+                    }
+                });
+                default -> {
+                }
+            }
+        });
+        return attr -> onlyNull.contains(attr.id());
+    }
+
+    private static void markIfOnlyNull(Alias alias, Set<NameId> onlyNull) {
+        if (isGuaranteedNull(alias.child(), onlyNull)) {
+            onlyNull.add(alias.id());
+        }
+    }
+
+    /**
+     * {@link Expressions#isGuaranteedNull}, also accepting an attribute already known to be null-only and looking through
+     * functions that are null whenever an argument is null.
+     */
+    private static boolean isGuaranteedNull(Expression e, Set<NameId> onlyNull) {
+        if (Expressions.isGuaranteedNull(e) || (e instanceof Attribute attr && onlyNull.contains(attr.id()))) {
+            return true;
+        }
+        return e instanceof AnyNullIsNull && e.children().stream().anyMatch(child -> isGuaranteedNull(child, onlyNull));
     }
 
     private List<Attribute> withUnmappedFieldsAttributeFromChildren(List<Attribute> converted) {
@@ -253,16 +457,26 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
     public static List<Attribute> outputUnion(List<LogicalPlan> subplans) {
         List<Attribute> output = new ArrayList<>();
         Set<String> names = new HashSet<>();
+        Set<String> nestedAsUnsupported = nestedMergedAsUnsupported(subplans);
+        Map<String, Attribute> typeConflicts = firstTypeConflicts(subplans, nestedAsUnsupported);
         // these are attribute names we know should have an UNSUPPORTED data type in the merge output
-        Set<String> unsupportedAttributesNames = outputUnsupportedAttributeNames(subplans);
+        Set<String> unsupportedAttributesNames = outputUnsupportedAttributeNames(subplans, nestedAsUnsupported);
+        Set<String> notAlwaysNullNames = namesNotAlwaysNullInSomeBranch(subplans);
 
         for (var subPlan : subplans) {
             for (var attr : subPlan.output()) {
+                DataType type = mergeType(attr, nestedAsUnsupported);
                 // When we have multiple attributes with the same name, the ones that have a supported data type take priority.
                 // We only add an attribute with an unsupported data type if we know that in the output of the rest of the branches
                 // there exists no attribute with the same name and with a supported data type.
-                if (attr.dataType() == DataType.UNSUPPORTED && unsupportedAttributesNames.contains(attr.name()) == false) {
+                if (type == DataType.UNSUPPORTED && unsupportedAttributesNames.contains(attr.name()) == false) {
                     continue;
+                }
+                // A merged nested column is one a query can read, whichever branch's column stands for it, unless a branch's
+                // column has types that conflict across indices: that one stands for it, so that reading it still asks for a cast
+                if (type == DataType.UNSUPPORTED && nestedAsUnsupported.contains(attr.name())) {
+                    Attribute conflict = typeConflicts.get(attr.name());
+                    attr = conflict != null ? conflict : readableUnsupported(attr);
                 }
 
                 // Keep union-type cast synthetics ($$field$converted_to$type): a conversion above the merge still references them. Drop
@@ -271,11 +485,31 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
                     && attr != NO_FIELDS.getFirst()
                     && InSubqueryResolver.isInSubquerySynthetic(attr) == false) {
                     names.add(attr.name());
+                    // The first branch's column stands for all of them, so it is always null only if every branch's column is.
+                    if (attr instanceof UnsupportedAttribute ua && ua.isAlwaysNull() && notAlwaysNullNames.contains(ua.name())) {
+                        attr = ua.withAlwaysNull(false);
+                    }
                     output.add(attr);
                 }
             }
         }
         return output;
+    }
+
+    /**
+     * The names of the columns that some branch outputs as anything but an {@link UnsupportedAttribute#isAlwaysNull() always null}
+     * unsupported column. A branch without the column supplies {@code null}, so it does not add the name.
+     */
+    private static Set<String> namesNotAlwaysNullInSomeBranch(List<LogicalPlan> subplans) {
+        Set<String> names = new HashSet<>();
+        for (LogicalPlan subplan : subplans) {
+            for (Attribute attr : subplan.output()) {
+                if ((attr instanceof UnsupportedAttribute ua && ua.isAlwaysNull()) == false) {
+                    names.add(attr.name());
+                }
+            }
+        }
+        return names;
     }
 
     /**
@@ -285,25 +519,73 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
      * data type conflict, and so this attribute name will not be returned by this function.
      * Data type conflicts are later on checked in {@code postAnalysisPlanVerification}.
      */
-    public static Set<String> outputUnsupportedAttributeNames(List<LogicalPlan> subplans) {
+    private static Set<String> outputUnsupportedAttributeNames(List<LogicalPlan> subplans, Set<String> nestedAsUnsupported) {
         Set<String> unsupportedAttributes = new HashSet<>();
-        Set<String> names = new HashSet<>();
+        Set<String> conflicting = new HashSet<>();
 
         for (var subPlan : subplans) {
             for (var attr : subPlan.output()) {
-                var attrName = attr.name();
-                if (unsupportedAttributes.contains(attrName) == false
-                    && attr.dataType() == DataType.UNSUPPORTED
-                    && names.contains(attrName) == false) {
-                    unsupportedAttributes.add(attrName);
-                } else if (unsupportedAttributes.contains(attrName) && attr.dataType() != DataType.UNSUPPORTED) {
-                    unsupportedAttributes.remove(attrName);
+                if (mergeType(attr, nestedAsUnsupported) == DataType.UNSUPPORTED) {
+                    unsupportedAttributes.add(attr.name());
+                } else {
+                    conflicting.add(attr.name());
                 }
-                names.add(attrName);
             }
         }
 
+        unsupportedAttributes.removeAll(conflicting);
         return unsupportedAttributes;
+    }
+
+    /**
+     * The names of the columns whose nested columns merge as unsupported, see {@link MergeBranchAlignment#nestedMergesAsUnsupported}.
+     */
+    private static Set<String> nestedMergedAsUnsupported(List<LogicalPlan> subplans) {
+        Map<String, List<Attribute>> columns = new HashMap<>();
+        for (LogicalPlan subplan : subplans) {
+            for (Attribute attr : subplan.output()) {
+                columns.computeIfAbsent(attr.name(), name -> new ArrayList<>()).add(attr);
+            }
+        }
+        Set<String> names = new HashSet<>();
+        columns.forEach((name, attrs) -> {
+            if (MergeBranchAlignment.nestedMergesAsUnsupported(attrs)) {
+                names.add(name);
+            }
+        });
+        return names;
+    }
+
+    /** The first branch column of each of {@code names} whose types conflict across indices. */
+    private static Map<String, Attribute> firstTypeConflicts(List<LogicalPlan> subplans, Set<String> names) {
+        Map<String, Attribute> conflicts = new HashMap<>();
+        for (LogicalPlan subplan : subplans) {
+            for (Attribute attr : subplan.output()) {
+                if (names.contains(attr.name()) && attr instanceof FieldAttribute fa && fa.hasTypeConflicts()) {
+                    conflicts.putIfAbsent(attr.name(), attr);
+                }
+            }
+        }
+        return conflicts;
+    }
+
+    private static Attribute readableUnsupported(Attribute attr) {
+        if (attr.getClass() == ReferenceAttribute.class && attr.dataType() == DataType.UNSUPPORTED) {
+            return attr;
+        }
+        return new ReferenceAttribute(
+            attr.source(),
+            attr.qualifier(),
+            attr.name(),
+            DataType.UNSUPPORTED,
+            attr.nullable(),
+            attr.id(),
+            attr.synthetic()
+        );
+    }
+
+    private static DataType mergeType(Attribute attr, Set<String> nestedAsUnsupported) {
+        return nestedAsUnsupported.contains(attr.name()) && attr.dataType() == DataType.NESTED ? DataType.UNSUPPORTED : attr.dataType();
     }
 
     @Override

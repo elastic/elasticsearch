@@ -114,7 +114,7 @@ You can also work with views directly in {{kib}}:
 
 Views share a namespace with indices, aliases, and data streams. You can't create a view with the same name as an existing index, alias, or data stream, and you can't create any of these with the name of an existing view. {{es}} rejects the request with an error that names the conflicting resource. This keeps `FROM name` resolution unambiguous.
 
-{applies_to}`stack: preview 9.6+, experimental =9.5` The same rule applies to [datasets](/reference/query-languages/esql/esql-data-federation-datasets.md), which [{{esql}} Data Federation](/reference/query-languages/esql/esql-data-federation.md) uses to query external data.
+{applies_to}`stack: preview 9.6+, experimental =9.5` {applies_to}`serverless: preview` The same rule applies to [datasets](/reference/query-languages/esql/esql-data-federation-datasets.md), which [{{esql}} Data Federation](/reference/query-languages/esql/esql-data-federation.md) uses to query external data.
 
 ## Query a view
 
@@ -145,7 +145,7 @@ FROM my-view-*
 You can also send it in the `_query` request body as `"settings": {"wildcards_match_views": true}`. A value set in the query overrides the request body, but neither value enters a referenced view. Refer to [Settings across view boundaries](#settings-across-view-boundaries) for the limits and warnings.
 
 {applies_to}`stack: ga 9.6+` As an alternative, set the cluster-wide default
-with `esql.query.settings.wildcards_match_views` in `elasticsearch.yml` or
+with [`esql.query.settings.wildcards_match_views`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-settings-wildcards-match-views) in `elasticsearch.yml` or
 through the cluster settings API. The cluster default applies both outside and
 inside views.
 
@@ -305,9 +305,9 @@ When multiple views are referenced within the same index pattern, each view exec
 ::::{applies-switch}
 
 :::{applies-item} { "stack": "ga 9.6+", "serverless": "ga" }
-[Query compaction](#query-compaction) flattens nested view branches into one merge only when the result has at most 20 branches by default (`esql.query.max_branch_count`). If flattening would exceed that cap, {{esql}} keeps the nested plan instead of failing the query. The same setting also caps the total number of leaf branches in the query.
+[Query compaction](#query-compaction) flattens nested view branches into one merge only when the result is within the maximum branch count. For the default limit, refer to the [`esql.query.max_branch_count`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-max-branch-count) setting. If flattening would exceed that cap, {{esql}} keeps the nested plan instead of failing the query. The same setting also caps the total number of leaf branches in the query.
 
-A query and the views and subqueries it references are limited to 500 commands in total (`esql.query.max_command_count`). The limit applies both to the query as written and to the expanded plan after every view and subquery body is inlined, so deeply nested or heavily repeated view references fail instead of consuming unbounded memory.
+A query and the views and subqueries it references have a maximum number of commands in total. For the default limit, refer to the [`esql.query.max_command_count`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-max-command-count) setting. The limit applies both to the query as written and to the expanded plan after every view and subquery body is inlined, so deeply nested or heavily repeated view references fail instead of consuming unbounded memory.
 :::
 
 :::{applies-item} stack: preview 9.4-9.5
@@ -349,8 +349,7 @@ branch set.
 
 ::::{applies-switch}
 :::{applies-item} { "stack": "ga 9.6+", "serverless": "ga" }
-Compaction produces a single-level plan when the flattened width is within
-`esql.query.max_branch_count` (20 by default). If flattening would exceed the
+Compaction produces a single-level plan when the flattened width is within the limit specified in the [`esql.query.max_branch_count`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-max-branch-count) setting. If flattening would exceed the
 limit, {{esql}} keeps the nested plan.
 :::
 :::{applies-item} stack: preview 9.4-9.5

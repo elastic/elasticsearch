@@ -14,6 +14,7 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.sourcebatch.ArrayReader;
 import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.sourcebatch.SourceRow;
+import org.elasticsearch.sourcebatch.SourceRowCursor;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -28,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
 
+import static org.elasticsearch.sourcebatch.SliceTestUtils.slice;
 import static org.hamcrest.Matchers.equalTo;
 
 /**
@@ -41,8 +43,7 @@ public class EscfBatchRowSizesTests extends ESTestCase {
     private static final String[] STRINGS = { "", "plain", "héllo wörld", "✓ 日本語 🚀", "a somewhat longer ascii string value" };
 
     /** The sizing formula of the former {@code EscfRow#sizeInBytes()}, applied through the unchanged {@link SourceRow} getters. */
-    private static int oracleRowSize(EscfBatch batch, int doc) {
-        final SourceRow row = batch.row(doc);
+    private static int oracleRowSize(EscfBatch batch, SourceRow row) {
         int size = 0;
         for (int col = 0; col < batch.columnCount(); col++) {
             size += oracleCellSize(batch, row, col);
@@ -63,6 +64,9 @@ public class EscfBatchRowSizesTests extends ESTestCase {
                 ? oracleArraySize(row.getArrayValue(col))
                 : row.getBinaryValue(col).length;
         }
+        if (type == SourceValueType.DOUBLE_TEXT) {
+            return Long.BYTES; // a double with its stored spelling sizes as the double
+        }
         return Math.max(SourceValueType.elemDataSize(type), 0);
     }
 
@@ -70,7 +74,13 @@ public class EscfBatchRowSizesTests extends ESTestCase {
         int size = 0;
         while (array.next()) {
             byte type = array.type();
-            size += type == SourceValueType.STRING ? array.textValue().bytes().length() : Math.max(SourceValueType.elemDataSize(type), 0);
+            if (type == SourceValueType.STRING) {
+                size += array.textValue().bytes().length();
+            } else if (type == SourceValueType.DOUBLE_TEXT) {
+                size += Long.BYTES;
+            } else {
+                size += Math.max(SourceValueType.elemDataSize(type), 0);
+            }
         }
         return size;
     }
@@ -91,15 +101,19 @@ public class EscfBatchRowSizesTests extends ESTestCase {
         assertKnownSize("{}", 0);
         assertKnownSize("{\"a\":[1,2,3]}", 24);
         assertKnownSize("{\"a\":[1.5,2.5]}", 16);
+        // Every element spelled: still a fixed array, so a columnar DOUBLE child that sizes 8 per element.
+        assertKnownSize("{\"a\":[1.50,2.50]}", 16);
+        // A spelled element next to a plain one is still a fixed array of doubles; the spelling lives in the child's sidecar.
+        assertKnownSize("{\"a\":[1.50,2.5]}", 16);
         assertKnownSize("{\"a\":[\"a\",\"\",\"日本\"]}", 7);
         assertKnownSize("{\"o\":{\"k\":7,\"s\":\"ab\",\"i\":{\"z\":2.5}}}", 8 + 2 + 8);
     }
 
     private static void assertKnownSize(String json, int expected) throws IOException {
         try (EscfBatch batch = EscfEncoder.encode(List.of(new BytesArray(json)), XContentType.JSON)) {
-            assertThat(json, oracleRowSize(batch, 0), equalTo(expected));
+            assertThat(json, oracleRowSize(batch, batch.rowCursor().advanceTo(0)), equalTo(expected));
             assertThat(json, batch.rowSizesInBytes(), equalTo(new int[] { expected }));
-            assertThat(json, batch.row(0).sizeInBytes(), equalTo(expected));
+            assertThat(json, batch.rowCursor().advanceTo(0).sizeInBytes(), equalTo(expected));
         }
     }
 
@@ -115,7 +129,7 @@ public class EscfBatchRowSizesTests extends ESTestCase {
                 for (int s = 0; s < 5; s++) {
                     final int from = randomIntBetween(0, docCount);
                     final int to = randomIntBetween(from, docCount);
-                    final SourceBatch slice = batch.slice(from, to);
+                    final SourceBatch slice = slice(batch, from, to);
                     assertSizesMatchOracle((EscfBatch) slice, sources.subList(from, to));
                     assertThat(
                         "slice [" + from + ", " + to + ")",
@@ -132,11 +146,12 @@ public class EscfBatchRowSizesTests extends ESTestCase {
      * first two documents pin a string and a long, so the leaf {@code u} is a union whatever the random values are.
      */
     public void testUnionColumn() throws IOException {
-        final int docCount = randomIntBetween(2, 100);
+        final int docCount = randomIntBetween(3, 100);
         final List<BytesReference> sources = new ArrayList<>(docCount);
         sources.add(toJson(Map.of("u", randomFrom(STRINGS))));
         sources.add(toJson(Map.of("u", randomLong())));
-        for (int d = 2; d < docCount; d++) {
+        sources.add(new BytesArray("{\"u\":1.50}")); // a double with its stored spelling, in a union row
+        for (int d = 3; d < docCount; d++) {
             final Map<String, Object> doc = new LinkedHashMap<>();
             if (randomBoolean()) {
                 doc.put("u", randomUnionValue());
@@ -171,16 +186,17 @@ public class EscfBatchRowSizesTests extends ESTestCase {
             assertSizesMatchOracle(batch, sources);
             final int from = randomIntBetween(0, docCount / 2);
             final int to = randomIntBetween(from, docCount);
-            assertSizesMatchOracle((EscfBatch) batch.slice(from, to), sources.subList(from, to));
+            assertSizesMatchOracle((EscfBatch) slice(batch, from, to), sources.subList(from, to));
         }
     }
 
     private static void assertSizesMatchOracle(EscfBatch batch, List<BytesReference> sources) {
         final int[] sizes = batch.rowSizesInBytes();
         assertThat(sizes.length, equalTo(batch.docCount()));
+        final SourceRowCursor rows = batch.rowCursor();
         for (int d = 0; d < batch.docCount(); d++) {
             final String json = sources.get(d).utf8ToString();
-            final SourceRow row = batch.row(d);
+            final SourceRow row = rows.advanceTo(d);
             for (int col = 0; col < batch.columnCount(); col++) {
                 final EscfColumn column = batch.column(col);
                 assertThat(
@@ -189,7 +205,7 @@ public class EscfBatchRowSizesTests extends ESTestCase {
                     equalTo(oracleCellSize(batch, row, col))
                 );
             }
-            final int expected = oracleRowSize(batch, d);
+            final int expected = oracleRowSize(batch, row);
             assertThat(json, sizes[d], equalTo(expected));
             assertThat(json, row.sizeInBytes(), equalTo(expected));
         }

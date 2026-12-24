@@ -1,7 +1,7 @@
 {
   "ml.flush_job": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ml-flush-job",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-ml-flush-job",
       "description": "Force buffered data to be processed"
     },
     "stability": "stable",

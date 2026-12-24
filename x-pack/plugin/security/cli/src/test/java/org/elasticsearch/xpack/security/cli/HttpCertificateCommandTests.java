@@ -795,10 +795,13 @@ public class HttpCertificateCommandTests extends ESTestCase {
         assertThat(guessFileType(tmpBcfks, terminal), is(FileType.BCFKS));
 
         final Path tmpKeystore = testRoot.resolve("tmp.keystore");
-        writeDummyKeystore(tmpKeystore, "PKCS12");
-        assertThat(guessFileType(tmpKeystore, terminal), is(FileType.PKCS12));
-        writeDummyKeystore(tmpKeystore, "jks");
-        assertThat(guessFileType(tmpKeystore, terminal), is(FileType.JKS));
+        // empty and non-empty keystores differ in the DER length encoding of their header
+        for (boolean withCertificate : new boolean[] { false, true }) {
+            writeDummyKeystore(tmpKeystore, "PKCS12", withCertificate);
+            assertThat(guessFileType(tmpKeystore, terminal), is(FileType.PKCS12));
+            writeDummyKeystore(tmpKeystore, "jks", withCertificate);
+            assertThat(guessFileType(tmpKeystore, terminal), is(FileType.JKS));
+        }
     }
 
     public void testTextFileSubstitutions() throws Exception {
@@ -1056,11 +1059,11 @@ public class HttpCertificateCommandTests extends ESTestCase {
         return factory.apply(csrPem.getContent());
     }
 
-    private void writeDummyKeystore(Path path, String type) throws GeneralSecurityException, IOException {
+    private void writeDummyKeystore(Path path, String type, boolean withCertificate) throws GeneralSecurityException, IOException {
         Files.deleteIfExists(path);
         KeyStore ks = KeyStore.getInstance(type);
         ks.load(null);
-        if (randomBoolean()) {
+        if (withCertificate) {
             final X509Certificate cert = CertParsingUtils.readX509Certificate(getDataPath("ca.crt"));
             ks.setCertificateEntry(randomAlphaOfLength(4), cert);
         }

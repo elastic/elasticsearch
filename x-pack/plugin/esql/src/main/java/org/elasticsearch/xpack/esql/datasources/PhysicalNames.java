@@ -9,12 +9,16 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Single source of truth for the declared-schema logical&rarr;physical column rename ({@code path}).
@@ -42,6 +46,18 @@ public final class PhysicalNames {
         return renames.getOrDefault(logicalName, logicalName);
     }
 
+    /** Physicalize a set of logical column names, preserving iteration order. Returns the input if no renames. */
+    public static Set<String> translateColumnNames(Set<String> logicalNames, Map<String, String> renames) {
+        if (renames == null || renames.isEmpty() || logicalNames == null || logicalNames.isEmpty()) {
+            return logicalNames;
+        }
+        LinkedHashSet<String> out = new LinkedHashSet<>(logicalNames.size());
+        for (String name : logicalNames) {
+            out.add(translate(name, renames));
+        }
+        return Collections.unmodifiableSet(out);
+    }
+
     /** Physicalize a list of projected column names (order and cardinality preserved). Returns the input if no renames. */
     public static List<String> translateNames(List<String> logicalNames, Map<String, String> renames) {
         if (renames == null || renames.isEmpty() || logicalNames == null || logicalNames.isEmpty()) {
@@ -55,15 +71,15 @@ public final class PhysicalNames {
     }
 
     /**
-     * Physicalize a read schema, renaming each attribute to its physical name via {@link Attribute#withName(String)}
-     * (type and attribute kind preserved). Non-renamed attributes are returned as-is. Returns the input if no renames.
+     * Physicalize a read schema, renaming each attribute to its physical name (type, nullability and children preserved).
+     * Non-renamed attributes are returned as-is. Returns the input if no renames.
      */
-    public static List<Attribute> translateSchema(List<Attribute> logicalSchema, Map<String, String> renames) {
+    public static List<DatasetField> translateSchema(List<DatasetField> logicalSchema, Map<String, String> renames) {
         if (renames == null || renames.isEmpty() || logicalSchema == null || logicalSchema.isEmpty()) {
             return logicalSchema;
         }
-        List<Attribute> out = new ArrayList<>(logicalSchema.size());
-        for (Attribute attr : logicalSchema) {
+        List<DatasetField> out = new ArrayList<>(logicalSchema.size());
+        for (DatasetField attr : logicalSchema) {
             String physical = translate(attr.name(), renames);
             out.add(physical.equals(attr.name()) ? attr : attr.withName(physical));
         }

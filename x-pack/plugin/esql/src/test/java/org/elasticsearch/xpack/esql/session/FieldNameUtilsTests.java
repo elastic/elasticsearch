@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
+import org.elasticsearch.xpack.esql.parser.EsqlConfig;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.LinkedIndexPattern;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
@@ -40,6 +41,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.assumeHighlightImplicitQueryAndFieldsEnabled;
 import static org.elasticsearch.xpack.esql.session.FieldNameUtils.parentPrefixes;
@@ -47,6 +49,7 @@ import static org.elasticsearch.xpack.esql.session.IndexResolver.ALL_FIELDS;
 import static org.elasticsearch.xpack.esql.session.IndexResolver.INDEX_METADATA_FIELD;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 
 public class FieldNameUtilsTests extends ESTestCase {
@@ -86,6 +89,58 @@ public class FieldNameUtilsTests extends ESTestCase {
 
     public void testBasicEvalAndDrop() {
         assertFieldNames("from test | eval x = 1 | drop x", ALL_FIELDS);
+    }
+
+    public void testNestedPredicateAsksForItsFieldsAndTheParentFields() {
+        String query = "from test | where nested_any(items.price > 1) | keep id";
+        assertFieldNames(query, Set.of("id", "id.*", "items.price", "items.price.*", "items", "items.*", "_index"));
+        assertThat(nestedScope(query), is(true));
+    }
+
+    public void testNestedPredicateIsRecognizedInAnyCase() {
+        String query = "from test | where NESTED_ANY(items.price > 1) | keep id";
+        assertFieldNames(query, Set.of("id", "id.*", "items.price", "items.price.*", "items", "items.*", "_index"));
+        assertThat(nestedScope(query), is(true));
+    }
+
+    public void testNestedPredicateOverACollectionAsksForTheCollection() {
+        String query = "from test | where nested_any(items, true) | keep id";
+        assertFieldNames(query, Set.of("id", "id.*", "items", "items.*", "_index"));
+        assertThat(nestedScope(query), is(true));
+    }
+
+    public void testNestedExpandOfAnAliasAsksForTheAliasedCollection() {
+        assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        String query = "from test | eval o = items | nested_expand o | keep id";
+        assertFieldNames(query, Set.of("id", "id.*", "items", "items.*", "o", "o.*", "_index"));
+        assertThat(nestedScope(query), is(true));
+    }
+
+    public void testNestedPredicateOverAnAliasAsksForTheAliasedCollection() {
+        String query = "from test | eval o = items | where nested_any(o, o.price > 1) | keep id";
+        assertFieldNames(query, Set.of("id", "id.*", "items", "items.*", "o", "o.*", "o.price", "o.price.*", "_index"));
+        assertThat(nestedScope(query), is(true));
+    }
+
+    public void testNestedExpandOfARenamedCollectionAsksForTheCollection() {
+        assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        String query = "from test | rename items as i | nested_expand i | keep id";
+        assertFieldNames(query, Set.of("id", "id.*", "items", "items.*", "i", "i.*", "_index"));
+        assertThat(nestedScope(query), is(true));
+    }
+
+    public void testAliasWithoutANestedCommandDoesNotAskForTheNestedScope() {
+        assertThat(nestedScope("from test | eval o = items | keep id"), is(false));
+    }
+
+    public void testAQueryWithoutNestedPredicatesIsNotNestedScoped() {
+        assertThat(nestedScope("from test | where id > 1 | keep id"), is(false));
+    }
+
+    public void testNestedWithoutNarrowingAsksForAllFields() {
+        String query = "from test | where nested_any(items.price > 1)";
+        assertFieldNames(query, ALL_FIELDS);
+        assertThat(nestedScope(query), is(true));
     }
 
     public void testSimple1() {
@@ -2203,6 +2258,33 @@ public class FieldNameUtilsTests extends ESTestCase {
         );
     }
 
+    /**
+     * A FORK branch whose only reference is its own {@code METADATA} name still counts as referencing something, so the query does
+     * not ask for every field.
+     */
+    public void testForkBranchesReferencingOnlyMetadata() {
+        assertFieldNames("FROM employees METADATA _index | FORK (STATS c = COUNT(*)) (STATS d = COUNT(*))", INDEX_METADATA_FIELD);
+    }
+
+    /**
+     * A {@code METADATA} pattern or unknown name is not a reference: a FORK branch whose only "reference" it would be still asks
+     * for every field.
+     */
+    public void testForkBranchesReferencingOnlyMetadataPatternOrUnknownName() {
+        assertFieldNames("FROM employees METADATA _ind* | FORK (STATS c = COUNT(*)) (STATS d = COUNT(*))", ALL_FIELDS);
+        assertFieldNames("FROM employees METADATA _bogus | FORK (STATS c = COUNT(*)) (STATS d = COUNT(*))", ALL_FIELDS);
+    }
+
+    /**
+     * The same for subquery branches whose only {@code METADATA} names are a pattern and an unknown name.
+     */
+    public void testSubqueryBranchesReferencingOnlyMetadataPatternOrUnknownName() {
+        assertFieldNames(
+            "FROM (FROM employees METADATA _ind* | STATS c = COUNT(*)), (FROM employees METADATA _bogus | STATS d = COUNT(*))",
+            ALL_FIELDS
+        );
+    }
+
     public void testForkFieldsWithKeepAfterFork() {
         assertFieldNames("""
             FROM test
@@ -3106,6 +3188,14 @@ public class FieldNameUtilsTests extends ESTestCase {
         );
     }
 
+    public void testDecisionInputNamedLikeAField() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        assertFieldNames("""
+            FROM employees
+            | DECISION urgent = PREDICATE("Is it urgent?") ON first_name = CONCAT(first_name, " ", last_name) WITH { "inference_id" : "x" }
+            | KEEP first_name, urgent""", Set.of("_index", "first_name", "first_name.*", "last_name", "last_name.*", "urgent", "urgent.*"));
+    }
+
     public void testForkBeforeCompletion() {
         assertFieldNames("""
             FROM employees
@@ -3786,6 +3876,49 @@ public class FieldNameUtilsTests extends ESTestCase {
         assertFieldNames("FROM idx | HIGHLIGHT MATCH(title, \"foo\") AND NOT MATCH(body, \"bar\") | KEEP highlight_title", ALL_FIELDS);
     }
 
+    // JOIN on a subquery tests
+
+    public void testLeftOuterJoinSubquery() {
+        assumeSubqueryJoinGrammar();
+        assertFieldNames(
+            """
+                FROM employees
+                | LEFT OUTER JOIN (FROM languages | KEEP language_id, language_name) ON language_id
+                | KEEP emp_no, language_name""",
+            Set.of("_index", "emp_no", "emp_no.*", "language_id", "language_id.*", "language_name", "language_name.*")
+        );
+    }
+
+    public void testLeftOuterJoinSubqueryWithoutKeepNeedsAllFields() {
+        assumeSubqueryJoinGrammar();
+        assertFieldNames("""
+            FROM employees
+            | KEEP emp_no
+            | LEFT OUTER JOIN (FROM languages) ON language_id
+            | KEEP emp_no, language_name""", ALL_FIELDS);
+    }
+
+    public void testLeftOuterJoinSubqueryWithStatsNeedsAllFields() {
+        assumeSubqueryJoinGrammar();
+        assertFieldNames(
+            "FROM employees | LEFT OUTER JOIN (FROM languages | STATS c = COUNT(*) BY language_id) ON language_id",
+            ALL_FIELDS
+        );
+    }
+
+    public void testLeftOuterJoinSubqueryNestedInSubqueryKeepDoesNotNarrow() {
+        assumeSubqueryJoinGrammar();
+        assertFieldNames("""
+            FROM employees
+            | KEEP emp_no, language_id
+            | LEFT OUTER JOIN (FROM languages | WHERE language_id IN (FROM other | KEEP language_id)) ON language_id
+            | KEEP emp_no""", ALL_FIELDS);
+    }
+
+    private static void assumeSubqueryJoinGrammar() {
+        assumeTrue("requires snapshot builds", new EsqlConfig(TEST_FUNCTION_REGISTRY).isDevVersion());
+    }
+
     // IN subquery tests
 
     public void testInSubquery() {
@@ -3851,6 +3984,15 @@ public class FieldNameUtilsTests extends ESTestCase {
                 | KEEP emp_no, first_name""",
             Set.of("_index", "emp_no", "emp_no.*", "first_name", "first_name.*", "salary", "salary.*", "languages", "languages.*")
         );
+    }
+
+    public void testNestedInSubqueryKeepDoesNotNarrowEnclosingSubquery() {
+        // The KEEP narrows only the innermost subquery. The enclosing subquery has no KEEP of its own and returns every column, so
+        // field_caps must not be narrowed to the fields the queries reference.
+        assertFieldNames("""
+            FROM employees
+            | WHERE emp_no IN (FROM employees | WHERE emp_no IN (FROM employees | KEEP emp_no))
+            | KEEP emp_no""", ALL_FIELDS);
     }
 
     public void testInSubqueryFieldShadowedByMainQueryStatsAlias() {
@@ -4883,10 +5025,15 @@ public class FieldNameUtilsTests extends ESTestCase {
     }
 
     private void assertParentPaths(String query, Set<String> expected) {
-        var parsed = InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query));
+        var parsed = InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query, false));
         var preAnalysisResult = FieldNameUtils.resolveFieldNames(parsed, false, includePrefixFields);
         assertThat("Parent paths", preAnalysisResult.parentPaths(), equalTo(expected));
         assertThat("Parent paths are requested", preAnalysisResult.fieldNames().containsAll(expected), equalTo(true));
+    }
+
+    private boolean nestedScope(String query) {
+        var parsed = InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query, false));
+        return FieldNameUtils.resolveFieldNames(parsed, false, includePrefixFields).nestedScope();
     }
 
     private void assertFieldNames(String query, Set<String> expected) {
@@ -4898,7 +5045,7 @@ public class FieldNameUtilsTests extends ESTestCase {
     }
 
     private void assertFieldNames(String query, boolean hasEnriches, Set<String> expected, Set<String> wildCardIndices) {
-        var parsed = InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query));
+        var parsed = InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query, false));
         var preAnalysisResult = FieldNameUtils.resolveFieldNames(parsed, hasEnriches, includePrefixFields);
         assertThat("Query-wide field names", preAnalysisResult.fieldNames(), equalTo(expected));
         assertThat("Lookup Indices that expect wildcard lookups", preAnalysisResult.wildcardJoinIndices(), equalTo(wildCardIndices));

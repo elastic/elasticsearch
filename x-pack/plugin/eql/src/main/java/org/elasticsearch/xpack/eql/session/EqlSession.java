@@ -9,11 +9,14 @@ package org.elasticsearch.xpack.eql.session;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
+import org.elasticsearch.action.search.SearchResponse;
+import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.ParentTaskAssigningClient;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.index.store.DirectoryMetrics;
 import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.xpack.eql.action.EqlSearchRequest;
 import org.elasticsearch.xpack.eql.analysis.Analyzer;
 import org.elasticsearch.xpack.eql.analysis.AnalyzerContext;
 import org.elasticsearch.xpack.eql.analysis.PostAnalyzer;
@@ -29,9 +32,12 @@ import org.elasticsearch.xpack.ql.expression.function.FunctionRegistry;
 import org.elasticsearch.xpack.ql.index.IndexResolver;
 import org.elasticsearch.xpack.ql.plan.logical.LogicalPlan;
 
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.xpack.ql.util.ActionListeners.map;
@@ -51,6 +57,7 @@ public class EqlSession {
     private final CircuitBreaker circuitBreaker;
     // accumulates per-query directory read metrics across all sub-searches issued during this session's execution
     private final AtomicReference<DirectoryMetrics> directoryMetrics = new AtomicReference<>(DirectoryMetrics.EMPTY);
+    private final Map<String, List<ShardSearchFailure>> skippedClusters = new ConcurrentHashMap<>();
 
     public EqlSession(
         Client client,
@@ -100,11 +107,35 @@ public class EqlSession {
         return directoryMetrics.get();
     }
 
+    public void recordSkippedClusters(SearchResponse.Clusters clusters) {
+        for (String clusterAlias : clusters.getClusterAliases()) {
+            SearchResponse.Cluster cluster = clusters.getCluster(clusterAlias);
+            if (cluster.getStatus() == SearchResponse.Cluster.Status.SKIPPED) {
+                // A cluster skipped because all its shards failed already reports them as shard failures of the search.
+                List<ShardSearchFailure> failures = new ArrayList<>();
+                for (ShardSearchFailure failure : cluster.getFailures()) {
+                    if (failure.shard() == null) {
+                        failures.add(failure);
+                    }
+                }
+                if (failures.isEmpty() == false || cluster.getFailures().isEmpty()) {
+                    skippedClusters.putIfAbsent(clusterAlias, List.copyOf(failures));
+                }
+            }
+        }
+    }
+
+    public Map<String, List<ShardSearchFailure>> skippedClusters() {
+        return Map.copyOf(skippedClusters);
+    }
+
     public void eql(String eql, ParserParams params, ActionListener<Results> listener) {
         eqlExecutable(
             eql,
             params,
-            listener.delegateFailureAndWrap((l, e) -> e.execute(this, map(l, payload -> Results.fromPayload(payload, directoryMetrics()))))
+            listener.delegateFailureAndWrap(
+                (l, e) -> e.execute(this, map(l, payload -> Results.fromPayload(payload, directoryMetrics(), skippedClusters())))
+            )
         );
     }
 
@@ -144,8 +175,7 @@ public class EqlSession {
         // the engine must plan against, so a request that defines them always self-resolves — the engine defends itself
         // here rather than relying on the caller to withhold the response.
         FieldCapabilitiesResponse preResolvedFieldCaps = configuration.preResolvedFieldCaps();
-        Map<String, Object> runtimeMappings = configuration.runtimeMappings();
-        if (preResolvedFieldCaps != null && (runtimeMappings == null || runtimeMappings.isEmpty())) {
+        if (EqlSearchRequest.reusesPreResolvedFieldCaps(preResolvedFieldCaps, configuration.runtimeMappings())) {
             // Build the mapping directly from the coordinator-supplied response via the existing merge handler — no
             // second _field_caps. The instance overload uses this resolver's own type registry, so the reuse path
             // plans against the identical type system as the self-resolution path below.

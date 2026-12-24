@@ -440,6 +440,15 @@ public class RecyclerBytesStreamOutput extends BytesStream implements Releasable
         }
     }
 
+    /**
+     * Gives back the last {@code bytes} of the space just taken with {@link #tryGetPageForWrite}, for a write whose exact size is
+     * only known once it is done. Must directly follow that call and the write into the returned page.
+     */
+    public void unreserve(int bytes) {
+        assert bytes >= 0 && currentOffset - bytes >= 0 : "cannot unreserve " + bytes + " bytes at offset " + currentOffset;
+        this.currentOffset -= bytes;
+    }
+
     // overridden with some code duplication the same way other write methods in this class are overridden to bypass StreamOutput's
     // intermediary buffers
     @Override
@@ -448,7 +457,7 @@ public class RecyclerBytesStreamOutput extends BytesStream implements Releasable
         final int charCount = str.length();
         int bytesNeededForVInt = vIntLength(charCount);
         // maximum serialized length is 3 bytes per char + n bytes for the vInt
-        if (charCount * MAX_CHAR_BYTES + bytesNeededForVInt > maxOffset - currentOffset) {
+        if (/* beware overflow */ (long) charCount * MAX_CHAR_BYTES + bytesNeededForVInt > maxOffset - currentOffset) {
             writeStringWithBoundsChecks(charCount, str);
             return;
         }
@@ -526,7 +535,7 @@ public class RecyclerBytesStreamOutput extends BytesStream implements Releasable
         final String str = text.string();
         final int byteLength = UnicodeUtil.calcUTF16toUTF8Length(str, 0, str.length());
         final int currentOffset = this.currentOffset;
-        if (Integer.BYTES + byteLength <= maxOffset - currentOffset) {
+        if (/* beware overflow */ byteLength <= maxOffset - currentOffset - Integer.BYTES) {
             final byte[] currentBufferPool = this.currentBufferPool;
             ByteUtils.writeIntBE(byteLength, currentBufferPool, currentOffset);
             final int end = UnicodeUtil.UTF16toUTF8(str, 0, str.length(), currentBufferPool, currentOffset + Integer.BYTES);

@@ -66,6 +66,9 @@ public class TransportPutUserManagedServiceAccountActionTests extends ESTestCase
         final List<String> roles = randomList(1, 3, () -> randomAlphaOfLengthBetween(3, 8));
         final boolean enabled = randomBoolean();
         final String description = randomBoolean() ? null : randomAlphaOfLengthBetween(1, 20);
+        final String fullName = randomBoolean() ? null : randomAlphaOfLengthBetween(1, 20);
+        final String initials = randomBoolean() ? null : randomAlphaOfLengthBetween(1, 2);
+        final String color = randomBoolean() ? null : randomFrom("#ABC", "#E7664C");
         final RefreshPolicy refreshPolicy = randomFrom(RefreshPolicy.values());
         final PutUserManagedServiceAccountRequest request = new PutUserManagedServiceAccountRequest(
             "engineering",
@@ -73,6 +76,9 @@ public class TransportPutUserManagedServiceAccountActionTests extends ESTestCase
             roles,
             enabled,
             description,
+            fullName,
+            initials,
+            color,
             refreshPolicy
         );
 
@@ -83,6 +89,9 @@ public class TransportPutUserManagedServiceAccountActionTests extends ESTestCase
             eq(roles),
             eq(enabled),
             eq(description),
+            eq(fullName),
+            eq(initials),
+            eq(color),
             eq(authentication),
             eq(refreshPolicy),
             any()
@@ -99,15 +108,24 @@ public class TransportPutUserManagedServiceAccountActionTests extends ESTestCase
     }
 
     private static PutUserManagedServiceAccountRequest newRequest() {
-        return new PutUserManagedServiceAccountRequest("engineering", "deploy_bot", List.of("deployer"), randomBoolean(), null);
+        return new PutUserManagedServiceAccountRequest(
+            "engineering",
+            "deploy_bot",
+            List.of("deployer"),
+            randomBoolean(),
+            null,
+            null,
+            null,
+            null
+        );
     }
 
     private void stubPutResult(PutResult result) {
         doAnswer(invocation -> {
             @SuppressWarnings("unchecked")
-            final ActionListener<PutResult> listener = (ActionListener<PutResult>) invocation.getArguments()[6];
+            final ActionListener<PutResult> listener = (ActionListener<PutResult>) invocation.getArguments()[9];
             listener.onResponse(result);
             return null;
-        }).when(serviceAccountService).putUserManagedAccount(any(), any(), anyBoolean(), any(), any(), any(), any());
+        }).when(serviceAccountService).putUserManagedAccount(any(), any(), anyBoolean(), any(), any(), any(), any(), any(), any(), any());
     }
 }

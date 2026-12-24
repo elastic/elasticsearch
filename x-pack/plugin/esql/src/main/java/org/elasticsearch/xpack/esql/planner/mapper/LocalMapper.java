@@ -17,6 +17,7 @@ import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
@@ -28,6 +29,7 @@ import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinConfig;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
@@ -154,6 +156,10 @@ public class LocalMapper {
             return new TsInfoExec(tsInfo.source(), mappedChild, tsInfo.output(), tsInfo.output(), TsInfoExec.Mode.INITIAL, tsInfo.limit());
         }
 
+        if (unary instanceof Into into) {
+            return MapperUtils.mapIntoWrite(into, mappedChild);
+        }
+
         //
         // Pipeline operators
         //
@@ -161,6 +167,12 @@ public class LocalMapper {
     }
 
     private PhysicalPlan mapBinary(BinaryPlan binary) {
+        if (binary instanceof HashJoin hashJoin) {
+            if (map(binary.right()) instanceof LocalSourceExec localData) {
+                return MapperUtils.mapHashJoinUnprojected(hashJoin, map(binary.left()), localData);
+            }
+            throw new EsqlIllegalArgumentException("Unsupported right plan for hash join [" + binary.right().nodeName() + "]");
+        }
         // special handling for inlinejoin - join + subquery which has to be executed first (async) and replaced by its result
         if (binary instanceof Join join) {
             JoinConfig config = join.config();
@@ -179,7 +191,8 @@ public class LocalMapper {
                         localData,
                         config.leftFields(),
                         config.rightFields(),
-                        join.rightOutputFields()
+                        join.rightOutputFields(),
+                        false
                     );
                 } else {
                     throw new EsqlIllegalArgumentException("Unsupported right plan for join [" + binary.right().nodeName() + "]");

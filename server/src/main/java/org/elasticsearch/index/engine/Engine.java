@@ -25,6 +25,7 @@ import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.index.Terms;
 import org.apache.lucene.search.Collector;
+import org.apache.lucene.search.CollectorManager;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryCache;
@@ -79,6 +80,7 @@ import org.elasticsearch.index.codec.TrackingPostingsInMemoryBytesCodec;
 import org.elasticsearch.index.mapper.BatchMappingContext;
 import org.elasticsearch.index.mapper.DocumentParser;
 import org.elasticsearch.index.mapper.DocumentSource;
+import org.elasticsearch.index.mapper.DynamicMappingUpdate;
 import org.elasticsearch.index.mapper.LuceneDocument;
 import org.elasticsearch.index.mapper.Mapper;
 import org.elasticsearch.index.mapper.MappingLookup;
@@ -761,7 +763,7 @@ public abstract class Engine implements Closeable {
         private final long seqNo;
         private final Exception failure;
         private final SetOnce<Boolean> freeze = new SetOnce<>();
-        private final CompressedXContent requiredMappingUpdate;
+        private final DynamicMappingUpdate requiredMappingUpdate;
         private final String id;
         private Translog.Location translogLocation;
         private long took;
@@ -788,7 +790,7 @@ public abstract class Engine implements Closeable {
             this.id = id;
         }
 
-        protected Result(Operation.TYPE operationType, CompressedXContent requiredMappingUpdate, String id) {
+        protected Result(Operation.TYPE operationType, DynamicMappingUpdate requiredMappingUpdate, String id) {
             this.operationType = operationType;
             this.version = Versions.NOT_FOUND;
             this.seqNo = UNASSIGNED_SEQ_NO;
@@ -827,6 +829,14 @@ public abstract class Engine implements Closeable {
          * that are required to complete the operation as serialized {@link CompressedXContent}.
          */
         public CompressedXContent getRequiredMappingUpdate() {
+            return requiredMappingUpdate == null ? null : requiredMappingUpdate.source();
+        }
+
+        /**
+         * If the operation was aborted due to missing mappings, this method will return the update together with the paths that it
+         * registers.
+         */
+        public DynamicMappingUpdate getRequiredDynamicMappingUpdate() {
             return requiredMappingUpdate;
         }
 
@@ -908,7 +918,7 @@ public abstract class Engine implements Closeable {
             this.batchAborted = batchAborted;
         }
 
-        public IndexResult(CompressedXContent requiredMappingUpdate, String id) {
+        public IndexResult(DynamicMappingUpdate requiredMappingUpdate, String id) {
             super(Operation.TYPE.INDEX, requiredMappingUpdate, id);
             this.created = false;
             this.batchAborted = false;
@@ -1259,7 +1269,7 @@ public abstract class Engine implements Closeable {
      * @param source    the source of the request
      * @param fromSeqNo the start sequence number (inclusive)
      * @param toSeqNo   the end sequence number (inclusive)
-     * @see #newChangesSnapshot(String, long, long, boolean, boolean, boolean, long)
+     * @see #newChangesSnapshot(String, long, long, boolean, boolean, boolean, long, long)
      */
     public abstract int countChanges(String source, long fromSeqNo, long toSeqNo) throws IOException;
 
@@ -1274,7 +1284,8 @@ public abstract class Engine implements Closeable {
         boolean requiredFullRange,
         boolean singleConsumer,
         boolean accessStats,
-        long maxChunkSize
+        long maxChunkSize,
+        long maxPreloadedSourceBytes
     ) throws IOException;
 
     /**
@@ -1607,6 +1618,15 @@ public abstract class Engine implements Closeable {
      */
     @Nullable
     public abstract RefreshResult refresh(String source) throws EngineException;
+
+    /**
+     * Returns a lock that {@link IndexShard#postRecovery} must acquire upfront before refreshing, or {@code null} if no extra lock is
+     * needed.
+     */
+    @Nullable
+    public Lock postRecoveryRefreshLock() {
+        return null;
+    }
 
     /**
      * An async variant of {@link Engine#refresh(String)} that may apply some rate-limiting.
@@ -2679,11 +2699,15 @@ public abstract class Engine implements Closeable {
      *              with {@literal seqno(O') < seqno(O) and docID(O') = docID(O)} then the one with the greatest seqno is a delete.</li>
      * </ol>
      * <p>
-     * When a receiving shard (either a replica or a follower) receives an operation O, it must first ensure its own MSU at least MSU(O),
-     * and then compares its MSU to its local checkpoint (LCP). If {@literal LCP < MSU} then there's a gap: there may be some operations
-     * that act on docID(O) about which we do not yet know, so we cannot perform an add. Note this also covers the case where a future
-     * operation O' with {@literal seqNo(O') > seqNo(O) and docId(O') = docID(O)} is processed before O. In that case MSU(O') is at least
-     * seqno(O') and this means {@literal MSU >= seqNo(O') > seqNo(O) > LCP} (because O wasn't processed yet).
+     * When a receiving shard (either a replica or a follower) receives an operation O, it first ensures {@literal MSU >= MSU(O)}
+     * and then compares its MSU to its local checkpoint (LCP). The check {@literal MSU > LCP} rules out an add in both of these
+     * cases involving another operation O' on the same document:
+     * <ul>
+     *     <li>O' is earlier than O and is still unprocessed. I1 applied to O gives {@literal MSU(O) >= seqNo(O')}, so
+     *         {@literal MSU >= MSU(O) >= seqNo(O') > LCP}.</li>
+     *     <li>O' is later than O and was processed before O. I1 applied to O' gives {@literal MSU(O') >= seqNo(O)}. Processing O' ensured
+     *         {@literal MSU >= MSU(O')}, and O is still unprocessed, so {@literal MSU >= MSU(O') >= seqNo(O) > LCP}.</li>
+     * </ul>
      * <p>
      * However, if {@literal MSU <= LCP} then there is no gap: we have processed every {@literal operation <= LCP}, and no operation O'
      * with {@literal seqno(O') > LCP and seqno(O') < seqno(O) also has docID(O') = docID(O)}, because such an operation would have
@@ -2859,30 +2883,43 @@ public abstract class Engine implements Closeable {
         EngineConfig engineConfig
     ) {
         if (Assertions.ENABLED) {
-            referenceManager.addListener(new AssertRefreshListenerHoldsEngineReadLock(engineConfig.getEngineResetLock()));
+            referenceManager.addListener(new AssertRefreshListenerHoldsEngineLock(engineConfig.getEngineResetLock()));
         }
         return referenceManager;
     }
 
+    protected static List<ReferenceManager.RefreshListener> wrapForAssertions(
+        List<ReferenceManager.RefreshListener> listeners,
+        EngineConfig engineConfig
+    ) {
+        if (Assertions.ENABLED) {
+            final var wrapped = new ArrayList<ReferenceManager.RefreshListener>(listeners.size() + 1);
+            wrapped.add(new AssertRefreshListenerHoldsEngineLock(engineConfig.getEngineResetLock()));
+            wrapped.addAll(listeners);
+            return Collections.unmodifiableList(wrapped);
+        }
+        return listeners;
+    }
+
     /**
-     * RefreshListener that asserts that the engine read lock is held by the thread refreshing the reference.
+     * RefreshListener that asserts that the engine reset lock (read or write) is held by the thread refreshing the reference.
      */
-    private static class AssertRefreshListenerHoldsEngineReadLock implements ReferenceManager.RefreshListener {
+    private static class AssertRefreshListenerHoldsEngineLock implements ReferenceManager.RefreshListener {
 
         private final EngineResetLock engineLock;
 
-        private AssertRefreshListenerHoldsEngineReadLock(EngineResetLock engineLock) {
+        private AssertRefreshListenerHoldsEngineLock(EngineResetLock engineLock) {
             this.engineLock = Objects.requireNonNull(engineLock);
         }
 
         @Override
         public void beforeRefresh() throws IOException {
-            assert engineLock.isReadLockedByCurrentThread() : Thread.currentThread();
+            assert engineLock.isReadLockedByCurrentThread() || engineLock.isWriteLockedByCurrentThread() : Thread.currentThread();
         }
 
         @Override
         public void afterRefresh(boolean didRefresh) throws IOException {
-            assert engineLock.isReadLockedByCurrentThread() : Thread.currentThread();
+            assert engineLock.isReadLockedByCurrentThread() || engineLock.isWriteLockedByCurrentThread() : Thread.currentThread();
         }
     }
 }

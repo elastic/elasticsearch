@@ -251,7 +251,7 @@ public class StatelessFileDeletionIT extends AbstractStatelessPluginIntegTestCas
                 ActionListener<BccUploadResult> newUploadTaskListener(
                     ShardCommitState commitState,
                     VirtualBatchedCompoundCommit virtualBcc,
-                    ShardCommitState.BlobReference blobReference
+                    BlobReference blobReference
                 ) {
                     return ActionListener.runAfter(super.newUploadTaskListener(commitState, virtualBcc, blobReference), () -> {
                         var latch = uploadAndBccReleaseLatch.get();
@@ -932,7 +932,7 @@ public class StatelessFileDeletionIT extends AbstractStatelessPluginIntegTestCas
                 Sets.intersection(
                     bccBlobsUsedForScroll.stream()
                         .map(name -> name.substring(name.lastIndexOf('/') + 1))
-                        .map(BatchedCompoundCommit::parseGenerationFromBlobName)
+                        .map(BccBlob::parseGenerationFromBlobName)
                         .collect(Collectors.toUnmodifiableSet()),
                     termAndGensInUse.get().stream().map(PrimaryTermAndGeneration::generation).collect(Collectors.toUnmodifiableSet())
                 ),
@@ -1110,6 +1110,14 @@ public class StatelessFileDeletionIT extends AbstractStatelessPluginIntegTestCas
         verifyBlobDeletionDeferredDuringRelocation(true);
     }
 
+    @TestIssueLogging(
+        issueUrl = "https://github.com/elastic/elasticsearch/issues/166242",
+        value = "org.elasticsearch.xpack.stateless.commits.StatelessCommitService:TRACE,"
+            + "org.elasticsearch.xpack.stateless.commits.StatelessCommitCleaner:DEBUG,"
+            + "org.elasticsearch.xpack.stateless.cluster.coordination.StatelessClusterConsistencyService:TRACE,"
+            + "org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService:DEBUG,"
+            + "org.elasticsearch.index.engine.Engine:TRACE"
+    )
     public void testBlobsNotDeletedDuringFailedRelocation() throws Exception {
         verifyBlobDeletionDeferredDuringRelocation(false);
     }
@@ -1138,10 +1146,10 @@ public class StatelessFileDeletionIT extends AbstractStatelessPluginIntegTestCas
         final var readers = new ArrayList<DirectoryReader>();
         final Runnable acquireLocalReaderForCurrentCommit = () -> {
             final var reader = mock(DirectoryReader.class);
-            shardLocalReadersTracker.trackOpenReader(
+            shardLocalReadersTracker.onLocalReaderOpened(
                 reader,
-                commitService.getCommitBCCResolverForShard(indexShard.shardId())
-                    .resolveReferencedBCCsForCommit(indexEngine.getCurrentGeneration())
+                commitService.getCommitBlobsDependenciesResolverForShard(indexShard.shardId())
+                    .resolveReferencedBlobsForCommit(indexEngine.getCurrentGeneration())
             );
             readers.add(reader);
         };
@@ -1197,8 +1205,19 @@ public class StatelessFileDeletionIT extends AbstractStatelessPluginIntegTestCas
         safeAwait(handOffStarted);
 
         // Step 4: Release local readers of old commits while the shard is RELOCATING. Commits deletion should be deferred.
+        // The engine's own readers share this tracker with the mock readers. One that still references a pre-merge BCC keeps that blob
+        // alive after the mock readers are released, so log what every open reader references (see #166242).
+        logger.info(
+            "--> BCCs referenced by open local readers before releasing the [{}] mock readers: {}",
+            readers.size(),
+            shardLocalReadersTracker.getOpenReaders().values()
+        );
         logger.info("--> releasing local readers of old commits");
         readers.forEach(shardLocalReadersTracker::onLocalReaderClosed);
+        logger.info(
+            "--> BCCs referenced by open local readers after releasing the mock readers: {}",
+            shardLocalReadersTracker.getOpenReaders().values()
+        );
         final Set<String> bccBlobsAfterReleasingLocalReaders = listBccBlobNames(shardCommitsContainer);
         logger.info("--> BCC blobs after releasing local readers: {}", bccBlobsAfterReleasingLocalReaders);
         assertThat(bccBlobsAfterReleasingLocalReaders, hasItems(bccBlobsBeforeMerge.toArray(new String[0])));
@@ -1218,14 +1237,25 @@ public class StatelessFileDeletionIT extends AbstractStatelessPluginIntegTestCas
             );
         } else {
             // The old primary reprocesses deferred stale blob deletions on failed relocation and deletes old commits
-            assertBusy(() -> {
-                final var remaining = listBccBlobNames(shardCommitsContainer);
-                assertThat(
-                    remaining + " still contains some of " + bccBlobsBeforeMerge,
-                    Sets.intersection(remaining, bccBlobsBeforeMerge),
-                    empty()
+            try {
+                assertBusy(() -> {
+                    final var remaining = listBccBlobNames(shardCommitsContainer);
+                    assertThat(
+                        remaining + " still contains some of " + bccBlobsBeforeMerge,
+                        Sets.intersection(remaining, bccBlobsBeforeMerge),
+                        empty()
+                    );
+                });
+            } catch (AssertionError e) {
+                // Report which reference still holds each surviving blob before failing. A blob that is still in the object store but
+                // no longer in the index node view has been released and is stuck in the delete path instead (see #166242).
+                logger.info(
+                    "--> BCCs referenced by open local readers after the failed relocation: {}",
+                    shardLocalReadersTracker.getOpenReaders().values()
                 );
-            });
+                logBlobRetention("after the failed relocation", commitService, indexShard.shardId(), shardCommitsContainer);
+                throw e;
+            }
         }
 
         assertHitCount(prepareSearch(indexName).setQuery(matchAllQuery()), totalDocs);
@@ -1263,10 +1293,10 @@ public class StatelessFileDeletionIT extends AbstractStatelessPluginIntegTestCas
         final var readers = new ArrayList<DirectoryReader>();
         final Runnable acquireLocalReaderForCurrentCommit = () -> {
             final var reader = mock(DirectoryReader.class);
-            shardLocalReadersTracker.trackOpenReader(
+            shardLocalReadersTracker.onLocalReaderOpened(
                 reader,
-                commitService.getCommitBCCResolverForShard(indexShard.shardId())
-                    .resolveReferencedBCCsForCommit(indexEngine.getCurrentGeneration())
+                commitService.getCommitBlobsDependenciesResolverForShard(indexShard.shardId())
+                    .resolveReferencedBlobsForCommit(indexEngine.getCurrentGeneration())
             );
             readers.add(reader);
         };
@@ -1406,8 +1436,8 @@ public class StatelessFileDeletionIT extends AbstractStatelessPluginIntegTestCas
         var rejoinedCluster = new PlainActionFuture<>();
         internalCluster().getInstance(ClusterService.class, indexNodeA).addListener(clusterChangedEvent -> {
             if (rejoinedCluster.isDone() == false) {
-                var nodesDelta = clusterChangedEvent.nodesDelta();
-                if (nodesDelta.masterNodeChanged() && nodesDelta.previousMasterNode() == null) {
+                if (clusterChangedEvent.previousState().nodes().getMasterNode() == null
+                    && clusterChangedEvent.state().nodes().getMasterNode() != null) {
                     rejoinedCluster.onResponse(null);
                 }
             }
@@ -1737,12 +1767,10 @@ public class StatelessFileDeletionIT extends AbstractStatelessPluginIntegTestCas
         if (searchNodeUsesBothBCCs) {
             // If the search node opened a scroll, we should not remove any of the BCCs
             expectedBlobsAfterProcessingNewCommitNotifications = uploadedBCCGenerations.stream()
-                .map(uploadedBCC -> BatchedCompoundCommit.blobNameFromGeneration(uploadedBCC.generation()))
+                .map(uploadedBCC -> BccBlob.blobNameFromGeneration(uploadedBCC.generation()))
                 .collect(Collectors.toSet());
         } else {
-            expectedBlobsAfterProcessingNewCommitNotifications = Set.of(
-                BatchedCompoundCommit.blobNameFromGeneration(maxUploadedBCCGeneration)
-            );
+            expectedBlobsAfterProcessingNewCommitNotifications = Set.of(BccBlob.blobNameFromGeneration(maxUploadedBCCGeneration));
         }
 
         assertBusy(
@@ -1759,7 +1787,7 @@ public class StatelessFileDeletionIT extends AbstractStatelessPluginIntegTestCas
         assertBusy(
             () -> assertThat(
                 listBccBlobNames(shardCommitsContainer),
-                is(equalTo(Set.of(BatchedCompoundCommit.blobNameFromGeneration(maxUploadedBCCGeneration))))
+                is(equalTo(Set.of(BccBlob.blobNameFromGeneration(maxUploadedBCCGeneration))))
             )
         );
 
@@ -1910,7 +1938,7 @@ public class StatelessFileDeletionIT extends AbstractStatelessPluginIntegTestCas
 
         var latestUploadedBcc = commitService.getLatestUploadedBcc(shardId);
         assertThat(latestUploadedBcc, is(notNullValue()));
-        var latestUploadedBlob = BatchedCompoundCommit.blobNameFromGeneration(latestUploadedBcc.primaryTermAndGeneration().generation());
+        var latestUploadedBlob = BccBlob.blobNameFromGeneration(latestUploadedBcc.primaryTermAndGeneration().generation());
 
         PITRetentionTestScenarios testScenario = randomFrom(PITRetentionTestScenarios.values());
         logger.info("Using PITRetentionTestScenario: " + testScenario);
@@ -2009,6 +2037,45 @@ public class StatelessFileDeletionIT extends AbstractStatelessPluginIntegTestCas
             logBlobRetention("after the final convergence check failed", commitService, shardId, shardCommitsContainer);
             throw e;
         }
+    }
+
+    public void testDeleteIndexKeepsCommitsDuringDeletionDelay() throws Exception {
+        startMasterOnlyNode();
+        // The only index node, so it also runs the object store GC
+        var indexNode = startIndexNode(
+            Settings.builder()
+                .put(StatelessCommitCleaner.DELETED_INDEX_BLOB_DELETION_DELAY_SETTING.getKey(), TimeValue.timeValueHours(1))
+                .put(ObjectStoreGCTask.GC_INTERVAL_SETTING.getKey(), TimeValue.timeValueHours(1))
+                .build()
+        );
+        var indexName = randomIdentifier();
+        createIndex(indexName, indexSettings(1, 0).put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), TimeValue.MINUS_ONE).build());
+        ensureGreen(indexName);
+        var shardId = new ShardId(resolveIndex(indexName), 0);
+        var shardCommitsContainer = getShardCommitsContainerForCurrentPrimaryTerm(indexName, indexNode, 0);
+        indexDocsAndFlush(indexName);
+        var cleaner = internalCluster().getInstance(StatelessCommitCleaner.class, indexNode);
+        // Commits deleted before the index is, e.g. the one superseded by the flush, must be gone from the object store
+        assertBusy(() -> {
+            assertFalse(cleaner.hasPendingDeletes());
+            assertThat(getObjectStoreService(indexNode).getCommitBlobsDeletionsInProgress(shardId), empty());
+        });
+        final var commits = listBccBlobsWithAbsolutePath(shardCommitsContainer);
+        assertThat(commits, not(empty()));
+
+        assertAcked(indicesAdmin().delete(new DeleteIndexRequest(indexName)).actionGet());
+        // Without the deletion delay, the commits would be deleted once validated
+        assertBusy(() -> {
+            assertFalse(cleaner.hasQueuedCommitsToDelete());
+            assertFalse(cleaner.isValidatingCommitsToDelete());
+            assertThat(cleaner.getDelayedDeletesOfDeletedIndices(), equalTo(commits.size()));
+        });
+        assertThat(listBccBlobsWithAbsolutePath(shardCommitsContainer), equalTo(commits));
+
+        // Stopping the index node drops its delayed deletes, and the object store GC moves to the new index node, which deletes them
+        startIndexNode(Settings.builder().put(ObjectStoreGCTask.GC_INTERVAL_SETTING.getKey(), TimeValue.timeValueSeconds(1)).build());
+        internalCluster().stopNode(indexNode);
+        assertBusy(() -> assertThat(listBccBlobsWithAbsolutePath(shardCommitsContainer), empty()));
     }
 
     /**

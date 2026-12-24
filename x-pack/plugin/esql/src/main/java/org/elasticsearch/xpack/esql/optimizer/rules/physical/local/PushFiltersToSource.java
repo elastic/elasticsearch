@@ -24,9 +24,11 @@ import org.elasticsearch.xpack.esql.core.util.Queries;
 import org.elasticsearch.xpack.esql.datasources.FilterEvaluationOrderEstimator;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.PhysicalNames;
+import org.elasticsearch.xpack.esql.datasources.pushdown.PatternPrefixBound;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.expression.predicate.Range;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
@@ -46,7 +48,9 @@ import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.querydsl.query.BestEffortQueryBuilder;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -273,17 +277,19 @@ public class PushFiltersToSource extends PhysicalOptimizerRules.ParameterizedOpt
         }
 
         FormatReader formatReader = resolveFormatReader(externalExec.sourceType(), ctx);
-        FilterPushdownSupport pushdownSupport = formatReader != null ? formatReader.filterPushdownSupport() : null;
+        Map<String, String> renames = externalExec.declaredReadSpec().renames();
+        Set<String> physicalMultivaluedColumns = PhysicalNames.translateColumnNames(externalExec.multivaluedColumnNames(), renames);
+        FilterPushdownSupport baseSupport = formatReader != null ? formatReader.filterPushdownSupport() : null;
+        FilterPushdownSupport pushdownSupport = baseSupport != null ? baseSupport.withMultivaluedColumns(physicalMultivaluedColumns) : null;
         if (pushdownSupport == null) {
             return filterExec;
         }
 
-        // Withhold pushdown when the reader cannot honour skip_row on its filtered decode path. Parquet turns on
-        // late materialization the moment a predicate reaches it, and that path emits pages without the row-drop
-        // compaction, so a coercion failure would silently null the cell and keep the row -- null_field semantics
-        // for a skip_row read. Leaving the predicate in the FilterExec above the source costs the row-group and
-        // page-index skipping but keeps results correct on both counts: the filter still runs, and every batch
-        // goes through the decode path that drops rows.
+        // Withhold pushdown when the reader cannot honour skip_row on its filtered decode path: a reader whose
+        // late materialization emits pages without the row-drop compaction would silently null the cell of a
+        // coercion failure and keep the row -- null_field semantics for a skip_row read. Leaving the predicate in
+        // the FilterExec above the source costs the row-group and page-index skipping but keeps results correct on
+        // both counts: the filter still runs, and every batch goes through the decode path that drops rows.
         //
         // This must happen here, at the mint, rather than at the operator factory. The pushed filter is the only
         // signal the reader keys late materialization off, and by the time the factory sees the plan the FilterExec
@@ -343,7 +349,6 @@ public class PushFiltersToSource extends PhysicalOptimizerRules.ParameterizedOpt
         // mints must reference the file's PHYSICAL columns. Physicalize only the conjuncts handed to the mint; map the
         // returned pushed/remainder expressions back to logical (via inverse, NameId-preserving) so the plan's FilterExec
         // and reconciliation stay logical. No-op when the dataset declares no rename.
-        Map<String, String> renames = externalExec.declaredReadSpec().renames();
         Map<String, String> toLogical = PhysicalNames.inverse(renames);
         List<Expression> mintInput = PhysicalNames.translateExpressionNames(pushableCandidates, renames);
         // Invariant: no logical rename-source name may survive into the opaque predicate the reader receives. This is the
@@ -354,10 +359,24 @@ public class PushFiltersToSource extends PhysicalOptimizerRules.ParameterizedOpt
             renames
         ) : "logical rename-source name leaked into the pushed filter: " + mintInput;
 
+        // A prefix-bearing mv_like / mv_rlike has no statistics form, but the range it implies does: offer that range
+        // beside it. Only top-level conjuncts get one -- under a NOT the implied superset would turn into an under-match.
+        // The range is implied by its pattern, which stays wherever the SPI puts it, so it is never kept in the FilterExec.
+        Set<Expression> derivedBounds = Collections.newSetFromMap(new IdentityHashMap<>());
+        List<Expression> mintInputWithBounds = new ArrayList<>(mintInput.size());
+        for (Expression conjunct : mintInput) {
+            MvInRange bound = PatternPrefixBound.of(conjunct);
+            if (bound != null) {
+                derivedBounds.add(bound);
+                mintInputWithBounds.add(bound);
+            }
+            mintInputWithBounds.add(conjunct);
+        }
+
         // Use the SPI to push filters
         FilterPushdownSupport.PushdownResult result = pushableCandidates.isEmpty()
             ? FilterPushdownSupport.PushdownResult.none(List.of())
-            : pushdownSupport.pushFilters(mintInput);
+            : pushdownSupport.pushFilters(mintInputWithBounds);
 
         if (result.hasPushedFilter()) {
             // Create new ExternalSourceExec with the (physical) pushed filter and the pushed ESQL expressions in logical space
@@ -370,7 +389,8 @@ public class PushFiltersToSource extends PhysicalOptimizerRules.ParameterizedOpt
             // and the conjuncts over reconciliation-cast columns the SPI did not already hand back.
             List<Expression> remainder = new ArrayList<>(partitionConjuncts);
             if (result.hasRemainder()) {
-                remainder.addAll(PhysicalNames.translateExpressionNames(result.remainder(), toLogical));
+                List<Expression> spiRemainder = result.remainder().stream().filter(e -> derivedBounds.contains(e) == false).toList();
+                remainder.addAll(PhysicalNames.translateExpressionNames(spiRemainder, toLogical));
             }
             for (Expression castConjunct : castConjuncts) {
                 if (remainder.contains(castConjunct) == false) {

@@ -15,13 +15,11 @@ import org.apache.lucene.search.Query;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.cluster.routing.IndexRouting;
 import org.elasticsearch.common.Explicit;
-import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.IndexFieldDataCache;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
@@ -48,6 +46,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 import static org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.MAX_DIMS_COUNT;
 import static org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.MIN_DIMS_FOR_DYNAMIC_FLOAT_MAPPING;
@@ -63,10 +62,19 @@ public final class DocumentParser {
 
     private final XContentParserConfiguration parserConfiguration;
     private final MappingParserContext mappingParserContext;
+    private final Function<Map<String, Object>, MappingBuilder> mappingBuilder;
 
-    DocumentParser(XContentParserConfiguration parserConfiguration, MappingParserContext mappingParserContext) {
+    /**
+     * @param mappingBuilder parses the decoded root object of a mapping that is already stored, for updating its fields
+     */
+    DocumentParser(
+        XContentParserConfiguration parserConfiguration,
+        MappingParserContext mappingParserContext,
+        Function<Map<String, Object>, MappingBuilder> mappingBuilder
+    ) {
         this.mappingParserContext = mappingParserContext;
         this.parserConfiguration = parserConfiguration;
+        this.mappingBuilder = mappingBuilder;
     }
 
     /**
@@ -91,7 +99,8 @@ public final class DocumentParser {
                 mappingLookup,
                 mappingParserContext,
                 source,
-                sourceObject.parser(parserConfiguration)
+                sourceObject.parser(parserConfiguration),
+                mappingBuilder
             )
         ) {
             context = ctx;
@@ -107,7 +116,7 @@ public final class DocumentParser {
         }
         assert context.path.pathAsText("").isEmpty() : "found leftover path elements: " + context.path.pathAsText("");
 
-        CompressedXContent dynamicUpdate = createDynamicUpdate(context);
+        DynamicMappingUpdate dynamicUpdate = context.buildDynamicUpdate();
 
         return new ParsedDocument(
             context.version(),
@@ -281,21 +290,6 @@ public final class DocumentParser {
         return new DocumentParsingException(context.parser().getTokenLocation(), "failed to parse: " + e.getMessage(), e);
     }
 
-    static CompressedXContent createDynamicUpdate(DocumentParserContext context) {
-        if (context.hasDynamicMappersOrRuntimeFields() == false) {
-            return null;
-        }
-        RootObjectMapper.Builder rootBuilder = context.updateRoot();
-        context.forEachDynamicMapper((fullPath, builder) -> rootBuilder.addDynamic(fullPath, null, builder, context));
-
-        for (RuntimeField runtimeField : context.getDynamicRuntimeFields()) {
-            rootBuilder.addRuntimeField(runtimeField);
-        }
-        MappingBuilder mappingBuilder = new MappingBuilder(rootBuilder, Map.of(), null);
-        mappingBuilder.normalize(MapperService.MergeReason.MAPPING_AUTO_UPDATE);
-        return mappingBuilder.toCompressedXContent();
-    }
-
     static void parseObjectOrNested(DocumentParserContext context) throws IOException {
         parseObjectOrNested(context, null);
     }
@@ -435,7 +429,7 @@ public final class DocumentParser {
         LuceneDocument nestedDoc = context.doc();
         LuceneDocument parentDoc = nestedDoc.getParent();
         IndexVersion indexVersion = context.indexSettings().getIndexVersionCreated();
-        boolean sliceEnabled = context.indexSettings().isSliceEnabled() && SliceIndexing.SLICE_FEATURE_FLAG.isEnabled();
+        boolean sliceEnabled = context.indexSettings().isSliceEnabled();
         if (nested.isIncludeInParent()) {
             addFields(indexVersion, nestedDoc, parentDoc, sliceEnabled);
         }
@@ -779,9 +773,6 @@ public final class DocumentParser {
             && context.isImmediateParentAnArray()) {
             if (mapper.supportStoringArrayOffsets()) {
                 context.getOffSetContext().maybeRecordEmptyArray(mapper.getOffsetFieldName());
-            } else if (mapper.storesArrayValuesInOrder()) {
-                // In-order values live in the field's own binary doc-values column, so the field name is just its full path.
-                mapper.recordEmptyArrayInOrder(context.doc());
             }
         }
         postProcessDynamicArrayMapping(context, lastFieldName, valueElements);
@@ -954,6 +945,21 @@ public final class DocumentParser {
         String fieldPath = context.path().pathAsText(fieldName);
         MappedFieldType fieldType = context.mappingLookup().getFieldType(fieldPath);
         if (fieldType != null) {
+            if (context.indexSettings().getMode().isStrictColumnar() && fieldType instanceof AbstractScriptFieldType<?> == false) {
+                // The field type of this path is not a runtime field, but no mapper that is reachable from the current parent exists
+                // for it. This happens when the parent has subobjects disabled and a dotted key addresses a field of a nested object,
+                // including a key of a flattened field (for example n.f.key). Silently dropping the
+                // value is not acceptable in strict columnar index modes, so we reject the document. This is because with other index
+                // modes these dotted field names would still be part of source or ignored source and subobjects option is always disabled.
+                throw new DocumentParsingException(
+                    XContentLocation.UNKNOWN,
+                    "field ["
+                        + fieldPath
+                        + "] can not be indexed as a leaf field of ["
+                        + context.parent().fullPath()
+                        + "]: it is mapped as part of a nested or flattened object. Use object notation instead of a dotted field name."
+                );
+            }
             // we haven't found a mapper with this name above, which means if a field type is found it is for sure a runtime field.
             assert fieldType.hasDocValues() == false && fieldType.isAggregatable() && fieldType.isSearchable();
             return noopFieldMapper(fieldPath);
@@ -1090,14 +1096,16 @@ public final class DocumentParser {
             MappingLookup mappingLookup,
             MappingParserContext mappingParserContext,
             SourceToParse source,
-            XContentParser parser
+            XContentParser parser,
+            Function<Map<String, Object>, MappingBuilder> mappingBuilder
         ) throws IOException {
             super(
                 mappingLookup,
                 mappingParserContext,
                 source,
                 mappingLookup.getMapping().getRoot(),
-                ObjectMapper.Dynamic.getRootDynamic(mappingLookup)
+                ObjectMapper.Dynamic.getRootDynamic(mappingLookup),
+                mappingBuilder
             );
             IndexSettings indexSettings = mappingParserContext.getIndexSettings();
             BytesRef tsid = source.tsid();

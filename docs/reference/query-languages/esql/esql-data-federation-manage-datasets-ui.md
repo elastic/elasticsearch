@@ -3,16 +3,13 @@ navigation_title: "Manage in UI"
 description: "Create, view, and edit ES|QL Data Federation datasets with the Add dataset wizard in Kibana."
 applies_to:
   stack: preview 9.6+, experimental =9.5
-  serverless: unavailable
+  serverless: preview
 products:
   - id: elasticsearch
   - id: kibana
 ---
 
 # Create and manage datasets in the {{kib}} UI
-
-:::{include} _snippets/data-federation/experimental-warning.md
-:::
 
 In the {{kib}} UI, you create and manage datasets from the **Datasets** tab under **Data management** > **{{esql}} Data Federation**.
 
@@ -67,7 +64,7 @@ Change settings in these cases:
   - For files without a header row, turn off **Header row**. Columns are then named by position, such as `col0` and `col1`.
   - For files that mark missing values with a string such as `NA`, set **Null value**.
 - Your dates in CSV, TSV, or NDJSON files aren't in ISO 8601 format: set **Date and time format**.
-- Your folder paths encode values in a pattern other than `key=value`: set **Partition detection** to **Template** and describe the pattern.
+- Your folder paths encode values in a pattern other than `key=value`: set **Partition detection** to **Template** and describe the pattern in **Partition path**. {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` Optionally declare column types with `partition_types`. For ready-to-use layouts, refer to [define partition paths](esql-data-federation-patterns.md#define-partition-paths).
 - Some rows are malformed: by default, one bad row fails the query. To skip bad rows or read their bad fields as null, change **Error mode**.
 
 For CSV and TSV files, the settings you're most likely to change are grouped under **Commonly adjusted settings**, with each field's default shown below it:

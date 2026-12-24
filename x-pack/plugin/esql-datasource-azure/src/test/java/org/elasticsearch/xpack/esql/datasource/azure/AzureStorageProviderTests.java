@@ -16,6 +16,9 @@ import com.azure.core.http.HttpHeaders;
 import com.azure.core.http.HttpMethod;
 import com.azure.core.http.HttpRequest;
 import com.azure.core.http.HttpResponse;
+import com.azure.core.http.rest.PagedFlux;
+import com.azure.core.http.rest.PagedIterable;
+import com.azure.core.http.rest.PagedResponseBase;
 import com.azure.identity.CredentialUnavailableException;
 import com.azure.storage.blob.models.BlobErrorCode;
 import com.azure.storage.blob.models.BlobItem;
@@ -31,11 +34,14 @@ import org.elasticsearch.env.TestEnvironment;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.workloadidentity.spi.WorkloadIdentityIssuerClient;
 import org.elasticsearch.workloadidentity.spi.WorkloadIdentityRegistry;
+import org.elasticsearch.xpack.esql.datasources.BudgetedStorageProvider;
+import org.elasticsearch.xpack.esql.datasources.FileSplitProvider;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.StorageIterator;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
-import org.elasticsearch.xpack.esql.datasources.spi.TestConnectionNotSupportedException;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -52,6 +58,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.Matchers.containsString;
 
@@ -66,6 +73,15 @@ public class AzureStorageProviderTests extends ESTestCase {
     public void testSupportedSchemes() {
         AzureStorageProvider provider = new AzureStorageProvider(null, null, null);
         assertEquals(List.of("wasbs", "wasb"), provider.supportedSchemes());
+    }
+
+    public void testNullConfigurationNamesTheMissingAuthSettingsOnFirstUse() {
+        AzureStorageProvider provider = new AzureStorageProvider((AzureConfiguration) null, null, null);
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> provider.newObject(StoragePath.of("wasbs://myaccount.blob.core.windows.net/container/data/sales.parquet"))
+        );
+        assertEquals(AzureConfiguration.UNRESOLVED_AUTH_MESSAGE, e.getMessage());
     }
 
     public void testInvalidSchemeThrows() {
@@ -508,27 +524,27 @@ public class AzureStorageProviderTests extends ESTestCase {
 
     /**
      * Container-scoped credentials deny the account-wide Get Account Info call with 403
-     * {@code AuthorizationPermissionMismatch}. That must map to untestable — the credentials
+     * {@code AuthorizationPermissionMismatch}. That is not a failure of the test — the credentials
      * are valid for the bucket, they just lack account-wide listing rights.
-     * A null error-code 403 also maps to untestable (conservative: we don't know which kind it is).
+     * A 403 without an error code is not container-scoped: it may come from a proxy that never reached Azure.
      */
-    public void testContainerScoped403IsUntestable() {
+    public void testContainerScoped403IsContainerScoped() {
         assertTrue(
             "AuthorizationPermissionMismatch must be considered container-scoped",
             AzureStorageProvider.isContainerScoped403(blobStorageExceptionWithErrorCode(403, "AuthorizationPermissionMismatch"))
         );
-        assertTrue(
-            "null error code must be treated as container-scoped (conservative)",
+        assertFalse(
+            "null error code must not be treated as container-scoped",
             AzureStorageProvider.isContainerScoped403(new BlobStorageException("403 bare", new StatusOnlyHttpResponse(403), null))
         );
     }
 
     /**
      * Wrong-key credentials return 403 {@code AuthenticationFailed}. That must NOT be treated as
-     * untestable — the credentials are definitively wrong, and the probe must report failure so the
-     * user knows to fix them rather than "create a dataset to validate access".
+     * container-scoped — the credentials are definitively wrong, and the probe must report failure so the
+     * user knows to fix them.
      */
-    public void testAuthenticationFailed403IsNotUntestable() {
+    public void testAuthenticationFailed403IsNotContainerScoped() {
         assertFalse(
             "AuthenticationFailed must not be treated as container-scoped",
             AzureStorageProvider.isContainerScoped403(blobStorageExceptionWithErrorCode(403, "AuthenticationFailed"))
@@ -639,31 +655,170 @@ public class AzureStorageProviderTests extends ESTestCase {
         assertNotNull(provider);
     }
 
-    public void testTestConnectionAnonymousIsUntestable() {
+    public void testTestConnectionAnonymousSucceeds() {
         // testConnection() short-circuits on isAnonymous() before attempting to build the client.
         AzureConfiguration config = AzureConfiguration.fromFields(null, null, null, null, null, "anonymous");
         AzureStorageProvider provider = new AzureStorageProvider(config, null, null);
-        TestConnectionNotSupportedException ex = expectThrows(TestConnectionNotSupportedException.class, provider::testConnection);
-        assertThat(ex.getMessage(), containsString("anonymous"));
+        provider.testConnection();
     }
 
-    public void testTestConnectionManagedIdentityWithoutAccountIsUntestable() {
-        // managed_identity without account or endpoint: pre-check in testConnection() short-circuits
+    public void testTestConnectionManagedIdentityWithoutAccountSucceeds() {
+        // managed_identity without account or endpoint: pre-check in testConnection() returns
         // before calling clients(null), so no client is built and no network call is made.
         AzureConfiguration config = AzureConfiguration.fromFields(null, null, null, null, null, "managed_identity");
         AzureStorageProvider provider = new AzureStorageProvider(config, null, null);
-        TestConnectionNotSupportedException ex = expectThrows(TestConnectionNotSupportedException.class, provider::testConnection);
-        assertThat(ex.getMessage(), containsString("managed_identity"));
+        provider.testConnection();
     }
 
-    public void testTestConnectionFederatedIdentityWithoutAccountIsUntestable() {
-        // federated_identity without account or endpoint: the pre-check in testConnection() short-circuits
+    public void testTestConnectionFederatedIdentityWithoutAccountSucceeds() {
+        // federated_identity without account or endpoint: the pre-check in testConnection() returns
         // before any client call. tenant_id + client_id are required by validation when auth=federated_identity.
         AzureConfiguration config = AzureConfiguration.fromMap(
             Map.of("auth", "federated_identity", "tenant_id", "test-tenant", "client_id", "test-client")
         );
         AzureStorageProvider provider = new AzureStorageProvider(config, null, null);
-        TestConnectionNotSupportedException ex = expectThrows(TestConnectionNotSupportedException.class, provider::testConnection);
-        assertThat(ex.getMessage(), containsString("federated_identity"));
+        provider.testConnection();
+    }
+
+    public void testCollectChildrenSinglePageOneRequestBudget() throws Exception {
+        for (String terminalToken : new String[] { null, "" }) {
+            PagedIterable<BlobItem> paged = pagedBlobs(
+                List.of(
+                    new PagedResponseBase<>(null, 200, new HttpHeaders(), List.of(blobItem("data/a.parquet", 10L)), terminalToken, null)
+                )
+            );
+            AtomicInteger reservations = new AtomicInteger();
+            StorageProvider budgeted = BudgetedStorageProvider.wrap(
+                syntheticListProvider(paged, "wasbs://account.blob.core.windows.net/c/"),
+                fixedBudgetGate(1, reservations)
+            );
+            StorageChildren children = budgeted.listChildren(StoragePath.of("wasbs://account.blob.core.windows.net/c/data/"), 10);
+            assertNotNull(children);
+            assertEquals(1, children.files().size());
+            assertEquals("wasbs://account.blob.core.windows.net/c/data/a.parquet", children.files().get(0).path().toString());
+            assertEquals(1, reservations.get());
+        }
+    }
+
+    public void testCollectChildrenTwoPagesStopsAfterTerminalToken() throws Exception {
+        PagedIterable<BlobItem> paged = pagedBlobs(
+            List.of(
+                new PagedResponseBase<>(null, 200, new HttpHeaders(), List.of(blobItem("data/a.parquet", 10L)), "next", null),
+                new PagedResponseBase<>(null, 200, new HttpHeaders(), List.of(blobItem("data/b.parquet", 20L)), null, null)
+            )
+        );
+        AtomicInteger reservations = new AtomicInteger();
+        StorageProvider budgeted = BudgetedStorageProvider.wrap(
+            syntheticListProvider(paged, "wasbs://account.blob.core.windows.net/c/"),
+            fixedBudgetGate(2, reservations)
+        );
+        StorageChildren children = budgeted.listChildren(StoragePath.of("wasbs://account.blob.core.windows.net/c/data/"), 10);
+        assertNotNull(children);
+        assertEquals(2, children.files().size());
+        assertEquals(2, reservations.get());
+    }
+
+    public void testAzureStorageIteratorSinglePageOneRequestBudget() throws Exception {
+        for (String terminalToken : new String[] { null, "" }) {
+            PagedIterable<BlobItem> paged = pagedBlobs(
+                List.of(
+                    new PagedResponseBase<>(null, 200, new HttpHeaders(), List.of(blobItem("data/a.parquet", 10L)), terminalToken, null)
+                )
+            );
+            AtomicInteger reservations = new AtomicInteger();
+            StorageProvider budgeted = BudgetedStorageProvider.wrap(
+                syntheticListProvider(paged, "wasbs://account.blob.core.windows.net/c/"),
+                fixedBudgetGate(1, reservations)
+            );
+            try (StorageIterator it = budgeted.listObjects(StoragePath.of("wasbs://account.blob.core.windows.net/c/data/"), false)) {
+                assertTrue(it.hasNext());
+                assertEquals("wasbs://account.blob.core.windows.net/c/data/a.parquet", it.next().path().toString());
+                assertFalse(it.hasPendingLazyRequest());
+                assertFalse(it.hasNext());
+            }
+            assertEquals(1, reservations.get());
+        }
+    }
+
+    private static BlobItem blobItem(String name, long size) {
+        return new BlobItem().setName(name).setProperties(properties(size));
+    }
+
+    private static PagedIterable<BlobItem> pagedBlobs(List<PagedResponseBase<Void, BlobItem>> pages) {
+        PagedFlux<BlobItem> flux = new PagedFlux<>(() -> Mono.just(pages.get(0)), token -> {
+            for (int i = 0; i < pages.size() - 1; i++) {
+                if (token.equals(pages.get(i).getContinuationToken())) {
+                    return Mono.just(pages.get(i + 1));
+                }
+            }
+            return Mono.empty();
+        });
+        return new PagedIterable<>(flux);
+    }
+
+    private static FileSplitProvider.WarmingGate fixedBudgetGate(int maxRequests, AtomicInteger reservations) {
+        return new FileSplitProvider.WarmingGate() {
+            @Override
+            public int maxFooterConcurrency(int defaultConcurrency) {
+                return defaultConcurrency;
+            }
+
+            @Override
+            public IoReservation tryReserveIo(int requestedRequests, long requestedBytes) {
+                int used = reservations.addAndGet(requestedRequests);
+                if (used > maxRequests) {
+                    return null;
+                }
+                return (actualBytes, actualRequests) -> {};
+            }
+
+            @Override
+            public void recordUnreservedIo(long actualBytes, long actualRequests) {}
+
+            @Override
+            public void onThrottled() {}
+        };
+    }
+
+    private static StorageProvider syntheticListProvider(PagedIterable<BlobItem> paged, String pathPrefix) {
+        return new StorageProvider() {
+            @Override
+            public StorageObject newObject(StoragePath path) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public StorageObject newObject(StoragePath path, long length) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public StorageObject newObject(StoragePath path, long length, Instant lastModified) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public StorageIterator listObjects(StoragePath prefix, boolean recursive) {
+                return new AzureStorageProvider.AzureStorageIterator(paged, prefix, "c");
+            }
+
+            @Override
+            public StorageChildren listChildren(StoragePath prefix, int limit) {
+                return AzureStorageProvider.collectChildren(paged, pathPrefix, limit);
+            }
+
+            @Override
+            public boolean exists(StoragePath path) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public List<String> supportedSchemes() {
+                return List.of("wasbs");
+            }
+
+            @Override
+            public void close() {}
+        };
     }
 }

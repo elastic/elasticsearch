@@ -15,8 +15,11 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import org.elasticsearch.gradle.DistributionDownloadPlugin
 import org.elasticsearch.gradle.Version
 import org.elasticsearch.gradle.VersionProperties
+import org.elasticsearch.gradle.internal.BwcVersions
+import org.elasticsearch.gradle.internal.ProjectDirectoriesService
 import org.elasticsearch.gradle.internal.ResolveAllDependencies
 import org.elasticsearch.gradle.internal.checks.ValidateBuildGradleScriptsTask
+import org.elasticsearch.gradle.internal.info.DevelopmentBranchesValueSource
 import org.elasticsearch.gradle.util.GradleUtils
 
 import groovy.xml.XmlParser;
@@ -61,8 +64,8 @@ version = VersionProperties.elasticsearch
 /**
  * Here we package and aggregation zip file containing all maven artifacts we want to
  * publish to maven central.
- * The aggregation is done by picking all projects that have the elasticsearch.publish plugin applied,
- * indicating the artifact is meant for beeing published to maven central.
+ * The aggregation depends on all projects; only those that have the elasticsearch.publish plugin applied,
+ * indicating the artifact is meant for beeing published to maven central, expose a publication variant.
  * */
 nmcpAggregation {
   // nmcp 1.6.x strips the non-required `.sha256` checksums by default. Keep publishing them
@@ -74,10 +77,12 @@ nmcpAggregation {
   allowDuplicateProjectNames = true
 }
 
-def nmcpConsumerConfiguration = configurations.named('nmcpAggregation')
-allprojects { publishedProject ->
-  publishedProject.pluginManager.withPlugin('maven-publish') {
-    rootProject.dependencies.add(nmcpConsumerConfiguration.name, rootProject.dependencies.project(path: publishedProject.path))
+// Declare a dependency on every other project instead of discovering the projects that apply maven-publish, which
+// would require walking them. nmcp resolves the aggregation configuration through a lenient artifact view that only
+// keeps nmcp publication variants, so projects that don't publish drop out.
+ProjectDirectoriesService.of(project).projectPaths.each { projectPath ->
+  if (projectPath != project.path) {
+    dependencies.add('nmcpAggregation', dependencies.project(path: projectPath))
   }
 }
 
@@ -90,6 +95,13 @@ tasks.named('nmcpZipAggregation').configure {
 
   dependsOn gradle.includedBuild('build-tools').task(':nmcpZipAllPublications')
   from(zipTree("build-tools/build/nmcp/zip/allPublications.zip"))
+}
+
+tasks.named('prepareDraSnapshotMavenAggregation').configure {
+  // This task reuses nmcpZipAggregation's copy-spec source, which includes the build-tools
+  // zip above via a plain file path. That path carries no task dependency, and the dependsOn
+  // declared on nmcpZipAggregation is not inherited, so wire the build-tools zip task explicitly.
+  dependsOn gradle.includedBuild('build-tools').task(':nmcpZipAllPublications')
 }
 
 /**
@@ -106,170 +118,105 @@ tasks.named('nmcpZipAggregation').configure {
  * */
 
 
-class StepExpansion {
-  String templatePath
-  List<Version> versions
-  String variable
-}
-
-class ListExpansion {
-  List<Version> versions
-  String variable
-}
-
 // Filters out intermediate patch releases to reduce the load of CI testing
 def filterIntermediatePatches = { List<Version> versions ->
   versions.groupBy { "${it.major}.${it.minor}" }.values().collect { it.max() }
 }
 
+// Writes the version lists CI tests against. Pipelines read them when they are uploaded (see
+// .buildkite/scripts/pipelines/render.ts and .buildkite/scripts/pull-request), so no pipeline file is generated here.
 tasks.register("updateCIBwcVersions") {
-  def writeVersions = { File file, List<Version> versions ->
+  // resolve files via a captured directory; calling project.file() from closures at execution time is unsupported by the configuration cache
+  def projectDir = layout.projectDirectory
+  // BwcVersions itself is not configuration cache safe (its version list is transient), so capture the lists
+  def indexCompatible = project.buildParams.bwcVersions.indexCompatible
+  def unreleasedIndexCompatible = project.buildParams.bwcVersions.unreleasedIndexCompatible
+  def released = project.buildParams.bwcVersions.released
+  def currentMajor = VersionProperties.elasticsearchVersion.major
+  def currentMinor = VersionProperties.elasticsearchVersion.minor
+  def writeVersions = { File file, String key, List<Version> versions ->
     file.text = ""
-    file << "BWC_VERSION:\n"
+    file << "${key}:\n"
     versions.each {
       file << "  - \"$it\"\n"
     }
   }
 
-  def writeBuildkitePipeline = { String outputFilePath,
-                                 String pipelineTemplatePath,
-                                 List<ListExpansion> listExpansions,
-                                 List<StepExpansion> stepExpansions = [] ->
-    def outputFile = file(outputFilePath)
-    def pipelineTemplate = file(pipelineTemplatePath)
-
-    def pipeline = pipelineTemplate.text
-
-    listExpansions.each { expansion ->
-      def listString = "[" + expansion.versions.collect { "\"${it}\"" }.join(", ") + "]"
-      pipeline = pipeline.replaceAll('\\$' + expansion.variable, listString)
-    }
-
-    stepExpansions.each { expansion ->
-      def steps = ""
-      expansion.versions.each {
-        steps += "\n" + file(expansion.templatePath).text.replaceAll('\\$BWC_VERSION', it.toString())
-      }
-      pipeline = pipeline.replaceAll(' *\\$' + expansion.variable, steps)
-    }
-
-    outputFile.text = "# This file is auto-generated. See ${pipelineTemplatePath}\n" + pipeline
-  }
-
-  // Writes a Buildkite pipelime from a template, and replaces a variable with an array of versions
-  // Useful for writing a list of versions in a matrix configuration
-  def expandList = { String outputFilePath, String pipelineTemplatePath, String variable, List<Version> versions ->
-    writeBuildkitePipeline(outputFilePath, pipelineTemplatePath, [new ListExpansion(versions: versions, variable: variable)])
-  }
-
-  // Writes a Buildkite pipeline from a template, and replaces $BWC_STEPS with a list of steps, one for each version
-  // Useful when you need to configure more versions than are allowed in a matrix configuration
-  def expandBwcSteps = { String outputFilePath, String pipelineTemplatePath, String stepTemplatePath, List<Version> versions ->
-    writeBuildkitePipeline(
-      outputFilePath,
-      pipelineTemplatePath,
-      [],
-      [new StepExpansion(templatePath: stepTemplatePath, versions: versions, variable: "BWC_STEPS")]
-    )
-  }
-
   doLast {
-    writeVersions(file(".ci/bwcVersions"), filterIntermediatePatches(buildParams.bwcVersions.indexCompatible))
-    writeVersions(file(".ci/snapshotBwcVersions"), filterIntermediatePatches(buildParams.bwcVersions.unreleasedIndexCompatible))
-    expandList(
-      ".buildkite/pipelines/intake.yml",
-      ".buildkite/pipelines/intake.template.yml",
-      "BWC_LIST",
-      filterIntermediatePatches(buildParams.bwcVersions.unreleasedIndexCompatible)
+    writeVersions(projectDir.file(".ci/bwcVersions").asFile, "BWC_VERSION", filterIntermediatePatches(indexCompatible))
+    writeVersions(
+      projectDir.file(".ci/snapshotBwcVersions").asFile,
+      "BWC_VERSION",
+      filterIntermediatePatches(unreleasedIndexCompatible)
     )
-    expandList(
-      ".buildkite/pipelines/periodic-fwc.yml",
-      ".buildkite/pipelines/periodic-fwc.template.yml",
-      "FWC_LIST",
-      buildParams.bwcVersions.released.findAll { it.major == VersionProperties.elasticsearchVersion.major && it.minor == VersionProperties.elasticsearchVersion.minor }
-    )
-    writeBuildkitePipeline(
-      ".buildkite/pipelines/periodic.yml",
-      ".buildkite/pipelines/periodic.template.yml",
-      [
-        new ListExpansion(versions: filterIntermediatePatches(buildParams.bwcVersions.unreleasedIndexCompatible), variable: "BWC_LIST"),
-      ],
-      [
-        new StepExpansion(
-          templatePath: ".buildkite/pipelines/periodic.bwc.template.yml",
-          versions: filterIntermediatePatches(buildParams.bwcVersions.indexCompatible),
-          variable: "BWC_STEPS"
-        ),
-      ]
-    )
-
-    writeBuildkitePipeline(
-      ".buildkite/pipelines/periodic-java-ea.yml",
-      ".buildkite/pipelines/periodic-java-ea.template.yml",
-      [
-        new ListExpansion(versions: filterIntermediatePatches(buildParams.bwcVersions.unreleasedIndexCompatible), variable: "BWC_LIST"),
-      ],
-      [
-        new StepExpansion(
-          templatePath: ".buildkite/pipelines/periodic-java-ea.bwc.template.yml",
-          versions: filterIntermediatePatches(buildParams.bwcVersions.indexCompatible),
-          variable: "BWC_STEPS"
-        ),
-      ]
-    )
-
-    expandBwcSteps(
-      ".buildkite/pipelines/periodic-packaging.yml",
-      ".buildkite/pipelines/periodic-packaging.template.yml",
-      ".buildkite/pipelines/periodic-packaging.bwc.template.yml",
-      filterIntermediatePatches(buildParams.bwcVersions.indexCompatible)
+    // forward compatibility tests run against the released patches of this branch's own minor
+    writeVersions(
+      projectDir.file(".ci/fwcVersions").asFile,
+      "FWC_VERSION",
+      released.findAll { it.major == currentMajor && it.minor == currentMinor }
     )
   }
 }
 
 tasks.register("verifyVersions") {
-  def verifyCiYaml = { File file, List<Version> versions ->
-    String ciYml = file.text
-    versions.each {
-      if (ciYml.contains("\"$it\"\n") == false) {
-        throw new Exception("${file} is outdated, run `./gradlew updateCIBwcVersions` and check in the results")
-      }
-    }
-  }
+  // Capture everything needed at execution time during configuration to stay compatible with the configuration cache
+  boolean offline = gradle.startParameter.offline
+  // BwcVersions does not serialize its full version list, so capture the plain version data. Use the version list that does not
+  // depend on branches.json, as this task loads the development branches itself below.
+  Version currentVersion = VersionProperties.elasticsearchVersion
+  def allVersionsProvider = buildParams.allVersionsProvider
+  // branches.json is a remote file that can change without any local change. Querying this provider only at execution time
+  // makes Gradle fetch it on every run, also when reusing the configuration cache, so we always validate the latest state.
+  def developmentBranchesProvider = DevelopmentBranchesValueSource.developmentBranches(project)
+  File bwcVersionsFile = file(".ci/bwcVersions")
+  File snapshotBwcVersionsFile = file(".ci/snapshotBwcVersions")
+  File backportConfigFile = file(".backportrc.json")
+  String elasticsearchVersion = VersionProperties.elasticsearch
   doLast {
-    if (gradle.startParameter.isOffline()) {
+    if (offline) {
       throw new GradleException("Must run in online mode to verify versions")
     }
+    def bwcVersions = new BwcVersions(currentVersion, allVersionsProvider.get(), developmentBranchesProvider.get())
     // Read the list from maven central.
     // Fetch the metadata and parse the xml into Version instances because it's more straight forward here
     // rather than bwcVersion ( VersionCollection ).
     new URL('https://repo1.maven.org/maven2/org/elasticsearch/elasticsearch/maven-metadata.xml').openStream().withStream { s ->
-      buildParams.bwcVersions.compareToAuthoritative(
+      bwcVersions.compareToAuthoritative(
         new XmlParser().parse(s)
           .versioning.versions.version
           .collect { it.text() }.findAll { it ==~ /\d+\.\d+\.\d+/ }
           .collect { Version.fromString(it) }
       )
     }
-    verifyCiYaml(file(".ci/bwcVersions"), filterIntermediatePatches(buildParams.bwcVersions.indexCompatible))
-    verifyCiYaml(file(".ci/snapshotBwcVersions"), buildParams.bwcVersions.unreleasedIndexCompatible)
+    [
+      (bwcVersionsFile): filterIntermediatePatches(bwcVersions.indexCompatible),
+      (snapshotBwcVersionsFile): bwcVersions.unreleasedIndexCompatible
+    ].each { File ciFile, List<Version> expectedVersions ->
+      String ciYml = ciFile.text
+      expectedVersions.each {
+        if (ciYml.contains("\"$it\"\n") == false) {
+          throw new GradleException("${ciFile} is outdated, run `./gradlew updateCIBwcVersions` and check in the results")
+        }
+      }
+    }
 
     // Make sure backport bot config file is up to date
-    JsonNode backportConfig = new ObjectMapper().readTree(file(".backportrc.json"))
-    buildParams.bwcVersions.forPreviousUnreleased { unreleasedVersion ->
+    JsonNode backportConfig = new ObjectMapper().readTree(backportConfigFile)
+    bwcVersions.forPreviousUnreleased { unreleasedVersion ->
+      String unreleasedBranch = unreleasedVersion.branch
       boolean valid = backportConfig.get("targetBranchChoices").elements().any { branchChoice ->
         if (branchChoice.isObject()) {
-          return branchChoice.get("name").textValue() == unreleasedVersion.branch
+          return branchChoice.get("name").textValue() == unreleasedBranch
         } else {
-          return branchChoice.textValue() == unreleasedVersion.branch
+          return branchChoice.textValue() == unreleasedBranch
         }
       }
       if (valid == false) {
-        throw new GradleException("No branch choice exists for development branch ${unreleasedVersion.branch} in .backportrc.json.")
+        throw new GradleException("No branch choice exists for development branch ${unreleasedBranch} in .backportrc.json.")
       }
     }
     String versionMapping = backportConfig.get("branchLabelMapping").fields().find { it.value.textValue() == 'main' }.key
-    String expectedMapping = "^v${versions.elasticsearch.replaceAll('-SNAPSHOT', '')}\$"
+    String expectedMapping = "^v${elasticsearchVersion.replaceAll('-SNAPSHOT', '')}\$"
     if (versionMapping != expectedMapping) {
       throw new GradleException(
         "Backport label mapping for branch 'main' is '${versionMapping}' but should be " +
@@ -310,6 +257,25 @@ if (project.gradle.startParameter.taskNames.any(isCiSplitTask)) {
   bwc_tests_enabled = false
 }
 
+// Which CI part runs each project's share of a split suite: checkPartN, v<version>#bwcTestPartN and bcUpgradeTestPartN.
+// .ci/test-parts/<suite>.json places projects by measured duration (see .ci/test-parts/README.md); a project it doesn't
+// list goes to a part picked by a stable hash of its path, so an assignment only needs regenerating to keep the parts
+// balanced, never to keep them complete. The part tasks exist only on CI (or with -DisCI), so local builds neither read
+// the assignments nor register the part tasks.
+def ciPartAssignments = buildParams.ci ? ['check', 'bwc', 'bc-upgrade'].collectEntries { suite ->
+  [(suite): new ObjectMapper().readTree(file(".ci/test-parts/${suite}.json"))]
+} : [:]
+def ciPart = { String suite, String path ->
+  JsonNode assignment = ciPartAssignments[suite]
+  JsonNode assigned = assignment.get('projects').get(path)
+  int parts = assignment.get('parts').asInt()
+  int part = assigned != null ? assigned.asInt() : Math.floorMod(path.hashCode(), parts) + 1
+  // a part outside 1..parts would register a task no pipeline runs, silently skipping the project's tests
+  if (part < 1 || part > parts) {
+    throw new GradleException(".ci/test-parts/${suite}.json assigns ${path} to part ${part}, outside 1..${parts}")
+  }
+  return "Part" + part
+}
 
 allprojects {
   // We disable this plugin for now till we shaked out the issues we see
@@ -354,23 +320,24 @@ allprojects {
     }
   }
 
-  def splitForCI = { proj, partString ->
-    proj.tasks.register("check$partString") {
+  def splitForCI = { proj ->
+    proj.tasks.register("check${ciPart('check', proj.path)}") {
       dependsOn 'check'
       withReleaseBuild {
         dependsOn 'assemble'
       }
     }
 
-    proj.tasks.addRule("Pattern: v<BWC_VERSION>#bwcTest$partString") { name ->
-      if (name.endsWith("#bwcTest$partString")) {
+    def bwcPart = ciPart('bwc', proj.path)
+    proj.tasks.addRule("Pattern: v<BWC_VERSION>#bwcTest$bwcPart") { name ->
+      if (name.endsWith("#bwcTest$bwcPart")) {
         proj.project.getTasks().register(name) {
-          task -> task.dependsOn(proj.tasks.named { tskName -> tskName == (name - partString) })
+          task -> task.dependsOn(proj.tasks.named { tskName -> tskName == (name - bwcPart) })
         }
       }
     }
 
-    proj.tasks.register("bcUpgradeTest$partString") {
+    proj.tasks.register("bcUpgradeTest${ciPart('bc-upgrade', proj.path)}") {
       dependsOn tasks.matching { it.name == 'bcUpgradeTest' }
       withReleaseBuild {
         dependsOn 'assemble'
@@ -379,31 +346,8 @@ allprojects {
   }
 
   plugins.withId('lifecycle-base') {
-    if (project.path.startsWith(":x-pack:")) {
-      if (project.path.contains("security") || project.path.contains(":ml")) {
-        splitForCI(project, "Part4")
-      } else if (project.path.contains(":esql-datasource") || project.path.contains(":esql-core")) {
-        splitForCI(project, "Part5")
-      } else if (project.path.contains(":esql:qa") && project.path.contains("multi-node")) {
-        splitForCI(project, "Part5")
-      } else if (project.path.contains(":esql:qa")) {
-        splitForCI(project, "Part3")
-      } else if (project.path.contains(":eql") || project.path.contains(":sql") || project.path.contains(":transform") ||
-          project.path.contains("multi-node") || project.path.contains(":inference")) {
-        splitForCI(project, "Part5")
-      } else if (project.path.contains("ql")) {
-        splitForCI(project, "Part3")
-      } else if (project.path == ":x-pack:plugin") {
-        splitForCI(project, "Part1")
-      } else {
-        splitForCI(project, "Part2")
-      }
-    } else if (project.path.startsWith(":qa:") || project.path.startsWith(":test:")) {
-      splitForCI(project, "Part6")
-    } else if (project.path.startsWith(":libs:")) {
-      splitForCI(project, "Part6")
-    } else {
-      splitForCI(project, "Part1")
+    if (buildParams.ci) {
+      splitForCI(project)
     }
     tasks.register('functionalTests') {
       dependsOn 'check'
@@ -426,15 +370,10 @@ allprojects {
     }
   }
 
-  project.afterEvaluate {
-    // Ensure similar tasks in dependent projects run first. The projectsEvaluated here is
-    // important because, while dependencies.all will pickup future dependencies,
-    // it is not necessarily true that the task exists in both projects at the time
-    // the dependency is added.
-    if (project.path == ':test:framework') {
-      // :test:framework:test cannot run before and after :server:test
-      return
-    }
+  // Ensure similar tasks in dependent projects run first. tasks.matching(...).configureEach is lazy, so tasks
+  // registered later are still picked up and no afterEvaluate is needed.
+  // :test:framework:test cannot run before and after :server:test
+  if (project.path != ':test:framework') {
     tasks.matching { it.name.equals('integTest') }.configureEach { integTestTask ->
       integTestTask.mustRunAfter tasks.matching { it.name.equals("test") }
     }
@@ -535,12 +474,14 @@ tasks.named("precommit") {
   dependsOn gradle.includedBuild('build-tools-internal').task(':precommit')
 }
 
-tasks.named("checkPart1").configure {
-}
-
 tasks.register("validateBuildGradleScripts", ValidateBuildGradleScriptsTask).configure {
   scriptFiles.from(fileTree(project.layout.settingsDirectory) {
-    include "**/build.gradle"
+    // all Gradle scripts (build, settings and precompiled script plugins); most rules only apply to build.gradle files
+    include "**/*.gradle"
+    // Groovy build logic, where dynamic Ant calls are invisible to the ArchUnit checks
+    include "build-conventions/src/main/**/*.groovy"
+    include "build-tools/src/main/**/*.groovy"
+    include "build-tools-internal/src/main/**/*.groovy"
     exclude "**/build/**"
     // Fixture build scripts under test resources model external repositories rather than this repository's build logic.
     exclude "**/src/**/resources/**"
@@ -563,12 +504,34 @@ tasks.register("validateBuildGradleScripts", ValidateBuildGradleScriptsTask).con
       'x-pack/qa/smoke-test-plugins/build.gradle',
       'x-pack/qa/smoke-test-plugins-ssl/build.gradle',
     ],
-    // Measured on main ff3ed1ce5a62. Counts are direct model references, not action counts.
-    'execution-closure-project-reference': [
-      'build.gradle::6',
-      'modules/lang-painless/build.gradle::4',
-      'qa/vector/build.gradle::1',
-    ],
+    'cross-project-iteration': [
+      'build.gradle',
+      'distribution/archives/build.gradle',
+      'distribution/docker/build.gradle',
+      'distribution/packages/build.gradle',
+      'libs/build.gradle',
+      'modules/ip-location/qa/build.gradle',
+      'plugins/examples/build.gradle',
+      'qa/stable-api/build.gradle',
+      'test/build.gradle',
+      'test/external-modules/build.gradle',
+      'x-pack/build.gradle',
+      'x-pack/plugin/ent-search/qa/build.gradle',
+      'x-pack/plugin/esql-datasource-csv/build.gradle',
+      'x-pack/plugin/esql-datasource-gcs/build.gradle',
+      'x-pack/plugin/esql-datasource-grpc/build.gradle',
+      'x-pack/plugin/esql-datasource-iceberg/build.gradle',
+      'x-pack/plugin/esql-datasource-ndjson/build.gradle',
+      'x-pack/plugin/esql-datasource-orc/build.gradle',
+      'x-pack/plugin/esql-datasource-parquet/build.gradle',
+      'x-pack/plugin/esql/compute/build.gradle',
+      'x-pack/plugin/esql/qa/build.gradle',
+      'x-pack/plugin/esql/qa/server/build.gradle',
+      'x-pack/plugin/sql/build.gradle',
+      'x-pack/plugin/sql/qa/server/build.gradle',
+      'x-pack/plugin/transform/qa/build.gradle',
+      'x-pack/qa/multi-project/build.gradle',
+    ]
   ])
 }
 
@@ -610,6 +573,7 @@ tasks.register("checkBuildLogic").configure {
     // Explicit task path — runs only the REST variants (csvSpecTests runs in its own Qa1 job).
     ':x-pack:plugin:esql:qa:server:single-node:releaseTestCheckRest',
     ':x-pack:plugin:esql:qa:server:multi-clusters',
+    ':x-pack:plugin:esql:qa:server:arrow-interop',
   ],
   releaseTestCheckEsqlDatasourceCore: [
     ':x-pack:plugin:esql-datasource-azure',

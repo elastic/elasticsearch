@@ -15,8 +15,9 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.plugins.internal.MeteringModel;
+import org.elasticsearch.sourcebatch.Slicer;
 import org.elasticsearch.sourcebatch.SourceBatch;
-import org.elasticsearch.sourcebatch.SourceRow;
+import org.elasticsearch.sourcebatch.SourceRowCursor;
 import org.elasticsearch.sourcebatch.SourceSchema;
 
 /**
@@ -42,7 +43,10 @@ public final class EscfBatch implements SourceBatch {
     private BytesReference serialized;
     // computed once, since a batch does not change
     private final long ramBytesUsed;
-    private boolean closed;
+    /** The batch that owns the memory this batch reads: this batch, unless it is a slice. */
+    private final EscfBatch root;
+    // read only by assertions; volatile, so that they see a close made on another thread
+    private volatile boolean closed;
 
     /** In-memory construction path used by {@link EscfEncoder#buildPartition(int)}. */
     EscfBatch(SourceSchema schema, int docCount, EscfColumnData[] columnData, Releasable releasable) {
@@ -58,10 +62,11 @@ public final class EscfBatch implements SourceBatch {
         this.releasable = releasable;
         this.serialized = serialized;
         this.ramBytesUsed = serialized != null ? serialized.length() + BASE_RAM_BYTES_USED : columnsRamBytes(columnData);
+        this.root = this;
     }
 
     /** Slice construction — shares backing data with the parent via adjusted column bases. */
-    private EscfBatch(SourceSchema schema, int docCount, EscfColumn[] columns, @Nullable BytesReference serialized) {
+    private EscfBatch(SourceSchema schema, int docCount, EscfColumn[] columns, @Nullable BytesReference serialized, EscfBatch root) {
         this.schema = schema;
         this.docCount = docCount;
         this.columnData = null; // slice views share the parent's RAM; no separate accounting
@@ -69,6 +74,7 @@ public final class EscfBatch implements SourceBatch {
         this.releasable = () -> {};
         this.serialized = serialized;
         this.ramBytesUsed = BASE_RAM_BYTES_USED;
+        this.root = root;
     }
 
     private static EscfColumn[] buildColumns(EscfColumnData[] data) {
@@ -82,16 +88,6 @@ public final class EscfBatch implements SourceBatch {
     /** Serialized construction path: parse a batch from its wire/translog bytes via {@link EscfBatchCodec}. */
     public static EscfBatch parse(BytesReference data, Releasable releasable) {
         return EscfBatchCodec.parse(data, releasable);
-    }
-
-    /**
-     * In-memory construction path for builders outside this package that manage their own
-     * {@link SourceSchema} and {@link EscfColumnData} array — for example a domain-specific builder with a
-     * fixed, pre-registered schema (see {@code AbstractOTLPBatchBuilder} in the {@code otel-data} plugin).
-     * Equivalent to the package-internal constructor used by {@link EscfBatchBuilder#buildPartition}.
-     */
-    public static EscfBatch of(SourceSchema schema, int docCount, EscfColumnData[] columnData, Releasable releasable) {
-        return new EscfBatch(schema, docCount, columnData, releasable);
     }
 
     @Override
@@ -124,12 +120,9 @@ public final class EscfBatch implements SourceBatch {
     }
 
     @Override
-    public SourceRow row(int docIndex) {
+    public SourceRowCursor rowCursor() {
         assertOpen();
-        if (docIndex < 0 || docIndex >= docCount) {
-            throw new IndexOutOfBoundsException("docIndex " + docIndex + " out of range [0, " + docCount + ")");
-        }
-        return new EscfRow(this, docIndex);
+        return new EscfRow.Cursor(this);
     }
 
     /**
@@ -174,35 +167,68 @@ public final class EscfBatch implements SourceBatch {
 
     @Override
     public boolean isEmptyObjectColumn(int columnIndex) {
+        assertOpen();
         return EscfColumnTransforms.allNullOrEmptyObject(columns[columnIndex]);
     }
 
     @Override
-    public SourceBatch slice(int from, int to) {
+    public Slicer<SourceBatch> slicer() {
         assertOpen();
-        if (from < 0 || to > docCount || from > to) {
-            throw new IndexOutOfBoundsException("slice [" + from + ", " + to + ") out of [0, " + docCount + ")");
+        return new BatchSlicer();
+    }
+
+    /** Walks one cursor per column, all of them in step, and cuts every column of a window between two positions of its cursor. */
+    private final class BatchSlicer implements Slicer<SourceBatch> {
+
+        private final EscfColumnCursor[] rows = new EscfColumnCursor[columns.length];
+        private int at;
+
+        BatchSlicer() {
+            for (int c = 0; c < columns.length; c++) {
+                rows[c] = columns[c].cursor();
+                rows[c].advanceTo(0); // a slice cannot start at a cursor that has not moved
+            }
         }
-        int newDocCount = to - from;
-        EscfColumn[] slicedColumns = new EscfColumn[columns.length];
-        for (int c = 0; c < columns.length; c++) {
-            slicedColumns[c] = columns[c].sliceInternal(from, newDocCount);
+
+        @Override
+        public void skip(int count) {
+            assertOpen();
+            at = Slicer.checkedAdvance(at, count, docCount);
+            for (EscfColumnCursor column : rows) {
+                column.advanceTo(at);
+            }
         }
-        // Preserve the cached serialized bytes only for a full-range slice; partial slices must be
-        // re-serialized at their new base (slices must not inherit mismatched wire bytes).
-        BytesReference slicedSerialized = (from == 0 && to == docCount) ? serialized : null;
-        return new EscfBatch(schema, newDocCount, slicedColumns, slicedSerialized);
+
+        @Override
+        public SourceBatch slice(int count) {
+            assertOpen();
+            at = Slicer.checkedAdvance(at, count, docCount);
+            final EscfColumn[] slicedColumns = new EscfColumn[columns.length];
+            for (int c = 0; c < columns.length; c++) {
+                final EscfColumnCursor start = rows[c].copy();
+                rows[c].advanceTo(at);
+                slicedColumns[c] = rows[c].slice(start);
+            }
+            // Preserve the cached serialized bytes only for a full-range slice; partial slices must be
+            // re-serialized at their new base (slices must not inherit mismatched wire bytes).
+            final BytesReference slicedSerialized = count == docCount ? serialized : null;
+            return new EscfBatch(schema, count, slicedColumns, slicedSerialized, root);
+        }
     }
 
     @Override
     public void close() {
-        assertOpen();
+        assert closed == false : "batch already closed";
         closed = true;
         releasable.close();
     }
 
-    private void assertOpen() {
+    /**
+     * Asserts that this batch, and the batch that owns its memory, are open. Does not check columns taken before the close.
+     */
+    void assertOpen() {
         assert closed == false : "batch already closed";
+        assert root.closed == false : "slice read after its batch closed";
     }
 
     /**
@@ -210,6 +236,7 @@ public final class EscfBatch implements SourceBatch {
      */
     @Override
     public int estimatedBytes() {
+        assertOpen();
         int size = schemaBytes(schema);
         if (columnData != null) {
             for (EscfColumnData col : columnData) {
@@ -227,7 +254,8 @@ public final class EscfBatch implements SourceBatch {
     /** Raw value bytes of one column: the payload ref length, or the kind-specific equivalent when there is no payload. */
     private static int valueBytes(EscfColumnData col) {
         return switch (col.kind()) {
-            case EscfColumnKind.LONG, EscfColumnKind.STRING, EscfColumnKind.BINARY, EscfColumnKind.UNION -> (int) refLen(col.data());
+            case EscfColumnKind.LONG, EscfColumnKind.FLOAT, EscfColumnKind.STRING, EscfColumnKind.BINARY, EscfColumnKind.UNION ->
+                (int) refLen(col.data());
             // account for stored spellings too
             case EscfColumnKind.DOUBLE -> (int) (refLen(col.data()) + (col.lexicalForms() == null ? 0 : refLen(col.lexicalForms().data())));
             // BOOL has no byte payload: values are one bit per document

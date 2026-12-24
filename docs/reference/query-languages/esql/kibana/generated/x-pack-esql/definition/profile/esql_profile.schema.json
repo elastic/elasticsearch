@@ -119,6 +119,9 @@
         "splits_scanned" : {
           "type" : "integer"
         },
+        "bytes_planned" : {
+          "type" : "integer"
+        },
         "bytes_scanned" : {
           "type" : "integer"
         },
@@ -153,6 +156,47 @@
         },
         "split_discovery_probes" : {
           "type" : "integer"
+        },
+        "external_listing_mode" : {
+          "enum" : [
+            "eager",
+            "paged_local",
+            "paged_broker"
+          ]
+        },
+        "external_listing_refill_pages" : {
+          "type" : "integer"
+        },
+        "external_listing_empty_waits" : {
+          "type" : "integer"
+        },
+        "cost" : {
+          "type" : "object",
+          "properties" : {
+            "fqs" : {
+              "type" : "number"
+            },
+            "cpu_nanos" : {
+              "type" : "integer"
+            },
+            "read_cpu_nanos" : {
+              "type" : "integer"
+            },
+            "planning_cpu_nanos" : {
+              "type" : "integer"
+            },
+            "split_discovery_cpu_nanos" : {
+              "type" : "integer"
+            }
+          },
+          "required" : [
+            "fqs",
+            "cpu_nanos",
+            "read_cpu_nanos",
+            "planning_cpu_nanos",
+            "split_discovery_cpu_nanos"
+          ],
+          "additionalProperties" : false
         },
         "drivers" : {
           "type" : "array",
@@ -191,6 +235,8 @@
         "planning_cpu_nanos",
         "field_caps_calls",
         "unmapped_fields",
+        "split_discovery_nanos",
+        "split_discovery_cpu_nanos",
         "drivers",
         "plans",
         "minimumTransportVersion"
@@ -674,6 +720,82 @@
       ],
       "additionalProperties" : false
     },
+    "OperatorStatus_eql_source" : {
+      "type" : "object",
+      "properties" : {
+        "mode" : {
+          "enum" : [
+            "event",
+            "sequence",
+            "sample"
+          ]
+        },
+        "indices" : {
+          "type" : "array",
+          "items" : {
+            "type" : "string"
+          }
+        },
+        "size" : {
+          "type" : "integer"
+        },
+        "field_caps_reused" : {
+          "type" : "boolean"
+        },
+        "search" : {
+          "type" : "object",
+          "properties" : {
+            "matches" : {
+              "type" : "integer"
+            },
+            "took_millis" : {
+              "type" : "integer"
+            },
+            "took_time" : {
+              "type" : "string"
+            },
+            "timed_out" : {
+              "type" : "boolean"
+            },
+            "shard_failures" : {
+              "type" : "integer"
+            }
+          },
+          "required" : [
+            "matches",
+            "took_millis",
+            "timed_out",
+            "shard_failures"
+          ],
+          "additionalProperties" : false
+        },
+        "process_nanos" : {
+          "type" : "integer"
+        },
+        "process_time" : {
+          "type" : "string"
+        },
+        "pages_emitted" : {
+          "type" : "integer"
+        },
+        "rows_emitted" : {
+          "type" : "integer"
+        },
+        "failure" : {
+          "type" : "string"
+        }
+      },
+      "required" : [
+        "mode",
+        "indices",
+        "size",
+        "field_caps_reused",
+        "process_nanos",
+        "pages_emitted",
+        "rows_emitted"
+      ],
+      "additionalProperties" : false
+    },
     "OperatorStatus_exchange_sink" : {
       "type" : "object",
       "properties" : {
@@ -746,6 +868,89 @@
         "rows_extracted",
         "extract_nanos",
         "extract_cpu_nanos"
+      ],
+      "additionalProperties" : false
+    },
+    "OperatorStatus_fetch" : {
+      "type" : "object",
+      "properties" : {
+        "pages_received" : {
+          "type" : "integer"
+        },
+        "rows_received" : {
+          "type" : "integer"
+        },
+        "documents" : {
+          "type" : "integer"
+        },
+        "pages_emitted" : {
+          "type" : "integer"
+        },
+        "plan_nanos" : {
+          "type" : "integer"
+        },
+        "plan_time" : {
+          "type" : "string"
+        },
+        "gather_nanos" : {
+          "type" : "integer"
+        },
+        "gather_time" : {
+          "type" : "string"
+        },
+        "nodes" : {
+          "type" : "array",
+          "items" : {
+            "type" : "object",
+            "properties" : {
+              "node" : {
+                "type" : "string"
+              },
+              "shards" : {
+                "type" : "integer"
+              },
+              "documents" : {
+                "type" : "integer"
+              },
+              "request_nanos" : {
+                "type" : "integer"
+              },
+              "request_time" : {
+                "type" : "string"
+              },
+              "took_nanos" : {
+                "type" : "integer"
+              },
+              "took_time" : {
+                "type" : "string"
+              },
+              "setup_nanos" : {
+                "type" : "integer"
+              },
+              "setup_time" : {
+                "type" : "string"
+              }
+            },
+            "required" : [
+              "node",
+              "shards",
+              "documents",
+              "request_nanos",
+              "took_nanos",
+              "setup_nanos"
+            ],
+            "additionalProperties" : false
+          }
+        }
+      },
+      "required" : [
+        "pages_received",
+        "rows_received",
+        "documents",
+        "pages_emitted",
+        "plan_nanos",
+        "gather_nanos",
+        "nodes"
       ],
       "additionalProperties" : false
     },
@@ -1280,6 +1485,12 @@
         },
         "rows_emitted" : {
           "type" : "integer"
+        },
+        "process_nanos_per_evaluator" : {
+          "type" : "array",
+          "items" : {
+            "type" : "integer"
+          }
         }
       },
       "required" : [
@@ -1631,6 +1842,9 @@
                   "$ref" : "#/definitions/OperatorStatus_enrich_query_source"
                 },
                 {
+                  "$ref" : "#/definitions/OperatorStatus_eql_source"
+                },
+                {
                   "$ref" : "#/definitions/OperatorStatus_exchange_sink"
                 },
                 {
@@ -1638,6 +1852,9 @@
                 },
                 {
                   "$ref" : "#/definitions/OperatorStatus_external_field_extract"
+                },
+                {
+                  "$ref" : "#/definitions/OperatorStatus_fetch"
                 },
                 {
                   "$ref" : "#/definitions/OperatorStatus_fetch_docs_source"
@@ -1849,6 +2066,9 @@
         "row_groups_dictionary_filter_skipped" : {
           "type" : "integer"
         },
+        "row_groups_bloom_filter_skipped" : {
+          "type" : "integer"
+        },
         "page_index_used" : {
           "type" : "boolean"
         },
@@ -1899,6 +2119,7 @@
         "row_groups_total",
         "row_groups_kept",
         "row_groups_dictionary_filter_skipped",
+        "row_groups_bloom_filter_skipped",
         "page_index_used",
         "rows_in_kept_row_groups",
         "rows_after_page_index",
@@ -2007,6 +2228,21 @@
       },
       "required" : [
         "partitioning"
+      ],
+      "additionalProperties" : false
+    },
+    "OperatorExtraStatus_eval_per_evaluator_nanos" : {
+      "type" : "object",
+      "properties" : {
+        "process_nanos_per_evaluator" : {
+          "type" : "array",
+          "items" : {
+            "type" : "integer"
+          }
+        }
+      },
+      "required" : [
+        "process_nanos_per_evaluator"
       ],
       "additionalProperties" : false
     }

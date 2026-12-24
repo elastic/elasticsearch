@@ -17,8 +17,11 @@ import org.apache.lucene.index.IndexFormatTooOldException;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexableField;
+import org.apache.lucene.index.LogByteSizeMergePolicy;
+import org.apache.lucene.index.MergePolicy;
 import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.index.TieredMergePolicy;
 import org.apache.lucene.search.ReferenceManager;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TopDocs;
@@ -26,6 +29,7 @@ import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FilterDirectory;
 import org.apache.lucene.store.IOContext;
+import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.Constants;
 import org.elasticsearch.ElasticsearchException;
@@ -58,8 +62,10 @@ import org.elasticsearch.common.Randomness;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.lucene.uid.Versions;
 import org.elasticsearch.common.settings.IndexScopedSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -80,9 +86,12 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.env.NodeEnvironment;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexModule;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.VersionType;
 import org.elasticsearch.index.codec.CodecService;
 import org.elasticsearch.index.engine.CommitStats;
 import org.elasticsearch.index.engine.DocIdSeqNoAndSource;
@@ -90,8 +99,11 @@ import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.engine.EngineConfig;
 import org.elasticsearch.index.engine.EngineFactory;
 import org.elasticsearch.index.engine.EngineTestCase;
+import org.elasticsearch.index.engine.FlushFailedEngineException;
+import org.elasticsearch.index.engine.FlushMetrics;
 import org.elasticsearch.index.engine.InternalEngine;
 import org.elasticsearch.index.engine.InternalEngineFactory;
+import org.elasticsearch.index.engine.PendingTranslogRecoveryException;
 import org.elasticsearch.index.engine.ReadOnlyEngine;
 import org.elasticsearch.index.engine.Segment;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
@@ -101,6 +113,7 @@ import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.fielddata.IndexFieldDataCache;
 import org.elasticsearch.index.fielddata.IndexFieldDataService;
 import org.elasticsearch.index.flush.FlushStats;
+import org.elasticsearch.index.mapper.BytesSource;
 import org.elasticsearch.index.mapper.DocumentParsingException;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.index.mapper.LuceneDocument;
@@ -118,6 +131,8 @@ import org.elasticsearch.index.seqno.RetentionLeaseSyncer;
 import org.elasticsearch.index.seqno.RetentionLeases;
 import org.elasticsearch.index.seqno.SeqNoStats;
 import org.elasticsearch.index.seqno.SequenceNumbers;
+import org.elasticsearch.index.store.ReleaseCountingShardCodecState;
+import org.elasticsearch.index.store.ShardCodecStateDirectory;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.store.StoreStats;
 import org.elasticsearch.index.store.StoreUtils;
@@ -132,16 +147,23 @@ import org.elasticsearch.indices.recovery.FailureStrategy;
 import org.elasticsearch.indices.recovery.RecoveryCancelledException;
 import org.elasticsearch.indices.recovery.RecoveryFailedException;
 import org.elasticsearch.indices.recovery.RecoveryListener;
+import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.indices.recovery.RecoveryState;
 import org.elasticsearch.indices.recovery.RecoveryTarget;
 import org.elasticsearch.plugins.internal.XContentMeteringParserDecorator;
 import org.elasticsearch.repositories.IndexId;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.snapshots.Snapshot;
 import org.elasticsearch.snapshots.SnapshotId;
+import org.elasticsearch.telemetry.InstrumentType;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.RecordingMeterRegistry;
+import org.elasticsearch.telemetry.metric.MetricAttributes;
 import org.elasticsearch.test.CorruptionUtils;
 import org.elasticsearch.test.DummyShardLock;
 import org.elasticsearch.test.FieldMaskingReader;
 import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.test.store.MockFSDirectoryFactory;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -152,6 +174,7 @@ import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentType;
 import org.junit.Assert;
+import org.junit.Before;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -163,6 +186,7 @@ import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -184,6 +208,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -226,6 +251,7 @@ import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.oneOf;
 import static org.hamcrest.Matchers.sameInstance;
+import static org.hamcrest.Matchers.startsWith;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.spy;
 
@@ -233,6 +259,13 @@ import static org.mockito.Mockito.spy;
  * Simple unit-test IndexShard related operations.
  */
 public class IndexShardTests extends IndexShardTestCase {
+
+    private final RecordingMeterRegistry flushMeterRegistry = new RecordingMeterRegistry();
+
+    @Before
+    public void useRecordingFlushMetrics() {
+        flushMetrics = new FlushMetrics(flushMeterRegistry);
+    }
 
     public static ShardStateMetadata load(Logger logger, Path... shardPaths) throws IOException {
         return ShardStateMetadata.FORMAT.loadLatestState(logger, NamedXContentRegistry.EMPTY, shardPaths);
@@ -371,6 +404,53 @@ public class IndexShardTests extends IndexShardTestCase {
         Settings settings = indexSettings(IndexVersion.current(), 1, 1).build();
         return IndexMetadata.builder("test").putMapping("""
             { "properties": { "foo":  { "type": "text"}}}""").settings(settings).primaryTerm(0, 1).build();
+    }
+
+    public void testDefaultMergePolicyIsTimeBasedOnlyForDataStreams() throws IOException {
+        String noTimestamp = """
+            { "properties": { "foo": { "type": "text" } } }""";
+        String timestamp = """
+            { "properties": { "@timestamp": { "type": "date" } } }""";
+        String dataStreamTimestamp = """
+            {
+              "_data_stream_timestamp": { "enabled": true },
+              "properties": { "@timestamp": { "type": "date" } }
+            }""";
+
+        IndexVersion newVersion = IndexVersionUtils.randomVersionOnOrAfter(IndexVersions.TIME_BASED_MERGE_POLICY_REQUIRES_DATA_STREAM);
+        assertDefaultMergePolicy(newVersion, noTimestamp, TieredMergePolicy.class, false);
+        assertDefaultMergePolicy(newVersion, timestamp, TieredMergePolicy.class, true);
+        assertDefaultMergePolicy(newVersion, dataStreamTimestamp, LogByteSizeMergePolicy.class, true);
+
+        // Existing indices keep their current policy.
+        IndexVersion oldVersion = IndexVersionUtils.randomPreviousCompatibleWriteVersion(
+            IndexVersions.TIME_BASED_MERGE_POLICY_REQUIRES_DATA_STREAM
+        );
+        assertDefaultMergePolicy(oldVersion, noTimestamp, TieredMergePolicy.class, false);
+        assertDefaultMergePolicy(oldVersion, timestamp, LogByteSizeMergePolicy.class, true);
+        assertDefaultMergePolicy(oldVersion, dataStreamTimestamp, LogByteSizeMergePolicy.class, true);
+    }
+
+    private void assertDefaultMergePolicy(
+        IndexVersion version,
+        String mapping,
+        Class<? extends MergePolicy> expectedPolicy,
+        boolean expectLeafSorter
+    ) throws IOException {
+        IndexMetadata metadata = IndexMetadata.builder("test")
+            .putMapping(mapping)
+            .settings(indexSettings(version, 1, 0))
+            .primaryTerm(0, 1)
+            .build();
+        IndexShard shard = newShard(new ShardId(metadata.getIndex(), 0), true, "n1", metadata, null);
+        try {
+            recoverShardFromStore(shard);
+            EngineConfig config = getEngine(shard).config();
+            assertThat(config.getMergePolicy(), instanceOf(expectedPolicy));
+            assertEquals(expectLeafSorter, config.getLeafSorter() != null);
+        } finally {
+            closeShards(shard);
+        }
     }
 
     public void testShardStateMetaHashCodeEquals() {
@@ -1768,6 +1848,190 @@ public class IndexShardTests extends IndexShardTestCase {
         }
     }
 
+    /**
+     * Lucene fails to sync the files of a new commit during the flush the engine runs itself after a force merge. The failure must be
+     * counted. A failed commit fails the engine, so a later flush is rejected up front and must not count the same incident again.
+     */
+    public void testRealLuceneCommitFailureInEngineInternalFlushIsCountedOnce() throws IOException {
+        allowShardFailures();
+        AtomicBoolean failSync = new AtomicBoolean();
+        IndexShard shard = newStartedShardWithDirectory(directory -> new FilterDirectory(directory) {
+            @Override
+            public void sync(Collection<String> names) throws IOException {
+                if (failSync.get()) {
+                    throw new IOException("simulated disk failure on sync");
+                }
+                super.sync(names);
+            }
+        });
+        indexDoc(shard, "_doc", "1");
+        failSync.set(true);
+
+        Exception failure = expectThrows(
+            FlushFailedEngineException.class,
+            () -> shard.forceMerge(new ForceMergeRequest().maxNumSegments(1).flush(true))
+        );
+        assertThat(ExceptionsHelper.unwrap(failure, IOException.class).getMessage(), equalTo("simulated disk failure on sync"));
+        assertFlushFailureCount(1L);
+
+        assertThat(flushFailure(shard), instanceOf(AlreadyClosedException.class));
+        assertFlushFailureCount(1L);
+        IOUtils.close(() -> closeShardNoCheck(shard), shard.store());
+    }
+
+    /**
+     * Lucene fails to write a new segment during a shard flush. The failure must be counted. A failed commit fails the engine, so a
+     * later flush is rejected up front and must not count the same incident again.
+     */
+    public void testRealLuceneSegmentWriteFailureInShardFlushIsCountedOnce() throws IOException {
+        allowShardFailures();
+        AtomicBoolean failSegmentWrites = new AtomicBoolean();
+        IndexShard shard = newStartedShardWithDirectory(directory -> new FilterDirectory(directory) {
+            @Override
+            public IndexOutput createOutput(String name, IOContext context) throws IOException {
+                if (failSegmentWrites.get() && name.startsWith("_")) {
+                    throw new IOException("simulated disk failure writing [" + name + "]");
+                }
+                return super.createOutput(name, context);
+            }
+        });
+        indexDoc(shard, "_doc", "1");
+        failSegmentWrites.set(true);
+
+        Exception failure = flushFailure(shard);
+        assertThat(failure, instanceOf(FlushFailedEngineException.class));
+        assertThat(ExceptionsHelper.unwrap(failure, IOException.class).getMessage(), startsWith("simulated disk failure writing"));
+        assertFlushFailureCount(1L);
+        assertThat(flushFailureMeasurements().getLast().attributes().get(MetricAttributes.ERROR_TYPE), equalTo("IOException"));
+
+        assertThat(flushFailure(shard), instanceOf(AlreadyClosedException.class));
+        assertFlushFailureCount(1L);
+        IOUtils.close(() -> closeShardNoCheck(shard), shard.store());
+    }
+
+    /**
+     * Starts a primary shard on a real file system directory, wrapped by the given function so that tests can make Lucene fail.
+     */
+    private IndexShard newStartedShardWithDirectory(Function<Directory, Directory> directoryWrapper) throws IOException {
+        final ShardId shardId = new ShardId("index", "_na_", 0);
+        final ShardRouting shardRouting = shardRoutingBuilder(shardId, "node", true, ShardRoutingState.INITIALIZING).withRecoverySource(
+            RecoverySource.EmptyStoreRecoverySource.INSTANCE
+        ).build();
+        final NodeEnvironment.DataPath dataPath = new NodeEnvironment.DataPath(createTempDir());
+        final ShardPath shardPath = new ShardPath(false, dataPath.resolve(shardId), dataPath.resolve(shardId), shardId);
+        final Settings settings = indexSettings(IndexVersion.current(), 1, 0).build();
+        final IndexMetadata metadata = IndexMetadata.builder(shardRouting.getIndexName()).settings(settings).primaryTerm(0, 1).build();
+        final Store store = createStore(
+            shardId,
+            new IndexSettings(metadata, Settings.EMPTY),
+            directoryWrapper.apply(newFSDirectory(shardPath.resolveIndex()))
+        );
+        final IndexShard shard = newShard(
+            shardRouting,
+            null,
+            shardPath,
+            metadata,
+            i -> store,
+            null,
+            new InternalEngineFactory(),
+            NOOP_GCP_SYNCER,
+            RetentionLeaseSyncer.EMPTY,
+            IndexEventListener.NOOP
+        );
+        recoverShardFromStore(shard);
+        return shard;
+    }
+
+    public void testFlushOnClosedShardIsNotCountedAsFailure() throws IOException {
+        IndexShard shard = newStartedShard(true);
+        closeShards(shard);
+
+        assertThat(flushFailure(shard), instanceOf(IndexShardClosedException.class));
+
+        assertFlushFailureCount(0L);
+    }
+
+    /**
+     * The failure is thrown from {@code ensureCanFlush()} so that it surfaces inside the engine's flush, where failures are counted.
+     * A pending translog recovery is expected and must not count. An {@link AlreadyClosedException} must not count either, because the
+     * index writer or translog was closed by something other than this flush.
+     */
+    public void testFlushFailureClassification() throws IOException {
+        AtomicReference<RuntimeException> engineFailure = new AtomicReference<>();
+        IndexShard shard = newStartedShard(true, Settings.EMPTY, config -> new InternalEngine(config) {
+            @Override
+            protected void ensureCanFlush() {
+                super.ensureCanFlush();
+                if (engineFailure.get() != null) {
+                    throw engineFailure.get();
+                }
+            }
+        });
+
+        engineFailure.set(new PendingTranslogRecoveryException("pending translog recovery"));
+        flushFailure(shard);
+        assertFlushFailureCount(0L);
+
+        engineFailure.set(new AlreadyClosedException("index writer closed by another thread"));
+        flushFailure(shard);
+        assertFlushFailureCount(0L);
+
+        engineFailure.set(new IllegalStateException("unexpected"));
+        flushFailure(shard);
+        assertFlushFailureCount(1L);
+        final Measurement lastFailure = flushFailureMeasurements().getLast();
+        assertThat(lastFailure.attributes().get(MetricAttributes.ERROR_TYPE), equalTo("IllegalStateException"));
+        assertThat(lastFailure.attributes().get(MetricAttributes.ES_INDEX_MODE), equalTo(IndexMode.STANDARD.getName()));
+
+        engineFailure.set(null);
+        flushShard(shard);
+        assertFlushFailureCount(1L);
+        closeShards(shard);
+    }
+
+    /**
+     * The final flush when a shard closes, as on relocation or shutdown, completes a no-op listener, so the metric is the only signal
+     * that it failed.
+     */
+    public void testFinalFlushFailureOnCloseIsCounted() throws IOException {
+        AtomicReference<RuntimeException> engineFailure = new AtomicReference<>();
+        IndexShard shard = newStartedShard(true, Settings.EMPTY, config -> new InternalEngine(config) {
+            @Override
+            protected void ensureCanFlush() {
+                super.ensureCanFlush();
+                RuntimeException e = engineFailure.getAndSet(null);
+                if (e != null) {
+                    throw e;
+                }
+            }
+        });
+        indexDoc(shard, "_doc", "1");
+        engineFailure.set(new IllegalStateException("unexpected"));
+
+        IOUtils.close(() -> flushAndCloseShardNoCheck(shard), shard.store());
+
+        assertThat("the final flush must reach the engine", engineFailure.get(), nullValue());
+        assertFlushFailureCount(1L);
+    }
+
+    private Exception flushFailure(IndexShard shard) {
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        shard.flush(
+            new FlushRequest().force(true).waitIfOngoing(true),
+            ActionListener.wrap(result -> fail("flush must fail"), failure::set)
+        );
+        assertThat(failure.get(), notNullValue());
+        return failure.get();
+    }
+
+    private List<Measurement> flushFailureMeasurements() {
+        return flushMeterRegistry.getRecorder().getMeasurements(InstrumentType.LONG_COUNTER, FlushMetrics.FLUSH_UNEXPECTED_FAILURE_TOTAL);
+    }
+
+    private void assertFlushFailureCount(long failed) {
+        assertThat(flushFailureMeasurements().stream().mapToLong(m -> m.getLong()).sum(), equalTo(failed));
+    }
+
     public void testIndexingErrors() throws IOException {
         AtomicBoolean throwOnIndex = new AtomicBoolean();
         IndexShard shard = newStartedShard(randomBoolean(), Settings.EMPTY, config -> new InternalEngine(config) {
@@ -1972,7 +2236,8 @@ public class IndexShardTests extends IndexShardTestCase {
                 false,
                 randomBoolean(),
                 randomBoolean(),
-                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             ).close();
         }
         assertThat(shard.getShardFieldStats(), sameInstance(stats));
@@ -2005,7 +2270,8 @@ public class IndexShardTests extends IndexShardTestCase {
                 false,
                 randomBoolean(),
                 randomBoolean(),
-                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             ).close();
         }
         stats = shard.getShardFieldStats();
@@ -2889,7 +3155,8 @@ public class IndexShardTests extends IndexShardTestCase {
                 new RemoteTransportException("simulated", new IndexShardClosedException(new ShardId(indexName, indexUuid, 1)))
             ),
             new IndexShardClosedException(new ShardId(indexName, randomUUID(), 1)),
-            new ElasticsearchException("simulated")
+            new ElasticsearchException("simulated"),
+            new AlreadyClosedException("simulated")
         );
 
         final var shard = newShard(
@@ -2927,7 +3194,7 @@ public class IndexShardTests extends IndexShardTestCase {
             }
 
             @Override
-            public void onRecoveryFailure(RecoveryState state, RecoveryFailedException e, FailureStrategy failureStrategy) {
+            public void onRecoveryFailure(RecoveryFailedException e, FailureStrategy failureStrategy) {
                 failureStrategyFuture.onResponse(failureStrategy);
             }
         };
@@ -3955,6 +4222,7 @@ public class IndexShardTests extends IndexShardTestCase {
     public void testRequestRecoveryCancellationThrowsWhenShardHasAlreadyStarted() throws IOException {
         final IndexShard shard = newStartedShard();
         expectThrows(IndexShardNotRecoveringException.class, shard::requestRecoveryCancellation);
+        assertFalse(shard.isRecoveryCancellationRequested());
         shard.ensureRecoveryNotCancelled();
         closeShards(shard);
     }
@@ -3964,6 +4232,7 @@ public class IndexShardTests extends IndexShardTestCase {
         assertThat(shard.state(), equalTo(IndexShardState.CREATED));
         shard.requestRecoveryCancellation();
         shard.markAsRecovering("store");
+        assertTrue(shard.isRecoveryCancellationRequested());
         expectThrows(RecoveryCancelledException.class, shard::ensureRecoveryNotCancelled);
         closeShards(shard);
     }
@@ -3972,6 +4241,7 @@ public class IndexShardTests extends IndexShardTestCase {
         final IndexShard shard = reinitShard(newStartedShard(true));
         shard.markAsRecovering("store");
         shard.requestRecoveryCancellation();
+        assertTrue(shard.isRecoveryCancellationRequested());
         expectThrows(RecoveryCancelledException.class, shard::ensureRecoveryNotCancelled);
         closeShards(shard);
     }
@@ -3982,6 +4252,7 @@ public class IndexShardTests extends IndexShardTestCase {
 
         shard.requestRecoveryCancellation();
         shard.markAsRecovering("store");
+        assertTrue(shard.isRecoveryCancellationRequested());
         expectThrows(RecoveryCancelledException.class, shard::ensureRecoveryNotCancelled);
         closeShards(shard);
     }
@@ -3993,6 +4264,7 @@ public class IndexShardTests extends IndexShardTestCase {
         final IndexShard replica = newShard(primary.shardId(), false, "node2", metadata, null);
         replica.markAsRecovering("peer");
         replica.requestRecoveryCancellation();
+        assertTrue(replica.isRecoveryCancellationRequested());
         expectThrows(RecoveryCancelledException.class, replica::ensureRecoveryNotCancelled);
         closeShards(primary, replica);
     }
@@ -4006,9 +4278,106 @@ public class IndexShardTests extends IndexShardTestCase {
 
         replica.requestRecoveryCancellation();
         replica.markAsRecovering("peer");
+        assertTrue(replica.isRecoveryCancellationRequested());
         expectThrows(RecoveryCancelledException.class, replica::ensureRecoveryNotCancelled);
 
         closeShards(primary, replica);
+    }
+
+    /// The cancellation can arrive before the recovery has marked the shard as recovering. The listener is notified of every request,
+    /// before and after that point.
+    public void testRequestRecoveryCancellationNotifiesListenerOfEveryRequestBeforeRecoveryStarts() throws Exception {
+        final var notifications = new AtomicInteger();
+        final var notificationsSeeingCancellation = new AtomicInteger();
+        final var shard = newPrimaryShardWithEventListener(new IndexEventListener() {
+            @Override
+            public void onRecoveryCancellationRequested(IndexShard indexShard) {
+                notifications.incrementAndGet();
+                if (indexShard.isRecoveryCancellationRequested()) {
+                    notificationsSeeingCancellation.incrementAndGet();
+                }
+            }
+        });
+        assertThat(shard.state(), equalTo(IndexShardState.CREATED));
+
+        shard.requestRecoveryCancellation();
+        shard.requestRecoveryCancellation();
+        shard.markAsRecovering("store");
+        shard.requestRecoveryCancellation();
+
+        assertThat(notifications.get(), equalTo(3));
+        assertThat(notificationsSeeingCancellation.get(), equalTo(3));
+        closeShards(shard);
+    }
+
+    /// The cancellation arrives while the shard is recovering. The listener is notified of every request.
+    public void testRequestRecoveryCancellationNotifiesListenerOfEveryRequestWhileRecovering() throws Exception {
+        final var notifications = new AtomicInteger();
+        final var notificationsSeeingCancellation = new AtomicInteger();
+        final var shard = newPrimaryShardWithEventListener(new IndexEventListener() {
+            @Override
+            public void onRecoveryCancellationRequested(IndexShard indexShard) {
+                notifications.incrementAndGet();
+                if (indexShard.isRecoveryCancellationRequested()) {
+                    notificationsSeeingCancellation.incrementAndGet();
+                }
+            }
+        });
+        shard.markAsRecovering("store");
+        assertThat(shard.state(), equalTo(IndexShardState.RECOVERING));
+
+        shard.requestRecoveryCancellation();
+        shard.requestRecoveryCancellation();
+
+        assertThat(notifications.get(), equalTo(2));
+        assertThat(notificationsSeeingCancellation.get(), equalTo(2));
+        closeShards(shard);
+    }
+
+    /// A cancellation request for a shard that is already past recovery is rejected, so nobody is told about a cancellation that did not
+    /// happen.
+    public void testRequestRecoveryCancellationDoesNotNotifyListenerWhenShardHasAlreadyStarted() throws Exception {
+        final var notifications = new AtomicInteger();
+        final var shard = newPrimaryShardWithEventListener(new IndexEventListener() {
+            @Override
+            public void onRecoveryCancellationRequested(IndexShard indexShard) {
+                notifications.incrementAndGet();
+            }
+        });
+        recoverShardFromStore(shard);
+        assertThat(shard.state(), equalTo(IndexShardState.STARTED));
+
+        expectThrows(IndexShardNotRecoveringException.class, shard::requestRecoveryCancellation);
+
+        assertThat(notifications.get(), equalTo(0));
+        assertThat(shard.isRecoveryCancellationRequested(), is(false));
+        closeShards(shard);
+    }
+
+    /// Creates a primary shard that will recover from an empty store, notifying the given listener of shard events.
+    private IndexShard newPrimaryShardWithEventListener(IndexEventListener indexEventListener) throws IOException {
+        final var shardId = new ShardId("index", "_na_", 0);
+        final var shardRouting = shardRoutingBuilder(shardId, "node", true, ShardRoutingState.INITIALIZING).withRecoverySource(
+            RecoverySource.EmptyStoreRecoverySource.INSTANCE
+        ).build();
+        final var dataPath = new NodeEnvironment.DataPath(createTempDir());
+        final var shardPath = new ShardPath(false, dataPath.resolve(shardId), dataPath.resolve(shardId), shardId);
+        final var metadata = IndexMetadata.builder(shardRouting.getIndexName())
+            .settings(indexSettings(IndexVersion.current(), 1, 0).build())
+            .primaryTerm(0, 1)
+            .build();
+        return newShard(
+            shardRouting,
+            null,
+            shardPath,
+            metadata,
+            null,
+            null,
+            new InternalEngineFactory(),
+            NOOP_GCP_SYNCER,
+            RetentionLeaseSyncer.EMPTY,
+            indexEventListener
+        );
     }
 
     public void testPreRecoveryThrowsIndexShardClosedException() throws IOException {
@@ -5098,6 +5467,11 @@ public class IndexShardTests extends IndexShardTestCase {
             }
         }
         assertEquals(4, segments.size());
+        ReleaseCountingShardCodecState codecState = ShardCodecStateDirectory.getOrCreate(
+            shard.store().directory(),
+            ReleaseCountingShardCodecState.class,
+            ReleaseCountingShardCodecState::new
+        );
 
         shard.flushOnIdle(0);
         assertFalse(shard.isActive());
@@ -5109,7 +5483,49 @@ public class IndexShardTests extends IndexShardTestCase {
                 assertTrue(segment.committed);
                 assertTrue(segment.search);
             }
+            assertThat("released once idle", codecState.released(), equalTo(1));
         });
+        closeShards(shard);
+    }
+
+    /** Indexing that resumes while the idle flush is queued keeps the codecs' transient state. */
+    public void testFlushOnIdleKeepsCodecStateIfIndexingResumed() throws Exception {
+        IndexShard shard = newStartedShard();
+        for (int i = 0; i < randomIntBetween(1, 5); i++) {
+            indexDoc(shard, "_doc", Integer.toString(i));
+        }
+        ReleaseCountingShardCodecState codecState = ShardCodecStateDirectory.getOrCreate(
+            shard.store().directory(),
+            ReleaseCountingShardCodecState.class,
+            ReleaseCountingShardCodecState::new
+        );
+        long periodicFlushes = shard.flushStats().getPeriodic();
+
+        int flushThreads = threadPool.info(ThreadPool.Names.FLUSH).getMax();
+        CountDownLatch flushThreadsBlocked = new CountDownLatch(flushThreads);
+        CountDownLatch unblockFlushThreads = new CountDownLatch(1);
+        try {
+            for (int i = 0; i < flushThreads; i++) {
+                threadPool.executor(ThreadPool.Names.FLUSH).execute(() -> {
+                    flushThreadsBlocked.countDown();
+                    safeAwait(unblockFlushThreads);
+                });
+            }
+            safeAwait(flushThreadsBlocked);
+
+            shard.flushOnIdle(0);
+            assertFalse(shard.isActive());
+            indexDoc(shard, "_doc", "resumed");
+            assertTrue(shard.isActive());
+
+            assertThat("idle flush is queued", shard.flushStats().getPeriodic(), equalTo(periodicFlushes));
+            assertThat(codecState.released(), equalTo(0));
+        } finally {
+            unblockFlushThreads.countDown();
+        }
+
+        assertBusy(() -> assertThat(shard.flushStats().getPeriodic(), equalTo(periodicFlushes + 1)));
+        assertThat("indexing resumed during the idle flush", codecState.released(), equalTo(0));
         closeShards(shard);
     }
 
@@ -6505,7 +6921,7 @@ public class IndexShardTests extends IndexShardTestCase {
             }
 
             @Override
-            public void onRecoveryFailure(RecoveryState state, RecoveryFailedException e, FailureStrategy failureStrategy) {
+            public void onRecoveryFailure(RecoveryFailedException e, FailureStrategy failureStrategy) {
                 assert false : "Unexpected failure";
             }
         };
@@ -6660,6 +7076,44 @@ public class IndexShardTests extends IndexShardTestCase {
         closeShards(shard);
     }
 
+    public void testPostRecoverySkipsWriteLockByDefault() throws Exception {
+        final var postRecoveryRefreshes = new AtomicInteger();
+        final IndexShard shard = newStartedShard(true, Settings.EMPTY, config -> new InternalEngine(config) {
+            @Override
+            public RefreshResult refresh(String source) {
+                if ("post_recovery".equals(source)) {
+                    assertFalse(engineConfig.getEngineResetLock().isWriteLockedByCurrentThread());
+                    assertTrue(engineConfig.getEngineResetLock().isReadLockedByCurrentThread());
+                    postRecoveryRefreshes.incrementAndGet();
+                }
+                return super.refresh(source);
+            }
+        });
+        assertThat(postRecoveryRefreshes.get(), equalTo(1));
+        closeShard(shard, false);
+    }
+
+    public void testPostRecoveryAcquiresWriteLockWhenRequired() throws Exception {
+        final var postRecoveryRefreshes = new AtomicInteger();
+        final IndexShard shard = newStartedShard(true, Settings.EMPTY, config -> new InternalEngine(config) {
+            @Override
+            public Lock postRecoveryRefreshLock() {
+                return engineConfig.getEngineResetLock().writeLock();
+            }
+
+            @Override
+            public RefreshResult refresh(String source) {
+                if ("post_recovery".equals(source)) {
+                    assertTrue(engineConfig.getEngineResetLock().isWriteLockedByCurrentThread());
+                    postRecoveryRefreshes.incrementAndGet();
+                }
+                return super.refresh(source);
+            }
+        });
+        assertThat(postRecoveryRefreshes.get(), equalTo(1));
+        closeShard(shard, false);
+    }
+
     static class FakeClock implements LongSupplier {
         private final AtomicLong currentRelativeTime = new AtomicLong();
         private volatile TimeValue tickLength = TimeValue.ZERO;
@@ -6690,6 +7144,107 @@ public class IndexShardTests extends IndexShardTestCase {
                 consumer,
                 listener
             )
+        );
+    }
+
+    /**
+     * Sources that parse as their declared content type, but whose first bytes do not show any type.
+     */
+    private static final List<Tuple<XContentType, String>> UNDETECTABLE_SOURCES = List.of(
+        // YAML without the leading marker, not detected at all
+        Tuple.tuple(XContentType.YAML, "a: 1\nb: [x, y]\n"),
+        // JSON that starts with a comment, not detected at all
+        Tuple.tuple(XContentType.JSON, "/* comment */ {\"a\": 1}"),
+        Tuple.tuple(XContentType.JSON, "// comment\n{\"a\": 1}")
+    );
+
+    public void testEnsureSourceContentTypeIsDetectable() throws IOException {
+        for (Tuple<XContentType, String> source : UNDETECTABLE_SOURCES) {
+            DocumentParsingException e = expectThrows(
+                DocumentParsingException.class,
+                () -> IndexShard.ensureSourceContentTypeIsDetectable(new BytesSource(new BytesArray(source.v2()), source.v1(), true))
+            );
+            assertThat(e.getMessage(), containsString("[" + source.v1().mediaTypeWithoutParameters() + "] cannot be detected"));
+            assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
+        }
+        for (XContentType contentType : XContentType.values()) {
+            BytesReference bytes = BytesReference.bytes(
+                XContentFactory.contentBuilder(contentType).startObject().field("a", 1).endObject()
+            );
+            IndexShard.ensureSourceContentTypeIsDetectable(new BytesSource(bytes, contentType, true));
+        }
+        IndexShard.ensureSourceContentTypeIsDetectable(new BytesSource(new BytesArray("---\na: 1\n"), XContentType.YAML, true));
+        // YAML that is also valid JSON is detected as JSON and read back as JSON
+        IndexShard.ensureSourceContentTypeIsDetectable(new BytesSource(new BytesArray("{\"a\": 1}"), XContentType.YAML, true));
+        IndexShard.ensureSourceContentTypeIsDetectable(new BytesSource(new BytesArray("  \n {\"a\": 1}"), XContentType.JSON, true));
+    }
+
+    public void testPrimaryRejectsSourceWithUndetectableContentType() throws IOException {
+        IndexShard primary = newStartedShard(true);
+        for (Tuple<XContentType, String> source : UNDETECTABLE_SOURCES) {
+            Engine.IndexResult result = indexDoc(primary, "1", source.v2(), source.v1(), null);
+            assertThat(source.v2(), result.getResultType(), equalTo(Engine.Result.Type.FAILURE));
+            assertThat(result.getFailure(), instanceOf(DocumentParsingException.class));
+        }
+        // a source that does not parse at all gets the parse error, not the content type one
+        Engine.IndexResult malformed = indexDoc(primary, "1", "a: [x, y\n", XContentType.YAML, null);
+        assertThat(malformed.getResultType(), equalTo(Engine.Result.Type.FAILURE));
+        assertThat(malformed.getFailure(), instanceOf(DocumentParsingException.class));
+        assertThat(malformed.getFailure().getMessage(), not(containsString("cannot be detected")));
+        assertThat(indexDoc(primary, "1", "---\na: 1\n", XContentType.YAML, null).getResultType(), equalTo(Engine.Result.Type.SUCCESS));
+        assertDocs(primary, "1");
+        closeShards(primary);
+    }
+
+    /**
+     * A replica applies what its primary accepted, also an operation that an older primary accepted before the check existed.
+     * Failing it there would fail the replica.
+     */
+    public void testReplicaAcceptsSourceWithUndetectableContentType() throws IOException {
+        IndexShard replica = newStartedShard(false);
+        // a replica does not apply dynamic mapping updates, it gets them from the master
+        updateMappings(replica, IndexMetadata.builder(replica.indexSettings().getIndexMetadata()).putMapping("""
+            {"properties": {"a": {"type": "long"}, "b": {"type": "keyword"}}}""").build());
+        for (int i = 0; i < UNDETECTABLE_SOURCES.size(); i++) {
+            Tuple<XContentType, String> source = UNDETECTABLE_SOURCES.get(i);
+            Engine.IndexResult result = indexDoc(replica, Integer.toString(i), source.v2(), source.v1(), null);
+            assertThat(source.v2(), result.getResultType(), equalTo(Engine.Result.Type.SUCCESS));
+        }
+        closeShards(replica);
+    }
+
+    /**
+     * Simulated writes call {@link IndexShard#prepareIndex} as the primary, so they also see the rejection. Other origins apply
+     * operations that a primary already accepted and do not check.
+     */
+    public void testPrepareIndexChecksSourceContentTypeOnlyOnPrimary() throws IOException {
+        IndexShard shard = newStartedShard(true);
+        Tuple<XContentType, String> source = randomFrom(UNDETECTABLE_SOURCES);
+        SourceToParse sourceToParse = new SourceToParse("1", new BytesArray(source.v2()), source.v1());
+        for (Engine.Operation.Origin origin : Engine.Operation.Origin.values()) {
+            if (origin == Engine.Operation.Origin.PRIMARY) {
+                expectThrows(DocumentParsingException.class, () -> prepareIndexWithOrigin(shard, sourceToParse, origin));
+            } else {
+                assertNotNull(prepareIndexWithOrigin(shard, sourceToParse, origin));
+            }
+        }
+        closeShards(shard);
+    }
+
+    private static Engine.Index prepareIndexWithOrigin(IndexShard shard, SourceToParse source, Engine.Operation.Origin origin) {
+        return IndexShard.prepareIndex(
+            shard.mapperService(),
+            source,
+            origin == Engine.Operation.Origin.PRIMARY ? SequenceNumbers.UNASSIGNED_SEQ_NO : 0,
+            1,
+            Versions.MATCH_ANY,
+            origin == Engine.Operation.Origin.PRIMARY ? VersionType.INTERNAL : null,
+            origin,
+            IndexRequest.UNSET_AUTO_GENERATED_TIMESTAMP,
+            false,
+            SequenceNumbers.UNASSIGNED_SEQ_NO,
+            0,
+            System.nanoTime()
         );
     }
 }

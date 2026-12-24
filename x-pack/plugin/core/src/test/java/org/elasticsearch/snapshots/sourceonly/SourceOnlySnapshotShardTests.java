@@ -73,6 +73,7 @@ import org.elasticsearch.repositories.FinalizeSnapshotContext.UpdatedShardGenera
 import org.elasticsearch.repositories.IndexId;
 import org.elasticsearch.repositories.LocalPrimarySnapshotShardContext;
 import org.elasticsearch.repositories.Repository;
+import org.elasticsearch.repositories.RepositoryData;
 import org.elasticsearch.repositories.ShardGeneration;
 import org.elasticsearch.repositories.ShardGenerations;
 import org.elasticsearch.repositories.ShardSnapshotResult;
@@ -93,6 +94,7 @@ import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.cluster.routing.TestShardRouting.shardRoutingBuilder;
@@ -448,6 +450,7 @@ public class SourceOnlySnapshotShardTests extends IndexShardTestCase {
                 );
                 future.actionGet();
                 final CountDownLatch finishedLatch = new CountDownLatch(2);
+                final var publishedData = new AtomicReference<RepositoryData>();
                 final ShardGenerations shardGenerations = ShardGenerations.builder()
                     .put(indexId, 0, indexShardSnapshotStatus.generation())
                     .build();
@@ -474,11 +477,14 @@ public class SourceOnlySnapshotShardTests extends IndexShardTestCase {
                             Collections.emptyMap()
                         ),
                         IndexVersion.current(),
+                        publishedData::set,
                         ActionTestUtils.assertNoFailureListener(ignored -> finishedLatch.countDown()),
                         finishedLatch::countDown
                     )
                 );
                 safeAwait(finishedLatch);
+                assertNotNull(publishedData.get());
+                assertTrue(publishedData.get().getSnapshotIds().contains(snapshotId));
             });
             IndexShardSnapshotStatus.Copy copy = indexShardSnapshotStatus.asCopy();
             assertEquals(copy.getTotalFileCount(), copy.getIncrementalFileCount());

@@ -21,6 +21,7 @@ import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IOUtils;
 import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.substrate.BlockBytesCodec;
+import org.elasticsearch.columnar.substrate.BlockWindows;
 import org.elasticsearch.columnar.substrate.ColumnIterator;
 import org.elasticsearch.columnar.substrate.ColumnTestFiles;
 import org.elasticsearch.columnar.substrate.ColumnarCodecUtil;
@@ -429,6 +430,7 @@ public class ColumnarNumericFastPathTests extends ESTestCase {
                 NumericPipeline.defaultPipeline(randomValidBlockSize()),
                 BlockBytesCodec.forId(BlockBytesCodec.IDENTITY_ID),
                 null,
+                BlockWindows.of(1 << randomIntBetween(4, 16)),
                 out.outputs(),
                 skip
             );
@@ -436,7 +438,7 @@ public class ColumnarNumericFastPathTests extends ESTestCase {
         }
         try (IndexOutput meta = dir.createOutput("num.cnm", IOContext.DEFAULT)) {
             ColumnarCodecUtil.writeHeader(meta, "ColumNARMeta", FormatVersion.CURRENT, segmentId, "");
-            written.writeTo(meta);
+            written.writeTo(meta, FormatVersion.CURRENT);
             ColumnarCodecUtil.writeFooter(meta);
         }
         return open(dir, docValues.length);
@@ -466,6 +468,7 @@ public class ColumnarNumericFastPathTests extends ESTestCase {
                 NumericPipeline.defaultPipeline(randomValidBlockSize()),
                 BlockBytesCodec.forId(BlockBytesCodec.IDENTITY_ID),
                 withSkipper ? SkipIndexCodec.forId(SkipIndexCodec.MULTI_LEVEL_ID) : null,
+                BlockWindows.of(1 << randomIntBetween(4, 16)),
                 out.outputs(),
                 skip
             );
@@ -473,7 +476,7 @@ public class ColumnarNumericFastPathTests extends ESTestCase {
         }
         try (IndexOutput meta = dir.createOutput("num.cnm", IOContext.DEFAULT)) {
             ColumnarCodecUtil.writeHeader(meta, "ColumNARMeta", FormatVersion.CURRENT, segmentId, "");
-            written.writeTo(meta);
+            written.writeTo(meta, FormatVersion.CURRENT);
             ColumnarCodecUtil.writeFooter(meta);
         }
         return open(dir, values.length);
@@ -641,6 +644,7 @@ public class ColumnarNumericFastPathTests extends ESTestCase {
                 NumericPipeline.defaultPipeline(randomValidBlockSize()),
                 BlockBytesCodec.forId(BlockBytesCodec.IDENTITY_ID),
                 withSkipper ? SkipIndexCodec.forId(SkipIndexCodec.MULTI_LEVEL_ID) : null,
+                BlockWindows.of(1 << randomIntBetween(4, 16)),
                 out.outputs(),
                 skip
             );
@@ -648,7 +652,7 @@ public class ColumnarNumericFastPathTests extends ESTestCase {
         }
         try (IndexOutput meta = dir.createOutput("num.cnm", IOContext.DEFAULT)) {
             ColumnarCodecUtil.writeHeader(meta, "ColumNARMeta", FormatVersion.CURRENT, segmentId, "");
-            written.writeTo(meta);
+            written.writeTo(meta, FormatVersion.CURRENT);
             ColumnarCodecUtil.writeFooter(meta);
         }
         return open(dir, values.length);

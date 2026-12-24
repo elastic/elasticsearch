@@ -41,18 +41,24 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.SimpleRefCounted;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.index.store.DirectoryMetrics;
 import org.elasticsearch.rest.action.search.SearchResponseMetrics;
 import org.elasticsearch.search.SearchPhaseResult;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.builder.PointInTimeBuilder;
 import org.elasticsearch.search.dfs.AggregatedDfs;
+import org.elasticsearch.search.fetch.FetchSearchResult;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.SearchContext;
 import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.search.query.QuerySearchResult;
+import org.elasticsearch.search.scheduling.FailedSearchLoadHeader;
+import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.search.scheduling.QueryScheduler;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
+import org.elasticsearch.search.scheduling.SearchMemoryMetrics;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
@@ -82,6 +88,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 
 import static org.elasticsearch.action.search.SearchPhaseController.getTopDocsSize;
@@ -200,6 +207,21 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
 
     @Override
     protected void onShardResult(SearchPhaseResult result) {
+        FetchSearchResult fetchResult = result.fetchResult();
+        if (fetchResult != null) {
+            // The single shard ran the fetch too. If it is on this node, it releases its charge once this returns, which can be
+            // before the fetch phase reserves the hits, so take the charge over here. That relies on the query response handler
+            // running on the direct executor.
+            try {
+                FetchSearchPhaseResults.takeOverLocalShardCharge(fetchResult, circuitBreaker());
+            } catch (CircuitBreakingException e) {
+                // A shard failure would retry the shard or drop its hits. The result isn't consumed, so failing the search doesn't
+                // free its context.
+                failOnCoordinatorTrip(getName(), e);
+                releaseSearchContext(result, null);
+                return;
+            }
+        }
         QuerySearchResult queryResult = result.queryResult();
         if (queryResult.isNull() == false
             // disable sort optims for scroll requests because they keep track of the last bottom doc locally (per shard)
@@ -623,6 +645,7 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
 
                     @Override
                     public void handleResponse(NodeQueryResponse response) {
+                        getSearchTransport().takeFailedLoad(getTask());
                         if (results instanceof QueryPhaseResultConsumer queryPhaseResultConsumer) {
                             Exception reductionFailure = response.getReductionFailure();
                             if (reductionFailure != null) {
@@ -664,6 +687,7 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
 
                     @Override
                     public void handleException(TransportException e) {
+                        getSearchTransport().takeFailedLoad(getTask());
                         if (reservation != null && reservation.reportTrip()) {
                             // The search has failed. On an older node, bwcHandleException would fail it a second time.
                             return;
@@ -780,7 +804,7 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
                     // merging the results of the shards of the request is work for them, by the docs each matched
                     List<ShardId> shardIds = request.shards.stream().map(ShardToQuery::shardId).toList();
                     var consumer = state.queryPhaseResultConsumer;
-                    consumer.mergeLoad(searchService.searchLoad(shardIds, consumer::docsMatched));
+                    consumer.mergeLoad(new QueryLoad().charging(searchService.searchLoad(shardIds, consumer::docsMatched)));
                 } catch (Exception e) {
                     part.close();
                     throw e;
@@ -923,7 +947,8 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
                             setFailure(state, dataNodeLocalIdx, e);
                             doneFuture.onResponse(null);
                         }
-                    }
+                    },
+                    state::addFailedLoad
                 );
             } catch (Exception e) {
                 // TODO this could be done better now, we probably should only make sure to have a single loop running at
@@ -964,6 +989,10 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
         private final TransportChannel channel;
         private volatile BottomSortValuesCollector bottomSortCollector;
         private final NamedWriteableRegistry namedWriteableRegistry;
+        /** Start of the time spent building the response that isn't charged yet. */
+        private long mergeStartNanos;
+        /** The load of the shards that failed, which their failures cannot carry. */
+        private final AtomicReference<SearchLoadMetrics> failedLoad = new AtomicReference<>(SearchLoadMetrics.EMPTY);
 
         private QueryPerNodeState(
             QueryPhaseResultConsumer queryPhaseResultConsumer,
@@ -986,16 +1015,22 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
             this.namedWriteableRegistry = namedWriteableRegistry;
         }
 
+        void addFailedLoad(SearchLoadMetrics load) {
+            failedLoad.accumulateAndGet(load, SearchLoadMetrics::merge);
+        }
+
         void onShardDone() {
             if (countDown.countDown() == false) {
                 return;
             }
+            // sent with the response or the failure from this thread
+            FailedSearchLoadHeader.write(dependencies.transportService.getThreadPool().getThreadContext(), failedLoad.get());
             ActionListener<BytesTransportResponse> channelListener = ActionListener.releaseBefore(
                 part,
                 new ChannelActionListener<>(channel)
             );
             final BytesTransportResponse response;
-            long startNanos = TaskLoadAttribution.startPart();
+            mergeStartNanos = TaskLoadAttribution.startPart();
             try {
                 response = buildResponse();
             } catch (Exception e) {
@@ -1007,7 +1042,7 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
                 channelListener.onFailure(e);
                 return;
             } finally {
-                chargeMerge(startNanos);
+                chargeMerge();
             }
             ActionListener.respondAndRelease(channelListener, response);
         }
@@ -1016,12 +1051,27 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
          * Charges building the response to the shards of the request, as it merges their results in the task of the shard that
          * completed last.
          */
-        private void chargeMerge(long startNanos) {
-            TaskLoadAttribution.Target mergeLoad = queryPhaseResultConsumer.mergeLoad();
+        private void chargeMerge() {
+            QueryLoad.Charging mergeLoad = queryPhaseResultConsumer.mergeLoad();
             if (mergeLoad != null) {
                 long finishNanos = System.nanoTime();
-                TaskLoadAttribution.charge(mergeLoad, finishNanos - startNanos, finishNanos);
+                TaskLoadAttribution.charge(mergeLoad, finishNanos - mergeStartNanos, finishNanos);
+                mergeStartNanos = finishNanos;
             }
+        }
+
+        /**
+         * Charges merging the shard results so far and returns its load and the peak memory of the query on this node,
+         * reported with one of them.
+         */
+        private DirectoryMetrics chargeMergeSoFar() {
+            DirectoryMetrics memory = SearchMemoryMetrics.directoryMetricsOf(part);
+            QueryLoad.Charging mergeLoad = queryPhaseResultConsumer.mergeLoad();
+            if (mergeLoad != null) {
+                chargeMerge();
+                return memory.merge(SearchLoadMetrics.directoryMetricsOf(mergeLoad.load()));
+            }
+            return memory;
         }
 
         private BytesTransportResponse buildResponse() throws Exception {
@@ -1081,12 +1131,18 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
                 }
             }
             final int resultCount = queryPhaseResultConsumer.getNumShards();
+            DirectoryMetrics mergeMetrics = chargeMergeSoFar();
             out.writeVInt(resultCount);
             for (int i = 0; i < resultCount; i++) {
                 var result = queryPhaseResultConsumer.results.get(i);
                 if (result == null) {
                     NodeQueryResponse.writePerShardException(out, shardFailureOrUnknown(i));
                 } else {
+                    // a null result is written without its metrics
+                    if (mergeMetrics.isEmpty() == false && result.queryResult().isNull() == false) {
+                        result.setDirectoryMetrics(result.getDirectoryMetrics().merge(mergeMetrics));
+                        mergeMetrics = DirectoryMetrics.EMPTY;
+                    }
                     // free context id and remove it from the result right away in case we don't need it anymore
                     maybeFreeContext(result, relevantShardIndices, namedWriteableRegistry);
                     NodeQueryResponse.writePerShardResult(out, result);

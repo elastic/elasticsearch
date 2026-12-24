@@ -8,30 +8,74 @@
 package org.elasticsearch.xpack.esql.session;
 
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesFailure;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.cluster.metadata.DataSourceReference;
+import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.DatasetMapping;
+import org.elasticsearch.cluster.metadata.DatasetMetadata;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
+import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.cluster.project.ProjectResolver;
+import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.settings.ClusterSettings;
+import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.compute.data.BlockFactoryProvider;
+import org.elasticsearch.compute.data.BlockUtils;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.DriverCompletionInfo;
+import org.elasticsearch.compute.operator.PlanProfile;
+import org.elasticsearch.compute.operator.PlanTimeProfile;
+import org.elasticsearch.compute.test.FakeCpuClock;
+import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.iplocation.api.IpLocationService;
+import org.elasticsearch.search.SearchService;
+import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
+import org.elasticsearch.search.scheduling.QueryLoad;
+import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
+import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.transport.RemoteClusterAware;
+import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.useragent.api.UserAgentParserRegistry;
+import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
+import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
 import org.elasticsearch.xpack.esql.analysis.InSubqueryResolver;
 import org.elasticsearch.xpack.esql.analysis.PreAnalyzer;
+import org.elasticsearch.xpack.esql.approximation.ApproximationPlan;
+import org.elasticsearch.xpack.esql.approximation.ApproximationSettings;
+import org.elasticsearch.xpack.esql.approximation.ApproximationVerifier;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.util.Holder;
+import org.elasticsearch.xpack.esql.datasources.DatasetClosedException;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
@@ -52,31 +96,65 @@ import org.elasticsearch.xpack.esql.datasources.glob.FolderRangePredicate;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.dsltranslate.ViewRequestFilterRewriter;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
+import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.index.MappingException;
+import org.elasticsearch.xpack.esql.inference.InferenceService;
+import org.elasticsearch.xpack.esql.inference.InferenceSettings;
+import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
+import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerContext;
+import org.elasticsearch.xpack.esql.optimizer.PhysicalPlanOptimizer;
+import org.elasticsearch.xpack.esql.parser.EsqlConfig;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.QuerySetting;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
+import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
+import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
+import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedEqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
+import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
+import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.StubRelation;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanHolder;
+import org.elasticsearch.xpack.esql.planner.PlannerSettings;
+import org.elasticsearch.xpack.esql.planner.PlannerUtils;
+import org.elasticsearch.xpack.esql.planner.mapper.Mapper;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.elasticsearch.xpack.esql.plugin.TransportActionServices;
+import org.elasticsearch.xpack.esql.telemetry.Metrics;
+import org.elasticsearch.xpack.esql.telemetry.PlanTelemetry;
 
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -87,16 +165,42 @@ import java.util.concurrent.atomic.AtomicReference;
 import static java.util.stream.Collectors.toMap;
 import static java.util.stream.Collectors.toSet;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.getFieldAttribute;
 import static org.elasticsearch.xpack.esql.core.tree.Source.EMPTY;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
+import static org.hamcrest.Matchers.startsWith;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
 
 public class EsqlSessionTests extends ESTestCase {
+
+    private static final ProjectMetadata PROJECT = ProjectMetadata.builder(ProjectId.DEFAULT)
+        .putCustom(
+            DatasetMetadata.TYPE,
+            new DatasetMetadata(
+                Map.of(
+                    "sales",
+                    new Dataset("sales", new DataSourceReference("s3_main"), "*", null, Map.of()),
+                    "returns",
+                    new Dataset("returns", new DataSourceReference("s3_main"), "*", null, Map.of()),
+                    "clicks",
+                    new Dataset("clicks", new DataSourceReference("gcs_web"), "*", null, Map.of())
+                )
+            )
+        )
+        .build();
 
     public void testUnknownFirstFileWinsRenamePreservesNativeCacheStats() throws Exception {
         assertPinnedRenamePreservesNativeCacheStats(false, false);
@@ -122,13 +226,13 @@ public class EsqlSessionTests extends ESTestCase {
             new ReferenceAttribute(EMPTY, "y", DataType.INTEGER),
             new ReferenceAttribute(EMPTY, "z", DataType.INTEGER)
         );
-        ExternalSchema readSchema = new ExternalSchema(schema);
+        ExternalSchema readSchema = new ExternalSchema(ExternalSchema.fieldsOf(schema));
         Map<String, Object> config = Map.of("schema_resolution", "first_file_wins");
         AtomicInteger sourcePathReads = new AtomicInteger();
         ExternalRelation relation = new ExternalRelation(
             EMPTY,
             resource,
-            new SimpleSourceMetadata(schema, "parquet", resource, null, null, Map.of(), config),
+            new SimpleSourceMetadata(ExternalSchema.fieldsOf(schema), "parquet", resource, null, null, Map.of(), config),
             schema,
             GlobExpander.fileListOf(
                 List.of(
@@ -213,7 +317,7 @@ public class EsqlSessionTests extends ESTestCase {
             cache.putSchema(
                 key,
                 SchemaCacheEntry.from(
-                    List.of(new ReferenceAttribute(EMPTY, "x", DataType.LONG), new ReferenceAttribute(EMPTY, "z", DataType.INTEGER)),
+                    List.of(datasetColumn("x", DataType.LONG, false), datasetColumn("z", DataType.INTEGER, false)),
                     "parquet",
                     drift,
                     nativeStats,
@@ -288,7 +392,7 @@ public class EsqlSessionTests extends ESTestCase {
             );
             cache.putSchema(
                 key,
-                SchemaCacheEntry.from(List.of(new ReferenceAttribute(EMPTY, "val", DataType.LONG)), "parquet", path, nativeStats, config)
+                SchemaCacheEntry.from(List.of(datasetColumn("val", DataType.LONG, false)), "parquet", path, nativeStats, config)
             );
             cache.reconcileSourceStatsFromContributions(stripped);
 
@@ -342,12 +446,12 @@ public class EsqlSessionTests extends ESTestCase {
 
     private static ExternalRelation unionByNamePinnedRelation(String path) {
         List<Attribute> schema = List.of(new ReferenceAttribute(EMPTY, "val", DataType.DOUBLE));
-        ExternalSchema readSchema = new ExternalSchema(schema);
+        ExternalSchema readSchema = new ExternalSchema(ExternalSchema.fieldsOf(schema));
         Map<String, Object> config = Map.of("schema_resolution", "union_by_name");
         return new ExternalRelation(
             EMPTY,
             path,
-            new SimpleSourceMetadata(schema, "parquet", path, null, null, Map.of(), config),
+            new SimpleSourceMetadata(ExternalSchema.fieldsOf(schema), "parquet", path, null, null, Map.of(), config),
             schema,
             GlobExpander.fileListOf(List.of(new StorageEntry(StoragePath.of(path), 100, Instant.EPOCH)), path),
             Map.of(StoragePath.of(path), new SchemaReconciliation.FileSchemaInfo(readSchema, null, null, Map.of("val", DataType.LONG)))
@@ -629,7 +733,6 @@ public class EsqlSessionTests extends ESTestCase {
     }
 
     public void testComputeLookupJoinIndexScopeWhereInSubquery() {
-        assumeTrue("Requires WHERE IN subquery support", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
 
         {
             // LOOKUP JOIN inside IN subquery on a local index
@@ -686,7 +789,6 @@ public class EsqlSessionTests extends ESTestCase {
      * a sibling FROM-union branch nor to an IN subquery used only as a row filter.
      */
     public void testComputeLookupJoinIndexScopeMixedSubqueries() {
-        assumeTrue("Requires WHERE IN subquery support", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
 
         {
             // FROM subquery has a WHERE IN subquery, the LOOKUP JOIN sits AFTER that WHERE inside the same FROM subquery.
@@ -767,6 +869,32 @@ public class EsqlSessionTests extends ESTestCase {
                 EsqlSession.computeLookupJoinIndexScope(plan, "lookup", resolution),
                 equalTo(Set.of(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY, "remote-1", "remote-2"))
             );
+        }
+    }
+
+    /**
+     * The subquery of a {@code LEFT OUTER JOIN} is a separate query that the coordinator runs and replaces with its result, so
+     * a {@code LOOKUP JOIN} after the join is scoped to the clusters of the join's left input only.
+     */
+    public void testComputeLookupJoinIndexScopeLeftOuterJoinSubquery() {
+        assumeTrue("requires snapshot builds", new EsqlConfig(TEST_FUNCTION_REGISTRY).isDevVersion());
+
+        {
+            // LOOKUP JOIN after the JOIN: the subquery's cluster remote-2 does not feed it
+            var plan = TEST_PARSER.parseQuery("""
+                FROM remote-1:main
+                | LEFT OUTER JOIN (FROM remote-2:sub) ON x
+                | LOOKUP JOIN lookup ON x""");
+            var resolution = createIndexResolution("remote-1:main", "remote-2:sub");
+            assertThat(EsqlSession.computeLookupJoinIndexScope(plan, "lookup", resolution), equalTo(Set.of("remote-1")));
+        }
+        {
+            // LOOKUP JOIN inside the JOIN subquery: scoped to the subquery's own cluster
+            var plan = TEST_PARSER.parseQuery("""
+                FROM remote-1:main
+                | LEFT OUTER JOIN (FROM remote-2:sub | LOOKUP JOIN lookup ON x) ON x""");
+            var resolution = createIndexResolution("remote-1:main", "remote-2:sub");
+            assertThat(EsqlSession.computeLookupJoinIndexScope(plan, "lookup", resolution), equalTo(Set.of("remote-2")));
         }
     }
 
@@ -861,7 +989,6 @@ public class EsqlSessionTests extends ESTestCase {
     }
 
     public void testComputeEnrichScopeWhereInSubquery() {
-        assumeTrue("Requires WHERE IN subquery support", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
 
         {
             // ENRICH inside IN subquery on a local index
@@ -929,7 +1056,6 @@ public class EsqlSessionTests extends ESTestCase {
      * only as a row filter.
      */
     public void testComputeEnrichScopeMixedSubqueries() {
-        assumeTrue("Requires WHERE IN subquery support", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
 
         {
             // FROM subquery has a WHERE IN subquery, the ENRICH sits AFTER that WHERE inside the same FROM subquery. It reads
@@ -972,6 +1098,103 @@ public class EsqlSessionTests extends ESTestCase {
                 """));
             var resolution = createIndexResolution("remote-0:main", "remote-1:a", "remote-2:b");
             assertThat(EsqlSession.computeEnrichScope(enrichNamed(plan, "policy"), resolution), equalTo(Set.of("remote-2")));
+        }
+    }
+
+    public void testComputeLookupJoinIndexScopeEqlSource() {
+        assumeTrue("Requires EQL in subqueries", EsqlCapabilities.Cap.EQL_IN_SUBQUERY.isEnabled());
+
+        String local = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
+        for (String eqlPattern : List.of("events", "remote:events")) {
+            String eql = "EQL " + eqlPattern + " \"process where true\"";
+            var resolution = createIndexResolution(eqlPattern, "remote:index");
+            assertThat(
+                EsqlSession.computeLookupJoinIndexScope(TEST_PARSER.parseQuery(eql + " | LOOKUP JOIN lookup ON key"), "lookup", resolution),
+                equalTo(Set.of(local))
+            );
+            assertThat(
+                EsqlSession.computeLookupJoinIndexScope(
+                    TEST_PARSER.parseQuery("FROM remote:index, (" + eql + ") | LOOKUP JOIN lookup ON key"),
+                    "lookup",
+                    resolution
+                ),
+                equalTo(Set.of(local, "remote"))
+            );
+            assertThat(
+                EsqlSession.computeLookupJoinIndexScope(
+                    TEST_PARSER.parseQuery("FROM remote:index, (" + eql + " | LOOKUP JOIN lookup ON key)"),
+                    "lookup",
+                    resolution
+                ),
+                equalTo(Set.of(local))
+            );
+            assertThat(
+                EsqlSession.computeLookupJoinIndexScope(
+                    InSubqueryResolver.resolve(
+                        TEST_PARSER.parseQuery("FROM remote:index | WHERE key IN (" + eql + " | LOOKUP JOIN lookup ON key | KEEP key)")
+                    ),
+                    "lookup",
+                    resolution
+                ),
+                equalTo(Set.of(local))
+            );
+            assertThat(
+                EsqlSession.computeLookupJoinIndexScope(
+                    InSubqueryResolver.resolve(
+                        TEST_PARSER.parseQuery("FROM remote:index | WHERE key IN (" + eql + " | KEEP key) | LOOKUP JOIN lookup ON key")
+                    ),
+                    "lookup",
+                    resolution
+                ),
+                equalTo(Set.of("remote"))
+            );
+        }
+    }
+
+    public void testComputeEnrichScopeEqlSource() {
+        assumeTrue("Requires EQL in subqueries", EsqlCapabilities.Cap.EQL_IN_SUBQUERY.isEnabled());
+
+        String local = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
+        for (String eqlPattern : List.of("events", "remote:events")) {
+            String eql = "EQL " + eqlPattern + " \"process where true\"";
+            var resolution = createIndexResolution(eqlPattern, "remote:index");
+            assertThat(
+                EsqlSession.computeEnrichScope(
+                    enrichNamed(TEST_PARSER.parseQuery(eql + " | ENRICH _remote:policy ON key"), "policy"),
+                    resolution
+                ),
+                equalTo(Set.of(local))
+            );
+            assertThat(
+                EsqlSession.computeEnrichScope(
+                    enrichNamed(TEST_PARSER.parseQuery("FROM remote:index, (" + eql + ") | ENRICH _remote:policy ON key"), "policy"),
+                    resolution
+                ),
+                equalTo(Set.of(local, "remote"))
+            );
+            assertThat(
+                EsqlSession.computeEnrichScope(
+                    enrichNamed(TEST_PARSER.parseQuery("FROM remote:index, (" + eql + " | ENRICH _remote:policy ON key)"), "policy"),
+                    resolution
+                ),
+                equalTo(Set.of(local))
+            );
+            String enrichInsideSubquery = "FROM remote:index | WHERE key IN (" + eql + " | ENRICH _remote:policy ON key | KEEP key)";
+            assertThat(
+                EsqlSession.computeEnrichScope(
+                    enrichNamed(InSubqueryResolver.resolve(TEST_PARSER.parseQuery(enrichInsideSubquery)), "policy"),
+                    resolution
+                ),
+                equalTo(Set.of(local))
+            );
+            String enrichAfterSubquery = "FROM remote:index | WHERE key IN (" + eql + " | KEEP key) | ENRICH _remote:policy ON key";
+            assertThat(
+                EsqlSession.computeEnrichScope(
+                    enrichNamed(InSubqueryResolver.resolve(TEST_PARSER.parseQuery(enrichAfterSubquery)), "policy"),
+                    resolution
+                ),
+                equalTo(Set.of("remote"))
+            );
         }
     }
 
@@ -1244,6 +1467,25 @@ public class EsqlSessionTests extends ESTestCase {
         );
     }
 
+    public void testPreAnalyzeExternalSourcesForwardsExternalPagedReducers() {
+        String path = "s3://bucket/logs/*/*.csv";
+        LogicalPlan plan = new Aggregate(
+            EMPTY,
+            new UnresolvedExternalRelation(EMPTY, Literal.keyword(EMPTY, path), Map.of()),
+            List.of(),
+            List.of()
+        );
+
+        assertTrue("default configuration enables external_paged_reducers", captureExternalResolve(plan, path).externalPagedReducers());
+
+        QueryPragmas eagerPragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), false).build());
+        Configuration eagerCfg = EsqlTestUtils.configuration(eagerPragmas, "", TEST_PARSER.createStatement("FROM test"));
+        assertFalse(
+            "preAnalyzeExternalSources must forward pragmas().externalPagedReducers()=false",
+            captureExternalResolve(plan, path, null, eagerCfg).externalPagedReducers()
+        );
+    }
+
     /**
      * The pruning inputs are per spec, not per resource. Two datasets over one path whose {@code partition_spec}
      * binds a different column each get the hints and folder range their own spec earns: one binds
@@ -1320,11 +1562,12 @@ public class EsqlSessionTests extends ESTestCase {
         Set<ExternalSourceSpec> specsRequiringStats,
         Set<ExternalSourceSpec> specsReadingNoRows,
         Map<ExternalSourceSpec, List<PartitionFilterHintExtractor.PartitionFilterHint>> filterHints,
-        Map<ExternalSourceSpec, FolderRangePredicate> folderRanges
+        Map<ExternalSourceSpec, FolderRangePredicate> folderRanges,
+        boolean externalPagedReducers
     ) {}
 
     private static CapturedExternalResolve captureExternalResolve(LogicalPlan plan, String path) {
-        return captureExternalResolve(plan, path, null);
+        return captureExternalResolve(plan, path, null, TEST_CFG);
     }
 
     private static CapturedExternalResolve captureExternalResolve(
@@ -1332,12 +1575,22 @@ public class EsqlSessionTests extends ESTestCase {
         String path,
         @Nullable QueryDslTimestampBoundsExtractor.TimestampBounds listingBounds
     ) {
+        return captureExternalResolve(plan, path, listingBounds, TEST_CFG);
+    }
+
+    private static CapturedExternalResolve captureExternalResolve(
+        LogicalPlan plan,
+        String path,
+        @Nullable QueryDslTimestampBoundsExtractor.TimestampBounds listingBounds,
+        Configuration configuration
+    ) {
         AtomicReference<List<ExternalSourceSpec>> capturedSpecs = new AtomicReference<>();
         AtomicReference<Set<ExternalSourceSpec>> capturedStats = new AtomicReference<>();
         AtomicReference<Set<ExternalSourceSpec>> capturedNoRows = new AtomicReference<>();
         AtomicReference<Map<ExternalSourceSpec, List<PartitionFilterHintExtractor.PartitionFilterHint>>> capturedHints =
             new AtomicReference<>();
         AtomicReference<Map<ExternalSourceSpec, FolderRangePredicate>> capturedFolderRanges = new AtomicReference<>();
+        AtomicBoolean capturedPagedReducers = new AtomicBoolean();
         AtomicBoolean resolveCalled = new AtomicBoolean();
         // The one resolve the resolver has, so a fake overriding it cannot be bypassed by a narrower overload.
         ExternalSourceResolver capturingResolver = new ExternalSourceResolver(EsExecutors.DIRECT_EXECUTOR_SERVICE, null) {
@@ -1349,6 +1602,7 @@ public class EsqlSessionTests extends ESTestCase {
                 Set<ExternalSourceSpec> specsRequiringStats,
                 Set<ExternalSourceSpec> specsReadingNoRows,
                 Map<ExternalSourceSpec, FolderRangePredicate> folderRanges,
+                boolean externalPagedReducers,
                 ActionListener<ExternalSourceResolution> listener
             ) {
                 resolveCalled.set(true);
@@ -1357,6 +1611,7 @@ public class EsqlSessionTests extends ESTestCase {
                 capturedNoRows.set(specsReadingNoRows);
                 capturedHints.set(filterHints);
                 capturedFolderRanges.set(folderRanges);
+                capturedPagedReducers.set(externalPagedReducers);
                 listener.onResponse(ExternalSourceResolution.EMPTY);
             }
         };
@@ -1384,7 +1639,7 @@ public class EsqlSessionTests extends ESTestCase {
             preAnalysis,
             result,
             future,
-            TEST_CFG,
+            configuration,
             new EsqlFunctionRegistry(),
             listingBounds
         );
@@ -1403,7 +1658,8 @@ public class EsqlSessionTests extends ESTestCase {
             capturedStats.get(),
             capturedNoRows.get(),
             capturedHints.get(),
-            capturedFolderRanges.get()
+            capturedFolderRanges.get(),
+            capturedPagedReducers.get()
         );
     }
 
@@ -1422,6 +1678,149 @@ public class EsqlSessionTests extends ESTestCase {
         QuerySetting projectRouting = new QuerySetting(EMPTY, new Alias(EMPTY, "project_routing", Literal.keyword(EMPTY, "p")));
         EsqlStatement statement = new EsqlStatement(null, List.of(projectRouting));
         assertThat(EsqlSession.suppliedSettingNames(request, statement), equalTo(Set.of("time_zone", "project_routing")));
+    }
+
+    public void testNullRequestFilterLeavesEqlSourcesUntouched() {
+        LogicalPlan plan = new Limit(EMPTY, Literal.integer(EMPTY, 10), eqlRelation());
+        assertThat(EsqlSession.applyRequestFilterToEqlSources(plan, null, TransportVersion.current()), sameInstance(plan));
+    }
+
+    public void testRequestFilterReachesEqlSourceBelowAParent() {
+        QueryBuilder filter = QueryBuilders.rangeQuery("@timestamp").gte("now-15m");
+        LogicalPlan plan = analyzed(new Limit(EMPTY, Literal.integer(EMPTY, 10), eqlRelation()));
+        LogicalPlan stamped = EsqlSession.applyRequestFilterToEqlSources(plan, filter, TransportVersion.current());
+        EqlRelation eql = (EqlRelation) ((Limit) stamped).child();
+        assertThat(eql.requestFilter(), sameInstance(filter));
+        assertTrue(stamped.analyzed());
+    }
+
+    public void testEqlSourceInsideViewIsLeftToTheViewOutputFilter() {
+        QueryBuilder filter = QueryBuilders.termQuery("host", "a");
+        EqlRelation outsideView = eqlRelation();
+        EqlRelation insideView = eqlRelation();
+        LogicalPlan stamped = EsqlSession.applyRequestFilterToEqlSources(
+            analyzed(viewNextToBareBranch(outsideView, insideView)),
+            filter,
+            TransportVersion.current()
+        );
+        BranchPlan branches = (BranchPlan) stamped;
+        assertThat(((EqlRelation) branches.namedSubqueries().get(null)).requestFilter(), sameInstance(filter));
+        assertThat(branches.namedSubqueries().get("eql_view"), sameInstance(insideView));
+        assertTrue(stamped.analyzed());
+    }
+
+    public void testEqlSourceInsideViewIsFilteredWhenTheViewOutputRewriteCannotRun() {
+        TransportVersion tooOld = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("esql_request_filter_on_dataset"));
+        assertFalse(ViewRequestFilterRewriter.supportsRewrite(tooOld));
+        QueryBuilder filter = QueryBuilders.termQuery("host", "a");
+        LogicalPlan stamped = EsqlSession.applyRequestFilterToEqlSources(
+            analyzed(viewNextToBareBranch(eqlRelation(), eqlRelation())),
+            filter,
+            tooOld
+        );
+        stamped.forEachDown(LogicalPlan.class, p -> assertTrue(p.analyzed()));
+        List<LogicalPlan> eqlSources = stamped.collect(EqlRelation.class::isInstance);
+        assertThat(eqlSources, hasSize(2));
+        for (LogicalPlan eql : eqlSources) {
+            assertThat(((EqlRelation) eql).requestFilter(), sameInstance(filter));
+        }
+    }
+
+    public void testScopeEqlIndexPatternsUnderARequestFilterOrATimeRangeOnTheirPattern() {
+        UnresolvedRelation from = new UnresolvedRelation(
+            EMPTY,
+            new IndexPattern(EMPTY, "logs-*"),
+            false,
+            List.of(),
+            IndexMode.STANDARD,
+            null
+        );
+        UnresolvedEqlRelation eql = new UnresolvedEqlRelation(
+            EMPTY,
+            new IndexPattern(EMPTY, "logs-*"),
+            "process where true",
+            Map.of(),
+            EqlRelation.Mode.EVENT,
+            false,
+            List.of()
+        );
+        LinkedHashMap<String, LogicalPlan> children = new LinkedHashMap<>();
+        children.put("from", from);
+        children.put("eql", eql);
+        LogicalPlan plan = new BranchPlan(EMPTY, children, Map.of(), List.of());
+
+        assertThat(EsqlSession.scopeEqlIndexPatterns(plan, null, Set.of()), sameInstance(plan));
+        assertThat(EsqlSession.scopeEqlIndexPatterns(plan, null, Set.of(new IndexPattern(EMPTY, "metrics-*"))), sameInstance(plan));
+
+        assertEqlScopedApartFrom(from, EsqlSession.scopeEqlIndexPatterns(plan, QueryBuilders.termQuery("host", "a"), Set.of()));
+        assertEqlScopedApartFrom(from, EsqlSession.scopeEqlIndexPatterns(plan, null, Set.of(from.indexPattern())));
+    }
+
+    private static void assertEqlScopedApartFrom(UnresolvedRelation from, LogicalPlan scoped) {
+        BranchPlan branches = (BranchPlan) scoped;
+        IndexPattern eqlPattern = ((UnresolvedEqlRelation) branches.namedSubqueries().get("eql")).indexPattern();
+        assertTrue(eqlPattern.isEqlSource());
+        assertThat(eqlPattern.indexPattern(), equalTo("logs-*"));
+        assertThat(eqlPattern, not(equalTo(from.indexPattern())));
+        assertThat(branches.namedSubqueries().get("from"), sameInstance(from));
+    }
+
+    public void testEqlPatternConflictsWithATimeSeriesSourceOnItsPatternEvenUnderARequestFilterOrATimeRange() {
+        assumeTrue("Requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
+        LogicalPlan plan = TEST_PARSER.parseQuery(
+            randomFrom("FROM (TS p), (EQL p \"any where true\")", "FROM (EQL p \"any where true\"), (TS p)")
+        );
+        assertTimeSeriesConflict(plan);
+
+        IndexPattern timeSeries = plan.collect(UnresolvedRelation.class).get(0).indexPattern();
+        LogicalPlan underRequestFilter = EsqlSession.scopeEqlIndexPatterns(plan, QueryBuilders.termQuery("host", "a"), Set.of());
+        LogicalPlan underTimeRange = EsqlSession.scopeEqlIndexPatterns(plan, null, Set.of(timeSeries));
+        for (LogicalPlan scoped : List.of(underRequestFilter, underTimeRange)) {
+            assertTrue(scoped.collect(UnresolvedEqlRelation.class).get(0).indexPattern().isEqlSource());
+            assertTimeSeriesConflict(scoped);
+        }
+    }
+
+    private static void assertTimeSeriesConflict(LogicalPlan plan) {
+        expectThrows(
+            IllegalStateException.class,
+            containsString("index pattern 'p' found with different index mode"),
+            () -> new PreAnalyzer().preAnalyze(plan)
+        );
+    }
+
+    public void testFieldCapsFilterSkipsEqlAndViewInternalPatterns() {
+        QueryBuilder filter = QueryBuilders.termQuery("host", "a");
+        IndexPattern from = new IndexPattern(EMPTY, "logs-*");
+        IndexPattern viewInternal = new IndexPattern(EMPTY, "views-*");
+        assertThat(EsqlSession.fieldCapsFilter(from, Set.of(viewInternal), filter), sameInstance(filter));
+        assertNull(EsqlSession.fieldCapsFilter(from.forEqlSource(), Set.of(viewInternal), filter));
+        assertNull(EsqlSession.fieldCapsFilter(viewInternal, Set.of(viewInternal), filter));
+        assertNull(EsqlSession.fieldCapsFilter(from, Set.of(), null));
+    }
+
+    private static EqlRelation eqlRelation() {
+        return new EqlRelation(
+            EMPTY,
+            new IndexPattern(EMPTY, "logs-*"),
+            "process where true",
+            Map.of(),
+            EqlRelation.Mode.EVENT,
+            false,
+            List.of(new ReferenceAttribute(EMPTY, "host", DataType.KEYWORD))
+        );
+    }
+
+    private static LogicalPlan analyzed(LogicalPlan plan) {
+        plan.forEachDown(LogicalPlan.class, LogicalPlan::setAnalyzed);
+        return plan;
+    }
+
+    private static BranchPlan viewNextToBareBranch(EqlRelation bare, EqlRelation insideView) {
+        LinkedHashMap<String, LogicalPlan> children = new LinkedHashMap<>();
+        children.put(null, bare);
+        children.put("eql_view", insideView);
+        return new BranchPlan(EMPTY, children, Map.of("eql_view", BranchIdentity.view("eql_view")), bare.output());
     }
 
     /**
@@ -1444,5 +1843,614 @@ public class EsqlSessionTests extends ESTestCase {
         Map<String, Object> composed = new HashMap<>(record.safeMetadata());
         composed.putAll(statistics);
         return composed;
+    }
+
+    /** A refusal for a closed dataset flags the query as an external-source one, so its failure is metered, and still fails it. */
+    public void testClosedDatasetRefusalFlagsTheQueryAsExternalSource() {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        ActionListener<String> listener = EsqlSession.recordClosedRefusal(
+            ActionListener.wrap(r -> fail("no response expected"), failure::set),
+            PROJECT,
+            executionInfo
+        );
+
+        Exception refusal = new DatasetClosedException("sales");
+        listener.onFailure(refusal);
+
+        assertTrue(executionInfo.externalSource());
+        // only the refused dataset, not the others in the project
+        assertThat(executionInfo.datasets(), contains("sales"));
+        assertThat(executionInfo.dataSources(), contains("s3_main"));
+        assertThat(failure.get(), sameInstance(refusal));
+    }
+
+    public void testOtherFailuresAreNotFlaggedAsExternalSource() {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        ActionListener<String> listener = EsqlSession.recordClosedRefusal(
+            ActionListener.wrap(r -> fail("no response expected"), failure::set),
+            ProjectMetadata.builder(ProjectId.DEFAULT).build(),
+            executionInfo
+        );
+
+        Exception other = new IllegalStateException("boom");
+        listener.onFailure(other);
+
+        assertFalse(executionInfo.externalSource());
+        assertThat(executionInfo.datasets(), empty());
+        assertThat(failure.get(), sameInstance(other));
+    }
+
+    /** A response handler that throws must not complete the listener a second time, with a failure. */
+    public void testAThrowingResponseHandlerDoesNotCompleteTheListenerTwice() {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        AtomicInteger failures = new AtomicInteger();
+        ActionListener<String> throwing = new ActionListener<>() {
+            @Override
+            public void onResponse(String response) {
+                throw new IllegalStateException("response handler failed");
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                failures.incrementAndGet();
+            }
+        };
+
+        ActionListener<String> listener = EsqlSession.recordClosedRefusal(
+            throwing,
+            ProjectMetadata.builder(ProjectId.DEFAULT).build(),
+            executionInfo
+        );
+
+        expectThrows(IllegalStateException.class, () -> listener.onResponse("ok"));
+        assertThat(failures.get(), equalTo(0));
+    }
+
+    // -- maxIndexedValues: how long a terms query the indices an IN subquery reads accept --
+
+    public void testMaxIndexedValuesIsTheSmallestMaxTermsCountOfTheLocalIndices() {
+        ProjectMetadata metadata = projectWithMaxTermsCount(Map.of("wide", 5_000, "narrow", 150, "middle", 1_000));
+        EsRelation relation = relationOver(Map.of("", List.of("wide", "narrow", "middle")));
+
+        assertThat(EsqlSession.maxIndexedValues(relation, metadata, true), equalTo(150));
+    }
+
+    public void testMaxIndexedValuesUsesTheDefaultMaxTermsCount() {
+        int defaultMaxTermsCount = IndexSettings.MAX_TERMS_COUNT_SETTING.getDefault(Settings.EMPTY);
+        ProjectMetadata metadata = projectWithMaxTermsCount(Map.of("idx", defaultMaxTermsCount));
+        Settings noSetting = Settings.builder().put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current()).build();
+        metadata = ProjectMetadata.builder(metadata)
+            .put(IndexMetadata.builder("unset").settings(noSetting).numberOfShards(1).numberOfReplicas(0))
+            .build();
+
+        assertThat(EsqlSession.maxIndexedValues(relationOver(Map.of("", List.of("unset"))), metadata, true), equalTo(defaultMaxTermsCount));
+    }
+
+    /**
+     * A remote cluster's limit is not known here, and one lower than the list makes its shards fail the query, so any remote index
+     * leaves the limit unknown, whatever the local indices say and in whatever order the clusters come.
+     */
+    public void testMaxIndexedValuesIsUnknownWhenAnIndexIsOnARemoteCluster() {
+        ProjectMetadata metadata = projectWithMaxTermsCount(Map.of("idx", 5_000));
+
+        assertThat(EsqlSession.maxIndexedValues(relationOver(Map.of("cluster-a", List.of("idx"))), metadata, true), equalTo(0));
+
+        Map<String, List<String>> localFirst = new LinkedHashMap<>();
+        localFirst.put("", List.of("idx"));
+        localFirst.put("cluster-a", List.of("idx"));
+        assertThat(EsqlSession.maxIndexedValues(relationOver(localFirst), metadata, true), equalTo(0));
+
+        Map<String, List<String>> remoteFirst = new LinkedHashMap<>();
+        remoteFirst.put("cluster-a", List.of("idx"));
+        remoteFirst.put("", List.of("idx"));
+        assertThat(EsqlSession.maxIndexedValues(relationOver(remoteFirst), metadata, true), equalTo(0));
+    }
+
+    public void testMaxIndexedValuesIsUnknownWhenTheMetadataHasNoSuchIndex() {
+        ProjectMetadata metadata = projectWithMaxTermsCount(Map.of("idx", 5_000));
+
+        assertThat(EsqlSession.maxIndexedValues(relationOver(Map.of("", List.of("idx", "gone"))), metadata, true), equalTo(0));
+    }
+
+    public void testMaxIndexedValuesIsUnknownWithoutMetadataOrIndices() {
+        assertThat(EsqlSession.maxIndexedValues(relationOver(Map.of("", List.of("idx"))), null, true), equalTo(0));
+        assertThat(EsqlSession.maxIndexedValues(relationOver(Map.of()), projectWithMaxTermsCount(Map.of("idx", 5_000)), true), equalTo(0));
+    }
+
+    /**
+     * A field that keeps only doc values cannot be queried by a {@code terms} query when expensive queries are not allowed, and the
+     * planner cannot see which fields those are, so the limit is capped at the default. A lower known limit still applies.
+     */
+    public void testMaxIndexedValuesIsCappedAtTheDefaultWhenExpensiveQueriesAreNotAllowed() {
+        int defaultLimit = AbstractInSubqueryJoin.DEFAULT_FILTER_PATH_MAX_VALUES;
+        ProjectMetadata metadata = projectWithMaxTermsCount(Map.of("wide", 5_000, "narrow", 50));
+        EsRelation wide = relationOver(Map.of("", List.of("wide")));
+        EsRelation narrow = relationOver(Map.of("", List.of("narrow")));
+
+        assertThat(EsqlSession.maxIndexedValues(wide, metadata, true), equalTo(5_000));
+        assertThat(EsqlSession.maxIndexedValues(wide, metadata, false), equalTo(defaultLimit));
+        assertThat(EsqlSession.maxIndexedValues(narrow, metadata, false), equalTo(50));
+        assertThat(EsqlSession.maxIndexedValues(relationOver(Map.of("cluster-a", List.of("wide"))), metadata, false), equalTo(0));
+    }
+
+    private static ProjectMetadata projectWithMaxTermsCount(Map<String, Integer> maxTermsCountByIndex) {
+        ProjectMetadata.Builder project = ProjectMetadata.builder(ProjectId.DEFAULT);
+        maxTermsCountByIndex.forEach((index, maxTermsCount) -> {
+            Settings settings = Settings.builder()
+                .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
+                .put(IndexSettings.MAX_TERMS_COUNT_SETTING.getKey(), maxTermsCount)
+                .build();
+            project.put(IndexMetadata.builder(index).settings(settings).numberOfShards(1).numberOfReplicas(0));
+        });
+        return project.build();
+    }
+
+    private static EsRelation relationOver(Map<String, List<String>> concreteIndices) {
+        return new EsRelation(Source.EMPTY, "idx", IndexMode.STANDARD, Map.of(), concreteIndices, Map.of(), List.of());
+    }
+
+    private static UnresolvedExternalRelation relation(String datasetName) {
+        return new UnresolvedExternalRelation(
+            Source.EMPTY,
+            Literal.keyword(Source.EMPTY, "s3://bucket/data.parquet"),
+            Map.of(),
+            List.of(),
+            datasetName
+        );
+    }
+
+    /** Each dataset the plan resolved is recorded once, with its data source, and a relation from no dataset is not. */
+    public void testDatasetsAndTheirDataSourcesAreRecorded() {
+        LogicalPlan plan = new UnionAll(
+            Source.EMPTY,
+            List.of(relation("sales"), relation("clicks"), relation("returns"), relation("sales"), relation(null)),
+            List.of()
+        );
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+
+        EsqlSession.recordDatasetNames(plan, PROJECT, executionInfo);
+
+        assertThat(executionInfo.datasets(), containsInAnyOrder("sales", "returns", "clicks"));
+        assertThat(executionInfo.dataSources(), containsInAnyOrder("s3_main", "gcs_web"));
+    }
+
+    public void testOversizedCopiedResultIdentifiesTheJoin() {
+        var factory = TestBlockFactory.getNonBreakingInstance();
+        var origin = new Source(2, 2, "INNER JOIN (FROM other | KEEP id) ON id");
+        var limit = new SubPlanResultLimit(ByteSizeValue.ofKb(1), origin);
+        try (
+            Page first = new Page(factory.newConstantIntBlockWith(1, 1000));
+            Page second = new Page(factory.newConstantIntBlockWith(2, 1000))
+        ) {
+            assertTrue(first.ramBytesUsedByBlocks() + second.ramBytesUsedByBlocks() < limit.maxSize().getBytes());
+            var result = new Result(
+                List.of(getFieldAttribute("id", DataType.INTEGER)),
+                List.of(first, second),
+                null,
+                TEST_CFG,
+                DriverCompletionInfo.EMPTY,
+                null,
+                null
+            );
+            var e = expectThrows(
+                IllegalArgumentException.class,
+                () -> EsqlSession.resultToPlan(new Source(2, 27, "KEEP id"), result, factory, limit, true)
+            );
+            assertThat(
+                e.getMessage(),
+                startsWith(
+                    "line 2:3: The intermediate results for [INNER JOIN (FROM other | KEEP id) ON id] do not fit in memory. They require ["
+                )
+            );
+            assertThat(e.getMessage(), containsString("[esql.intermediate_local_relation_max_size] limits them to [1kb]"));
+        }
+    }
+
+    /**
+     * Two sibling IN subqueries over an aliased {@code Project} execute their dependency-free subplans
+     * without running the post-substitution pass, then invoke it exactly once on the completed main plan.
+     */
+    public void testPostSubstitutionInvokedOnceForTwoSubqueries() throws Exception {
+        FieldAttribute id = getFieldAttribute("id", DataType.INTEGER);
+        FieldAttribute year = getFieldAttribute("year", DataType.INTEGER);
+        FieldAttribute month = getFieldAttribute("month", DataType.INTEGER);
+        EsRelation leftSource = new EsRelation(
+            EMPTY,
+            "ds",
+            IndexMode.STANDARD,
+            Map.of(),
+            Map.of("", List.of("ds")),
+            Map.of(),
+            List.of(id, year, month)
+        );
+        Alias yAlias = new Alias(EMPTY, "y", year);
+        Alias mAlias = new Alias(EMPTY, "m", month);
+        Project aliased = new Project(EMPTY, leftSource, List.of(id, yAlias, mAlias));
+
+        FieldAttribute wantedYear = getFieldAttribute("year", DataType.INTEGER);
+        EsRelation yearSubquery = new EsRelation(
+            EMPTY,
+            "wanted_years",
+            IndexMode.STANDARD,
+            Map.of(),
+            Map.of("", List.of("wanted_years")),
+            Map.of(),
+            List.of(wantedYear)
+        );
+        FieldAttribute wantedMonth = getFieldAttribute("month", DataType.INTEGER);
+        EsRelation monthSubquery = new EsRelation(
+            EMPTY,
+            "wanted_months",
+            IndexMode.STANDARD,
+            Map.of(),
+            Map.of("", List.of("wanted_months")),
+            Map.of(),
+            List.of(wantedMonth)
+        );
+
+        SemiJoin first = new SemiJoin(EMPTY, aliased, yearSubquery, List.of(yAlias.toAttribute()), List.of(wantedYear));
+        SemiJoin second = new SemiJoin(EMPTY, first, monthSubquery, List.of(mAlias.toAttribute()), List.of(wantedMonth));
+        LogicalPlan optimized = new Limit(EMPTY, Literal.integer(EMPTY, 1000), second);
+        optimized.forEachUp(LogicalPlan::setOptimized);
+
+        List<LogicalPlan> invokedOn = new ArrayList<>();
+        runSubPlansWithCounter(optimized, invokedOn);
+
+        assertThat("two sibling subqueries must invoke postSubstitutionFilterPushdown exactly once", invokedOn, hasSize(1));
+        LogicalPlan completed = invokedOn.getFirst();
+        assertThat(completed.anyMatch(p -> p instanceof SubPlanHolder || p instanceof StubRelation), is(false));
+        completed.forEachDown(node -> assertThat(node.optimized(), is(true)));
+        Filter pushed = completed.collect(Filter.class).getFirst();
+        assertThat("both substituted filters must combine and push past Project onto EsRelation", pushed.child(), sameInstance(leftSource));
+        assertThat(pushed.condition().collect(In.class), hasSize(2));
+    }
+
+    /**
+     * Plain queries with no subplans and approximation-only queries must never invoke {@code postSubstitutionFilterPushdown()}.
+     */
+    public void testPostSubstitutionNotInvokedForNoSubstitutionOrApproximationOnly() throws Exception {
+        FieldAttribute id = getFieldAttribute("id", DataType.INTEGER);
+        EsRelation relation = new EsRelation(
+            EMPTY,
+            "test",
+            IndexMode.STANDARD,
+            Map.of(),
+            Map.of("", List.of("test")),
+            Map.of(),
+            List.of(id)
+        );
+        LogicalPlan plain = new Limit(EMPTY, Literal.integer(EMPTY, 10), relation);
+        plain.forEachUp(LogicalPlan::setOptimized);
+
+        List<LogicalPlan> plainInvocations = new ArrayList<>();
+        runSubPlansWithCounter(plain, plainInvocations);
+        assertThat("no-substitution plan must not invoke postSubstitutionFilterPushdown", plainInvocations, empty());
+
+        Aggregate aggregate = new Aggregate(EMPTY, relation, List.of(), List.of(new Alias(EMPTY, "s", new Sum(EMPTY, id))));
+        LogicalPlan approxInput = new Limit(EMPTY, Literal.integer(EMPTY, 1000), aggregate);
+        LogicalPlan approxPlan = ApproximationPlan.get(
+            approxInput,
+            ApproximationVerifier.verifyPlan(approxInput, TransportVersion.current()),
+            ApproximationSettings.DEFAULT
+        );
+        approxPlan.forEachUp(LogicalPlan::setOptimized);
+
+        List<LogicalPlan> approxInvocations = new ArrayList<>();
+        Configuration approxCfg = EsqlTestUtils.configuration(
+            TEST_CFG.pragmas(),
+            "FROM test | STATS s = SUM(id)",
+            TEST_PARSER.createStatement("SET approximation = true; FROM test | STATS s = SUM(id)")
+        );
+        runSubPlansWithCounter(approxPlan, approxCfg, approxInvocations);
+        assertThat("approximation-only plan must not invoke postSubstitutionFilterPushdown", approxInvocations, empty());
+    }
+
+    private static EsRelation leftSourceWithIdAndYear(FieldAttribute id, FieldAttribute year) {
+        return new EsRelation(EMPTY, "ds", IndexMode.STANDARD, Map.of(), Map.of("", List.of("ds")), Map.of(), List.of(id, year));
+    }
+
+    private static LogicalPlan nestedInlineJoinPlan(EsRelation leftSource, FieldAttribute id, FieldAttribute year) {
+        Alias yAlias = new Alias(EMPTY, "y", year);
+        Project aliased = new Project(EMPTY, leftSource, List.of(id, yAlias));
+        FieldAttribute wantedYear = getFieldAttribute("year", DataType.INTEGER);
+        EsRelation yearSubquery = new EsRelation(
+            EMPTY,
+            "wanted_years",
+            IndexMode.STANDARD,
+            Map.of(),
+            Map.of("", List.of("wanted_years")),
+            Map.of(),
+            List.of(wantedYear)
+        );
+        SemiJoin innerSemi = new SemiJoin(EMPTY, aliased, yearSubquery, List.of(yAlias.toAttribute()), List.of(wantedYear));
+        LogicalPlan inlineRight = new Aggregate(
+            EMPTY,
+            new StubRelation(EMPTY, List.of(id, yAlias.toAttribute())),
+            List.of(),
+            List.of(new Alias(EMPTY, "c", new Count(EMPTY, id)))
+        );
+        LogicalPlan optimized = new InlineJoin(EMPTY, innerSemi, inlineRight, JoinTypes.LEFT, List.of(), List.of());
+        optimized.forEachUp(LogicalPlan::setOptimized);
+        return optimized;
+    }
+
+    /**
+     * When a nested intermediate phase ({@code InlineJoin} depending on an inner {@code SemiJoin}) becomes
+     * runnable, it invokes {@code postSubstitutionFilterPushdown()} once on that holder-free intermediate plan
+     * and once on the completed main plan.
+     */
+    public void testPostSubstitutionInvokedForAffectedNestedIntermediatePlan() throws Exception {
+        FieldAttribute id = getFieldAttribute("id", DataType.INTEGER);
+        FieldAttribute year = getFieldAttribute("year", DataType.INTEGER);
+        EsRelation leftSource = leftSourceWithIdAndYear(id, year);
+        LogicalPlan optimized = nestedInlineJoinPlan(leftSource, id, year);
+
+        List<LogicalPlan> invokedOn = new ArrayList<>();
+        runSubPlansWithCounter(optimized, invokedOn);
+
+        assertThat("expected 1 invocation on runnable nested intermediate subplan + 1 on completed main plan", invokedOn, hasSize(2));
+        for (LogicalPlan plan : invokedOn) {
+            assertThat(plan.anyMatch(p -> p instanceof SubPlanHolder || p instanceof StubRelation), is(false));
+            plan.forEachDown(node -> assertThat(node.optimized(), is(true)));
+            Filter pushed = plan.collect(Filter.class).getFirst();
+            assertThat(pushed.child(), sameInstance(leftSource));
+        }
+    }
+
+    /**
+     * Verifies that post-substitution optimization at both the nested intermediate phase and the completed main plan
+     * is metered in {@code planningCpuNanos} (including after {@code finish()} and across repeated {@code finish()})
+     * and {@link PlanTimeProfile#logicalOptimizationNanos()}, that earlier returned phase profiles do not inherit
+     * timing added by later phases, and that driver execution and pass failures behave correctly.
+     */
+    public void testPostSubstitutionOptimizationMetersPlanningCpuAndProfileTime() throws Exception {
+        FieldAttribute id = getFieldAttribute("id", DataType.INTEGER);
+        FieldAttribute year = getFieldAttribute("year", DataType.INTEGER);
+        LogicalPlan optimized = nestedInlineJoinPlan(leftSourceWithIdAndYear(id, year), id, year);
+
+        // Success path: Site A (nested phase) + Site B (main plan) burn 200 + 300 ns; runner burns 10_000 ns (excluded).
+        FakeCpuClock clock = new FakeCpuClock();
+        EsqlExecutionInfo successInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        PlanTimeProfile successProfile = new PlanTimeProfile();
+        int[] passCpu = { 200, 300 };
+        int[] callCount = { 0 };
+        Result finalResult = runSubPlans(
+            optimized,
+            TEST_CFG,
+            new PlanningCpuTracker(clock),
+            () -> clock.burn(1000L),
+            successInfo,
+            successProfile,
+            (plan, ctx, superCall) -> {
+                clock.burn(passCpu[callCount[0]++]);
+                // Advance at least 1 ns tick so nested and main phase logicalOptimizationNanos are strictly distinct.
+                long t0 = System.nanoTime();
+                while (System.nanoTime() == t0) {
+                    Thread.onSpinWait();
+                }
+                return superCall.get();
+            },
+            () -> clock.burn(10_000L)
+        );
+        assertEquals(2, callCount[0]);
+        assertEquals(1500L, successInfo.queryProfile().planningCpuNanos());
+        assertThat(successProfile.logicalOptimizationNanos(), greaterThan(0L));
+
+        // Earlier phase profiles must snapshot timing at capture and never report later phases' logical optimization time.
+        List<PlanProfile> phases = finalResult.completionInfo().planProfiles();
+        assertThat(phases, hasSize(3));
+        assertEquals("semi_join", phases.get(0).phaseKind());
+        assertEquals(0L, phases.get(0).planTimeProfile().logicalOptimizationNanos());
+        assertEquals("inline_join", phases.get(1).phaseKind());
+        long nestedLogicalNanos = phases.get(1).planTimeProfile().logicalOptimizationNanos();
+        assertThat(nestedLogicalNanos, greaterThan(0L));
+        assertEquals("main", phases.get(2).phaseKind());
+        assertThat(phases.get(2).planTimeProfile().logicalOptimizationNanos(), greaterThan(nestedLogicalNanos));
+        assertEquals(successProfile.logicalOptimizationNanos(), phases.get(2).planTimeProfile().logicalOptimizationNanos());
+
+        // Failure path: post-substitution throws after burning 175 ns -> CPU and profile timer still recorded.
+        FakeCpuClock failClock = new FakeCpuClock();
+        EsqlExecutionInfo failInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        PlanTimeProfile failProfile = new PlanTimeProfile();
+        RuntimeException thrown = expectThrows(
+            RuntimeException.class,
+            () -> runSubPlans(
+                optimized,
+                TEST_CFG,
+                new PlanningCpuTracker(failClock),
+                () -> failClock.burn(1000L),
+                failInfo,
+                failProfile,
+                (plan, ctx, superCall) -> {
+                    failClock.burn(175L);
+                    throw new RuntimeException("post-substitution failure");
+                },
+                () -> failClock.burn(10_000L)
+            )
+        );
+        assertThat(thrown.getMessage(), containsString("post-substitution failure"));
+        assertEquals(1175L, failInfo.queryProfile().planningCpuNanos());
+        assertThat(failProfile.logicalOptimizationNanos(), greaterThan(0L));
+    }
+
+    @FunctionalInterface
+    private interface PostSubstitutionHook {
+        LogicalPlan apply(LogicalPlan plan, LogicalOptimizerContext ctx, java.util.function.Supplier<LogicalPlan> superCall);
+    }
+
+    private void runSubPlansWithCounter(LogicalPlan optimizedPlan, List<LogicalPlan> invokedOn) throws Exception {
+        runSubPlansWithCounter(optimizedPlan, TEST_CFG, invokedOn);
+    }
+
+    private void runSubPlansWithCounter(LogicalPlan optimizedPlan, Configuration cfg, List<LogicalPlan> invokedOn) throws Exception {
+        runSubPlans(
+            optimizedPlan,
+            cfg,
+            null,
+            () -> {},
+            new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER),
+            new PlanTimeProfile(),
+            (plan, ctx, superCall) -> {
+                LogicalPlan rewritten = superCall.get();
+                invokedOn.add(rewritten);
+                return rewritten;
+            },
+            () -> {}
+        );
+    }
+
+    private Result runSubPlans(
+        LogicalPlan optimizedPlan,
+        Configuration cfg,
+        @Nullable PlanningCpuTracker testTracker,
+        Runnable initialPlanningBurn,
+        EsqlExecutionInfo executionInfo,
+        PlanTimeProfile planTimeProfile,
+        PostSubstitutionHook hook,
+        Runnable onRunnerInvoke
+    ) throws Exception {
+        Set<Setting<?>> settings = new HashSet<>(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
+        settings.addAll(InferenceSettings.getSettings());
+        settings.addAll(PlannerSettings.settings());
+        settings.addAll(EsqlFlags.ALL_ESQL_FLAGS_SETTINGS);
+        var threadPool = new TestThreadPool(getTestName());
+        try {
+            ClusterService clusterService = ClusterServiceUtils.createClusterService(
+                threadPool,
+                new ClusterSettings(Settings.EMPTY, settings)
+            );
+            try {
+                TransportService transportService = mock(TransportService.class);
+                doReturn(threadPool).when(transportService).getThreadPool();
+                TransportActionServices services = new TransportActionServices(
+                    mock(Client.class),
+                    transportService,
+                    mock(SearchService.class),
+                    null,
+                    clusterService,
+                    mock(ProjectResolver.class),
+                    mock(IndexNameExpressionResolver.class),
+                    new org.elasticsearch.usage.UsageService(),
+                    new InferenceService(mock(Client.class), clusterService),
+                    UserAgentParserRegistry.NOOP,
+                    IpLocationService.NOOP,
+                    new BlockFactoryProvider(PlannerUtils.NON_BREAKING_BLOCK_FACTORY),
+                    new PlannerSettings.Holder(clusterService),
+                    CrossProjectModeDecider.NOOP,
+                    null,
+                    null
+                );
+                EsqlSession session = new EsqlSession(
+                    "test-session",
+                    TransportVersion.current(),
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    TEST_PARSER,
+                    null,
+                    TEST_FUNCTION_REGISTRY,
+                    PromqlFunctionRegistry.INSTANCE,
+                    EsqlTestUtils.TEST_ANALYSIS_REGISTRY,
+                    new Mapper(),
+                    EsqlTestUtils.TEST_VERIFIER,
+                    new Metrics(TEST_FUNCTION_REGISTRY, true, true),
+                    new PlanTelemetry(TEST_FUNCTION_REGISTRY, List.of()),
+                    (indicesOptions, indexExpressions, returnLocalAll) -> Map.of(),
+                    ProjectMetadata.builder(ProjectId.DEFAULT).build(),
+                    PlannerSettings.DEFAULTS,
+                    services,
+                    null
+                ) {
+                    @Override
+                    PlanningCpuTracker planningCpu() {
+                        return testTracker != null ? testTracker : super.planningCpu();
+                    }
+
+                    @Override
+                    LogicalPlan optimizePostSubstitution(LogicalPlan plan, LogicalOptimizerContext ctx) {
+                        return hook.apply(plan, ctx, () -> super.optimizePostSubstitution(plan, ctx));
+                    }
+                };
+                LogicalOptimizerContext optCtx = new LogicalOptimizerContext(
+                    cfg,
+                    FoldContext.small(),
+                    TransportVersion.current(),
+                    new EsqlFlags(clusterService.getClusterSettings())
+                );
+                PhysicalPlanOptimizer physicalOptimizer = new PhysicalPlanOptimizer(
+                    new PhysicalOptimizerContext(cfg, TransportVersion.current())
+                );
+                EsqlSession.PlanRunner runner = (role, plan, configuration, foldContext, profile, maxResultSize, listener) -> {
+                    onRunnerInvoke.run();
+                    List<Attribute> schema = plan.output();
+                    List<Page> pages = List.of();
+                    if (role == EsqlSession.PlanRunner.Role.INTERMEDIATE) {
+                        var blocks = new org.elasticsearch.compute.data.Block[schema.size()];
+                        for (int i = 0; i < schema.size(); i++) {
+                            blocks[i] = switch (schema.get(i).dataType()) {
+                                case INTEGER -> BlockUtils.constantBlock(TestBlockFactory.getNonBreakingInstance(), 2025, 1);
+                                case LONG -> BlockUtils.constantBlock(TestBlockFactory.getNonBreakingInstance(), 0L, 1);
+                                default -> throw new AssertionError("unexpected intermediate schema attribute: " + schema.get(i));
+                            };
+                        }
+                        pages = List.of(new Page(blocks));
+                    }
+                    DriverCompletionInfo completionInfo = DriverCompletionInfo.includingProfiles(
+                        List.of(),
+                        role.name(),
+                        "cluster",
+                        "node",
+                        role.name(),
+                        null,
+                        profile,
+                        0L,
+                        new QueryLoad(),
+                        0L,
+                        false,
+                        null,
+                        null
+                    );
+                    listener.onResponse(new Result(schema, pages, null, configuration, completionInfo, null, null));
+                };
+                PlainActionFuture<Result> future = new PlainActionFuture<>();
+                Runnable execute = () -> session.executeSubPlans(
+                    optimizedPlan,
+                    cfg,
+                    FoldContext.small(),
+                    new Holder<>(),
+                    runner,
+                    executionInfo,
+                    new EsqlQueryRequest(),
+                    optCtx,
+                    physicalOptimizer,
+                    planTimeProfile,
+                    future
+                );
+                if (testTracker != null) {
+                    // Simulate initial planning freezing before executeSubPlans, while an outer measurement stays open.
+                    session.planningCpu().meteredCpu(() -> {
+                        initialPlanningBurn.run();
+                        executionInfo.queryProfile().planningCpuNanos(session.planningCpu().finish());
+                        execute.run();
+                        future.actionGet(TEST_REQUEST_TIMEOUT);
+                    });
+                    // Repeated finish() (as in CCS failover / failure handler) must preserve the post-substitution CPU.
+                    assertEquals(executionInfo.queryProfile().planningCpuNanos(), session.planningCpu().finish());
+                    return future.actionGet(TEST_REQUEST_TIMEOUT);
+                } else {
+                    execute.run();
+                    return future.actionGet(TEST_REQUEST_TIMEOUT);
+                }
+            } finally {
+                clusterService.close();
+            }
+        } finally {
+            terminate(threadPool);
+        }
     }
 }

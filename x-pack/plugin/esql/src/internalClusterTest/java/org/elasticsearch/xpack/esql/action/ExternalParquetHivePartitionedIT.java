@@ -193,6 +193,36 @@ public class ExternalParquetHivePartitionedIT extends AbstractExternalDataSource
     }
 
     /**
+     * A parquet {@code FLOAT} {@code 0.1f} is read as a double greater than {@code 0.1d}. Declaring the folder
+     * {@code code=0.1} as {@code double} and binding it onto {@code reading} must not drop that file for
+     * {@code reading > 0.1}. The sibling {@code 0.0f} does not match.
+     */
+    public void testIdentityBindKeepsAFloatFileOnAFractionalDouble() throws Exception {
+        Path root = createTempDir().resolve("float_identity");
+        String schema = "message test { required int32 id; required float reading; }";
+        Files.createDirectories(root.resolve("code=0.1"));
+        Files.createDirectories(root.resolve("code=0.0"));
+        writeParquet(root.resolve("code=0.1").resolve("f.parquet"), schema, 1, 1024, (g, i) -> {
+            g.add("id", 1);
+            g.add("reading", 0.1f);
+        });
+        writeParquet(root.resolve("code=0.0").resolve("f.parquet"), schema, 1, 1024, (g, i) -> {
+            g.add("id", 2);
+            g.add("reading", 0.0f);
+        });
+        @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
+        String glob = StoragePath.fileUri(root) + "/**/*.parquet";
+        String dataset = registerDataset(
+            "float_identity",
+            glob,
+            Map.of("partition_detection", "hive", "partition_types", "code:double", "partition_spec", "code=reading")
+        );
+        try (var response = run(syncEsqlQueryRequest("FROM " + dataset + " | WHERE reading > 0.1 | KEEP id"))) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of(1))));
+        }
+    }
+
+    /**
      * Dedicated schema parquet first, then a recursive glob. FFW omitted knobs keep declaration order so
      * {@code my_schema.parquet} is the donor; its extra column is present and the glob files still contribute
      * rows (null-filled for the column they do not store).

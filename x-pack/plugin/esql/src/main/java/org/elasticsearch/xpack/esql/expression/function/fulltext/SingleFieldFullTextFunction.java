@@ -281,6 +281,7 @@ public abstract class SingleFieldFullTextFunction extends FullTextFunction
         return (plan, failures) -> {
             super.postOptimizationPlanVerification().accept(plan, failures);
             fieldVerifier(plan, this, field, null, failures);
+            verifyExpandedChildReachable(plan, field, failures);
             // Only a search predicate is checked. HIGHLIGHT also holds full-text functions, but it analyzes values
             // row by row through a MemoryIndex whether or not a FORK precedes it, so nothing about it is silently
             // substituted here - see mergedTextColumn.
@@ -474,7 +475,7 @@ public abstract class SingleFieldFullTextFunction extends FullTextFunction
         // Branches line up with the merge's output by name, so the name is what identifies the same
         // column across them. The merge gives its output new ids, so no branch column shares the merged column's id.
         for (LogicalPlan branch : merge.children()) {
-            Predicate<Attribute> onlyNull = Fork.producesOnlyNull(branch);
+            Predicate<Attribute> onlyNull = MergePlan.producesOnlyNull(branch);
             for (Attribute branchColumn : branch.output()) {
                 if (branchColumn.name().equals(name) == false) {
                     continue;

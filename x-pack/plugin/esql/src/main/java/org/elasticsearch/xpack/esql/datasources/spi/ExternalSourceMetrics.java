@@ -15,8 +15,6 @@ import org.elasticsearch.telemetry.metric.LongHistogram;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.telemetry.metric.MetricAttributes;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourceTelemetryVocabulary.Type;
-import org.elasticsearch.xpack.esql.telemetry.QueryCallerClassifier;
-import org.elasticsearch.xpack.esql.telemetry.QueryMetric;
 
 import java.util.Arrays;
 import java.util.HashMap;
@@ -118,8 +116,8 @@ public final class ExternalSourceMetrics {
     /** Number of files discovered by external-source listing per resolved path (a query may resolve several). */
     public static final String DISCOVERY_FILES_SCANNED = "es.esql.datasources.discovery.files_scanned.histogram";
 
-    /** Estimated bytes across the files discovered by external-source listing per resolved path (a query may resolve several). */
-    public static final String DISCOVERY_BYTES_SCANNED = "es.esql.datasources.discovery.bytes_scanned.histogram";
+    /** Total size of the files found by external-source listing per resolved path (a query may resolve several): not bytes read. */
+    public static final String DISCOVERY_BYTES_LISTED = "es.esql.datasources.discovery.bytes_listed.histogram";
 
     /**
      * External-source discovery attempts that failed to resolve, dimensioned by {@link #TYPE_ATTRIBUTE},
@@ -152,8 +150,26 @@ public final class ExternalSourceMetrics {
     /** External-source reads rejected by a circuit breaker. */
     public static final String BREAKER_TRIPPED_TOTAL = "es.esql.datasources.breaker.tripped.total";
 
+    /** Cache entries warmed by background external-dataset warming, dimensioned by entry kind. */
+    public static final String WARMING_ENTRIES_TOTAL = "es.esql.datasources.warming.entries.total";
+
+    /** Bytes read from object storage by background external-dataset warming. */
+    public static final String WARMING_BYTES_READ_TOTAL = "es.esql.datasources.warming.bytes_read.total";
+
+    /** Object-store requests issued by background external-dataset warming. */
+    public static final String WARMING_REQUESTS_TOTAL = "es.esql.datasources.warming.requests.total";
+
+    /** Cumulative wall-clock duration of background external-dataset warming runs, in milliseconds. */
+    public static final String WARMING_DURATION_MS_TOTAL = "es.esql.datasources.warming.duration_ms.total";
+
+    /** Background external-dataset warming runs aborted before completion, dimensioned by reason. */
+    public static final String WARMING_ABORTED_TOTAL = "es.esql.datasources.warming.aborted.total";
+
+    public static final String WARMING_ENTRY_ATTRIBUTE = "es_datasource_warming_entry";
+    public static final String WARMING_REASON_ATTRIBUTE = "es_datasource_warming_reason";
+
     /**
-     * One data-source or dataset CRUD change (create / update / delete / rejected), dimensioned by
+     * One data-source or dataset CRUD change (create / update / delete / rejected / open / close), dimensioned by
      * kind, op, type, and (on rejected) reason.
      */
     public static final String CONFIG_CHANGES_TOTAL = "es.esql.datasources.config.changes.total";
@@ -175,7 +191,7 @@ public final class ExternalSourceMetrics {
     /** CRUD object kind: {@code datasource} or {@code dataset}. */
     public static final String KIND_ATTRIBUTE = "es_datasource_kind";
 
-    /** CRUD operation: {@code created}, {@code updated}, {@code deleted}, {@code rejected}. */
+    /** CRUD operation: {@code created}, {@code updated}, {@code deleted}, {@code rejected}, {@code opened}, {@code closed}. */
     public static final String OP_ATTRIBUTE = "es_datasource_op";
 
     /** Rejection reason, present only when {@link #OP_ATTRIBUTE} is {@code rejected}. */
@@ -226,7 +242,7 @@ public final class ExternalSourceMetrics {
 
     /**
      * Client dimension on the query instruments, a closed low-cardinality set derived from the
-     * {@code X-elastic-product-origin} request header (see {@link #client(QueryMetric)}). The raw header value is
+     * {@code X-elastic-product-origin} request header (see {@link #clientFromOrigin(String)}). The raw header value is
      * never a label: an unbounded origin string would explode the series count.
      */
     public static final String CLIENT_ATTRIBUTE = "es_datasource_client";
@@ -275,6 +291,15 @@ public final class ExternalSourceMetrics {
      * billing signal; exact alignment may drift as the billing formula evolves.
      */
     public static final String QUERY_CPU_TOTAL = "es.esql.datasources.query.cpu.total";
+
+    /**
+     * CPU consumed by external-source queries that failed or were cancelled, broken down by
+     * {@link #CPU_COMPONENT_ATTRIBUTE} and by {@link #OUTCOME_ATTRIBUTE} ({@code failure} or {@code cancelled}). Unit:
+     * nanoseconds. These queries are not billed, so their CPU is not part of {@link #QUERY_CPU_TOTAL}, which keeps matching the
+     * billed signal; it is a metric of its own so that what they cost can be told from it. It holds what is known to have been
+     * done before the query ended, which can be less than what was done.
+     */
+    public static final String QUERY_UNSUCCESSFUL_CPU_TOTAL = "es.esql.datasources.query.cpu.unsuccessful.total";
 
     /**
      * No-op holder backed by {@link MeterRegistry#NOOP}, used where no node registry is available
@@ -333,6 +358,30 @@ public final class ExternalSourceMetrics {
         Map.of(CPU_COMPONENT_ATTRIBUTE, CPU_COMPONENT_SPLIT_DISCOVERY)
     );
 
+    /**
+     * Pre-built, immutable {@link #OUTCOME_ATTRIBUTE} and {@link #CPU_COMPONENT_ATTRIBUTE} attribute maps of
+     * {@link #QUERY_UNSUCCESSFUL_CPU_TOTAL}, by outcome and then by component.
+     */
+    private static final Map<String, Map<String, Map<String, Object>>> UNSUCCESSFUL_CPU_ATTRIBUTES = Map.of(
+        OUTCOME_FAILURE,
+        unsuccessfulCpuAttributes(OUTCOME_FAILURE),
+        OUTCOME_CANCELLED,
+        unsuccessfulCpuAttributes(OUTCOME_CANCELLED)
+    );
+
+    private static Map<String, Map<String, Object>> unsuccessfulCpuAttributes(String outcome) {
+        Map<String, Map<String, Object>> byComponent = new HashMap<>();
+        for (String component : List.of(
+            CPU_COMPONENT_EXECUTION,
+            CPU_COMPONENT_READ,
+            CPU_COMPONENT_PLANNING,
+            CPU_COMPONENT_SPLIT_DISCOVERY
+        )) {
+            byComponent.put(component, Map.of(OUTCOME_ATTRIBUTE, outcome, CPU_COMPONENT_ATTRIBUTE, component));
+        }
+        return Map.copyOf(byComponent);
+    }
+
     private final LongCounter requestsTotal;
     private final LongHistogram requestDuration;
     private final LongCounter bytesReadTotal;
@@ -349,7 +398,7 @@ public final class ExternalSourceMetrics {
     private final LongHistogram queryTimeToFirstRow;
     private final LongHistogram discoveryDuration;
     private final LongHistogram discoveryFilesScanned;
-    private final LongHistogram discoveryBytesScanned;
+    private final LongHistogram discoveryBytesListed;
     private final LongCounter discoveryFailuresTotal;
     private final LongCounter parseRowsTotal;
     private final LongHistogram parseDuration;
@@ -359,6 +408,19 @@ public final class ExternalSourceMetrics {
     private final LongCounter breakerTrippedTotal;
     private final LongCounter configChangesTotal;
     private final LongCounter queryCpuTotal;
+    private final LongCounter queryUnsuccessfulCpuTotal;
+    private final LongCounter warmingEntriesTotal;
+    private final LongCounter warmingBytesReadTotal;
+    private final LongCounter warmingRequestsTotal;
+    private final LongCounter warmingDurationMsTotal;
+    private final LongCounter warmingAbortedTotal;
+
+    private static final List<Map<String, Object>> WARMING_ENTRY_ATTRIBUTES = DataSourceUsageAccumulator.WARMING_ENTRY_NAMES.stream()
+        .<Map<String, Object>>map(name -> Map.of(WARMING_ENTRY_ATTRIBUTE, name))
+        .toList();
+    private static final List<Map<String, Object>> WARMING_ABORT_ATTRIBUTES = DataSourceUsageAccumulator.WARMING_ABORT_NAMES.stream()
+        .<Map<String, Object>>map(name -> Map.of(WARMING_REASON_ATTRIBUTE, name))
+        .toList();
 
     public ExternalSourceMetrics(MeterRegistry meterRegistry) {
         this(meterRegistry, null);
@@ -452,9 +514,9 @@ public final class ExternalSourceMetrics {
             "Files discovered by ES|QL external-data-source listing for one query",
             "unit"
         );
-        this.discoveryBytesScanned = meterRegistry.registerLongHistogram(
-            DISCOVERY_BYTES_SCANNED,
-            "Estimated bytes across the files discovered by ES|QL external-data-source listing for one query",
+        this.discoveryBytesListed = meterRegistry.registerLongHistogram(
+            DISCOVERY_BYTES_LISTED,
+            "Total size of the files listed (not bytes read) by ES|QL external-data-source listing for one query",
             "bytes"
         );
         this.discoveryFailuresTotal = meterRegistry.registerLongCounter(
@@ -494,7 +556,7 @@ public final class ExternalSourceMetrics {
         );
         this.configChangesTotal = meterRegistry.registerLongCounter(
             CONFIG_CHANGES_TOTAL,
-            "ES|QL data-source or dataset configuration changes (create, update, delete, rejected)",
+            "ES|QL data-source or dataset configuration changes (create, update, delete, rejected, open, close)",
             "unit"
         );
         this.queryCpuTotal = meterRegistry.registerLongCounter(
@@ -502,6 +564,40 @@ public final class ExternalSourceMetrics {
             "CPU consumed by successful ES|QL queries that scanned an external data source, "
                 + "broken down by component (execution, read, planning, split_discovery).",
             "ns"
+        );
+        this.queryUnsuccessfulCpuTotal = meterRegistry.registerLongCounter(
+            QUERY_UNSUCCESSFUL_CPU_TOTAL,
+            "CPU consumed by ES|QL queries that scanned an external data source and then failed or were cancelled, "
+                + "broken down by outcome (failure, cancelled) and component (execution, read, planning, split_discovery). "
+                + "Not billed, and not part of "
+                + QUERY_CPU_TOTAL
+                + ".",
+            "ns"
+        );
+        this.warmingEntriesTotal = meterRegistry.registerLongCounter(
+            WARMING_ENTRIES_TOTAL,
+            "External cache entries warmed by background warming, dimensioned by entry kind",
+            "unit"
+        );
+        this.warmingBytesReadTotal = meterRegistry.registerLongCounter(
+            WARMING_BYTES_READ_TOTAL,
+            "Bytes read from object storage by background external-dataset warming",
+            "bytes"
+        );
+        this.warmingRequestsTotal = meterRegistry.registerLongCounter(
+            WARMING_REQUESTS_TOTAL,
+            "Object-store requests issued by background external-dataset warming",
+            "unit"
+        );
+        this.warmingDurationMsTotal = meterRegistry.registerLongCounter(
+            WARMING_DURATION_MS_TOTAL,
+            "Cumulative wall-clock duration of background external-dataset warming runs",
+            "ms"
+        );
+        this.warmingAbortedTotal = meterRegistry.registerLongCounter(
+            WARMING_ABORTED_TOTAL,
+            "Background external-dataset warming runs aborted before completion, dimensioned by reason",
+            "unit"
         );
     }
 
@@ -649,7 +745,7 @@ public final class ExternalSourceMetrics {
      * The {@code labels} are the query's client, storage type and format. The client is clamped to {@link #CLIENT_NAMES}, so
      * an unknown value is published as {@link #CLIENT_OTHER}. The storage type and format are published on
      * {@link #QUERIES_BY_SOURCE_TOTAL} and {@link #QUERY_BY_SOURCE_DURATION} only, and are omitted when null. Use
-     * {@link #client(QueryMetric)} to derive the client from the caller {@link QueryCallerClassifier} finds.
+     * {@link #clientFromOrigin(String)} to derive the client from a request.
      */
     public void recordQuery(
         QueryLabels labels,
@@ -724,7 +820,7 @@ public final class ExternalSourceMetrics {
     public void recordDiscovery(
         long durationMillis,
         long filesScanned,
-        long bytesScanned,
+        long bytesListed,
         String scheme,
         FormatReader.SchemaResolution schemaResolution,
         boolean truncated
@@ -733,9 +829,9 @@ public final class ExternalSourceMetrics {
             Map<String, Object> attributes = typeSchemaResolutionAttrs(scheme, schemaResolution, truncated);
             discoveryDuration.record(Math.max(0L, durationMillis), attributes);
             discoveryFilesScanned.record(Math.max(0L, filesScanned), attributes);
-            discoveryBytesScanned.record(Math.max(0L, bytesScanned), attributes);
+            discoveryBytesListed.record(Math.max(0L, bytesListed), attributes);
             if (usageAccumulator != null) {
-                usageAccumulator.recordDiscovery(durationMillis, filesScanned, bytesScanned);
+                usageAccumulator.recordDiscovery(durationMillis, filesScanned, bytesListed);
             }
         } catch (Exception e) {
             logger.trace("telemetry: recordDiscovery failed", e);
@@ -884,20 +980,89 @@ public final class ExternalSourceMetrics {
      * Best-effort (self-guarded).
      */
     public void recordQueryCpu(long execution, long read, long planning, long splitDiscovery) {
+        recordQueryCpu(OUTCOME_SUCCESS, execution, read, planning, splitDiscovery);
+    }
+
+    /**
+     * Records the CPU consumed by one external-source query that ended with {@code outcome}, broken down by component. The
+     * CPU of a query that succeeded goes to {@link #QUERY_CPU_TOTAL}, which is what is billed; the CPU of one that failed or was
+     * cancelled goes to {@link #QUERY_UNSUCCESSFUL_CPU_TOTAL}, which is not, so the first keeps matching the billing signal.
+     * Otherwise as {@link #recordQueryCpu(long, long, long, long)}.
+     *
+     * @param outcome one of {@link #OUTCOME_SUCCESS}, {@link #OUTCOME_FAILURE} and {@link #OUTCOME_CANCELLED}
+     */
+    public void recordQueryCpu(String outcome, long execution, long read, long planning, long splitDiscovery) {
         try {
             long e = Math.max(0L, execution);
             long r = Math.max(0L, read);
             long p = Math.max(0L, planning);
             long sd = Math.max(0L, splitDiscovery);
-            if (e > 0) queryCpuTotal.incrementBy(e, CPU_COMPONENT_ATTRIBUTES.get(CPU_COMPONENT_EXECUTION));
-            if (r > 0) queryCpuTotal.incrementBy(r, CPU_COMPONENT_ATTRIBUTES.get(CPU_COMPONENT_READ));
-            if (p > 0) queryCpuTotal.incrementBy(p, CPU_COMPONENT_ATTRIBUTES.get(CPU_COMPONENT_PLANNING));
-            if (sd > 0) queryCpuTotal.incrementBy(sd, CPU_COMPONENT_ATTRIBUTES.get(CPU_COMPONENT_SPLIT_DISCOVERY));
+            if (OUTCOME_SUCCESS.equals(outcome)) {
+                if (e > 0) queryCpuTotal.incrementBy(e, CPU_COMPONENT_ATTRIBUTES.get(CPU_COMPONENT_EXECUTION));
+                if (r > 0) queryCpuTotal.incrementBy(r, CPU_COMPONENT_ATTRIBUTES.get(CPU_COMPONENT_READ));
+                if (p > 0) queryCpuTotal.incrementBy(p, CPU_COMPONENT_ATTRIBUTES.get(CPU_COMPONENT_PLANNING));
+                if (sd > 0) queryCpuTotal.incrementBy(sd, CPU_COMPONENT_ATTRIBUTES.get(CPU_COMPONENT_SPLIT_DISCOVERY));
+            } else {
+                Map<String, Map<String, Object>> attributes = UNSUCCESSFUL_CPU_ATTRIBUTES.get(outcome);
+                if (attributes == null) {
+                    throw new IllegalArgumentException("not an outcome of a query that did not succeed [" + outcome + "]");
+                }
+                if (e > 0) queryUnsuccessfulCpuTotal.incrementBy(e, attributes.get(CPU_COMPONENT_EXECUTION));
+                if (r > 0) queryUnsuccessfulCpuTotal.incrementBy(r, attributes.get(CPU_COMPONENT_READ));
+                if (p > 0) queryUnsuccessfulCpuTotal.incrementBy(p, attributes.get(CPU_COMPONENT_PLANNING));
+                if (sd > 0) queryUnsuccessfulCpuTotal.incrementBy(sd, attributes.get(CPU_COMPONENT_SPLIT_DISCOVERY));
+            }
             if (usageAccumulator != null) {
-                usageAccumulator.recordQueryCpu(e, r, p, sd);
+                usageAccumulator.recordQueryCpu(DataSourceUsageAccumulator.outcomeIndex(outcome), e, r, p, sd);
             }
         } catch (Exception ex) {
             logger.trace("telemetry: recordQueryCpu failed", ex);
+        }
+    }
+
+    /** Records warmed cache entries for one of {@code DataSourceUsageAccumulator.WARMING_ENTRY_*}. */
+    public void recordWarmingEntry(int entryKindIndex, long count) {
+        try {
+            if (count > 0L) {
+                warmingEntriesTotal.incrementBy(count, WARMING_ENTRY_ATTRIBUTES.get(entryKindIndex));
+            }
+            if (usageAccumulator != null) {
+                usageAccumulator.recordWarmingEntry(entryKindIndex, count);
+            }
+        } catch (Exception e) {
+            logger.trace("telemetry: recordWarmingEntry failed", e);
+        }
+    }
+
+    /** Records object-store bytes, request count, and wall duration for a background warming run. */
+    public void recordWarmingRun(long bytesRead, long requests, long durationMs) {
+        try {
+            if (bytesRead > 0L) {
+                warmingBytesReadTotal.incrementBy(bytesRead);
+            }
+            if (requests > 0L) {
+                warmingRequestsTotal.incrementBy(requests);
+            }
+            if (durationMs > 0L) {
+                warmingDurationMsTotal.incrementBy(durationMs);
+            }
+            if (usageAccumulator != null) {
+                usageAccumulator.recordWarmingRun(bytesRead, requests, durationMs);
+            }
+        } catch (Exception e) {
+            logger.trace("telemetry: recordWarmingRun failed", e);
+        }
+    }
+
+    /** Records an aborted background warming run for one of {@code DataSourceUsageAccumulator.WARMING_ABORT_*}. */
+    public void recordWarmingAborted(int abortReasonIndex) {
+        try {
+            warmingAbortedTotal.incrementBy(1, WARMING_ABORT_ATTRIBUTES.get(abortReasonIndex));
+            if (usageAccumulator != null) {
+                usageAccumulator.recordWarmingAborted(abortReasonIndex);
+            }
+        } catch (Exception e) {
+            logger.trace("telemetry: recordWarmingAborted failed", e);
         }
     }
 
@@ -1028,17 +1193,18 @@ public final class ExternalSourceMetrics {
     }
 
     /**
-     * The {@link #CLIENT_NAMES} label of a general ES|QL query client, as {@link QueryCallerClassifier} derives it from the
-     * {@code X-elastic-product-origin} header. These counters keep the coarser split: Kibana is {@link #CLIENT_KIBANA}, every other
-     * origin, including the other known Elastic products, is {@link #CLIENT_OTHER}, and a request without the header is
-     * {@link #CLIENT_NONE}.
+     * Folds the value of the {@code X-elastic-product-origin} request header into the closed {@link #CLIENT_NAMES} set:
+     * absent or blank is {@link #CLIENT_NONE}; {@code kibana} and any {@code kibana-*} origin (compared
+     * case-insensitively, e.g. a Kibana feature that sets its own suffix) is {@link #CLIENT_KIBANA}; and any other value is
+     * {@link #CLIENT_OTHER}. The header value itself is never returned.
      */
-    public static String client(QueryMetric client) {
-        return switch (client) {
-            case KIBANA -> CLIENT_KIBANA;
-            case FLEET, LOGSTASH, OBSERVABILITY, CONNECTORS, ELASTIC_SYNTHETICS, OTHER -> CLIENT_OTHER;
-            case REST -> CLIENT_NONE;
-        };
+    public static String clientFromOrigin(@Nullable String origin) {
+        if (origin == null || origin.isBlank()) {
+            return CLIENT_NONE;
+        }
+        String normalized = origin.strip().toLowerCase(Locale.ROOT);
+        boolean kibana = normalized.equals(CLIENT_KIBANA) || normalized.startsWith(CLIENT_KIBANA + "-");
+        return kibana ? CLIENT_KIBANA : CLIENT_OTHER;
     }
 
     /**

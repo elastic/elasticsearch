@@ -19,6 +19,7 @@ import org.elasticsearch.action.search.ClosePointInTimeResponse;
 import org.elasticsearch.action.search.OpenPointInTimeRequest;
 import org.elasticsearch.action.search.OpenPointInTimeResponse;
 import org.elasticsearch.action.search.SearchContextId;
+import org.elasticsearch.action.search.SearchPhaseExecutionException;
 import org.elasticsearch.action.search.TransportClosePointInTimeAction;
 import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
 import org.elasticsearch.action.support.SubscribableListener;
@@ -29,6 +30,7 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.shard.ShardId;
@@ -51,6 +53,7 @@ import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReaderService;
 import org.elasticsearch.xpack.stateless.cache.reader.MutableObjectStoreUploadTracker;
 import org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit;
+import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
@@ -64,6 +67,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -94,6 +99,7 @@ import static org.elasticsearch.xpack.stateless.commits.StatelessCommitService.S
 import static org.elasticsearch.xpack.stateless.recovery.TransportStatelessUnpromotableRelocationAction.START_HANDOFF_ACTION_NAME;
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.notNullValue;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -105,6 +111,7 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 
 public class PointInTimeRelocationIT extends AbstractStatelessPluginIntegTestCase {
+
     @Override
     protected boolean addMockFsRepository() {
         return false;
@@ -1244,6 +1251,71 @@ public class PointInTimeRelocationIT extends AbstractStatelessPluginIntegTestCas
         assertEquals(0L, searchServiceB.getActivePITContexts());
     }
 
+    /// Reproduces a leak of a PIT context, and of the store it references, when the PIT's shard relocates back to the node
+    /// that opened the PIT (A -> B -> A).
+    ///
+    /// The PIT context id carries A's session id. When the shard comes back to A, the handoff re-creates the context on A
+    /// under a fresh local key plus a relocation mapping, but A looks up and removes ids with its own session id by their
+    /// numeric id only. The reaper can then never free that context, so when the shard leaves A again, A keeps a store
+    /// reference and the shard lock forever, and the shard can't be allocated back to A.
+    public void testPitRelocatedBackToOriginNodeIsReleased() throws Exception {
+        startMasterAndIndexNode(nodeSettings);
+        final var searchNodeA = startSearchNode(nodeSettings);
+        final var searchNodeB = startSearchNode(nodeSettings);
+
+        final var indexName = randomIdentifier();
+        createIndex(indexName, indexSettings(1, 1).put("index.routing.allocation.exclude._name", searchNodeB).build());
+        ensureGreen(indexName);
+        final int numDocs = randomIntBetween(1, 50);
+        indexDocs(indexName, numDocs);
+        flushAndRefresh(indexName);
+        final var shardId = new ShardId(resolveIndex(indexName), 0);
+
+        final var searchServiceA = internalCluster().getInstance(SearchService.class, searchNodeA);
+        final var searchServiceB = internalCluster().getInstance(SearchService.class, searchNodeB);
+        final var nodeEnvironmentA = internalCluster().getInstance(NodeEnvironment.class, searchNodeA);
+
+        // Open the PIT on A, its context id carries A's session id.
+        final var pitId = openPointInTime(indexName, TimeValue.timeValueMinutes(5)).getPointInTimeId();
+        assertEquals(1L, searchServiceA.getActivePITContexts());
+
+        logger.info("--> relocating the search shard from [{}] to [{}]", searchNodeA, searchNodeB);
+        updateIndexSettings(Settings.builder().put("index.routing.allocation.exclude._name", searchNodeA), indexName);
+        ensureGreen(indexName);
+        assertBusy(() -> {
+            assertEquals(1L, searchServiceB.getActivePITContexts());
+            assertEquals(0L, searchServiceA.getActivePITContexts());
+        });
+
+        logger.info("--> relocating the search shard back from [{}] to [{}]", searchNodeB, searchNodeA);
+        updateIndexSettings(Settings.builder().put("index.routing.allocation.exclude._name", searchNodeB), indexName);
+        ensureGreen(indexName);
+        assertBusy(() -> {
+            assertEquals(1L, searchServiceA.getActivePITContexts());
+            assertEquals(0L, searchServiceB.getActivePITContexts());
+        });
+        assertResponse(prepareSearch().setPointInTime(new PointInTimeBuilder(pitId)), resp -> assertHitCount(resp, numDocs));
+
+        logger.info("--> relocating the search shard from [{}] to [{}] again", searchNodeA, searchNodeB);
+        updateIndexSettings(Settings.builder().put("index.routing.allocation.exclude._name", searchNodeA), indexName);
+        ensureGreen(indexName);
+        assertBusy(() -> assertEquals(1L, searchServiceB.getActivePITContexts()));
+
+        // The PIT context on A is marked as relocating when the shard closes, so the reaper should free it within a few
+        // seconds, which releases the store and the shard lock.
+        assertBusy(() -> {
+            assertEquals("PIT contexts left on " + searchNodeA, 0L, searchServiceA.getActivePITContexts());
+            assertThat("shards still locked on " + searchNodeA, nodeEnvironmentA.lockedShards(), not(hasItem(shardId)));
+        }, 30, TimeUnit.SECONDS);
+
+        final var updatedPitId = new AtomicReference<BytesReference>();
+        assertResponse(prepareSearch().setPointInTime(new PointInTimeBuilder(pitId)), resp -> {
+            assertHitCount(resp, numDocs);
+            updatedPitId.set(resp.pointInTimeId());
+        });
+        assertClosePit(updatedPitId.get(), 1);
+    }
+
     /**
      * Verifies that no {@link IndexInput}s are leaked when the target shard's engine closes while
      * a PIT relocation handoff is in progress.
@@ -1303,7 +1375,7 @@ public class PointInTimeRelocationIT extends AbstractStatelessPluginIntegTestCas
         // acquireSearcherForCommit while it is inside openIfChanged opening the PIT commit.
         var blobReadStarted = new CountDownLatch(1);
         var blobReadBlocked = new CountDownLatch(1);
-        var blobNameToBlock = BatchedCompoundCommit.blobNameFromGeneration(randomBoolean() ? pit1BccBlobGeneration : pit2BccBlobGeneration);
+        var blobNameToBlock = BccBlob.blobNameFromGeneration(randomBoolean() ? pit1BccBlobGeneration : pit2BccBlobGeneration);
         setNodeRepositoryStrategy(searchNodeNext, new StatelessMockRepositoryStrategy() {
             @Override
             public InputStream blobContainerReadBlob(
@@ -2061,5 +2133,87 @@ public class PointInTimeRelocationIT extends AbstractStatelessPluginIntegTestCas
         } while (searchAfter.get() != null);
         assertEquals(expectedNumDocs, totalHits.get());
         return nextPitId.get();
+    }
+
+    /**
+     * With two search replicas, a PIT search for a relocated shard must be answered by the relocation target. After the old node answers
+     * with a shard-not-available failure, the coordinator tries the other searchable copies in random order, and the pre-existing replica
+     * cannot rebuild the handed-off context once its latest commit differs from the one of the PIT. Each PIT is affected with a
+     * probability of about one half, so several PITs on the same copy make the test fail reliably without a fix.
+     */
+    public void testPointInTimeSearchAfterRelocationWithTwoSearchReplicas() throws Exception {
+        var indexNode = startMasterAndIndexNode(nodeSettings);
+        for (int i = 0; i < 3; i++) {
+            startSearchNode(nodeSettings);
+        }
+        var indexNodeClient = client(indexNode);
+        var indexName = randomIdentifier();
+        createIndex(indexName, indexSettings(1, 2).build());
+        ensureGreen(indexName);
+        indexDocs(indexName, 100);
+        flushAndRefresh(indexName);
+
+        // The PITs are spread over the two search copies, so at least half of them are on the same copy.
+        var pitKeepAlive = TimeValue.timeValueSeconds(30);
+        Map<String, List<BytesReference>> pitsByNodeId = new HashMap<>();
+        for (int i = 0; i < 8; i++) {
+            var pitId = indexNodeClient.execute(
+                TransportOpenPointInTimeAction.TYPE,
+                new OpenPointInTimeRequest(indexName).keepAlive(pitKeepAlive)
+            ).actionGet().getPointInTimeId();
+            var nodeId = new PointInTimeBuilder(pitId).getSearchContextId(writableRegistry()).shards().values().iterator().next().getNode();
+            pitsByNodeId.computeIfAbsent(nodeId, k -> new ArrayList<>()).add(pitId);
+        }
+        var source = Collections.max(pitsByNodeId.entrySet(), Map.Entry.comparingByValue(Comparator.comparingInt(List::size)));
+        var pitsOnSource = source.getValue();
+        var pitSearcherId = new PointInTimeBuilder(pitsOnSource.get(0)).getSearchContextId(writableRegistry())
+            .shards()
+            .values()
+            .iterator()
+            .next()
+            .getSearchContextId()
+            .getSearcherId();
+
+        // The latest commit of every copy must differ from the one of the PITs, otherwise a copy can rebuild the context lazily.
+        indexDocs(indexName, 100);
+        flushAndRefresh(indexName);
+        assertBusy(() -> {
+            var commitIds = Arrays.stream(indicesAdmin().prepareStats(indexName).get().getShards())
+                .filter(shardStats -> shardStats.getCommitStats() != null)
+                .map(shardStats -> shardStats.getCommitStats().getId())
+                .toList();
+            assertThat(commitIds, not(empty()));
+            assertThat(commitIds, not(hasItem(pitSearcherId)));
+        });
+
+        // Move the copy the PITs are on. The old node keeps running, but no longer has the shard.
+        var sourceNodeName = internalCluster().clusterService().state().nodes().get(source.getKey()).getName();
+        assertAcked(
+            indicesAdmin().prepareUpdateSettings(indexName)
+                .setSettings(Settings.builder().put("index.routing.allocation.exclude._name", sourceNodeName))
+        );
+        ensureGreen(indexName);
+
+        var failures = new ArrayList<String>();
+        var pitsToClose = new ArrayList<BytesReference>();
+        pitsByNodeId.values().stream().filter(pits -> pits != pitsOnSource).forEach(pitsToClose::addAll);
+        for (var pitId : pitsOnSource) {
+            try {
+                assertResponse(
+                    indexNodeClient.prepareSearch()
+                        .setPointInTime(new PointInTimeBuilder(pitId).setKeepAlive(pitKeepAlive))
+                        .setAllowPartialSearchResults(false)
+                        .setSize(1),
+                    response -> pitsToClose.add(response.pointInTimeId())
+                );
+            } catch (SearchPhaseExecutionException e) {
+                pitsToClose.add(pitId);
+                failures.add(e.getMessage());
+            }
+        }
+        pitsToClose.forEach(
+            pitId -> indexNodeClient.execute(TransportClosePointInTimeAction.TYPE, new ClosePointInTimeRequest(pitId)).actionGet()
+        );
+        assertThat("PIT searches failed after relocation", failures, empty());
     }
 }

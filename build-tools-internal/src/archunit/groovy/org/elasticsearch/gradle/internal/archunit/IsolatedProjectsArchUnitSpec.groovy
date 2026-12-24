@@ -49,19 +49,10 @@ class IsolatedProjectsArchUnitSpec extends AbstractArchUnitSpec {
     private static final Set<String> KNOWN_GET_ROOT_DIR = [] as Set
 
     private static final Set<String> KNOWN_GET_ROOT_PROJECT = [
-        "org.elasticsearch.gradle.internal.InternalBwcGitPlugin",
-        "org.elasticsearch.gradle.internal.InternalDistributionBwcSetupPlugin",
         "org.elasticsearch.gradle.internal.info.GlobalBuildInfoPlugin",
-        "org.elasticsearch.gradle.internal.precommit.SplitPackagesAuditPrecommitPlugin",
-        "org.elasticsearch.gradle.internal.test.rest.RestTestBasePlugin",
     ] as Set
 
-    private static final Set<String> KNOWN_GET_ALL_SUB_PROJECTS = [
-        "org.elasticsearch.gradle.internal.BaseInternalPluginBuildPlugin",
-        "org.elasticsearch.gradle.internal.InternalDistributionBwcSetupPlugin",
-        "org.elasticsearch.gradle.internal.precommit.SplitPackagesAuditPrecommitPlugin",
-        "org.elasticsearch.gradle.internal.test.rest.RestTestBasePlugin",
-    ] as Set
+    private static final Set<String> KNOWN_GET_ALL_SUB_PROJECTS = [] as Set
 
     private static final Set<String> KNOWN_ALL_SUB_PROJECTS_CALLBACK = [] as Set
 
@@ -97,6 +88,17 @@ class IsolatedProjectsArchUnitSpec extends AbstractArchUnitSpec {
             .because("Project.getRootProject() navigates the live project hierarchy and is incompatible "
                 + "with project isolation; pass the root-project directory as a task property, "
                 + "build service, or ValueSource parameter instead")
+
+        expect:
+        rule.check(productionClasses)
+    }
+
+    def "production code does not call Project.getBuildDir()"() {
+        given:
+        ArchRule rule = noClasses()
+            .should().callMethodWhere(projectMethodNamed("getBuildDir"))
+            .because("Project.getBuildDir() is deprecated and returns an eager File that ignores a relocated build "
+                + "directory being set lazily; use Project.getLayout().getBuildDirectory() and keep it a Provider")
 
         expect:
         rule.check(productionClasses)

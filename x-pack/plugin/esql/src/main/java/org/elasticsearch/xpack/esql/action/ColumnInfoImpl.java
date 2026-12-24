@@ -24,7 +24,6 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.stream.Collectors;
 
 import static org.elasticsearch.xcontent.ConstructingObjectParser.constructorArg;
 import static org.elasticsearch.xcontent.ConstructingObjectParser.optionalConstructorArg;
@@ -101,7 +100,9 @@ public class ColumnInfoImpl implements ColumnInfo {
 
     public ColumnInfoImpl(String name, DataType type, @Nullable List<String> originalTypes, @Nullable Map<String, Object> meta) {
         this.name = name;
-        this.type = type;
+        // A result shows a nested column as an unsupported column of nulls. The formatters read the type itself, and DESCRIBE reads
+        // DataType#outputType, which says unsupported too
+        this.type = type == DataType.NESTED ? DataType.UNSUPPORTED : type;
         this.originalTypes = originalTypes;
         this.suggestedCast = calculateSuggestedCast(this.originalTypes);
         this.meta = meta;
@@ -111,9 +112,7 @@ public class ColumnInfoImpl implements ColumnInfo {
         if (originalTypes == null) {
             return null;
         }
-        return DataType.suggestedCast(
-            originalTypes.stream().map(DataType::fromTypeName).filter(Objects::nonNull).collect(Collectors.toSet())
-        );
+        return DataType.suggestedCastOfTypeNames(originalTypes);
     }
 
     public ColumnInfoImpl(StreamInput in) throws IOException {

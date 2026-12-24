@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.prometheus.proto.RemoteWrite;
 
 import java.io.IOException;
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -140,6 +141,130 @@ public class PrometheusEsqlTimeSeriesRestIT extends AbstractPrometheusRestIT {
             EntityUtils.toString(e.getResponse().getEntity()),
             containsString("binary operations between different metrics require aggregating both operands by the labels to match on")
         );
+    }
+
+    /**
+     * Remote write maps metrics as a passthrough above labels, so a metric named like a label ({@code status}) takes the
+     * label's bare name. A PromQL label reference still reads the label, in a grouping and in a matcher alike, and a node
+     * naming the label outputs it under that name, for the Prometheus response and for the commands after PROMQL.
+     */
+    public void testLabelNamedLikeAMetric() throws Exception {
+        long timestamp = System.currentTimeMillis();
+        sendRemoteWrite("status", Map.of("job", "node"), 1.0, timestamp);
+        sendRemoteWrite("http_requests", Map.of("job", "node", "status", "ok"), 3.0, timestamp);
+        sendRemoteWrite("http_requests", Map.of("job", "node", "status", "err"), 5.0, timestamp);
+
+        List<Map<String, Object>> grouped = rangeQuery("sum by (status) (http_requests)", timestamp).evaluate("data.result");
+        assertThat(
+            grouped.stream().map(seriesResult -> seriesResult.get("metric")).toList(),
+            containsInAnyOrder(Map.of("status", "ok"), Map.of("status", "err"))
+        );
+        List<Map<String, Object>> matched = rangeQuery("http_requests{status=\"ok\"}", timestamp).evaluate("data.result");
+        assertThat(
+            matched.stream().map(seriesResult -> seriesResult.get("metric")).toList(),
+            containsInAnyOrder(Map.of("__name__", "http_requests", "job", "node", "status", "ok"))
+        );
+        List<Map<String, Object>> relabeled = rangeQuery(
+            "label_replace(count by (status, job) (http_requests), \"code\", \"$1\", \"status\", \"(.*)\")",
+            timestamp
+        ).evaluate("data.result");
+        assertThat(
+            relabeled.stream().map(seriesResult -> seriesResult.get("metric")).toList(),
+            containsInAnyOrder(Map.of("job", "node", "status", "ok", "code", "ok"), Map.of("job", "node", "status", "err", "code", "err"))
+        );
+
+        ObjectPath kept = runEsqlQuery(
+            "PROMQL index="
+                + DEFAULT_DATA_STREAM
+                + " start=\""
+                + Instant.ofEpochMilli(timestamp - 60_000L)
+                + "\" end=\""
+                + Instant.ofEpochMilli(timestamp + 60_000L)
+                + "\" step=1m r=(sum by (status) (http_requests)) | WHERE status == \"ok\" | KEEP status, r"
+        );
+        assertThat(kept.evaluate("columns.0.name"), equalTo("status"));
+        List<List<Object>> rows = kept.evaluate("values");
+        assertThat(rows.stream().distinct().toList(), equalTo(List.of(List.of("ok", 3.0))));
+    }
+
+    /**
+     * The label a metric shadows, see {@link #testLabelNamedLikeAMetric}, through the nodes that name a label, and the
+     * metric selected next to it. A grouping by a label named like a metric that no series carries, as {@code http_requests}
+     * is here, groups by an absent label and not by the value of the metric. Every result is what Prometheus answers over
+     * the same samples.
+     */
+    public void testLabelNamedLikeAMetricReadsAsInPrometheus() throws Exception {
+        long timestamp = System.currentTimeMillis();
+        sendRemoteWrite("status", Map.of("job", "node"), 1.0, timestamp);
+        sendRemoteWrite("status", Map.of("job", "api"), 10.0, timestamp);
+        sendRemoteWrite("http_requests", Map.of("job", "node", "status", "ok"), 3.0, timestamp);
+        sendRemoteWrite("http_requests", Map.of("job", "node", "status", "err"), 5.0, timestamp);
+        sendRemoteWrite("http_requests", Map.of("job", "api", "status", "ok"), 11.0, timestamp);
+        Map<String, String> nodeOk = Map.of("__name__", "http_requests", "job", "node", "status", "ok");
+        Map<String, String> nodeErr = Map.of("__name__", "http_requests", "job", "node", "status", "err");
+        Map<String, String> apiOk = Map.of("__name__", "http_requests", "job", "api", "status", "ok");
+        Map<Map<String, String>, Double> byStatus = Map.of(Map.of("status", "ok"), 14.0, Map.of("status", "err"), 5.0);
+
+        assertSeries("sum without (job) (http_requests)", timestamp, byStatus);
+        assertSeries("sum without (status) (http_requests)", timestamp, Map.of(Map.of("job", "node"), 8.0, Map.of("job", "api"), 11.0));
+        assertSeries(
+            "max by (status) (sum by (status, job) (http_requests))",
+            timestamp,
+            Map.of(Map.of("status", "ok"), 11.0, Map.of("status", "err"), 5.0)
+        );
+        assertSeries("http_requests{status!=\"ok\"}", timestamp, Map.of(nodeErr, 5.0));
+        assertSeries("http_requests{status=~\"o.*\"}", timestamp, Map.of(nodeOk, 3.0, apiOk, 11.0));
+        assertSeries("http_requests{status!~\"o.*\"}", timestamp, Map.of(nodeErr, 5.0));
+        assertSeries("topk by (status) (1, http_requests)", timestamp, Map.of(apiOk, 11.0, nodeErr, 5.0));
+        assertSeries(
+            "sum by (status) (http_requests) + sum by (status) (http_requests)",
+            timestamp,
+            Map.of(Map.of("status", "ok"), 28.0, Map.of("status", "err"), 10.0)
+        );
+        assertSeries(
+            "sum by (job, status) (http_requests) / on (job) group_left sum by (job) (status)",
+            timestamp,
+            Map.of(
+                Map.of("job", "node", "status", "ok"),
+                3.0,
+                Map.of("job", "node", "status", "err"),
+                5.0,
+                Map.of("job", "api", "status", "ok"),
+                1.1
+            )
+        );
+        assertSeries(
+            "count_values by (status) (\"v\", http_requests)",
+            timestamp,
+            Map.of(Map.of("status", "ok", "v", "3"), 1.0, Map.of("status", "ok", "v", "11"), 1.0, Map.of("status", "err", "v", "5"), 1.0)
+        );
+
+        // the metric named like the label carries no such label
+        assertSeries(
+            "status{status=\"\"}",
+            timestamp,
+            Map.of(Map.of("__name__", "status", "job", "node"), 1.0, Map.of("__name__", "status", "job", "api"), 10.0)
+        );
+        assertSeries("status{status!=\"\"}", timestamp, Map.of());
+        assertSeries("sum by (status) (status)", timestamp, Map.of(Map.of(), 11.0));
+
+        // no series carries a label named http_requests
+        assertSeries("topk by (http_requests) (1, http_requests)", timestamp, Map.of(apiOk, 11.0));
+        assertSeries("sum by (http_requests, status) (http_requests)", timestamp, byStatus);
+    }
+
+    /** Asserts the series of a range query around {@code timestamp}: the labels and the last value of each. */
+    private void assertSeries(String query, long timestamp, Map<Map<String, String>, Double> expected) throws IOException {
+        List<Map<String, Object>> result = rangeQuery(query, timestamp).evaluate("data.result");
+        Map<Map<String, String>, Double> actual = new HashMap<>();
+        for (Map<String, Object> seriesResult : result) {
+            @SuppressWarnings("unchecked")
+            Map<String, String> metric = (Map<String, String>) seriesResult.get("metric");
+            @SuppressWarnings("unchecked")
+            List<List<Object>> values = (List<List<Object>>) seriesResult.get("values");
+            actual.put(metric, Double.parseDouble((String) values.getLast().get(1)));
+        }
+        assertThat(query, actual, equalTo(expected));
     }
 
     private static Map<String, String> series(String cluster, String pod, String region) {

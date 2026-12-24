@@ -20,7 +20,9 @@ import org.apache.lucene.index.IndexableFieldType;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
+import org.elasticsearch.sourcebatch.CompactedColumns;
 import org.elasticsearch.sourcebatch.LuceneColumn;
+import org.elasticsearch.sourcebatch.Slicer;
 
 import java.util.List;
 
@@ -92,14 +94,24 @@ public class LuceneBinaryColumn extends BinaryColumn implements LuceneColumn {
     }
 
     @Override
-    public LuceneBinaryColumn slice(int from, int count) {
-        EscfColumn sliced = data.sliceInternal(from, count);
-        return new LuceneBinaryColumn(sliced, name(), fieldType(), densityOf(sliced), windowValidity(filter, from, count));
+    public Slicer<? extends LuceneBinaryColumn> slicer() {
+        return new ColumnSlicer<LuceneBinaryColumn>(data) {
+            @Override
+            LuceneBinaryColumn wrap(int from, EscfColumn rows) {
+                FixedBitSet rowsFilter = windowValidity(filter, from, rows.docCount);
+                return new LuceneBinaryColumn(rows, name(), fieldType(), densityOf(rows), rowsFilter);
+            }
+        };
     }
 
     @Override
     public Column toLuceneColumn() {
         return this;
+    }
+
+    @Override
+    public Column toLuceneColumn(int[] compactedDocIds) {
+        return CompactedColumns.of(this, compactedDocIds);
     }
 
     @Override

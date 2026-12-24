@@ -36,6 +36,7 @@ import org.elasticsearch.index.fielddata.plain.BytesBinaryIndexFieldData;
 import org.elasticsearch.index.fielddata.plain.SortedSetOrdinalsIndexFieldData;
 import org.elasticsearch.index.mapper.DocumentParserContext;
 import org.elasticsearch.index.mapper.FieldMapper;
+import org.elasticsearch.index.mapper.ImmenseTerms;
 import org.elasticsearch.index.mapper.IndexType;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MapperBuilderContext;
@@ -567,6 +568,11 @@ public class ICUCollationKeywordFieldMapper extends FieldMapper {
 
         RawCollationKey key = collator.getRawCollationKey(value, null);
         final BytesRef binaryValue = new BytesRef(key.bytes, 0, key.size);
+
+        // Lucene limits the length of indexed terms and of SORTED_SET values. Binary doc values and stored fields have no limit.
+        if (fieldType.indexOptions() != IndexOptions.NONE || (docValuesParams.enabled() && fieldType().usesBinaryDocValues() == false)) {
+            ImmenseTerms.checkTerm(fieldType().name(), binaryValue);
+        }
 
         if (fieldType.indexOptions() != IndexOptions.NONE || fieldType.stored()) {
             Field field = new Field(mappedFieldType.name(), binaryValue, fieldType);

@@ -9,11 +9,14 @@ package org.elasticsearch.xpack.esql.analysis;
 
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedMetadataAttributeExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
@@ -22,8 +25,11 @@ import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
+import org.elasticsearch.xpack.esql.plan.IndexPattern;
+import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedEqlRelation;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -81,7 +87,7 @@ public class AnalyzerEqlTests extends ESTestCase {
 
         assertThat(
             names(output),
-            contains("_sequence", "_sequence_stage", "join_keys", "@timestamp", "category", "ingested", "name", "pid")
+            contains("_sequence", "_sequence_stage", "_join_keys", "@timestamp", "category", "ingested", "name", "pid")
         );
         assertThat(types(output), contains(LONG, INTEGER, KEYWORD, DATETIME, KEYWORD, DATETIME, KEYWORD, LONG));
     }
@@ -93,7 +99,7 @@ public class AnalyzerEqlTests extends ESTestCase {
 
         assertThat(
             names(output),
-            contains("_sequence", "_sequence_stage", "join_keys", "@timestamp", "category", "ingested", "name", "pid")
+            contains("_sequence", "_sequence_stage", "_join_keys", "@timestamp", "category", "ingested", "name", "pid")
         );
         assertThat(types(output), contains(LONG, INTEGER, KEYWORD, DATETIME, KEYWORD, DATETIME, KEYWORD, LONG));
     }
@@ -106,71 +112,82 @@ public class AnalyzerEqlTests extends ESTestCase {
             .error("EQL missing_index \"process where true\"", containsString("Unknown index [missing_index]"));
     }
 
-    public void testMappedFieldCollidingWithSequenceSyntheticFails() {
+    public void testSampleJoinKeysColumnShadowsMappedFieldOfAnotherType() {
         assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
 
-        // A mapped field literally named _sequence collides with the sequence synthetic column; fail loud at analysis
-        // rather than emit two output columns of the same name (which a downstream KEEP/SORT could not disambiguate).
         IndexResolution resolution = indexWith(
-            "eql_collide",
-            Map.of("_sequence", field("_sequence", KEYWORD), "name", field("name", KEYWORD))
+            "eql_shadow",
+            Map.of("_join_keys", field("_join_keys", LONG), "name", field("name", KEYWORD))
         );
-        analyzer().addIndex("eql_collide", resolution)
-            .error(
-                "EQL eql_collide \"sequence [process where true] [network where true]\"",
-                containsString("[_sequence] collides with the EQL command's reserved column")
-            );
+        LogicalPlan analyzed = analyze(
+            "eql_shadow",
+            resolution,
+            "EQL eql_shadow \"sample by name [process where true] [network where true]\" | EVAL keys = _join_keys | KEEP keys"
+        );
+
+        assertThat(types(eqlLeafOutput(analyzed)), contains(LONG, INTEGER, KEYWORD, KEYWORD));
+        assertThat(types(analyzed.output()), contains(KEYWORD));
+        assertWarnings(shadowedWarning("1:1", "_join_keys"));
     }
 
-    public void testMappedJoinKeysFieldCollidesInSequenceMode() {
+    public void testEveryShadowedFieldIsReported() {
         assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
 
-        // join_keys is the one reserved synthetic name a real index can plausibly map (it is not a leading-underscore
-        // metadata name); a sequence/sample query over such an index must fail loud rather than emit two join_keys.
         IndexResolution resolution = indexWith(
-            "eql_jk_collide",
-            Map.of("join_keys", field("join_keys", KEYWORD), "name", field("name", KEYWORD))
+            "eql_shadow",
+            Map.of(
+                "_sequence",
+                field("_sequence", KEYWORD),
+                "_sequence_stage",
+                field("_sequence_stage", KEYWORD),
+                "_join_keys",
+                field("_join_keys", KEYWORD),
+                "join_keys",
+                field("join_keys", LONG),
+                "name",
+                field("name", KEYWORD)
+            )
         );
-        analyzer().addIndex("eql_jk_collide", resolution)
-            .error(
-                "EQL eql_jk_collide \"sequence [process where true] [network where true]\"",
-                containsString("[join_keys] collides with the EQL command's reserved column")
-            );
+        List<Attribute> output = eqlLeafOutput(
+            analyze("eql_shadow", resolution, "FROM (EQL eql_shadow \"sequence [a where true] [b where true]\") | KEEP _sequence, name")
+        );
+
+        assertThat(names(output), contains("_sequence", "_sequence_stage", "_join_keys", "join_keys", "name"));
+        assertThat(types(output), contains(LONG, INTEGER, KEYWORD, LONG, KEYWORD));
+        assertWarnings(
+            shadowedWarning("1:7", "_join_keys"),
+            shadowedWarning("1:7", "_sequence"),
+            shadowedWarning("1:7", "_sequence_stage")
+        );
     }
 
-    public void testMappedFieldCollidingWithDeclaredMetadataFails() {
+    public void testMetadataColumnShadowsMappedFieldOfTheSameName() {
         assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
 
-        // A mapped field named _id collides with a declared METADATA _id column (the metadata arm of the guard).
-        IndexResolution resolution = indexWith("eql_meta_collide", Map.of("_id", field("_id", KEYWORD), "name", field("name", KEYWORD)));
-        analyzer().addIndex("eql_meta_collide", resolution)
-            .error(
-                "EQL eql_meta_collide \"process where true\" METADATA _id",
-                containsString("[_id] collides with the EQL command's reserved column")
-            );
+        IndexResolution resolution = indexWith("eql_shadow", Map.of("_id", field("_id", LONG), "name", field("name", KEYWORD)));
+        List<Attribute> output = eqlLeafOutput(analyze("eql_shadow", resolution, "EQL eql_shadow \"process where true\" METADATA _id"));
+
+        assertThat(names(output), contains("name", "_id"));
+        assertThat(output.get(1), instanceOf(MetadataAttribute.class));
+        assertThat(output.get(1).dataType(), equalTo(KEYWORD));
+        assertWarnings(shadowedWarning("1:1", "_id"));
     }
 
     public void testMappedSequenceFieldAllowedInEventMode() {
         assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
 
-        // In EVENT mode there is no _sequence synthetic, so a mapped field named _sequence is an ordinary column, not
-        // a collision — the guard must not reject it.
         IndexResolution resolution = indexWith(
             "eql_event_seq",
             Map.of("_sequence", field("_sequence", KEYWORD), "name", field("name", KEYWORD))
         );
-        List<Attribute> output = eqlLeafOutput(
-            analyzer().addIndex("eql_event_seq", resolution)
-                .buildAnalyzer()
-                .analyze(TEST_PARSER.parseQuery("EQL eql_event_seq \"process where true\""))
-        );
+        List<Attribute> output = eqlLeafOutput(analyze("eql_event_seq", resolution, "EQL eql_event_seq \"process where true\""));
         assertThat(names(output), containsInAnyOrder("_sequence", "name"));
     }
 
     public void testUnconvertibleTypeBecomesUnsupportedColumn() {
         assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
 
-        // date_nanos is not in EqlPageConverter.CONVERTIBLE_TYPES, so the column must surface as unsupported (like FROM).
+        // date_nanos is not in EqlRelation.CONVERTIBLE_TYPES, so the column must surface as unsupported (like FROM).
         IndexResolution resolution = indexWith(
             "eql_unconv",
             Map.of("name", field("name", KEYWORD), "ts_nanos", field("ts_nanos", DATE_NANOS))
@@ -249,7 +266,7 @@ public class AnalyzerEqlTests extends ESTestCase {
         // Synthetics first, mapped fields in the middle, metadata last.
         assertThat(
             names(output),
-            contains("_sequence", "_sequence_stage", "join_keys", "@timestamp", "category", "ingested", "name", "pid", "_id")
+            contains("_sequence", "_sequence_stage", "_join_keys", "@timestamp", "category", "ingested", "name", "pid", "_id")
         );
         assertThat(output.get(8), instanceOf(MetadataAttribute.class));
     }
@@ -269,8 +286,9 @@ public class AnalyzerEqlTests extends ESTestCase {
         analyzer().addIndex(INDEX, "mapping-eql_test.json")
             .error(
                 "EQL eql_test \"process where true\" METADATA _score",
-                containsString(
-                    "metadata field [_score] is not supported by the EQL command; supported metadata fields are [_id, _index, _source]"
+                equalTo(
+                    "Found 1 problem\nline 1:1: metadata field [_score] is not supported by the EQL command; "
+                        + "supported metadata fields are [_id, _index, _source]"
                 )
             );
         analyzer().addIndex(INDEX, "mapping-eql_test.json")
@@ -297,9 +315,11 @@ public class AnalyzerEqlTests extends ESTestCase {
         analyzer().addIndex(INDEX, "mapping-eql_test.json")
             .error(
                 "EQL eql_test \"process where true\" METADATA _score, _bogus",
-                allOf(
-                    containsString("metadata field [_score] is not supported by the EQL command"),
-                    containsString("unknown metadata field [_bogus]")
+                equalTo(
+                    "Found 2 problems\nline 1:1: metadata field [_score] is not supported by the EQL command; "
+                        + "supported metadata fields are [_id, _index, _source]; "
+                        + "unknown metadata field [_bogus]; supported metadata fields are [_id, _index, _source]"
+                        + "\nline 1:52: Unresolved metadata pattern [_bogus]"
                 )
             );
     }
@@ -324,7 +344,33 @@ public class AnalyzerEqlTests extends ESTestCase {
 
         // Index resolution is validated before metadata, so the "Unknown index" message takes precedence.
         analyzer().addIndex("missing_index", IndexResolution.invalid("Unknown index [missing_index]"))
-            .error("EQL missing_index \"process where true\" METADATA _score", containsString("Unknown index [missing_index]"));
+            .error(
+                "EQL missing_index \"process where true\" METADATA _score",
+                equalTo("Found 1 problem\nline 1:1: Unknown index [missing_index]")
+            );
+    }
+
+    /**
+     * A relation that already carries the index's message still has its known {@code METADATA} names typed, so the missing index is
+     * reported alone.
+     */
+    public void testUnknownIndexAlreadyReportedTypesKnownMetadata() {
+        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
+
+        String message = "Unknown index [missing_index]";
+        UnresolvedEqlRelation relation = new UnresolvedEqlRelation(
+            Source.EMPTY,
+            new IndexPattern(Source.EMPTY, "missing_index"),
+            "process where true",
+            Map.of(),
+            EqlRelation.Mode.EVENT,
+            false,
+            List.of(new UnresolvedMetadataAttributeExpression(Source.EMPTY, MetadataAttribute.SCORE)),
+            message
+        );
+        var analyzer = analyzer().addIndex("missing_index", IndexResolution.invalid(message)).buildAnalyzer();
+        VerificationException e = expectThrows(VerificationException.class, () -> analyzer.analyze(relation));
+        assertThat(e.getMessage(), equalTo("Found 1 problem\nline -1:-1: " + message));
     }
 
     public void testEmptyMappingWithMetadataYieldsMetadataOnlySchema() {
@@ -402,7 +448,7 @@ public class AnalyzerEqlTests extends ESTestCase {
         // Order stays synthetics, mapped fields, then the unmapped column last.
         assertThat(
             names(output),
-            contains("_sequence", "_sequence_stage", "join_keys", "@timestamp", "category", "ingested", "name", "pid", "foo")
+            contains("_sequence", "_sequence_stage", "_join_keys", "@timestamp", "category", "ingested", "name", "pid", "foo")
         );
     }
 
@@ -446,6 +492,45 @@ public class AnalyzerEqlTests extends ESTestCase {
         assertThat(names(eqlLeafOutput(analyzed)), hasItem("language_code"));
     }
 
+    public void testRemoteEnrichWithUnresolvedPolicyAfterEqlIsRejected() {
+        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
+
+        analyzer().addIndex(INDEX, "mapping-eql_test.json")
+            .addEnrichError("languages", Enrich.Mode.REMOTE, "cannot find enrich policy [languages]")
+            .error(
+                "EQL eql_test \"process where true\" | ENRICH _remote:languages ON name",
+                containsString(
+                    "ENRICH with remote policy can't be executed after [EQL eql_test \"process where true\"]@1:1"
+                        + "; the EQL source command returns its events to the coordinating node and is incompatible with remote ENRICH"
+                )
+            );
+    }
+
+    public void testRemoteEnrichWithUnresolvedPolicyAfterEqlInWhereInSubqueryKeepsPolicyError() {
+        assumeTrue("requires EQL in subqueries", EsqlCapabilities.Cap.EQL_IN_SUBQUERY.isEnabled());
+
+        analyzer().addIndex(INDEX, "mapping-eql_test.json")
+            .addEnrichError("languages", Enrich.Mode.REMOTE, "cannot find enrich policy [languages]")
+            .error(
+                "FROM eql_test | WHERE pid IN (EQL eql_test \"process where true\" | KEEP pid) | ENRICH _remote:languages ON name",
+                containsString("cannot find enrich policy [languages]")
+            );
+    }
+
+    public void testNonRemoteEnrichWithUnresolvedPolicyAfterEqlKeepsPolicyError() {
+        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
+
+        for (Enrich.Mode mode : List.of(Enrich.Mode.ANY, Enrich.Mode.COORDINATOR)) {
+            String prefix = mode == Enrich.Mode.ANY ? "" : "_coordinator:";
+            analyzer().addIndex(INDEX, "mapping-eql_test.json")
+                .addEnrichError("languages", mode, "cannot find enrich policy [languages]")
+                .error(
+                    "EQL eql_test \"process where true\" | ENRICH " + prefix + "languages ON name",
+                    containsString("cannot find enrich policy [languages]")
+                );
+        }
+    }
+
     public void testEmptyMappingMarkerReplacedOnNullify() {
         assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
 
@@ -472,6 +557,48 @@ public class AnalyzerEqlTests extends ESTestCase {
         assertThat(names(output), contains("@timestamp", "category", "ingested", "name", "pid"));
     }
 
+    public void testFullTextFunctionOnAnEqlColumnFails() {
+        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
+
+        for (String function : List.of("MATCH", "MATCH_PHRASE")) {
+            analyzer().addIndex(INDEX, "mapping-eql_test.json")
+                .error(
+                    "EQL eql_test \"process where true\" | WHERE " + function + "(name, \"cmd\")",
+                    containsString("[" + function + "] function cannot be used after EQL when it targets an indexed field")
+                );
+        }
+        analyzer().addIndex(INDEX, "mapping-eql_test.json")
+            .error(
+                "EQL eql_test \"process where true\" | WHERE name : \"cmd\"",
+                containsString("[:] operator cannot be used after EQL when it targets an indexed field")
+            );
+        for (String function : List.of("QSTR", "KQL")) {
+            analyzer().addIndex(INDEX, "mapping-eql_test.json")
+                .error(
+                    "EQL eql_test \"process where true\" | WHERE " + function + "(\"name:cmd\")",
+                    containsString("[" + function + "] function cannot be used after EQL")
+                );
+        }
+    }
+
+    public void testFullTextFunctionOnAnEqlColumnFailsInAnAggregateFilter() {
+        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
+
+        analyzer().addIndex(INDEX, "mapping-eql_test.json")
+            .error(
+                "EQL eql_test \"process where true\" | STATS c = COUNT(*) WHERE MATCH(name, \"cmd\")",
+                containsString("[MATCH] function cannot be used after EQL when it targets an indexed field")
+            );
+    }
+
+    public void testLoadAllNamesTheEqlCommand() {
+        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
+
+        analyzer().addIndex(INDEX, "mapping-eql_test.json")
+            .unmappedResolution(UnmappedResolution.LOAD_ALL)
+            .error("EQL eql_test \"process where true\"", containsString("; [EQL] is not supported yet"));
+    }
+
     private static LogicalPlan analyze(String query) {
         return analyzer().addIndex(INDEX, "mapping-eql_test.json").buildAnalyzer().analyze(TEST_PARSER.parseQuery(query));
     }
@@ -481,6 +608,19 @@ public class AnalyzerEqlTests extends ESTestCase {
             .unmappedResolution(unmappedResolution)
             .buildAnalyzer()
             .analyze(TEST_PARSER.parseQuery(query));
+    }
+
+    private static LogicalPlan analyze(String index, IndexResolution resolution, String query) {
+        return analyzer().addIndex(index, resolution).buildAnalyzer().analyze(TEST_PARSER.parseQuery(query));
+    }
+
+    private static String shadowedWarning(String location, String field) {
+        return "Line "
+            + location
+            + ": Mapped field ["
+            + field
+            + "] is shadowed by the EQL command's column of the same name; "
+            + "read it with FROM, or with JSON_EXTRACT on METADATA _source if the document stores it";
     }
 
     private static IndexResolution indexWith(String name, Map<String, EsField> mapping) {

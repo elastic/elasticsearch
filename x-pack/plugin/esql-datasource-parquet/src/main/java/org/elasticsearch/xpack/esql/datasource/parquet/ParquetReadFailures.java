@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.parquet.io.ParquetDecodingException;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
@@ -38,22 +39,104 @@ final class ParquetReadFailures {
 
     private ParquetReadFailures() {}
 
+    /** A failure of a list whose message already says where in the file it is, which {@link #wrap} gives back as it is. */
+    sealed interface Placed permits ListExpansionException, ListDecodingException {
+        RuntimeException failure();
+    }
+
     /**
-     * Closes {@code releasables} via {@link Releasables#close}, adding any thrown exception as
-     * suppressed on {@code cause} rather than letting it propagate and mask {@code cause}.
-     * {@link AssertionError} is caught in addition to {@link RuntimeException} to cover any
-     * {@code assert} statement inside a {@code close()} implementation. The self-suppression
-     * guard prevents the {@link IllegalArgumentException} that {@link Throwable#addSuppressed}
-     * throws when a releasable rethrows the same instance as the in-flight cause.
+     * {@code failure} as a failure of a list with {@code context} in front: damage in the file, or a page that cannot be
+     * decoded. Any other failure, such as a breaker's, comes back as {@link #wrap} gives it.
+     */
+    static RuntimeException placed(Throwable failure, String context) {
+        Throwable e = unwrapJoin(failure);
+        return switch (e) {
+            case IllegalArgumentException damaged -> new ListExpansionException(context + ": " + detailOf(damaged), damaged);
+            case ParquetDecodingException undecodable -> new ListDecodingException(context + ": " + detailOf(undecodable), undecodable);
+            default -> wrap(e, context);
+        };
+    }
+
+    /**
+     * Closes {@code releasable} via {@link Releasables#close}, adding any thrown
+     * {@link RuntimeException} or {@link Error} as suppressed on {@code cause} rather than
+     * replacing {@code cause}, without varargs array allocation.
+     */
+    static void closePreservingCause(Throwable cause, @Nullable Releasable releasable) {
+        closeOne(cause, releasable);
+    }
+
+    /**
+     * Closes two releasables via {@link Releasables#close}, adding any thrown
+     * {@link RuntimeException} or {@link Error} as suppressed on {@code cause} and continuing to
+     * the second slot, without varargs array allocation.
+     */
+    static void closePreservingCause(Throwable cause, @Nullable Releasable first, @Nullable Releasable second) {
+        closeOne(cause, first);
+        closeOne(cause, second);
+    }
+
+    /**
+     * Closes {@code releasables} via {@link Releasables#close}, adding any thrown
+     * {@link RuntimeException} or {@link Error} as suppressed on {@code cause} and continuing
+     * through every remaining slot rather than stranding sibling resources or replacing {@code cause}.
      */
     static void closePreservingCause(Throwable cause, Releasable... releasables) {
+        closeAll(cause, releasables);
+    }
+
+    /**
+     * Closes {@code consumed} once without allocating a varargs array. If closing fails with a
+     * {@link RuntimeException} or {@link Error}, also closes {@code replacement} preserving the
+     * close failure as primary, and rethrows it.
+     */
+    static void closeConsumedOrReleaseReplacement(Releasable replacement, @Nullable Releasable consumed) {
+        Throwable failure = closeOne(null, consumed);
+        if (failure != null) {
+            closeOne(failure, replacement);
+            if (failure instanceof Error err) {
+                throw err;
+            }
+            throw (RuntimeException) failure;
+        }
+    }
+
+    /**
+     * Closes every {@code consumed} input once, continuing through all inputs on any
+     * {@link RuntimeException} or {@link Error}. If any close fails, also closes
+     * {@code replacement} preserving the first release failure as primary, and rethrows it.
+     */
+    static void closeConsumedOrReleaseReplacement(Releasable replacement, Releasable... consumed) {
+        Throwable failure = closeAll(null, consumed);
+        if (failure != null) {
+            closeOne(failure, replacement);
+            if (failure instanceof Error err) {
+                throw err;
+            }
+            throw (RuntimeException) failure;
+        }
+    }
+
+    @Nullable
+    private static Throwable closeAll(@Nullable Throwable primary, Releasable... releasables) {
+        for (Releasable releasable : releasables) {
+            primary = closeOne(primary, releasable);
+        }
+        return primary;
+    }
+
+    @Nullable
+    private static Throwable closeOne(@Nullable Throwable primary, @Nullable Releasable releasable) {
         try {
-            Releasables.close(releasables);
-        } catch (RuntimeException | AssertionError cleanupFailure) {
-            if (cleanupFailure != cause) {
-                cause.addSuppressed(cleanupFailure);
+            Releasables.close(releasable);
+        } catch (RuntimeException | Error cleanupFailure) {
+            if (primary == null) {
+                primary = cleanupFailure;
+            } else if (cleanupFailure != primary) {
+                primary.addSuppressed(cleanupFailure);
             }
         }
+        return primary;
     }
 
     static RuntimeException wrap(Throwable t, String context) {
@@ -63,6 +146,9 @@ final class ParquetReadFailures {
         }
         if (cause instanceof IOException || cause instanceof UncheckedIOException) {
             return ExternalFailures.surface(cause, context);
+        }
+        if (cause instanceof Placed placed) {
+            return placed.failure();
         }
         if (cause instanceof IllegalArgumentException iae) {
             return new IllegalArgumentException(context + ": " + detailOf(iae), iae);
@@ -76,7 +162,7 @@ final class ParquetReadFailures {
         return ExternalFailures.surface(cause, context);
     }
 
-    private static String detailOf(Throwable t) {
+    static String detailOf(Throwable t) {
         String detail = t.getMessage();
         if (detail == null || detail.isEmpty()) {
             return t.getClass().getSimpleName();
@@ -84,7 +170,7 @@ final class ParquetReadFailures {
         return detail;
     }
 
-    private static Throwable unwrapJoin(Throwable t) {
+    static Throwable unwrapJoin(Throwable t) {
         Throwable current = t;
         while (current instanceof CompletionException || current instanceof ExecutionException) {
             Throwable next = current.getCause();

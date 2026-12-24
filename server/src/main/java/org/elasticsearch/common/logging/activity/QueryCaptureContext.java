@@ -12,6 +12,7 @@ package org.elasticsearch.common.logging.activity;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.transport.RemoteClusterAware;
@@ -21,7 +22,6 @@ import org.elasticsearch.xcontent.XContentType;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Function;
@@ -33,7 +33,6 @@ import java.util.stream.Collectors;
  * extended by specific contexts for each search action.
  */
 public abstract class QueryCaptureContext {
-    public static final ToXContent.Params FORMAT_PARAMS = new ToXContent.MapParams(Collections.singletonMap("pretty", "false"));
 
     private final long tookInNanos;
     private final String type;
@@ -41,6 +40,8 @@ public abstract class QueryCaptureContext {
     private final Task task;
     // Cached "isSystem" flag
     private Boolean isSystemSearch = null;
+    // Cached Kibana context
+    private Optional<KibanaExecutionContext> kibanaContext = null;
 
     protected QueryCaptureContext(Task task, String type, long tookInNanos, @Nullable Exception error) {
         this.type = type;
@@ -61,8 +62,27 @@ public abstract class QueryCaptureContext {
         return error == null;
     }
 
+    /**
+     * Why the query failed, or {@code null} if it did not.
+     */
+    @Nullable
+    public Exception getError() {
+        return error;
+    }
+
     public boolean isTimedOut() {
         return false;
+    }
+
+    /**
+     * Whether the query's task was cancelled, for instance because the client closed the connection.
+     */
+    public boolean isCancelled() {
+        return task instanceof CancellableTask cancellableTask && cancellableTask.isCancelled();
+    }
+
+    protected Task getTask() {
+        return task;
     }
 
     public String getType() {
@@ -83,6 +103,16 @@ public abstract class QueryCaptureContext {
 
     public String getOpaqueId() {
         return task.getHeader(Task.X_OPAQUE_ID_HTTP_HEADER);
+    }
+
+    /**
+     * Where in Kibana the query comes from, if Kibana set it in the opaque id.
+     */
+    public Optional<KibanaExecutionContext> getKibanaContext() {
+        if (kibanaContext == null) {
+            kibanaContext = KibanaExecutionContext.parse(getOpaqueId());
+        }
+        return kibanaContext;
     }
 
     public String getTraceId() {
@@ -116,7 +146,7 @@ public abstract class QueryCaptureContext {
     /**
      * Get query text.
      */
-    public abstract String getQuery();
+    public abstract String getQuery(ToXContent.Params params);
 
     /**
      * Number of results.
@@ -129,17 +159,18 @@ public abstract class QueryCaptureContext {
     public abstract String[] getIndices();
 
     public boolean isSystemSearch(Predicate<String> systemChecker) {
-        if (systemChecker == null) {
-            return false;
+        if (isSystemSearch == null) {
+            isSystemSearch = isSystemSearch(getIndices(), systemChecker);
         }
-        if (isSystemSearch != null) {
-            return isSystemSearch;
-        }
-
-        final String[] indices = getIndices();
-        // Request that only asks for system indices is system search
-        isSystemSearch = indices != null && indices.length > 0 && Arrays.stream(indices).allMatch(systemChecker);
         return isSystemSearch;
+    }
+
+    /**
+     * Whether a query on {@code indices} is a system query: it only targets system indices. Query logs and query metrics leave these
+     * out.
+     */
+    public static boolean isSystemSearch(@Nullable String[] indices, @Nullable Predicate<String> systemChecker) {
+        return systemChecker != null && indices != null && indices.length > 0 && Arrays.stream(indices).allMatch(systemChecker);
     }
 
     public Collection<String> getRemoteClusterAliases(Map<String, String> clusters) {
@@ -155,16 +186,16 @@ public abstract class QueryCaptureContext {
         return null;
     }
 
-    public Optional<String> getFilter() {
-        return filterToLogString(queryFilter());
+    public Optional<String> getFilter(ToXContent.Params params) {
+        return filterToLogString(queryFilter(), params);
     }
 
-    public static Optional<String> filterToLogString(QueryBuilder filter) {
+    public static Optional<String> filterToLogString(QueryBuilder filter, ToXContent.Params params) {
         if (filter == null) {
             return Optional.empty();
         }
         try {
-            return Optional.of(XContentHelper.toXContent(filter, XContentType.JSON, FORMAT_PARAMS, true).utf8ToString());
+            return Optional.of(XContentHelper.toXContent(filter, XContentType.JSON, params, true).utf8ToString());
         } catch (IOException e) {
             return Optional.empty();
         }

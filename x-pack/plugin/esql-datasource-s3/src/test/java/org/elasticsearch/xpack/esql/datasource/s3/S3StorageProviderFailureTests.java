@@ -7,18 +7,23 @@
 
 package org.elasticsearch.xpack.esql.datasource.s3;
 
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
 import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.http.SdkHttpResponse;
-import software.amazon.awssdk.services.s3.S3AsyncClient;
+import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.HeadBucketRequest;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
-import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
 import software.amazon.awssdk.services.s3.model.S3Exception;
+import software.amazon.awssdk.services.sts.StsClient;
+import software.amazon.awssdk.services.sts.model.GetCallerIdentityResponse;
+import software.amazon.awssdk.services.sts.model.StsException;
 
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.settings.Settings;
@@ -28,13 +33,14 @@ import org.elasticsearch.xpack.esql.datasources.StorageIterator;
 import org.elasticsearch.xpack.esql.datasources.StorageProviderRegistry;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalCredentialsExpiredException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException;
+import org.elasticsearch.xpack.esql.datasources.spi.InvalidListingContinuationException;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
-import org.elasticsearch.xpack.esql.datasources.spi.TestConnectionNotSupportedException;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.URI;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.instanceOf;
@@ -49,6 +55,11 @@ public class S3StorageProviderFailureTests extends ESTestCase {
 
     private static final StoragePath PATH = StoragePath.of("s3://test-bucket/data/file.parquet");
     private static final StoragePath PREFIX = StoragePath.of("s3://test-bucket/data");
+
+    public void testNullConfigurationNamesTheMissingAuthSettings() {
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> new S3StorageProvider((S3Configuration) null));
+        assertEquals(S3Configuration.UNRESOLVED_AUTH_MESSAGE, e.getMessage());
+    }
 
     public void testExistsTypesEveryRetryableStatus() {
         for (int status : new int[] { 429, 500, 502, 503, 504 }) {
@@ -155,40 +166,6 @@ public class S3StorageProviderFailureTests extends ESTestCase {
         verify(client, times(2)).listObjectsV2(any(ListObjectsV2Request.class));
     }
 
-    // -------------------------------------------------------------------------
-    // HeadBucket region-discovery retry tests
-    // -------------------------------------------------------------------------
-
-    /**
-     * When a custom-endpoint {@code exists()} call fails with {@code AuthorizationHeaderMalformed}
-     * the provider should issue a {@code HeadBucket} to discover the correct region, rebuild the
-     * client, and retry the original {@code HeadObject} — which then succeeds.
-     */
-    public void testWrongRegionResolvesViaHeadBucketOnExists() throws IOException {
-        S3Client wrongRegionClient = mock(S3Client.class);
-        S3Client correctRegionClient = mock(S3Client.class);
-
-        // First HeadObject fails with AuthorizationHeaderMalformed.
-        when(wrongRegionClient.headObject(any(HeadObjectRequest.class))).thenThrow(
-            s3FailureWithErrorCode(400, "AuthorizationHeaderMalformed", "eu-west-1")
-        );
-        // HeadBucket also fails (wrong region) but carries the correct region in the response header.
-        when(wrongRegionClient.headBucket(any(HeadBucketRequest.class))).thenThrow(
-            s3FailureWithErrorCode(400, "AuthorizationHeaderMalformed", "eu-west-1")
-        );
-        // Retry with correct client succeeds.
-        when(correctRegionClient.headObject(any(HeadObjectRequest.class))).thenReturn(
-            HeadObjectResponse.builder().contentLength(42L).build()
-        );
-
-        try (S3StorageProvider provider = retryCapableProvider(wrongRegionClient, correctRegionClient)) {
-            assertTrue(provider.exists(PATH));
-
-            verify(wrongRegionClient).headBucket(any(HeadBucketRequest.class));
-            verify(correctRegionClient).headObject(any(HeadObjectRequest.class));
-        }
-    }
-
     public void testListingExpiredTokenThrowsTypedException() throws IOException {
         S3Client client = mock(S3Client.class);
         S3Exception expired = s3FailureWithErrorCode(400, "ExpiredToken", null);
@@ -217,12 +194,12 @@ public class S3StorageProviderFailureTests extends ESTestCase {
         verify(client, never()).headBucket(any(HeadBucketRequest.class));
     }
 
-    public void testExpiredTokenDoesNotTriggerHeadBucketWhenRetryEnabled() throws IOException {
+    public void testExpiredTokenDoesNotTriggerHeadBucket() throws IOException {
         S3Client client = mock(S3Client.class);
         when(client.headObject(any(HeadObjectRequest.class))).thenThrow(s3FailureWithErrorCode(400, "ExpiredToken", null));
         when(client.listObjectsV2(any(ListObjectsV2Request.class))).thenThrow(s3FailureWithErrorCode(400, "ExpiredToken", null));
 
-        try (S3StorageProvider provider = retryCapableProvider(client, null)) {
+        try (S3StorageProvider provider = S3StorageProvider.forTesting(client, null)) {
             expectThrows(ExternalCredentialsExpiredException.class, () -> provider.exists(PATH));
             try (StorageIterator iterator = provider.listObjects(PREFIX, true)) {
                 expectThrows(ExternalCredentialsExpiredException.class, iterator::hasNext);
@@ -254,7 +231,7 @@ public class S3StorageProviderFailureTests extends ESTestCase {
         S3Exception sigFailure = s3FailureWithErrorCode(400, "SignatureDoesNotMatch", null);
         when(client.headObject(any(HeadObjectRequest.class))).thenThrow(sigFailure);
 
-        try (S3StorageProvider provider = retryCapableProvider(client, null)) {
+        try (S3StorageProvider provider = S3StorageProvider.forTesting(client, null)) {
             IOException thrown = expectThrows(IOException.class, () -> provider.exists(PATH));
 
             verify(client, never()).headBucket(any(HeadBucketRequest.class));
@@ -264,109 +241,19 @@ public class S3StorageProviderFailureTests extends ESTestCase {
     }
 
     /**
-     * When a listing call fails with {@code AuthorizationHeaderMalformed} the iterator should
-     * discover the correct region via HeadBucket, rebuild the client, and re-attempt the listing.
+     * Injected-client tests do not run {@link BucketRegionResolver}; a wrong-region 400 must
+     * propagate without a HeadBucket probe.
      */
-    public void testWrongRegionResolvesViaHeadBucketOnListObjects() throws IOException {
-        S3Client wrongRegionClient = mock(S3Client.class);
-        S3Client correctRegionClient = mock(S3Client.class);
-
-        when(wrongRegionClient.listObjectsV2(any(ListObjectsV2Request.class))).thenThrow(
-            s3FailureWithErrorCode(400, "AuthorizationHeaderMalformed", "eu-west-1")
-        );
-        when(wrongRegionClient.headBucket(any(HeadBucketRequest.class))).thenThrow(
-            s3FailureWithErrorCode(400, "AuthorizationHeaderMalformed", "eu-west-1")
-        );
-        when(correctRegionClient.listObjectsV2(any(ListObjectsV2Request.class))).thenReturn(
-            ListObjectsV2Response.builder().contents(java.util.List.of()).isTruncated(false).build()
-        );
-
-        try (
-            S3StorageProvider provider = retryCapableProvider(wrongRegionClient, correctRegionClient);
-            StorageIterator iterator = provider.listObjects(PREFIX, true)
-        ) {
-            assertFalse(iterator.hasNext());
-
-            verify(wrongRegionClient).headBucket(any(HeadBucketRequest.class));
-            verify(correctRegionClient).listObjectsV2(any(ListObjectsV2Request.class));
-        }
-    }
-
-    /**
-     * When the HeadBucket response carries no {@code x-amz-bucket-region} header (e.g. a store
-     * that rejects wrong-region signing but does not implement that header), the provider must
-     * not retry and must propagate the original IOException with the region hint.
-     */
-    public void testHeadBucketWithNoRegionHeaderPropagatesOriginalError() throws IOException {
-        S3Client client = mock(S3Client.class);
-        S3Exception authMalformed = s3FailureWithErrorCode(400, "AuthorizationHeaderMalformed", null /* no region hint */);
-        when(client.headObject(any(HeadObjectRequest.class))).thenThrow(authMalformed);
-        // HeadBucket also returns AuthorizationHeaderMalformed but carries no x-amz-bucket-region.
-        when(client.headBucket(any(HeadBucketRequest.class))).thenThrow(s3FailureWithErrorCode(400, "AuthorizationHeaderMalformed", null));
-
-        try (S3StorageProvider provider = retryCapableProvider(client, null)) {
-            IOException thrown = expectThrows(IOException.class, () -> provider.exists(PATH));
-
-            verify(client).headBucket(any(HeadBucketRequest.class));
-            // buildRetryClient must not be called (retryCapableProvider throws AssertionError if it is)
-            assertThat(thrown.getCause(), instanceOf(S3Exception.class));
-            assertSame(authMalformed, thrown.getCause());
-            assertThat(thrown.getMessage(), org.hamcrest.Matchers.containsString("set [region] on the dataset"));
-        }
-    }
-
-    /**
-     * When region-discovery retry is disabled — either because an explicit region was configured
-     * (wrong region stays an error) or because we are on the standard-S3 path where the SDK's
-     * {@code crossRegionAccessEnabled} handles bucket-region redirect — an
-     * {@code AuthorizationHeaderMalformed} error must propagate unchanged without issuing a
-     * {@code HeadBucket} probe.
-     */
-    public void testAuthorizationHeaderMalformedWithRetryDisabledPropagatesError() {
+    public void testAuthorizationHeaderMalformedOnInjectedClientPropagatesError() {
         S3Client client = mock(S3Client.class);
         S3Exception authMalformed = s3FailureWithErrorCode(400, "AuthorizationHeaderMalformed", "eu-west-1");
         when(client.headObject(any(HeadObjectRequest.class))).thenThrow(authMalformed);
 
-        // forTesting sets credentials = null, so shouldAttemptRegionRetry() returns false.
-        // This covers two production scenarios:
-        // 1. config.region() != null — explicit region set; wrong-region 400 must not be silently
-        // retried because the caller deliberately pinned a region.
-        // 2. config.endpoint() == null — standard S3 path; crossRegionAccessEnabled lets the SDK
-        // redirect transparently, so our HeadBucket retry must not fire.
         S3StorageProvider provider = S3StorageProvider.forTesting(client, null);
         IOException thrown = expectThrows(IOException.class, () -> provider.exists(PATH));
 
         verify(client, never()).headBucket(any(HeadBucketRequest.class));
         assertSame(authMalformed, thrown.getCause());
-    }
-
-    /**
-     * Returns a provider with retry enabled that uses {@code initialClient} for the first attempt
-     * and switches to {@code retryClient} after a successful HeadBucket region discovery.
-     * Both {@link S3StorageProvider#shouldAttemptRegionRetry()} and
-     * {@link S3StorageProvider#buildRetryClient(String)} are overridden so the test does not
-     * need a real {@link S3Configuration} or credential provider.
-     */
-    private static S3StorageProvider retryCapableProvider(S3Client initialClient, S3Client retryClient) {
-        return new S3StorageProvider(initialClient, null, (CustomWebIdentityTokenCredentialsProvider) null) {
-            @Override
-            boolean shouldAttemptRegionRetry() {
-                return true;
-            }
-
-            @Override
-            S3Client buildRetryClient(String region) {
-                if (retryClient == null) {
-                    throw new AssertionError("buildRetryClient should not have been called");
-                }
-                return retryClient;
-            }
-
-            @Override
-            S3AsyncClient buildRetryAsyncClient(String region) {
-                return null; // async client not exercised by these unit tests
-            }
-        };
     }
 
     private static SdkClientException transportWrap() {
@@ -401,41 +288,210 @@ public class S3StorageProviderFailureTests extends ESTestCase {
             .build();
     }
 
-    public void testTestConnectionAnonymousIsUntestable() {
+    public void testTestConnectionAnonymousSkipsProbe() {
         S3Configuration config = S3Configuration.fromFields(null, null, null, null, "anonymous");
         S3StorageProvider provider = new S3StorageProvider(config, null);
-        TestConnectionNotSupportedException ex = expectThrows(TestConnectionNotSupportedException.class, provider::testConnection);
-        assertThat(ex.getMessage(), containsString("anonymous"));
+        // No credentials to verify: returns without building an STS client.
+        provider.testConnection();
     }
 
-    public void testTestConnectionAccessDeniedIsUntestable() {
-        S3Client client = mock(S3Client.class);
-        S3Exception accessDenied = (S3Exception) S3Exception.builder()
+    public void testTestConnectionNonAwsEndpointWithoutStsEndpointSkipsProbe() {
+        // S3-compatible stores (MinIO and similar) do not implement the Security Token Service.
+        S3Configuration config = S3Configuration.fromFields("key", "secret", "http://localhost:9000", null);
+        assertTrue(S3StorageProvider.shouldSkipConnectionTest(config));
+        new S3StorageProvider(config, null).testConnection();
+    }
+
+    public void testTestConnectionAwsEndpointIsProbed() {
+        for (String endpoint : new String[] {
+            "https://s3.eu-west-1.amazonaws.com",
+            "https://s3.eu-west-1.amazonaws.com.",
+            "https://bucket.vpce-0123456789abcdef-abcdefgh.s3.eu-west-1.vpce.amazonaws.com",
+            "https://s3.cn-north-1.amazonaws.com.cn",
+            "https://S3.US-GOV-WEST-1.AMAZONAWS.COM" }) {
+            assertFalse(endpoint, S3StorageProvider.shouldSkipConnectionTest(S3Configuration.fromFields("key", "secret", endpoint, null)));
+        }
+    }
+
+    public void testTestConnectionNonAwsEndpointWithStsEndpointIsProbed() {
+        S3Configuration config = S3Configuration.fromFederatedFields(
+            "arn:aws:iam::123456789012:role/r",
+            null,
+            null,
+            "https://sts.example.com",
+            null,
+            "http://localhost:9000",
+            null
+        );
+        assertFalse(S3StorageProvider.shouldSkipConnectionTest(config));
+    }
+
+    /**
+     * Hosts under amazonaws.com that are not AWS S3 endpoints may front an S3-compatible store: not probed. That includes
+     * EC2 and load balancer names, even one whose name starts with {@code s3-}, and a bucket-prefixed host.
+     */
+    public void testTestConnectionNonS3AwsHostIsSkipped() {
+        for (String endpoint : new String[] {
+            "http://ec2-198-51-100-1.compute-1.amazonaws.com:9000",
+            "https://my-lb-123.us-east-1.elb.amazonaws.com",
+            "https://s3-minio-123.us-east-1.elb.amazonaws.com",
+            "https://logs-cn-north-1.s3.us-east-1.amazonaws.com" }) {
+            assertTrue(endpoint, S3StorageProvider.shouldSkipConnectionTest(S3Configuration.fromFields("key", "secret", endpoint, null)));
+        }
+    }
+
+    public void testRegionFromAwsEndpoint() {
+        assertEquals("eu-west-1", S3StorageProvider.regionFromAwsEndpoint("https://s3.eu-west-1.amazonaws.com"));
+        assertEquals("eu-west-1", S3StorageProvider.regionFromAwsEndpoint("https://s3.eu-west-1.amazonaws.com."));
+        assertEquals("cn-north-1", S3StorageProvider.regionFromAwsEndpoint("https://s3.cn-north-1.amazonaws.com.cn"));
+        assertEquals("us-gov-west-1", S3StorageProvider.regionFromAwsEndpoint("https://s3.us-gov-west-1.amazonaws.com"));
+        assertEquals("us-gov-west-1", S3StorageProvider.regionFromAwsEndpoint("https://S3.US-GOV-WEST-1.AMAZONAWS.COM"));
+        assertEquals("eu-west-1", S3StorageProvider.regionFromAwsEndpoint("https://bucket.vpce-0123-abcd.s3.eu-west-1.vpce.amazonaws.com"));
+        assertEquals("us-west-2", S3StorageProvider.regionFromAwsEndpoint("https://s3-us-west-2.amazonaws.com"));
+        assertNull("global endpoint names no region", S3StorageProvider.regionFromAwsEndpoint("https://s3.amazonaws.com"));
+        assertNull("not an S3 host", S3StorageProvider.regionFromAwsEndpoint("http://ec2-198-51-100-1.compute-1.amazonaws.com:9000"));
+        assertNull(
+            "S3-prefixed load balancer",
+            S3StorageProvider.regionFromAwsEndpoint("https://s3-minio-123.us-east-1.elb.amazonaws.com")
+        );
+        assertNull(
+            "a region-shaped bucket name is not an endpoint",
+            S3StorageProvider.regionFromAwsEndpoint("https://logs-cn-north-1.s3.amazonaws.com")
+        );
+        assertNull("not an AWS host", S3StorageProvider.regionFromAwsEndpoint("https://s3.eu-west-1.example.com"));
+        assertNull(S3StorageProvider.regionFromAwsEndpoint(null));
+    }
+
+    public void testStsClientRegionFromAwsEndpoint() {
+        AwsCredentialsProvider creds = StaticCredentialsProvider.create(AwsBasicCredentials.create("key", "secret"));
+        S3Configuration china = S3Configuration.fromFields("key", "secret", "https://s3.cn-north-1.amazonaws.com.cn", null);
+        try (StsClient sts = S3StorageProvider.buildStsClient(china, creds, 1)) {
+            assertEquals(Region.CN_NORTH_1, sts.serviceClientConfiguration().region());
+        }
+        // An explicit region still wins over the endpoint.
+        S3Configuration explicit = S3Configuration.fromFields("key", "secret", "https://s3.cn-north-1.amazonaws.com.cn", "cn-northwest-1");
+        try (StsClient sts = S3StorageProvider.buildStsClient(explicit, creds, 1)) {
+            assertEquals(Region.CN_NORTHWEST_1, sts.serviceClientConfiguration().region());
+        }
+    }
+
+    public void testTestConnectionLookalikeAwsHostIsSkipped() {
+        assertTrue(
+            S3StorageProvider.shouldSkipConnectionTest(
+                S3Configuration.fromFields("key", "secret", "https://amazonaws.com.evil.example", null)
+            )
+        );
+    }
+
+    public void testTestConnectionCallsGetCallerIdentity() {
+        // Mock needed: StsClient would call the real Security Token Service; no local fake exists for it.
+        StsClient sts = mock(StsClient.class);
+        when(sts.getCallerIdentity()).thenReturn(GetCallerIdentityResponse.builder().arn("arn:aws:iam::123456789012:user/u").build());
+        S3StorageProvider provider = new S3StorageProvider(S3Configuration.fromFields("key", "secret", null, null), null);
+        provider.testConnection(sts);
+        verify(sts).getCallerIdentity();
+    }
+
+    public void testTestConnectionFailurePropagatesAwsMessage() {
+        // Mock needed: StsClient would call the real Security Token Service; no local fake exists for it.
+        StsClient sts = mock(StsClient.class);
+        StsException invalidToken = (StsException) StsException.builder()
             .statusCode(403)
-            .message("Access Denied")
+            .message("The security token included in the request is invalid.")
+            .awsErrorDetails(AwsErrorDetails.builder().errorCode("InvalidClientTokenId").build())
+            .build();
+        when(sts.getCallerIdentity()).thenThrow(invalidToken);
+        S3StorageProvider provider = new S3StorageProvider(S3Configuration.fromFields("key", "secret", null, null), null);
+        StsException ex = expectThrows(StsException.class, () -> provider.testConnection(sts));
+        assertThat(ex.getMessage(), containsString("The security token included in the request is invalid."));
+    }
+
+    public void testStsClientRegionAndEndpoint() {
+        AwsCredentialsProvider creds = StaticCredentialsProvider.create(AwsBasicCredentials.create("key", "secret"));
+        // sts_region wins over region; sts_endpoint is honored.
+        S3Configuration federated = S3Configuration.fromFederatedFields(
+            "arn:aws:iam::123456789012:role/r",
+            null,
+            null,
+            "https://sts.eu-west-3.amazonaws.com",
+            "eu-west-3",
+            null,
+            "us-west-2"
+        );
+        try (StsClient sts = S3StorageProvider.buildStsClient(federated, creds, 1)) {
+            assertEquals(Region.EU_WEST_3, sts.serviceClientConfiguration().region());
+            assertEquals(URI.create("https://sts.eu-west-3.amazonaws.com"), sts.serviceClientConfiguration().endpointOverride().get());
+        }
+        // No sts_region: falls back to region.
+        try (StsClient sts = S3StorageProvider.buildStsClient(S3Configuration.fromFields("key", "secret", null, "us-west-2"), creds, 1)) {
+            assertEquals(Region.US_WEST_2, sts.serviceClientConfiguration().region());
+            assertTrue(sts.serviceClientConfiguration().endpointOverride().isEmpty());
+        }
+        // Neither: us-east-1.
+        try (StsClient sts = S3StorageProvider.buildStsClient(S3Configuration.fromFields("key", "secret", null, null), creds, 1)) {
+            assertEquals(Region.US_EAST_1, sts.serviceClientConfiguration().region());
+        }
+    }
+
+    public void testListObjectsPageContinuationTokenRejectionClassification() throws IOException {
+        S3Client client = mock(S3Client.class);
+        S3StorageProvider provider = S3StorageProvider.forTesting(client, null);
+
+        // AWS 400 InvalidArgument mentioning continuation token on resumed page -> InvalidListingContinuationException.
+        S3Exception tokenRejected = s3FailureWithErrorCodeAndMessage(
+            400,
+            "InvalidArgument",
+            "The continuation token provided is incorrect"
+        );
+        when(client.listObjectsV2(any(ListObjectsV2Request.class))).thenThrow(tokenRejected);
+        InvalidListingContinuationException thrown = expectThrows(
+            InvalidListingContinuationException.class,
+            () -> provider.listObjectsPage(PREFIX, "", true, "tok-1")
+        );
+        assertSame(tokenRejected, thrown.getCause());
+
+        // Same error without a continuation token (page 1) is NOT a token rejection.
+        IOException pageOneErr = expectThrows(IOException.class, () -> provider.listObjectsPage(PREFIX, "", true, null));
+        assertFalse(pageOneErr instanceof InvalidListingContinuationException);
+
+        // Generic 400 InvalidArgument without continuation-token wording stays plain IOException.
+        when(client.listObjectsV2(any(ListObjectsV2Request.class))).thenThrow(
+            s3FailureWithErrorCodeAndMessage(400, "InvalidArgument", "Invalid prefix parameter")
+        );
+        IOException genericArg = expectThrows(IOException.class, () -> provider.listObjectsPage(PREFIX, "", true, "tok-1"));
+        assertFalse(genericArg instanceof InvalidListingContinuationException);
+
+        // InvalidRequest and non-S3 error code InvalidContinuationToken stay plain IOException.
+        for (String code : new String[] { "InvalidRequest", "InvalidContinuationToken" }) {
+            when(client.listObjectsV2(any(ListObjectsV2Request.class))).thenThrow(
+                s3FailureWithErrorCodeAndMessage(400, code, "The continuation token provided is incorrect")
+            );
+            IOException nonMatch = expectThrows(IOException.class, () -> provider.listObjectsPage(PREFIX, "", true, "tok-1"));
+            assertFalse(
+                code + " must not map to InvalidListingContinuationException",
+                nonMatch instanceof InvalidListingContinuationException
+            );
+        }
+
+        // InvalidToken stays ExternalCredentialsExpiredException (expired STS/session credentials, not continuation token).
+        when(client.listObjectsV2(any(ListObjectsV2Request.class))).thenThrow(
+            s3FailureWithErrorCodeAndMessage(400, "InvalidToken", "The continuation token provided is incorrect")
+        );
+        expectThrows(ExternalCredentialsExpiredException.class, () -> provider.listObjectsPage(PREFIX, "", true, "tok-1"));
+    }
+
+    private static S3Exception s3FailureWithErrorCodeAndMessage(int status, String errorCode, String message) {
+        return (S3Exception) S3Exception.builder()
+            .statusCode(status)
+            .message(message)
             .awsErrorDetails(
                 AwsErrorDetails.builder()
-                    .errorCode("AccessDenied")
-                    .sdkHttpResponse(SdkHttpResponse.builder().statusCode(403).build())
+                    .errorCode(errorCode)
+                    .errorMessage(message)
+                    .sdkHttpResponse(SdkHttpResponse.builder().statusCode(status).build())
                     .build()
             )
             .build();
-        when(client.listBuckets()).thenThrow(accessDenied);
-        // Non-anonymous config so the short-circuit does not fire; we test the 403-AccessDenied branch.
-        S3Configuration config = S3Configuration.fromFields("key", "secret", null, null);
-        S3StorageProvider provider = new S3StorageProvider(config, client);
-        TestConnectionNotSupportedException ex = expectThrows(TestConnectionNotSupportedException.class, provider::testConnection);
-        assertThat(ex.getMessage(), containsString("AccessDenied"));
     }
 
-    public void testTestConnectionAuthorizationHeaderMalformedIsUntestable() {
-        S3Client client = mock(S3Client.class);
-        S3Exception authMalformed = s3FailureWithErrorCode(400, "AuthorizationHeaderMalformed", "eu-west-1");
-        when(client.listBuckets()).thenThrow(authMalformed);
-        // Non-anonymous config so the anonymous short-circuit does not fire.
-        S3Configuration config = S3Configuration.fromFields("key", "secret", null, null);
-        S3StorageProvider provider = new S3StorageProvider(config, client);
-        TestConnectionNotSupportedException ex = expectThrows(TestConnectionNotSupportedException.class, provider::testConnection);
-        assertThat(ex.getMessage(), containsString("AuthorizationHeaderMalformed"));
-    }
 }

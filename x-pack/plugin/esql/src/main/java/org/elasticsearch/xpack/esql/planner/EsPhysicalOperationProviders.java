@@ -12,6 +12,8 @@ import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
+import org.elasticsearch.common.ParsingException;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -41,8 +43,10 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.index.codec.tsdb.PartitionedDocValues;
+import org.elasticsearch.index.fielddata.fieldcomparator.LongValuesComparatorSource;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.DynamicFieldType;
 import org.elasticsearch.index.mapper.KeywordFieldMapper;
@@ -50,17 +54,22 @@ import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.mapper.MetadataFieldMapper;
 import org.elasticsearch.index.mapper.NestedLookup;
+import org.elasticsearch.index.mapper.NestedPathFieldMapper;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.index.mapper.SourceLoader;
 import org.elasticsearch.index.mapper.UnmappedFields;
 import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
 import org.elasticsearch.index.mapper.blockloader.ConstantNull;
+import org.elasticsearch.index.mapper.blockloader.Warnings;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.ConstantScoreQueryBuilder;
 import org.elasticsearch.index.query.ExistsQueryBuilder;
+import org.elasticsearch.index.query.InnerHitsRewriteContext;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.index.query.QueryShardException;
 import org.elasticsearch.index.query.RangeQueryBuilder;
+import org.elasticsearch.index.query.Rewriteable;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.index.query.TermQueryBuilder;
 import org.elasticsearch.index.query.TermsQueryBuilder;
@@ -77,6 +86,7 @@ import org.elasticsearch.search.sort.SortBuilder;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute.FieldName;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.TemporalityAttribute;
@@ -105,6 +115,7 @@ import org.elasticsearch.xpack.esql.planner.LocalExecutionPlanner.PhysicalOperat
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.plugin.EsqlSearchExecutionContext;
 import org.elasticsearch.xpack.esql.session.Configuration;
+import org.elasticsearch.xpack.esql.stats.SearchContextStats;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeRegistry;
@@ -180,6 +191,11 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         public abstract Query toQuery(QueryBuilder queryBuilder);
 
         /**
+         * Convert a {@link QueryBuilder} into a {@link Query lucene query} that evaluates documents already selected.
+         */
+        public abstract Query toEvaluatorQuery(QueryBuilder queryBuilder);
+
+        /**
          * A {@link Query lucene query} for the documents that have a value for {@code fieldName}. Unlike {@link #toQuery}
          * it leaves the state of the shard's search context alone, so drivers can call it while they run.
          */
@@ -225,7 +241,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         }
 
         public boolean isExtractableMappedField(String name) {
-            return isMappedField(name) && mappingLookup().nestedLookup().hasNestedParent(name) == false;
+            // A runtime field is defined at the root of the mapping, so one named under a nested object is a column of the parent documents
+            return isMappedField(name)
+                && (mappingLookup().nestedLookup().hasNestedParent(name) == false || mappingLookup().isRuntimeField(name));
         }
     }
 
@@ -269,6 +287,26 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             layout.append(attr);
         }
         var fields = extractFields(fieldExtractExec);
+        int docSequenceThreshold = context.queryPragmas()
+            .docSequenceBytesRefFieldThreshold(plannerSettings.docSequenceBytesRefFieldThreshold());
+        return source.with(valuesSourceReader(fields, docChannel, docSequenceThreshold), layout.build());
+    }
+
+    /**
+     * Loads {@code attributes} for the documents in channel {@code docChannel}, outside a plan, the way
+     * {@link #fieldExtractPhysicalOperation} loads them without an extraction preference. The fetch phase loads the
+     * fetched columns of the documents a fetch request names with it.
+     */
+    public ValuesSourceReaderOperator.Factory valuesSourceReader(List<Attribute> attributes, int docChannel) {
+        var fields = extractFields(attributes, attr -> MappedFieldType.FieldExtractPreference.NONE, Set.of());
+        return valuesSourceReader(fields, docChannel, plannerSettings.docSequenceBytesRefFieldThreshold());
+    }
+
+    private ValuesSourceReaderOperator.Factory valuesSourceReader(
+        List<ValuesSourceReaderOperator.FieldInfo> fields,
+        int docChannel,
+        int docSequenceThreshold
+    ) {
         IndexedByShardId<ValuesSourceReaderOperator.ShardContext> readers = shardContexts.map(
             s -> new ValuesSourceReaderOperator.ShardContext(
                 s.searcher().getIndexReader(),
@@ -276,21 +314,15 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 s.storedFieldsSequentialProportion()
             )
         );
-        boolean reuseColumnLoaders = fieldExtractExec.attributesToExtract().size() <= plannerSettings.reuseColumnLoadersThreshold();
-        int docSequenceThreshold = context.queryPragmas()
-            .docSequenceBytesRefFieldThreshold(plannerSettings.docSequenceBytesRefFieldThreshold());
-        return source.with(
-            new ValuesSourceReaderOperator.Factory(
-                plannerSettings.valuesLoadingJumboSize(),
-                fields,
-                readers,
-                reuseColumnLoaders,
-                docChannel,
-                plannerSettings.sourceReservationFactor(),
-                docSequenceThreshold,
-                directoryBytesRead
-            ),
-            layout.build()
+        return new ValuesSourceReaderOperator.Factory(
+            plannerSettings.valuesLoadingJumboSize(),
+            fields,
+            readers,
+            fields.size() <= plannerSettings.reuseColumnLoadersThreshold(),
+            docChannel,
+            plannerSettings.sourceReservationFactor(),
+            docSequenceThreshold,
+            directoryBytesRead
         );
     }
 
@@ -395,29 +427,15 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             );
             return ValuesSourceReaderOperator.load(blockLoader);
         }
-        Expression conversion = switch (unionTypes) {
-            case CompactMultiTypeEsField compact -> {
-                MappedFieldType mft = shardContext.fieldType(fieldName);
-                // Match what field_caps reports on the coordinator: family type (e.g., constant_keyword -> keyword) rather than the
-                // concrete mapper type, so the lookup key here aligns with how typeToConversionExpressions was keyed upstream.
-                yield mft == null
-                    ? null
-                    : compact.getConversionExpressionForType(
-                        EsqlDataTypeRegistry.INSTANCE.fromEs(mft.familyTypeName(), mft.getMetricType())
-                    );
-            }
-            case MultiTypeEsField legacy -> {
-                // Use the fully qualified name `cluster:index-name` because multiple types are resolved on coordinator with cluster prefix
-                String indexName = shardContext.ctx.getFullyQualifiedIndex().getName();
-                yield legacy.getConversionExpressionForIndex(indexName);
-            }
-        };
+        Expression conversion = conversionFor(unionTypes, shardContext, fieldName);
         if (conversion == null) {
             Expression potentiallyUnmapped = unionTypes.getUnmappedConversionExpression();
-            if (!(potentiallyUnmapped instanceof AbstractConvertFunction convert)) {
+            // The conversion reads the field as its first argument. Conversions with other arguments, like TO_LONG(field, 16), are not
+            // an AbstractConvertFunction, but they have to load the unmapped field too.
+            if (potentiallyUnmapped == null || !(potentiallyUnmapped.children().get(0) instanceof Attribute unmappedField)) {
                 return ValuesSourceReaderOperator.LOAD_CONSTANT_NULLS;
             }
-            fieldName = getFieldName((Attribute) convert.field());
+            fieldName = getFieldName(unmappedField);
             conversion = potentiallyUnmapped;
         }
         if (conversion instanceof BlockLoaderExpression ble) {
@@ -499,7 +517,28 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         );
     }
 
-    private static @Nullable UnionTypeEsField findUnionTypes(Attribute attr) {
+    /** The conversion {@code unionTypes} applies to {@code fieldName} on the shard of {@code shardContext}, or {@code null}. */
+    private static @Nullable Expression conversionFor(UnionTypeEsField unionTypes, DefaultShardContext shardContext, String fieldName) {
+        return switch (unionTypes) {
+            case CompactMultiTypeEsField compact -> {
+                MappedFieldType mft = shardContext.fieldType(fieldName);
+                // Match what field_caps reports on the coordinator: family type (e.g., constant_keyword -> keyword) rather than the
+                // concrete mapper type, so the lookup key here aligns with how typeToConversionExpressions was keyed upstream.
+                yield mft == null
+                    ? null
+                    : compact.getConversionExpressionForType(
+                        EsqlDataTypeRegistry.INSTANCE.fromEs(mft.familyTypeName(), mft.getMetricType())
+                    );
+            }
+            case MultiTypeEsField legacy -> {
+                // Use the fully qualified name `cluster:index-name` because multiple types are resolved on coordinator with cluster prefix
+                String indexName = shardContext.ctx.getFullyQualifiedIndex().getName();
+                yield legacy.getConversionExpressionForIndex(indexName);
+            }
+        };
+    }
+
+    public static @Nullable UnionTypeEsField findUnionTypes(Attribute attr) {
         if (attr instanceof FieldAttribute fa && fa.field() instanceof UnionTypeEsField unionTypeEsField) {
             return unionTypeEsField;
         }
@@ -576,7 +615,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         int rowEstimatedSize = esQueryExec.estimatedRowSize();
         int limit = esQueryExec.limit() != null ? (Integer) esQueryExec.limit().fold(context.foldCtx()) : NO_LIMIT;
         boolean scoring = esQueryExec.hasScoring();
-        int taskConcurrency = context.queryPragmas().taskConcurrency();
+        int taskConcurrency = context.queryPragmas().taskConcurrency(context.settings());
         if (context.timeSeries()) {
             // Time-series aggregation is CPU-bound and cache-sensitive; cap concurrency at the number of processors.
             taskConcurrency = Math.min(taskConcurrency, Math.max(EsExecutors.allocatedProcessors(context.settings()), 2));
@@ -666,17 +705,29 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         List<Attribute> attributes,
         Function<Attribute, MappedFieldType.FieldExtractPreference> fieldExtractPreference
     ) {
-        List<ValuesSourceReaderOperator.FieldInfo> fieldInfos = new ArrayList<>(attributes.size());
         Set<String> nullsFilteredFields = new HashSet<>();
         planForNullsFilter.forEachDown(
             EsQueryExec.class,
             queryExec -> nullsFilteredFields.addAll(nullsFilteredFieldsAfterSourceQueries(queryExec.queryBuilderAndTags()))
         );
+        return extractFields(attributes, fieldExtractPreference, nullsFilteredFields);
+    }
+
+    /**
+     * @param nullsFilteredFields the fields whose nulls a query of the plan filtered out already
+     */
+    private List<ValuesSourceReaderOperator.FieldInfo> extractFields(
+        List<Attribute> attributes,
+        Function<Attribute, MappedFieldType.FieldExtractPreference> fieldExtractPreference,
+        Set<String> nullsFilteredFields
+    ) {
+        List<ValuesSourceReaderOperator.FieldInfo> fieldInfos = new ArrayList<>(attributes.size());
         UnmappedFields.Walk unmappedFieldsWalk = unmappedFieldsWalk(attributes);
         for (Attribute attr : attributes) {
             DataType dataType = attr.dataType();
             var preference = fieldExtractPreference.apply(attr);
             ElementType elementType = PlannerUtils.toElementType(dataType, preference);
+            // Called concurrently by every driver on this node, on the attributes of the plan they share (see BuildLoader)
             ValuesSourceReaderOperator.BuildLoader buildLoader = (driverContext, s) -> blockLoaderAndConverter(
                 driverContext,
                 s,
@@ -714,7 +765,8 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
     }
 
     private MinCompetitiveQuery.Factory planMinCompetitive(@Nullable LuceneMinCompetitiveTimestampTopN pilot) {
-        if (pilot == null) {
+        if (pilot == null
+            || SearchContextStats.fromShards(shardContexts.iterable()).hasDocValuesOrBKD(new FieldName(pilot.sortFieldName())) == false) {
             return null;
         }
         MinCompetitiveQuery.BuildMinCompetitiveQuery buildMinCompetitiveQuery = (ctx, page) -> {
@@ -723,7 +775,8 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 pilot.supplier(),
                 pilot.sortFieldName(),
                 pilot.sortFieldType(),
-                executionContext
+                executionContext,
+                pilot.includeBound()
             );
             Query q = minCompetitiveQueries.buildMinCompetitiveQuery(page);
             return q.rewrite(executionContext.searcher());
@@ -795,7 +848,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             queryFunction,
             context.queryPragmas().dataPartitioning(plannerSettings.defaultDataPartitioning()),
             LuceneOperator.SMALL_INDEX_BOUNDARY,
-            context.queryPragmas().taskConcurrency(),
+            context.queryPragmas().taskConcurrency(context.settings()),
             tagTypes,
             limit == null ? NO_LIMIT : (Integer) limit.fold(context.foldCtx()),
             directoryBytesRead,
@@ -845,6 +898,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         @Nullable
         private final UnmappedFields.Walk sourceWalk;
         private final LongAdder rowsEmitted;
+        /** Set when this context's queries select the child documents of nested objects: see {@link #childDocuments()}. */
+        @Nullable
+        private final ChildDocuments childDocuments;
 
         public DefaultShardContext(int index, Releasable releasable, SearchExecutionContext ctx, AliasFilter aliasFilter) {
             this(index, releasable, ctx, aliasFilter, new LongAdder());
@@ -866,9 +922,10 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             this.shardSearchStats = ctx.stats();
             this.sourceWalk = null;
             this.rowsEmitted = rowsEmitted;
+            this.childDocuments = null;
         }
 
-        private DefaultShardContext(DefaultShardContext context, UnmappedFields.Walk sourceWalk) {
+        private DefaultShardContext(DefaultShardContext context, UnmappedFields.Walk sourceWalk, @Nullable ChildDocuments childDocuments) {
             this.index = context.index;
             this.releasable = context.releasable;
             this.ctx = context.ctx;
@@ -877,16 +934,54 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             this.shardSearchStats = context.shardSearchStats;
             this.sourceWalk = sourceWalk;
             this.rowsEmitted = context.rowsEmitted;
+            this.childDocuments = childDocuments;
+        }
+
+        /** The query of a context that selects child documents, kept to those of the nested field at {@code path} when it is set. */
+        private record ChildDocuments(@Nullable String path) {
+            Query keep(Query query, IndexVersion indexVersion) {
+                if (path == null) {
+                    return query;
+                }
+                return new BooleanQuery.Builder().add(query, BooleanClause.Occur.MUST)
+                    .add(NestedPathFieldMapper.filter(indexVersion, path), BooleanClause.Occur.FILTER)
+                    .build();
+            }
         }
 
         /** This context, reading the fields it reads from {@code _source} through {@code sourceWalk} when it reads them. */
         DefaultShardContext withSourceWalk(@Nullable UnmappedFields.Walk sourceWalk) {
-            return sourceWalk == null ? this : new DefaultShardContext(this, sourceWalk);
+            return sourceWalk == null ? this : new DefaultShardContext(this, sourceWalk, childDocuments);
+        }
+
+        /**
+         * This context, with queries that select the child documents of nested objects. {@link #toQuery} keeps a query to the
+         * top-level documents and applies the alias filter, which both select parents; a query here does neither, so it can
+         * match the children of parents that were already selected.
+         */
+        public DefaultShardContext childDocuments() {
+            return childDocuments != null ? this : new DefaultShardContext(this, sourceWalk, new ChildDocuments(null));
+        }
+
+        /**
+         * As {@link #childDocuments()}, and a query only matches the child documents of the nested field at {@code path}: a
+         * document that is not one of them, such as a parent that indexes a field of the same name, does not match.
+         */
+        public DefaultShardContext childDocuments(String path) {
+            return new DefaultShardContext(this, sourceWalk, new ChildDocuments(path));
         }
 
         /** The context this shard resolves field names with. */
         public SearchExecutionContext executionContext() {
             return ctx;
+        }
+
+        /**
+         * Whether queries on this shard are restricted by an index alias filter. The filter is added when a query is built, so the
+         * segments of {@link #executionContext()} still hold the documents it hides.
+         */
+        public boolean hasAliasFilter() {
+            return aliasFilter != AliasFilter.EMPTY;
         }
 
         /** Whether this shard reads the field {@code name} from {@code _source}, as it maps no field and keeps no key of that name. */
@@ -895,8 +990,90 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         }
 
         /** Whether this shard reads the field {@code name} as the key of a {@code flattened} field, a {@code keyword}. */
-        boolean readsKey(String name) {
+        public boolean readsKey(String name) {
             return ctx instanceof EsqlSearchExecutionContext esql && esql.readsKey(name);
+        }
+
+        /**
+         * Loads the {@code _source} of a hidden child document of a nested field: the object it was indexed from, taken from the
+         * parent's {@code _source}. Child documents store no {@code _source}, so a child field without doc values reads it from
+         * here. Takes the whole parent source, as a filter could drop objects and shift the others.
+         */
+        public SourceLoader newNestedChildSourceLoader() {
+            return ctx.getMappingLookup().newNestedChildSourceLoader(ctx.getNestedDocuments());
+        }
+
+        /**
+         * Whether each document's {@code _source} was filtered by the mapping's {@code includes} or {@code excludes} as it was
+         * stored. Filtering drops the objects of a nested field that it empties, so the stored {@code _source} no longer tells
+         * which of a parent's objects each child document was indexed from.
+         */
+        public boolean storesFilteredSource() {
+            return ctx.getMappingLookup().storesFilteredSource();
+        }
+
+        /**
+         * Reads the child field {@code name} with {@code loader}, as the type this shard maps it as, and converts it with the
+         * conversion {@code unionTypes} holds for this shard, or gives nulls where it holds none.
+         */
+        public ValuesSourceReaderOperator.LoaderAndConverter convertedNestedChild(
+            UnionTypeEsField unionTypes,
+            String name,
+            BlockLoader loader
+        ) {
+            Expression conversion = conversionFor(unionTypes, this, name);
+            return conversion == null
+                ? ValuesSourceReaderOperator.LOAD_CONSTANT_NULLS
+                : ValuesSourceReaderOperator.loadAndConvert(loader, new TypeConverter((EsqlScalarFunction) conversion));
+        }
+
+        /**
+         * Reads the child field {@code name}, a key of a {@code flattened} field loaded as the keyword {@code keys}, as a top-level
+         * column reads a key: through the cast to {@code type}, or through the one {@code unionTypes} holds where indices map the
+         * name with different types, and as nulls where there is none.
+         */
+        public ValuesSourceReaderOperator.LoaderAndConverter convertedNestedKey(
+            @Nullable UnionTypeEsField unionTypes,
+            String name,
+            DataType type,
+            BlockLoader keys,
+            Configuration configuration
+        ) {
+            ReferenceAttribute keyword = new ReferenceAttribute(
+                org.elasticsearch.xpack.esql.core.tree.Source.EMPTY,
+                name,
+                DataType.KEYWORD
+            );
+            AbstractConvertFunction cast = unionTypes == null
+                ? EsqlDataTypeConverter.castFromKeyword(type, keyword, configuration)
+                : keywordConversion(unionTypes, keyword);
+            return cast == null
+                ? ValuesSourceReaderOperator.LOAD_CONSTANT_NULLS
+                : ValuesSourceReaderOperator.loadAndConvert(keys, new TypeConverter((EsqlScalarFunction) cast));
+        }
+
+        /** Loads a field under a nested object from the hidden child documents, or gives nulls where this shard has no such field. */
+        public BlockLoader nestedChildBlockLoader(
+            String name,
+            Warnings warnings,
+            ByteSizeValue blockLoaderSizeOrdinals,
+            ByteSizeValue blockLoaderSizeScript
+        ) {
+            MappedFieldType fieldType = fieldType(name);
+            if (fieldType == null) {
+                return ConstantNull.INSTANCE;
+            }
+            BlockLoader loader = fieldType.blockLoader(
+                new EsqlBlockLoaderContext(
+                    ctx,
+                    MappedFieldType.FieldExtractPreference.NONE,
+                    null,
+                    warnings,
+                    blockLoaderSizeOrdinals,
+                    blockLoaderSizeScript
+                )
+            );
+            return loader == null ? ConstantNull.INSTANCE : loader;
         }
 
         @Override
@@ -917,6 +1094,19 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         @Override
         public Optional<SortAndFormats> buildSort(List<SortBuilder<?>> sorts) throws IOException {
             return SortBuilder.buildSort(sorts, ctx, false);
+        }
+
+        @Override
+        public Optional<SortAndFormats> buildSort(List<SortBuilder<?>> sorts, boolean matchesAllDocs) throws IOException {
+            Optional<SortAndFormats> sort = buildSort(sorts);
+            if (matchesAllDocs && sort.isPresent()) {
+                LongValuesComparatorSource.maybeMarkAsMatchTail(
+                    ctx.getIndexSettings().getIndexSortConfig(),
+                    ctx.getMappingLookup(),
+                    sort.get().sort
+                );
+            }
+            return sort;
         }
 
         @Override
@@ -946,6 +1136,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         @Override
         public Query toQuery(QueryBuilder queryBuilder) {
             Query query = ctx.toQuery(queryBuilder).query();
+            if (childDocuments != null) {
+                return childDocuments.keep(query, ctx.indexVersionCreated());
+            }
             if (ctx.nestedLookup() != NestedLookup.EMPTY && NestedHelper.mightMatchNestedDocs(query, ctx)) {
                 // filter out nested documents
                 query = new BooleanQuery.Builder().add(query, BooleanClause.Occur.MUST)
@@ -959,6 +1152,21 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                     .build();
             }
             return query;
+        }
+
+        @Override
+        public Query toEvaluatorQuery(QueryBuilder queryBuilder) {
+            QueryBuilder rewritten;
+            try {
+                rewritten = Rewriteable.rewrite(queryBuilder, ctx, true);
+                // Reuse the inner hits rewrite, which is for documents already selected
+                rewritten = Rewriteable.rewrite(rewritten, new InnerHitsRewriteContext(ctx.getParserConfig(), ctx::nowInMillis), true);
+            } catch (QueryShardException | ParsingException | CircuitBreakingException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new QueryShardException(ctx, "failed to create query: {}", e, e.getMessage());
+            }
+            return toQuery(rewritten);
         }
 
         @Override

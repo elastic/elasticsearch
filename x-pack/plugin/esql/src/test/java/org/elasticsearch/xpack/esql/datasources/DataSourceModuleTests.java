@@ -9,16 +9,21 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.Build;
 import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.plugins.spi.SPIClassIterator;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.threadpool.TestThreadPool;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.encryption.spi.EncryptionService;
 import org.elasticsearch.xpack.esql.datasource.brotli.BrotliDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.bzip2.Bzip2DataSourcePlugin;
@@ -26,9 +31,15 @@ import org.elasticsearch.xpack.esql.datasource.gzip.GzipDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.lz4.Lz4DataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.snappy.SnappyDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.zstd.ZstdDataSourcePlugin;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalByteCache;
+import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
+import org.elasticsearch.xpack.esql.datasources.cache.StorageProviderCache;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourcePlugin;
+import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
+import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
@@ -38,6 +49,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReaderFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatSpec;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.NodeByteBudget;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RecordSplitter;
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
@@ -56,6 +68,7 @@ import java.io.ByteArrayInputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -65,7 +78,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
@@ -1321,6 +1339,128 @@ public class DataSourceModuleTests extends ESTestCase {
         public void close() {}
     }
 
+    /**
+     * The node's {@link ThreadContext} must flow from the {@link ThreadPool} given to the module through its
+     * {@link StorageProviderRegistry} to the providers it builds, so an async read completing on a thread with an empty
+     * context still completes under the issuing context. A module that passes {@code null} instead fails here.
+     */
+    public void testThreadPoolContextReachesAsyncReadCompletion() throws Exception {
+        String identityHeader = "X-Test-Identity";
+        ThreadPool threadPool = new TestThreadPool(getTestName());
+        ThreadContext threadContext = threadPool.getThreadContext();
+        ExecutorService sdkThread = Executors.newSingleThreadExecutor();
+        StoragePath path = StoragePath.of("custom://bucket/file.csv");
+        try {
+            // A real object cannot be used: the test must control the completing thread, which a storage SDK callback thread does by
+            // completing the read with an empty ThreadContext.
+            StorageObject leaf = new AbstractTestStorageObject() {
+                @Override
+                public InputStream newStream() {
+                    throw new UnsupportedOperationException();
+                }
+
+                @Override
+                public InputStream newStream(long position, long length) {
+                    throw new UnsupportedOperationException();
+                }
+
+                @Override
+                public long length() {
+                    return 4;
+                }
+
+                @Override
+                public Instant lastModified() {
+                    return Instant.now();
+                }
+
+                @Override
+                public boolean exists() {
+                    return true;
+                }
+
+                @Override
+                public StoragePath path() {
+                    return path;
+                }
+
+                @Override
+                public void readBytesAsync(
+                    long position,
+                    long length,
+                    DirectBufferFactory factory,
+                    Executor executor,
+                    ActionListener<DirectReadBuffer> listener
+                ) {
+                    sdkThread.execute(() -> {
+                        try (ThreadContext.StoredContext ignored = threadContext.newEmptyContext()) {
+                            listener.onResponse(new DirectReadBuffer(ByteBuffer.allocate(4), () -> {}));
+                        }
+                    });
+                }
+            };
+            DataSourcePlugin plugin = new DataSourcePlugin() {
+                @Override
+                public Set<String> supportedSchemes() {
+                    return Set.of("custom");
+                }
+
+                @Override
+                public Map<String, StorageProviderFactory> storageProviders(Settings settings) {
+                    return Map.of("custom", StorageProviderFactory.noConfigKeys(() -> new LeafStorageProvider(leaf)));
+                }
+            };
+            List<DataSourcePlugin> plugins = List.of(plugin);
+            try (
+                DataSourceModule module = new DataSourceModule(
+                    plugins,
+                    DataSourceCapabilities.build(plugins),
+                    Settings.EMPTY,
+                    blockFactory,
+                    EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                    new DataSourceCredentials(ENCRYPTION_SERVICE),
+                    () -> false,
+                    threadPool,
+                    null,
+                    null,
+                    null
+                )
+            ) {
+                StorageObject obj = module.storageProviderRegistry().provider(path).newObject(path, 4);
+                threadContext.putHeader(identityHeader, "issuing-user");
+                PlainActionFuture<String> observed = new PlainActionFuture<>();
+                obj.startReadBytesAsync(
+                    0,
+                    4,
+                    len -> new DirectReadBuffer(ByteBuffer.allocate(len), () -> {}),
+                    Runnable::run,
+                    ActionListener.wrap(buffer -> {
+                        buffer.close();
+                        observed.onResponse(threadContext.getHeader(identityHeader));
+                    }, observed::onFailure)
+                );
+                assertEquals("issuing-user", observed.get(10, TimeUnit.SECONDS));
+            }
+        } finally {
+            terminate(sdkThread);
+            terminate(threadPool);
+        }
+    }
+
+    /** Storage provider whose objects are all the given leaf; every other operation is unsupported. */
+    private static class LeafStorageProvider extends MockStorageProvider {
+        private final StorageObject leaf;
+
+        LeafStorageProvider(StorageObject leaf) {
+            this.leaf = leaf;
+        }
+
+        @Override
+        public StorageObject newObject(StoragePath path, long length) {
+            return leaf;
+        }
+    }
+
     // ==================== Classloader Isolation Tests ====================
 
     /**
@@ -1546,6 +1686,323 @@ public class DataSourceModuleTests extends ESTestCase {
             "Class identity test passed - DataSourcePlugin loaded from {} is consistent",
             testClassloader.getClass().getSimpleName()
         );
+    }
+
+    public void testProviderOwnedKeysRetainedInCacheKeyWhenCollidingWithFormatConfigKeys() throws Exception {
+        Set<String> providerOwnedKeys = Set.of("endpoint", "auth_profile", "mode");
+        List<Map<String, Object>> observedConfigs = new ArrayList<>();
+        AtomicInteger factoryCalls = new AtomicInteger();
+
+        DataSourcePlugin formatPlugin = new DataSourcePlugin() {
+            @Override
+            public Set<FormatSpec> formatSpecs() {
+                // Deliberately declare format config keys colliding with provider-owned keys ("mode", "auth_profile"),
+                // alongside a non-colliding format-only key ("format_only_opt").
+                return Set.of(new FormatSpec("collidingfmt", Set.of(".col"), Set.of("mode", "auth_profile", "format_only_opt"), null));
+            }
+
+            @Override
+            public Map<String, FormatReaderFactory> formatReaders(Settings settings) {
+                return Map.of("collidingfmt", (s, bf) -> new MockCsvFormatReader("collidingfmt", List.of(".col")));
+            }
+        };
+
+        DataSourcePlugin storagePlugin = new DataSourcePlugin() {
+            @Override
+            public Set<String> supportedSchemes() {
+                return Set.of("custom");
+            }
+
+            @Override
+            public Map<String, StorageProviderFactory> storageProviders(Settings settings) {
+                return Map.of("custom", StorageProviderFactory.of(MockStorageProvider::new, cfg -> {
+                    synchronized (observedConfigs) {
+                        observedConfigs.add(Map.copyOf(cfg));
+                    }
+                    factoryCalls.incrementAndGet();
+                    return Configured.fromKnownSubset(cfg, cfg, providerOwnedKeys);
+                }, cfg -> new MockStorageProvider(), providerOwnedKeys));
+            }
+        };
+
+        try (DataSourceModule module = createModule(List.of(formatPlugin, storagePlugin), Settings.EMPTY, blockFactory)) {
+            StorageProviderRegistry registry = module.storageProviderRegistry();
+            Map<String, Object> baseA = Map.of(
+                "endpoint",
+                "https://store.example",
+                "auth_profile",
+                "tenant-a",
+                "mode",
+                "path",
+                "format_only_opt",
+                "alpha"
+            );
+            Map<String, Object> sameProviderDiffFormat = Map.of(
+                "endpoint",
+                "https://store.example",
+                "auth_profile",
+                "tenant-a",
+                "mode",
+                "path",
+                "format_only_opt",
+                "beta"
+            );
+            Map<String, Object> diffCollidingAuth = Map.of(
+                "endpoint",
+                "https://store.example",
+                "auth_profile",
+                "tenant-b",
+                "mode",
+                "path",
+                "format_only_opt",
+                "alpha"
+            );
+            Map<String, Object> diffCollidingMode = Map.of(
+                "endpoint",
+                "https://store.example",
+                "auth_profile",
+                "tenant-a",
+                "mode",
+                "virtual_hosted",
+                "format_only_opt",
+                "alpha"
+            );
+
+            StorageProvider leaseA1 = registry.createProvider("custom", Settings.EMPTY, baseA);
+            StorageProvider leaseA2 = registry.createProvider("custom", Settings.EMPTY, sameProviderDiffFormat);
+            StorageProvider leaseB = registry.createProvider("custom", Settings.EMPTY, diffCollidingAuth);
+            StorageProvider leaseC = registry.createProvider("custom", Settings.EMPTY, diffCollidingMode);
+            try {
+                assertEquals("same provider-owned keys with different format-only key must share pooled provider", 3, factoryCalls.get());
+                for (Map<String, Object> seen : observedConfigs) {
+                    assertFalse("stripped format-only key must not be forwarded to provider factory", seen.containsKey("format_only_opt"));
+                }
+            } finally {
+                StorageProviderCache.closeLease(leaseA1);
+                StorageProviderCache.closeLease(leaseA2);
+                StorageProviderCache.closeLease(leaseB);
+                StorageProviderCache.closeLease(leaseC);
+            }
+        }
+    }
+
+    public void testUndeclaredProviderRetainsCollidingFormatConfigKeysInCacheKey() throws Exception {
+        List<Map<String, Object>> observedConfigs = new ArrayList<>();
+        AtomicInteger factoryCalls = new AtomicInteger();
+
+        DataSourcePlugin formatPlugin = new DataSourcePlugin() {
+            @Override
+            public Set<FormatSpec> formatSpecs() {
+                return Set.of(new FormatSpec("collidingfmt", Set.of(".col"), Set.of("mode", "auth_profile"), null));
+            }
+
+            @Override
+            public Map<String, FormatReaderFactory> formatReaders(Settings settings) {
+                return Map.of("collidingfmt", (s, bf) -> new MockCsvFormatReader("collidingfmt", List.of(".col")));
+            }
+        };
+
+        DataSourcePlugin undeclaredStoragePlugin = new DataSourcePlugin() {
+            @Override
+            public Set<String> supportedSchemes() {
+                return Set.of("undeclared");
+            }
+
+            @Override
+            public Map<String, StorageProviderFactory> storageProviders(Settings settings) {
+                return Map.of("undeclared", StorageProviderFactory.of(MockStorageProvider::new, cfg -> {
+                    synchronized (observedConfigs) {
+                        observedConfigs.add(Map.copyOf(cfg));
+                    }
+                    factoryCalls.incrementAndGet();
+                    return Configured.fromKnownSubset(cfg, cfg, cfg.keySet());
+                }, cfg -> new MockStorageProvider()));
+            }
+        };
+
+        try (DataSourceModule module = createModule(List.of(formatPlugin, undeclaredStoragePlugin), Settings.EMPTY, blockFactory)) {
+            StorageProviderRegistry registry = module.storageProviderRegistry();
+            StorageProvider leaseA1 = registry.createProvider(
+                "undeclared",
+                Settings.EMPTY,
+                Map.of("endpoint", "https://store.example", "auth_profile", "tenant-a", "mode", "path")
+            );
+            StorageProvider leaseA2 = registry.createProvider(
+                "undeclared",
+                Settings.EMPTY,
+                Map.of("endpoint", "https://store.example", "auth_profile", "tenant-a", "mode", "path")
+            );
+            StorageProvider leaseB = registry.createProvider(
+                "undeclared",
+                Settings.EMPTY,
+                Map.of("endpoint", "https://store.example", "auth_profile", "tenant-b", "mode", "path")
+            );
+            StorageProvider leaseC = registry.createProvider(
+                "undeclared",
+                Settings.EMPTY,
+                Map.of("endpoint", "https://store.example", "auth_profile", "tenant-a", "mode", "virtual_hosted")
+            );
+            try {
+                assertEquals("undeclared provider with colliding FormatSpec keys must isolate distinct values", 3, factoryCalls.get());
+                assertEquals(3, observedConfigs.size());
+                for (Map<String, Object> seen : observedConfigs) {
+                    assertTrue(seen.containsKey("auth_profile"));
+                    assertTrue(seen.containsKey("mode"));
+                }
+            } finally {
+                StorageProviderCache.closeLease(leaseA1);
+                StorageProviderCache.closeLease(leaseA2);
+                StorageProviderCache.closeLease(leaseB);
+                StorageProviderCache.closeLease(leaseC);
+            }
+        }
+    }
+
+    public void testExternalByteCacheIsForwardedToFormatReadersAndRejectsDuplicates() throws Exception {
+        ExternalByteCache ssdCache = new ExternalByteCache() {
+            @Override
+            public byte[] get(FooterByteCache.Key key) {
+                return null;
+            }
+
+            @Override
+            public void put(FooterByteCache.Key key, byte[] bytes) {}
+        };
+        AtomicReference<ExternalByteCache> captured = new AtomicReference<>();
+        DataSourcePlugin byteCachePlugin = new DataSourcePlugin() {
+            @Override
+            public ExternalByteCache externalByteCache(Settings settings) {
+                return ssdCache;
+            }
+        };
+        DataSourcePlugin formatPlugin = new DataSourcePlugin() {
+            @Override
+            public Set<FormatSpec> formatSpecs() {
+                return Set.of(FormatSpec.of("stubfmt", ".stubfmt"));
+            }
+
+            @Override
+            public Map<String, FormatReaderFactory> formatReaders(Settings settings) {
+                return Map.of("stubfmt", new FormatReaderFactory() {
+                    @Override
+                    public FormatReader create(Settings s, BlockFactory bf) {
+                        return stubFormatReader();
+                    }
+
+                    @Override
+                    public FormatReader create(Settings s, BlockFactory bf, NodeByteBudget budget, ExternalByteCache byteCache) {
+                        captured.set(byteCache);
+                        return stubFormatReader();
+                    }
+                });
+            }
+        };
+
+        try (
+            DataSourceModule module = new DataSourceModule(
+                List.of(byteCachePlugin, formatPlugin),
+                DataSourceCapabilities.build(List.of(byteCachePlugin, formatPlugin)),
+                Settings.EMPTY,
+                blockFactory,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                new DataSourceCredentials(ENCRYPTION_SERVICE),
+                () -> false
+            )
+        ) {
+            assertNotNull(module.formatReaderRegistry().byName("stubfmt"));
+            assertSame(ssdCache, captured.get());
+        }
+
+        class ClosingExternalByteCache implements ExternalByteCache, Closeable {
+            final AtomicBoolean closed = new AtomicBoolean();
+            private final boolean throwOnClose;
+
+            ClosingExternalByteCache(boolean throwOnClose) {
+                this.throwOnClose = throwOnClose;
+            }
+
+            @Override
+            public byte[] get(FooterByteCache.Key key) {
+                return null;
+            }
+
+            @Override
+            public void put(FooterByteCache.Key key, byte[] bytes) {}
+
+            @Override
+            public void close() throws IOException {
+                closed.set(true);
+                if (throwOnClose) {
+                    throw new IOException("close failure");
+                }
+            }
+        }
+
+        // Duplicate binding must close ALL acquired Closeable byte caches (suppressing close failures onto the ISE).
+        ClosingExternalByteCache firstStore = new ClosingExternalByteCache(true);
+        ClosingExternalByteCache duplicateStore = new ClosingExternalByteCache(false);
+        DataSourcePlugin firstPlugin = new DataSourcePlugin() {
+            @Override
+            public ExternalByteCache externalByteCache(Settings settings) {
+                return firstStore;
+            }
+        };
+        DataSourcePlugin secondPlugin = new DataSourcePlugin() {
+            @Override
+            public ExternalByteCache externalByteCache(Settings settings) {
+                return duplicateStore;
+            }
+        };
+        IllegalStateException dup = expectThrows(
+            IllegalStateException.class,
+            () -> new DataSourceModule(
+                List.of(firstPlugin, secondPlugin),
+                DataSourceCapabilities.build(List.of()),
+                Settings.EMPTY,
+                blockFactory,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                new DataSourceCredentials(ENCRYPTION_SERVICE),
+                () -> false
+            )
+        );
+        assertThat(dup.getMessage(), containsString("Multiple ExternalByteCache implementations registered"));
+        assertTrue("first acquired Closeable ExternalByteCache must be closed", firstStore.closed.get());
+        assertTrue("duplicate acquired Closeable ExternalByteCache must be closed", duplicateStore.closed.get());
+        assertEquals(1, dup.getSuppressed().length);
+        assertThat(dup.getSuppressed()[0].getMessage(), containsString("close failure"));
+
+        // Subsequent acquisition failure must also close already-acquired Closeable ExternalByteCache instances.
+        ClosingExternalByteCache acquiredBeforeFailure = new ClosingExternalByteCache(false);
+        DataSourcePlugin okPlugin = new DataSourcePlugin() {
+            @Override
+            public ExternalByteCache externalByteCache(Settings settings) {
+                return acquiredBeforeFailure;
+            }
+        };
+        DataSourcePlugin failingPlugin = new DataSourcePlugin() {
+            @Override
+            public ExternalByteCache externalByteCache(Settings settings) {
+                throw new IllegalStateException("byte cache init failed");
+            }
+        };
+        IllegalStateException initFailure = expectThrows(
+            IllegalStateException.class,
+            () -> new DataSourceModule(
+                List.of(okPlugin, failingPlugin),
+                DataSourceCapabilities.build(List.of()),
+                Settings.EMPTY,
+                blockFactory,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                new DataSourceCredentials(ENCRYPTION_SERVICE),
+                () -> false
+            )
+        );
+        assertThat(initFailure.getMessage(), containsString("byte cache init failed"));
+        assertTrue("already-acquired Closeable ExternalByteCache must be closed on failure", acquiredBeforeFailure.closed.get());
+    }
+
+    private static FormatReader stubFormatReader() {
+        return new MockCsvFormatReader("stubfmt", List.of(".stubfmt"));
     }
 
     private static byte[] buildNdjsonPayload(int rows) {

@@ -35,9 +35,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.shard.ShardId;
-import org.elasticsearch.index.store.CacheMissWaitMetrics;
 import org.elasticsearch.index.store.DirectoryMetrics;
-import org.elasticsearch.index.store.StoreMetrics;
 import org.elasticsearch.rest.action.search.SearchResponseMetrics;
 import org.elasticsearch.search.SearchContextMissingException;
 import org.elasticsearch.search.SearchPhaseResult;
@@ -48,6 +46,7 @@ import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.SearchContext;
 import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.internal.ShardSearchRequest;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.snapshots.ShardRestoringException;
 import org.elasticsearch.transport.Transport;
 
@@ -107,6 +106,7 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
     protected final Map<String, AliasFilter> aliasFilter;
     protected final Map<String, Float> concreteIndexBoosts;
     private final SetOnce<AtomicArray<ShardSearchFailure>> shardFailures = new SetOnce<>();
+    protected final List<SearchPhaseFailure> phaseFailures = Collections.synchronizedList(new ArrayList<>());
     private final AtomicBoolean hasShardResponse = new AtomicBoolean(false);
     private final AtomicInteger successfulOps;
     protected final SearchTimeProvider timeProvider;
@@ -183,6 +183,8 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
         this.executor = executor;
         this.request = request;
         this.task = task;
+        task.setDirectoryMetricsSoFar(mergedDirectoryMetrics::get);
+        task.setFailedShardLoad(this::addFailedShardLoad);
         this.listener = ActionListener.runBefore(listener, () -> doneFuture.onResponse(null));
         this.nodeIdToConnection = nodeIdToConnection;
         this.concreteIndexBoosts = concreteIndexBoosts;
@@ -470,6 +472,14 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
         }
     }
 
+    /**
+     * Records a coordinator-side failure that is not bound to a shard and did not stop results from being returned.
+     * It is reported in the {@code phase_failures} section of the search response.
+     */
+    void addPhaseFailure(String phase, Exception cause) {
+        phaseFailures.add(new SearchPhaseFailure(phase, cause));
+    }
+
     protected List<ShardSearchFailure> buildShardFailures() {
         AtomicArray<ShardSearchFailure> shardFailures = this.shardFailures.get();
         return shardFailures == null ? List.of() : List.copyOf(shardFailures.asList());
@@ -484,7 +494,7 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
         onShardFailure(shardIndex, shard, e);
         final SearchShardTarget nextShard = shardIt.nextOrNull();
         final boolean lastShard = nextShard == null;
-        final boolean retriable = TransportActions.isRetriableShardLevelException(e);
+        final boolean retriable = TransportActions.isRetriableShardLevelException(e, shardIt.getSearchContextId());
         logger.debug(() -> format("%s: Failed to execute [%s] lastShard [%s] retriable [%s]", shard, request, lastShard, retriable), e);
         if (lastShard == false && retriable) {
             logger.debug("Retrying shard [{}] with target [{}]", shard.getShardId(), nextShard);
@@ -642,6 +652,12 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
         DirectoryMetrics.accumulate(mergedDirectoryMetrics, metrics);
     }
 
+    private void addFailedShardLoad(SearchLoadMetrics load) {
+        DirectoryMetrics.Builder builder = new DirectoryMetrics.Builder();
+        builder.add(SearchLoadMetrics.NAME, load);
+        accumulateDirectoryMetrics(builder.build());
+    }
+
     // package private for testing
     DirectoryMetrics getMergedDirectoryMetrics() {
         return mergedDirectoryMetrics.get();
@@ -713,6 +729,7 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
             skippedCount,
             buildTookInMillis(),
             failures,
+            phaseFailures,
             clusters,
             searchContextId,
             request.source(),
@@ -720,7 +737,6 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
         );
         DirectoryMetrics directoryMetrics = mergedDirectoryMetrics.get();
         searchResponse.setDirectoryMetrics(directoryMetrics);
-        recordStoreMetrics(directoryMetrics);
         return searchResponse;
     }
 
@@ -745,28 +761,28 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
                     : null,
                 buildSearchContextId(failures)
             );
-            if (request.bufferSubSearchResponseForMultiSearch() && results instanceof QueryPhaseResultConsumer queryPhaseResultConsumer) {
-                long handoffBytes = queryPhaseResultConsumer.transferAggregationBreakerBytesForMultiSearch();
-                if (handoffBytes > 0) {
-                    searchResponse.setQueryPhaseAggregationBreakerBytes(handoffBytes);
+            // noinspection resource - owned and closed by this action
+            if (queryPhaseResults() instanceof QueryPhaseResultConsumer queryPhaseResultConsumer) {
+                if (request.bufferSubSearchResponseForMultiSearch()) {
+                    long handoffBytes = queryPhaseResultConsumer.transferAggregationBreakerBytesForMultiSearch();
+                    if (handoffBytes > 0) {
+                        searchResponse.setQueryPhaseAggregationBreakerBytes(handoffBytes);
+                    }
+                } else {
+                    // The response holds the aggregations, so it holds their charge.
+                    queryPhaseResultConsumer.transferAggregationChargeTo(searchResponse);
                 }
             }
             ActionListener.respondAndRelease(listener, searchResponse);
         }
     }
 
-    void recordStoreMetrics(DirectoryMetrics directoryMetrics) {
-        if (directoryMetrics.isEmpty()) {
-            return;
-        }
-        var storeMetrics = directoryMetrics.metrics(StoreMetrics.NAME);
-        if (storeMetrics != null) {
-            searchResponseMetrics.recordStoreBytesRead(storeMetrics.cast(StoreMetrics.class).getBytesRead(), searchRequestAttributes);
-        }
-        if (directoryMetrics.metrics(DirectoryMetrics.BLOB_STORE_CACHE_METRICS_NAME) instanceof CacheMissWaitMetrics cacheMissWait
-            && cacheMissWait.getWaits() > 0) {
-            searchResponseMetrics.recordCacheMissWait(cacheMissWait.getWaitTime(), searchRequestAttributes);
-        }
+    /**
+     * The results of the query phase, which hold the reduced aggregations and their charge. These are the results of the first phase
+     * unless a subclass runs the query phase after another one, like the DFS search.
+     */
+    SearchPhaseResults<?> queryPhaseResults() {
+        return results;
     }
 
     protected BytesReference buildSearchContextId(List<ShardSearchFailure> failures) {
@@ -923,7 +939,7 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
     /**
      * Releases the search context of a shard result once the search has failed.
      */
-    private void releaseSearchContext(SearchPhaseResult entry, @Nullable Exception failure) {
+    void releaseSearchContext(SearchPhaseResult entry, @Nullable Exception failure) {
         // Do not release search contexts that are part of the point in time
         if (entry.getContextId() != null && isPartOfPointInTime(entry.getContextId()) == false) {
             try {
@@ -985,10 +1001,12 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
     }
 
     /**
-     * Returns search request attributes used to record attributes for search phase timings in an immutable map.
+     * Returns search request attributes used to record attributes for search phase timings in an immutable map, or {@code null} if
+     * they are not recorded.
      */
+    @Nullable
     public Map<String, Object> getSearchRequestAttributes() {
-        return Collections.unmodifiableMap(searchRequestAttributes);
+        return searchRequestAttributes == null ? null : Collections.unmodifiableMap(searchRequestAttributes);
     }
 
     public final void execute(Runnable command) {

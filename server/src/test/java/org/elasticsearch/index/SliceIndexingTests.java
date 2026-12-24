@@ -36,13 +36,9 @@ public class SliceIndexingTests extends ESTestCase {
         SliceIndexing.validateUserSliceValue("SOME_SLICE");
     }
 
-    public void testValidateUserSliceValueRejectsReservedValue() {
-        IllegalArgumentException ex = expectThrows(
-            IllegalArgumentException.class,
-            () -> SliceIndexing.validateUserSliceValue(SliceIndexing.SLICE_ALL)
-        );
-        assertThat(ex.getMessage(), containsString("invalid [_slice] value"));
-        assertThat(ex.getMessage(), containsString("reserved"));
+    public void testValidateUserSliceValueRejectsLeadingUnderscore() {
+        IllegalArgumentException ex = expectThrows(IllegalArgumentException.class, () -> SliceIndexing.validateUserSliceValue("_all"));
+        assertThat(ex.getMessage(), containsString("invalid [_slice] value [_all]"));
     }
 
     public void testValidateUserSliceValueRejectsIllegalCharacters() {
@@ -71,7 +67,6 @@ public class SliceIndexingTests extends ESTestCase {
     }
 
     public void testParseRoutingOrSliceReturnsSliceWhenPresent() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withParams(Map.of("_slice", "s1")).build();
         SliceIndexing.ParsedRouting parsed = SliceIndexing.parseRoutingOrSliceWithProvenance(request);
         assertThat(parsed.routing(), equalTo("s1"));
@@ -79,7 +74,6 @@ public class SliceIndexingTests extends ESTestCase {
     }
 
     public void testParseRoutingOrSliceRejectsWhenBothPresent() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withParams(Map.of("routing", "r1", "_slice", "s1")).build();
         IllegalArgumentException ex = expectThrows(
             IllegalArgumentException.class,
@@ -88,18 +82,7 @@ public class SliceIndexingTests extends ESTestCase {
         assertThat(ex.getMessage(), containsString("[routing] is not allowed together with [_slice]"));
     }
 
-    public void testParseRoutingOrSliceRejectsSliceWhenFeatureDisabled() {
-        assumeFalse("slice indexing feature flag must be disabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-        RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withParams(Map.of("_slice", "s1")).build();
-        IllegalArgumentException ex = expectThrows(
-            IllegalArgumentException.class,
-            () -> SliceIndexing.parseRoutingOrSliceWithProvenance(request)
-        );
-        assertThat(ex.getMessage(), containsString("request does not support [_slice]"));
-    }
-
     public void testParseRoutingOrSliceFromPathSlice() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withPath("/my-index/tenant-a/_doc/1")
             .withParams(Map.of("index", "my-index", "id", "1", "_slice", "tenant-a"))
             .build();
@@ -112,17 +95,10 @@ public class SliceIndexingTests extends ESTestCase {
         assertNull(SliceIndexing.toSearchSlice("r1", false));
         assertNull(SliceIndexing.toSearchSlice(null, false));
         assertThat(SliceIndexing.toSearchSlice("s1", true), equalTo("s1"));
-        assertThat(SliceIndexing.toSearchSlice(null, true), equalTo(SliceIndexing.SLICE_ALL));
-    }
-
-    public void testSliceToRouting() {
-        assertThat(SliceIndexing.sliceToRouting("s1"), equalTo("s1"));
-        assertThat(SliceIndexing.sliceToRouting("s1,s2"), equalTo("s1,s2"));
-        assertNull(SliceIndexing.sliceToRouting(SliceIndexing.SLICE_ALL));
+        assertNull(SliceIndexing.toSearchSlice(null, true));
     }
 
     public void testParseSearchRoutingFromPathSlice() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withPath("/my-index/tenant-a/_search")
             .withParams(Map.of("index", "my-index", "_slice", "tenant-a"))
             .build();
@@ -132,7 +108,6 @@ public class SliceIndexingTests extends ESTestCase {
     }
 
     public void testParseSearchRoutingFromMultiSlicePath() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withPath("/my-index/tenant-a,tenant-b/_search")
             .withParams(Map.of("index", "my-index", "_slice", "tenant-a,tenant-b"))
             .build();
@@ -141,18 +116,24 @@ public class SliceIndexingTests extends ESTestCase {
         assertThat(parsed.fromSlice(), equalTo(true));
     }
 
-    public void testParseSearchRoutingFromPathSliceAll() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-        RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withPath("/my-index/_all/_search")
-            .withParams(Map.of("index", "my-index", "_slice", SliceIndexing.SLICE_ALL))
-            .build();
-        SliceIndexing.ParsedRouting parsed = SliceIndexing.parseSearchRoutingOrSliceWithProvenance(request, true);
-        assertNull(parsed.routing());
-        assertThat(parsed.fromSlice(), equalTo(true));
+    /**
+     * The path slice of a search, count or by-query request must be validated, or an invalid slice would reach the shards, where a
+     * slice that is not one is no restriction at all.
+     */
+    public void testParseSearchRoutingRejectsInvalidPathSlice() {
+        for (String slice : new String[] { "_all", "_reserved", "tenant a", "tenant-a,_all" }) {
+            RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withPath("/my-index/" + slice + "/_search")
+                .withParams(Map.of("index", "my-index", "_slice", slice))
+                .build();
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> SliceIndexing.parseSearchRoutingOrSliceWithProvenance(request, true)
+            );
+            assertThat(e.getMessage(), containsString("invalid [_slice] value ["));
+        }
     }
 
     public void testParseSearchRoutingFromPathSliceWithMultiIndex() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withPath("/index-a,index-b/tenant-a/_search")
             .withParams(Map.of("index", "index-a,index-b", "_slice", "tenant-a"))
             .build();
@@ -162,7 +143,6 @@ public class SliceIndexingTests extends ESTestCase {
     }
 
     public void testParseSearchRoutingRejectsPathSliceWithRouting() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withPath("/my-index/tenant-a/_search")
             .withParams(Map.of("index", "my-index", "_slice", "tenant-a", "routing", "r1"))
             .build();
@@ -174,7 +154,6 @@ public class SliceIndexingTests extends ESTestCase {
     }
 
     public void testParseSearchRoutingFromSliceParam() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withPath("/my-index/_search")
             .withParams(Map.of("index", "my-index", "_slice", "tenant-a"))
             .build();

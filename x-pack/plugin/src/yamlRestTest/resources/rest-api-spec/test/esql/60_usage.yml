@@ -69,7 +69,8 @@ setup:
             - dedup_command
             - highlight_v6
             - dense_vector_command
-            - fillnull
+            - decision_command
+            - join_on_subquery
       reason: "Test that should only be executed on snapshot versions"
 
   - do: { xpack.usage: { } }
@@ -112,8 +113,10 @@ setup:
   - set: { esql.features.mmr: mmr_counter }
   - set: { esql.features.dedup: dedup_counter }
   - set: { esql.features.fillnull: fillnull_counter }
+  - set: { esql.features.join_subquery: join_subquery_counter }
   - set: { esql.features.highlight: highlight_counter }
   - set: { esql.features.dense_vector: dense_vector_counter }
+  - set: { esql.features.decision: decision_counter }
   - set: { esql.queries.rest.total: rest_total_counter }
   - set: { esql.queries.rest.failed: rest_failed_counter }
   - set: { esql.queries.kibana.total: kibana_total_counter }
@@ -166,8 +169,10 @@ setup:
   - match: { esql.features.mmr: $mmr_counter }
   - match: { esql.features.dedup: $dedup_counter }
   - match: { esql.features.fillnull: $fillnull_counter }
+  - match: { esql.features.join_subquery: $join_subquery_counter }
   - match: { esql.features.highlight: $highlight_counter }
   - match: { esql.features.dense_vector: $dense_vector_counter }
+  - match: { esql.features.decision: $decision_counter }
   - gt: { esql.queries.rest.total: $rest_total_counter }
   - match: { esql.queries.rest.failed: $rest_failed_counter }
   - match: { esql.queries.kibana.total: $kibana_total_counter }
@@ -226,8 +231,10 @@ setup:
   - match: { esql.features.mmr: $mmr_counter }
   - match: { esql.features.dedup: $dedup_counter }
   - match: { esql.features.fillnull: $fillnull_counter }
+  - match: { esql.features.join_subquery: $join_subquery_counter }
   - match: { esql.features.highlight: $highlight_counter }
   - match: { esql.features.dense_vector: $dense_vector_counter }
+  - match: { esql.features.decision: $decision_counter }
   - gt: { esql.queries.rest.total: $rest_total_counter }
   - match: { esql.queries.rest.failed: $rest_failed_counter }
   - match: { esql.queries.kibana.total: $kibana_total_counter }
@@ -282,6 +289,19 @@ setup:
   - do: { xpack.usage: { } }
   - gt: { esql.features.fillnull: $fillnull_counter }
 
+  - set: { esql.features.join_subquery: join_subquery_counter }
+
+  - do:
+      esql.query:
+        body:
+          query: 'from test
+            | keep data
+            | left outer join (from test | stats n = count(*) by data) on data
+            | limit 100'
+
+  - do: { xpack.usage: { } }
+  - gt: { esql.features.join_subquery: $join_subquery_counter }
+
 ---
 "Basic ESQL usage output (telemetry) non-snapshot version":
   - requires:
@@ -290,7 +310,7 @@ setup:
         - method: POST
           path: /_query
           parameters: [ ]
-          capabilities: [ non_snapshot_test_for_telemetry_v2, fn_contains, promql_command_v0, esql_limit_by, time_series_translation_in_analyzer, dedup_command ]
+          capabilities: [ non_snapshot_test_for_telemetry_v2, fn_contains, promql_command_v0, esql_limit_by, time_series_translation_in_analyzer, dedup_command, fillnull ]
       reason: "Test that should only be executed on release versions"
 
   - do: { xpack.usage: { } }
@@ -334,6 +354,7 @@ setup:
   - set: { esql.features.fillnull: fillnull_counter }
   - set: { esql.features.highlight: highlight_counter }
   - set: { esql.features.dense_vector: dense_vector_counter }
+  - set: { esql.features.decision: decision_counter }
   - set: { esql.queries.rest.total: rest_total_counter }
   - set: { esql.queries.rest.failed: rest_failed_counter }
   - set: { esql.queries.kibana.total: kibana_total_counter }
@@ -388,6 +409,7 @@ setup:
   - match: { esql.features.fillnull: $fillnull_counter }
   - match: { esql.features.highlight: $highlight_counter }
   - match: { esql.features.dense_vector: $dense_vector_counter }
+  - match: { esql.features.decision: $decision_counter }
   - gt: { esql.queries.rest.total: $rest_total_counter }
   - match: { esql.queries.rest.failed: $rest_failed_counter }
   - match: { esql.queries.kibana.total: $kibana_total_counter }
@@ -446,6 +468,7 @@ setup:
   - match: { esql.features.fillnull: $fillnull_counter }
   - match: { esql.features.highlight: $highlight_counter }
   - match: { esql.features.dense_vector: $dense_vector_counter }
+  - match: { esql.features.decision: $decision_counter }
   - gt: { esql.queries.rest.total: $rest_total_counter }
   - match: { esql.queries.rest.failed: $rest_failed_counter }
   - match: { esql.queries.kibana.total: $kibana_total_counter }
@@ -488,6 +511,87 @@ setup:
 
   - do: { xpack.usage: { } }
   - gt: { esql.features.dedup: $dedup_counter }
+
+  - set: { esql.features.fillnull: fillnull_counter }
+
+  - do:
+      esql.query:
+        body:
+          query: 'from test
+            | keep message
+            | fillnull "n/a" ON *
+            | limit 100'
+
+  - do: { xpack.usage: { } }
+  - gt: { esql.features.fillnull: $fillnull_counter }
+
+---
+"FILLNULL usage detail":
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ usage_contains_fillnull_detail ]
+      reason: "FILLNULL target/value/rejected breakdown is reported under esql.fillnull.* in /_xpack/usage"
+
+  - do: { xpack.usage: { } }
+  - set: { esql.fillnull.target.all_columns: fillnull_all_columns_counter }
+  - set: { esql.fillnull.target.pattern: fillnull_pattern_counter }
+  - set: { esql.fillnull.target.names: fillnull_names_counter }
+  - set: { esql.fillnull.value.default: fillnull_default_counter }
+  - set: { esql.fillnull.value.null: fillnull_null_counter }
+  - set: { esql.fillnull.value.literal: fillnull_literal_counter }
+  - set: { esql.fillnull.rejected: fillnull_rejected_counter }
+
+  # ON * with DEFAULT (type-appropriate, so no incompatible-value warning): target.all_columns + value.default
+  - do:
+      esql.query:
+        body:
+          query: 'from test | fillnull DEFAULT ON * | limit 100'
+
+  # A named keyword column with a string literal: target.names + value.literal
+  - do:
+      esql.query:
+        body:
+          query: 'from test | fillnull "n/a" ON message | limit 100'
+
+  # A pattern target with an explicit NULL (leaves nulls unchanged, so no incompatible-value warning): target.pattern + value.null
+  - do:
+      esql.query:
+        body:
+          query: 'from test | fillnull null ON co* | limit 100'
+
+  - do: { xpack.usage: { } }
+  - gt: { esql.fillnull.target.all_columns: $fillnull_all_columns_counter }
+  - gt: { esql.fillnull.target.pattern: $fillnull_pattern_counter }
+  - gt: { esql.fillnull.target.names: $fillnull_names_counter }
+  - gt: { esql.fillnull.value.default: $fillnull_default_counter }
+  - gt: { esql.fillnull.value.null: $fillnull_null_counter }
+  - gt: { esql.fillnull.value.literal: $fillnull_literal_counter }
+
+  # A query the esql.query.max_fillnull_fields cap turns away is counted under fillnull.rejected. The lowered cap is
+  # restored immediately after the rejected query, before the assertion below, so a failing assertion can never leak it
+  # into later tests.
+  - do:
+      cluster.put_settings:
+        body:
+          persistent:
+            esql.query.max_fillnull_fields: 1
+  - do:
+      catch: /FILLNULL would fill .* exceeding/
+      esql.query:
+        body:
+          query: 'from test | fillnull DEFAULT ON *'
+  - do:
+      cluster.put_settings:
+        body:
+          persistent:
+            esql.query.max_fillnull_fields: null
+
+  - do: { xpack.usage: { } }
+  - gt: { esql.fillnull.rejected: $fillnull_rejected_counter }
 
 ---
 took:
@@ -593,15 +697,29 @@ took:
   # count histogram buckets (files scanned)
   - exists: esql.datasources.discovery.files_scanned.lt_1
   - exists: esql.datasources.discovery.files_scanned.gt_100M
-  # bytes histogram buckets (bytes scanned — uses the same count ladder as files_scanned)
-  - exists: esql.datasources.discovery.bytes_scanned.lt_1
-  - exists: esql.datasources.discovery.bytes_scanned.gt_100M
   # splits scanned histogram
   - exists: esql.datasources.parse.splits_scanned.lt_1
   # cluster-state inventory counters — no datasource registered in this test, so counts are 0
   # and by_type keys are absent (they only appear when at least one datasource is registered).
   - match: { esql.datasources.config.datasources.count: 0 }
   - match: { esql.datasources.config.datasets.count: 0 }
+
+---
+"Datasource discovery bytes listed telemetry":
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ usage_contains_datasources_discovery_bytes_listed ]
+      reason: "Listed bytes are reported as discovery.bytes_listed, no longer as discovery.bytes_scanned"
+
+  - do: { xpack.usage: { } }
+  # size of the files found by listing, not bytes read — uses the same count ladder as files_scanned
+  - exists: esql.datasources.discovery.bytes_listed.lt_1
+  - exists: esql.datasources.discovery.bytes_listed.gt_100M
+  - is_false: esql.datasources.discovery.bytes_scanned
 
 ---
 "Datasource query CPU telemetry":
@@ -621,6 +739,31 @@ took:
   - exists: esql.datasources.queries.cpu_nanos.planning
   - exists: esql.datasources.queries.cpu_nanos.split_discovery
   - exists: esql.datasources.queries.cpu_nanos.total
+
+---
+"Datasource query CPU telemetry of unsuccessful queries":
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ usage_contains_datasources_query_cpu_by_outcome ]
+      reason: "Datasource per-component CPU counters of failed and cancelled queries present in /_xpack/usage"
+
+  - do: { xpack.usage: { } }
+  # per-component CPU counters (ns) of the queries that failed or were cancelled, apart from the ones of the queries that
+  # succeeded; always emitted, values are 0 if no such query ran
+  - exists: esql.datasources.queries.cpu_nanos.by_outcome.failure.execution
+  - exists: esql.datasources.queries.cpu_nanos.by_outcome.failure.read
+  - exists: esql.datasources.queries.cpu_nanos.by_outcome.failure.planning
+  - exists: esql.datasources.queries.cpu_nanos.by_outcome.failure.split_discovery
+  - exists: esql.datasources.queries.cpu_nanos.by_outcome.failure.total
+  - exists: esql.datasources.queries.cpu_nanos.by_outcome.cancelled.execution
+  - exists: esql.datasources.queries.cpu_nanos.by_outcome.cancelled.read
+  - exists: esql.datasources.queries.cpu_nanos.by_outcome.cancelled.planning
+  - exists: esql.datasources.queries.cpu_nanos.by_outcome.cancelled.split_discovery
+  - exists: esql.datasources.queries.cpu_nanos.by_outcome.cancelled.total
 
 ---
 "Datasource failure reason telemetry":
@@ -815,94 +958,93 @@ took:
   - exists: esql.datasources.config.datasets.changes.by_op.rejected
 
 ---
-"Queries by client":
+"Datasource config.changes open/close telemetry":
   - requires:
-      test_runner_features: [ capabilities, headers ]
+      test_runner_features: [ capabilities ]
       capabilities:
         - method: POST
           path: /_query
           parameters: [ ]
-          capabilities: [ usage_queries_by_client ]
-      reason: "Queries are split by client from the X-elastic-product-origin header"
+          capabilities: [ usage_contains_datasource_open_close ]
+      reason: "Datasource config.changes opened/closed phone-home keys and the closed failure category present in /_xpack/usage"
 
   - do: { xpack.usage: { } }
-  - length: { esql.queries: 9 }
+  - exists: esql.datasources.config.datasources.changes.by_op.opened
+  - exists: esql.datasources.config.datasources.changes.by_op.closed
+  - exists: esql.datasources.config.datasets.changes.by_op.opened
+  - exists: esql.datasources.config.datasets.changes.by_op.closed
+  - exists: esql.datasources.queries.failures.by_error_type.closed
+
+---
+"Queries by source command":
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ usage_source_commands ]
+      reason: "source_commands splits queries.rest by what the query reads"
+
+  - do: { xpack.usage: { } }
+  - length: { esql.queries: 3 }
   - set: { esql.queries.rest.total: rest_total }
-  - set: { esql.queries.rest.failed: rest_failed }
-  - set: { esql.queries.kibana.total: kibana_total }
-  - set: { esql.queries.kibana.failed: kibana_failed }
-  - set: { esql.queries.fleet.total: fleet_total }
-  - set: { esql.queries.other.total: other_total }
-  - set: { esql.queries.other.failed: other_failed }
-  - set: { esql.queries._all.total: all_total }
+  - set: { esql.source_commands.from.total: from_total }
+  - set: { esql.source_commands.from.failed: from_failed }
+  - set: { esql.source_commands.ts.total: ts_total }
+  - set: { esql.source_commands.ts.failed: ts_failed }
+  - set: { esql.source_commands.promql.total: promql_total }
+  - set: { esql.source_commands.promql.failed: promql_failed }
+  - set: { esql.source_commands.external.total: external_total }
+  - set: { esql.source_commands.external.failed: external_failed }
+  - set: { esql.source_commands.mixed.total: mixed_total }
+  - set: { esql.source_commands.mixed.failed: mixed_failed }
+  - set: { esql.source_commands.other.total: other_total }
+  - set: { esql.source_commands.other.failed: other_failed }
+  - set: { esql.source_commands.unknown.total: unknown_total }
+  - set: { esql.source_commands.unknown.failed: unknown_failed }
 
   - do:
       esql.query:
         body:
-          query: 'ROW a = 1 | LIMIT 1'
-
-  - do: { xpack.usage: { } }
-  - gt: { esql.queries.rest.total: $rest_total }
-  - match: { esql.queries.kibana.total: $kibana_total }
-  - match: { esql.queries.fleet.total: $fleet_total }
-  - match: { esql.queries.other.total: $other_total }
-  - gt: { esql.queries._all.total: $all_total }
-  - set: { esql.queries.rest.total: rest_total }
-  - set: { esql.queries._all.total: all_total }
-
-  - do:
-      headers:
-        X-elastic-product-origin: kibana
-      esql.query:
-        body:
-          query: 'ROW a = 1 | LIMIT 1'
-
-  - do: { xpack.usage: { } }
-  - match: { esql.queries.rest.total: $rest_total }
-  - gt: { esql.queries.kibana.total: $kibana_total }
-  - match: { esql.queries.fleet.total: $fleet_total }
-  - match: { esql.queries.other.total: $other_total }
-  - gt: { esql.queries._all.total: $all_total }
-  - set: { esql.queries.kibana.total: kibana_total }
-  - set: { esql.queries._all.total: all_total }
-
-  - do:
-      headers:
-        X-elastic-product-origin: fleet
-      esql.query:
-        body:
-          query: 'ROW a = 1 | LIMIT 1'
-
-  - do: { xpack.usage: { } }
-  - match: { esql.queries.rest.total: $rest_total }
-  - match: { esql.queries.kibana.total: $kibana_total }
-  - gt: { esql.queries.fleet.total: $fleet_total }
-  - match: { esql.queries.other.total: $other_total }
-  - gt: { esql.queries._all.total: $all_total }
-  - set: { esql.queries._all.total: all_total }
-
-  - do:
-      headers:
-        X-elastic-product-origin: my-app
-      esql.query:
-        body:
-          query: 'ROW a = 1 | LIMIT 1'
-
-  - do: { xpack.usage: { } }
-  - match: { esql.queries.rest.total: $rest_total }
-  - match: { esql.queries.kibana.total: $kibana_total }
-  - gt: { esql.queries.other.total: $other_total }
-  - gt: { esql.queries._all.total: $all_total }
+          query: 'FROM test | LIMIT 1'
 
   - do:
       catch: bad_request
-      headers:
-        X-elastic-product-origin: kibana
       esql.query:
         body:
-          query: 'FROM test | STATS m = MAX(missing_field)'
+          query: 'FROM test | STATS m = MAX(does_not_exist)'
+
+  - do:
+      esql.query:
+        body:
+          query: 'TS test-ts | LIMIT 1'
+
+  - do:
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'ROW a = | LIMIT 1'
 
   - do: { xpack.usage: { } }
-  - gt: { esql.queries.kibana.failed: $kibana_failed }
-  - match: { esql.queries.rest.failed: $rest_failed }
-  - match: { esql.queries.other.failed: $other_failed }
+  - length: { esql.queries: 3 }
+  - gt: { esql.queries.rest.total: $rest_total }
+  - gt: { esql.source_commands.from.total: $from_total }
+  - gt: { esql.source_commands.from.failed: $from_failed }
+  - gt: { esql.source_commands.ts.total: $ts_total }
+  - match: { esql.source_commands.ts.failed: $ts_failed }
+  - match: { esql.source_commands.promql.total: $promql_total }
+  - match: { esql.source_commands.promql.failed: $promql_failed }
+  - match: { esql.source_commands.external.total: $external_total }
+  - match: { esql.source_commands.external.failed: $external_failed }
+  - match: { esql.source_commands.mixed.total: $mixed_total }
+  - match: { esql.source_commands.mixed.failed: $mixed_failed }
+  - gt: { esql.source_commands.other.total: $other_total }
+  - match: { esql.source_commands.other.failed: $other_failed }
+  - gt: { esql.source_commands.unknown.total: $unknown_total }
+  - gt: { esql.source_commands.unknown.failed: $unknown_failed }

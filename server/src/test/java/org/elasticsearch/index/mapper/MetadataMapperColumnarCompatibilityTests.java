@@ -23,11 +23,13 @@ import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.engine.IndexOperationBatch;
 import org.elasticsearch.sourcebatch.MappedColumns;
+import org.elasticsearch.sourcebatch.SourceRowCursor;
 import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
+import java.util.Set;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -232,7 +234,7 @@ public class MetadataMapperColumnarCompatibilityTests extends AbstractColumnarMa
             mapperService.mappingLookup()
                 .getMapping()
                 .getMetadataMapperByName(SourceFieldMapper.NAME)
-                .supportsColumnarParse(mapperService.getIndexSettings())
+                .supportsColumnarParse(mapperService.getIndexSettings(), Set.of())
         );
     }
 
@@ -349,9 +351,10 @@ public class MetadataMapperColumnarCompatibilityTests extends AbstractColumnarMa
                         .numericValue()
                         .longValue();
                 }
+                final SourceRowCursor sourceRows = escfBatch.rowCursor();
                 for (int d = 0; d < items.length; d++) {
                     final String description = "doc " + d + " " + sources[d].utf8ToString();
-                    final long expected = withRequestSource[d] ? sources[d].length() : escfBatch.row(d).sizeInBytes();
+                    final long expected = withRequestSource[d] ? sources[d].length() : sourceRows.advanceTo(d).sizeInBytes();
                     assertThat(description, sizes[d], equalTo(expected));
                     assertThat(description, sizes[d], greaterThan(0L));
                 }

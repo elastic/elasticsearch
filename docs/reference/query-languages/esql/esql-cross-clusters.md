@@ -417,7 +417,7 @@ FROM my-index-000001,cluster_one:my-index-000001,cluster_two:my-index-000001
 
 {{esql}} [`LOOKUP JOIN`](/reference/query-languages/esql/esql-lookup-join.md#cross-cluster-support) is supported in cross-cluster queries. By default, {{esql}} resolves the lookup index on every cluster in the query and each cluster joins against its own local index with that name. In this case, the lookup index must exist on every cluster being queried. This follows the same pattern as [remote mode Enrich](#esql-enrich-remote).
 
-{applies_to}`stack: preview 9.6+` If the lookup index is missing from one or more remote clusters, use [coordinator mode](/reference/query-languages/esql/esql-lookup-join.md#coordinator-mode) to join against a local cluster lookup index copy.
+{applies_to}`stack: ga 9.6+` If the lookup index is missing from one or more remote clusters, use [coordinator mode](/reference/query-languages/esql/esql-lookup-join.md#coordinator-mode) to join against a local cluster lookup index copy.
 
 
 ## Excluding clusters or indices from {{esql}} query [ccq-exclude]
@@ -506,6 +506,8 @@ The `RERANK` and `COMPLETION` commands, and the `TEXT_EMBEDDING` and `EMBEDDING`
 
 {applies_to}`stack: preview 9.6+` This also applies to `DENSE_VECTOR`.
 
+{applies_to}`stack: preview 9.7+` This also applies to `DECISION`.
+
 Querying a [`semantic_text`](/reference/elasticsearch/mapping-reference/semantic-text.md) field works the other way around: each cluster generates query embeddings using its own `search_inference_id`, so the endpoint must exist on the cluster that holds the data.
 
 A query that does both needs endpoints on both clusters. The following reads no local data at all, and still requires the `semantic_text` field's endpoint on `my_remote_cluster` and the `rerank-1` endpoint on the local cluster:
@@ -532,11 +534,11 @@ Only lexical scoring is affected by corpus statistics. `KNN` and dense `semantic
 
 `dense_vector` fields are only available when every cluster in the query runs 9.2.0 or later. If any cluster is older, the fields are treated as unsupported for the whole query, including on clusters that do support them.
 
-A query that uses `KNN`, `TO_DENSE_VECTOR`, or one of the `V_*` similarity functions keeps the fields enabled instead, and any cluster that cannot handle the type reports a failure for its own shards. By default the remaining clusters still return their results, marked partial. If `allow_partial_results` is disabled, that failure fails the whole query.
+A query that uses `KNN`, `TO_DENSE_VECTOR`, or one of the `V_*` similarity functions keeps the fields enabled instead, and any cluster that cannot handle the type reports a failure for its own shards. By default the remaining clusters still return their results, marked partial. If the request sets `allow_partial_results` to `false`, or omits it while [`esql.query.allow_partial_results`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-allow-partial-results) is `false`, that failure fails the whole query.
 
 ### `LOOKUP JOIN` after other commands [ccq-lookup-join-limits]
 
-A cross-cluster `LOOKUP JOIN` cannot follow a command that runs on the querying cluster. That is any pipeline-breaking command — `STATS`, `INLINE STATS`, `SORT`, `LIMIT`, `TS_INFO`, and `METRICS_INFO` among them — and any command that only ever runs there, such as `CHANGE_POINT`, `FORK`, `FUSE`, `RERANK`, `COMPLETION`, `MMR`, and coordinator-side `ENRICH`. Refer to [`LOOKUP JOIN` coordinator mode](/reference/query-languages/esql/esql-lookup-join.md#coordinator-mode) for the workaround and its own constraints.
+A cross-cluster `LOOKUP JOIN` cannot follow a command that runs on the querying cluster. That is any pipeline-breaking command — `STATS`, `INLINE STATS`, `SORT`, `LIMIT`, `TS_INFO`, and `METRICS_INFO` among them — and any command that only ever runs there, such as `CHANGE_POINT`, `FORK`, `FUSE`, `RERANK`, `COMPLETION`, `DECISION`, `MMR`, and coordinator-side `ENRICH`. Refer to [`LOOKUP JOIN` coordinator mode](/reference/query-languages/esql/esql-lookup-join.md#coordinator-mode) for the workaround and its own constraints.
 
 ### Views across clusters [ccq-views]
 

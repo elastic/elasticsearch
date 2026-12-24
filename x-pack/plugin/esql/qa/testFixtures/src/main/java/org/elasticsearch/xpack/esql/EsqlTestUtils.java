@@ -24,6 +24,7 @@ import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.logging.LoggerMessageFormat;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.settings.Settings;
@@ -114,6 +115,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.FlattenedCases;
 import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.StGeohash;
@@ -137,6 +139,7 @@ import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.parser.EsqlConfig;
 import org.elasticsearch.xpack.esql.parser.EsqlParser;
+import org.elasticsearch.xpack.esql.parser.ExpressionBuilder;
 import org.elasticsearch.xpack.esql.parser.QueryParam;
 import org.elasticsearch.xpack.esql.parser.QueryParams;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
@@ -151,6 +154,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.SourceCommand;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedEqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
@@ -359,6 +363,11 @@ public final class EsqlTestUtils {
         return new Literal(source, value, dataType);
     }
 
+    /** One column of a dataset's schema: a name, a type and whether it can be null. */
+    public static DatasetField datasetColumn(String name, DataType type, boolean nullable) {
+        return DatasetField.value(name, type, nullable);
+    }
+
     public static ReferenceAttribute referenceAttribute(String name, DataType type) {
         return new ReferenceAttribute(EMPTY, name, type);
     }
@@ -390,13 +399,23 @@ public final class EsqlTestUtils {
     public static class TestSearchStats implements SearchStats {
 
         private final boolean supportsLoaderConfig;
+        private final boolean singleValue;
 
         public TestSearchStats() {
             this(true);
         }
 
         public TestSearchStats(boolean supportsLoaderConfig) {
+            this(supportsLoaderConfig, false);
+        }
+
+        /**
+         * @param multiValue whether every field is reported as possibly multivalued, i.e. {@link #isSingleValue} returns
+         *                   {@code false}. Defaults to {@code false}, meaning all fields are single-valued.
+         */
+        public TestSearchStats(boolean supportsLoaderConfig, boolean multiValue) {
             this.supportsLoaderConfig = supportsLoaderConfig;
+            this.singleValue = multiValue == false;
         }
 
         @Override
@@ -412,6 +431,11 @@ public final class EsqlTestUtils {
         @Override
         public boolean hasDocValues(FieldName field) {
             return exists(field);
+        }
+
+        @Override
+        public boolean holdsValuesAsTerms(FieldName field) {
+            return isIndexed(field);
         }
 
         @Override
@@ -455,12 +479,17 @@ public final class EsqlTestUtils {
 
         @Override
         public boolean isSingleValue(FieldName field) {
-            return false;
+            return singleValue;
         }
 
         @Override
         public boolean canUseEqualityOnSyntheticSourceDelegate(FieldName name, String value) {
             return false;
+        }
+
+        @Override
+        public boolean supportsGeometryDocValueReconstruction(FieldName name) {
+            return true;
         }
 
         @Override
@@ -487,7 +516,8 @@ public final class EsqlTestUtils {
             INDEXED,
             DOC_VALUES,
             EXACT_SUBFIELD,
-            VALUE_QUERIES
+            VALUE_QUERIES,
+            GEOMETRY_DOC_VALUE_RECONSTRUCTION
         }
 
         private final Map<Config, Set<String>> includes = new HashMap<>();
@@ -554,6 +584,11 @@ public final class EsqlTestUtils {
         }
 
         @Override
+        public boolean supportsGeometryDocValueReconstruction(FieldName field) {
+            return isConfigationSet(Config.GEOMETRY_DOC_VALUE_RECONSTRUCTION, field.string());
+        }
+
+        @Override
         public String toString() {
             return "TestConfigurableSearchStats{" + "includes=" + includes + ", excludes=" + excludes + '}';
         }
@@ -569,7 +604,20 @@ public final class EsqlTestUtils {
         }
 
         public TestSearchStatsWithMinMax(Map<String, Object> minValues, Map<String, Object> maxValues, boolean supportsLoaderConfig) {
-            super(supportsLoaderConfig);
+            this(minValues, maxValues, supportsLoaderConfig, false);
+        }
+
+        /**
+         * @param multiValue whether every field is reported as possibly multivalued, see
+         *                   {@link TestSearchStats#TestSearchStats(boolean, boolean)}.
+         */
+        public TestSearchStatsWithMinMax(
+            Map<String, Object> minValues,
+            Map<String, Object> maxValues,
+            boolean supportsLoaderConfig,
+            boolean multiValue
+        ) {
+            super(supportsLoaderConfig, multiValue);
             this.minValues = minValues;
             this.maxValues = maxValues;
         }
@@ -1481,7 +1529,7 @@ public final class EsqlTestUtils {
             case HISTOGRAM -> randomHistogram();
             case DENSE_VECTOR -> Arrays.asList(randomArray(10, 10, i -> new Float[10], ESTestCase::randomFloat));
             case EXPONENTIAL_HISTOGRAM -> EsqlTestUtils.randomExponentialHistogram();
-            case UNSUPPORTED, OBJECT, PARTIAL_AGG, DOC_DATA_TYPE -> throw new IllegalArgumentException(
+            case UNSUPPORTED, OBJECT, PARTIAL_AGG, DOC_DATA_TYPE, NESTED -> throw new IllegalArgumentException(
                 "can't make random values for [" + type.typeName() + "]"
             );
             case TDIGEST -> EsqlTestUtils.randomTDigest();
@@ -1665,6 +1713,14 @@ public final class EsqlTestUtils {
         return new QueryParam(name, value, DataType.fromJava(value), VALUE);
     }
 
+    /**
+     * The warning the parser emits when a query names a new column {@code name} with a leading {@code _}, at the given
+     * one-based line and column.
+     */
+    public static String reservedColumnNameWarning(int line, int column, String name) {
+        return LoggerMessageFormat.format(null, ExpressionBuilder.RESERVED_COLUMN_NAME_WARNING, line, column, name);
+    }
+
     public static QueryParam paramAsIdentifier(String name, Object value) {
         return new QueryParam(name, value, NULL, IDENTIFIER);
     }
@@ -1818,6 +1874,38 @@ public final class EsqlTestUtils {
     private static final Pattern SET_SPLIT_PATTERN = Pattern.compile("^(\\s*SET\\b[^;]+;)+\\s*\\b", Pattern.CASE_INSENSITIVE);
 
     /**
+     * The first command of the query, with the {@code SET} statements before it, and without its subqueries.
+     */
+    private static String firstCommandWithSetStatements(String query) {
+        return query.split("\\|")[0].split(",\\s+\\(")[0].trim();
+    }
+
+    /**
+     * The length of the {@code SET} statements at the start of {@code first}, or 0 if there are none.
+     */
+    private static int setStatementsLength(String first) {
+        var setMatcher = SET_SPLIT_PATTERN.matcher(first);
+        return setMatcher.find() ? setMatcher.end() : 0;
+    }
+
+    /**
+     * The source command ({@code FROM}, {@code TS} or {@code PROMQL}) the query starts with, after its {@code SET} statements
+     * and without its subqueries, or {@code null} if the query starts with another command. For an {@code EQL} source command
+     * it is the rest of the query, after the {@code SET} statements.
+     */
+    public static String sourceCommand(String query) {
+        if (startsWithEql(query)) {
+            // The EQL query string can contain pipes and commas, so the EQL command is the rest of the query.
+            return query.substring(setStatementsLength(query));
+        }
+        String first = firstCommandWithSetStatements(query);
+        String afterSetStatements = first.substring(setStatementsLength(first));
+        String command = afterSetStatements.trim().split("\\s+", 2)[0].trim();
+        assert command.equalsIgnoreCase("set") == false : "didn't correctly extract the SET statement from the query";
+        return SourceCommand.isSourceCommand(command) ? afterSetStatements : null;
+    }
+
+    /**
      * Checks if a query contains any of the specified indices in its source command.
      * This is useful for determining if a query uses indices that are loaded into both clusters
      * (like enrich source indices or lookup indices), which may require special handling.
@@ -1827,25 +1915,14 @@ public final class EsqlTestUtils {
      * @return true if the query contains any of the specified indices, false otherwise
      */
     public static boolean queryContainsIndices(String query, Set<String> indicesToCheck) {
-        String[] commands = query.split("\\|");
-        // remove subqueries
-        String first = commands[0].split(",\\s+\\(")[0].trim();
-        // Split "SET a=b; FROM x" into "SET a=b; " and "FROM x"
-        var setMatcher = SET_SPLIT_PATTERN.matcher(first);
-        int lastSetDelimiterPosition = -1;
-        if (setMatcher.find()) {
-            lastSetDelimiterPosition = setMatcher.end();
-        }
-        String afterSetStatements = lastSetDelimiterPosition == -1 ? first : first.substring(lastSetDelimiterPosition);
+        String sourceCommand = sourceCommand(query);
         // Split "FROM a, b, c" into "FROM" and "a, b, c"
-        String[] commandParts = afterSetStatements.trim().split("\\s+", 2);
-        String command = commandParts[0].trim();
-        if (SourceCommand.isSourceCommand(command) && commandParts.length > 1) {
-            List<UnresolvedRelation> relations = TEST_PARSER.parseQuery(afterSetStatements).collect(UnresolvedRelation.class);
-            if (relations.isEmpty()) {
+        if (sourceCommand != null && sourceCommand.trim().split("\\s+", 2).length > 1) {
+            IndexPattern indexPattern = sourceIndexPattern(sourceCommand);
+            if (indexPattern == null) {
                 return false;
             }
-            String[] indices = relations.getFirst().indexPattern().indexPattern().split(",");
+            String[] indices = indexPattern.indexPattern().split(",");
             for (String index : indices) {
                 String indexName = index.trim().toLowerCase(Locale.ROOT);
                 if (indicesToCheck.contains(indexName)) {
@@ -1856,32 +1933,36 @@ public final class EsqlTestUtils {
         return false;
     }
 
-    public static String addRemoteIndices(String query, Set<String> lookupIndices, boolean onlyRemotes) {
-        String[] commands = query.split("\\|");
-        // remove subqueries
-        String first = commands[0].split(",\\s+\\(")[0].trim();
+    private static boolean startsWithEql(String query) {
+        return EsqlCapabilities.Cap.EQL_COMMAND.isEnabled()
+            && startsWithCommandKeyword(query.substring(setStatementsLength(query)), EQL_COMMAND_PATTERN);
+    }
 
-        // Split "SET a=b; FROM x" into "SET a=b; " and "FROM x"
-        var setMatcher = SET_SPLIT_PATTERN.matcher(first);
-        int lastSetDelimiterPosition = -1;
-        if (setMatcher.find()) {
-            lastSetDelimiterPosition = setMatcher.end();
+    private static IndexPattern sourceIndexPattern(String sourceCommand) {
+        LogicalPlan plan = TEST_PARSER.parseQuery(sourceCommand);
+        if (startsWithCommandKeyword(sourceCommand, EQL_COMMAND_PATTERN)) {
+            List<UnresolvedEqlRelation> relations = plan.collect(UnresolvedEqlRelation.class);
+            return relations.isEmpty() ? null : relations.getFirst().indexPattern();
         }
-        String setStatements = lastSetDelimiterPosition == -1 ? "" : first.substring(0, lastSetDelimiterPosition);
-        String afterSetStatements = lastSetDelimiterPosition == -1 ? first : first.substring(lastSetDelimiterPosition);
+        List<UnresolvedRelation> relations = plan.collect(UnresolvedRelation.class);
+        return relations.isEmpty() ? null : relations.getFirst().indexPattern();
+    }
 
-        // Split "FROM a, b, c" into "FROM" and "a, b, c"
-        String[] commandParts = afterSetStatements.trim().split("\\s+", 2);
-
-        String command = commandParts[0].trim();
-        assert command.equalsIgnoreCase("set") == false : "didn't correctly extract the SET statement from the query";
-        if (SourceCommand.isSourceCommand(command)) {
+    public static String addRemoteIndices(String query, Set<String> lookupIndices, boolean onlyRemotes) {
+        String first = startsWithEql(query) ? query : firstCommandWithSetStatements(query);
+        // Split "SET a=b; FROM x" into "SET a=b; " and "FROM x"
+        String setStatements = first.substring(0, setStatementsLength(first));
+        String afterSetStatements = sourceCommand(query);
+        if (afterSetStatements != null) {
+            // Split "FROM a, b, c" into "FROM" and "a, b, c"
+            String[] commandParts = afterSetStatements.trim().split("\\s+", 2);
+            String command = commandParts[0].trim();
             String commandArgs = commandParts[1].trim();
-            List<UnresolvedRelation> relations = TEST_PARSER.parseQuery(afterSetStatements).collect(UnresolvedRelation.class);
-            if (relations.isEmpty()) {
+            IndexPattern indexPattern = sourceIndexPattern(afterSetStatements);
+            if (indexPattern == null) {
                 return query;
             }
-            String[] indices = relations.getFirst().indexPattern().indexPattern().split(",");
+            String[] indices = indexPattern.indexPattern().split(",");
             // This method may be called multiple times on the same testcase when using @Repeat
             boolean alreadyConverted = Arrays.stream(indices).anyMatch(i -> i.trim().startsWith("*:"));
             if (alreadyConverted == false) {
@@ -2017,9 +2098,9 @@ public final class EsqlTestUtils {
 
     /**
      * Rewrites index names inside a LET-prefix query for cross-cluster testing.
-     * Real index names in LET binding bodies are converted to remote patterns ({@code *:index,index}).
-     * LET binding names used as FROM sources in subsequent bindings or the main query are left unchanged.
-     * Each {@code LET name = (subquery);} statement declares exactly one binding.
+     * Real index names in LET subquery bodies are converted to remote patterns ({@code *:index,index}).
+     * LET subquery names used as FROM sources in subsequent named subqueries or the main query are left unchanged.
+     * Each {@code LET name = (subquery);} statement declares exactly one named subquery.
      */
     private static String convertLetQueryToRemoteIndices(String testQuery, Set<String> bothClusterIndices) {
         // Split at the top-level ';' to separate the LET statements from the main query.
@@ -2030,7 +2111,7 @@ public final class EsqlTestUtils {
         }
         String mainQuery = String.join(";", parts.subList(letCount, parts.size())).strip();
 
-        // First pass: collect all binding names so we can skip rewriting them as remote indices.
+        // First pass: collect all subquery names so we can skip rewriting them as remote indices.
         Set<String> letBindingNames = new HashSet<>();
         List<String[]> parsedBindings = new ArrayList<>();
         for (String letStatement : parts.subList(0, letCount)) {
@@ -2042,7 +2123,7 @@ public final class EsqlTestUtils {
             parsedBindings.add(new String[] { name, binding.substring(eqIdx + 1).strip() });
         }
 
-        // Second pass: rewrite each binding body, leaving LET binding name references unchanged.
+        // Second pass: rewrite each subquery body, leaving LET subquery name references unchanged.
         StringBuilder result = new StringBuilder();
         for (String[] parsedBinding : parsedBindings) {
             String bodyWithParens = parsedBinding[1];
@@ -2053,7 +2134,7 @@ public final class EsqlTestUtils {
             result.append("LET ").append(parsedBinding[0]).append(" = (").append(rewrittenBody).append(");\n");
         }
 
-        // Rewrite the main query, treating LET binding names as non-indices.
+        // Rewrite the main query, treating LET subquery names as non-indices.
         if (mainQuery.isEmpty() == false) {
             result.append(convertSubqueryToRemoteIndices(mainQuery, bothClusterIndices, letBindingNames));
         }
@@ -2124,7 +2205,7 @@ public final class EsqlTestUtils {
                 String transformedSubquery = convertSubqueryToRemoteIndices(subquery, bothClusterIndices, letBindingNames);
                 transformed.add("(" + transformedSubquery + ")");
             } else if (letBindingNames.contains(unquoteIndexName(indexPatternOrSubquery))) {
-                // This source is a LET binding name, not a real ES index — leave it unchanged.
+                // This source is a LET subquery name, not a real ES index — leave it unchanged.
                 transformed.add(indexPatternOrSubquery);
             } else {
                 // Indices that live on both clusters (enrich source / lookup indices) must become
@@ -2165,7 +2246,7 @@ public final class EsqlTestUtils {
      * <p>Like {@link #splitIgnoringParentheses}, this method is not string-literal-aware.
      *
      * @param bothClusterIndices see {@link #convertSubqueryToRemoteIndices(String, Set)}.
-     * @param letBindingNames    LET binding names, which are not real indices and must not be rewritten.
+     * @param letBindingNames    LET subquery names, which are not real indices and must not be rewritten.
      */
     private static String rewriteSubqueriesInExpression(String segment, Set<String> bothClusterIndices, Set<String> letBindingNames) {
         StringBuilder result = new StringBuilder();
@@ -2211,6 +2292,7 @@ public final class EsqlTestUtils {
     private static final Pattern FROM_COMMAND_PATTERN = commandPattern("from");
     private static final Pattern TS_COMMAND_PATTERN = commandPattern("ts");
     private static final Pattern ROW_COMMAND_PATTERN = commandPattern("row");
+    private static final Pattern EQL_COMMAND_PATTERN = commandPattern("eql");
     private static final Pattern LET_COMMAND_PATTERN = commandPattern("let");
     private static final Pattern SET_COMMAND_PATTERN = commandPattern("set");
 

@@ -9,16 +9,21 @@ package org.elasticsearch.xpack.esql.querylog;
 
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.logging.activity.QueryCaptureContext;
+import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.transport.RemoteClusterAware;
+import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryProfile;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.esql.action.PreparedEsqlQueryRequest;
+import org.elasticsearch.xpack.esql.action.RequestedTimeRange;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
+import org.elasticsearch.xpack.esql.telemetry.QuerySourceCommand;
 import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 
 import java.util.Arrays;
@@ -26,13 +31,18 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 public class EsqlCaptureContext extends QueryCaptureContext {
     public static final String TYPE = "esql";
     private final EsqlQueryRequest request;
     private final @Nullable EsqlQueryResponse response;
+    // null if the request was refused before it had one
+    private final @Nullable EsqlExecutionInfo failedExecutionInfo;
+    private final DriverCompletionInfo workBeforeFailure;
     // Cached index names
     private String[] indexNames = null;
 
@@ -40,12 +50,23 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         super(task, queryType(request), response.getExecutionInfo().overallTook().nanos());
         this.request = request;
         this.response = response;
+        this.failedExecutionInfo = null;
+        this.workBeforeFailure = DriverCompletionInfo.EMPTY;
     }
 
-    EsqlCaptureContext(Task task, EsqlQueryRequest request, long tookInNanos, Exception error) {
+    EsqlCaptureContext(
+        Task task,
+        EsqlQueryRequest request,
+        long tookInNanos,
+        Exception error,
+        @Nullable EsqlExecutionInfo executionInfo,
+        DriverCompletionInfo workBeforeFailure
+    ) {
         super(task, queryType(request), tookInNanos, error);
         this.request = request;
         this.response = null;
+        this.failedExecutionInfo = executionInfo;
+        this.workBeforeFailure = workBeforeFailure;
     }
 
     /**
@@ -57,6 +78,8 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         super(task, queryType(request), tookInNanos);
         this.request = request;
         this.response = null;
+        this.failedExecutionInfo = null;
+        this.workBeforeFailure = DriverCompletionInfo.EMPTY;
     }
 
     private static String queryType(EsqlQueryRequest request) {
@@ -67,12 +90,12 @@ public class EsqlCaptureContext extends QueryCaptureContext {
     }
 
     @Override
-    public String getQuery() {
+    public String getQuery(ToXContent.Params params) {
         return request.queryDescription();
     }
 
     public Optional<ShardInfo> shardInfo() {
-        return Optional.ofNullable(response).map(EsqlQueryResponse::getExecutionInfo).map(EsqlCaptureContext::getShardInfo);
+        return executionInfo().map(EsqlCaptureContext::getShardInfo);
     }
 
     static ShardInfo getShardInfo(EsqlExecutionInfo info) {
@@ -100,24 +123,67 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         return Optional.ofNullable(request.resolvedSettings());
     }
 
+    /** The {@code @timestamp} range the query asks for; available on failures too, once the query has started planning. */
+    Optional<RequestedTimeRange> getRequestedTimeRange() {
+        return Optional.ofNullable(request.requestedTimeRange());
+    }
+
+    /** What the query reads, or {@link QuerySourceCommand#UNKNOWN} if it failed before its sources were known. */
+    public QuerySourceCommand sourceCommand() {
+        return executionInfo().map(EsqlExecutionInfo::sourceCommand).orElse(QuerySourceCommand.UNKNOWN);
+    }
+
     /** The settings each resolved view's definition applies, by view name; empty if the query resolved no views. */
     Map<String, ViewQuerySettings> getViewSettings() {
         return request.viewSettings();
     }
 
+    /** The execution info of the query; empty without one. */
+    Optional<EsqlExecutionInfo> executionInfo() {
+        return response != null ? Optional.of(response.getExecutionInfo()) : Optional.ofNullable(failedExecutionInfo);
+    }
+
     Optional<EsqlQueryProfile> getQueryProfile() {
-        return Optional.ofNullable(response).map(it -> it.getExecutionInfo().queryProfile());
+        return executionInfo().map(EsqlExecutionInfo::queryProfile);
+    }
+
+    /** The datasets the query resolved, sorted; null without an execution info. */
+    String[] getDatasets() {
+        return executionInfo().map(info -> sorted(info.datasets())).orElse(null);
+    }
+
+    /** The data sources of the datasets the query resolved, sorted; null without an execution info. */
+    String[] getDataSources() {
+        return executionInfo().map(info -> sorted(info.dataSources())).orElse(null);
+    }
+
+    /** The views the query resolved, at any depth, sorted. */
+    String[] getViews() {
+        return sorted(getViewSettings().keySet());
+    }
+
+    /** A query that read a dataset reads more than system indices, so it is not a system search, whatever indices it read. */
+    @Override
+    public boolean isSystemSearch(Predicate<String> systemChecker) {
+        if (executionInfo().map(info -> info.datasets().isEmpty() == false).orElse(false)) {
+            return false;
+        }
+        return super.isSystemSearch(systemChecker);
+    }
+
+    static String[] sorted(Set<String> names) {
+        return names.stream().sorted().toArray(String[]::new);
     }
 
     /**
-     * Returns the response-root rollup counters for the slow-log walk, or {@link Optional#empty()}
-     * when no response is available (failure paths). These values mirror what appears under
+     * Returns the response-root rollup counters for the slow-log walk; for a query that failed, what its drivers did before it
+     * failed, or {@link Optional#empty()} without an execution info. These values mirror what appears under
      * {@code profile.*} when {@code profile=true}, but are surfaced unconditionally so the slow log
      * carries the same per-query cost signal regardless of whether the caller asked for a profile.
      */
     Optional<RollupCounters> getRollupCounters() {
         if (response == null) {
-            return Optional.empty();
+            return failedExecutionInfo == null ? Optional.empty() : Optional.of(RollupCounters.of(workBeforeFailure));
         }
         return Optional.of(
             new RollupCounters(
@@ -128,7 +194,9 @@ public class EsqlCaptureContext extends QueryCaptureContext {
                 response.readNanos(),
                 response.readCpuNanos(),
                 response.cpuNanos(),
-                response.driverNanos()
+                response.driverNanos(),
+                response.searchLoad(),
+                response.peakMemoryBytes()
             )
         );
     }
@@ -142,8 +210,25 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         long readNanos,
         long readCpuNanos,
         long cpuNanos,
-        long driverNanos
-    ) {}
+        long driverNanos,
+        SearchLoadMetrics searchLoad,
+        long peakMemoryBytes
+    ) {
+        static RollupCounters of(DriverCompletionInfo ci) {
+            return new RollupCounters(
+                ci.documentsFound(),
+                ci.valuesLoaded(),
+                ci.rowsEmitted(),
+                ci.bytesRead(),
+                ci.readNanos(),
+                ci.readCpuNanos(),
+                ci.cpuNanos(),
+                ci.driverNanos(),
+                ci.searchLoad(),
+                ci.peakMemoryBytes()
+            );
+        }
+    }
 
     @Override
     public String[] getIndices() {
@@ -153,14 +238,14 @@ public class EsqlCaptureContext extends QueryCaptureContext {
                 return new String[] { index };
             }
         }
-        if (response == null) {
-            return null;
-        }
         if (indexNames != null) {
             return indexNames;
         }
-        indexNames = response.getExecutionInfo()
-            .getClusters()
+        EsqlExecutionInfo info = executionInfo().orElse(null);
+        if (info == null) {
+            return null;
+        }
+        indexNames = info.getClusters()
             .values()
             .stream()
             .flatMap(
@@ -175,14 +260,12 @@ public class EsqlCaptureContext extends QueryCaptureContext {
 
     @Override
     public Map<String, String> getClusters() {
-        if (response == null) {
-            return Map.of();
-        }
-        return response.getExecutionInfo()
-            .getClusters()
-            .entrySet()
-            .stream()
-            .collect(Collectors.toMap(Map.Entry::getKey, e -> e.getValue().getStatus().toString()));
+        return executionInfo().map(
+            info -> info.getClusters()
+                .entrySet()
+                .stream()
+                .collect(Collectors.toMap(Map.Entry::getKey, e -> e.getValue().getStatus().toString()))
+        ).orElse(Map.of());
     }
 
     @Override

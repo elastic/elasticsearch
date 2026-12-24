@@ -81,12 +81,14 @@ processingCommand
     | mmrCommand
     | highlightCommand
     | denseVectorCommand
+    | decisionCommand
+    | describeCommand
+    | fillNullCommand
     // in development
     | {this.isDevVersion()}? lookupCommand
     | dedupCommand
-    | {this.isDevVersion()}? fillNullCommand
-    | {this.isDevVersion()}? describeCommand
     | {this.isDevVersion()}? intoCommand
+    | {EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled()}? nestedExpandCommand
     ;
 
 whereCommand
@@ -306,6 +308,10 @@ mvExpandCommand
     : MV_EXPAND qualifiedName
     ;
 
+nestedExpandCommand
+    : DEV_NESTED_EXPAND qualifiedName
+    ;
+
 explainCommand
     : DEV_EXPLAIN subqueryExpression
     ;
@@ -364,6 +370,10 @@ rerankCommand
     : RERANK (targetField=qualifiedName ASSIGN)? queryText=constant ON rerankFields=fields commandNamedParameters
     ;
 
+decisionCommand
+    : DECISION decisions=fields ON inputFields=fields commandNamedParameters
+    ;
+
 completionCommand
     : COMPLETION (targetField=qualifiedName ASSIGN)? prompt=primaryExpression commandNamedParameters
     ;
@@ -402,7 +412,7 @@ tsCollapseCommand
     ;
 
 describeCommand
-    : DEV_DESCRIBE
+    : DESCRIBE
     ;
 
 //
@@ -417,7 +427,7 @@ dedupCommand
     ;
 
 intoCommand
-    : DEV_INTO indexPattern
+    : DEV_INTO indexPattern commandNamedParameters
     ;
 
 highlightCommand
@@ -429,7 +439,7 @@ qualifiedNames
     ;
 
 fillNullCommand
-    : DEV_FILLNULL fillNullValue ON qualifiedNamePatterns
+    : FILLNULL fillNullValue ON qualifiedNamePatterns
     ;
 
 fillNullValue
@@ -461,7 +471,7 @@ setField
     ;
 
 letCommand
-    : DEV_LET letBinding SEMICOLON
+    : LET letBinding SEMICOLON
     ;
 
 letBinding

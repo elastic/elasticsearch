@@ -7,26 +7,37 @@
 
 package org.elasticsearch.xpack.esql.datasource.ndjson;
 
+import com.fasterxml.jackson.core.JsonFactory;
+import com.fasterxml.jackson.core.JsonFactoryBuilder;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.JsonToken;
+import com.fasterxml.jackson.core.StreamReadFeature;
+import com.fasterxml.jackson.core.util.JsonParserDelegate;
+
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.logging.HeaderWarning;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
 import org.elasticsearch.xpack.esql.datasources.CountingBreaker;
 import org.elasticsearch.xpack.esql.datasources.DeclaredSchemaValidator;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorExcerpts;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
@@ -38,14 +49,22 @@ import org.junit.After;
 import org.junit.Before;
 
 import java.io.ByteArrayInputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.function.LongPredicate;
 
 /**
  * Targeted unit tests for {@link NdJsonPageDecoder}: keyword-scratch reuse, how a record's shape maps onto the
@@ -734,6 +753,27 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         }
     }
 
+    /** A line that fails before Jackson reads its first token is charged once, so one bad line fits {@code max_errors: 1}. */
+    public void testStreamingSkipRowChargesAFirstTokenFailureOnce() throws IOException {
+        for (String bad : List.of("/", "@", "\\")) {
+            String ndjson = "{\"v\":1}\n" + bad + "\n{\"v\":3}\n";
+            try (
+                Page page = decodePage(
+                    ndjson,
+                    List.of(attribute("v", DataType.LONG)),
+                    new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, 1, 0.0, false)
+                )
+            ) {
+                assertNotNull(bad, page);
+                assertEquals(bad, 2, page.getPositionCount());
+                LongBlock v = page.getBlock(0);
+                assertEquals(1L, v.getLong(v.getFirstValueIndex(0)));
+                assertEquals(3L, v.getLong(v.getFirstValueIndex(1)));
+            }
+            drainWarnings();
+        }
+    }
+
     /**
      * A heterogeneous array on a node that is both a leaf and a prefix fills both columns, from whichever
      * elements address them, and the element order does not change the answer. Both entries are opened, so
@@ -794,7 +834,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     public void testPoisonedArrayWithRefusedReopenRollsBackCleanly() throws IOException {
         String ndjson = "{\"a.b\":\"notanumber\",\"a\":[{\"b\":1,\"c\":\"alsobad\"}],\"id\":10}\n"
             + "{\"a.b\":2,\"a\":[{\"c\":3}],\"id\":20}\n";
-        List<Attribute> attributes = List.of(
+        List<DatasetField> attributes = List.of(
             attribute("a.b", DataType.LONG),
             attribute("a.c", DataType.LONG),
             attribute("id", DataType.LONG)
@@ -1150,9 +1190,11 @@ public class NdJsonPageDecoderTests extends ESTestCase {
 
     // ---------------------------------------------------------------------------------------------
     // Repeated literal field names. A record that names one field twice within an object has no single
-    // interpretation, so it is rejected rather than merged, which is what indexing it would do. The
-    // detection is Jackson's (see NdJsonUtils.JSON_FACTORY) and lands in the whole-line failure class
-    // routed through onNdjsonLineParseError. Repeats that are NOT this — two different spellings of one
+    // interpretation, so it is rejected rather than merged, which is what indexing it would do.
+    // NdJsonPageDecoder enforces this via ObjectSeenSet (with NdJsonUtils.DECODER_JSON_FACTORY and
+    // skipValueCheckingDuplicates across unprojected subtrees; NdJsonUtils.JSON_FACTORY keeps
+    // Jackson's detection for schema inference) and routes rejections into the whole-line failure
+    // class in onNdjsonLineParseError. Repeats that are NOT this — two different spellings of one
     // column, or one name across array elements or records — still merge; see
     // testSameRecordDuplicateSpellingsMergeIntoMultivalue.
     // ---------------------------------------------------------------------------------------------
@@ -1168,7 +1210,11 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         assertRepeatedKeyRejectedUnderStrict("{\"a\":{\"b\":1,\"b\":2}}\n", "b", List.of(attribute("a.b", DataType.LONG)));
     }
 
-    private void assertRepeatedKeyRejectedUnderStrict(String ndjson, String repeatedName, List<Attribute> projection) {
+    private void assertRepeatedKeyRejectedUnderStrict(String ndjson, String repeatedName, List<DatasetField> projection) {
+        assertRepeatedKeyRejectedUnderStrict(ndjson, 1, repeatedName, projection);
+    }
+
+    private void assertRepeatedKeyRejectedUnderStrict(String ndjson, int expectedRow, String repeatedName, List<DatasetField> projection) {
         ParsingException e = expectThrows(ParsingException.class, () -> {
             try (Page page = decodePage(ndjson, projection)) {
                 assertNull("unreachable: the repeat must fail before a page is returned", page);
@@ -1176,11 +1222,1099 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         });
         assertThat(
             e.getMessage(),
-            Matchers.containsString("row [1]: duplicate field name; set [error_mode] to [skip_row] to skip the row instead")
+            Matchers.containsString(
+                "row [" + expectedRow + "]: duplicate field name; set [error_mode] to [skip_row] to skip the row instead"
+            )
         );
         assertThat(e.getMessage(), Matchers.not(Matchers.containsString("Duplicate field")));
         assertThat(e.getCause().getMessage(), Matchers.containsString("Duplicate field '" + repeatedName + "'"));
         assertEquals(RestStatus.BAD_REQUEST, e.status());
+    }
+
+    /**
+     * When a duplicated field's own value is a malformed number or exceeds a parser limit,
+     * {@code UTF8StreamJsonParser.nextFieldName()} eagerly parses that value before returning the field name
+     * to {@code ObjectSeenSet}, so the row still drops/fails with the value's error label rather than
+     * {@code "duplicate field name"}.
+     */
+    public void testDuplicateFieldMalformedOrOverLimitValueLabelDrift() throws IOException {
+        ParsingException malformed = expectThrows(
+            ParsingException.class,
+            () -> decodeOneColumn("{\"a\":1,\"a\":01}\n", DataType.LONG, ErrorPolicy.STRICT)
+        );
+        assertThat(malformed.getMessage(), Matchers.containsString("row [1]: malformed JSON"));
+
+        String overLimitNumber = "1".repeat(5000);
+        ParsingException overLimit = expectThrows(
+            ParsingException.class,
+            () -> decodeOneColumn("{\"a\":1,\"a\":" + overLimitNumber + "}\n", DataType.LONG, ErrorPolicy.STRICT)
+        );
+        assertThat(overLimit.getMessage(), Matchers.containsString("row [1]: JSON over a parser limit"));
+
+        // Drop policy under non-strict modes is identical: both lines drop cleanly.
+        for (ErrorPolicy policy : List.of(ErrorPolicy.LENIENT, ErrorPolicy.PERMISSIVE)) {
+            String ndjson = "{\"a\":10}\n{\"a\":1,\"a\":01}\n{\"a\":1,\"a\":" + overLimitNumber + "}\n{\"a\":20}\n";
+            List<String> warnings = new ArrayList<>();
+            try (
+                NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                    new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8)),
+                    null,
+                    List.of(attribute("a", DataType.LONG)),
+                    null,
+                    10,
+                    blockFactory,
+                    policy,
+                    "test://label-drift",
+                    new NdJsonReaderCounters(),
+                    warnings::add
+                );
+                Page page = decoder.decodePage()
+            ) {
+                assertNotNull(page);
+                assertEquals(2, page.getPositionCount());
+                LongBlock a = page.getBlock(0);
+                assertEquals(10L, a.getLong(0));
+                assertEquals(20L, a.getLong(1));
+                assertThat(warnings, Matchers.hasItems("row [2]: malformed JSON", "row [3]: JSON over a parser limit"));
+            }
+        }
+    }
+
+    /**
+     * Duplicate-free over-limit numbers set {@code projectionDependentDrop} identically to {@code main}
+     * ({@code true}, suppressing stats publication), while normal duplicates and malformed rows leave it
+     * {@code false}.
+     */
+    public void testOverLimitNumberAndDuplicateProjectionDependentDropParity() throws IOException {
+        String overLimitNumber = "1".repeat(5000);
+        try (
+            NdJsonPageDecoder overLimitDecoder = new NdJsonPageDecoder(
+                new ByteArrayInputStream(("{\"a\":" + overLimitNumber + "}\n{\"a\":1}\n").getBytes(StandardCharsets.UTF_8)),
+                null,
+                List.of(attribute("a", DataType.LONG)),
+                null,
+                10,
+                blockFactory,
+                ErrorPolicy.LENIENT,
+                "test://over-limit-dup-free",
+                new NdJsonReaderCounters()
+            );
+            Page page = overLimitDecoder.decodePage()
+        ) {
+            assertNotNull(page);
+            assertEquals(1, page.getPositionCount());
+            assertTrue(overLimitDecoder.projectionDependentDrop());
+        }
+
+        for (String badRow : List.of("{\"a\":1,\"a\":2}\n", "{\"a\":01}\n")) {
+            try (
+                NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                    new ByteArrayInputStream((badRow + "{\"a\":1}\n").getBytes(StandardCharsets.UTF_8)),
+                    null,
+                    List.of(attribute("a", DataType.LONG)),
+                    null,
+                    10,
+                    blockFactory,
+                    ErrorPolicy.LENIENT,
+                    "test://proj-independent",
+                    new NdJsonReaderCounters()
+                );
+                Page page = decoder.decodePage()
+            ) {
+                assertNotNull(page);
+                assertEquals(1, page.getPositionCount());
+                assertFalse(decoder.projectionDependentDrop());
+            }
+        }
+
+        // Combined duplicate + over-limit number on the duplicate field: documented safe-miss parity exception
+        // (nextFieldName parses the number before returning the name, tripping StreamConstraintsException).
+        for (ErrorPolicy policy : List.of(ErrorPolicy.LENIENT, ErrorPolicy.PERMISSIVE)) {
+            List<String> warnings = new ArrayList<>();
+            try (
+                NdJsonPageDecoder combinedDecoder = new NdJsonPageDecoder(
+                    new ByteArrayInputStream(("{\"a\":1,\"a\":" + overLimitNumber + "}\n{\"a\":20}\n").getBytes(StandardCharsets.UTF_8)),
+                    null,
+                    List.of(attribute("a", DataType.LONG)),
+                    null,
+                    10,
+                    blockFactory,
+                    policy,
+                    "test://combined-over-limit",
+                    new NdJsonReaderCounters(),
+                    warnings::add
+                );
+                Page page = combinedDecoder.decodePage()
+            ) {
+                assertNotNull(page);
+                assertEquals(1, page.getPositionCount());
+                assertEquals(20L, ((LongBlock) page.getBlock(0)).getLong(0));
+                assertThat(warnings, Matchers.hasItem("row [1]: JSON over a parser limit"));
+                assertTrue(combinedDecoder.projectionDependentDrop());
+            }
+        }
+    }
+
+    /** Skip site 1 (unprojected branch in decodeObject): duplicate inside an unprojected nested object/array. */
+    public void testDuplicateInUnprojectedNestedObject() {
+        assertRepeatedKeyRejectedUnderStrict("{\"v\":1,\"unproj\":{\"x\":1,\"x\":2}}\n", "x", List.of(attribute("v", DataType.LONG)));
+        assertRepeatedKeyRejectedUnderStrict(
+            "{\"v\":1,\"unproj\":{\"arr\":[{\"x\":1,\"x\":2}]}}\n",
+            "x",
+            List.of(attribute("v", DataType.LONG))
+        );
+    }
+
+    /**
+     * Poisoned-position drain in {@code decodeObject}: after a failed element poisons the array position,
+     * the sibling field's object is drained through the {@code poisoned} branch of {@code decodeObject}
+     * (the {@code PoisonedPositionException} catch itself sees only the failed scalar / {@code END_*} token).
+     */
+    public void testDuplicateInPoisonedPositionDrain() throws IOException {
+        String ndjson = "{\"arr\":[{\"a\":\"bad\",\"b\":{\"x\":1,\"x\":2}}],\"id\":1}\n{\"arr\":[{\"a\":2}],\"id\":3}\n";
+        List<String> warnings = new ArrayList<>();
+        NdJsonReaderCounters counters = new NdJsonReaderCounters();
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8)),
+                null,
+                List.of(attribute("arr.a", DataType.LONG), attribute("id", DataType.LONG)),
+                null,
+                10,
+                blockFactory,
+                ErrorPolicy.LENIENT,
+                "test://poisoned-drain",
+                counters,
+                warnings::add
+            );
+            Page page = decoder.decodePage()
+        ) {
+            assertNotNull(page);
+            assertEquals(1, page.getPositionCount());
+            LongBlock arrA = page.getBlock(0);
+            LongBlock id = page.getBlock(1);
+            assertEquals(2L, arrA.getLong(arrA.getFirstValueIndex(0)));
+            assertEquals(3L, id.getLong(id.getFirstValueIndex(0)));
+        }
+        assertThat(warnings, Matchers.hasItem("row [1]: duplicate field name"));
+        assertEquals(1L, counters.snapshot().parseErrors());
+    }
+
+    /** Skip site 3 (:2185): duplicate inside an object received by a {@code DataType.NULL}-typed projected column. */
+    public void testDuplicateInNullTypedColumnObject() {
+        assertRepeatedKeyRejectedUnderStrict(
+            "{\"v\":1,\"missing\":{\"x\":1,\"x\":2}}\n",
+            "x",
+            List.of(attribute("v", DataType.LONG), attribute("missing", DataType.NULL))
+        );
+    }
+
+    /** Skip site 4 (:2258): duplicate inside a leading stray object skipped by a scalar array column. */
+    public void testDuplicateInArrayElementTypeMismatch() {
+        assertRepeatedKeyRejectedUnderStrict("{\"k\":[{\"x\":1,\"x\":2},\"ok\"]}\n", "x", List.of(attribute("k", DataType.KEYWORD)));
+    }
+
+    /** Skip sites 5a and 5b (:2288, :2303): duplicate inside remaining elements drained after an array poison. */
+    public void testDuplicateInPoisonedAndNestedArrayDrain() throws IOException {
+        for (String ndjson : List.of(
+            "{\"a\":[{\"b\":\"bad\"},{\"x\":1,\"x\":2}]}\n{\"a\":[{\"b\":7}]}\n",
+            "{\"a\":[[{\"b\":\"bad\"},{\"x\":1,\"x\":2}]]}\n{\"a\":[[{\"b\":7}]]}\n"
+        )) {
+            List<String> warnings = new ArrayList<>();
+            NdJsonReaderCounters counters = new NdJsonReaderCounters();
+            try (
+                NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                    new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8)),
+                    null,
+                    List.of(attribute("a.b", DataType.LONG)),
+                    null,
+                    10,
+                    blockFactory,
+                    ErrorPolicy.LENIENT,
+                    "test://array-poison-drain",
+                    counters,
+                    warnings::add
+                );
+                Page page = decoder.decodePage()
+            ) {
+                assertNotNull(page);
+                assertEquals(1, page.getPositionCount());
+                LongBlock b = page.getBlock(0);
+                assertEquals(7L, b.getLong(b.getFirstValueIndex(0)));
+            }
+            assertThat(warnings, Matchers.hasItem("row [1]: duplicate field name"));
+            assertEquals(1L, counters.snapshot().parseErrors());
+        }
+    }
+
+    /** Skip site 6 (:2336): duplicate inside a stray object after a scalar element in a scalar array. */
+    public void testDuplicateInScalarArrayStrayObject() {
+        assertRepeatedKeyRejectedUnderStrict("{\"k\":[\"ok\",{\"x\":1,\"x\":2}]}\n", "x", List.of(attribute("k", DataType.KEYWORD)));
+    }
+
+    /** Skip site 7 (:2343): duplicate inside an object at a scalar leaf whose children are unprojected. */
+    public void testDuplicateInFlattenedLeafUnusedObject() {
+        assertRepeatedKeyRejectedUnderStrict("{\"k\":{\"x\":1,\"x\":2}}\n", "x", List.of(attribute("k", DataType.LONG)));
+    }
+
+    /**
+     * Structural scalar mismatch followed by an unprojected sibling object (drained by {@code decodeObject});
+     * the scalar mismatch itself handles only non-composite tokens.
+     */
+    public void testDuplicateWithFurtherMismatchSkip() {
+        assertRepeatedKeyRejectedUnderStrict(
+            "{\"a\":\"str\",\"other\":{\"x\":1,\"x\":2}}\n",
+            "x",
+            List.of(attribute("a.b", DataType.LONG))
+        );
+        assertRepeatedKeyRejectedUnderStrict("{\"a\":[\"str\",{\"c\":1,\"c\":2}]}\n", "c", List.of(attribute("a.b", DataType.LONG)));
+    }
+
+    /**
+     * Duplicate in an unprojected sibling object on a record already doomed by an earlier {@code skip_row}
+     * coercion failure ({@code coercionFailure} only receives scalar tokens).
+     */
+    public void testDuplicateInSkipRowDoomedRecord() throws IOException {
+        String ndjson = "{\"a\":\"bad1\",\"b\":\"bad2\",\"extra\":{\"x\":1,\"x\":2}}\n{\"a\":1,\"b\":2}\n";
+        List<String> warnings = new ArrayList<>();
+        NdJsonReaderCounters counters = new NdJsonReaderCounters();
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8)),
+                null,
+                List.of(attribute("a", DataType.LONG), attribute("b", DataType.LONG)),
+                null,
+                10,
+                blockFactory,
+                ErrorPolicy.LENIENT,
+                "test://skip-row-doomed",
+                counters,
+                warnings::add
+            );
+            Page page = decoder.decodePage()
+        ) {
+            assertNotNull(page);
+            assertEquals(1, page.getPositionCount());
+            LongBlock a = page.getBlock(0);
+            LongBlock b = page.getBlock(1);
+            assertEquals(1L, a.getLong(0));
+            assertEquals(2L, b.getLong(0));
+        }
+        assertThat(warnings, Matchers.hasItem("row [1]: duplicate field name"));
+        assertEquals(1L, counters.snapshot().parseErrors());
+    }
+
+    /**
+     * Duplicate in an unprojected sibling object after a {@code null_field} coercion failure
+     * ({@code coercionFailure} only receives scalar tokens).
+     */
+    public void testDuplicateAfterCoercionFailure() throws IOException {
+        String ndjson = "{\"a\":\"bad\",\"extra\":{\"x\":1,\"x\":2}}\n{\"a\":2}\n";
+        List<String> warnings = new ArrayList<>();
+        NdJsonReaderCounters counters = new NdJsonReaderCounters();
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8)),
+                null,
+                List.of(attribute("a", DataType.LONG)),
+                null,
+                10,
+                blockFactory,
+                ErrorPolicy.PERMISSIVE,
+                "test://after-coercion",
+                counters,
+                warnings::add
+            );
+            Page page = decoder.decodePage()
+        ) {
+            assertNotNull(page);
+            assertEquals(1, page.getPositionCount());
+            LongBlock a = page.getBlock(0);
+            assertEquals(2L, a.getLong(0));
+        }
+        assertThat(warnings, Matchers.hasItem("row [1]: duplicate field name"));
+        assertEquals(1L, counters.snapshot().parseErrors());
+    }
+
+    public void testObjectSeenSetHandlesReorderedMissingAndExtraFields() throws IOException {
+        String ndjson = "{\"a\":1,\"b\":2,\"extra\":10}\n" + "{\"b\":4,\"other\":20,\"a\":3}\n" + "{\"a\":5}\n";
+        try (Page page = decodePage(ndjson, List.of(attribute("a", DataType.LONG), attribute("b", DataType.LONG)))) {
+            assertNotNull(page);
+            assertEquals(3, page.getPositionCount());
+            LongBlock a = page.getBlock(0);
+            LongBlock b = page.getBlock(1);
+            assertEquals(1L, a.getLong(0));
+            assertEquals(2L, b.getLong(0));
+            assertEquals(3L, a.getLong(1));
+            assertEquals(4L, b.getLong(1));
+            assertEquals(5L, a.getLong(2));
+            assertTrue(b.isNull(2));
+        }
+        assertRepeatedKeyRejectedUnderStrict(
+            "{\"a\":1,\"b\":2,\"extra\":10}\n{\"b\":4,\"other\":20,\"a\":3,\"b\":5}\n",
+            2,
+            "b",
+            List.of(attribute("a", DataType.LONG), attribute("b", DataType.LONG))
+        );
+    }
+
+    public void testDuplicateAcrossArrayElementsAllowed() throws IOException {
+        String ndjson = "{\"a\":[{\"x\":1,\"y\":2},{\"x\":3,\"y\":4}]}\n";
+        try (Page page = decodePage(ndjson, List.of(attribute("a.x", DataType.LONG), attribute("a.y", DataType.LONG)))) {
+            assertNotNull(page);
+            assertEquals(1, page.getPositionCount());
+            LongBlock x = page.getBlock(0);
+            LongBlock y = page.getBlock(1);
+            assertEquals(2, x.getValueCount(0));
+            int ix = x.getFirstValueIndex(0);
+            assertEquals(1L, x.getLong(ix));
+            assertEquals(3L, x.getLong(ix + 1));
+            int iy = y.getFirstValueIndex(0);
+            assertEquals(2L, y.getLong(iy));
+            assertEquals(4L, y.getLong(iy + 1));
+        }
+    }
+
+    public void testFlatDottedAndNestedSpellingsAllowed() throws IOException {
+        String ndjson = "{\"a\":{\"b\":1},\"a.b\":2}\n";
+        try (Page page = decodePage(ndjson, List.of(attribute("a.b", DataType.LONG)))) {
+            assertNotNull(page);
+            assertEquals(1, page.getPositionCount());
+            LongBlock ab = page.getBlock(0);
+            assertEquals(2, ab.getValueCount(0));
+            int first = ab.getFirstValueIndex(0);
+            assertEquals(1L, ab.getLong(first));
+            assertEquals(2L, ab.getLong(first + 1));
+        }
+    }
+
+    public void testEmptyFieldNameDuplicateRejected() {
+        assertRepeatedKeyRejectedUnderStrict("{\"\":1,\"\":2}\n", "", List.of(attribute("", DataType.LONG)));
+    }
+
+    public void testWideObjectReuseAndDuplicateInLastField() throws IOException {
+        int width = 105;
+        StringBuilder validRow = new StringBuilder("{");
+        for (int f = 0; f < width; f++) {
+            if (f > 0) {
+                validRow.append(',');
+            }
+            validRow.append("\"f").append(f).append("\":").append(f);
+        }
+        validRow.append("}\n");
+        String single = validRow.toString();
+        String fiftyRows = single.repeat(50);
+
+        List<DatasetField> cols = List.of(attribute("f0", DataType.LONG), attribute("f104", DataType.LONG));
+        try (Page page = decodePage(fiftyRows, cols)) {
+            assertNotNull(page);
+            assertEquals(50, page.getPositionCount());
+            LongBlock f0 = page.getBlock(0);
+            LongBlock f104 = page.getBlock(1);
+            for (int r = 0; r < 50; r++) {
+                assertEquals(0L, f0.getLong(r));
+                assertEquals(104L, f104.getLong(r));
+            }
+        }
+
+        String dupLast = single.substring(0, single.length() - 2) + ",\"f104\":999}\n";
+        assertRepeatedKeyRejectedUnderStrict(fiftyRows + dupLast, 51, "f104", cols);
+    }
+
+    public void testDeepAndWideSeenStackTrimmedAtPageEnd() throws IOException {
+        // Depth 15 nested object + 5000 unique unprojected fields on row 2 (ending page 1).
+        StringBuilder deep = new StringBuilder();
+        for (int d = 0; d < 15; d++) {
+            deep.append("{\"n\":");
+        }
+        deep.append("1");
+        for (int d = 0; d < 15; d++) {
+            deep.append("}");
+        }
+        StringBuilder wide = new StringBuilder("{");
+        for (int f = 0; f < 5000; f++) {
+            if (f > 0) {
+                wide.append(',');
+            }
+            wide.append("\"k").append(f).append("\":").append(f);
+        }
+        wide.append(",\"v\":42}\n");
+        String ndjson = deep + "\n" + wide + "{\"v\":43}\n";
+
+        // batchSize=2 ensures page 1 ends with the wide row so trimSeenStack() is exercised before page 2's reset().
+        NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+            new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8)),
+            null,
+            List.of(attribute("v", DataType.LONG)),
+            null,
+            2,
+            blockFactory,
+            ErrorPolicy.STRICT,
+            "test://trim",
+            new NdJsonReaderCounters()
+        );
+        try {
+            try (Page page1 = decoder.decodePage()) {
+                assertNotNull(page1);
+                assertEquals(2, page1.getPositionCount());
+                LongBlock v = page1.getBlock(0);
+                assertTrue(v.isNull(0));
+                assertEquals(42L, v.getLong(1));
+                // Page-end trim caps retained stack depth at 8, discards >4096 sets without allocating, and clears keys.
+                assertFalse(
+                    "wide sequential keys must exercise oversized open-table trim, not fallback",
+                    decoder.seenSetFallbackTriggeredForTesting(0)
+                );
+                assertTrue("expected stack depth <= 8, got " + decoder.seenStackSizeForTesting(), decoder.seenStackSizeForTesting() <= 8);
+                assertEquals(0, decoder.seenSetCapacityForTesting(0));
+                for (int level = 0; level < decoder.seenStackSizeForTesting(); level++) {
+                    assertEquals("level " + level + " must retain no key references", 0, decoder.seenSetNonNullKeyCountForTesting(level));
+                }
+            }
+            try (Page page2 = decoder.decodePage()) {
+                assertNotNull(page2);
+                assertEquals(1, page2.getPositionCount());
+                LongBlock v = page2.getBlock(0);
+                assertEquals(43L, v.getLong(0));
+                assertEquals(0, decoder.seenSetNonNullKeyCountForTesting(0));
+            }
+        } finally {
+            decoder.close();
+        }
+        assertEquals(0, decoder.seenStackSizeForTesting());
+    }
+
+    public void testSeenSetClearsKeyReferencesAtPageEnd() throws IOException {
+        StringBuilder row = new StringBuilder("{\"nested\":{\"inner_a\":1,\"inner_b\":2}");
+        for (int f = 0; f < 50; f++) {
+            row.append(",\"f_").append(f).append("\":").append(f);
+        }
+        row.append("}\n");
+        String ndjson = row.toString() + "{\"f_0\":99}\n";
+
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8)),
+                null,
+                List.of(attribute("f_0", DataType.LONG)),
+                null,
+                1,
+                blockFactory,
+                ErrorPolicy.STRICT,
+                "test://clear-keys",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            try (Page page1 = decoder.decodePage()) {
+                assertNotNull(page1);
+                assertEquals(1, page1.getPositionCount());
+                assertTrue("expected retained stack depth >= 2", decoder.seenStackSizeForTesting() >= 2);
+                assertTrue("expected retained table capacity > 0 for <=4096 keys", decoder.seenSetCapacityForTesting(0) > 0);
+                for (int level = 0; level < decoder.seenStackSizeForTesting(); level++) {
+                    assertEquals(
+                        "level " + level + " must have all key slots nulled after page end",
+                        0,
+                        decoder.seenSetNonNullKeyCountForTesting(level)
+                    );
+                }
+            }
+            try (Page page2 = decoder.decodePage()) {
+                assertNotNull(page2);
+                assertEquals(1, page2.getPositionCount());
+                LongBlock f0 = page2.getBlock(0);
+                assertEquals(99L, f0.getLong(0));
+                assertEquals(0, decoder.seenSetNonNullKeyCountForTesting(0));
+            }
+        }
+    }
+
+    public void testSameHashCodeFieldNamesBounded() throws IOException {
+        // Every combination of "Aa" and "BB" has the exact same String.hashCode().
+        int pairs = 12;
+        int totalKeys = 1 << pairs; // 4096 colliding keys
+        List<String> collidingKeys = new ArrayList<>(totalKeys);
+        StringBuilder wide = new StringBuilder("{\"v\":7");
+        for (int i = 0; i < totalKeys; i++) {
+            StringBuilder key = new StringBuilder(pairs * 2);
+            for (int bit = 0; bit < pairs; bit++) {
+                key.append(((i >> bit) & 1) == 0 ? "Aa" : "BB");
+            }
+            String k = key.toString();
+            collidingKeys.add(k);
+            wide.append(",\"").append(k).append("\":").append(i);
+        }
+        wide.append("}\n");
+        int expectedHash = collidingKeys.get(0).hashCode();
+        assertEquals(expectedHash, collidingKeys.get(totalKeys - 1).hashCode());
+
+        String validAndFollowup = wide + "{\"v\":8}\n";
+        PeakTrackingTestBreaker collisionBreaker = new PeakTrackingTestBreaker(Long.MAX_VALUE);
+        BlockFactory collisionFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(collisionBreaker).build();
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                new ByteArrayInputStream(validAndFollowup.getBytes(StandardCharsets.UTF_8)),
+                null,
+                List.of(attribute("v", DataType.LONG)),
+                null,
+                10,
+                collisionFactory,
+                ErrorPolicy.STRICT,
+                "test://same-hash",
+                new NdJsonReaderCounters()
+            );
+            Page page = decoder.decodePage()
+        ) {
+            assertNotNull(page);
+            assertEquals(2, page.getPositionCount());
+            LongBlock v = page.getBlock(0);
+            assertEquals(7L, v.getLong(0));
+            assertEquals(8L, v.getLong(1));
+            assertTrue("probe bound fallback must engage for colliding keys", decoder.seenSetFallbackTriggeredForTesting(0));
+            assertThat(collisionBreaker.seenSetChargedTotal, Matchers.greaterThanOrEqualTo(totalKeys * 128L));
+            assertThat(collisionBreaker.seenSetMaxCharge, Matchers.greaterThan(4096L));
+        }
+        assertEquals("collision fallback charges must be released on close", 0L, collisionBreaker.getUsed());
+
+        // Duplicates of first, middle, and last colliding keys must all be rejected.
+        String basePrefix = wide.substring(0, wide.length() - 2);
+        for (int idx : new int[] { 0, totalKeys / 2, totalKeys - 1 }) {
+            String dupKey = collidingKeys.get(idx);
+            assertRepeatedKeyRejectedUnderStrict(basePrefix + ",\"" + dupKey + "\":1}\n", dupKey, List.of(attribute("v", DataType.LONG)));
+        }
+
+        // Same-hash collision inside an unprojected skipped nested object must also trigger and detect duplicates.
+        String unprojDup = "{\"v\":1,\"unproj\":" + basePrefix + ",\"" + collidingKeys.get(totalKeys - 1) + "\":1}}\n";
+        assertRepeatedKeyRejectedUnderStrict(unprojDup, collidingKeys.get(totalKeys - 1), List.of(attribute("v", DataType.LONG)));
+    }
+
+    public void testWideObjectsAtSuccessivelyShallowerDepthsStayBoundedInStreamingPage() throws IOException {
+        StringBuilder ndjson = new StringBuilder();
+        int[] depths = { 12, 10, 8, 6, 4, 2, 0 };
+        for (int idx = 0; idx < depths.length; idx++) {
+            int depth = depths[idx];
+            ndjson.append("{\"v\":").append(idx);
+            if (depth > 0) {
+                ndjson.append(",\"u\":");
+                for (int d = 1; d < depth; d++) {
+                    ndjson.append("{\"n\":");
+                }
+                ndjson.append('{');
+                for (int f = 0; f < 2050; f++) {
+                    if (f > 0) {
+                        ndjson.append(',');
+                    }
+                    ndjson.append('"').append(Integer.toString(1296 + f, 36)).append("\":1");
+                }
+                ndjson.append('}');
+                for (int d = 1; d < depth; d++) {
+                    ndjson.append('}');
+                }
+            } else {
+                for (int f = 0; f < 2050; f++) {
+                    ndjson.append(",\"").append(Integer.toString(1296 + f, 36)).append("\":1");
+                }
+            }
+            ndjson.append("}\n");
+        }
+        // Also include a medium-wide object (<=4096 capacity) at depth 5.
+        ndjson.append("{\"v\":99,\"u\":{\"a\":{\"b\":{\"c\":{\"d\":{");
+        for (int f = 0; f < 500; f++) {
+            if (f > 0) {
+                ndjson.append(',');
+            }
+            ndjson.append("\"m").append(f).append("\":").append(f);
+        }
+        ndjson.append("}}}}}}\n");
+
+        PeakTrackingTestBreaker breaker = new PeakTrackingTestBreaker(Long.MAX_VALUE);
+        BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                new ByteArrayInputStream(ndjson.toString().getBytes(StandardCharsets.UTF_8)),
+                null,
+                List.of(attribute("v", DataType.LONG)),
+                null,
+                20,
+                trackingFactory,
+                ErrorPolicy.STRICT,
+                "test://shallower-wide",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            // Force multiple advanceChunk() parser refills within this single decodePage().
+            decoder.setChunkSizeForTesting(1024);
+            try (Page page = decoder.decodePage()) {
+                assertNotNull(page);
+                assertEquals(depths.length + 1, page.getPositionCount());
+                // Oversized (>4096) tables are dropped at object exit and deep (>8) levels are removed immediately;
+                // peak breaker usage reflects at most one active wide object + overlap rather than all 7 levels.
+                assertThat(breaker.peakUsed, Matchers.lessThan(300_000L));
+                assertTrue(
+                    "expected retained depth <= 8, got " + decoder.seenStackSizeForTesting(),
+                    decoder.seenStackSizeForTesting() <= 8
+                );
+                int totalRetainedCapacity = 0;
+                for (int level = 0; level < decoder.seenStackSizeForTesting(); level++) {
+                    int cap = decoder.seenSetCapacityForTesting(level);
+                    assertTrue("level " + level + " retained oversized capacity " + cap, cap <= 4096);
+                    assertEquals(0, decoder.seenSetNonNullKeyCountForTesting(level));
+                    totalRetainedCapacity += cap;
+                }
+                assertTrue("retained capacity across stack must stay bounded", totalRetainedCapacity <= 8 * 4096);
+            }
+        }
+        assertEquals("all breaker charges must be released on close", 0L, breaker.getUsed());
+    }
+
+    public void testSeenSetObjectExitRefundsBeforeTrim() throws IOException {
+        // Fit all 4 wide objects (>4096 table slots each) into a single 64 KiB streaming chunk and a single page
+        // so neither advanceChunk() nor decodePage() trimSeenStack() runs between objects.
+        StringBuilder ndjson = new StringBuilder();
+        int[] depths = { 12, 10, 4, 0 };
+        for (int idx = 0; idx < depths.length; idx++) {
+            int depth = depths[idx];
+            ndjson.append("{\"v\":").append(idx);
+            if (depth > 0) {
+                ndjson.append(",\"u\":");
+                for (int d = 1; d < depth; d++) {
+                    ndjson.append("{\"n\":");
+                }
+                ndjson.append('{');
+                for (int f = 0; f < 2050; f++) {
+                    if (f > 0) {
+                        ndjson.append(',');
+                    }
+                    ndjson.append('"').append(Integer.toString(1296 + f, 36)).append("\":1");
+                }
+                ndjson.append('}');
+                for (int d = 1; d < depth; d++) {
+                    ndjson.append('}');
+                }
+            } else {
+                for (int f = 0; f < 2050; f++) {
+                    ndjson.append(",\"").append(Integer.toString(1296 + f, 36)).append("\":1");
+                }
+            }
+            ndjson.append("}\n");
+        }
+        byte[] bytes = ndjson.toString().getBytes(StandardCharsets.UTF_8);
+        int singleChunkSize = 128 * 1024;
+        assertThat("fixture must fit in a single chunk", bytes.length, Matchers.lessThan(singleChunkSize));
+
+        AtomicReference<NdJsonPageDecoder> decoderRef = new AtomicReference<>();
+        AtomicInteger rootObjectsStarted = new AtomicInteger();
+        AtomicInteger boundaryChecks = new AtomicInteger();
+        List<Long> liveSeenBytesAtBoundaries = new ArrayList<>();
+        List<Integer> stackSizesAtBoundaries = new ArrayList<>();
+        AtomicInteger rootCapAfterDepth0Wide = new AtomicInteger(-1);
+
+        JsonFactory observingFactory = new JsonFactoryBuilder().disable(StreamReadFeature.AUTO_CLOSE_SOURCE)
+            .disable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+            .build();
+        JsonFactory delegateFactory = new JsonFactory() {
+            @Override
+            public JsonParser createParser(byte[] data, int offset, int len) throws IOException {
+                return new JsonParserDelegate(observingFactory.createParser(data, offset, len)) {
+                    @Override
+                    public JsonToken nextToken() throws IOException {
+                        boolean wasInRoot = getParsingContext().inRoot();
+                        if (wasInRoot && rootObjectsStarted.get() > 0 && decoderRef.get() != null) {
+                            NdJsonPageDecoder dec = decoderRef.get();
+                            boundaryChecks.incrementAndGet();
+                            liveSeenBytesAtBoundaries.add(dec.seenSetBytesChargedForTesting());
+                            stackSizesAtBoundaries.add(dec.seenStackSizeForTesting());
+                            if (rootObjectsStarted.get() == depths.length) {
+                                rootCapAfterDepth0Wide.set(dec.seenSetCapacityForTesting(0));
+                            }
+                        }
+                        JsonToken tok = super.nextToken();
+                        if (tok == JsonToken.START_OBJECT && wasInRoot) {
+                            rootObjectsStarted.incrementAndGet();
+                        }
+                        return tok;
+                    }
+                };
+            }
+        };
+
+        PeakTrackingTestBreaker breaker = new PeakTrackingTestBreaker(Long.MAX_VALUE);
+        BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                new ByteArrayInputStream(bytes),
+                List.of(attribute("v", DataType.LONG)),
+                null,
+                10,
+                trackingFactory,
+                ErrorPolicy.STRICT,
+                "test://object-exit-refund",
+                delegateFactory
+            )
+        ) {
+            decoder.setChunkSizeForTesting(singleChunkSize);
+            decoderRef.set(decoder);
+            try (Page page = decoder.decodePage()) {
+                assertNotNull(page);
+                assertEquals(depths.length, page.getPositionCount());
+            }
+        }
+        assertEquals("all 4 rows must fit in one chunk without advanceChunk()", 1, breaker.chunkChargeCount);
+        assertEquals(depths.length, rootObjectsStarted.get());
+        assertEquals(depths.length, boundaryChecks.get());
+        for (int i = 0; i < boundaryChecks.get(); i++) {
+            assertThat(
+                "row " + i + " oversized seen-set must refund at popSeen() before chunk/page trim",
+                liveSeenBytesAtBoundaries.get(i),
+                Matchers.lessThanOrEqualTo(8 * 16 * 12L)
+            );
+            assertThat(
+                "row " + i + " deep stack must shrink at popSeen() before trim",
+                stackSizesAtBoundaries.get(i),
+                Matchers.lessThanOrEqualTo(8)
+            );
+        }
+        assertEquals("depth-0 >4096 table must be discarded at popSeen() before trim", 0, rootCapAfterDepth0Wide.get());
+        assertEquals("all breaker charges must be released on close", 0L, breaker.getUsed());
+    }
+
+    public void testSeenSetBreakerTripReleasesAllCharges() throws IOException {
+        StringBuilder wide = new StringBuilder("{\"v\":1");
+        for (int f = 0; f < 2500; f++) {
+            wide.append(",\"k").append(f).append("\":").append(f);
+        }
+        wide.append("}\n");
+
+        PeakTrackingTestBreaker breaker = new PeakTrackingTestBreaker(80_000L);
+        BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                new ByteArrayInputStream(wide.toString().getBytes(StandardCharsets.UTF_8)),
+                null,
+                List.of(attribute("v", DataType.LONG)),
+                null,
+                10,
+                trackingFactory,
+                ErrorPolicy.STRICT,
+                "test://seen-breaker-trip",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            expectThrows(CircuitBreakingException.class, decoder::decodePage);
+        }
+        assertEquals("all breaker charges must be released after breaker trip and close", 0L, breaker.getUsed());
+    }
+
+    public void testSeenSetFallbackInitAndGrowthTripsReleaseAllCharges() throws IOException {
+        // 128 same-hash ("Aa"/"BB") keys trigger MAX_PROBE_LENGTH=32 spill (~32 keys) and 64->128 HashSet resize (entry 49).
+        int pairs = 7;
+        int totalKeys = 1 << pairs; // 128 colliding keys
+        StringBuilder wide = new StringBuilder("{\"v\":1");
+        for (int i = 0; i < totalKeys; i++) {
+            StringBuilder key = new StringBuilder(pairs * 2);
+            for (int bit = 0; bit < pairs; bit++) {
+                key.append(((i >> bit) & 1) == 0 ? "Aa" : "BB");
+            }
+            wide.append(",\"").append(key).append("\":").append(i);
+        }
+        wide.append("}\n");
+        byte[] payload = wide.toString().getBytes(StandardCharsets.UTF_8);
+
+        // Phase A: force fallback initialization (spillToFallback) to trip the breaker (>= 4096B charge).
+        PeakTrackingTestBreaker initTripBreaker = new PeakTrackingTestBreaker(Long.MAX_VALUE, bytes -> bytes >= 4096L);
+        BlockFactory initFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(initTripBreaker).build();
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                new ByteArrayInputStream(payload),
+                null,
+                List.of(attribute("v", DataType.LONG)),
+                null,
+                10,
+                initFactory,
+                ErrorPolicy.STRICT,
+                "test://fallback-init-trip",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            expectThrows(CircuitBreakingException.class, decoder::decodePage);
+            assertEquals("esql_ndjson_seen_set", initTripBreaker.trippedLabel);
+            assertFalse("fallback must not be active after init trip", decoder.seenSetFallbackTriggeredForTesting(0));
+            long liveAfterTrip = decoder.seenSetBytesChargedForTesting();
+            assertThat("only the intact open table stays charged before close", liveAfterTrip, Matchers.greaterThan(0L));
+            assertThat(liveAfterTrip, Matchers.lessThan(4096L));
+            assertEquals(initTripBreaker.chunkUsed + liveAfterTrip, initTripBreaker.getUsed());
+        }
+        assertEquals("all charges must be released after fallback init trip and close", 0L, initTripBreaker.getUsed());
+
+        // Phase B: allow fallback initialization, then force fallback bucket resize (64 -> 128) to trip.
+        AtomicBoolean spillSeen = new AtomicBoolean();
+        PeakTrackingTestBreaker growthTripBreaker = new PeakTrackingTestBreaker(Long.MAX_VALUE, bytes -> {
+            if (spillSeen.get() == false) {
+                if (bytes >= 4096L) {
+                    spillSeen.set(true);
+                }
+                return false;
+            }
+            return bytes > 128L;
+        });
+        BlockFactory growthFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(growthTripBreaker).build();
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                new ByteArrayInputStream(payload),
+                null,
+                List.of(attribute("v", DataType.LONG)),
+                null,
+                10,
+                growthFactory,
+                ErrorPolicy.STRICT,
+                "test://fallback-growth-trip",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            expectThrows(CircuitBreakingException.class, decoder::decodePage);
+            assertTrue("spill must have completed before growth trip", spillSeen.get());
+            assertEquals("esql_ndjson_seen_set", growthTripBreaker.trippedLabel);
+            assertTrue("fallback must have engaged before growth trip", decoder.seenSetFallbackTriggeredForTesting(0));
+            assertEquals("popSeen() must refund fallback immediately on trip", 0L, decoder.seenSetBytesChargedForTesting());
+            assertThat(growthTripBreaker.chunkUsed, Matchers.greaterThan(0L));
+            assertEquals(
+                "only chunk charge may remain live after fallback growth trip",
+                growthTripBreaker.chunkUsed,
+                growthTripBreaker.getUsed()
+            );
+        }
+        assertEquals("all charges must be released after fallback growth trip and close", 0L, growthTripBreaker.getUsed());
+    }
+
+    public void testDuplicateAtHalfCapacityDoesNotTripBreaker() throws IOException {
+        // 8 distinct keys fill half of the 16-slot initial table; a repeat of "k0" must be classified as a
+        // duplicate without requesting the 32-slot grow reservation.
+        String ndjson = "{\"k0\":1,\"k1\":2,\"k2\":3,\"k3\":4,\"k4\":5,\"k5\":6,\"k6\":7,\"k7\":8,\"k0\":9}\n{\"k0\":42}\n";
+
+        for (ErrorPolicy policy : List.of(ErrorPolicy.STRICT, ErrorPolicy.LENIENT, ErrorPolicy.PERMISSIVE)) {
+            AtomicInteger seenCharges = new AtomicInteger();
+            PeakTrackingTestBreaker breaker = new PeakTrackingTestBreaker(Long.MAX_VALUE, bytes -> seenCharges.incrementAndGet() > 1);
+            BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+            List<String> warnings = new ArrayList<>();
+            try (
+                NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                    new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8)),
+                    null,
+                    List.of(attribute("k0", DataType.LONG)),
+                    null,
+                    10,
+                    trackingFactory,
+                    policy,
+                    "test://dup-half-cap",
+                    new NdJsonReaderCounters(),
+                    warnings::add
+                )
+            ) {
+                if (policy.isStrict()) {
+                    ParsingException ex = expectThrows(ParsingException.class, decoder::decodePage);
+                    assertThat(ex.getMessage(), Matchers.containsString("duplicate field name"));
+                } else {
+                    try (Page page = decoder.decodePage()) {
+                        assertNotNull(page);
+                        assertEquals(1, page.getPositionCount());
+                        LongBlock k0 = page.getBlock(0);
+                        assertEquals(42L, k0.getLong(0));
+                    }
+                    assertThat(warnings, Matchers.hasItem("row [1]: duplicate field name"));
+                }
+            }
+            assertNull("duplicate at half capacity must not trip breaker under " + policy, breaker.trippedLabel);
+            assertEquals(0L, breaker.getUsed());
+        }
+    }
+
+    public void testThrowingAbsentColumnWarningSinkReleasesBreakerCharges() throws IOException {
+        StringBuilder row = new StringBuilder("{\"present\":1");
+        for (int i = 0; i < 30; i++) {
+            row.append(",\"extra_").append(i).append("\":").append(i);
+        }
+        row.append("}\n");
+
+        AtomicBoolean inputClosed = new AtomicBoolean();
+        InputStream trackedInput = new FilterInputStream(new ByteArrayInputStream(row.toString().getBytes(StandardCharsets.UTF_8))) {
+            @Override
+            public void close() throws IOException {
+                inputClosed.set(true);
+                super.close();
+            }
+        };
+
+        PeakTrackingTestBreaker breaker = new PeakTrackingTestBreaker(Long.MAX_VALUE);
+        BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        Consumer<String> throwingSink = msg -> { throw new IllegalStateException("warning sink failure"); };
+
+        NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+            trackedInput,
+            null,
+            List.of(attribute("present", DataType.LONG), attribute("absent", DataType.LONG)),
+            null,
+            10,
+            trackingFactory,
+            ErrorPolicy.STRICT,
+            "test://throwing-warning-sink",
+            new NdJsonReaderCounters(),
+            throwingSink
+        );
+        try (Page page = decoder.decodePage()) {
+            assertNotNull(page);
+            assertEquals(1, page.getPositionCount());
+        }
+        assertThat("chunk and retained seen-set must be charged before close()", breaker.getUsed(), Matchers.greaterThan(0L));
+        assertThat(decoder.seenSetBytesChargedForTesting(), Matchers.greaterThan(0L));
+
+        IllegalStateException ex = expectThrows(IllegalStateException.class, decoder::close);
+        assertEquals("warning sink failure", ex.getMessage());
+        assertTrue("input stream must still close when warning sink throws", inputClosed.get());
+        assertEquals("seen-set stack must be cleared even when warning sink throws", 0, decoder.seenStackSizeForTesting());
+        assertEquals("seen-set charges must be refunded even when warning sink throws", 0L, decoder.seenSetBytesChargedForTesting());
+        assertEquals("all breaker charges must be released when warning sink throws", 0L, breaker.getUsed());
+    }
+
+    private static final class PeakTrackingTestBreaker extends LimitedBreaker {
+        private final LongPredicate rejectSeenSetCharge;
+        long peakUsed;
+        long seenSetChargedTotal;
+        long seenSetMaxCharge;
+        long chunkUsed;
+        int chunkChargeCount;
+        String trippedLabel;
+
+        PeakTrackingTestBreaker(long limit) {
+            this(limit, null);
+        }
+
+        PeakTrackingTestBreaker(long limit, LongPredicate rejectSeenSetCharge) {
+            super("test", ByteSizeValue.ofBytes(limit));
+            this.rejectSeenSetCharge = rejectSeenSetCharge;
+        }
+
+        @Override
+        public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+            if (bytes > 0 && "esql_ndjson_seen_set".equals(label) && rejectSeenSetCharge != null && rejectSeenSetCharge.test(bytes)) {
+                trippedLabel = label;
+                throw new CircuitBreakingException(
+                    "test limit exceeded on [" + label + "]",
+                    getUsed() + bytes,
+                    getLimit(),
+                    Durability.PERMANENT
+                );
+            }
+            try {
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            } catch (CircuitBreakingException e) {
+                trippedLabel = label;
+                throw e;
+            }
+            if (bytes > 0) {
+                if ("esql_ndjson_seen_set".equals(label)) {
+                    seenSetChargedTotal += bytes;
+                    if (bytes > seenSetMaxCharge) {
+                        seenSetMaxCharge = bytes;
+                    }
+                } else if ("esql_ndjson_chunk".equals(label)) {
+                    chunkUsed += bytes;
+                    chunkChargeCount++;
+                }
+            }
+            if (getUsed() > peakUsed) {
+                peakUsed = getUsed();
+            }
+        }
+
+        @Override
+        public void addWithoutBreaking(long bytes) {
+            super.addWithoutBreaking(bytes);
+            if (getUsed() > peakUsed) {
+                peakUsed = getUsed();
+            }
+        }
+    }
+
+    public void testNearLimitSkippedCompositeDepth() throws IOException {
+        int depth = 900;
+        StringBuilder ok = new StringBuilder("{\"v\":5,\"unproj\":");
+        for (int d = 0; d < depth; d++) {
+            ok.append("{\"n\":");
+        }
+        ok.append("1");
+        for (int d = 0; d < depth; d++) {
+            ok.append("}");
+        }
+        ok.append("}\n");
+        try (Page page = decodePage(ok.toString(), List.of(attribute("v", DataType.LONG)))) {
+            assertNotNull(page);
+            assertEquals(1, page.getPositionCount());
+            LongBlock v = page.getBlock(0);
+            assertEquals(5L, v.getLong(0));
+        }
+
+        StringBuilder dup = new StringBuilder("{\"v\":5,\"unproj\":");
+        for (int d = 0; d < depth; d++) {
+            dup.append("{\"n\":");
+        }
+        dup.append("1");
+        for (int d = 0; d < depth - 1; d++) {
+            dup.append("}");
+        }
+        dup.append(",\"n\":2}}\n");
+        assertRepeatedKeyRejectedUnderStrict(dup.toString(), "n", List.of(attribute("v", DataType.LONG)));
+    }
+
+    public void testNonCanonicalizedDistinctStringKeysDetected() {
+        JsonFactory nonCanonicalFactory = new JsonFactoryBuilder().disable(StreamReadFeature.AUTO_CLOSE_SOURCE)
+            .disable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+            .disable(JsonFactory.Feature.CANONICALIZE_FIELD_NAMES)
+            .build();
+        String ndjson = "{\"alpha\":1,\"alpha\":2}\n";
+        ParsingException e = expectThrows(ParsingException.class, () -> {
+            try (
+                NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                    new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8)),
+                    List.of(attribute("alpha", DataType.LONG)),
+                    null,
+                    10,
+                    blockFactory,
+                    ErrorPolicy.STRICT,
+                    "test://non-canonical",
+                    nonCanonicalFactory
+                );
+                Page page = decoder.decodePage()
+            ) {
+                assertNull(page);
+            }
+        });
+        assertThat(e.getMessage(), Matchers.containsString("row [1]: duplicate field name"));
+        assertThat(e.getCause().getMessage(), Matchers.containsString("Duplicate field 'alpha'"));
+    }
+
+    public void testSeenDepthResetsAfterMidObjectExceptionInLenientMode() throws IOException {
+        String ndjson = "{\"a\":{\"b\":{\"c\":1,\"c\":2}}}\n{\"a\":{\"b\":{\"c\":42}}}\n";
+        List<String> warnings = new ArrayList<>();
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8)),
+                null,
+                List.of(attribute("a.b.c", DataType.LONG)),
+                null,
+                10,
+                blockFactory,
+                ErrorPolicy.LENIENT,
+                "test://depth-reset",
+                new NdJsonReaderCounters(),
+                warnings::add
+            );
+            Page page = decoder.decodePage()
+        ) {
+            assertNotNull(page);
+            assertEquals(1, page.getPositionCount());
+            LongBlock c = page.getBlock(0);
+            assertEquals(42L, c.getLong(0));
+        }
+        assertThat(warnings, Matchers.hasItem("row [1]: duplicate field name"));
     }
 
     /**
@@ -1389,11 +2523,11 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         }
     }
 
-    private Page decodePage(String ndjson, List<Attribute> attributes) throws IOException {
+    private Page decodePage(String ndjson, List<DatasetField> attributes) throws IOException {
         return decodePage(ndjson, attributes, ErrorPolicy.STRICT);
     }
 
-    private Page decodePage(String ndjson, List<Attribute> attributes, ErrorPolicy errorPolicy) throws IOException {
+    private Page decodePage(String ndjson, List<DatasetField> attributes, ErrorPolicy errorPolicy) throws IOException {
         try (
             NdJsonPageDecoder decoder = new NdJsonPageDecoder(
                 new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8)),
@@ -1643,7 +2777,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         return messages;
     }
 
-    private static Attribute attribute(String name, DataType type) {
+    private static DatasetField attribute(String name, DataType type) {
         return NdJsonSchemaInferrer.attribute(name, type, true);
     }
 
@@ -1882,7 +3016,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         String ndjson = "{\"a\":[{\"b\":1,\"c\":\"bad\"},{\"b\":2,\"c\":3}],\"id\":10}\n"
             + "{\"a\":[{\"b\":4,\"c\":\"bad\"}],\"a.c\":5,\"id\":20}\n"
             + "{\"a.c\":6,\"a\":[{\"b\":7,\"c\":\"bad\"}],\"id\":30}\n";
-        List<Attribute> attributes = List.of(
+        List<DatasetField> attributes = List.of(
             attribute("a.b", DataType.LONG),
             attribute("a.c", DataType.LONG),
             attribute("id", DataType.LONG)
@@ -2291,9 +3425,8 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     }
 
     /**
-     * The streaming path recovers through {@code NdJsonUtils.moveToNextLine} rather than by re-anchoring in a
-     * byte array. Two good lines follow the bad one so the assertion fails if recovery lands anywhere but the
-     * very next record.
+     * The streaming path recovers by rescanning its line-aligned chunk from the failed record's first byte. Two good
+     * lines follow the bad one so the assertion fails if recovery lands anywhere but the very next record.
      */
     public void testConstraintViolationRecoversOnStreamingPath() throws IOException {
         String ndjson = "{\"v\":1}\n" + oversizedNumberRecord() + "\n{\"v\":3}\n{\"v\":4}\n";
@@ -2460,7 +3593,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
 
     /**
      * Same as {@link #testBareNumberDropsSelf} but exercises the byte-array path, which recovers through
-     * {@link NdJsonPageDecoder#nextLineStartByteAfter} rather than {@link NdJsonUtils#moveToNextLine}.
+     * {@link NdJsonPageDecoder#nextLineStartByteAfter}, as the streaming path now does.
      */
     public void testBareNumberDropsSelfByteArray() throws IOException {
         String ndjson = "{\"v\":1}\n42\n{\"v\":2}\n{\"v\":3}\n";
@@ -2494,9 +3627,243 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         }
     }
 
+    private NdJsonPageDecoder framingDecoder(
+        String ndjson,
+        boolean byteArray,
+        ErrorPolicy policy,
+        NdJsonReaderCounters counters,
+        List<String> warnings,
+        int chunkSize
+    ) throws IOException {
+        byte[] bytes = ndjson.getBytes(StandardCharsets.UTF_8);
+        if (byteArray) {
+            return new NdJsonPageDecoder(
+                bytes,
+                0,
+                bytes.length,
+                null,
+                List.of(attribute("v", DataType.LONG)),
+                null,
+                10_000,
+                blockFactory,
+                policy,
+                "test://framing-bytes",
+                counters,
+                warnings::add
+            );
+        }
+        NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+            new ByteArrayInputStream(bytes),
+            null,
+            List.of(attribute("v", DataType.LONG)),
+            null,
+            10_000,
+            blockFactory,
+            policy,
+            "test://framing-stream",
+            counters,
+            warnings::add
+        );
+        if (chunkSize > 0) {
+            decoder.setChunkSizeForTesting(chunkSize);
+        }
+        return decoder;
+    }
+
+    private void assertFramingDrops(String ndjson, List<Long> expected, boolean byteArray) throws IOException {
+        for (ErrorPolicy policy : List.of(ErrorPolicy.PERMISSIVE, ErrorPolicy.LENIENT)) {
+            NdJsonReaderCounters counters = new NdJsonReaderCounters();
+            List<String> warnings = new ArrayList<>();
+            try (
+                NdJsonPageDecoder decoder = framingDecoder(ndjson, byteArray, policy, counters, warnings, 0);
+                Page page = decoder.decodePage()
+            ) {
+                assertNotNull(policy.modeName() + ": page must not be null", page);
+                LongBlock block = page.getBlock(0);
+                List<Long> actual = new ArrayList<>();
+                for (int i = 0; i < block.getPositionCount(); i++) {
+                    actual.add(block.getLong(i));
+                }
+                assertEquals(policy.modeName(), expected, actual);
+            }
+            assertEquals(policy.modeName() + ": the line is charged exactly once", 1L, counters.snapshot().parseErrors());
+            assertThat(warnings.get(warnings.size() - 1), Matchers.containsString("row [2]: "));
+        }
+    }
+
+    private static final String VALUE_SPANS_LINES = "{\"v\":1}\n{\"a\":\n{\"v\":3}\n";
+    private static final String TRAILING_CONTENT = "{\"v\":1}\n{\"v\":2} x\n{\"v\":3}\n";
+    private static final String TWO_VALUES_ON_A_LINE = "{\"v\":1}\n{\"v\":8}{\"v\":9}\n{\"v\":3}\n";
+
+    /** The chunk buffer's breaker charge comes back even when closing the input fails. */
+    public void testChunkBufferChargeReturnedWhenInputCloseFails() throws IOException {
+        CountingBreaker breaker = new CountingBreaker();
+        BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        InputStream failingClose = new ByteArrayInputStream("{\"v\":1}\n".getBytes(StandardCharsets.UTF_8)) {
+            @Override
+            public void close() throws IOException {
+                throw new IOException("close failed");
+            }
+        };
+        NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+            failingClose,
+            null,
+            List.of(attribute("v", DataType.LONG)),
+            null,
+            10,
+            trackingFactory,
+            ErrorPolicy.STRICT,
+            "test://close-fails",
+            new NdJsonReaderCounters()
+        );
+        try (Page page = decoder.decodePage()) {
+            assertNotNull(page);
+        }
+        expectThrows(IOException.class, decoder::close);
+        assertEquals("chunk buffer charge must be released", 0L, breaker.used());
+    }
+
+    /** The framing rules hold for every line terminator the splitter accepts, on both read paths. */
+    public void testFramingFaultsUnderEveryLineTerminator() throws IOException {
+        for (String terminator : List.of("\n", "\r", "\r\n")) {
+            for (boolean byteArray : new boolean[] { false, true }) {
+                assertFramingDrops(VALUE_SPANS_LINES.replace("\n", terminator), List.of(1L, 3L), byteArray);
+                assertFramingDrops(TRAILING_CONTENT.replace("\n", terminator), List.of(1L, 3L), byteArray);
+                assertFramingDrops(TWO_VALUES_ON_A_LINE.replace("\n", terminator), List.of(1L, 3L), byteArray);
+            }
+        }
+    }
+
+    /** A value that runs onto the next line drops its own line, and the record on that next line is read. */
+    public void testValueSpanningALineTerminatorDropsSelf() throws IOException {
+        assertFramingDrops(VALUE_SPANS_LINES, List.of(1L, 3L), false);
+    }
+
+    public void testValueSpanningALineTerminatorDropsSelfByteArray() throws IOException {
+        assertFramingDrops(VALUE_SPANS_LINES, List.of(1L, 3L), true);
+    }
+
+    /** Content after a complete record is that line's fault, not the next row's. */
+    public void testTrailingContentDropsItsLine() throws IOException {
+        assertFramingDrops(TRAILING_CONTENT, List.of(1L, 3L), false);
+    }
+
+    public void testTrailingContentDropsItsLineByteArray() throws IOException {
+        assertFramingDrops(TRAILING_CONTENT, List.of(1L, 3L), true);
+    }
+
+    /** Two records on one line are one malformed record, not two rows. */
+    public void testTwoValuesOnOneLineDropsTheLine() throws IOException {
+        assertFramingDrops(TWO_VALUES_ON_A_LINE, List.of(1L, 3L), false);
+    }
+
+    public void testTwoValuesOnOneLineDropsTheLineByteArray() throws IOException {
+        assertFramingDrops(TWO_VALUES_ON_A_LINE, List.of(1L, 3L), true);
+    }
+
+    public void testTrailingContentNamesItsOwnRow() throws IOException {
+        for (boolean byteArray : new boolean[] { false, true }) {
+            List<String> warnings = new ArrayList<>();
+            try (
+                NdJsonPageDecoder decoder = framingDecoder(
+                    TRAILING_CONTENT,
+                    byteArray,
+                    ErrorPolicy.LENIENT,
+                    new NdJsonReaderCounters(),
+                    warnings,
+                    0
+                );
+                Page page = decoder.decodePage()
+            ) {
+                assertNotNull(page);
+            }
+            assertEquals("one summary + one detail warning", 2, warnings.size());
+            assertEquals("row [2]: mis-framed record", warnings.get(1));
+
+            ParsingException e = expectThrows(ParsingException.class, () -> {
+                try (
+                    NdJsonPageDecoder decoder = framingDecoder(
+                        TRAILING_CONTENT,
+                        byteArray,
+                        ErrorPolicy.STRICT,
+                        new NdJsonReaderCounters(),
+                        new ArrayList<>(),
+                        0
+                    );
+                    Page ignored = decoder.decodePage()
+                ) {
+                    fail("strict mode must not read past the mis-framed line");
+                }
+            });
+            assertThat(e.getMessage(), Matchers.containsString("row [2]: mis-framed record"));
+        }
+    }
+
+    /** A pretty-printed object is not one record per line, so it reads as nothing and the next real record survives. */
+    public void testPrettyPrintedObjectIsDroppedAndNextRecordSurvives() throws IOException {
+        String ndjson = "{\n  \"v\": 1\n}\n{\"v\":2}\n";
+        for (boolean byteArray : new boolean[] { false, true }) {
+            try (
+                NdJsonPageDecoder decoder = framingDecoder(
+                    ndjson,
+                    byteArray,
+                    ErrorPolicy.PERMISSIVE,
+                    new NdJsonReaderCounters(),
+                    new ArrayList<>(),
+                    0
+                );
+                Page page = decoder.decodePage()
+            ) {
+                assertNotNull(page);
+                LongBlock block = page.getBlock(0);
+                assertEquals(1, block.getPositionCount());
+                assertEquals(2L, block.getLong(0));
+            }
+        }
+    }
+
+    /** The chunk the streaming path feeds the parser must not change what is read, wherever the boundary falls. */
+    public void testChunkSizeDoesNotChangeWhatIsRead() throws IOException {
+        StringBuilder ndjson = new StringBuilder();
+        List<Long> expected = new ArrayList<>();
+        int records = between(50, 200);
+        for (int i = 0; i < records; i++) {
+            String terminator = randomFrom("\n", "\r\n", "\r");
+            if (i % 17 == 5) {
+                ndjson.append("{\"v\":").append(i).append("}{\"v\":0}").append(terminator);
+            } else if (i % 13 == 7) {
+                ndjson.append("{\"a\":").append(terminator);
+            } else {
+                ndjson.append("{\"v\":").append(i).append("}").append(randomFrom("", " ", "\t")).append(terminator);
+                expected.add((long) i);
+            }
+        }
+        for (int chunkSize : new int[] { 1, 3, 8, randomIntBetween(9, 64), randomIntBetween(65, 1024), 1 << 20 }) {
+            try (
+                NdJsonPageDecoder decoder = framingDecoder(
+                    ndjson.toString(),
+                    false,
+                    ErrorPolicy.PERMISSIVE,
+                    new NdJsonReaderCounters(),
+                    new ArrayList<>(),
+                    chunkSize
+                );
+                Page page = decoder.decodePage()
+            ) {
+                assertNotNull("chunkSize=" + chunkSize, page);
+                LongBlock block = page.getBlock(0);
+                List<Long> actual = new ArrayList<>();
+                for (int i = 0; i < block.getPositionCount(); i++) {
+                    actual.add(block.getLong(i));
+                }
+                assertEquals("chunkSize=" + chunkSize, expected, actual);
+            }
+        }
+    }
+
     /**
-     * The line-number comparison in {@link NdJsonUtils#moveToNextLine} detects that Jackson already crossed a line
-     * boundary while tokenizing a bare number. Jackson increments its line counter on {@code '\n'} and bare
+     * Jackson can already have crossed a line boundary while tokenizing a bare number, which is why recovery
+     * restarts from the failed record's own first byte. Jackson increments its line counter on {@code '\n'} and bare
      * {@code '\r'}, so the detection works for LF, CR, and CRLF line endings.
      * <p>
      * CR risk: a bare CR followed by {@code '\n'} (CRLF) could leave a dangling {@code '\n'} in the
@@ -2674,8 +4041,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     /**
      * An invalid bare token (not a JSON object; one whose tokenizer advances past the line terminator without
      * bumping Jackson's line counter) must drop only itself, not the following record. Exercises the streaming
-     * path, which uses {@link NdJsonUtils#moveToNextLine} with the {@link NdJsonUtils.LineTerminatorTrackingStream}
-     * guard for tokenizer line-terminator handling.
+     * path, whose chunk rescan restarts at the line after the failed record's first byte, wherever the tokenizer stopped.
      * <p>
      * Tokens covered: every identifier-like token whose rejection path in Jackson consumes the newline as the
      * first non-{@link Character#isJavaIdentifierPart} byte, plus the lone {@code -} case that goes through
@@ -2720,8 +4086,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
 
     /**
      * Same as {@link #testInvalidBareTokenDropsSelf} but exercises the byte-array path, which recovers through
-     * {@link NdJsonPageDecoder#nextLineStartByteAfter} (already anchored to the token location) rather than
-     * {@link NdJsonUtils#moveToNextLine}.
+     * {@link NdJsonPageDecoder#nextLineStartByteAfter}, which the streaming path now shares.
      */
     public void testInvalidBareTokenDropsSelfByteArray() throws IOException {
         //
@@ -2768,8 +4133,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
 
     /**
      * Two consecutive invalid bare tokens between valid records. Each recovery creates a fresh
-     * {@link NdJsonUtils.LineTerminatorTrackingStream}, so the ring must not carry stale state
-     * from the first recovery into the second. Pins the "consecutive bad lines" invariant noted
+     * parser, so no state may carry from the first recovery into the second. Pins the "consecutive bad lines" invariant noted
      * in the spec.
      */
     public void testConsecutiveInvalidBareTokensDropThemselves() throws IOException {
@@ -2887,8 +4251,8 @@ public class NdJsonPageDecoderTests extends ESTestCase {
 
     /**
      * An invalid bare token at EOF (no trailing newline) must drop only itself and leave the last committed
-     * record intact. The forward scan in {@link NdJsonUtils#moveToNextLine} runs (the last consumed byte is
-     * not a terminator), hits EOF, and exits cleanly.
+     * record intact. The rescan finds no terminator after the record's start, reaches EOF
+     * and exits cleanly.
      */
     public void testInvalidBareTokenAtEofDropsSelf() throws IOException {
         //
@@ -3100,9 +4464,10 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     /**
      * Batch size for the scratch-sizing tests. Large enough that one page-sized builder reservation
      * ({@code batchSize * Long.BYTES}) is unmistakable next to the tens of bytes a record-sized scratch
-     * builder reserves.
+     * builder reserves, and larger than the streaming chunk buffer ({@link NdJsonPageDecoder#DEFAULT_CHUNK_SIZE}), which
+     * is charged to the same breaker.
      */
-    private static final int LENIENT_BATCH_SIZE = 32 * 1024;
+    private static final int LENIENT_BATCH_SIZE = 64 * 1024;
 
     /** What a LONG builder charges for a page-sized backing array. */
     private static final long PAGE_SIZED_BYTES = (long) LENIENT_BATCH_SIZE * Long.BYTES;
@@ -3313,6 +4678,103 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         }
         assertFalse("expected skip_row warnings for the poisoned record", warnings.isEmpty());
         assertScratchIsRecordSized(breaker, 2);
+    }
+
+    public void testDeclaredDoubleRefusesJavaOnlySpellings() {
+        for (String text : List.of("10D", "14f", "0x1p3", "١٢٣")) {
+            expectThrows(ParsingException.class, () -> decodeOneColumn("{\"v\":\"" + text + "\"}\n", DataType.DOUBLE, ErrorPolicy.STRICT));
+        }
+    }
+
+    public void testDeclaredDoubleReadsOrdinarySpellingsFromStrings() throws IOException {
+        try (Page page = decodeOneColumn("{\"v\":\"1e5\"}\n{\"v\":\"+5\"}\n{\"v\":\"NaN\"}\n", DataType.DOUBLE, ErrorPolicy.STRICT)) {
+            DoubleBlock block = page.getBlock(0);
+            assertEquals(100000.0, block.getDouble(0), 0.0);
+            assertEquals(5.0, block.getDouble(1), 0.0);
+            assertTrue(Double.isNaN(block.getDouble(2)));
+        }
+    }
+
+    /**
+     * {@code tokenStartOffset} must subtract {@code initialSliceStart} so a non-zero sourceOffset
+     * (pooled chunk prefix) does not inflate stripe attribution. Without the subtract these offsets
+     * would be {@code statsBase + pad}.
+     */
+    public void testTokenStartOffsetIgnoresPooledBufferPrefix() throws IOException {
+        String ndjson = "{\"id\":1}\n{\"id\":22}\n";
+        byte[] payload = ndjson.getBytes(StandardCharsets.UTF_8);
+        int pad = 5;
+        byte[] padded = new byte[pad + payload.length];
+        Arrays.fill(padded, 0, pad, (byte) 'X');
+        System.arraycopy(payload, 0, padded, pad, payload.length);
+        long statsBase = 1000L;
+
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                padded,
+                pad,
+                payload.length,
+                null,
+                List.of(attribute("id", DataType.INTEGER)),
+                null,
+                10,
+                blockFactory,
+                ErrorPolicy.STRICT,
+                "test://padded-offset",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            decoder.enableRecordOffsetTracking(statsBase);
+            try (Page page = decoder.decodePage()) {
+                assertNotNull(page);
+                assertEquals(2, page.getPositionCount());
+                assertEquals(2, decoder.lastPageRecordCount());
+                long[] offsets = decoder.lastPageRecordOffsets();
+                assertEquals("first record starts at statsBase, not statsBase+pad", statsBase, offsets[0]);
+                assertEquals("second record is 9 bytes after the first (\"{\\\"id\\\":1}\\n\")", statsBase + 9, offsets[1]);
+            }
+        }
+    }
+
+    /**
+     * After lenient recovery {@code parserSliceStart} moves to an absolute index in the padded
+     * buffer. The recovered record's stripe offset must still be file-relative.
+     */
+    public void testTokenStartOffsetAfterRecoveryIgnoresPooledBufferPrefix() throws IOException {
+        String ndjson = "{\"id\":1}\nNOT-JSON\n{\"id\":3}\n";
+        byte[] payload = ndjson.getBytes(StandardCharsets.UTF_8);
+        int pad = 5;
+        byte[] padded = new byte[pad + payload.length];
+        Arrays.fill(padded, 0, pad, (byte) 'X');
+        System.arraycopy(payload, 0, padded, pad, payload.length);
+        long statsBase = 1000L;
+        int secondRecordStart = "{\"id\":1}\nNOT-JSON\n".getBytes(StandardCharsets.UTF_8).length;
+
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                padded,
+                pad,
+                payload.length,
+                null,
+                List.of(attribute("id", DataType.INTEGER)),
+                null,
+                10,
+                blockFactory,
+                ErrorPolicy.LENIENT,
+                "test://padded-recovery",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            decoder.enableRecordOffsetTracking(statsBase);
+            try (Page page = decoder.decodePage()) {
+                assertNotNull(page);
+                assertEquals(2, page.getPositionCount());
+                assertEquals(2, decoder.lastPageRecordCount());
+                long[] offsets = decoder.lastPageRecordOffsets();
+                assertEquals(statsBase, offsets[0]);
+                assertEquals(statsBase + secondRecordStart, offsets[1]);
+            }
+        }
     }
 
 }

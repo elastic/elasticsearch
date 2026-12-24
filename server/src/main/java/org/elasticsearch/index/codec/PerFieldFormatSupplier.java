@@ -15,11 +15,14 @@ import org.apache.lucene.codecs.PostingsFormat;
 import org.apache.lucene.codecs.lucene104.Lucene104PostingsFormat;
 import org.apache.lucene.codecs.lucene90.Lucene90DocValuesFormat;
 import org.apache.lucene.index.FieldInfo;
+import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.columnar.ColumnarFieldType;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
+import org.elasticsearch.columnar.numeric.NumericPipelineTemplate;
 import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
@@ -41,6 +44,8 @@ import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.FieldMapper;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.index.mapper.IgnoredSourceFieldMapper;
+import org.elasticsearch.index.mapper.IpFieldMapper;
+import org.elasticsearch.index.mapper.KeywordFieldMapper;
 import org.elasticsearch.index.mapper.Mapper;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MappingLookup;
@@ -66,6 +71,9 @@ import static org.apache.lucene.util.hnsw.HnswGraphBuilder.DEFAULT_MAX_CONN;
  * vectors.
  */
 public class PerFieldFormatSupplier {
+
+    /** Gates the Bloom filters of columnar string columns while they are under development. */
+    public static final FeatureFlag COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG = new FeatureFlag("columnar_membership_filter");
 
     private static final Set<String> INCLUDE_META_FIELDS;
     private static final Set<String> EXCLUDE_MAPPER_TYPES;
@@ -133,8 +141,7 @@ public class PerFieldFormatSupplier {
             : ColumnarDocValuesFormatSelector.select(
                 mapperService.getIndexSettings(),
                 columnarFields::fieldType,
-                // Only string columns are routed to the codec so far, so it never asks for a numeric pipeline.
-                (field, type) -> NumericPipeline::defaultPipeline,
+                columnarFields::numericPipeline,
                 columnarFields::stringOptions
             );
         var bloomFilterSettings = mapperService == null ? null : mapperService.getIndexSettings().syntheticIdBloomFilterSettings();
@@ -227,22 +234,31 @@ public class PerFieldFormatSupplier {
     }
 
     boolean useBloomFilter(String field) {
-        if (mapperService == null) {
+        if (mapperService == null || IdFieldMapper.NAME.equals(field) == false) {
             return false;
         }
         IndexSettings indexSettings = mapperService.getIndexSettings();
-        if (mapperService.mappingLookup().isDataStreamTimestampFieldEnabled()) {
+        return isIdBloomFilterEnabled(indexSettings, mapperService.mappingLookup())
+            && IndexSettings.BLOOM_FILTER_ID_FIELD_ENABLED_SETTING.get(indexSettings.getSettings());
+    }
+
+    private static boolean isIdBloomFilterEnabled(IndexSettings indexSettings, MappingLookup mappingLookup) {
+        // An explicit bloom_filter mapping parameter of the _id field overrides the defaults below.
+        if (mappingLookup.getMapping().getMetadataMapperByName(IdFieldMapper.NAME) instanceof IdFieldMapper idFieldMapper) {
+            Boolean bloomFilter = idFieldMapper.bloomFilter();
+            if (bloomFilter != null) {
+                return bloomFilter;
+            }
+        }
+        if (mappingLookup.isDataStreamTimestampFieldEnabled()) {
             // In case for time series indices, the _id isn't randomly generated,
             // but based on dimension fields and timestamp field, so during indexing
             // version/seq_no/term needs to be looked up and having a bloom filter
             // can speed this up significantly.
-            return (indexSettings.getMode().isTsdb()
-                || IndexSettings.isBloomFilterIdFieldWithDataStreamTimestampEnabled(indexSettings.getNodeSettings()))
-                && IdFieldMapper.NAME.equals(field)
-                && IndexSettings.BLOOM_FILTER_ID_FIELD_ENABLED_SETTING.get(indexSettings.getSettings());
-        } else {
-            return IdFieldMapper.NAME.equals(field) && IndexSettings.BLOOM_FILTER_ID_FIELD_ENABLED_SETTING.get(indexSettings.getSettings());
+            return indexSettings.getMode().isTsdb()
+                || IndexSettings.isBloomFilterIdFieldWithDataStreamTimestampEnabled(indexSettings.getNodeSettings());
         }
+        return true;
     }
 
     private boolean useTSDBSyntheticId(String field) {
@@ -373,6 +389,8 @@ public class PerFieldFormatSupplier {
         // plain or escaped value decompresses at 32KB, however long the values are.
         private static final int VECTORDB_MAX_VALUES_PER_CHUNK = 128;
         private static final int VECTORDB_MAX_CHUNK_BYTES = 32 * 1024;
+        /** Bits a value spends in a Bloom filter; about 1% of absent terms pass at 10. */
+        private static final int BLOOM_FILTER_BITS_PER_VALUE = 10;
         private static final ChunkBounds VECTORDB_PLAIN_CHUNKS = new ChunkBounds(VECTORDB_MAX_CHUNK_BYTES, VECTORDB_MAX_VALUES_PER_CHUNK);
         /** Escaped values are reached one at a time, so they are chunked no larger than the values. */
         private static final ChunkBounds VECTORDB_ESCAPE_CHUNKS = new ChunkBounds(VECTORDB_MAX_CHUNK_BYTES, VECTORDB_MAX_VALUES_PER_CHUNK);
@@ -384,9 +402,9 @@ public class PerFieldFormatSupplier {
             this.mapperService = mapperService;
         }
 
-        /** Whether the ColumNAR codec stores the named field. */
+        /** Whether the ColumNAR codec stores the named field, as a string column or a numeric one. */
         boolean stores(final String field) {
-            return stringOptionsOf(field) != null;
+            return stringOptionsOf(field) != null || numericTypeOf(field) != null;
         }
 
         /**
@@ -395,6 +413,12 @@ public class PerFieldFormatSupplier {
          */
         @Nullable
         StringColumnOptions stringOptionsOf(final String field) {
+            if (IdFieldMapper.NAME.equals(field)
+                && mapperService.getIndexSettings().getIndexVersionCreated().before(IndexVersions.COLUMNAR_ID_FIELD)) {
+                // The _id mapper doesn't see the index version, so the gate lives here (unlike ip, which gates in its mapper).
+                // Older indices keep the layout their _id doc values were written in.
+                return null;
+            }
             final MappingLookup lookup = mapperService.mappingLookup();
             final Mapper mapper = lookup.getMapper(field);
             if (mapper != null) {
@@ -411,6 +435,25 @@ public class PerFieldFormatSupplier {
         }
 
         /**
+         * The kind of numeric column the named field is written as, or {@code null} when the ColumNAR codec doesn't
+         * store it as one. A {@link NumberFieldMapper} field is stored as a numeric column when it writes
+         * {@link NumberFieldMapper.DocValuesDiskFormat#BINARY} doc values, which only {@code long} fields do so far.
+         */
+        @Nullable
+        ColumnarFieldType numericTypeOf(final String field) {
+            if (mapperService.mappingLookup().getMapper(field) instanceof NumberFieldMapper numberFieldMapper
+                && numberFieldMapper.fieldType().diskFormat() == NumberFieldMapper.DocValuesDiskFormat.BINARY) {
+                return switch (numberFieldMapper.type()) {
+                    case LONG -> ColumnarFieldType.LONG;
+                    case HALF_FLOAT, FLOAT, DOUBLE, BYTE, SHORT, INTEGER -> throw new IllegalStateException(
+                        "field [" + field + "] of type [" + numberFieldMapper.type().typeName() + "] can't write binary doc values"
+                    );
+                };
+            }
+            return null;
+        }
+
+        /**
          * The kind of column a field routed to the ColumNAR codec is written as, asked by the codec at write and merge. A
          * field the codec doesn't store is never asked, and asking about one fails rather than guessing.
          */
@@ -419,20 +462,83 @@ public class PerFieldFormatSupplier {
             if (stringOptionsOf(field) != null) {
                 return ColumnarFieldType.STRING;
             }
-            throw new IllegalStateException("field [" + field + "] is written by the ColumNAR codec but its mapper has no column type");
+            final ColumnarFieldType numericType = numericTypeOf(field);
+            if (numericType == null) {
+                throw new IllegalStateException("field [" + field + "] is written by the ColumNAR codec but its mapper has no column type");
+            }
+            return numericType;
+        }
+
+        /**
+         * The pipeline a numeric column is encoded with, following the rules {@code StaticPipelineConfigResolver} applies
+         * for ES95: {@code @timestamp} and counters, which mostly rise, take the split-delta pipeline, and everything else
+         * the baseline.
+         */
+        NumericPipelineTemplate numericPipeline(final String field, final ColumnarFieldType type) {
+            return switch (type) {
+                case LONG -> {
+                    final boolean counter = mapperService.mappingLookup().getMapper(field) instanceof NumberFieldMapper numberFieldMapper
+                        && numberFieldMapper.fieldType().getMetricType() == TimeSeriesParams.MetricType.COUNTER;
+                    yield DataStream.TIMESTAMP_FIELD_NAME.equals(field) || counter
+                        ? NumericPipeline::monotonicLongPipeline
+                        : NumericPipeline::defaultPipeline;
+                }
+                // TODO: choose ALP pipelines for double gauges and counters once doubles are stored here.
+                case DOUBLE -> NumericPipeline::defaultPipeline;
+                case STRING -> throw new IllegalStateException("field [" + field + "] is a string column, not a numeric one");
+            };
+        }
+
+        /**
+         * Whether a string column keeps Bloom filters: a keyword or ip field without an index, which has nothing else to answer
+         * its term queries, on an index that supports them.
+         */
+        private boolean writesBloomFilters(final String field) {
+            final Mapper mapper = mapperService.mappingLookup().getMapper(field);
+            final IndexSettings indexSettings = mapperService.getIndexSettings();
+            return COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled()
+                && indexSettings.getMode().isStrictColumnar()
+                && indexSettings.getIndexVersionCreated().onOrAfter(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER)
+                && (mapper instanceof KeywordFieldMapper || mapper instanceof IpFieldMapper)
+                && ((FieldMapper) mapper).fieldType().indexType().hasDenseIndex() == false;
+        }
+
+        /**
+         * Whether a string column keeps the bounds of its chunks, which serve range and prefix queries: a keyword field
+         * without an index that is part of the index sort but is not its primary field, on an index that supports them. Its
+         * values are in order only within a run of the fields that sort before it, which is the locality the bounds use. The
+         * primary field is in order and has separators instead. A field outside the sort has no such locality. They are behind
+         * the feature flag of the Bloom filters, so that the two skip regions of a plain column reach a release together.
+         */
+        private boolean writesChunkRanges(final String field) {
+            final IndexSettings indexSettings = mapperService.getIndexSettings();
+            return COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled()
+                && indexSettings.getMode().isStrictColumnar()
+                && indexSettings.getIndexVersionCreated().onOrAfter(IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP)
+                && mapperService.mappingLookup().getMapper(field) instanceof KeywordFieldMapper keyword
+                && keyword.fieldType().indexType().hasDenseIndex() == false
+                && indexSettings.getIndexSortConfig().hasSortOnField(field)
+                && indexSettings.getIndexSortConfig().hasPrimarySortOnField(field) == false;
         }
 
         /**
          * How a string column is written, asked once per field by the codec. A field that is not stored as one is
-         * never asked, and asking about one fails rather than guessing the options.
+         * never asked, and asking about one fails rather than guessing the options. The primary field of the index sort
+         * has its plain column bounded by block, because the sort puts its values in order.
          */
         StringColumnOptions stringOptions(final String field, final ColumnarFieldType type) {
-            final StringColumnOptions options = stringOptionsOf(field);
-            if (options == null) {
+            final StringColumnOptions fieldOptions = stringOptionsOf(field);
+            if (fieldOptions == null) {
                 throw new IllegalStateException(
                     "field [" + field + "] is written as a ColumNAR string column but its mapper has no string options"
                 );
             }
+            // The primary sort field is in order, which its bounds already serve; a filter would not be written for it.
+            final StringColumnOptions withRegion = mapperService.getIndexSettings().getIndexSortConfig().hasPrimarySortOnField(field)
+                ? fieldOptions.withPlainSkipIndex(true)
+                : writesBloomFilters(field) ? fieldOptions.withMembershipFilter(BLOOM_FILTER_BITS_PER_VALUE)
+                : fieldOptions;
+            final StringColumnOptions options = writesChunkRanges(field) ? withRegion.withChunkRanges(true) : withRegion;
             if (mapperService.getIndexSettings().getMode() != IndexMode.VECTORDB_COLUMNAR) {
                 return options;
             }

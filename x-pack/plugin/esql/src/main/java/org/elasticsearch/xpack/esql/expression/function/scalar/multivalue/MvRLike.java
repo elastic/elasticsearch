@@ -57,8 +57,9 @@ public class MvRLike extends MvRegexMatch {
         examples = {
             @Example(file = "string", tag = "mv_rlike"),
             @Example(description = "Character classes work as they do in `RLIKE`:", file = "string", tag = "mv_rlike_class") },
-        preview = true,
-        appliesTo = { @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.PREVIEW, version = "9.6.0") }
+        appliesTo = {
+            @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.PREVIEW, version = "=9.6"),
+            @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.GA, version = "9.7+") }
     )
     public MvRLike(
         Source source,
@@ -101,6 +102,11 @@ public class MvRLike extends MvRegexMatch {
         // RLikePattern's constructor does not parse the regex — RegExp is only built inside doCreateAutomaton — so the
         // automaton is built here to turn an unparseable or over-complex pattern into an analysis-time error.
         new RLikePattern(pattern).createAutomaton(false);
+    }
+
+    @Override
+    protected RLikePattern compilePattern(String pattern) {
+        return new RLikePattern(pattern);
     }
 
     @Override

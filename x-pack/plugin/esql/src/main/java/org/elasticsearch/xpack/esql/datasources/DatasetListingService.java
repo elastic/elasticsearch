@@ -7,10 +7,12 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
 import org.elasticsearch.xpack.esql.datasources.cache.ListingCacheKey;
 import org.elasticsearch.xpack.esql.datasources.glob.FolderRangePredicate;
@@ -23,12 +25,12 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntSupplier;
+import java.util.function.Predicate;
 
 /**
  * Lists a dataset's objects: the node's live listing caps, and the shared listing cache in front of them.
@@ -48,11 +50,19 @@ import java.util.function.IntSupplier;
  */
 public final class DatasetListingService {
 
+    /** Notification emitted when a live listing completes and populates the listing cache. */
+    public record RefreshedListing(ListingCacheKey listingKey, String path, Map<String, Object> config, FileList listing) {}
+
     @Nullable
     private final ExternalSourceCacheService cacheService;
     private final IntSupplier maxDiscoveredFiles;
     private final IntSupplier maxGlobExpansion;
     private final IntSupplier maxListedObjects;
+    private final IntSupplier maxDirectoryListings;
+    private final BooleanSupplier keyRangeSplitEnabled;
+    private final int keyRangeConcurrencyCap;
+    @Nullable
+    private volatile Consumer<RefreshedListing> listingRefreshObserver;
 
     /**
      * @param cacheService the shared listing cache, or {@code null} to list live every time.
@@ -68,11 +78,49 @@ public final class DatasetListingService {
         @Nullable IntSupplier maxGlobExpansion,
         @Nullable IntSupplier maxListedObjects
     ) {
+        this(settings, cacheService, maxDiscoveredFiles, maxGlobExpansion, maxListedObjects, null, null);
+    }
+
+    /**
+     * @param maxDirectoryListings live {@link ExternalSourceSettings#MAX_DIRECTORY_LISTINGS} cap; {@code null} reads
+     *        the node's own settings, same fallback as the other caps.
+     */
+    public DatasetListingService(
+        Settings settings,
+        @Nullable ExternalSourceCacheService cacheService,
+        @Nullable IntSupplier maxDiscoveredFiles,
+        @Nullable IntSupplier maxGlobExpansion,
+        @Nullable IntSupplier maxListedObjects,
+        @Nullable IntSupplier maxDirectoryListings
+    ) {
+        this(settings, cacheService, maxDiscoveredFiles, maxGlobExpansion, maxListedObjects, maxDirectoryListings, null);
+    }
+
+    /**
+     * @param keyRangeSplitEnabled live {@link ExternalSourceSettings#KEY_RANGE_SPLIT_ENABLED} flag; {@code null} reads
+     *        the node's own settings, same fallback as the caps.
+     */
+    public DatasetListingService(
+        Settings settings,
+        @Nullable ExternalSourceCacheService cacheService,
+        @Nullable IntSupplier maxDiscoveredFiles,
+        @Nullable IntSupplier maxGlobExpansion,
+        @Nullable IntSupplier maxListedObjects,
+        @Nullable IntSupplier maxDirectoryListings,
+        @Nullable BooleanSupplier keyRangeSplitEnabled
+    ) {
         Settings effective = settings != null ? settings : Settings.EMPTY;
         this.cacheService = cacheService;
         this.maxDiscoveredFiles = capOrSettings(maxDiscoveredFiles, ExternalSourceSettings.MAX_DISCOVERED_FILES, effective);
         this.maxGlobExpansion = capOrSettings(maxGlobExpansion, ExternalSourceSettings.MAX_GLOB_EXPANSION, effective);
         this.maxListedObjects = capOrSettings(maxListedObjects, ExternalSourceSettings.MAX_LISTED_OBJECTS, effective);
+        this.maxDirectoryListings = capOrSettings(maxDirectoryListings, ExternalSourceSettings.MAX_DIRECTORY_LISTINGS, effective);
+        this.keyRangeSplitEnabled = keyRangeSplitEnabled != null
+            ? keyRangeSplitEnabled
+            : () -> ExternalSourceSettings.KEY_RANGE_SPLIT_ENABLED.get(effective);
+        // Reserve half of the node's object-store permits for concurrent queries and Phase-2 footer reads.
+        int permits = ExternalSourceSettings.blobStoreConcurrency(effective);
+        this.keyRangeConcurrencyCap = permits > 0 ? Math.max(1, permits / 2) : Integer.MAX_VALUE;
     }
 
     private static IntSupplier capOrSettings(@Nullable IntSupplier supplied, Setting<Integer> setting, Settings settings) {
@@ -82,6 +130,11 @@ public final class DatasetListingService {
     @Nullable
     public ExternalSourceCacheService cacheService() {
         return cacheService;
+    }
+
+    /** Registers an optional observer notified whenever a complete live listing is computed. */
+    public void setListingRefreshObserver(@Nullable Consumer<RefreshedListing> observer) {
+        this.listingRefreshObserver = observer;
     }
 
     public int maxDiscoveredFiles() {
@@ -96,32 +149,16 @@ public final class DatasetListingService {
         return maxListedObjects.getAsInt();
     }
 
+    public int maxDirectoryListings() {
+        return maxDirectoryListings.getAsInt();
+    }
+
     /**
      * Whether a listing over this provider may be cached. Providers with no stable metadata (HTTP) are excluded:
      * mtime-based invalidation cannot be trusted for them.
      */
     public boolean isCacheable(StorageProvider provider) {
         return cacheService != null && cacheService.isEnabled() && provider.supportsStableMetadata();
-    }
-
-    /**
-     * The failure the listing itself produced, rather than the cache's report of it.
-     * <p>
-     * {@code Cache#computeIfAbsent} wraps whatever the loader threw in an {@link ExecutionException}, which is a
-     * checked exception no caller of a listing expects and which carries no status of its own. Handed on as-is it
-     * answers 500: a cap the listing exceeded throws {@link IllegalArgumentException} with the text telling the user
-     * which setting to raise, and that is a 400 the client can act on. Unwrapping here rather than at each caller is
-     * what keeps a cacheable dataset and a non-cacheable one answering the same way.
-     */
-    private static Exception asListingFailure(ExecutionException wrapper) {
-        Throwable cause = wrapper.getCause();
-        if (cause instanceof Exception cachedFailure) {
-            return cachedFailure;
-        }
-        if (cause instanceof Error error) {
-            throw error;
-        }
-        return wrapper;
     }
 
     /** One live listing under the current caps. */
@@ -161,7 +198,8 @@ public final class DatasetListingService {
             extents,
             memory,
             cancelled,
-            folderRange
+            folderRange,
+            maxDirectoryListings.getAsInt()
         );
     }
 
@@ -202,6 +240,39 @@ public final class DatasetListingService {
         ActionListener<FileList> listener,
         @Nullable FolderRangePredicate folderRange
     ) {
+        int keyRangeConcurrency = keyRangeSplitEnabled.getAsBoolean() ? Math.min(concurrency, keyRangeConcurrencyCap) : 0;
+        expandAsync(
+            path,
+            provider,
+            hints,
+            config,
+            storagePath,
+            extents,
+            memory,
+            cancelled,
+            concurrency,
+            executor,
+            listener,
+            folderRange,
+            keyRangeConcurrency
+        );
+    }
+
+    private void expandAsync(
+        String path,
+        StorageProvider provider,
+        @Nullable List<PartitionFilterHintExtractor.PartitionFilterHint> hints,
+        Map<String, Object> config,
+        StoragePath storagePath,
+        ListingExtents extents,
+        PlanningMemory memory,
+        BooleanSupplier cancelled,
+        int concurrency,
+        Executor executor,
+        ActionListener<FileList> listener,
+        @Nullable FolderRangePredicate folderRange,
+        int keyRangeConcurrency
+    ) {
         GlobExpander.expandAndCompactAsync(
             path,
             provider,
@@ -217,7 +288,9 @@ public final class DatasetListingService {
             cancelled,
             executor,
             listener,
-            folderRange
+            folderRange,
+            maxDirectoryListings.getAsInt(),
+            keyRangeConcurrency
         );
     }
 
@@ -265,10 +338,16 @@ public final class DatasetListingService {
             usedListing,
             extents,
             listener,
-            null
+            null,
+            false
         );
     }
 
+    /**
+     * Variant of {@link #cachedListingAsync} allowing background warming callers to translate non-cancellation
+     * leader failures into {@link TaskCancelledException} so coalesced query followers transparently retry as
+     * leader under their own retry and budget policies.
+     */
     public void cachedListingAsync(
         String path,
         StoragePath storagePath,
@@ -284,7 +363,8 @@ public final class DatasetListingService {
         Consumer<ListingCacheKey> usedListing,
         ListingExtents extents,
         ActionListener<FileList> listener,
-        @Nullable FolderRangePredicate folderRange
+        @Nullable FolderRangePredicate folderRange,
+        boolean leaderFailureAsCancellation
     ) {
         ListingCacheKey listingKey = listingCacheKey(
             path,
@@ -296,25 +376,50 @@ public final class DatasetListingService {
             extents,
             folderRange
         );
+        ListingCacheKey canonicalKey = extents.boundsFileSet()
+            ? listingCacheKey(path, storagePath, storageIdentity, secretIdentity, hints, config, ListingExtents.UNBOUNDED, folderRange)
+            : listingKey;
         usedListing.accept(listingKey);
+        long startGeneration = cacheService.captureListingGeneration(listingKey);
         // Set by whichever thread runs the compute and read by whichever completes the listing.
         AtomicBoolean computedHere = new AtomicBoolean();
         cacheService.getOrComputeListingAsync(listingKey, innerListener -> {
             computedHere.set(true);
-            expandAsync(
-                path,
-                provider,
-                hints,
-                config,
-                storagePath,
-                extents,
-                memory,
-                cancelled,
-                concurrency,
-                executor,
-                innerListener,
-                folderRange
-            );
+            ActionListener<FileList> expandListener = leaderFailureAsCancellation ? innerListener.delegateResponse((l, e) -> {
+                if (e instanceof TaskCancelledException || ExceptionsHelper.maybeError(e).isPresent()) {
+                    l.onFailure(e);
+                } else {
+                    TaskCancelledException aborted = new TaskCancelledException("listing warm aborted");
+                    aborted.initCause(e);
+                    l.onFailure(aborted);
+                }
+            }) : innerListener;
+            try {
+                boolean keyRangeEnabled = keyRangeSplitEnabled.getAsBoolean();
+                int keyRangeConcurrency = keyRangeEnabled ? Math.min(concurrency, keyRangeConcurrencyCap) : 0;
+                // Background warming shares node permits with live queries, so cap only its key-range
+                // fan-out at 2; normal folder fan-out keeps the caller's full concurrency.
+                if (leaderFailureAsCancellation && keyRangeEnabled) {
+                    keyRangeConcurrency = Math.min(keyRangeConcurrency, 2);
+                }
+                expandAsync(
+                    path,
+                    provider,
+                    hints,
+                    config,
+                    storagePath,
+                    extents,
+                    memory,
+                    cancelled,
+                    concurrency,
+                    executor,
+                    expandListener,
+                    folderRange,
+                    keyRangeConcurrency
+                );
+            } catch (Exception e) {
+                expandListener.onFailure(e);
+            }
         }, ActionListener.wrap(listing -> {
             // Same refusal as the synchronous path, and for the same reason - except that the bound is now part of
             // the key, so a bounded prefix is addressed as a prefix. What must never be served from the cache is a
@@ -335,29 +440,105 @@ public final class DatasetListingService {
                 listener.onFailure(e);
                 return;
             }
-            listener.onResponse(listing);
+            // Tag only bounded async results using the pre-probe startGeneration so a concurrent invalidation
+            // leaves the listing untagged rather than stamping a fresher epoch onto stale data. Both listingKey
+            // and canonicalKey share the same partition (datasetId excludes extents), so startGeneration applies
+            // to canonicalKey.
+            FileList delivered = extents.boundsFileSet()
+                && DatasetDiscovery.shared(listing).schemaListingIsComplete()
+                && cacheService.captureListingGeneration(canonicalKey) == startGeneration
+                    ? FileList.withCanonicalListingProvenance(
+                        listing,
+                        new FileList.CanonicalListingProvenance(canonicalKey, startGeneration)
+                    )
+                    : listing;
+            listener.onResponse(delivered);
+            Consumer<RefreshedListing> observer = listingRefreshObserver;
+            if (observer != null && computedHere.get() && DatasetDiscovery.shared(listing).schemaListingIsComplete()) {
+                try {
+                    observer.accept(new RefreshedListing(canonicalKey, path, config, listing));
+                } catch (RuntimeException ignored) {
+                    // Best-effort warming observer must never break a live query.
+                }
+            }
             // After the query has its listing: a wait on a concurrent sync compute of the unbounded key
             // must not delay or fail this one. Truncated prefixes and inference-anchor leftovers are not
             // the glob; DatasetDiscovery.schemaListingIsComplete is that test.
-            if (extents.boundsFileSet() && DatasetDiscovery.shared(listing).schemaListingIsComplete()) {
-                cacheService.publishListingIfAbsent(
-                    listingCacheKey(
-                        path,
-                        storagePath,
-                        storageIdentity,
-                        secretIdentity,
-                        hints,
-                        config,
-                        ListingExtents.UNBOUNDED,
-                        folderRange
-                    ),
-                    listing
-                );
+            if (extents.boundsFileSet() && computedHere.get() && DatasetDiscovery.shared(listing).schemaListingIsComplete()) {
+                cacheService.publishListingIfAbsent(canonicalKey, listing, startGeneration);
             }
         }, listener::onFailure));
     }
 
-    private static ListingCacheKey listingCacheKey(
+    /**
+     * Observationally checks whether an unexpired {@link ListingExtents#UNBOUNDED} listing is already
+     * completed in cache without issuing object-store I/O, blocking on in-flight loads, renewing TTL,
+     * or updating cache statistics.
+     */
+    public boolean hasCachedUnboundedListing(
+        String path,
+        StoragePath storagePath,
+        StorageProvider provider,
+        String storageIdentity,
+        String secretIdentity,
+        @Nullable List<PartitionFilterHintExtractor.PartitionFilterHint> hints,
+        Map<String, Object> config,
+        @Nullable FolderRangePredicate folderRange
+    ) {
+        return isCacheable(provider)
+            && cacheService.getListingIfPresent(
+                listingCacheKey(path, storagePath, storageIdentity, secretIdentity, hints, config, ListingExtents.UNBOUNDED, folderRange)
+            ) != null;
+    }
+
+    /**
+     * Performs a single cache-only lookup for an unexpired {@link ListingExtents#UNBOUNDED} listing
+     * without issuing object-store I/O or blocking on in-flight loads. Evaluates {@code accept}
+     * before charging {@code memory}, refuses truncated entries, checks the discovered-files cap,
+     * and records {@code usedListing} only for an accepted hit. Returns {@code null} on miss,
+     * expiry, invalidation, concurrent replacement, or rejection.
+     */
+    @Nullable
+    FileList cachedUnboundedListingIfMatching(
+        String path,
+        StoragePath storagePath,
+        StorageProvider provider,
+        String storageIdentity,
+        String secretIdentity,
+        @Nullable List<PartitionFilterHintExtractor.PartitionFilterHint> hints,
+        Map<String, Object> config,
+        @Nullable FolderRangePredicate folderRange,
+        Predicate<FileList> accept,
+        PlanningMemory memory,
+        Consumer<ListingCacheKey> usedListing
+    ) {
+        if (isCacheable(provider) == false) {
+            return null;
+        }
+        ListingCacheKey listingKey = listingCacheKey(
+            path,
+            storagePath,
+            storageIdentity,
+            secretIdentity,
+            hints,
+            config,
+            ListingExtents.UNBOUNDED,
+            folderRange
+        );
+        FileList listing = cacheService.getListingIfMatching(
+            listingKey,
+            candidate -> candidate.isTruncated() == false && accept.test(candidate)
+        );
+        if (listing == null) {
+            return null;
+        }
+        GlobExpander.checkDiscoveredFilesLimit(listing.fileCount(), maxDiscoveredFiles.getAsInt());
+        memory.reserve(listing.fileCount() * FileList.LISTING_BYTES_PER_ENTRY);
+        usedListing.accept(listingKey);
+        return listing;
+    }
+
+    static ListingCacheKey listingCacheKey(
         String path,
         StoragePath storagePath,
         String storageIdentity,
@@ -425,16 +606,11 @@ public final class DatasetListingService {
             ListingExtents.UNBOUNDED,
             folderRange
         );
-        FileList listing;
         boolean[] servedFromCacheHolder = { true };
-        try {
-            listing = cacheService.getOrComputeListing(listingKey, k -> {
-                servedFromCacheHolder[0] = false;
-                return expand(path, provider, hints, config, storagePath, ListingExtents.UNBOUNDED, memory, cancelled, folderRange);
-            });
-        } catch (ExecutionException e) {
-            throw asListingFailure(e);
-        }
+        FileList listing = cacheService.getOrComputeListing(listingKey, k -> {
+            servedFromCacheHolder[0] = false;
+            return expand(path, provider, hints, config, storagePath, ListingExtents.UNBOUNDED, memory, cancelled, folderRange);
+        }, cancelled);
         // A refusal rather than an assertion: assertions are off in production, and a truncated listing reaching
         // this cache would be served to later queries as though it were the dataset - they would answer from a
         // prefix with nothing to tell them. Nothing reaches it today: this path lists unbounded, so truncation

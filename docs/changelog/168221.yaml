@@ -1,0 +1,5 @@
+area: Search
+issues: []
+pr: 168221
+summary: '`WildcardFieldMapper` queries should handle wide-char ngrams'
+type: bug

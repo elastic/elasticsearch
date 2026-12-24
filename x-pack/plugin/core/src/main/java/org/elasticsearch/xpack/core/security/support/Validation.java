@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.core.security.authc.esnative.ClientReservedRealm;
 import org.elasticsearch.xpack.core.security.authc.service.ServiceAccountSettings;
 import org.elasticsearch.xpack.core.security.authz.store.ReservedRolesStore;
 
+import java.text.BreakIterator;
 import java.util.Collection;
 import java.util.Locale;
 import java.util.Map;
@@ -288,8 +289,14 @@ public final class Validation {
         public static final int MAX_COMPONENT_LENGTH = 128;
         public static final int MAX_ROLES = 1000;
         public static final int MAX_DESCRIPTION_LENGTH = 1000;
+        public static final int MAX_FULL_NAME_LENGTH = 50;
+        /** In extended grapheme clusters, the characters a person sees. */
+        public static final int MAX_INITIALS_LENGTH = 2;
+        /** In UTF-16 code units, like every other length limit here. */
+        public static final int MAX_INITIALS_UTF16_LENGTH = 32;
 
         private static final Pattern VALID_COMPONENT = Pattern.compile("^[a-zA-Z0-9][a-zA-Z0-9_-]*$");
+        private static final Pattern VALID_COLOR = Pattern.compile("#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})");
 
         private UserManagedServiceAccounts() {}
 
@@ -332,6 +339,88 @@ public final class Validation {
                 );
             }
             return null;
+        }
+
+        /**
+         * Checks the account's optional full name. Like the description it means nothing to Elasticsearch, so any
+         * characters are allowed, and like the description it is counted in UTF-16 code units.
+         */
+        public static Error validateFullName(@Nullable String fullName) {
+            if (fullName == null) {
+                return null;
+            }
+            if (fullName.length() > MAX_FULL_NAME_LENGTH) {
+                return new Error(
+                    "a service account full name may not be more than "
+                        + MAX_FULL_NAME_LENGTH
+                        + " characters long, but ["
+                        + fullName.length()
+                        + "] were given"
+                );
+            }
+            return null;
+        }
+
+        /**
+         * Checks the account's optional initials. They are counted as the characters a person sees, extended
+         * grapheme clusters, so that an emoji with a skin tone or a joined family counts as one however many code
+         * points it is made of, and with or without a variation selector.
+         * <p>
+         * One grapheme cluster can hold any number of combining code points, so the value is also capped in UTF-16
+         * code units. The cap leaves room for two of the longest emoji in common use, such as a subdivision flag,
+         * which is fourteen code units.
+         */
+        public static Error validateInitials(@Nullable String initials) {
+            if (initials == null) {
+                return null;
+            }
+            final int characters = countGraphemeClusters(initials);
+            if (characters > MAX_INITIALS_LENGTH) {
+                return new Error(
+                    "service account initials may not be more than "
+                        + MAX_INITIALS_LENGTH
+                        + " characters long, but ["
+                        + characters
+                        + "] were given"
+                );
+            }
+            if (initials.length() > MAX_INITIALS_UTF16_LENGTH) {
+                return new Error(
+                    "service account initials may not be more than "
+                        + MAX_INITIALS_UTF16_LENGTH
+                        + " UTF-16 code units long, but ["
+                        + initials.length()
+                        + "] were given"
+                );
+            }
+            return null;
+        }
+
+        /**
+         * Checks the account's optional color: a hex RGB color of three or six digits after a {@code #}, in either case.
+         * The format is kept this narrow so that clients rendering the color need not handle anything else: a color
+         * that a CSS parser would take, such as one with an alpha channel or a named color, is still refused.
+         * The value is stored as given rather than normalized, so it reads back exactly as it was written.
+         */
+        public static Error validateColor(@Nullable String color) {
+            if (color == null || VALID_COLOR.matcher(color).matches()) {
+                return null;
+            }
+            return new Error(
+                "a service account color must be a hex color of 3 or 6 digits after a [#], such as [#ABC] or [#AABBCC], but ["
+                    + color
+                    + "] was given"
+            );
+        }
+
+        private static int countGraphemeClusters(String value) {
+            final BreakIterator characters = BreakIterator.getCharacterInstance(Locale.ROOT);
+            characters.setText(value);
+            int count = 0;
+            while (characters.next() != BreakIterator.DONE) {
+                count++;
+            }
+            return count;
         }
 
         public static Error validatePrincipal(String principal) {

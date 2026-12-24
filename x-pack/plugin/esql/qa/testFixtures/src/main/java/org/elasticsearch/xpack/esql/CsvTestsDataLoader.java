@@ -39,6 +39,7 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.view.RestPutViewAction;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
@@ -57,6 +58,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -171,6 +173,7 @@ public class CsvTestsDataLoader {
             "lookup-settings.json"
         ),
         new TestDataset("ul_logs"),
+        new TestDataset("mv_ports"),
         new TestDataset("sample_data"),
         new TestDataset("sample_data").withIndex("cloned_sample_data"),
         new TestDataset("partial_mapping_sample_data"),
@@ -198,12 +201,20 @@ public class CsvTestsDataLoader {
         new TestDataset("unmapped_object_data", "mapping-unmapped_object_data.json", "unmapped_object_data.csv"),
         new TestDataset("nested_paths_mapped", "mapping-nested_paths_mapped.json", "nested_paths_mapped.csv"),
         new TestDataset("nested_paths_unmapped", "mapping-nested_paths_unmapped.json", "nested_paths_unmapped.csv"),
+        new TestDataset("nested_orders", "mapping-nested_orders.json", "nested_orders.csv"),
+        new TestDataset("nested_notes", "mapping-nested_notes.json", "nested_notes.csv"),
+        new TestDataset("nested_any_nulls", "mapping-nested_any_nulls.json", "nested_any_nulls.csv"),
         new TestDataset("mv_expand_mapped", "mapping-mv_expand_mapped.json", "mv_expand_mapped.csv"),
         new TestDataset("mv_expand_unmapped", "mapping-mv_expand_unmapped.json", "mv_expand_unmapped.csv"),
         new TestDataset("change_point_mapped", "mapping-change_point_mapped.json", "change_point_mapped.csv"),
         new TestDataset("change_point_unmapped", "mapping-change_point_unmapped.json", "change_point_unmapped.csv"),
         new TestDataset("flattened_paths_mapped", "mapping-flattened_paths_mapped.json", "flattened_paths_mapped.csv"),
         new TestDataset("flattened_paths_unmapped", "mapping-flattened_paths_unmapped.json", "flattened_paths_unmapped.csv"),
+        new TestDataset("flattened_paths_keyword", "mapping-flattened_paths_keyword.json", "flattened_paths_keyword.csv"),
+        new TestDataset("flattened_paths_lookup", "mapping-flattened_paths_lookup.json", "flattened_paths_lookup.csv").withSetting(
+            "lookup-settings.json"
+        ),
+        new TestDataset("flattened_odd_keys", "mapping-flattened_odd_keys.json", "flattened_odd_keys.csv"),
         new TestDataset("unmapped_compound_outputs", "mapping-unmapped_compound_outputs.json", "unmapped_compound_outputs.csv"),
         new TestDataset("unmapped_compound_inputs", "mapping-unmapped_compound_inputs.json", "unmapped_compound_inputs.csv"),
         // Four indices that give the same conceptual "unmapped" field a different shape each, for LOAD_ALL multi-index expansion:
@@ -333,6 +344,14 @@ public class CsvTestsDataLoader {
         new TestDataset("k8s_unmapped", "k8s-mappings.json", "k8s.csv").withSetting("k8s-settings.json")
             .withTypeMapping(removeFields("region", "event", "network.bytes_in", "network.cost", "network.eth0.tx"))
             .withDynamic("false"),
+        // The same unmapped fields as k8s_unmapped, but in an index that stores its _source (the fields are read from it directly,
+        // not rebuilt from _ignored_source) and in a downsampled-shaped one.
+        new TestDataset("k8s_unmapped_stored_source", "k8s-mappings.json", "k8s.csv").withSetting("k8s-stored-source-settings.json")
+            .withTypeMapping(removeFields("region", "event", "network.bytes_in", "network.cost", "network.eth0.tx"))
+            .withDynamic("false"),
+        new TestDataset("k8s_downsampled_unmapped", "k8s-downsampled-mappings.json", "k8s-downsampled.csv", "k8s-downsampled-settings.json")
+            .withTypeMapping(removeFields("event", "network.bytes_in", "network.cost"))
+            .withDynamic("false"),
         new TestDataset("k8s_nonexistent", "k8s-mappings.json", "k8s_nonexistent.csv").withSetting("k8s-settings.json")
             .withTypeMapping(removeFields("region", "event", "network.bytes_in", "network.cost", "network.eth0.tx"))
             .withDynamic("false"),
@@ -435,7 +454,7 @@ public class CsvTestsDataLoader {
             .withTypeMapping(removeFields("kw"))
             .withDynamic("false"),
         new TestDataset("semantic_text").withInferenceEndpoints("test_sparse_inference", "test_dense_inference"),
-        new TestDataset("logs"),
+        new TestDataset("logs").withSetting("logs-settings.json"),
         new TestDataset("dense_vector_text"),
         new TestDataset("mv_text"),
         new TestDataset("dense_vector"),
@@ -496,6 +515,8 @@ public class CsvTestsDataLoader {
             "settings-histogram_time_series_index.json"
         ).withRequiredCapabilities(EsqlCapabilities.Cap.HISTOGRAM_RELEASE_VERSION),
         new TestDataset("many_numbers").withSetting("many_numbers-settings.json"),
+        new TestDataset("few_series").withSetting("few_series-settings.json").withGeneratedData(FewSeriesData::generate),
+        new TestDataset("many_series").withSetting("many_series-settings.json").withGeneratedData(ManySeriesData::generate),
         new TestDataset("mmr_text_vector_keyword"),
         new TestDataset("json_logs"),
         new TestDataset("network_direction_networks"),
@@ -553,7 +574,8 @@ public class CsvTestsDataLoader {
         new EnrichConfig("city_boundaries", "enrich-policy-city_boundaries.json", "airport_city_boundaries"),
         new EnrichConfig("city_airports", "enrich-policy-city_airports.json", "airport_city_boundaries"),
         new EnrichConfig("city_locations", "enrich-policy-city_locations.json", "airport_city_boundaries"),
-        new EnrichConfig("colors_policy", "enrich-policy-colors_cmyk.json", "colors_cmyk")
+        new EnrichConfig("colors_policy", "enrich-policy-colors_cmyk.json", "colors_cmyk"),
+        new EnrichConfig("flattened_attributes_policy", "enrich-policy-flattened_attributes.json", "flattened_paths_lookup")
     ).collect(toMap(EnrichConfig::policyName, Function.identity()));
 
     public static final Map<String, InferenceConfig> INFERENCE_CONFIGS = Stream.of(
@@ -561,7 +583,8 @@ public class CsvTestsDataLoader {
         new InferenceConfig("test_dense_inference", TaskType.TEXT_EMBEDDING),
         new InferenceConfig("test_embedding_inference", TaskType.EMBEDDING),
         new InferenceConfig("test_reranker", TaskType.RERANK),
-        new InferenceConfig("test_completion", TaskType.COMPLETION)
+        new InferenceConfig("test_completion", TaskType.COMPLETION),
+        new InferenceConfig("test_decision", TaskType.DECISION)
     ).collect(toMap(InferenceConfig::id, Function.identity()));
 
     public static final Map<String, ViewConfig> VIEW_CONFIGS = Stream.of(
@@ -572,6 +595,8 @@ public class CsvTestsDataLoader {
         new ViewConfig("employees_rehired"),
         new ViewConfig("employees_not_rehired"),
         new ViewConfig("employees_all"),
+        new ViewConfig("fillnull_employees", List.of(EsqlCapabilities.Cap.FILLNULL)),
+        new ViewConfig("eql_test_processes", List.of(EsqlCapabilities.Cap.EQL_COMMAND)),
         new ViewConfig("employees_extra"),
         new ViewConfig("employees_via_alias"),
         new ViewConfig("partial_mapping_view"),
@@ -589,6 +614,7 @@ public class CsvTestsDataLoader {
         new ViewConfig("view_k8s_downsampled_low_tx_count", List.of(EsqlCapabilities.Cap.SUBQUERY_WITH_TS)),
         new ViewConfig("view_k8s_early_window", List.of(EsqlCapabilities.Cap.SUBQUERY_WITH_TS)),
         new ViewConfig("view_k8s_downsampled_first_bucket", List.of(EsqlCapabilities.Cap.SUBQUERY_WITH_TS)),
+        new ViewConfig("view_k8s_promql_absent_label", List.of(EsqlCapabilities.Cap.PROMQL_ABSENT_LABEL_MATCHING)),
         new ViewConfig(
             "view_k8s_bare_rate_by_tbucket",
             List.of(EsqlCapabilities.Cap.SUBQUERY_WITH_TS, EsqlCapabilities.Cap.METRICS_GROUP_BY_ALL_WITH_TS_DIMENSIONS)
@@ -612,6 +638,7 @@ public class CsvTestsDataLoader {
         new ViewConfig("drop_unmapped_duration_wildcard_partial_mapping_view", List.of(EsqlCapabilities.Cap.SET_IN_VIEW_DEFINITIONS)),
         new ViewConfig("view_partial_mapping_loads_event_duration", List.of(EsqlCapabilities.Cap.SET_IN_VIEW_DEFINITIONS)),
         new ViewConfig("nested_partial_mapping_view"),
+        new ViewConfig("view_flattened_paths_mapped"),
         new ViewConfig("view_partially_unmapped_sample_data"),
         new ViewConfig("view_partially_unmapped_conflicting_sample_data"),
         new ViewConfig("view_languages"),
@@ -1249,7 +1276,11 @@ public class CsvTestsDataLoader {
     }
 
     private static void load(RestClient client, TestDataset dataset, IndexCreator indexCreator) throws IOException {
-        logger.debug("Loading dataset [{}] into ES index [{}]", dataset.dataFileName, dataset.indexName);
+        logger.debug(
+            "Loading dataset [{}] into ES index [{}]",
+            dataset.dataGenerator != null ? "generated data" : dataset.dataFileName,
+            dataset.indexName
+        );
         if (dataset.dataStream()) {
             createDataStream(client, dataset);
         } else {
@@ -1257,7 +1288,7 @@ public class CsvTestsDataLoader {
         }
 
         // Some examples only test that the query and mappings are valid, and don't need example data. Use .noData() for those
-        if (dataset.dataFileName != null) {
+        if (dataset.hasData()) {
             loadCsvData(client, dataset.indexName, dataset.streamData(), dataset.allowSubFields, dataset.dataStream());
         }
     }
@@ -1645,7 +1676,8 @@ public class CsvTestsDataLoader {
         @Nullable Map<String, String> dynamicTypeMapping,
         @Nullable String dynamic,
         List<String> inferenceEndpoints,
-        List<EsqlCapabilities.Cap> requiredCapabilities
+        List<EsqlCapabilities.Cap> requiredCapabilities,
+        @Nullable Supplier<String> dataGenerator
     ) {
 
         public TestDataset(String indexName) {
@@ -1660,16 +1692,17 @@ public class CsvTestsDataLoader {
                 null,
                 null,
                 List.of(),
-                List.of()
+                List.of(),
+                null
             );
         }
 
         public TestDataset(String indexName, String mappingFileName, String dataFileName) {
-            this(indexName, mappingFileName, dataFileName, null, true, false, null, null, null, List.of(), List.of());
+            this(indexName, mappingFileName, dataFileName, null, true, false, null, null, null, List.of(), List.of(), null);
         }
 
         public TestDataset(String indexName, String mappingFileName, String dataFileName, String settingFileName) {
-            this(indexName, mappingFileName, dataFileName, settingFileName, true, false, null, null, null, List.of(), List.of());
+            this(indexName, mappingFileName, dataFileName, settingFileName, true, false, null, null, null, List.of(), List.of(), null);
         }
 
         public TestDataset withIndex(String indexName) {
@@ -1684,7 +1717,8 @@ public class CsvTestsDataLoader {
                 dynamicTypeMapping,
                 dynamic,
                 inferenceEndpoints,
-                requiredCapabilities
+                requiredCapabilities,
+                dataGenerator
             );
         }
 
@@ -1700,7 +1734,8 @@ public class CsvTestsDataLoader {
                 dynamicTypeMapping,
                 dynamic,
                 inferenceEndpoints,
-                requiredCapabilities
+                requiredCapabilities,
+                null
             );
         }
 
@@ -1716,7 +1751,29 @@ public class CsvTestsDataLoader {
                 dynamicTypeMapping,
                 dynamic,
                 inferenceEndpoints,
-                requiredCapabilities
+                requiredCapabilities,
+                null
+            );
+        }
+
+        /**
+         * Generates the data instead of reading it from a CSV file. Use this for large data sets that follow simple rules, which
+         * would be unreviewable as a CSV file. The generator returns the CSV content, in the same format as the CSV files.
+         */
+        public TestDataset withGeneratedData(Supplier<String> dataGenerator) {
+            return new TestDataset(
+                indexName,
+                mappingFileName,
+                null,
+                settingFileName,
+                allowSubFields,
+                dataStream,
+                typeMapping,
+                dynamicTypeMapping,
+                dynamic,
+                inferenceEndpoints,
+                requiredCapabilities,
+                dataGenerator
             );
         }
 
@@ -1732,7 +1789,8 @@ public class CsvTestsDataLoader {
                 dynamicTypeMapping,
                 dynamic,
                 inferenceEndpoints,
-                requiredCapabilities
+                requiredCapabilities,
+                dataGenerator
             );
         }
 
@@ -1748,7 +1806,8 @@ public class CsvTestsDataLoader {
                 dynamicTypeMapping,
                 dynamic,
                 inferenceEndpoints,
-                requiredCapabilities
+                requiredCapabilities,
+                dataGenerator
             );
         }
 
@@ -1772,7 +1831,8 @@ public class CsvTestsDataLoader {
                 dynamicTypeMapping,
                 dynamic,
                 inferenceEndpoints,
-                requiredCapabilities
+                requiredCapabilities,
+                dataGenerator
             );
         }
 
@@ -1806,7 +1866,8 @@ public class CsvTestsDataLoader {
                 dynamicTypeMapping,
                 dynamic,
                 inferenceEndpoints,
-                requiredCapabilities
+                requiredCapabilities,
+                dataGenerator
             );
         }
 
@@ -1845,7 +1906,8 @@ public class CsvTestsDataLoader {
                 dynamicTypeMapping,
                 dynamic,
                 inferenceEndpoints,
-                requiredCapabilities
+                requiredCapabilities,
+                dataGenerator
             );
         }
 
@@ -1861,7 +1923,8 @@ public class CsvTestsDataLoader {
                 dynamicTypeMapping,
                 dynamic,
                 List.of(inferenceEndpoints),
-                requiredCapabilities
+                requiredCapabilities,
+                dataGenerator
             );
         }
 
@@ -1877,7 +1940,8 @@ public class CsvTestsDataLoader {
                 dynamicTypeMapping,
                 dynamic,
                 inferenceEndpoints,
-                List.of(requiredCapabilities)
+                List.of(requiredCapabilities),
+                dataGenerator
             );
         }
 
@@ -1896,7 +1960,8 @@ public class CsvTestsDataLoader {
                 dynamicTypeMapping,
                 dynamic,
                 inferenceEndpoints,
-                requiredCapabilities
+                requiredCapabilities,
+                dataGenerator
             );
         }
 
@@ -1916,7 +1981,17 @@ public class CsvTestsDataLoader {
             return getResourceStream("/index/mappings/" + mappingFileName);
         }
 
+        /**
+         * Whether this dataset has data to load, either from a CSV file or generated.
+         */
+        public boolean hasData() {
+            return dataFileName != null || dataGenerator != null;
+        }
+
         public InputStream streamData() {
+            if (dataGenerator != null) {
+                return new ByteArrayInputStream(dataGenerator.get().getBytes(StandardCharsets.UTF_8));
+            }
             return getResourceStream("/data/" + dataFileName);
         }
     }

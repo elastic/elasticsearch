@@ -49,6 +49,7 @@ import org.elasticsearch.columnar.string.SummaryMerger;
 import org.elasticsearch.columnar.string.SummaryPolicy;
 import org.elasticsearch.columnar.string.Vocabulary;
 import org.elasticsearch.columnar.substrate.BlockBytesCodec;
+import org.elasticsearch.columnar.substrate.BlockWindows;
 import org.elasticsearch.columnar.substrate.BytesSink;
 import org.elasticsearch.columnar.substrate.ColumnOutputs;
 import org.elasticsearch.columnar.substrate.ColumnarCodecUtil;
@@ -83,6 +84,8 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
     private final ColumnarFieldTypeSelector typeSelector;
     private final int blockSize;
     private final StringColumnOptionsSelector stringSelector;
+    private final FormatVersion writeVersion;
+    private final int blockWindowSize;
 
     private boolean closed = false;
 
@@ -93,23 +96,37 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
         NumericPipelineSelector pipelineSelector,
         ColumnarFieldTypeSelector typeSelector,
         int blockSize,
-        StringColumnOptionsSelector stringSelector
+        StringColumnOptionsSelector stringSelector,
+        FormatVersion writeVersion,
+        int blockWindowSize
     ) throws IOException {
         this.pipelineSelector = pipelineSelector;
         this.typeSelector = typeSelector;
         this.blockSize = blockSize;
         this.stringSelector = stringSelector;
+        this.writeVersion = writeVersion;
+        this.blockWindowSize = blockWindowSize;
         this.maxDoc = state.segmentInfo.maxDoc();
         this.directory = state.directory;
         this.context = state.context;
         boolean success = false;
         try {
-            data = createOutput(state, ColumNARDocValuesFormat.DATA_EXTENSION, ColumNARDocValuesFormat.DATA_CODEC);
-            addressing = createOutput(state, ColumNARDocValuesFormat.ADDRESSING_EXTENSION, ColumNARDocValuesFormat.ADDRESSING_CODEC);
-            lengths = createOutput(state, ColumNARDocValuesFormat.LENGTHS_EXTENSION, ColumNARDocValuesFormat.LENGTHS_CODEC);
-            navigation = createOutput(state, ColumNARDocValuesFormat.NAVIGATION_EXTENSION, ColumNARDocValuesFormat.NAVIGATION_CODEC);
-            skipIndex = createOutput(state, ColumNARDocValuesFormat.SKIP_EXTENSION, ColumNARDocValuesFormat.SKIP_CODEC);
-            meta = createOutput(state, ColumNARDocValuesFormat.META_EXTENSION, ColumNARDocValuesFormat.META_CODEC);
+            data = createOutput(state, ColumNARDocValuesFormat.DATA_EXTENSION, ColumNARDocValuesFormat.DATA_CODEC, writeVersion);
+            addressing = createOutput(
+                state,
+                ColumNARDocValuesFormat.ADDRESSING_EXTENSION,
+                ColumNARDocValuesFormat.ADDRESSING_CODEC,
+                writeVersion
+            );
+            lengths = createOutput(state, ColumNARDocValuesFormat.LENGTHS_EXTENSION, ColumNARDocValuesFormat.LENGTHS_CODEC, writeVersion);
+            navigation = createOutput(
+                state,
+                ColumNARDocValuesFormat.NAVIGATION_EXTENSION,
+                ColumNARDocValuesFormat.NAVIGATION_CODEC,
+                writeVersion
+            );
+            skipIndex = createOutput(state, ColumNARDocValuesFormat.SKIP_EXTENSION, ColumNARDocValuesFormat.SKIP_CODEC, writeVersion);
+            meta = createOutput(state, ColumNARDocValuesFormat.META_EXTENSION, ColumNARDocValuesFormat.META_CODEC, writeVersion);
             outputs = new ColumnOutputs(data, addressing, lengths, navigation);
             success = true;
         } finally {
@@ -119,12 +136,27 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
         }
     }
 
-    private static IndexOutput createOutput(SegmentWriteState state, String extension, String codec) throws IOException {
+    private StringColumnOptions stringOptions(FieldInfo field, ColumnarFieldType type) {
+        StringColumnOptions options = stringSelector.select(field.name, type);
+        if (options.enablePlainSkipIndex() && writeVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN) == false) {
+            options = options.withPlainSkipIndex(false);
+        }
+        if (options.chunkRangesEnabled() && writeVersion.onOrAfter(FormatVersion.VERSION_PLAIN_CHUNK_RANGES) == false) {
+            options = options.withChunkRanges(false);
+        }
+        if (options.membershipBitsPerValue() > 0 && writeVersion.onOrAfter(FormatVersion.VERSION_MEMBERSHIP_FILTER) == false) {
+            options = options.withMembershipFilter(0);
+        }
+        return options;
+    }
+
+    private static IndexOutput createOutput(SegmentWriteState state, String extension, String codec, FormatVersion writeVersion)
+        throws IOException {
         final String name = IndexFileNames.segmentFileName(state.segmentInfo.name, state.segmentSuffix, extension);
         final IndexOutput out = state.directory.createOutput(name, state.context);
         boolean success = false;
         try {
-            ColumnarCodecUtil.writeHeader(out, codec, FormatVersion.CURRENT, state.segmentInfo.getId(), state.segmentSuffix);
+            ColumnarCodecUtil.writeHeader(out, codec, writeVersion, state.segmentInfo.getId(), state.segmentSuffix);
             success = true;
             return out;
         } finally {
@@ -145,7 +177,7 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
                 () -> ColumnarNumericBinaryDocValues.decodePayloads(valuesProducer.getBinary(field))
             );
             case STRING -> {
-                final StringColumnOptions options = stringSelector.select(field.name, type);
+                final StringColumnOptions options = stringOptions(field, type);
                 writeStringColumn(field, type, options, () -> decodeBlobs(valuesProducer.getBinary(field), options), null);
             }
         }
@@ -163,7 +195,7 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
         switch (type) {
             case LONG, DOUBLE -> writeNumericColumn(field, type, () -> numericMergeCursor(field, mergeState));
             case STRING -> {
-                final StringColumnOptions options = stringSelector.select(field.name, type);
+                final StringColumnOptions options = stringOptions(field, type);
                 final Vocabulary.Terms vocabulary = mergedVocabulary(field, mergeState, options.dictionary(), options.summary()).terms();
                 writeStringColumn(field, type, options, () -> stringMergeCursor(field, mergeState, vocabulary, options), vocabulary);
             }
@@ -692,6 +724,7 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
             pipeline,
             BlockBytesCodec.forId(BlockBytesCodec.IDENTITY_ID),
             SkipIndexCodec.forId(SkipIndexCodec.MULTI_LEVEL_ID),
+            BlockWindows.of(blockWindowSize),
             outputs,
             skipIndex
         );
@@ -763,6 +796,17 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
             }
             totals = new StringColumnValues.Totals(numDocsWithField, numValues, numNullSlots, minLength, maxLength, oneSlotADocument);
         }
+        if (totals.numNullSlots() > 0 && writeVersion.onOrAfter(FormatVersion.VERSION_NO_NULL_SLOTS)) {
+            throw new IllegalStateException(
+                "field ["
+                    + field.name
+                    + "] holds ["
+                    + totals.numNullSlots()
+                    + "] null slots, which format version ["
+                    + writeVersion.version()
+                    + "] cannot write"
+            );
+        }
 
         StringColumnMetadata metadata = StringColumnWriter.write(
             maxDoc,
@@ -774,7 +818,8 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
             directory,
             context,
             outputs,
-            skipIndex
+            skipIndex,
+            blockWindowSize
         );
         fields.add(new FieldEntry(field.number, type, options.singleValued(), metadata));
     }
@@ -821,7 +866,7 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
                 if (entry.type() == ColumnarFieldType.STRING) {
                     meta.writeByte(entry.singleValued() ? ColumNARDocValuesFormat.PLAIN : ColumNARDocValuesFormat.COLUMNAR_PAYLOAD);
                 }
-                entry.metadata().writeTo(meta);
+                entry.metadata().writeTo(meta, writeVersion);
             }
             meta.writeInt(-1);
             CodecUtil.writeFooter(meta);

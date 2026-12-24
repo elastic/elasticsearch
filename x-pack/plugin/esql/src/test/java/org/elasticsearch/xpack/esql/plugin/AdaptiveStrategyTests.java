@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.plugin;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
@@ -21,6 +22,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
@@ -104,6 +106,11 @@ public class AdaptiveStrategyTests extends ESTestCase {
         ExternalDistributionPlan plan = strategy.planDistribution(context);
 
         assertFalse(plan.distributed());
+        assertTrue(AdaptiveStrategy.isLimitOnly(planWithLimit));
+        assertFalse(AdaptiveStrategy.isLimitOnly(source));
+        LogicalPlan limitInFragment = new Limit(Source.EMPTY, limitExpr, EsqlTestUtils.emptySource());
+        assertFalse(AdaptiveStrategy.isLimitOnly(new FragmentExec(limitInFragment)));
+        assertFalse(AdaptiveStrategy.isLimitOnly(createPlanWithAggregation()));
     }
 
     public void testTopNWithMultipleSplitsDistributes() {
@@ -519,6 +526,57 @@ public class AdaptiveStrategyTests extends ESTestCase {
         assertTrue(plan.distributed());
         assertFalse(plan.nodeAssignments().containsKey("index-1"));
         assertEquals(Set.of("search-1", "data-1"), plan.nodeAssignments().keySet());
+    }
+
+    public void testSoftAffinityKeepsSiblingStrideWhenSplitsLessThanNodes() {
+        AdaptiveStrategy affinityStrategy = new AdaptiveStrategy(allNodes -> {
+            List<DiscoveryNode> list = NodeEligibilityStrategy.EXTERNAL_WORKER_NODES.eligibleNodes(allNodes);
+            list.sort(Comparator.comparing(DiscoveryNode::getId));
+            return list;
+        }, true);
+        ExternalDistributionContext context = context(
+            createPlanWithAggregation(),
+            createSplits(3),
+            createNodes(10),
+            new SiblingPlacement(1, 2, false)
+        );
+
+        ExternalDistributionPlan plan = affinityStrategy.planDistribution(context);
+
+        assertTrue(plan.distributed());
+        assertEquals(Set.of("node-3", "node-4", "node-5"), assignedNodeIds(plan));
+    }
+
+    public void testSoftAffinityIsCoordinatorOrderIndependent() {
+        AdaptiveStrategy affinityStrategy = new AdaptiveStrategy(true);
+        DiscoveryNodes nodes = createNodes(5);
+        List<ExternalSplit> splits = createSplits(40);
+        ExternalDistributionPlan first = affinityStrategy.planDistribution(
+            new ExternalDistributionContext(createPlanWithAggregation(), splits, nodes, QueryPragmas.EMPTY)
+        );
+
+        AdaptiveStrategy reversedAffinity = new AdaptiveStrategy(allNodes -> {
+            List<DiscoveryNode> list = new ArrayList<>(NodeEligibilityStrategy.EXTERNAL_WORKER_NODES.eligibleNodes(allNodes));
+            list.sort(Comparator.comparing(DiscoveryNode::getId).reversed());
+            return list;
+        }, true);
+        ExternalDistributionPlan second = reversedAffinity.planDistribution(
+            new ExternalDistributionContext(createPlanWithAggregation(), splits, nodes, QueryPragmas.EMPTY)
+        );
+
+        assertEquals(first.nodeAssignments(), second.nodeAssignments());
+    }
+
+    public void testExternalDistributionPragmaResolvesAdaptiveAffinity() {
+        QueryPragmas adaptiveAffinity = new QueryPragmas(
+            Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "adaptive_affinity").build()
+        );
+        assertTrue(ComputeService.useSoftAffinity(adaptiveAffinity, false));
+        AdaptiveStrategy resolved = (AdaptiveStrategy) ComputeService.resolveExternalDistributionStrategy(adaptiveAffinity, false);
+        assertTrue(resolved.softAffinity());
+
+        QueryPragmas rr = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "round_robin").build());
+        assertFalse(ComputeService.useSoftAffinity(rr, true));
     }
 
     private static ExternalSourceExec createExternalSourceExec() {

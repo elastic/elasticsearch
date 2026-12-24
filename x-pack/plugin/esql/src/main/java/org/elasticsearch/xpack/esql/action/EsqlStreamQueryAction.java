@@ -9,22 +9,19 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
-import org.elasticsearch.compute.operator.PageStreamPublisher;
-
-import java.time.ZoneId;
-import java.util.List;
 
 /**
  * Action type for streaming ES|QL execution on {@code POST /_query/stream}.
  * Unlike {@link EsqlQueryAction}, the response type is {@link ActionResponse.Empty}: the action
- * completes only when compute finishes, so the transport task stays registered and cancellable for
- * the full duration of the query.
+ * completes only when the stream ends: when the consumer gets the footer, cancels or fails the stream, or when the query fails.
+ * So the transport task stays registered and cancellable while the consumer reads the stream.
  *
- * <p>The schema and publisher are delivered out-of-band through
- * {@link EsqlStreamQueryRequest#resultStreamListener()}, which the REST layer sets before dispatching.
- * This keeps {@link org.elasticsearch.rest.action.RestCancellableNodeClient} working unmodified:
+ * <p>The schema and pages are delivered out-of-band to the {@link EsqlStreamListener} of the
+ * {@link EsqlStreamQueryRequest}, which the REST layer sets before dispatching.
+ * This keeps {@link org.elasticsearch.rest.action.RestCancellableNodeClient} working unmodified with {@code store: none}:
  * its close-set entry for the task survives until {@link ActionResponse.Empty} is returned, so a
- * client disconnect issues a task cancellation and {@code isCancelled()} flips correctly.
+ * client disconnect issues a task cancellation and {@code isCancelled()} flips correctly. With the other modes a
+ * disconnect cancels the query only when the client cannot resume the stream, see {@link RestEsqlStreamQueryAction}.
  */
 public class EsqlStreamQueryAction extends ActionType<ActionResponse.Empty> {
 
@@ -34,15 +31,4 @@ public class EsqlStreamQueryAction extends ActionType<ActionResponse.Empty> {
     private EsqlStreamQueryAction() {
         super(NAME);
     }
-
-    /**
-     * Out-of-band handle delivered to the REST layer once analysis is complete and compute is about
-     * to start. Carries the schema, null-column mask, and time zone needed to render the first
-     * NDJSON line (the columns header), plus the {@link PageStreamPublisher} that carries every
-     * subsequent page and the terminal footer. The publisher's lifetime spans the entire query, so
-     * this record is a handle to the full result stream, not merely a start-moment signal. All four
-     * fields are signalled through {@link EsqlStreamQueryRequest#resultStreamListener()} rather than
-     * through the transport action's own response path.
-     */
-    public record ResultStream(List<ColumnInfoImpl> columns, PageStreamPublisher publisher, boolean[] nullColumns, ZoneId zoneId) {}
 }

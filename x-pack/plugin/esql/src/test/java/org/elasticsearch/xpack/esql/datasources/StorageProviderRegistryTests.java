@@ -7,15 +7,22 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.datasources.cache.StorageProviderCache;
+import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.CredentialPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourceConfigDefinition;
+import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
+import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceConfiguration;
 import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceValidator;
@@ -27,12 +34,18 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -98,6 +111,95 @@ public class StorageProviderRegistryTests extends ESTestCase {
         }
     }
 
+    /**
+     * The {@link ThreadContext} given to the registry must reach the {@link RetryableStorageProvider} it builds, so an
+     * async read completing on a thread with an empty context still completes under the issuing context. A registry
+     * that drops the argument fails here.
+     */
+    public void testThreadContextReachesAsyncReadCompletion() throws Exception {
+        String identityHeader = "X-Test-Identity";
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        ExecutorService sdkThread = Executors.newSingleThreadExecutor();
+        StoragePath path = StoragePath.of("s3://bucket/file.csv");
+        try (
+            StorageProviderRegistry registry = new StorageProviderRegistry(
+                Settings.EMPTY,
+                null,
+                () -> false,
+                RetryScheduler.DIRECT,
+                LocalFileAccess.UNRESTRICTED,
+                AdmissionTracker.NOOP,
+                threadContext
+            )
+        ) {
+            // A real object cannot be used: the test must control the completing thread, which a storage SDK callback thread does by
+            // completing the read with an empty ThreadContext.
+            StorageObject leaf = new AbstractTestStorageObject() {
+                @Override
+                public InputStream newStream() {
+                    throw new UnsupportedOperationException();
+                }
+
+                @Override
+                public InputStream newStream(long position, long length) {
+                    throw new UnsupportedOperationException();
+                }
+
+                @Override
+                public long length() {
+                    return 4;
+                }
+
+                @Override
+                public Instant lastModified() {
+                    return Instant.now();
+                }
+
+                @Override
+                public boolean exists() {
+                    return true;
+                }
+
+                @Override
+                public StoragePath path() {
+                    return path;
+                }
+
+                @Override
+                public void readBytesAsync(
+                    long position,
+                    long length,
+                    DirectBufferFactory factory,
+                    Executor executor,
+                    ActionListener<DirectReadBuffer> listener
+                ) {
+                    sdkThread.execute(() -> {
+                        try (ThreadContext.StoredContext ignored = threadContext.newEmptyContext()) {
+                            listener.onResponse(new DirectReadBuffer(ByteBuffer.allocate(4), () -> {}));
+                        }
+                    });
+                }
+            };
+            registry.registerFactory("s3", StorageProviderFactory.noConfigKeys(() -> new MeteredStubStorageProvider(leaf)));
+            StorageObject obj = registry.provider(path).newObject(path, 4);
+            threadContext.putHeader(identityHeader, "issuing-user");
+            PlainActionFuture<String> observed = new PlainActionFuture<>();
+            obj.startReadBytesAsync(
+                0,
+                4,
+                len -> new DirectReadBuffer(ByteBuffer.allocate(len), () -> {}),
+                Runnable::run,
+                ActionListener.wrap(buffer -> {
+                    buffer.close();
+                    observed.onResponse(threadContext.getHeader(identityHeader));
+                }, observed::onFailure)
+            );
+            assertEquals("issuing-user", observed.get(10, TimeUnit.SECONDS));
+        } finally {
+            terminate(sdkThread);
+        }
+    }
+
     public void testLimiterForSchemeCarriesSchemeAndRaisableCarrier() {
         Settings settings = Settings.builder().put("esql.external.max_concurrent_requests", 2).build();
         try (StorageProviderRegistry registry = new StorageProviderRegistry(settings)) {
@@ -152,6 +254,175 @@ public class StorageProviderRegistryTests extends ESTestCase {
             throw new AssertionError(e);
         }
         assertEquals(1, closes.get());
+    }
+
+    public void testPooledProviderSharedAcrossNonStorageOptionsAndIsolatedAcrossSecurityTransportKeys() throws Exception {
+        AtomicInteger factoryCalls = new AtomicInteger();
+        Set<String> providerOwnedKeys = Set.of("access_key", "secret_key", "region", "endpoint");
+        try (StorageProviderRegistry registry = new StorageProviderRegistry(Settings.EMPTY)) {
+            registry.registerFactory("stub", StorageProviderFactory.of(StubStorageProvider::new, cfg -> {
+                factoryCalls.incrementAndGet();
+                return Configured.fromKnownSubset(cfg, cfg, providerOwnedKeys);
+            }, cfg -> new StubStorageProvider(), providerOwnedKeys));
+            Map<String, Object> datasourceBase = Map.of(
+                "access_key",
+                "AKIA_SHARED",
+                "secret_key",
+                "SECRET_SHARED",
+                "region",
+                "us-east-1",
+                "endpoint",
+                "https://s3.example.internal"
+            );
+            Map<String, Object> datasetA = Map.of(
+                ExternalSourceResolver.DATASOURCE_CONFIG_KEY,
+                datasourceBase,
+                "format",
+                "parquet",
+                "schema_resolution",
+                "first_file_wins",
+                "hive_partitioning",
+                false,
+                "partition_detection",
+                "hive",
+                "compression",
+                "gzip",
+                "schema_max_fields",
+                250,
+                "_definition_version",
+                1L
+            );
+            Map<String, Object> datasetB = Map.ofEntries(
+                Map.entry(ExternalSourceResolver.DATASOURCE_CONFIG_KEY, datasourceBase),
+                Map.entry("format", "csv"),
+                Map.entry("schema_resolution", "union_by_name"),
+                Map.entry("hive_partitioning", true),
+                Map.entry("partition_detection", "template"),
+                Map.entry("partition_path", "dt={dt}"),
+                Map.entry("compression", "zstd"),
+                Map.entry("delimiter", "|"),
+                Map.entry("header_row", true),
+                Map.entry("schema_max_fields", 1000),
+                Map.entry("_definition_version", 2L)
+            );
+
+            StorageProvider leaseA = registry.createProvider("stub", Settings.EMPTY, datasetA);
+            StorageProvider leaseB = registry.createProvider("stub", Settings.EMPTY, datasetB);
+            try {
+                assertTrue(StorageProviderCache.isPooledLease(leaseA));
+                assertTrue(StorageProviderCache.isPooledLease(leaseB));
+                assertEquals("datasets on same DataSource must share one pooled provider", 1, factoryCalls.get());
+            } finally {
+                StorageProviderCache.closeLease(leaseA);
+                StorageProviderCache.closeLease(leaseB);
+            }
+
+            Map<String, Object> differentCredentials = Map.of(
+                "access_key",
+                "AKIA_OTHER",
+                "secret_key",
+                "SECRET_SHARED",
+                "region",
+                "us-east-1",
+                "endpoint",
+                "https://s3.example.internal",
+                "schema_resolution",
+                "first_file_wins"
+            );
+            Map<String, Object> differentRegion = Map.of(
+                "access_key",
+                "AKIA_SHARED",
+                "secret_key",
+                "SECRET_SHARED",
+                "region",
+                "us-west-2",
+                "endpoint",
+                "https://s3.example.internal",
+                "schema_resolution",
+                "first_file_wins"
+            );
+            Map<String, Object> differentEndpoint = Map.of(
+                "access_key",
+                "AKIA_SHARED",
+                "secret_key",
+                "SECRET_SHARED",
+                "region",
+                "us-east-1",
+                "endpoint",
+                "https://s3-alt.example.internal",
+                "schema_resolution",
+                "first_file_wins"
+            );
+
+            StorageProvider credLease = registry.createProvider("stub", Settings.EMPTY, differentCredentials);
+            StorageProvider regionLease = registry.createProvider("stub", Settings.EMPTY, differentRegion);
+            StorageProvider endpointLease = registry.createProvider("stub", Settings.EMPTY, differentEndpoint);
+            try {
+                assertEquals("distinct credentials/region/endpoint must build distinct providers", 4, factoryCalls.get());
+            } finally {
+                StorageProviderCache.closeLease(credLease);
+                StorageProviderCache.closeLease(regionLease);
+                StorageProviderCache.closeLease(endpointLease);
+            }
+        }
+    }
+
+    public void testUndeclaredFactoryNeverStripsNonStorageOrCollidingFormatKeys() throws Exception {
+        AtomicInteger undeclaredCalls = new AtomicInteger();
+        StorageProviderFactory undeclaredFactory = StorageProviderFactory.of(StubStorageProvider::new, cfg -> {
+            undeclaredCalls.incrementAndGet();
+            return Configured.fromKnownSubset(cfg, cfg, cfg.keySet());
+        }, cfg -> new StubStorageProvider());
+        assertNull("3-arg StorageProviderFactory.of must leave configKeys() undeclared (null)", undeclaredFactory.configKeys());
+
+        AtomicInteger configFreeCalls = new AtomicInteger();
+        StorageProviderFactory configFreeFactory = StorageProviderFactory.noConfigKeys(() -> {
+            configFreeCalls.incrementAndGet();
+            return new StubStorageProvider();
+        });
+        assertEquals(Set.of(), configFreeFactory.configKeys());
+
+        try (StorageProviderRegistry registry = new StorageProviderRegistry(Settings.EMPTY)) {
+            registry.registerNonStorageKeys(Set.of("colliding_auth", "format_opt"));
+            registry.registerFactory("undeclared", undeclaredFactory);
+            registry.registerFactory("configfree", configFreeFactory);
+
+            StorageProvider u1 = registry.createProvider(
+                "undeclared",
+                Settings.EMPTY,
+                Map.of("endpoint", "https://store", "colliding_auth", "tenant-a", "delimiter", ",")
+            );
+            StorageProvider u1Again = registry.createProvider(
+                "undeclared",
+                Settings.EMPTY,
+                Map.of("endpoint", "https://store", "colliding_auth", "tenant-a", "delimiter", ",")
+            );
+            StorageProvider u2 = registry.createProvider(
+                "undeclared",
+                Settings.EMPTY,
+                Map.of("endpoint", "https://store", "colliding_auth", "tenant-b", "delimiter", ",")
+            );
+            StorageProvider u3 = registry.createProvider(
+                "undeclared",
+                Settings.EMPTY,
+                Map.of("endpoint", "https://store", "colliding_auth", "tenant-a", "delimiter", "|")
+            );
+            try {
+                assertEquals("undeclared factory must not coalesce on non-storage or colliding keys", 3, undeclaredCalls.get());
+            } finally {
+                StorageProviderCache.closeLease(u1);
+                StorageProviderCache.closeLease(u1Again);
+                StorageProviderCache.closeLease(u2);
+                StorageProviderCache.closeLease(u3);
+            }
+
+            // Explicitly config-free factory strips non-storage keys and falls back to the default provider.
+            StorageProvider cf1 = registry.createProvider("configfree", Settings.EMPTY, Map.of("delimiter", ",", "compression", "gzip"));
+            StorageProvider cf2 = registry.createProvider("configfree", Settings.EMPTY, Map.of("delimiter", "|", "compression", "zstd"));
+            assertFalse(StorageProviderCache.isPooledLease(cf1));
+            assertSame(cf1, cf2);
+            assertEquals(1, configFreeCalls.get());
+        }
     }
 
     /**

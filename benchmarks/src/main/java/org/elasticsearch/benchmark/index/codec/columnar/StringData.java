@@ -171,11 +171,33 @@ public enum StringData {
     },
 
     /**
+     * The values of {@link #CLUSTERED_SERVICE} as the primary sort of the index: a handful of values in term
+     * order, each in one run of about an eighth of the column. A run is longer than a chunk, so a term or a
+     * prefix matches whole chunks between the chunk it starts in and the chunk it ends in.
+     */
+    SORTED_SERVICE {
+        @Override
+        boolean ordered() {
+            return true;
+        }
+
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            return CLUSTERED_SERVICE.generate(count, random);
+        }
+    },
+
+    /**
      * A host name on an index sorted by it: thousands of values, each in one run, in term order. This is
      * the shape a primary sort produces, and the one where a filter can find its documents by bisection
      * rather than by comparing every value.
      */
     SORTED_HOSTNAME {
+        @Override
+        boolean ordered() {
+            return true;
+        }
+
         @Override
         BytesRef[] generate(int count, Random random) {
             final String[] vocabulary = new String[5_000];
@@ -193,12 +215,39 @@ public enum StringData {
     },
 
     /**
+     * A host name on an index sorted by it, descending: the values of {@link #SORTED_HOSTNAME} in reverse term
+     * order. Each host holds a long run, so a chunk is often wholly inside a range.
+     */
+    DESCENDING_HOSTNAME {
+        @Override
+        boolean ordered() {
+            return true;
+        }
+
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            final BytesRef[] values = SORTED_HOSTNAME.generate(count, random);
+            for (int i = 0, j = count - 1; i < j; i++, j--) {
+                final BytesRef swap = values[i];
+                values[i] = values[j];
+                values[j] = swap;
+            }
+            return values;
+        }
+    },
+
+    /**
      * A pod name on an index sorted by it: the same large vocabulary as {@link #POD_NAME}, in term order,
      * each name in one run. A vocabulary this large is beyond what a bounded dictionary can hold, so the
      * column stays plain — but the values arrive in runs, which is the shape both the compressor and the
      * bisection over a sorted column exploit best.
      */
     SORTED_POD_NAME {
+        @Override
+        boolean ordered() {
+            return true;
+        }
+
         @Override
         BytesRef[] generate(int count, Random random) {
             final String[] vocabulary = new String[50_000];
@@ -209,6 +258,28 @@ public enum StringData {
             final BytesRef[] values = new BytesRef[count];
             for (int i = 0; i < count; i++) {
                 values[i] = bytes(vocabulary[Math.min((int) ((long) i * vocabulary.length / count), vocabulary.length - 1)]);
+            }
+            return values;
+        }
+    },
+
+    /**
+     * A pod name on an index sorted by it, descending: the values of {@link #SORTED_POD_NAME} in reverse term
+     * order. A descending column is not bisected, so a plain skip index is the only thing that narrows a search.
+     */
+    DESCENDING_POD_NAME {
+        @Override
+        boolean ordered() {
+            return true;
+        }
+
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            final BytesRef[] values = SORTED_POD_NAME.generate(count, random);
+            for (int i = 0, j = count - 1; i < j; i++, j--) {
+                final BytesRef swap = values[i];
+                values[i] = values[j];
+                values[j] = swap;
             }
             return values;
         }
@@ -267,6 +338,36 @@ public enum StringData {
         }
     },
 
+    /** Random hex of one width, 16 bytes: a short key, so a chunk holds as many values as it can and a filter is at its largest. */
+    RANDOM_FIXED_WIDTH {
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            final BytesRef[] values = new BytesRef[count];
+            for (int i = 0; i < count; i++) {
+                values[i] = bytes(String.format(java.util.Locale.ROOT, "%016x", random.nextLong()));
+            }
+            return values;
+        }
+    },
+
+    /** Random letters of 4 to 40 bytes, so no two values share a length for long and the length filter prunes little. */
+    RANDOM_VARIABLE_WIDTH {
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            final BytesRef[] values = new BytesRef[count];
+            final StringBuilder builder = new StringBuilder(40);
+            for (int i = 0; i < count; i++) {
+                builder.setLength(0);
+                final int length = 4 + random.nextInt(37);
+                for (int c = 0; c < length; c++) {
+                    builder.append((char) ('a' + random.nextInt(26)));
+                }
+                values[i] = bytes(builder.toString());
+            }
+            return values;
+        }
+    },
+
     /** A trace id: entirely distinct, and long enough that the values dominate the column. */
     TRACE_ID {
         @Override
@@ -302,9 +403,127 @@ public enum StringData {
             }
             return clustered;
         }
+    },
+
+    /** Time-ordered identifiers: a millisecond timestamp prefix that rises with bounded disorder, then random bits. Every value is distinct. */
+    UUID_V7 {
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            final BytesRef[] values = new BytesRef[count];
+            final StringBuilder builder = new StringBuilder(36);
+            for (int i = 0; i < count; i++) {
+                final long millis = 1_700_000_000_000L + i / 8 + random.nextInt(200);
+                builder.setLength(0);
+                hex(builder, millis >>> 16, 8).append('-');
+                hex(builder, millis & 0xFFFF, 4).append("-7");
+                hex(builder, random.nextInt(1 << 12), 3).append('-');
+                hex(builder, 0x8000 | random.nextInt(1 << 14), 4).append('-');
+                hex(builder, random.nextLong() & 0xFFFFFFFFFFFFL, 12);
+                values[i] = bytes(builder.toString());
+            }
+            return values;
+        }
+    },
+
+    /** {@link #CLUSTERED_POD_NAME} behind a long prefix that every value shares. */
+    LONG_PREFIX_CLUSTERED_POD_NAME {
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            final BytesRef[] values = CLUSTERED_POD_NAME.generate(count, random);
+            for (int i = 0; i < count; i++) {
+                values[i] = bytes("https://example.internal/services/checkout/pods/" + values[i].utf8ToString());
+            }
+            return values;
+        }
+    },
+
+    /**
+     * The secondary field of an index sort whose primary groups hold 2,048 documents, an eighth of the 16,384 values of a
+     * default chunk. Each group repeats 64 hosts of its own in order, so a chunk spans several groups and the range of its
+     * values is wide.
+     */
+    SECONDARY_SORT_SMALL_GROUPS {
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            return secondarySort(count, random, 2_048);
+        }
+    },
+
+    /** {@link #SECONDARY_SORT_SMALL_GROUPS} with groups of 16,384 documents, the values of a default chunk. */
+    SECONDARY_SORT_CHUNK_GROUPS {
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            return secondarySort(count, random, 16_384);
+        }
+    },
+
+    /** {@link #SECONDARY_SORT_SMALL_GROUPS} with groups of 131,072 documents, eight default chunks. */
+    SECONDARY_SORT_LARGE_GROUPS {
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            return secondarySort(count, random, 131_072);
+        }
+    },
+
+    /** Runs of 64 equal values, each run a term chosen uniformly from the whole vocabulary: few value changes, no pruning. */
+    RUNS_UNRELATED_POD_NAME {
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            final String[] vocabulary = podVocabulary();
+            final BytesRef[] values = new BytesRef[count];
+            BytesRef run = null;
+            for (int i = 0; i < count; i++) {
+                if (i % 64 == 0) {
+                    run = bytes(vocabulary[random.nextInt(vocabulary.length)]);
+                }
+                values[i] = run;
+            }
+            return values;
+        }
     };
 
+    private static BytesRef[] secondarySort(int count, Random random, int requestedGroupSize) {
+        final String[] vocabulary = podVocabulary();
+        final int hostsPerGroup = 64;
+        final BytesRef[] values = new BytesRef[count];
+        // NOTE: two groups at least, as these shapes are not in order and a single group would be.
+        final int groupSize = Math.min(requestedGroupSize, Math.max(1, count / 2));
+        for (int from = 0; from < count; from += groupSize) {
+            final int to = Math.min(count, from + groupSize);
+            final String[] hosts = new String[hostsPerGroup];
+            for (int i = 0; i < hostsPerGroup; i++) {
+                hosts[i] = vocabulary[random.nextInt(vocabulary.length)];
+            }
+            java.util.Arrays.sort(hosts);
+            for (int i = from; i < to; i++) {
+                values[i] = bytes(hosts[(int) ((long) (i - from) * hostsPerGroup / (to - from))]);
+            }
+        }
+        return values;
+    }
+
+    private static String[] podVocabulary() {
+        final String[] vocabulary = new String[50_000];
+        for (int i = 0; i < vocabulary.length; i++) {
+            vocabulary[i] = "checkout-7d9f8b6c4-" + Integer.toString(i, 36) + "xk";
+        }
+        java.util.Arrays.sort(vocabulary);
+        return vocabulary;
+    }
+
+    private static StringBuilder hex(StringBuilder builder, long value, int digits) {
+        for (int shift = (digits - 1) * 4; shift >= 0; shift -= 4) {
+            builder.append(Character.forDigit((int) ((value >>> shift) & 0xF), 16));
+        }
+        return builder;
+    }
+
     abstract BytesRef[] generate(int count, Random random);
+
+    /** Whether the values are in term order, ascending or descending, which is what a plain skip index needs to be written. */
+    boolean ordered() {
+        return false;
+    }
 
     /** {@code headPercent} of the values drawn from sixteen repeated paths, the rest distinct to the index. */
     private static BytesRef[] headOverDistinctTail(int headPercent, int count, Random random) {

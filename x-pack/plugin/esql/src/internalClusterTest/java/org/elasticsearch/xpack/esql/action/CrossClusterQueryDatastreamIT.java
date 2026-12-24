@@ -48,6 +48,7 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
 import java.io.IOException;
+import java.time.Instant;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -125,7 +126,8 @@ public class CrossClusterQueryDatastreamIT extends AbstractCrossClusterTestCase 
                         "type=double,time_series_metric=gauge"
                     )
             );
-            client.prepareIndex(indexName).setSource("@timestamp", "2024-04-15T00:00:00Z", "host", "a", "cpu", 0.5).get();
+            // the info commands read the most recent day by default
+            client.prepareIndex(indexName).setSource("@timestamp", Instant.now().toString(), "host", "a", "cpu", 0.5).get();
             client.admin().indices().prepareRefresh(indexName).get();
             assertAcked(
                 client.execute(

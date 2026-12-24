@@ -11,6 +11,8 @@ import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
 import org.elasticsearch.xpack.esql.plan.logical.Dissect;
@@ -22,16 +24,19 @@ import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Grok;
 import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.InsertEmptyBuckets;
+import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.IpLocation;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MMR;
 import org.elasticsearch.xpack.esql.plan.logical.MvExpand;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.PackDims;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.RegisteredDomain;
 import org.elasticsearch.xpack.esql.plan.logical.Sample;
 import org.elasticsearch.xpack.esql.plan.logical.SampledAggregate;
+import org.elasticsearch.xpack.esql.plan.logical.SampledTimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.SparklineGenerateEmptyBuckets;
 import org.elasticsearch.xpack.esql.plan.logical.Subquery;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
@@ -43,13 +48,17 @@ import org.elasticsearch.xpack.esql.plan.logical.UriParts;
 import org.elasticsearch.xpack.esql.plan.logical.UserAgent;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.FuseScoreEval;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Completion;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Decision;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.show.ShowInfo;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.ChangePointExec;
 import org.elasticsearch.xpack.esql.plan.physical.DissectExec;
+import org.elasticsearch.xpack.esql.plan.physical.DistinctByExec;
 import org.elasticsearch.xpack.esql.plan.physical.EnrichExec;
 import org.elasticsearch.xpack.esql.plan.physical.EqlSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
@@ -57,18 +66,22 @@ import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.FuseScoreEvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.GrokExec;
+import org.elasticsearch.xpack.esql.plan.physical.HashJoinExec;
 import org.elasticsearch.xpack.esql.plan.physical.HighlightExec;
 import org.elasticsearch.xpack.esql.plan.physical.InsertEmptyBucketsExec;
+import org.elasticsearch.xpack.esql.plan.physical.IntoExec;
 import org.elasticsearch.xpack.esql.plan.physical.IpLocationExec;
 import org.elasticsearch.xpack.esql.plan.physical.LocalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.MMRExec;
 import org.elasticsearch.xpack.esql.plan.physical.MvExpandExec;
+import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.PackDimsExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.plan.physical.RegisteredDomainExec;
 import org.elasticsearch.xpack.esql.plan.physical.SampleExec;
 import org.elasticsearch.xpack.esql.plan.physical.SampledAggregateExec;
+import org.elasticsearch.xpack.esql.plan.physical.SampledTimeSeriesAggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.ShowExec;
 import org.elasticsearch.xpack.esql.plan.physical.SparklineGenerateEmptyBucketsExec;
 import org.elasticsearch.xpack.esql.plan.physical.TimeSeriesAggregateExec;
@@ -78,10 +91,12 @@ import org.elasticsearch.xpack.esql.plan.physical.UnpackDimsExec;
 import org.elasticsearch.xpack.esql.plan.physical.UriPartsExec;
 import org.elasticsearch.xpack.esql.plan.physical.UserAgentExec;
 import org.elasticsearch.xpack.esql.plan.physical.inference.CompletionExec;
+import org.elasticsearch.xpack.esql.plan.physical.inference.DecisionExec;
 import org.elasticsearch.xpack.esql.plan.physical.inference.DenseVectorExec;
 import org.elasticsearch.xpack.esql.plan.physical.inference.RerankExec;
 import org.elasticsearch.xpack.esql.planner.AbstractPhysicalOperationProviders;
 
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -125,7 +140,8 @@ public class MapperUtils {
                 eql.mode(),
                 eql.output(),
                 eql.pushedLimit(),
-                eql.preResolvedFieldCaps()
+                eql.preResolvedFieldCaps(),
+                eql.requestFilter()
             );
         }
 
@@ -200,6 +216,19 @@ public class MapperUtils {
             );
         }
 
+        if (p instanceof Decision decision) {
+            return new DecisionExec(
+                decision.source(),
+                child,
+                decision.inferenceId(),
+                decision.inputFields(),
+                decision.questions(),
+                decision.confidence(),
+                decision.generatedAttributes(),
+                decision.timeout()
+            );
+        }
+
         if (p instanceof DenseVector denseVector) {
             return new DenseVectorExec(
                 denseVector.source(),
@@ -233,6 +262,10 @@ public class MapperUtils {
 
         if (p instanceof MvExpand mvExpand) {
             return new MvExpandExec(mvExpand.source(), child, mvExpand.target(), mvExpand.expanded());
+        }
+
+        if (p instanceof NestedExpand expand) {
+            return new NestedExpandExec(expand.source(), child, expand.path(), expand.expanded(), expand.paths(), null);
         }
 
         if (p instanceof Fetch fetch) {
@@ -375,6 +408,18 @@ public class MapperUtils {
 
     static AggregateExec aggExec(Aggregate aggregate, PhysicalPlan child, AggregatorMode aggMode, List<Attribute> intermediateAttributes) {
         AggregateExec exec = switch (aggregate) {
+            case SampledTimeSeriesAggregate ts -> new SampledTimeSeriesAggregateExec(
+                aggregate.source(),
+                child,
+                aggregate.groupings(),
+                aggregate.aggregates(),
+                aggMode,
+                intermediateAttributes,
+                null,
+                ts.timeBucket(),
+                ts.sampleProbability(),
+                ts.seed()
+            );
             case TimeSeriesAggregate ts -> new TimeSeriesAggregateExec(
                 aggregate.source(),
                 child,
@@ -392,6 +437,7 @@ public class MapperUtils {
                 sample.aggregates(),
                 sample.originalAggregates(),
                 sample.sampleProbability(),
+                sample.seed(),
                 aggMode,
                 intermediateAttributes,
                 AbstractPhysicalOperationProviders.intermediateAttributes(sample.originalAggregates(), sample.groupings()),
@@ -408,6 +454,57 @@ public class MapperUtils {
             );
         };
         return stampOrigin(exec, aggregate);
+    }
+
+    static PhysicalPlan mapIntoWrite(Into into, PhysicalPlan child) {
+        return new IntoExec(
+            into.source(),
+            child,
+            into.destination(),
+            into.options(),
+            into.child().output(),
+            into.output(),
+            IntoExec.Mode.WRITE
+        );
+    }
+
+    /**
+     * Maps {@code hashJoin}, whose build side is the data in {@code right}, over {@code left}, the probe side mapped where the join
+     * runs, and projects the result to the join's output.
+     */
+    static PhysicalPlan mapHashJoin(HashJoin hashJoin, PhysicalPlan left, LocalSourceExec right) {
+        return new ProjectExec(hashJoin.source(), mapHashJoinUnprojected(hashJoin, left, right), hashJoin.output());
+    }
+
+    /**
+     * Maps {@code hashJoin} like {@link #mapHashJoin}, without the projection to the join's output, so its output also has the join
+     * marker. A data node maps it this way: there a projection would reference every column of the probe side, which would make
+     * {@code InsertFieldExtraction} load all of them. As for a {@code LOOKUP JOIN}, the plan above reads only the columns it needs, and
+     * the projection {@code ProjectAwayColumns} adds to the fragment fixes the columns sent back.
+     */
+    static PhysicalPlan mapHashJoinUnprojected(HashJoin hashJoin, PhysicalPlan left, LocalSourceExec right) {
+        ReferenceAttribute marker = Mapper.newJoinMarker(hashJoin.source());
+        List<Attribute> addedFields = new ArrayList<>(hashJoin.addedFields());
+        // The lookup operator appends the match position before the column loaders append the build values.
+        addedFields.addFirst(marker);
+        PhysicalPlan join = new HashJoinExec(
+            hashJoin.source(),
+            left,
+            right,
+            hashJoin.leftFields(),
+            hashJoin.rightFields(),
+            addedFields,
+            hashJoin.repeatedKeys()
+        );
+        // `INNER` tells operator to filter out non-matched outputs
+        if (hashJoin.config().type() == JoinTypes.INNER) {
+            join = new FilterExec(hashJoin.source(), join, new IsNotNull(hashJoin.source(), marker));
+        }
+        if (hashJoin.unique()) {
+            // `UNIQUE` tells operator to throw on duplicate matches
+            join = new DistinctByExec(hashJoin.source(), join, marker, true);
+        }
+        return join;
     }
 
     static PhysicalPlan unsupported(LogicalPlan p) {

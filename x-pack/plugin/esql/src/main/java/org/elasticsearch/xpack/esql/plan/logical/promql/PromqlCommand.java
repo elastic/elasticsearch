@@ -34,6 +34,7 @@ import org.elasticsearch.xpack.esql.expression.function.TimestampBoundsAware;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
 import org.elasticsearch.xpack.esql.parser.promql.PromqlLogicalPlanBuilder;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MayNeedSnapshot;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.promql.operator.VectorBinaryArithmetic;
 import org.elasticsearch.xpack.esql.plan.logical.promql.operator.VectorBinaryComparison;
@@ -61,8 +62,15 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
 /**
  * Container plan for embedded PromQL queries.
  * Gets eliminated by the analyzer once the query is validated.
+ * <p>
+ * It may need a snapshot, because its operators can become joins that run a sub plan.
  */
-public class PromqlCommand extends UnaryPlan implements TelemetryAware, TimestampAware, TimestampBoundsAware.OfLogicalPlan {
+public class PromqlCommand extends UnaryPlan
+    implements
+        TelemetryAware,
+        TimestampAware,
+        TimestampBoundsAware.OfLogicalPlan,
+        MayNeedSnapshot {
     /**
      * The name of the column containing the step value (aka time bucket) in range queries.
      */

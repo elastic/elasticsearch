@@ -144,16 +144,23 @@ public class RemoteClusterSecurityDataStreamEsqlRcs1IT extends AbstractRemoteClu
      * has there, so it returns what the same query returns without it: the documents DLS lets through, with the fields FLS
      * grants. The roles name the data stream, and its two documents are in different backing indices.
      * <p>
-     * A user who may read the data stream through its alias only isn't here. The snapshot that the fetch reads names the
-     * backing indices, so it is denied to that user.
+     * One user may read the data stream through its alias only, and can't name its backing indices.
      */
     static void doTestTheFetchPhaseWithFlsAndDls() throws IOException {
         // the pragma that turns the fetch on needs a snapshot build, and a fetch across clusters needs the query snapshot
         if (Build.current().isSnapshot() == false || EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled() == false) {
             return;
         }
-        for (String user : List.of("logs_foo_all", "logs_foo_16_only", "logs_foo_after_2021", "fls_user_logs_pattern")) {
-            for (String index : List.of("logs-foo", "logs-*")) {
+        List<String> users = List.of(
+            "logs_foo_all",
+            "logs_foo_16_only",
+            "logs_foo_after_2021",
+            "fls_user_logs_pattern",
+            "logs_foo_after_2021_alias"
+        );
+        for (String user : users) {
+            boolean throughTheAlias = user.equals("logs_foo_after_2021_alias");
+            for (String index : throughTheAlias ? List.of("alias-foo", "alias-*") : List.of("logs-foo", "logs-*")) {
                 String command = "FROM my_remote_cluster:" + index + " | SORT data_stream.namespace | LIMIT 2";
                 Map<String, Object> eager = entityAsMap(runESQLCommandAgainstQueryCluster(user, command, false));
                 Map<String, Object> fetched = entityAsMap(runESQLCommandAgainstQueryCluster(user, command, true));
@@ -365,6 +372,18 @@ public class RemoteClusterSecurityDataStreamEsqlRcs1IT extends AbstractRemoteClu
     }
 
     static void doTestDataStreamsWithFlsAndDls() throws IOException {
+        for (String alias : List.of("alias-foo", "alias-*")) {
+            // the role of the alias lets one of the two documents through
+            assertMap(
+                entityAsMap(
+                    runESQLCommandAgainstQueryCluster(
+                        "logs_foo_after_2021_alias",
+                        "FROM my_remote_cluster:" + alias + " | INLINE STATS c = COUNT(*) | STATS rows = COUNT(*), c = MAX(c)"
+                    )
+                ),
+                matchesMap().extraOk().entry("values", matchesList().item(matchesList().item(1).item(1)))
+            );
+        }
         // DLS
         MapMatcher twoResults = matchesMap().extraOk().entry("values", matchesList().item(matchesList().item(2)));
         MapMatcher oneResult = matchesMap().extraOk().entry("values", matchesList().item(matchesList().item(1)));

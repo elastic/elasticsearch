@@ -79,8 +79,8 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
          */
         BATCHED,
         /**
-         * {@link BatchedTopNCollector} when it supports the sort and the shard's index sort leads with a computed key, the top N
-         * collectors of Lucene otherwise.
+         * {@link BatchedTopNCollector} when it supports the sort and the shard's index sort leads with a computed key that
+         * lets it stop early on the sort, the top N collectors of Lucene otherwise.
          */
         AUTO;
 
@@ -92,7 +92,7 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
                 case LUCENE -> false;
                 case BATCHED -> BatchedTopNCollector.supports(shardContext, sorts, needsScore);
                 case AUTO -> BatchedTopNCollector.supports(shardContext, sorts, needsScore)
-                    && BatchedTopNCollector.sortedOnComputedKey(shardContext);
+                    && BatchedTopNCollector.sortedOnQueryKey(shardContext, sorts);
             };
         }
     }
@@ -418,7 +418,6 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         } else {
             this.sharedBound = null;
         }
-        driverContext.breaker().addEstimateBytesAndMaybeBreak(reserveSize(), "esql lucene topn");
     }
 
     @Override
@@ -508,7 +507,9 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
             sorts.size(),
             needsScore,
             matchesAllDocs,
-            sharedBound
+            sharedBound,
+            driverContext.breaker(),
+            reserveSize()
         );
     }
 
@@ -598,7 +599,7 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
 
     @Override
     protected void additionalClose() {
-        Releasables.close(collector, () -> driverContext.breaker().addWithoutBreaking(-reserveSize()));
+        Releasables.close(collector);
     }
 
     private long reserveSize() {

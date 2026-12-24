@@ -209,31 +209,36 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
 
     /**
      * The planner's default collects with {@link LuceneTopNSourceOperator.CollectorKind#BATCHED} only on an index sort that leads
-     * with a computed key.
+     * with a computed key of the sort field, in the order of the query.
      */
-    public void testAutoPicksBatchedOnComputedKey() throws IOException {
+    public void testAutoPicksBatchedOnQueryKey() throws IOException {
         Settings.Builder settings = Settings.builder();
-        boolean computed = false;
-        switch (between(0, 2)) {
+        boolean sortedOnKey = false;
+        switch (between(0, 3)) {
             case 0 -> {
             }
             case 1 -> settings.putList("index.sort.field", "v");
             case 2 -> {
-                settings.put("index.sort", "DATE_TRUNC(1 hour, v) DESC");
-                computed = true;
+                settings.put("index.sort", "DATE_TRUNC(1 hour, v) DESC NULLS LAST");
+                sortedOnKey = true;
             }
+            case 3 -> settings.put("index.sort", "DATE_TRUNC(1 hour, t) DESC NULLS LAST");
             default -> throw new AssertionError();
         }
-        boolean expected = computed;
+        SortOrder order = randomFrom(SortOrder.values());
+        String missing = randomFrom("_first", "_last");
+        boolean expected = sortedOnKey && order == SortOrder.DESC && missing.equals("_last");
         MapperService mapperService = createMapperService(settings.build(), """
-            {"_doc": {"properties": {"v": {"type": "date"}}}}""");
+            {"_doc": {"properties": {"v": {"type": "date"}, "t": {"type": "date"}}}}""");
         withLuceneIndex(
             mapperService,
-            iw -> iw.addDocuments(mapperService.documentMapper().parse(source("0", b -> b.field("v", START), null)).docs()),
+            iw -> iw.addDocuments(
+                mapperService.documentMapper().parse(source("0", b -> b.field("v", START).field("t", START), null)).docs()
+            ),
             reader -> {
                 var ctx = createSearchExecutionContext(mapperService, newSearcher(reader));
                 ShardContext shardContext = new EsPhysicalOperationProviders.DefaultShardContext(0, () -> {}, ctx, AliasFilter.EMPTY);
-                List<SortBuilder<?>> sorts = List.of(new FieldSortBuilder("v").order(SortOrder.DESC));
+                List<SortBuilder<?>> sorts = List.of(new FieldSortBuilder("v").order(order).missing(missing));
                 assertThat(LuceneTopNSourceOperator.CollectorKind.AUTO.batched(shardContext, sorts, false), equalTo(expected));
                 assertThat(LuceneTopNSourceOperator.CollectorKind.AUTO.batched(shardContext, sorts, true), equalTo(false));
                 assertThat(LuceneTopNSourceOperator.CollectorKind.BATCHED.batched(shardContext, sorts, false), equalTo(true));
@@ -282,7 +287,7 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
     }
 
     /**
-     * A {@code long} field with binary doc values on an index sorted first on a computed key in the order of the query.
+     * A {@code long} field with binary doc values on an index sorted first on a computed key of another field.
      */
     public void testBinaryLongOnComputedKey() throws IOException {
         Settings settings = Settings.builder()
@@ -305,14 +310,13 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
             var ctx = createSearchExecutionContext(mapperService, newSearcher(reader));
             ShardContext shardContext = new EsPhysicalOperationProviders.DefaultShardContext(0, () -> {}, ctx, AliasFilter.EMPTY);
             List<SortBuilder<?>> sorts = List.of(new FieldSortBuilder("v").order(SortOrder.DESC).missing("_last"));
-            assertThat(LuceneTopNSourceOperator.CollectorKind.AUTO.batched(shardContext, sorts, false), equalTo(true));
             LimitedBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(100));
             List<Integer> docs = run(
                 shardContext,
                 Queries.ALL_DOCS_INSTANCE,
                 sorts,
                 3,
-                LuceneTopNSourceOperator.CollectorKind.AUTO,
+                LuceneTopNSourceOperator.CollectorKind.BATCHED,
                 breaker
             );
             assertThat(breaker.getUsed(), equalTo(0L));

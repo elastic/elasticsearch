@@ -235,15 +235,17 @@ final class BatchedTopNCollector implements TopNCollector {
     }
 
     /**
-     * Whether the index sort of the shard leads with a computed key.
+     * Whether the index sort of the shard leads with a key of the sort field that lets the collector stop early.
      */
-    static boolean sortedOnComputedKey(ShardContext shardContext) {
+    static boolean sortedOnQueryKey(ShardContext shardContext, List<SortBuilder<?>> sorts) {
         List<LeafReaderContext> leaves = shardContext.searcher().getIndexReader().leaves();
         if (leaves.isEmpty()) {
             return false;
         }
+        FieldSortBuilder sort = (FieldSortBuilder) sorts.getFirst();
+        String field = shardContext.fieldType(sort.getFieldName()).name();
         Sort indexSort = leaves.getFirst().reader().getMetaData().sort();
-        return indexSort != null && indexSort.getSort()[0] instanceof ComputedKeySortField;
+        return nonDecreasingKey(shardContext, indexSort, field, sort.order() == SortOrder.ASC, "_first".equals(sort.missing())) != null;
     }
 
     BatchedTopNCollector(
@@ -454,12 +456,17 @@ final class BatchedTopNCollector implements TopNCollector {
     }
 
     /**
-     * The key the leaf is sorted on first if it never decreases over the values of the leaf and sorts like the query,
-     * documents without a value included, or {@code null}.
+     * The key of {@code field} if {@code indexSort} leads with a computed key of it that never decreases and orders like the
+     * query, or {@code null}.
      */
     @Nullable
-    private NonDecreasingKey nonDecreasingKey(LeafReader reader) throws IOException {
-        Sort indexSort = reader.getMetaData().sort();
+    private static NonDecreasingKey nonDecreasingKey(
+        ShardContext shardContext,
+        @Nullable Sort indexSort,
+        String field,
+        boolean ascending,
+        boolean missingFirst
+    ) {
         if (indexSort == null || (indexSort.getSort()[0] instanceof ComputedKeySortField) == false) {
             return null;
         }
@@ -468,7 +475,16 @@ final class BatchedTopNCollector implements TopNCollector {
             return null;
         }
         IndexSortParser parser = IndexSortParser.get();
-        NonDecreasingKey key = parser == null ? null : parser.nonDecreasingKey(first.getField(), field, shardContext::fieldType);
+        return parser == null ? null : parser.nonDecreasingKey(first.getField(), field, shardContext::fieldType);
+    }
+
+    /**
+     * The key the leaf is sorted on first if it never decreases over the values of the leaf and sorts like the query,
+     * documents without a value included, or {@code null}.
+     */
+    @Nullable
+    private NonDecreasingKey nonDecreasingKey(LeafReader reader) throws IOException {
+        NonDecreasingKey key = nonDecreasingKey(shardContext, reader.getMetaData().sort(), field, ascending, missingFirst);
         if (key == null) {
             return null;
         }

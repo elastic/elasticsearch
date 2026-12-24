@@ -15,6 +15,7 @@ import org.apache.lucene.index.PointValues;
 import org.apache.lucene.search.CollectionTerminatedException;
 import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.ScoreDoc;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.compute.lucene.ShardContext;
 import org.elasticsearch.compute.lucene.query.LuceneOperator.LuceneScorer;
 import org.elasticsearch.compute.lucene.query.LuceneTopNSourceOperator.PerShardCollector;
@@ -58,6 +59,11 @@ final class LuceneTopNCollector implements TopNCollector {
     @Nullable
     private final DateFieldMapper.Resolution boundResolution;
     private final boolean skipShard;
+    private final CircuitBreaker breaker;
+    /**
+     * The bytes charged to the breaker for the queue of Lucene's collector.
+     */
+    private final long reservedBytes;
 
     /**
      * The segment whose point value range is cached in {@link #boundLeafRange}.
@@ -75,7 +81,9 @@ final class LuceneTopNCollector implements TopNCollector {
         int sortKeys,
         boolean needsScore,
         boolean matchesAllDocs,
-        @Nullable SharedBound shared
+        @Nullable SharedBound shared,
+        CircuitBreaker breaker,
+        long reservedBytes
     ) throws IOException {
         this.shardContext = shardContext;
         this.limit = limit;
@@ -85,6 +93,10 @@ final class LuceneTopNCollector implements TopNCollector {
         this.boundResolution = shared == null ? null : resolution(shardContext, shared.field());
         this.collector = provider.newPerShardCollector(shardContext, boundResolution != null, matchesAllDocs);
         this.skipShard = cannotBeatBound();
+        this.breaker = breaker;
+        this.reservedBytes = reservedBytes;
+        // Last, so nothing is charged if the constructor fails
+        breaker.addEstimateBytesAndMaybeBreak(reservedBytes, "esql lucene topn");
     }
 
     @Override
@@ -118,7 +130,9 @@ final class LuceneTopNCollector implements TopNCollector {
     }
 
     @Override
-    public void close() {}
+    public void close() {
+        breaker.addWithoutBreaking(-reservedBytes);
+    }
 
     @Override
     public Hits hits() {

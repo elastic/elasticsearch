@@ -95,7 +95,7 @@ public class UnionAllOutputReferencesTests extends ESTestCase {
         return new ReferenceAttribute(Source.EMPTY, null, name, DataType.KEYWORD, Nullability.FALSE, id, false);
     }
 
-    private static List<Attribute> attributes(int width) {
+    static List<Attribute> attributes(int width) {
         List<Attribute> attributes = new ArrayList<>(width);
         for (int i = 0; i < width; i++) {
             attributes.add(attribute("field" + i, new NameId()));
@@ -103,15 +103,15 @@ public class UnionAllOutputReferencesTests extends ESTestCase {
         return attributes;
     }
 
-    private static LogicalPlan relation(String name, List<Attribute> attributes) {
+    static LogicalPlan relation(String name, List<Attribute> attributes) {
         return new EsRelation(Source.EMPTY, name, IndexMode.STANDARD, Map.of(), Map.of(), Map.of(), attributes);
     }
 
-    private static class CountingList extends AbstractList<Attribute> {
+    static class CountingList extends AbstractList<Attribute> {
         private final List<Attribute> attributes;
-        private int reads;
+        int reads;
 
-        private CountingList(List<Attribute> attributes) {
+        CountingList(List<Attribute> attributes) {
             this.attributes = attributes;
         }
 

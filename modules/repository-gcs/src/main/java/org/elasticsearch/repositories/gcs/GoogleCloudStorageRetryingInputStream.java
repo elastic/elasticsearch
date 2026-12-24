@@ -89,7 +89,6 @@ class GoogleCloudStorageRetryingInputStream extends RetryingInputStream<Long> {
                     if (lastGeneration == null) {
                         lastGeneration = parseGenerationHeader(resp);
                     }
-
                     final Long contentLength = resp.getHeaders().getContentLength();
                     InputStream content = new InputStreamWithStorageReference(resp.getContent(), storageRef);
                     toRelease = null;
@@ -148,7 +147,9 @@ class GoogleCloudStorageRetryingInputStream extends RetryingInputStream<Long> {
                 return false;
             }
             return switch (action) {
-                case OPEN -> BaseService.EXCEPTION_HANDLER.shouldRetry(e, null);
+                // the SDK handler only knows the JDK socket exception types, see `isRetryableHttpClientException`
+                case OPEN -> BaseService.EXCEPTION_HANDLER.shouldRetry(e, null)
+                    || GoogleCloudStorageClientBuilder.isRetryableHttpClientException(e);
                 case READ -> e instanceof StorageException;
             };
         }

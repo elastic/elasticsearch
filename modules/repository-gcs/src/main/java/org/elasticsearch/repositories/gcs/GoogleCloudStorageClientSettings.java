@@ -8,7 +8,8 @@
  */
 package org.elasticsearch.repositories.gcs;
 
-import com.google.api.client.http.javanet.NetHttpTransport;
+import com.google.api.client.http.HttpTransport;
+import com.google.api.client.http.LowLevelHttpRequest;
 import com.google.api.services.storage.StorageScopes;
 import com.google.auth.oauth2.ServiceAccountCredentials;
 
@@ -21,6 +22,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 
+import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -338,7 +340,7 @@ public class GoogleCloudStorageClientSettings {
             ? OptionalInt.of(Math.toIntExact(concreteResumableWriteBufferSizeSetting.get(settings).getBytes()))
             : OptionalInt.empty();
         return new GoogleCloudStorageClientSettings(
-            loadCredential(settings, clientName, proxy),
+            loadCredential(settings, clientName),
             getConfigValue(settings, clientName, ENDPOINT_SETTING),
             getConfigValue(settings, clientName, PROJECT_ID_SETTING),
             getConfigValue(settings, clientName, CONNECT_TIMEOUT_SETTING),
@@ -356,6 +358,10 @@ public class GoogleCloudStorageClientSettings {
     /**
      * Loads the service account file corresponding to a given client name. If no
      * file is defined for the client, a {@code null} credential is returned.
+     * <p>
+     * Note that returned credentials are configured with the SDK default HTTP transport.
+     * We override the transport later when we have access to it in {@link GoogleCloudStorageClientBuilder#createClient}.
+     * This is important since credential refresh should use the same proxy as "normal" requests.
      *
      * @param settings
      *            the {@link Settings}
@@ -365,7 +371,7 @@ public class GoogleCloudStorageClientSettings {
      * @return the {@link ServiceAccountCredentials} to use for the given client,
      *         {@code null} if no service account is defined.
      */
-    static ServiceAccountCredentials loadCredential(final Settings settings, final String clientName, @Nullable Proxy proxy) {
+    static ServiceAccountCredentials loadCredential(final Settings settings, final String clientName) {
         final var credentialsFileSetting = CREDENTIALS_FILE_SETTING.getConcreteSettingForNamespace(clientName);
         try {
             if (credentialsFileSetting.exists(settings) == false) {
@@ -375,8 +381,12 @@ public class GoogleCloudStorageClientSettings {
             }
             try (InputStream credStream = credentialsFileSetting.get(settings)) {
                 final Collection<String> scopes = Collections.singleton(StorageScopes.DEVSTORAGE_FULL_CONTROL);
-                NetHttpTransport netHttpTransport = new NetHttpTransport.Builder().setProxy(proxy).build();
-                final ServiceAccountCredentials credentials = ServiceAccountCredentials.fromStream(credStream, () -> netHttpTransport);
+
+                // The caller should replace the transport factory with the correct fully configured transport.
+                // So we assert that this default one is not used.
+                var assertingTransport = new AssertingHttpTransport();
+                final ServiceAccountCredentials credentials = ServiceAccountCredentials.fromStream(credStream, () -> assertingTransport);
+
                 if (credentials.createScopedRequired()) {
                     return (ServiceAccountCredentials) credentials.createScoped(scopes);
                 }
@@ -390,5 +400,13 @@ public class GoogleCloudStorageClientSettings {
     private static <T> T getConfigValue(final Settings settings, final String clientName, final Setting.AffixSetting<T> clientSetting) {
         final Setting<T> concreteSetting = clientSetting.getConcreteSettingForNamespace(clientName);
         return concreteSetting.get(settings);
+    }
+
+    private static class AssertingHttpTransport extends HttpTransport {
+        @Override
+        protected LowLevelHttpRequest buildRequest(String method, String url) throws IOException {
+            assert false : "Should not be called";
+            throw new UnsupportedOperationException();
+        }
     }
 }

@@ -175,4 +175,5 @@ tasks.named("yamlRestCompatTestTransform").configure ({ task ->
   task.skipTest("scroll/12_slices/Sliced scroll", "doc to slice mapping changed with shard-oblivious-slicing")
   task.skipTest("scroll/12_slices/Sliced scroll with doc values", "doc to slice mapping changed with shard-oblivious-slicing")
   task.skipTest("indices.put_mapping/10_basic/Put mappings with explicit _doc type", "_doc-wrapped mapping sources are now accepted rather than rejected")
+  task.skipTest("search/170_terms_query/Terms lookup repeated across many bool clauses is bounded by max_terms_count", "terms lookups of a request are now limited together by index.max_terms_count")
 })

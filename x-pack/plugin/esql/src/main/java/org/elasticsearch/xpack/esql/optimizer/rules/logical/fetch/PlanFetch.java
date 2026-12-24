@@ -202,7 +202,8 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /**
-     * Whether the rule may plan a fetch from a remote cluster for {@code query}, parsed but not analyzed. Such a fetch reads the
+     * Whether the rule may plan a fetch from a remote cluster for {@code query}, which is parsed but not analyzed. Its views and
+     * subqueries are part of it already, so it names every relation the plan can read. Such a fetch reads the
      * query's snapshot, also in a query that runs once. So the query needs the names its snapshot opens on, like one with a
      * {@link MayNeedSnapshot} command. {@link FetchPhaseMode#AUTO} never plans it, see {@link #paysOff}.
      *
@@ -210,7 +211,8 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * @param pragma      see {@link #mode}
      */
     public static boolean mayFetchFromARemoteCluster(LogicalPlan query, FetchPhaseMode clusterMode, @Nullable Boolean pragma) {
-        return mode(clusterMode, pragma) == FetchPhaseMode.ALWAYS
+        return EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled()
+            && mode(clusterMode, pragma) == FetchPhaseMode.ALWAYS
             && query.anyMatch(
                 command -> command instanceof UnresolvedRelation relation
                     && Arrays.stream(Strings.splitStringByCommaToArray(relation.indexPattern().indexPattern()))

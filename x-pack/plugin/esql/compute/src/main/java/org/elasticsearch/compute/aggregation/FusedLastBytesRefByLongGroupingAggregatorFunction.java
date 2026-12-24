@@ -39,8 +39,6 @@ public final class FusedLastBytesRefByLongGroupingAggregatorFunction implements 
     private final int sortChannel;
     private final AllLastBytesRefByLongAggregator.GroupingState[] states;
     private final DriverContext driverContext;
-    /** The highest group id collected. Every state collects the same rows, so it is each state's too. */
-    private int maxGroupId = -1;
 
     /**
      * @param channels the value channels, one per fused {@code LAST}, followed by the shared sort channel
@@ -134,38 +132,13 @@ public final class FusedLastBytesRefByLongGroupingAggregatorFunction implements 
 
     private void collect(int group, int position, BytesRefBlock[] values, LongBlock sort) {
         boolean sortPresent = sort.isNull(position) == false;
-        long sortValue = sortPresent ? sortValue(position, sort) : 0L;
-        if (wins(group, sortPresent, sortValue) == false) {
+        long sortValue = sortPresent ? AbstractAllByLongGroupingState.dominantLastKey(position, sort) : 0L;
+        if (states[0].lastReplacesGroup(group, sortPresent, sortValue) == false) {
             return;
         }
         for (int i = 0; i < states.length; i++) {
             states[i].collectValue(group, sortPresent, sortValue, position, values[i]);
         }
-        maxGroupId = Math.max(maxGroupId, group);
-    }
-
-    /**
-     * Whether a row replaces the row kept for {@code group}, as {@code AllLastBytesRefByLongAggregator.GroupingState}
-     * decides it: a group not collected yet, a non-null sort value against a null one, or a greater sort value.
-     * Ties keep the row seen first. Every state holds the same rows, so asking the first one is enough.
-     */
-    private boolean wins(int group, boolean sortPresent, long sortValue) {
-        AllLastBytesRefByLongAggregator.GroupingState state = states[0];
-        return group > maxGroupId
-            || state.hasValue(group) == false
-            || (sortPresent && state.nullKey(group))
-            || (sortPresent && sortValue > state.key(group));
-    }
-
-    /** The sort value of a row: {@code LAST} sorts a multi-valued sort by its greatest value. */
-    private static long sortValue(int position, LongBlock sort) {
-        int first = sort.getFirstValueIndex(position);
-        int end = first + sort.getValueCount(position);
-        long max = sort.getLong(first);
-        for (int i = first + 1; i < end; i++) {
-            max = Math.max(max, sort.getLong(i));
-        }
-        return max;
     }
 
     @Override

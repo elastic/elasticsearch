@@ -2479,8 +2479,7 @@ public class EsqlSession {
         TimeSpanMarker preAnalysisProfile = executionInfo.queryProfile().preAnalysis();
         preAnalysisProfile.start();
         PreAnalyzer.PreAnalysis preAnalysis = preAnalyze(parsed, configuration);
-        // the resolution across projects always asks for them
-        askedForGrantedNames = preAnalysis.needsGrantedNames() || crossProjectModeDecider.crossProjectEnabled();
+        askedForGrantedNames = preAnalysis.needsGrantedNames();
         preAnalysisProfile.stop();
         // Initialize the PreAnalysisResult with the local cluster's minimum transport version, so our planning will be correct also
         // in case of ROW queries. ROW queries can still require inter-node communication (for ENRICH and LOOKUP JOIN execution) with
@@ -4064,7 +4063,9 @@ public class EsqlSession {
             // column_metadata reports the field semantics of every column.
             preAnalysis = preAnalysis.withFieldSemantics();
         }
-        if (PlanFetch.mayFetchFromARemoteCluster(parsed, flags.fetchPhaseMode(), configuration.pragmas().fetchPhase())) {
+        // Across projects field caps reports the names for every query, see IndexResolver#resolveFlatIndicesVersioned.
+        if (crossProjectModeDecider.crossProjectEnabled()
+            || PlanFetch.mayFetchFromARemoteCluster(parsed, flags.fetchPhaseMode(), configuration.pragmas().fetchPhase())) {
             preAnalysis = preAnalysis.withGrantedNames();
         }
         return preAnalysis;

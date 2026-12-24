@@ -20,7 +20,6 @@ import org.apache.lucene.document.SortedDocValuesField;
 import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.DocValuesType;
-import org.apache.lucene.index.FilterLeafReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReader;
@@ -545,8 +544,7 @@ public enum StringFormat {
             this.searcher = new IndexSearcher(directoryReader);
             this.searcher.setQueryCache(null);
             this.leaf = directoryReader.leaves().get(0).reader();
-            // The test framework wraps the reader with asserting doc values, which hide the columnar class.
-            this.reader = ((ColumnarStringBinaryDocValues) FilterLeafReader.unwrap(leaf).getBinaryDocValues(FIELD)).reader();
+            this.reader = ((ColumnarStringBinaryDocValues) leaf.getBinaryDocValues(FIELD)).reader();
             this.pageSize = pageSize;
             this.docs = new int[docCount];
             for (int i = 0; i < docCount; i++) {

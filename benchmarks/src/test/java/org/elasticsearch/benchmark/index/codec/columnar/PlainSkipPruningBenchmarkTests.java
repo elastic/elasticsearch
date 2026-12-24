@@ -11,10 +11,12 @@ package org.elasticsearch.benchmark.index.codec.columnar;
 
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.TwoPhaseIterator;
+import org.apache.lucene.tests.util.LuceneTestCase;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
 
+@LuceneTestCase.SuppressCodecs("*") // the benchmark casts the doc values to the columnar type, which asserting formats hide
 public class PlainSkipPruningBenchmarkTests extends ESTestCase {
 
     private static final int DOCS = ColumnarPlainSkipPruningBenchmark.GROUPS * ColumnarPlainSkipPruningBenchmark.GROUP_DOCS;

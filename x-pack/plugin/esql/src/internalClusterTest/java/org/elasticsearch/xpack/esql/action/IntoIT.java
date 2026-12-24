@@ -33,6 +33,7 @@ import org.elasticsearch.datastreams.DataStreamsPlugin;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexingPressure;
+import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.ingest.IngestPipelineTestUtils;
 import org.elasticsearch.ingest.common.IngestCommonPlugin;
@@ -48,6 +49,8 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.into.IntoOptions.Collisions;
 import org.elasticsearch.xpack.esql.into.IntoStats;
 import org.elasticsearch.xpack.esql.plugin.ComputeService;
+import org.elasticsearch.xpack.esql.plugin.EsqlStatsAction;
+import org.elasticsearch.xpack.esql.plugin.EsqlStatsRequest;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.hamcrest.Matcher;
 import org.junit.Before;
@@ -59,6 +62,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -835,6 +839,38 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
                 containsString("INTO destination [" + DESTINATION + "] is also read by the query, through [" + source + "]")
             );
         }
+    }
+
+    public void testDestinationCannotAlsoBeReadWithRequestFilterAnalyzesOnce() throws Exception {
+        indexRandom(true, client().prepareIndex(DESTINATION).setSource("k", "a"));
+        for (boolean withFilter : List.of(false, true)) {
+            long into = usageCounter("features.into");
+            long from = usageCounter("features.from");
+            EsqlQueryRequest request = syncEsqlQueryRequest("FROM " + DESTINATION + " | INTO " + DESTINATION);
+            if (withFilter) {
+                request.filter(QueryBuilders.existsQuery("k"));
+            }
+            expectThrows(
+                VerificationException.class,
+                containsString("INTO destination [" + DESTINATION + "] is also read by the query"),
+                () -> run(request).close()
+            );
+            assertThat(usageCounter("features.into") - into, equalTo(1L));
+            assertThat(usageCounter("features.from") - from, equalTo(1L));
+        }
+    }
+
+    /** Sums a usage counter over every node: the node that coordinated a query counts it. */
+    private long usageCounter(String name) throws Exception {
+        EsqlStatsRequest request = new EsqlStatsRequest();
+        request.includeStats(true);
+        return client().execute(EsqlStatsAction.INSTANCE, request)
+            .get()
+            .getNodes()
+            .stream()
+            .flatMap(node -> Optional.of(node.getStats()).stream())
+            .mapToLong(stats -> stats.get(name))
+            .sum();
     }
 
     public void testFromShardFailureFailsEvenWithPartialResults() {

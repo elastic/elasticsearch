@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 170780
+pr: 171153
+summary: Prevent ES|QL optimizer errors when an arithmetic comparison contains a folded null value
+type: bug

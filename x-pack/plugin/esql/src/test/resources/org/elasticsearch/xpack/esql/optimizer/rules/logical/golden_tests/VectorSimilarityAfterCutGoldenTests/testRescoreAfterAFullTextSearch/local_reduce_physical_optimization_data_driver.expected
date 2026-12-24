@@ -1,0 +1,13 @@
+ExchangeSinkExec[[_doc{f}#0, _score{m}#1, long{f}#2, s{r}#3],false]
+\_ProjectExec[[_doc{f}#0, _score{m}#1, long{f}#2, s{r}#3]]
+  \_FieldExtractExec[[long{f}#2]<[],[],[]>,_doc{f}#0]
+    \_EvalExec[[$$dense_vector$V_COSINE$0{f$}#4 AS s#3]]
+      \_FieldExtractExec[[$$dense_vector$V_COSINE$0{f$}#4]<[],[],[]>,_doc{f}#0]
+        \_EsQueryExec[all_types], indexMode[standard], [_doc{f}#0, _score{m}#1], limit[100], sort[[ScoreSort[direction=DESC], FieldSort[field=long{f}#2, direction=ASC, nulls=LAST]]] estimatedRowSize[40] queryBuilderAndTags [[QueryBuilderAndTags[query={
+  "match" : {
+    "text" : {
+      "query" : "hello",
+      "lenient" : true
+    }
+  }
+}, tags=[]]]]

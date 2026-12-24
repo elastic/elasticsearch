@@ -166,4 +166,32 @@ public class VectorSimilarityAfterCutGoldenTests extends GoldenTestCase {
             | KEEP long, s
             """);
     }
+
+    /** A search before the cut is part of the query to the shards, so the rescoring after the cut moves. */
+    public void testRescoreAfterAFullTextSearch() {
+        run("""
+            FROM all_types METADATA _score
+            | WHERE MATCH(text, "hello")
+            | SORT _score DESC, long
+            | LIMIT 100
+            | EVAL s = V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265])
+            | SORT s DESC, long
+            | LIMIT 10
+            | KEEP long, s
+            """);
+    }
+
+    /** A search after the cut adds to {@code _score} once it has filtered, so nothing moves. */
+    public void testSearchAfterTheCut() {
+        run("""
+            FROM all_types METADATA _score
+            | SORT long DESC
+            | LIMIT 100
+            | WHERE MATCH(TO_TEXT(CONCAT(keyword, " hello")), "hello")
+            | EVAL s = _score + V_DOT_PRODUCT(dense_vector, [0.78354394, 0.089722395, 0.88437265])
+            | SORT s DESC, long
+            | LIMIT 10
+            | KEEP long, s
+            """);
+    }
 }

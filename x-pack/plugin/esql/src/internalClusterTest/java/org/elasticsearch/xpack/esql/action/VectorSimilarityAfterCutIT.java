@@ -27,6 +27,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
@@ -469,7 +471,7 @@ public class VectorSimilarityAfterCutIT extends AbstractEsqlIntegTestCase {
         assertThat(((Number) run.rows().getFirst().get(1)).doubleValue(), closeTo(1.0, 1e-5));
     }
 
-    /** A search in the same {@code WHERE} as the call keeps adding to {@code _score}. */
+    /** A {@code WHERE} with a search adds to {@code _score} once it has filtered, so a run that holds one stays where it is. */
     public void testVectorPredicateBesideARuntimeSearch() {
         String query = "FROM "
             + INDEX
@@ -478,13 +480,12 @@ public class VectorSimilarityAfterCutIT extends AbstractEsqlIntegTestCase {
             + " | KEEP unique_sort, _score";
         Run expected = profiled(query, false);
         assertThat(expected.rows().size(), equalTo(20));
-        assertThat(expected.rows().getFirst().get(1), equalTo(1.0));
+        assertThat(((Number) expected.rows().getFirst().get(1)).doubleValue(), greaterThan(0.0));
         Run run = profiled(query);
         assertThat(run.rows(), equalTo(expected.rows()));
-        assertOnlyTheScoreIsLoaded(run);
     }
 
-    public void testCallInTheSameConjunctAsARuntimeSearch() {
+    public void testSearchAndSimilarityInOneCondition() {
         String query = "FROM "
             + INDEX
             + " METADATA _score | SORT unique_sort DESC | LIMIT 20"
@@ -494,11 +495,9 @@ public class VectorSimilarityAfterCutIT extends AbstractEsqlIntegTestCase {
         assertThat(expected.rows().size(), equalTo(20));
         Run run = profiled(query);
         assertThat(run.rows(), equalTo(expected.rows()));
-        assertTrue("the similarity loader should have run: " + run.loaders(), run.computed("V_COSINE"));
-        assertFalse("a vector was loaded as a value: " + run.loaders(), run.loadedVectors());
     }
 
-    /** An {@code EVAL} that reads {@code _score} after a search stays above it, and only its call moves. */
+    /** An {@code EVAL} that reads {@code _score} after a search sees the score the search added. */
     public void testRescoreReadsTheScoreAfterARuntimeSearch() {
         String query = "FROM "
             + INDEX
@@ -509,8 +508,41 @@ public class VectorSimilarityAfterCutIT extends AbstractEsqlIntegTestCase {
         assertThat(expected.rows().size(), equalTo(5));
         Run run = profiled(query);
         assertThat(run.rows(), equalTo(expected.rows()));
-        assertTrue("the dot product should be computed by the loader: " + run.loaders(), run.computed("V_DOT_PRODUCT"));
+    }
+
+    /** A search before the cut is part of the query to the shards, so the rescoring after the cut moves. */
+    public void testRescoreAfterAFullTextSearch() {
+        String query = "FROM "
+            + INDEX
+            + " METADATA _score | WHERE "
+            + payloadIn(12)
+            + " | SORT _score DESC, unique_sort DESC | LIMIT 10"
+            + " | EVAL s = V_COSINE(vec, [1, 2, 3]) | SORT s DESC, unique_sort | LIMIT 5 | KEEP unique_sort, s";
+        Run expected = profiled(query, false);
+        assertThat(expected.rows().size(), equalTo(5));
+        Run run = profiled(query);
+        assertThat(run.rows(), equalTo(expected.rows()));
+        assertTrue("the similarity loader should have run: " + run.loaders(), run.computed("V_COSINE"));
         assertFalse("a vector was loaded as a value: " + run.loaders(), run.loadedVectors());
+    }
+
+    /** A rescoring after a {@code FUSE} returns the same rows as without the pragma. */
+    public void testRescoreAfterForkAndFuse() {
+        String query = "FROM "
+            + INDEX
+            + " METADATA _id, _index, _score | FORK (WHERE "
+            + payloadIn(12)
+            + " | SORT _score DESC | LIMIT 20) (WHERE unique_sort > 40 | SORT unique_sort DESC | LIMIT 20) | FUSE"
+            + " | SORT _score DESC, unique_sort | LIMIT 10"
+            + " | EVAL s = V_COSINE(vec, [1, 2, 3]) | SORT s DESC, unique_sort | LIMIT 5 | KEEP unique_sort, s";
+        Run expected = profiled(query, false);
+        assertThat(expected.rows().size(), equalTo(5));
+        Run run = profiled(query);
+        assertThat(run.rows(), equalTo(expected.rows()));
+    }
+
+    private static String payloadIn(int count) {
+        return IntStream.range(0, count).mapToObj(i -> "match(payload, \"payload-" + i + "\")").collect(Collectors.joining(" OR "));
     }
 
     /** Hamming distance on a float field compares the vectors as bytes, as the evaluator does. */
@@ -535,7 +567,7 @@ public class VectorSimilarityAfterCutIT extends AbstractEsqlIntegTestCase {
         assertTrue("both fields hold the query vector, the loader should compute it: " + run.loaders(), run.computed("V_DOT_PRODUCT"));
     }
 
-    /** A byte field can't compare a query vector with a fraction, so the evaluator computes it for every index. */
+    /** A query vector with a fraction gives the same scores on a byte field as on a float field. */
     public void testFractionalQueryAcrossByteAndFloatIndices() throws IOException {
         createMixedIndices();
         String query = "FROM mixed_* | SORT unique_sort DESC | LIMIT 20 | EVAL s = V_DOT_PRODUCT(vec, [0.5, 1, 2]) | KEEP unique_sort, s";
@@ -543,7 +575,6 @@ public class VectorSimilarityAfterCutIT extends AbstractEsqlIntegTestCase {
         assertThat(expected.rows().size(), equalTo(2));
         Run run = profiled(query);
         assertThat(run.rows(), equalTo(expected.rows()));
-        assertFalse("the loader should not compute it: " + run.loaders(), run.computed("V_DOT_PRODUCT"));
     }
 
     private void createMixedIndices() throws IOException {

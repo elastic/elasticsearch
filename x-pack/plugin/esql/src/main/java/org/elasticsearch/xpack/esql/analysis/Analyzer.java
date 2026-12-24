@@ -3674,27 +3674,33 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             List<Attribute> childrenOutput,
             @Nullable List<Expression> namesOfColumns
         ) {
-            if (namesOfColumns != null) {
-                return plan.transformExpressionsOnly(UnresolvedAttribute.class, ua -> {
-                    for (Expression column : namesOfColumns) {
-                        if (column == ua) {
-                            return maybeResolveAttribute(ua, childrenOutput);
-                        }
-                    }
-                    return resolveName(ua, childrenOutput, true);
-                });
-            }
-            if (childrenOutput.size() <= nameIndexThreshold) {
-                return plan.transformExpressionsOnly(UnresolvedAttribute.class, ua -> maybeResolveAttribute(ua, childrenOutput));
-            }
+            boolean useIndex = childrenOutput.size() > nameIndexThreshold;
             // Build the exact-name index lazily on first reference so ref-less wide nodes (e.g. LIMIT) don't pay for it.
             Holder<Map<String, List<Attribute>>> nameIndex = new Holder<>();
             return plan.transformExpressionsOnly(UnresolvedAttribute.class, ua -> {
-                if (nameIndex.get() == null) {
-                    nameIndex.set(buildNameIndex(childrenOutput));
+                Attribute column;
+                if (useIndex) {
+                    if (nameIndex.get() == null) {
+                        nameIndex.set(buildNameIndex(childrenOutput));
+                    }
+                    column = maybeResolveAttribute(ua, nameIndex.get(), childrenOutput);
+                } else {
+                    column = maybeResolveAttribute(ua, childrenOutput);
                 }
-                return maybeResolveAttribute(ua, nameIndex.get(), childrenOutput);
+                if (namesOfColumns == null || isNameOfColumn(ua, namesOfColumns)) {
+                    return column;
+                }
+                return orChildRead(column, ua, childrenOutput, true);
             });
+        }
+
+        private static boolean isNameOfColumn(UnresolvedAttribute ua, List<Expression> namesOfColumns) {
+            for (Expression column : namesOfColumns) {
+                if (column == ua) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         // Skips synthetic attributes to match the scanning resolver; duplicate names share a bucket so they stay ambiguous.

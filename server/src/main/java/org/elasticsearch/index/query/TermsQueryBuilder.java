@@ -609,7 +609,15 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
         void add(Object value) throws IOException {
             assert isFull() == false;
             values.add(value);
-            valueBytes += BinaryValues.valueRamBytesUsed(value) + BinaryValues.valueSerializedBytes(value, counter);
+            if (value instanceof String string) {
+                int utf8Length = UnicodeUtil.calcUTF16toUTF8Length(string, 0, string.length());
+                // A string with as many UTF-8 bytes as characters is all ASCII, so Latin-1 without reading its characters again.
+                boolean latin1 = utf8Length == string.length() || BinaryValues.isLatin1(string);
+                valueBytes += BinaryValues.stringRamBytesUsed(string.length(), latin1);
+                valueBytes += BinaryValues.stringSerializedBytes(utf8Length, counter);
+            } else {
+                valueBytes += BinaryValues.valueRamBytesUsed(value) + BinaryValues.valueSerializedBytes(value, counter);
+            }
             if (valueBytes - chargedBytes >= CHARGE_CHUNK_BYTES) {
                 charge(valueBytes - chargedBytes);
             }
@@ -859,12 +867,18 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
                 return BYTES_REF_SHALLOW_SIZE + RamUsageEstimator.sizeOf(bytesRef.bytes);
             }
             if (value instanceof String string) {
-                // A String keeps a byte a character when they are all Latin-1 and two otherwise, while RamUsageEstimator#sizeOf(String)
-                // always counts two.
-                long characterBytes = isLatin1(string) ? string.length() : 2L * string.length();
-                return STRING_SHALLOW_SIZE + RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + characterBytes);
+                return stringRamBytesUsed(string.length(), isLatin1(string));
             }
             return RamUsageEstimator.sizeOfObject(value, 0);
+        }
+
+        /**
+         * What a string of {@code length} characters takes. A String keeps a byte a character when they are all Latin-1 and two
+         * otherwise, while RamUsageEstimator#sizeOf(String) always counts two.
+         */
+        private static long stringRamBytesUsed(int length, boolean latin1) {
+            long characterBytes = latin1 ? length : 2L * length;
+            return STRING_SHALLOW_SIZE + RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + characterBytes);
         }
 
         private static boolean isLatin1(String string) {
@@ -905,11 +919,7 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
          */
         private static long valueSerializedBytes(Object value, CountingStreamOutput counter) throws IOException {
             if (value instanceof String string) {
-                // written as an exact-sized BytesRef of its UTF-8 bytes: a type byte, their length, and the bytes
-                int utf8Length = UnicodeUtil.calcUTF16toUTF8Length(string, 0, string.length());
-                counter.reset();
-                counter.writeVInt(utf8Length);
-                return 1 + counter.position() + utf8Length;
+                return stringSerializedBytes(UnicodeUtil.calcUTF16toUTF8Length(string, 0, string.length()), counter);
             }
             if (value instanceof BigDecimal) {
                 // StreamOutput cannot write a BigDecimal, so no copy of one is made
@@ -918,6 +928,16 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
             counter.reset();
             counter.writeGenericValue(AbstractQueryBuilder.maybeConvertToBytesRef(value));
             return counter.position();
+        }
+
+        /**
+         * What {@link #serialize} writes for a string of {@code utf8Length} UTF-8 bytes, as an exact-sized BytesRef of them: a type byte,
+         * their length, and the bytes.
+         */
+        private static long stringSerializedBytes(int utf8Length, CountingStreamOutput counter) {
+            counter.reset();
+            counter.writeVInt(utf8Length);
+            return 1 + counter.position() + utf8Length;
         }
 
         /**

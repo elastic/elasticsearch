@@ -384,6 +384,60 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
     }
 
     /**
+     * Validate query sends the query to one shard of each index, or to every shard with all_shards, and each request holds a copy of the
+     * lookup values, which stays charged until validate query responds. A validate query whose values fit while it is rewritten, but
+     * whose requests do not all fit once they are written, fails as a whole with a 429 rather than as failed shards, and leaves nothing
+     * charged.
+     */
+    public void testCopiesOverTheRequestBreakerLimitFailValidateQuery() throws Exception {
+        startCluster();
+        String index = "validate_target";
+        assertAcked(
+            prepareCreate(index).setSettings(
+                Settings.builder()
+                    .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, between(4, 8))
+                    .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+            ).setMapping("id", "type=keyword")
+        );
+        CircuitBreaker breaker = requestBreaker(coordinatingNode);
+        long atRest = breaker.getUsed();
+        long chargedForValues = chargedWhileTheQueryWaits(lookups(1)) - chargedWhileTheQueryWaits(QueryBuilders.termQuery("id", "id-0"));
+        // room for the values and two copies of them, so the one request of a validate query fits, while the third request of a validate
+        // query on all shards trips once it is written
+        long limit = atRest + chargedForValues + 2 * copyBytes() + copyBytes() / 2;
+        updateClusterSettings(
+            Settings.builder().put(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), limit + "b")
+        );
+        try {
+            ValidateQueryResponse oneShard = client(coordinatingNode).admin()
+                .indices()
+                .prepareValidateQuery(index)
+                .setQuery(lookups(1))
+                .get();
+            assertThat(oneShard.getTotalShards(), equalTo(1));
+            assertThat(oneShard.getFailedShards(), equalTo(0));
+            assertTrue(oneShard.isValid());
+
+            Exception e = expectThrows(
+                Exception.class,
+                client(coordinatingNode).admin()
+                    .indices()
+                    .prepareValidateQuery(index)
+                    .setAllShards(true)
+                    .setQuery(lookups(1))
+                    .execute()::actionGet
+            );
+            assertThat(ExceptionsHelper.unwrap(e, CircuitBreakingException.class), notNullValue());
+            assertEquals(RestStatus.TOO_MANY_REQUESTS, ExceptionsHelper.status(e));
+            assertBusy(() -> assertThat(breaker.getUsed(), equalTo(atRest)));
+        } finally {
+            updateClusterSettings(
+                Settings.builder().putNull(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey())
+            );
+        }
+    }
+
+    /**
      * A search that collapses its hits runs one more search for the inner hits of each hit. The query of those searches holds the values
      * that the lookups of the first search resolved, so they charge their requests while they are sent, as the first search does. Without
      * lookups, none of these requests is charged.

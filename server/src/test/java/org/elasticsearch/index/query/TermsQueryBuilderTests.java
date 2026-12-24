@@ -723,7 +723,7 @@ public class TermsQueryBuilderTests extends AbstractQueryTestCase<TermsQueryBuil
      * A value of one of the types that a lookup reads from a document, with strings of every width.
      */
     private static Object randomLookupValue() {
-        return switch (between(0, 10)) {
+        return switch (between(0, 11)) {
             case 0 -> randomAlphaOfLengthBetween(0, 200);
             case 1 -> randomRealisticUnicodeOfLengthBetween(0, 200);
             case 2 -> String.valueOf((char) between(0x4E00, 0x9FFF)).repeat(between(1, 60));
@@ -735,6 +735,8 @@ public class TermsQueryBuilderTests extends AbstractQueryTestCase<TermsQueryBuil
             case 8 -> randomBoolean();
             case 9 -> randomByteArrayOfLength(between(0, 200));
             case 10 -> BigInteger.valueOf(randomLong()).multiply(BigInteger.TEN.pow(between(1, 20)));
+            // Latin-1, but not ASCII
+            case 11 -> randomAlphaOfLengthBetween(0, 100) + (char) between(0xA0, 0xFF) + randomAlphaOfLengthBetween(0, 100);
             default -> throw new AssertionError();
         };
     }

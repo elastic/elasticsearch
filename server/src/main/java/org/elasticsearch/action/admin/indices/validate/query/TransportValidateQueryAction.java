@@ -33,6 +33,7 @@ import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.Randomness;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexSettings;
@@ -51,6 +52,7 @@ import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.RemoteClusterService;
+import org.elasticsearch.transport.SendRequestTransportException;
 import org.elasticsearch.transport.TransportService;
 
 import java.io.IOException;
@@ -229,12 +231,19 @@ public class TransportValidateQueryAction extends TransportBroadcastAction<
             Object shardResponse = shardsResponses.get(i);
             if (shardResponse == null) {
                 // simply ignore non active shards
-            } else if (shardResponse instanceof BroadcastShardOperationFailedException) {
+            } else if (shardResponse instanceof BroadcastShardOperationFailedException failure) {
+                if (failure.getCause() instanceof SendRequestTransportException sendFailure
+                    && ExceptionsHelper.unwrap(sendFailure, CircuitBreakingException.class) instanceof CircuitBreakingException trip) {
+                    // This node had no room for a request it was sending, such as for the copies of lookup values it carries. Like a trip
+                    // while the lookups are read, that says nothing about the query, so it fails the request. A trip on the node that
+                    // holds the shard is a failure of that shard.
+                    throw trip;
+                }
                 failedShards++;
                 if (shardFailures == null) {
                     shardFailures = new ArrayList<>();
                 }
-                shardFailures.add(new DefaultShardOperationFailedException((BroadcastShardOperationFailedException) shardResponse));
+                shardFailures.add(new DefaultShardOperationFailedException(failure));
             } else {
                 ShardValidateQueryResponse validateQueryResponse = (ShardValidateQueryResponse) shardResponse;
                 valid = valid && validateQueryResponse.isValid();

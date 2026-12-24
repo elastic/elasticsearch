@@ -20,6 +20,7 @@ import org.elasticsearch.index.codec.tsdb.pipeline.numeric.stages.DeltaCodecStag
 import org.elasticsearch.index.codec.tsdb.pipeline.numeric.stages.GcdCodecStage;
 import org.elasticsearch.index.codec.tsdb.pipeline.numeric.stages.OffsetCodecStage;
 import org.elasticsearch.index.codec.tsdb.pipeline.numeric.stages.SplitDeltaCodecStage;
+import org.elasticsearch.index.codec.tsdb.pipeline.numeric.stages.ZstdPayloadCodecStage;
 
 /**
  * Maps between {@link StageSpec} records and concrete stage instances, and between
@@ -64,6 +65,7 @@ public final class StageFactory {
     static PayloadCodecStage newPayloadStage(final StageSpec spec, int blockSize) {
         return switch (spec) {
             case StageSpec.BitPackPayload ignored -> new BitPackCodecStage(new DocValuesForUtil(blockSize));
+            case StageSpec.ZstdPayload zstd -> new ZstdPayloadCodecStage(blockSize, zstd.level());
             default -> throw new IllegalArgumentException("Not a payload stage: " + spec);
         };
     }
@@ -85,6 +87,7 @@ public final class StageFactory {
             case SPLIT_DELTA_STAGE -> new StageSpec.SplitDeltaStage(StageSpec.SplitDeltaStage.MAX_K_MAX);
             case ALP_DOUBLE_STAGE -> new StageSpec.AlpDoubleStage();
             case BITPACK_PAYLOAD -> new StageSpec.BitPackPayload();
+            case ZSTD_PAYLOAD -> new StageSpec.ZstdPayload(StageSpec.ZstdPayload.DEFAULT_LEVEL);
         };
     }
 }

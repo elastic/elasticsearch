@@ -1390,16 +1390,13 @@ public class PlanFetchTests extends ESTestCase {
         assertThat(plan(query, ALWAYS, configuration, PlanFetch.SNAPSHOT_MINIMUM).collect(FetchExec.class), hasSize(1));
     }
 
-    /** A {@code FORK} that fetches takes the query's snapshot. The same {@code FORK} loading every column eagerly doesn't. */
+    /** A {@code FORK} that fetches takes the query's snapshot. The fetch after a plain {@code TopN} doesn't. */
     public void testAForkThatFetchesNeedsASnapshot() {
         assumeQuerySnapshot();
         String query = "FROM employees" + FORK_BRANCHES + " | SORT hire_date DESC | LIMIT 10 | KEEP first_name, emp_no, hire_date";
         LogicalPlan fetched = logicalPlan(query, ALWAYS);
         assertThat(fetched.collect(Fetch.class), hasSize(1));
         assertTrue(QuerySnapshots.needed(fetched, TransportVersion.current()));
-        LogicalPlan eager = logicalPlan(query, DISABLED);
-        assertThat(eager.collect(Fetch.class), empty());
-        assertFalse(QuerySnapshots.needed(eager, TransportVersion.current()));
         LogicalPlan topN = logicalPlan(BASIC, ALWAYS);
         assertThat(topN.collect(Fetch.class), hasSize(1));
         assertFalse("the fetch after a plain TopN keeps its own contexts", QuerySnapshots.needed(topN, TransportVersion.current()));

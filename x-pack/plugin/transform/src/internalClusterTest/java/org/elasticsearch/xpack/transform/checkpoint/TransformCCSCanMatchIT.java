@@ -307,13 +307,9 @@ public class TransformCCSCanMatchIT extends AbstractMultiClustersTestCase {
     }
 
     public void testGetCheckpointAction_AllRemoteClustersExcluded() throws InterruptedException {
-        testGetCheckpointAction(
-            client().threadPool().getThreadContext(),
-            null,
-            new String[] { REMOTE_CLUSTER + ":remote_*", "-" + REMOTE_CLUSTER + ":*" },
-            QueryBuilders.matchAllQuery(),
-            Set.of()
-        );
+        for (var expressions : emptyIndexExpressions()) {
+            testGetCheckpointAction(client().threadPool().getThreadContext(), null, expressions, QueryBuilders.matchAllQuery(), Set.of());
+        }
     }
 
     private void testGetCheckpointAction(

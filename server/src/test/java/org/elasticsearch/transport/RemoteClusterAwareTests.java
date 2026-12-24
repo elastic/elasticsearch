@@ -223,8 +223,8 @@ public class RemoteClusterAwareTests extends ESTestCase {
         )) {
             Map<String, List<String>> grouped = remoteClusterAware.groupClusterIndices(remoteClusterNames, expressions);
             assertEquals(Map.of(), grouped);
-            grouped.put("cluster1", List.of("metrics"));
-            assertEquals(Map.of("cluster1", List.of("metrics")), grouped);
+            // This is actually a check for mutability, this is what many code paths do even for empty map
+            assertNull(grouped.remove(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY));
         }
 
         assertEquals(

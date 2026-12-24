@@ -58,6 +58,7 @@ import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.FieldSemantics;
+import org.elasticsearch.xpack.esql.index.GrantedNames;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeRegistry;
@@ -212,6 +213,8 @@ public class IndexResolver {
      * so the overall minimum transport version that the coordinating cluster observed must be passed in here to avoid inconsistencies.
      * <p>
      * The overall minimum version is updated using the field caps response and is passed on to the listener.
+     *
+     * @param needsGrantedNames whether to ask for the names under which the query may read its indices, see {@link GrantedNames}
      */
     public void resolveMainIndicesVersioned(
         String indexPattern,
@@ -225,6 +228,7 @@ public class IndexResolver {
         boolean hasTimeSeriesAggregation,
         boolean needsAnalyzerGroups,
         boolean needsFieldSemantics,
+        boolean needsGrantedNames,
         boolean trackUnmappedFieldIndices,
         @Nullable NamedFields namedFields,
         IndicesExpressionGrouper indicesExpressionGrouper,
@@ -240,7 +244,8 @@ public class IndexResolver {
                 requestFilter,
                 includeAllDimensions,
                 nestedScope,
-                false,
+                // field caps resolves each expression on its own for them, and security makes an expression of each index of a wildcard
+                needsGrantedNames,
                 hasTimeSeriesAggregation
             ),
             nestedScope,
@@ -467,7 +472,9 @@ public class IndexResolver {
 
             l.onResponse(
                 new Versioned<>(
-                    mergedMappings(indexPattern, allowEmpty, info, trackUnmappedFieldIndices, originalIndexExtractor),
+                    mergedMappings(indexPattern, allowEmpty, info, trackUnmappedFieldIndices, originalIndexExtractor).withGrantedNames(
+                        GrantedNames.from(response.caps(), request.fieldCapsRequest().indicesOptions().resolveCrossProjectIndexExpression())
+                    ),
                     info.minTransportVersion()
                 )
             );

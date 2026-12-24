@@ -5598,6 +5598,9 @@ public class EsqlCapabilities {
          */
         FIX_TS_STATS_DUPLICATE_GROUPING_NAMES,
 
+        /** Arithmetic comparison rewrites skip typed nulls and list literals. */
+        FIX_ARITHMETIC_COMPARISON_LITERALS,
+
         /**
          * In an approximated query with a {@code FORK}, the {@code INLINE STATS} in a branch and the {@code STATS} in the
          * other branches each get their own sample probability. They used to share the one of the {@code INLINE STATS}.

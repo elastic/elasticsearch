@@ -1871,7 +1871,9 @@ public class EsqlSession {
         LogicalPlan plan = next != null ? next.plan() : subPlans.mainPlan();
         if (ApproximationPlan.is(plan)) {
             if (approximation.get() == null) {
-                approximation.set(ApproximationDriver.create(plan, QuerySettings.APPROXIMATION.get(configuration.resolvedSettings())));
+                approximation.set(
+                    ApproximationDriver.create(subPlans.query(), QuerySettings.APPROXIMATION.get(configuration.resolvedSettings()))
+                );
             }
             LogicalPlan subPlan = approximation.get().firstSubPlan();
             if (subPlan != null) {

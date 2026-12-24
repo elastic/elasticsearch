@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.Build;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -254,6 +255,7 @@ public class ExternalStatsRequirementExtractorTests extends ESTestCase {
     }
 
     public void testServableUnresolvedAggregatesRequireEagerStats() {
+        assumeTrue("EXTERNAL requires snapshot builds", Build.current().isSnapshot());
         List<String> eagerQueries = List.of(
             "EXTERNAL \"" + PATH + "\" | STATS COUNT(*)",
             "EXTERNAL \"" + PATH + "\" | STATS COUNT()",
@@ -277,6 +279,7 @@ public class ExternalStatsRequirementExtractorTests extends ESTestCase {
     }
 
     public void testUnservableUnresolvedAggregatesDoNotRequireEagerStats() {
+        assumeTrue("EXTERNAL requires snapshot builds", Build.current().isSnapshot());
         List<String> deferredQueries = List.of(
             "EXTERNAL \"" + PATH + "\" | STATS a = AVG(TO_DOUBLE(UserID))",
             "EXTERNAL \"" + PATH + "\" | STATS a = AVG(x) + 1",

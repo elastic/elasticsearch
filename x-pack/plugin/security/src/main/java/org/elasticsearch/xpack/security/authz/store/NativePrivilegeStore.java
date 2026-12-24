@@ -68,8 +68,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
@@ -556,15 +555,19 @@ public class NativePrivilegeStore {
 
     @FixForMultiProject(description = "Cache keys and in-flight loads should be scoped by project")
     static final class DescriptorsAndApplicationNamesCache implements CacheInvalidatorRegistry.CacheInvalidator {
+        static final TimeValue DEFAULT_LOAD_TIMEOUT = TimeValue.timeValueMinutes(2);
+
         private final Cache<String, Set<ApplicationPrivilegeDescriptor>> descriptorsCache;
         private final Cache<Set<String>, Set<String>> applicationNamesCache;
         private final LockingAtomicCounter lockingAtomicCounter;
         /**
          * Loads currently in flight. Concurrent cache misses for the same key join the existing load rather than each running a full
          * .security search, which would otherwise be repeated for every caller after a cache clear.
+         * <p>
+         * Entries expire after a timeout, so a load whose listener is never completed stops being joined by later callers instead of
+         * blocking them until the next invalidation. Callers already waiting on such a load are not completed by the expiry.
          */
-        private final ConcurrentMap<InFlightKey, SubscribableListener<Collection<ApplicationPrivilegeDescriptor>>> inFlightLoads =
-            new ConcurrentHashMap<>();
+        private final Cache<InFlightKey, SubscribableListener<Collection<ApplicationPrivilegeDescriptor>>> inFlightLoads;
         /**
          * A shared load runs without the caller's security context or response headers. Each subscriber is completed on this executor
          * under its own captured context, so that one caller's security context never leaks into another's and a burst of callers does
@@ -574,6 +577,16 @@ public class NativePrivilegeStore {
         private final ThreadContext threadContext;
 
         DescriptorsAndApplicationNamesCache(TimeValue ttl, int cacheSize, Executor completionExecutor, ThreadContext threadContext) {
+            this(ttl, cacheSize, completionExecutor, threadContext, DEFAULT_LOAD_TIMEOUT);
+        }
+
+        DescriptorsAndApplicationNamesCache(
+            TimeValue ttl,
+            int cacheSize,
+            Executor completionExecutor,
+            ThreadContext threadContext,
+            TimeValue loadTimeout
+        ) {
             this.descriptorsCache = CacheBuilder.<String, Set<ApplicationPrivilegeDescriptor>>builder()
                 .setMaximumWeight(cacheSize)
                 .weigher((k, v) -> v.size())
@@ -583,6 +596,9 @@ public class NativePrivilegeStore {
                 .setMaximumWeight(cacheSize)
                 .weigher((k, v) -> k.size() + v.size())
                 .setExpireAfterWrite(ttl)
+                .build();
+            this.inFlightLoads = CacheBuilder.<InFlightKey, SubscribableListener<Collection<ApplicationPrivilegeDescriptor>>>builder()
+                .setExpireAfterWrite(loadTimeout)
                 .build();
             this.lockingAtomicCounter = new LockingAtomicCounter();
             this.completionExecutor = completionExecutor;
@@ -613,7 +629,13 @@ public class NativePrivilegeStore {
             final long invalidationCount = getInvalidationCount();
             final InFlightKey key = new InFlightKey(applicationNames, waitForAvailableSecurityIndex, invalidationCount);
             final SubscribableListener<Collection<ApplicationPrivilegeDescriptor>> newLoad = new SubscribableListener<>();
-            final SubscribableListener<Collection<ApplicationPrivilegeDescriptor>> load = inFlightLoads.computeIfAbsent(key, k -> newLoad);
+            final SubscribableListener<Collection<ApplicationPrivilegeDescriptor>> load;
+            try {
+                load = inFlightLoads.computeIfAbsent(key, k -> newLoad);
+            } catch (ExecutionException e) {
+                listener.onFailure(e);
+                return;
+            }
             load.addListener(listener, completionExecutor, threadContext);
             if (load != newLoad) {
                 return;
@@ -623,7 +645,7 @@ public class NativePrivilegeStore {
             // from the completing thread.
             final ActionListener<Collection<ApplicationPrivilegeDescriptor>> completionListener = new ContextPreservingActionListener<>(
                 threadContext::newEmptyContext,
-                ActionListener.runBefore(load, () -> inFlightLoads.remove(key, load))
+                ActionListener.runBefore(load, () -> inFlightLoads.invalidate(key, load))
             );
             // The load is shared, so run it detached from the caller that starts it. A stash, unlike an empty context, keeps the
             // project id, which the loader needs to resolve the project's security index.

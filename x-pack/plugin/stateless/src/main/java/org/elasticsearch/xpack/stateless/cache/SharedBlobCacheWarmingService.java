@@ -460,6 +460,7 @@ public class SharedBlobCacheWarmingService {
     private volatile long maxUploadPrewarmSize;
     private volatile int warmByteRangePerFileConcurrency;
     private final SearchRecoveryTimeoutCalculationService searchRecoveryTimeoutCalculationService;
+    private final SearchRecoveryMetrics searchRecoveryMetrics;
 
     /// The waits of search shard recoveries on warming (see [SearchRecoveryWarmingWaitService#registerRecoveryWait]), including which
     /// shards are waiting.
@@ -539,9 +540,10 @@ public class SharedBlobCacheWarmingService {
             .registerLongCounter(BLOB_CACHE_WARMING_PAGE_ALIGNED_BYTES_TOTAL_METRIC, "Total bytes warmed in cache", "bytes");
         this.idLookupPrewarmReqsTotalMetric = telemetryProvider.getMeterRegistry()
             .registerLongCounter(BLOB_CACHE_WARMING_ID_LOOKUP_PREWARM_REQS_TOTAL_METRIC, "Total id lookup prewarm requests", "unit");
+        this.searchRecoveryMetrics = new SearchRecoveryMetrics(telemetryProvider.getMeterRegistry());
         this.recoveryWaitService = new SearchRecoveryWarmingWaitService(
             threadPool,
-            telemetryProvider.getMeterRegistry(),
+            searchRecoveryMetrics,
             searchRecoveryTimeoutCalculationService
         );
         // this uses a "double" histogram with the "second" time unit (rather than a "long" histogram with a "millisecond" time unit),
@@ -930,7 +932,7 @@ public class SharedBlobCacheWarmingService {
             assert endTargetsToWarm != null;
             final var shardOpenReady = new SubscribableListener<Void>();
             final var fullWarmingDone = new SubscribableListener<Void>();
-            final var metricAttributes = new SubscribableListener<Map<String, Object>>();
+            final var metricAttributes = new SubscribableListener<SearchRecoveryMetricAttributes>();
             // Set when the recovery's wait on this warming ends because the recovery was cancelled: the recovery fails right after, so
             // the warming that the wait covered stops early instead of reading from the object store for nothing.
             final var recoveryCancelled = new AtomicBoolean();
@@ -964,7 +966,7 @@ public class SharedBlobCacheWarmingService {
                 )
             );
         } else {
-            final var metricAttributes = SearchRecoveryMetricAttributes.noWaitAsMap(
+            final var metricAttributes = SearchRecoveryMetricAttributes.noWait(
                 plan.timeoutContext(),
                 directory.estimateDataSetSizeInBytes()
             );
@@ -979,7 +981,7 @@ public class SharedBlobCacheWarmingService {
                 NO_RECOVERY_WAIT_TO_CANCEL,
                 ActionListener.noop()
             );
-            recoveryWaitService.recordNoWait(metricAttributes);
+            searchRecoveryMetrics.recordNoWait(metricAttributes);
             shardOpenReadyListener.onResponse(null);
             fullWarmingListener.onResponse(null);
         }
@@ -997,11 +999,12 @@ public class SharedBlobCacheWarmingService {
         WarmingRatioProvider warmingRatioProvider,
         @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
         Runnable onShardOpenReady,
-        SubscribableListener<Map<String, Object>> warmDurationAttributes,
+        SubscribableListener<SearchRecoveryMetricAttributes> warmDurationAttributes,
         BooleanSupplier recoveryCancelled,
         ActionListener<Void> fullWarmingListener
     ) {
-        final var timedFullWarmingListener = recoveryWaitService.recordWarmDurationOnCompletion(
+        final var timedFullWarmingListener = searchRecoveryMetrics.recordWarmDurationOnCompletion(
+            threadPool::relativeTimeInMillis,
             warmDurationAttributes,
             fullWarmingListener
         );

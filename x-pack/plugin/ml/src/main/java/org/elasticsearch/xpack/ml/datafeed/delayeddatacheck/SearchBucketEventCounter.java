@@ -73,7 +73,7 @@ final class SearchBucketEventCounter implements BucketEventCounter {
     }
 
     @Override
-    public Map<Long, Long> currentBucketEventCounts(long start, long end) {
+    public BucketEventCounts countBucketEvents(long start, long end) {
         SearchSourceBuilder searchSourceBuilder = new SearchSourceBuilder().size(0)
             .aggregation(
                 new DateHistogramAggregationBuilder(DATE_BUCKETS).fixedInterval(new DateHistogramInterval(bucketSpan + "ms"))
@@ -82,7 +82,10 @@ final class SearchBucketEventCounter implements BucketEventCounter {
             .query(DataExtractorUtils.wrapInTimeRangeQuery(datafeedQuery, timeField, start, end))
             .runtimeMappings(runtimeMappings);
 
-        SearchRequest searchRequest = new SearchRequest(datafeedIndices).source(searchSourceBuilder).indicesOptions(indicesOptions);
+        // A shard failure fails the search. Counts from a part of the shards could hide late documents.
+        SearchRequest searchRequest = new SearchRequest(datafeedIndices).source(searchSourceBuilder)
+            .indicesOptions(indicesOptions)
+            .allowPartialSearchResults(false);
         try (ThreadContext.StoredContext ignore = client.threadPool().getThreadContext().stashWithOrigin(ML_ORIGIN)) {
             SearchResponse searchResponse = client.execute(TransportSearchAction.TYPE, searchRequest).actionGet();
             try {
@@ -93,7 +96,7 @@ final class SearchBucketEventCounter implements BucketEventCounter {
                     // We log search response here to get information about shards and hits which may be helpful while debugging.
                     // The size of the search response is small as we only log if the "date_buckets" aggregation is missing.
                     logger.warn("[{}] Delayed data check failed with missing aggregation in search response [{}]", jobId, searchResponse);
-                    return Collections.emptyMap();
+                    return new BucketEventCounts(Collections.emptyMap(), false);
                 }
                 List<? extends Histogram.Bucket> buckets = histogram.getBuckets();
                 Map<Long, Long> hashMap = Maps.newMapWithExpectedSize(buckets.size());
@@ -104,11 +107,19 @@ final class SearchBucketEventCounter implements BucketEventCounter {
                     }
                     hashMap.put(bucketTime, bucket.getDocCount());
                 }
-                return hashMap;
+                return new BucketEventCounts(hashMap, isComplete(searchResponse));
             } finally {
                 searchResponse.decRef();
             }
         }
+    }
+
+    private static boolean isComplete(SearchResponse searchResponse) {
+        SearchResponse.Clusters clusters = searchResponse.getClusters();
+        return searchResponse.getFailedShards() == 0
+            && searchResponse.isTimedOut() == false
+            && clusters.getClusterStateCount(SearchResponse.Cluster.Status.SKIPPED) == 0
+            && clusters.hasPartialResults() == false;
     }
 
     private static long toHistogramKeyToEpoch(Object key) {

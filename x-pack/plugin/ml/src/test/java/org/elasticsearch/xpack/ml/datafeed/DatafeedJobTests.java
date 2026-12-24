@@ -27,7 +27,6 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
-import org.elasticsearch.common.xcontent.XContentElasticsearchExtension;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.rest.RestStatus;
@@ -98,6 +97,7 @@ import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
@@ -378,7 +378,81 @@ public class DatafeedJobTests extends ESTestCase {
         Mockito.verifyNoMoreInteractions(dataExtractorFactory);
     }
 
+    public void testDelayedDataCheckShouldRunAfterAnEmptyRealtimeRun() throws Exception {
+        bucketSpanMs = MINUTE_MS;
+        when(dataExtractor.hasNext()).thenReturn(false);
+        flushJobResponse = new FlushJobAction.Response(true, Instant.ofEpochMilli(HOUR_MS));
+        when(flushJobFuture.actionGet()).thenReturn(flushJobResponse);
+        DatafeedJob datafeedJob = createDatafeedJob(MINUTE_MS, 0, HOUR_MS, -1, true);
+        currentTime = HOUR_MS + MINUTE_MS;
+
+        expectThrows(DatafeedJob.EmptyDataCountException.class, datafeedJob::runRealtime);
+
+        verify(delayedDataDetector).detectMissingData(HOUR_MS);
+    }
+
+    public void testDelayedDataCheckIntervalShouldLeaveOneFrequencyOfTheWindow() {
+        bucketSpanMs = MINUTE_MS;
+        when(dataExtractor.hasNext()).thenReturn(false);
+        long frequencyMs = 5 * MINUTE_MS;
+        // The check window is 15 minutes, so the interval is 15 minutes minus the frequency, not the 30 minute maximum.
+        DatafeedJob datafeedJob = createDatafeedJob(frequencyMs, 0, -1, -1, true);
+
+        currentTime = 10 * MINUTE_MS + 1;
+        runRealtimeAllowingEmpty(datafeedJob);
+        currentTime = 20 * MINUTE_MS + 1;
+        runRealtimeAllowingEmpty(datafeedJob);
+        verify(delayedDataDetector, times(1)).detectMissingData(anyLong());
+
+        currentTime = 20 * MINUTE_MS + 2;
+        runRealtimeAllowingEmpty(datafeedJob);
+        verify(delayedDataDetector, times(2)).detectMissingData(anyLong());
+    }
+
+    public void testLongBucketSpanShouldReadTheAgeLadderAfterTheFirstCheck() {
+        bucketSpanMs = HOUR_MS;
+        long windowEndMs = 8 * HOUR_MS;
+        when(delayedDataDetector.getWindow()).thenReturn(8 * HOUR_MS);
+        when(dataExtractor.hasNext()).thenReturn(false);
+        flushJobResponse = new FlushJobAction.Response(true, Instant.ofEpochMilli(windowEndMs));
+        when(flushJobFuture.actionGet()).thenReturn(flushJobResponse);
+        DatafeedJob datafeedJob = createDatafeedJob(10 * MINUTE_MS, 0, windowEndMs, -1, true);
+
+        // The first check reads the whole window.
+        currentTime = windowEndMs + 5 * MINUTE_MS;
+        runRealtimeAllowingEmpty(datafeedJob);
+        verify(delayedDataDetector).detectMissingData(windowEndMs);
+
+        // The last bucket crosses the 10 minute step.
+        currentTime = windowEndMs + 15 * MINUTE_MS;
+        runRealtimeAllowingEmpty(datafeedJob);
+        verify(delayedDataDetector).detectMissingData(windowEndMs, windowEndMs - HOUR_MS, windowEndMs);
+
+        // Steps crossed: 20 minutes (last bucket), 80 minutes (bucket 6h) and 320 minutes (bucket 2h). One range covers them all.
+        currentTime = windowEndMs + 20 * MINUTE_MS;
+        runRealtimeAllowingEmpty(datafeedJob);
+        verify(delayedDataDetector).detectMissingData(windowEndMs, 2 * HOUR_MS, windowEndMs);
+
+        // No bucket crosses a step.
+        currentTime = windowEndMs + 22 * MINUTE_MS;
+        runRealtimeAllowingEmpty(datafeedJob);
+        verify(delayedDataDetector, times(2)).detectMissingData(anyLong(), anyLong(), anyLong());
+        verify(delayedDataDetector, times(1)).detectMissingData(anyLong());
+    }
+
+    private static void runRealtimeAllowingEmpty(DatafeedJob datafeedJob) {
+        try {
+            datafeedJob.runRealtime();
+        } catch (DatafeedJob.EmptyDataCountException e) {
+            // Every run of these tests is empty.
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
+    }
+
     public void testRealtimeRun() throws Exception {
+        // Spans of one hour and more read the age ladder, not the full window at the check interval.
+        bucketSpanMs = MINUTE_MS;
         flushJobResponse = new FlushJobAction.Response(true, Instant.ofEpochMilli(2000));
         Bucket bucket = mock(Bucket.class);
         when(bucket.getTimestamp()).thenReturn(new Date(2000));
@@ -427,11 +501,10 @@ public class DatafeedJobTests extends ESTestCase {
         when(dataExtractorFactory.newExtractor(anyLong(), anyLong())).thenReturn(dataExtractor);
         datafeedJob.runRealtime();
 
-        String msg = Messages.getMessage(
-            Messages.JOB_AUDIT_DATAFEED_MISSING_DATA,
-            10,
-            XContentElasticsearchExtension.DEFAULT_FORMATTER.format(Instant.ofEpochMilli(2000))
-        );
+        String msg = "Datafeed has missed 10 documents due to ingest latency, "
+            + "latest bucket with missing data is [1970-01-01T00:00:02.000Z]. "
+            + "Find the cause of the delay or increase query_delay (currently [1s]).";
+        verify(auditor).warning(jobId, msg);
 
         long annotationCreateTime = currentTime;
         {  // What we expect the created annotation to be indexed as
@@ -478,11 +551,9 @@ public class DatafeedJobTests extends ESTestCase {
         when(dataExtractorFactory.newExtractor(anyLong(), anyLong())).thenReturn(dataExtractor);
         datafeedJob.runRealtime();
 
-        msg = Messages.getMessage(
-            Messages.JOB_AUDIT_DATAFEED_MISSING_DATA,
-            15,
-            XContentElasticsearchExtension.DEFAULT_FORMATTER.format(Instant.ofEpochMilli(6000))
-        );
+        msg = "Datafeed has missed 15 documents due to ingest latency, "
+            + "latest bucket with missing data is [1970-01-01T00:00:06.000Z]. "
+            + "Find the cause of the delay or increase query_delay (currently [1s]).";
 
         long annotationUpdateTime = currentTime;
         {  // What we expect the updated annotation to be indexed as
@@ -524,6 +595,49 @@ public class DatafeedJobTests extends ESTestCase {
 
         // We should not get 3 index requests for the annotations
         verify(client, atMost(2)).index(any());
+    }
+
+    public void testRealtimeRunShouldNotPrintTheRecommendedQueryDelayYet() throws Exception {
+        // Spans of one hour and more read the age ladder, not the full window at the check interval.
+        bucketSpanMs = MINUTE_MS;
+        flushJobResponse = new FlushJobAction.Response(true, Instant.ofEpochMilli(2000));
+        when(flushJobFuture.actionGet()).thenReturn(flushJobResponse);
+        when(client.execute(same(FlushJobAction.INSTANCE), flushJobRequests.capture())).thenReturn(flushJobFuture);
+        Bucket bucket = mock(Bucket.class);
+        when(bucket.getTimestamp()).thenReturn(new Date(2000));
+        when(bucket.getEpoch()).thenReturn(2L);
+        when(bucket.getBucketSpan()).thenReturn(4L);
+        currentTime = DELAYED_DATA_FREQ_HALF;
+        DatafeedJob datafeedJob = createDatafeedJob(100, 1000, 1000, -1, false, DELAYED_DATA_FREQ);
+
+        // The consecutive bucket throttle writes the first three checks. A higher value does not write the fourth.
+        for (int missing = 1; missing <= 4; missing++) {
+            runDelayedDataCheck(datafeedJob, bucket, missing, MINUTE_MS * 4 * missing);
+        }
+
+        verify(auditor).warning(
+            jobId,
+            "Datafeed has missed 3 documents due to ingest latency, latest bucket with missing data is [1970-01-01T00:00:02.000Z]. "
+                + "Find the cause of the delay or increase query_delay (currently [1s])."
+        );
+        verify(auditor, times(3)).warning(eq(jobId), anyString());
+    }
+
+    private void runDelayedDataCheck(DatafeedJob datafeedJob, Bucket bucket, long missing, long observedDelayMs) throws Exception {
+        when(delayedDataDetector.detectMissingData(2000)).thenReturn(
+            List.of(BucketWithMissingData.fromMissingAndBucket(missing, bucket, observedDelayMs))
+        );
+        currentTime = currentTime + DELAYED_DATA_WINDOW + 1;
+        when(dataExtractor.hasNext()).thenReturn(true).thenReturn(false);
+        when(dataExtractor.next()).thenReturn(
+            new DataExtractor.DataResult(
+                new SearchInterval(1000L, 2000L),
+                Optional.of(new ByteArrayInputStream("content".getBytes(StandardCharsets.UTF_8))),
+                List.of()
+            )
+        );
+        when(dataExtractorFactory.newExtractor(anyLong(), anyLong())).thenReturn(dataExtractor);
+        datafeedJob.runRealtime();
     }
 
     public void testEmptyDataCountGivenlookback() {

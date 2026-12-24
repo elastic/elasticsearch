@@ -253,6 +253,7 @@ public final class PushDownAndCombineFilters extends OptimizerRules.Parameterize
             // - filters scoped to the right
             // - filter that requires both sides to be evaluated
             var scoped = join instanceof InlineJoin ij ? scopeInlineStatsFilter(conjunctions, ij) : scopeFilter(conjunctions, left, right);
+            scoped = keepScorePredicatesWithSearchAbove(scoped);
 
             boolean optimizationApplied = false;
             // push the left scoped filter down to the left child
@@ -334,6 +335,32 @@ public final class PushDownAndCombineFilters extends OptimizerRules.Parameterize
         }
         // ignore the rest of the join
         return plan;
+    }
+
+    /**
+     * A search that stays above the join adds to {@code _score} only once its filter has filtered, so a filter that would be pushed
+     * below the join and reads {@code _score} stays above with it to see that score, as above a unary plan (see
+     * {@link #maybePushDownPastUnary}). The common and right filters stay above the join; for an InlineJoin the common filters are
+     * the left only ones and the left filters are the ones on the groupings (see {@link #scopeInlineStatsFilter}).
+     */
+    private static ScopedFilter keepScorePredicatesWithSearchAbove(ScopedFilter scoped) {
+        boolean scoringSearchStays = false;
+        for (Expression filter : CollectionUtils.combine(scoped.commonFilters, scoped.rightFilters)) {
+            scoringSearchStays |= FullTextFunction.containsScoringSearch(filter);
+        }
+        if (scoringSearchStays == false) {
+            return scoped;
+        }
+        List<Expression> commonFilters = new ArrayList<>(scoped.commonFilters);
+        List<Expression> leftFilters = new ArrayList<>();
+        for (Expression filter : scoped.leftFilters) {
+            if (filter.anyMatch(MetadataAttribute::isScoreAttribute)) {
+                commonFilters.add(filter);
+            } else {
+                leftFilters.add(filter);
+            }
+        }
+        return new ScopedFilter(commonFilters, leftFilters, scoped.rightFilters);
     }
 
     /**

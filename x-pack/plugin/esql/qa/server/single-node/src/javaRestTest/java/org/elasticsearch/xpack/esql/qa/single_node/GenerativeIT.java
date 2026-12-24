@@ -11,6 +11,7 @@ import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
 
 import org.elasticsearch.test.TestClustersThreadFilter;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
+import org.elasticsearch.test.cluster.FeatureFlag;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.xpack.esql.datasources.BackendFixture;
 import org.elasticsearch.xpack.esql.datasources.S3BackendFixture;
@@ -43,6 +44,9 @@ public class GenerativeIT extends PerFeatureGenerativeRestTest {
 
     @ClassRule
     public static ElasticsearchCluster cluster = Clusters.testCluster(spec -> {
+        // Test clusters randomly start with indices.batch_indexing off, which INTO rejects. The flag has to be on for the setting to
+        // be accepted at all, which a release build does not do on its own.
+        spec.feature(FeatureFlag.BATCH_INDEXING).setting("indices.batch_indexing", "true");
         spec.setting("esql.query.settings.wildcards_match_datasets", randomFrom("false", "true"));
         spec.setting("esql.query.settings.wildcards_match_views", randomFrom("false", "true"));
         // PROMQL generation finds the metrics with METRICS_INFO and TS_INFO, which read the most recent day by default.
@@ -62,6 +66,11 @@ public class GenerativeIT extends PerFeatureGenerativeRestTest {
     @Override
     protected String getTestRestCluster() {
         return cluster.getHttpAddresses();
+    }
+
+    @Override
+    protected boolean roundTripThroughInto() {
+        return true;
     }
 
     @Override

@@ -1,0 +1,6 @@
+area: Search
+issues:
+ - 170242
+pr: 171284
+summary: Charge `has_child` and `has_parent` join memory to the request breaker
+type: enhancement

@@ -51,6 +51,11 @@ final class SortedSeparatorsSkip implements PlainSkipKind {
     private SortedSeparatorsSkip() {}
 
     @Override
+    public boolean serves(PlainSkipQuery query) {
+        return true;
+    }
+
+    @Override
     public byte id() {
         return ID;
     }

@@ -44,6 +44,9 @@ interface PlainSkipKind {
      */
     long regionLength(int entryCount, long payloadLength);
 
+    /** Whether a region of this kind can rule entries out for {@code query}. */
+    boolean serves(PlainSkipQuery query);
+
     /** The kind that wrote a region with this id. */
     static PlainSkipKind forId(byte id) {
         return switch (id) {
@@ -78,8 +81,13 @@ interface PlainSkipKind {
         /** Whether the values taken so far are in ascending order. */
         boolean ascending();
 
-        /** Appends the region to {@code skipIndex} and returns where it went, or null if there is no region. */
-        StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex) throws IOException;
+        /**
+         * Appends the region to {@code skipIndex} and returns where it went, or null if there is no region.
+         *
+         * @param searchBisects whether a search can bisect the column, so that its order serves it; the caller knows once
+         *                      every slot has arrived. A kind that records a region either way ignores it.
+         */
+        StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex, boolean searchBisects) throws IOException;
     }
 
     /** Reads a region. An instance follows one query and is not shared. */

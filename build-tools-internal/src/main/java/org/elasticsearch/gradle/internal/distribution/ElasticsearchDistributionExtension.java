@@ -9,9 +9,9 @@
 
 package org.elasticsearch.gradle.internal.distribution;
 
-import org.elasticsearch.gradle.plugin.PluginPropertiesExtension;
 import org.gradle.api.Project;
 import org.gradle.api.artifacts.Configuration;
+import org.gradle.api.provider.Provider;
 import org.gradle.api.tasks.AbstractCopyTask;
 import org.gradle.api.tasks.TaskProvider;
 
@@ -31,30 +31,39 @@ public class ElasticsearchDistributionExtension {
         this.project = project;
     }
 
-    private Configuration moduleZip(Project module) {
-        var moduleConfigurationCoords = Map.of("path", module.getPath(), "configuration", EXPLODED_BUNDLE_CONFIG);
+    private Configuration moduleZip(String modulePath) {
+        var moduleConfigurationCoords = Map.of("path", modulePath, "configuration", EXPLODED_BUNDLE_CONFIG);
         var dep = project.getDependencies().project(moduleConfigurationCoords);
         return project.getConfigurations().detachedConfiguration(dep);
     }
 
     public void copyModule(TaskProvider<? extends AbstractCopyTask> copyTask, Project module) {
+        copyModule(copyTask, module.getPath());
+    }
+
+    /**
+     * Copies the exploded bundle of the plugin project at {@code modulePath} into {@code modules/<name>} of the copy task.
+     * The module project is only referenced by path; its plugin name is the name of the exploded bundle directory
+     * it publishes, so no state of the module project is read.
+     */
+    public void copyModule(TaskProvider<? extends AbstractCopyTask> copyTask, String modulePath) {
         copyTask.configure(sync -> {
-            var moduleConfig = moduleZip(module);
+            var moduleConfig = moduleZip(modulePath);
             sync.dependsOn(moduleConfig);
             Callable<File> callableSingleFile = () -> moduleConfig.getSingleFile();
+            Provider<String> moduleName = moduleConfig.getIncoming()
+                .getArtifacts()
+                .getResolvedArtifacts()
+                .map(artifacts -> artifacts.iterator().next().getFile().getName());
             sync.from(callableSingleFile, spec -> {
                 spec.setIncludeEmptyDirs(false);
                 // these are handled separately in the log4j config tasks in the :distribution plugin
                 spec.exclude("*/config/log4j2.properties");
                 spec.exclude("config/log4j2.properties");
 
-                // This adds a implicit dependency for 'module' to PluginBuildPlugin which is fine as we just fail
-                // in case an invalid 'module' not applying this plugin is passed here
-                var moduleName = module.getExtensions().getByType(PluginPropertiesExtension.class).getName().get();
-
                 spec.eachFile(d -> {
                     if (CONFIG_BIN_REGEX_PATTERN.matcher(d.getRelativePath().getPathString()).matches() == false) {
-                        d.setRelativePath(d.getRelativePath().prepend("modules", moduleName));
+                        d.setRelativePath(d.getRelativePath().prepend("modules", moduleName.get()));
                     }
                 });
             });

@@ -41,6 +41,7 @@ import org.elasticsearch.index.shard.IndexShardTestCase;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.plugins.internal.DocumentParsingProvider;
 import org.elasticsearch.sourcebatch.MappedColumns;
+import org.elasticsearch.sourcebatch.Slicer;
 import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.transport.BytesRefRecycler;
@@ -56,6 +57,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+
+import static org.elasticsearch.sourcebatch.SliceTestUtils.slice;
 
 /**
  * Parse-time tests for the batch-mapping fast path: drives {@link ShardBatchMapper} directly and
@@ -120,7 +123,6 @@ public class ShardBatchMapperParseTests extends IndexShardTestCase {
                 batch,
                 shard,
                 0,
-                items.length,
                 resolution,
                 Engine.Operation.Origin.PRIMARY,
                 recycler,
@@ -469,7 +471,7 @@ public class ShardBatchMapperParseTests extends IndexShardTestCase {
 
     /**
      * Verifies that leaf indexes computed once by {@code resolveMappers} are stable across chunks
-     * produced by {@code EscfBatch#slice}. The test encodes 4 documents, resolves once, then maps
+     * produced by {@code EscfBatch#slicer}. The test encodes 4 documents, resolves once, then maps
      * in two slices — [0,2) and [2,4). Both slices must produce the correct _keyed output.
      */
     public void testFlattenedGroupAcrossChunks() throws IOException {
@@ -499,14 +501,14 @@ public class ShardBatchMapperParseTests extends IndexShardTestCase {
                 assertNotNull("resolution must succeed for a plain flattened field", resolution);
                 assertEquals("should have one group", 1, resolution.columnGroups().length);
 
+                final Slicer<SourceBatch> chunks = fullBatch.slicer();
                 // First chunk [0, 2).
                 EngineBatch chunk1 = releaseAfterTest(
                     ShardBatchMapper.mapColumnBatch(
                         items,
-                        fullBatch,
+                        chunks.slice(2),
                         shard,
                         0,
-                        2,
                         resolution,
                         Engine.Operation.Origin.PRIMARY,
                         recycler,
@@ -529,10 +531,9 @@ public class ShardBatchMapperParseTests extends IndexShardTestCase {
                 EngineBatch chunk2 = releaseAfterTest(
                     ShardBatchMapper.mapColumnBatch(
                         items,
-                        fullBatch,
+                        chunks.slice(2),
                         shard,
                         2,
-                        4,
                         resolution,
                         Engine.Operation.Origin.PRIMARY,
                         recycler,
@@ -1508,10 +1509,9 @@ public class ShardBatchMapperParseTests extends IndexShardTestCase {
         return releaseAfterTest(
             ShardBatchMapper.mapColumnBatch(
                 items,
-                batch,
+                slice(batch, from, to),
                 shard,
                 from,
-                to,
                 resolution,
                 Engine.Operation.Origin.PRIMARY,
                 recycler,

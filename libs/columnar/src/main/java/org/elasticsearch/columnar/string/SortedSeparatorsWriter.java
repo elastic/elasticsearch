@@ -77,7 +77,7 @@ final class SortedSeparatorsWriter implements PlainSkipKind.Writer {
     }
 
     @Override
-    public StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex) throws IOException {
+    public StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex, boolean searchBisects) throws IOException {
         slots.requireAll(numValues);
         if (order.ordered() == false || order.hasValue() == false) {
             close();

@@ -81,6 +81,7 @@ processingCommand
     | mmrCommand
     | highlightCommand
     | denseVectorCommand
+    | decisionCommand
     | describeCommand
     | fillNullCommand
     // in development
@@ -88,7 +89,6 @@ processingCommand
     | dedupCommand
     | {this.isDevVersion()}? intoCommand
     | {EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled()}? nestedExpandCommand
-    | {this.isDevVersion()}? decisionCommand
     ;
 
 whereCommand
@@ -371,7 +371,7 @@ rerankCommand
     ;
 
 decisionCommand
-    : DEV_DECISION decisions=fields ON inputFields=fields commandNamedParameters
+    : DECISION decisions=fields ON inputFields=fields commandNamedParameters
     ;
 
 completionCommand

@@ -10252,6 +10252,23 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         as(limit.child(), Filter.class);
     }
 
+    public void testDecisionRowLimitBoundsAnAggregationAfterIt() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        var query = """
+            from types
+            | decision p = predicate("P?") on text with { "inference_id" : "decision-inference-id" }
+            | stats c = count(*) by p
+            """;
+
+        var aggregate = as(as(planDecision(query), Limit.class).child(), Aggregate.class);
+        var decision = as(aggregate.child(), Decision.class);
+        var limit = as(decision.child(), Limit.class);
+        assertThat(
+            limit.limit().fold(FoldContext.small()),
+            equalTo(InferenceSettings.DECISION_ROW_LIMIT_SETTING.getDefault(Settings.EMPTY))
+        );
+    }
+
     public void testDecisionKeepsASmallerLimitAfterIt() {
         assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
         var query = """

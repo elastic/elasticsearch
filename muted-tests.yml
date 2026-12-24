@@ -319,12 +319,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testTranslogStressRecoveryTest
   issue: https://github.com/elastic/elasticsearch/issues/166061
-- class: org.elasticsearch.join.heappressure.HasChildHeapPressureIT
-  method: testHasChildClausesWithoutScores
-  issue: https://github.com/elastic/elasticsearch/issues/166396
-- class: org.elasticsearch.join.heappressure.HasChildHeapPressureIT
-  method: testHasChildClausesWithAvgScores
-  issue: https://github.com/elastic/elasticsearch/issues/166396
 - class: org.elasticsearch.xpack.stateless.commits.StatelessFileDeletionIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -394,11 +388,6 @@ tests:
   - :modules:data-streams:internalClusterTest
   method: testSyntheticId
   issue: https://github.com/elastic/elasticsearch/issues/169184
-- class: org.elasticsearch.xpack.test.rest.XPackRestIT
-  tasks:
-  - :x-pack:plugin:yamlRestTest
-  method: test {yaml=esql/281_unmapped_load_subqueries_views/load warns when a view's output null-fills a field the view would have loaded}
-  issue: https://github.com/elastic/elasticsearch/issues/169200
 - class: org.elasticsearch.index.codec.vectors.ES814HnswScalarQuantizedVectorsFormatTests
   tasks:
   - :server:test
@@ -517,11 +506,6 @@ tests:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
   method: test
   issue: https://github.com/elastic/elasticsearch/issues/170178
-- class: org.elasticsearch.upgrades.ColumnarNullElementsRollingUpgradeIT
-  tasks:
-  - :qa:rolling-upgrade:v9.6.1#bwcTest
-  method: testNullElements {upgradedNodes=3}
-  issue: https://github.com/elastic/elasticsearch/issues/171515
 - class: org.elasticsearch.xpack.security.authc.esnative.ReservedRealmElasticAutoconfigIntegTests
   tasks:
   - :x-pack:plugin:security:internalClusterTest
@@ -532,3 +516,8 @@ tests:
   - :modules:reindex:yamlRestCompatTest
   method: test {yaml=reindex/40_versioning/Scripted deletes honor external versioning}
   issue: https://github.com/elastic/elasticsearch/issues/171469
+- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testWarmAsyncPrefetchConsumeDropsIncomingSliceBeforeRetryReservation
+  issue: https://github.com/elastic/elasticsearch/issues/171572

@@ -14,6 +14,7 @@ import org.apache.lucene.search.join.ScoreMode;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.ParsingException;
+import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.lucene.search.Queries;
@@ -44,6 +45,8 @@ import static org.elasticsearch.search.SearchService.ALLOW_EXPENSIVE_QUERIES;
  */
 public class HasParentQueryBuilder extends LeafQueryBuilder<HasParentQueryBuilder> {
     public static final String NAME = "has_parent";
+    /** Request breaker label for the memory the {@code has_parent} join keeps, see {@link HasChildQueryBuilder.LateParsingQuery}. */
+    static final String BREAKER_LABEL = ChildMemoryCircuitBreaker.CATEGORY_QUERY + "[" + NAME + "]";
 
     /**
      * The default value for ignore_unmapped.
@@ -194,7 +197,9 @@ public class HasParentQueryBuilder extends LeafQueryBuilder<HasParentQueryBuilde
             fieldType.name(),
             score ? ScoreMode.Max : ScoreMode.None,
             fieldData,
-            context.getSearchSimilarity()
+            context.getSearchSimilarity(),
+            context,
+            BREAKER_LABEL
         );
     }
 

@@ -19,7 +19,7 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
         final StaticPipelineConfigResolver resolver = StaticPipelineConfigResolver.INSTANCE;
         final PipelineConfig config = resolver.resolve(new FieldContext(randomBlockSize(), randomNonTimestampFieldName(), null, null));
 
-        assertEquals("delta>offset>gcd>bitPack", config.describeStages());
+        assertEquals("delta>offset>gcd>zstd", config.describeStages());
         assertEquals(PipelineDescriptor.DataType.LONG, config.dataType());
         assertEquals(3, config.transforms().size());
         assertNotNull(config.payload());
@@ -29,7 +29,7 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
         final StaticPipelineConfigResolver resolver = StaticPipelineConfigResolver.INSTANCE;
         final PipelineConfig config = resolver.resolve(new FieldContext(randomBlockSize(), TIMESTAMP_FIELD_NAME, null, null));
 
-        assertEquals("splitDelta>delta>offset>gcd>bitPack", config.describeStages());
+        assertEquals("splitDelta>delta>offset>gcd>zstd", config.describeStages());
         assertEquals(PipelineDescriptor.DataType.LONG, config.dataType());
         assertEquals(4, config.transforms().size());
         assertNotNull(config.payload());
@@ -52,8 +52,8 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
         final PipelineConfig other = resolver.resolve(new FieldContext(blockSize, "metric.value", null, null));
 
         assertNotEquals(timestamp, other);
-        assertEquals("splitDelta>delta>offset>gcd>bitPack", timestamp.describeStages());
-        assertEquals("delta>offset>gcd>bitPack", other.describeStages());
+        assertEquals("splitDelta>delta>offset>gcd>zstd", timestamp.describeStages());
+        assertEquals("delta>offset>gcd>zstd", other.describeStages());
     }
 
     public void testRepeatedResolveReturnsEqualConfigs() {
@@ -87,11 +87,11 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
 
         final PipelineConfig nonTimestamp = resolver.resolve(new FieldContext(blockSize, randomNonTimestampFieldName(), null, null));
         assertEquals(blockSize, nonTimestamp.blockSize());
-        assertEquals("delta>offset>gcd>bitPack", nonTimestamp.describeStages());
+        assertEquals("delta>offset>gcd>zstd", nonTimestamp.describeStages());
 
         final PipelineConfig timestamp = resolver.resolve(new FieldContext(blockSize, TIMESTAMP_FIELD_NAME, null, null));
         assertEquals(blockSize, timestamp.blockSize());
-        assertEquals("splitDelta>delta>offset>gcd>bitPack", timestamp.describeStages());
+        assertEquals("splitDelta>delta>offset>gcd>zstd", timestamp.describeStages());
     }
 
     public void testResolvesSplitDeltaPipelineForLongCounter() {
@@ -105,7 +105,7 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
 
         final PipelineConfig config = resolver.resolve(context);
 
-        assertEquals("splitDelta>delta>offset>gcd>bitPack", config.describeStages());
+        assertEquals("splitDelta>delta>offset>gcd>zstd", config.describeStages());
         assertEquals(PipelineDescriptor.DataType.LONG, config.dataType());
     }
 
@@ -120,7 +120,7 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
 
         final PipelineConfig config = resolver.resolve(context);
 
-        assertEquals("delta>offset>gcd>bitPack", config.describeStages());
+        assertEquals("delta>offset>gcd>zstd", config.describeStages());
     }
 
     public void testResolvesAlpDoubleCounterPipelineForDoubleCounter() {
@@ -134,7 +134,7 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
 
         final PipelineConfig config = resolver.resolve(context);
 
-        assertEquals("alpDouble>splitDelta>delta>offset>gcd>bitPack", config.describeStages());
+        assertEquals("alpDouble>splitDelta>delta>offset>gcd>zstd", config.describeStages());
         assertEquals(PipelineDescriptor.DataType.DOUBLE, config.dataType());
         assertEquals(5, config.transforms().size());
     }
@@ -150,7 +150,7 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
 
         final PipelineConfig config = resolver.resolve(context);
 
-        assertEquals("alpDouble>delta>offset>gcd>bitPack", config.describeStages());
+        assertEquals("alpDouble>delta>offset>gcd>zstd", config.describeStages());
         assertEquals(PipelineDescriptor.DataType.DOUBLE, config.dataType());
         assertEquals(4, config.transforms().size());
         assertNotNull(config.payload());
@@ -167,7 +167,7 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
 
         final PipelineConfig config = resolver.resolve(context);
 
-        assertEquals("delta>offset>gcd>bitPack", config.describeStages());
+        assertEquals("delta>offset>gcd>zstd", config.describeStages());
     }
 
     public void testCachedBlockSizesReturnSameInstanceForDoubleGauge() {
@@ -198,9 +198,9 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
 
         assertNotEquals(alpDouble, baseline);
         assertNotEquals(alpDouble, splitDelta);
-        assertEquals("alpDouble>delta>offset>gcd>bitPack", alpDouble.describeStages());
-        assertEquals("delta>offset>gcd>bitPack", baseline.describeStages());
-        assertEquals("splitDelta>delta>offset>gcd>bitPack", splitDelta.describeStages());
+        assertEquals("alpDouble>delta>offset>gcd>zstd", alpDouble.describeStages());
+        assertEquals("delta>offset>gcd>zstd", baseline.describeStages());
+        assertEquals("splitDelta>delta>offset>gcd>zstd", splitDelta.describeStages());
     }
 
     public void testUncachedBlockSizeStillResolvesForDoubleGauge() {
@@ -212,7 +212,7 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
         );
 
         assertEquals(blockSize, config.blockSize());
-        assertEquals("alpDouble>delta>offset>gcd>bitPack", config.describeStages());
+        assertEquals("alpDouble>delta>offset>gcd>zstd", config.describeStages());
     }
 
     public void testResolvesBaselinePipelineForLongWithoutMetricType() {
@@ -226,7 +226,7 @@ public class StaticPipelineConfigResolverTests extends ESTestCase {
 
         final PipelineConfig config = resolver.resolve(context);
 
-        assertEquals("delta>offset>gcd>bitPack", config.describeStages());
+        assertEquals("delta>offset>gcd>zstd", config.describeStages());
     }
 
     public void testCounterAndTimestampShareCachedConfigForKnownBlockSizes() {

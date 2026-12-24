@@ -4851,6 +4851,11 @@ public class EsqlCapabilities {
         /** Arithmetic comparison rewrites skip typed nulls and list literals. */
         FIX_ARITHMETIC_COMPARISON_LITERALS,
 
+        /**
+         * A filter with should clauses still requires one of them when other filters are pushed next to it.
+         */
+        FIX_DISJUNCTION_COMBINED_WITH_PUSHED_FILTER,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

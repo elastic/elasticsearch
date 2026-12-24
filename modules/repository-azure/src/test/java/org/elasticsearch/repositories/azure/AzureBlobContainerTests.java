@@ -9,6 +9,9 @@
 
 package org.elasticsearch.repositories.azure;
 
+import fixture.azure.AzureHttpHandler;
+import fixture.azure.MockAzureBlobStore;
+
 import com.sun.net.httpserver.HttpExchange;
 
 import org.elasticsearch.ExceptionsHelper;
@@ -36,6 +39,25 @@ import static org.hamcrest.Matchers.lessThan;
 
 @SuppressForbidden(reason = "use a http server")
 public class AzureBlobContainerTests extends AbstractAzureServerTestCase {
+
+    /** A properties request would see the old size and truncate the replacement returned by the GET. */
+    public void testReadBlobOverwrittenBeforeDownload() throws IOException {
+        final var handler = new AzureHttpHandler(ACCOUNT, CONTAINER, null, MockAzureBlobStore.LeaseExpiryPredicate.NEVER_EXPIRE);
+        final var store = handler.getMockBlobStore();
+        final String blobName = "overwritten";
+        final var replacement = new BytesArray("longer replacement");
+        store.putBlob(blobName, new BytesArray("old"), "BlockBlob", null, null, null, null);
+        httpServer.createContext("/", exchange -> {
+            if ("GET".equals(exchange.getRequestMethod())) {
+                store.putBlob(blobName, replacement, "BlockBlob", null, null, null, null);
+            }
+            handler.handle(exchange);
+        });
+
+        try (var stream = createBlobContainer(0).readBlob(randomFiniteRetryingPurpose(), blobName)) {
+            assertEquals(replacement, Streams.readFully(stream));
+        }
+    }
 
     public void testCanConfigureReadTimeout() {
         final byte[] bytes = randomBlobContent();

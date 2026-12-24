@@ -438,27 +438,11 @@ public class AzureBlobStore implements BlobStore {
         Releasable toRelease = azureBlobServiceClient;
 
         try {
-            final BlobServiceClient syncClient = azureBlobServiceClient.getSyncClient();
             final BlobServiceAsyncClient asyncClient = azureBlobServiceClient.getAsyncClient();
-
-            final BlobContainerClient blobContainerClient = syncClient.getBlobContainerClient(container);
-            final BlobClient blobClient = blobContainerClient.getBlobClient(blob);
-            final long totalSize;
-            if (length == null) {
-                totalSize = blobClient.getProperties().getBlobSize();
-            } else {
-                totalSize = position + length;
-            }
             BlobAsyncClient blobAsyncClient = asyncClient.getBlobContainerAsyncClient(container).getBlobAsyncClient(blob);
-            var stream = new AzureInputStream(
-                blobAsyncClient,
-                position,
-                length == null ? totalSize : length,
-                totalSize,
-                azureBlobServiceClient.getAllocator(),
-                eTag,
-                azureBlobServiceClient
-            );
+            // A separate size lookup could truncate a longer blob written before the download starts.
+            final BlobRange range = position == 0 && length == null ? null : new BlobRange(position, length);
+            var stream = new AzureInputStream(blobAsyncClient, range, azureBlobServiceClient.getAllocator(), eTag, azureBlobServiceClient);
             toRelease = null;
             return stream;
         } finally {
@@ -1317,15 +1301,11 @@ public class AzureBlobStore implements BlobStore {
 
         private AzureInputStream(
             final BlobAsyncClient client,
-            long rangeOffset,
-            long rangeLength,
-            long contentLength,
+            @Nullable BlobRange range,
             ByteBufAllocator allocator,
             @Nullable String ifMatchETag,
             final AzureBlobServiceClient serviceClient
         ) {
-            rangeLength = Math.min(rangeLength, contentLength - rangeOffset);
-            final BlobRange range = new BlobRange(rangeOffset, rangeLength);
             final DownloadRetryOptions downloadRetryOptions = new DownloadRetryOptions().setMaxRetryRequests(0);
             final BlobRequestConditions requestConditions = new BlobRequestConditions().setIfMatch(ifMatchETag);
             final AtomicReference<String> eTagRef = new AtomicReference<>();

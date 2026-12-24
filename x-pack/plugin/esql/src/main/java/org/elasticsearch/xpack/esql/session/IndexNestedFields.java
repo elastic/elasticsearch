@@ -46,25 +46,6 @@ final class IndexNestedFields {
     private IndexNestedFields() {}
 
     /**
-     * Whether the field is a nested object that no other nested object holds, and so the parent column of a collection. A build that
-     * does not know the nested type yet has no such column.
-     */
-    static boolean isTopLevelNested(IndexFieldCapabilities fc, Map<String, IndexFieldCapabilities> fields) {
-        if (isNested(fc) == false || NESTED.supportedVersion().supportedLocally() == false) {
-            return false;
-        }
-        return nestedObjectAbove(fc.name(), fields) == null;
-    }
-
-    /**
-     * Whether {@code field} is a nested object or under one, rather than a field of the top-level documents. A runtime field is
-     * defined at the root of the mapping whatever its name, so one named under a nested object is a field of the parent documents.
-     */
-    static boolean inNestedScope(IndexFieldCapabilities field, Map<String, IndexFieldCapabilities> fields) {
-        return field.isRuntimeField() == false && pathFor(field.name(), fields) != null;
-    }
-
-    /**
      * The nested object whose documents hold {@code field} in this index: the nearest nested object above it, or {@code null} for a
      * field of the top-level documents. A nested object is held by the one above it, and a runtime field, defined at the root of the
      * mapping whatever its name, by the top-level documents.
@@ -85,13 +66,6 @@ final class IndexNestedFields {
             }
         }
         return null;
-    }
-
-    /** The nested object that is {@code name} or holds it in this index, or {@code null} when none does. */
-    @Nullable
-    private static String pathFor(String name, Map<String, IndexFieldCapabilities> fields) {
-        IndexFieldCapabilities field = fields.get(name);
-        return field != null && isNested(field) ? name : nestedObjectAbove(name, fields);
     }
 
     /**

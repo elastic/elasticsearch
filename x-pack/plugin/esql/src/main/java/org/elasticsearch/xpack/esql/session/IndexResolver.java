@@ -85,8 +85,7 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.TEXT;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSUPPORTED;
 import static org.elasticsearch.xpack.esql.session.IndexNestedFields.dropNestedParentsOfNamesMappedOtherwise;
 import static org.elasticsearch.xpack.esql.session.IndexNestedFields.giveCollectionsTheirChildren;
-import static org.elasticsearch.xpack.esql.session.IndexNestedFields.inNestedScope;
-import static org.elasticsearch.xpack.esql.session.IndexNestedFields.isTopLevelNested;
+import static org.elasticsearch.xpack.esql.session.IndexNestedFields.nestedOwner;
 
 public class IndexResolver {
 
@@ -574,12 +573,6 @@ public class IndexResolver {
             );
         }
 
-        /** The nested object whose documents hold {@code fc} in its index, or {@code null} for a field of the top-level documents. */
-        @Nullable
-        String nestedOwner(IndexFieldCapabilities fc, Map<String, IndexFieldCapabilities> fields) {
-            return nestedScope ? IndexNestedFields.nestedOwner(fc, fields) : null;
-        }
-
         /** Whether an object is not a leaf, so it neither maps its name nor gives a column its type. */
         boolean objectsAreNotLeaves() {
             return minTransportVersion != null && minTransportVersion.supports(ESQL_OBJECTS_ARE_NOT_LEAVES);
@@ -803,7 +796,7 @@ public class IndexResolver {
                 }
                 // What is under a nested object is a child of its collection, given to it below. The nested object itself is an
                 // ordinary field, of the nested type, unless it is itself under a nested object.
-                if (nestedScope && isTopLevelNested(fc, response.get()) == false && inNestedScope(fc, response.get())) {
+                if (nestedScope && nestedOwner(fc, response.get()) != null) {
                     if (isNew) {
                         namesUnderNested.add(fc.name());
                     }
@@ -823,7 +816,7 @@ public class IndexResolver {
             for (String name : keyNames) {
                 IndexFieldCapabilities root = flattenedRoot(response.get(), name);
                 // A key of a field under a nested object is a child's, like the field, so it is not an ordinary column either
-                if (root == null || (nestedScope && inNestedScope(root, response.get()))) {
+                if (root == null || (nestedScope && nestedOwner(root, response.get()) != null)) {
                     continue;
                 }
                 if (isNew) {
@@ -1164,7 +1157,7 @@ public class IndexResolver {
         @Nullable String collection
     ) {
         return isLeaf(fc, fieldsInfo)
-            && Objects.equals(fieldsInfo.nestedOwner(fc, fields), collection)
+            && Objects.equals(nestedOwner(fc, fields), collection)
             && (isNested(fc) == false || fcs.stream().anyMatch(IndexResolver::isNested));
     }
 

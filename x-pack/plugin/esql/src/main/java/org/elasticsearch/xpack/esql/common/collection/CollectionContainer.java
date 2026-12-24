@@ -19,9 +19,9 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * A typed collection of objects that share one set of fields, stored column by column: the {@link #names} and {@link #types} of
- * the fields, and a {@link #page} with one position per object and one block per field. {@link CollectionContainerCodec} stores
- * a whole collection as a single value, so one position of a column can hold many objects.
+ * A typed collection of objects, stored column by column: the {@link #names} and {@link #types} of the fields of the objects, and
+ * a {@link #page} with one position per object and one block per field, null where an object has none.
+ * {@link CollectionContainerCodec} stores a whole collection as a single value, so one position of a column can hold many objects.
  * <p>
  * Each field has a name of its own, and a block of its type's element type or of nulls. A collection owns its page once it is
  * created: closing the collection releases the page. If it can't be created, the page is still the caller's to release.

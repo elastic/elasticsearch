@@ -1,0 +1,65 @@
+setup:
+  # Wait for the session template registry to finish installing its templates.
+  - do:
+      cluster.health:
+        wait_for_events: languid
+
+---
+"Session memory is a hidden data stream created on first write":
+  - do:
+      index:
+        index: .context-engine-session-memory
+        refresh: true
+        body:
+          "@timestamp": "2026-12-08T00:00:00Z"
+          id: memory-1
+          space: default
+          session_id: session-1
+          user_id: u_alice_0
+          deleted_at: "2026-12-08T00:00:00Z"
+  - match: { result: created }
+
+  - do:
+      indices.get_data_stream:
+        name: .context-engine-session-memory
+        expand_wildcards: all
+  - length: { data_streams: 1 }
+  - match: { data_streams.0.hidden: true }
+  - match: { data_streams.0.system: false }
+  - match: { data_streams.0.template: context-engine-session-memory }
+
+---
+"Session events is a hidden data stream created on first write":
+  - do:
+      index:
+        index: .context-engine-session-events
+        refresh: true
+        body:
+          "@timestamp": "2026-12-08T00:00:00Z"
+          id: event-1
+          space: default
+          session_id: session-1
+          turn_id: turn-1
+          user_id: u_alice_0
+          type: tool_call
+  - match: { result: created }
+
+  - do:
+      indices.get_data_stream:
+        name: .context-engine-session-events
+        expand_wildcards: all
+  - length: { data_streams: 1 }
+  - match: { data_streams.0.hidden: true }
+  - match: { data_streams.0.system: false }
+  - match: { data_streams.0.template: context-engine-session-events }
+
+---
+"Session data streams reject unmapped fields":
+  - do:
+      catch: /strict_dynamic_mapping_exception/
+      index:
+        index: .context-engine-session-memory
+        body:
+          "@timestamp": "2026-12-08T00:00:00Z"
+          id: memory-1
+          not_mapped: value

@@ -867,7 +867,7 @@ class HttpCertificateCommand extends EnvironmentAwareCommand {
         printHeader("What is the path to your CA?", terminal);
 
         terminal.println("Please enter the full pathname to the Certificate Authority that you wish to");
-        terminal.println("use for signing your new http certificate. This can be in " + supportedKeyStores());
+        terminal.println("use for signing your new http certificate. This can be in " + keyStoreFormat.acceptedInputs());
         terminal.println("or PEM (.crt, .key, .pem) format.");
 
         final Path caPath = requestPath("CA Path: ", terminal, env, true);
@@ -875,14 +875,7 @@ class HttpCertificateCommand extends EnvironmentAwareCommand {
         switch (fileType) {
             case PKCS12, JKS, BCFKS -> {
                 terminal.println(Terminal.Verbosity.VERBOSE, "CA file " + caPath + " appears to be a " + fileType + " keystore");
-                if (canReadKeyStore(fileType) == false) {
-                    terminal.println(
-                        Terminal.Verbosity.SILENT,
-                        "The file at " + caPath + " is a " + fileType + " keystore, which this tool does not support on this JVM."
-                    );
-                    terminal.println("Please try again with a CA in " + supportedKeyStores() + " or PEM format");
-                    throw new UserException(ExitCodes.DATA_ERROR, caPath + ": Unsupported keystore type (" + fileType + ")");
-                }
+                keyStoreFormat.requireAccepted(caPath, fileType, terminal);
                 return readKeystoreCA(caPath, fileType, terminal);
             }
             case PEM_KEY -> {
@@ -911,7 +904,7 @@ class HttpCertificateCommand extends EnvironmentAwareCommand {
             }
             default -> {
                 terminal.println(Terminal.Verbosity.SILENT, "The file at " + caPath + " isn't a file type that this tool recognises.");
-                terminal.println("Please try again with a CA in " + supportedKeyStores() + " or PEM format");
+                terminal.println("Please try again with a CA in " + keyStoreFormat.acceptedInputs() + " or PEM format");
                 throw new UserException(ExitCodes.DATA_ERROR, caPath + ": Unrecognized file type");
             }
         }
@@ -1131,27 +1124,8 @@ class HttpCertificateCommand extends EnvironmentAwareCommand {
         }
     }
 
-    /**
-     * Whether a CA keystore of the given type can be used with the {@link #keyStoreFormat} that this command writes.
-     */
-    private boolean canReadKeyStore(FileType fileType) {
-        return switch (keyStoreFormat.type()) {
-            case "PKCS12" -> fileType == FileType.PKCS12 || fileType == FileType.JKS;
-            case "BCFKS" -> fileType == FileType.BCFKS;
-            default -> throw new IllegalStateException("unexpected keystore type [" + keyStoreFormat.type() + "]");
-        };
-    }
-
-    private String supportedKeyStores() {
-        return switch (keyStoreFormat.type()) {
-            case "PKCS12" -> "PKCS#12 (.p12), JKS (.jks)";
-            case "BCFKS" -> "BCFKS (.bcfks)";
-            default -> throw new IllegalStateException("unexpected keystore type [" + keyStoreFormat.type() + "]");
-        };
-    }
-
     private CertificateTool.CAInfo readKeystoreCA(Path ksPath, FileType fileType, Terminal terminal) throws UserException {
-        assert canReadKeyStore(fileType) : fileType;
+        assert keyStoreFormat.accepts(fileType) : fileType;
         final String storeType = switch (fileType) {
             case PKCS12 -> "PKCS12";
             case JKS -> "jks";

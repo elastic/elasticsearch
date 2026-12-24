@@ -6,8 +6,12 @@
  */
 package org.elasticsearch.xpack.security.cli;
 
+import org.elasticsearch.cli.ExitCodes;
+import org.elasticsearch.cli.UserException;
+import org.elasticsearch.cli.terminal.Terminal;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.core.ssl.CertParsingUtils;
+import org.elasticsearch.xpack.security.cli.HttpCertificateCommand.FileType;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -154,6 +158,66 @@ final class CliKeyStoreFormat {
         return rebuildsChain || caCertificate == null
             ? new Certificate[] { certificate }
             : new Certificate[] { certificate, caCertificate };
+    }
+
+    /**
+     * The existing keystores that these tools accept as input, for messages to users, e.g. {@code PKCS#12 (.p12), JKS (.jks)}.
+     */
+    String acceptedInputs() {
+        return switch (type) {
+            case "PKCS12" -> "PKCS#12 (.p12), JKS (.jks)";
+            case "BCFKS" -> "BCFKS (.bcfks)";
+            default -> throw new IllegalStateException("unexpected keystore type [" + type + "]");
+        };
+    }
+
+    /**
+     * Whether a keystore of the given kind is accepted as input, e.g. as an existing CA. Kinds that are not keystores are accepted
+     * here, because they are not this class's concern.
+     */
+    boolean accepts(FileType fileType) {
+        return rejectionReason(fileType) == null;
+    }
+
+    /**
+     * Refuses a keystore that this format does not take as input, e.g. an existing CA, before any password is asked for.
+     * <p>
+     * A BCFKS runtime refuses PKCS#12 and JKS as a matter of policy, not because the JVM could not read them: with the Bouncy Castle
+     * FIPS provider registered the tools only work with the container that the provider offers, because PKCS#12 and JKS are not
+     * FIPS 140 approved. A PKCS#12 runtime refuses BCFKS because it has no provider that can read it.
+     *
+     * @param path     the keystore file
+     * @param fileType the kind of file, as guessed by {@link HttpCertificateCommand#guessFileType}
+     * @throws UserException if the keystore is not accepted
+     */
+    void requireAccepted(Path path, FileType fileType, Terminal terminal) throws UserException {
+        final String reason = rejectionReason(fileType);
+        if (reason != null) {
+            terminal.println(Terminal.Verbosity.SILENT, "The file at " + path + " is a " + fileType + " keystore. " + reason);
+            terminal.println("Please try again with a CA in " + acceptedInputs() + " or PEM format");
+            throw new UserException(ExitCodes.DATA_ERROR, path + ": Unsupported keystore type (" + fileType + ")");
+        }
+    }
+
+    @Nullable
+    private String rejectionReason(FileType fileType) {
+        return switch (type) {
+            case "PKCS12" -> switch (fileType) {
+                case PKCS12, JKS, PEM_CERT, PEM_KEY, PEM_CERT_CHAIN, UNRECOGNIZED -> null;
+                case BCFKS -> "BCFKS keystores can only be read when the Bouncy Castle FIPS provider is registered, and it is not "
+                    + "registered in this JVM.";
+            };
+            case "BCFKS" -> switch (fileType) {
+                case BCFKS, PEM_CERT, PEM_KEY, PEM_CERT_CHAIN, UNRECOGNIZED -> null;
+                case PKCS12 -> "PKCS#12 and JKS keystores are not accepted while the Bouncy Castle FIPS provider is registered, because "
+                    + "they are not FIPS 140 approved. Convert it to BCFKS with keytool -importkeystore and the Bouncy Castle FIPS "
+                    + "provider, or provide the CA as PEM files. A BCFKS keystore is only recognised by its .bcfks extension.";
+                case JKS -> "PKCS#12 and JKS keystores are not accepted while the Bouncy Castle FIPS provider is registered, because "
+                    + "they are not FIPS 140 approved. Convert it to BCFKS with keytool -importkeystore and the Bouncy Castle FIPS "
+                    + "provider, or provide the CA as PEM files.";
+            };
+            default -> throw new IllegalStateException("unexpected keystore type [" + type + "]");
+        };
     }
 
     /**

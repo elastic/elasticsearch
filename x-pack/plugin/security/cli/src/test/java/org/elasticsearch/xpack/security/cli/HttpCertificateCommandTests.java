@@ -613,15 +613,49 @@ public class HttpCertificateCommandTests extends ESTestCase {
         assertThat(zipRoot.resolve("ca"), not(pathExists()));
     }
 
+    /**
+     * With the BCFIPS provider registered only BCFKS is taken, as a matter of policy: PKCS#12 is not FIPS 140 approved, even though the
+     * JVM running this test can read it.
+     */
     public void testBcfksRejectsPkcs12Ca() throws Exception {
-        assertRejectsCaKeyStore(CliKeyStoreFormatTests.bcfks(), getDataPath("ca.p12"));
+        final MockTerminal terminal = assertRejectsCaKeyStore(
+            CliKeyStoreFormatTests.bcfks(),
+            getDataPath("ca.p12"),
+            "not FIPS 140 approved"
+        );
+        assertThat(terminal.getOutput(), containsString(".bcfks extension"));
     }
 
+    public void testBcfksRejectsJksCa() throws Exception {
+        // on the default filesystem, where the command looks for an existing CA
+        final Path jks = createTempDir().resolve("ca.jks");
+        Files.write(jks, new byte[] { 1, 2, 3 });
+        final MockTerminal terminal = assertRejectsCaKeyStore(CliKeyStoreFormatTests.bcfks(), jks, "not FIPS 140 approved");
+        assertThat(terminal.getOutput(), not(containsString(".bcfks extension")));
+    }
+
+    /**
+     * BCFKS shares its leading bytes with PKCS#12, so it is only recognised by its extension, and the message says so.
+     */
+    public void testBcfksCaWithoutBcfksExtensionIsRejectedWithRenameHint() throws Exception {
+        final Path bcfks = writeBcfksCa(CliKeyStoreFormatTests.bcfks(), "ca-password");
+        final Path renamed = Files.copy(bcfks, bcfks.resolveSibling("ca-renamed.p12"));
+        final MockTerminal terminal = assertRejectsCaKeyStore(CliKeyStoreFormatTests.bcfks(), renamed, "not FIPS 140 approved");
+        assertThat(terminal.getOutput(), containsString(".bcfks extension"));
+    }
+
+    /**
+     * Without the BCFIPS provider there is nothing that can read BCFKS.
+     */
     public void testPkcs12RejectsBcfksCa() throws Exception {
-        assertRejectsCaKeyStore(CliKeyStoreFormat.PKCS12, writeBcfksCa(CliKeyStoreFormatTests.bcfks(), randomBcfksPassword()));
+        assertRejectsCaKeyStore(
+            CliKeyStoreFormat.PKCS12,
+            writeBcfksCa(CliKeyStoreFormatTests.bcfks(), "ca-password"),
+            "can only be read when the Bouncy Castle FIPS provider is registered"
+        );
     }
 
-    private void assertRejectsCaKeyStore(CliKeyStoreFormat format, Path caPath) throws Exception {
+    private MockTerminal assertRejectsCaKeyStore(CliKeyStoreFormat format, Path caPath, String expectedReason) throws Exception {
         final Path outFile = testRoot.resolve("certs.zip").toAbsolutePath();
         final HttpCertificateCommand command = new PathAwareHttpCertificateCommand(format, outFile);
 
@@ -641,7 +675,8 @@ public class HttpCertificateCommandTests extends ESTestCase {
         );
         assertThat(e.exitCode, is(ExitCodes.DATA_ERROR));
         assertThat(e.getMessage(), containsString("Unsupported keystore type"));
-        assertThat(terminal.getOutput(), containsString("which this tool does not support on this JVM"));
+        assertThat(terminal.getOutput(), containsString(expectedReason));
+        return terminal;
     }
 
     /**

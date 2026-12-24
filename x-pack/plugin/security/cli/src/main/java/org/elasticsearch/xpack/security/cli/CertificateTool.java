@@ -400,6 +400,10 @@ class CertificateTool extends MultiCommand {
 
         private CAInfo loadKeyStoreCA(Terminal terminal, OptionSet options, Environment env) throws Exception {
             Path path = resolvePath(options, caKeyStorePathSpec);
+            if (Files.exists(path)) {
+                // refuse a keystore that this format does not take before asking for its password, as certutil http does
+                keyStoreFormat.requireAccepted(path, HttpCertificateCommand.guessFileType(path, terminal), terminal);
+            }
             char[] passwordOption = getChars(caPasswordSpec.value(options));
             Map<Certificate, Key> keys = withPassword(
                 "CA (" + path + ")",

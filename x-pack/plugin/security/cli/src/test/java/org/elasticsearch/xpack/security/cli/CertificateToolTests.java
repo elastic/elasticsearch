@@ -996,6 +996,53 @@ public class CertificateToolTests extends ESTestCase {
     }
 
     /**
+     * With the BCFIPS provider registered only BCFKS is taken as an existing CA, as a matter of policy: PKCS#12 is not FIPS 140
+     * approved, even though the JVM running this test can read it.
+     */
+    public void testBcfksFormatRefusesPkcs12CaBeforePrompting() throws Exception {
+        assertCaRefusedBeforePrompting(CliKeyStoreFormat.PKCS12, "ca.p12", CliKeyStoreFormatTests.bcfks(), "not FIPS 140 approved");
+    }
+
+    /**
+     * Without the BCFIPS provider there is nothing that can read BCFKS.
+     */
+    public void testPkcs12FormatRefusesBcfksCaBeforePrompting() throws Exception {
+        assertCaRefusedBeforePrompting(
+            CliKeyStoreFormatTests.bcfks(),
+            "ca.bcfks",
+            CliKeyStoreFormat.PKCS12,
+            "can only be read when the Bouncy Castle FIPS provider is registered"
+        );
+    }
+
+    private void assertCaRefusedBeforePrompting(CliKeyStoreFormat caFormat, String caName, CliKeyStoreFormat format, String expectedReason)
+        throws Exception {
+        final Path tempDir = initTempDir();
+        final Environment env = TestEnvironment.newEnvironment(Settings.builder().put("path.home", tempDir).build());
+        final ProcessInfo processInfo = new ProcessInfo(Map.of(), Map.of(), createTempDir());
+
+        final Path caFile = tempDir.resolve(caName);
+        final CertificateAuthorityCommand caCommand = new PathAwareCertificateAuthorityCommand(caFile, caFormat);
+        caCommand.execute(
+            MockTerminal.create(),
+            caCommand.getParser().parse("-ca-dn", "CN=Test CA", "-pass", "ca-password", "-out", "<ca>"),
+            env,
+            processInfo
+        );
+
+        // no secret input is queued, so asking for the CA password would fail with an IllegalStateException instead
+        final MockTerminal terminal = MockTerminal.create();
+        final Path nodeFile = tempDir.resolve("node" + format.extension());
+        final GenerateCertificateCommand genCommand = new PathAwareGenerateCertificateCommand(Map.of("ca", caFile), nodeFile, format);
+        final OptionSet genOptions = genCommand.getParser().parse("-ca", "<ca>", "-out", "<node>", "-name", "node01");
+        final UserException e = expectThrows(UserException.class, () -> genCommand.execute(terminal, genOptions, env, processInfo));
+        assertThat(e.exitCode, is(ExitCodes.DATA_ERROR));
+        assertThat(e.getMessage(), containsString("Unsupported keystore type"));
+        assertThat(terminal.getOutput(), containsString(expectedReason));
+        assertThat(nodeFile, not(pathExists()));
+    }
+
+    /**
      * Unlike PKCS#12, BCFKS accepts blank and non-ASCII passwords.
      */
     private static String randomBcfksPassword() {

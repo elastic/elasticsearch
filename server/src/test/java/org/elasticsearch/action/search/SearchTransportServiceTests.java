@@ -12,37 +12,51 @@ import org.apache.lucene.search.TotalHits;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.OriginalIndices;
+import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
+import org.elasticsearch.cluster.node.VersionInformation;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.search.RescoreDocIds;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchHits;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.fetch.FetchSearchResult;
+import org.elasticsearch.search.fetch.ShardFetchRequest;
 import org.elasticsearch.search.fetch.ShardFetchSearchRequest;
 import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.search.query.QuerySearchRequest;
 import org.elasticsearch.search.rank.feature.RankFeatureShardRequest;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
+import org.elasticsearch.test.transport.MockTransportService;
+import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.AbstractTransportRequest;
+import org.elasticsearch.transport.RequestHandlerRegistry;
 import org.elasticsearch.transport.TestProxyConnections;
 import org.elasticsearch.transport.Transport;
+import org.elasticsearch.transport.TransportChannel;
+import org.elasticsearch.transport.TransportResponse;
 import org.elasticsearch.transport.TransportResponseHandler;
 import org.elasticsearch.transport.TransportService;
 
@@ -198,6 +212,109 @@ public class SearchTransportServiceTests extends ESTestCase {
         when(searchService.fetchPhaseChunked()).thenReturn(false);
         service.setSearchService(searchService);
         return service;
+    }
+
+    /**
+     * One handler serves both fetch actions. A scroll never takes the chunked branch, so the classic branch serializes the whole shard
+     * result on the network path, and that serialized response sits in the transport write queue until it is written. It must be charged
+     * to the request breaker until then (#171535), as the query handlers charge theirs.
+     */
+    public void testClassicShardFetchResponseIsChargedToRequestBreaker() throws Exception {
+        ThreadPool threadPool = new TestThreadPool(getTestName());
+        MockTransportService transportService = MockTransportService.createNewService(
+            Settings.EMPTY,
+            VersionInformation.CURRENT,
+            TransportVersion.current(),
+            threadPool
+        );
+        try {
+            CircuitBreaker requestBreaker = new NoopCircuitBreaker(CircuitBreaker.REQUEST);
+            // Mocked because the handler only asks it for the breaker and the chunked flag, and to run the fetch, which here answers at
+            // once
+            SearchService searchService = mock(SearchService.class);
+            when(searchService.fetchPhaseChunked()).thenReturn(false);
+            when(searchService.getCircuitBreaker()).thenReturn(requestBreaker);
+            when(searchService.getFreeContextExecutor()).thenReturn(EsExecutors.DIRECT_EXECUTOR_SERVICE);
+            doAnswer(invocation -> {
+                ActionListener<FetchSearchResult> listener = invocation.getArgument(3);
+                listener.onResponse(
+                    new FetchSearchResult(
+                        new ShardSearchContextId("test", 1L),
+                        new SearchShardTarget("node", new ShardId(new Index("idx", "uuid"), 0), null)
+                    )
+                );
+                return null;
+            }).when(searchService).executeFetchPhase(any(ShardFetchRequest.class), any(), any(), any());
+            SearchTransportService.registerRequestHandler(
+                transportService,
+                searchService,
+                new NamedWriteableRegistry(List.of()),
+                Settings.EMPTY
+            );
+
+            ShardSearchContextId contextId = new ShardSearchContextId("test", 1L);
+            Map<String, ShardFetchRequest> requests = Map.of(
+                SearchTransportService.FETCH_ID_ACTION_NAME,
+                new ShardFetchSearchRequest(
+                    new OriginalIndices(new String[] { "idx" }, IndicesOptions.strictExpandOpen()),
+                    contextId,
+                    null,
+                    List.of(0),
+                    null,
+                    null,
+                    RescoreDocIds.EMPTY,
+                    null
+                ),
+                SearchTransportService.FETCH_ID_SCROLL_ACTION_NAME,
+                new ShardFetchRequest(contextId, List.of(0), null)
+            );
+            for (var entry : requests.entrySet()) {
+                String action = entry.getKey();
+                AtomicBoolean sent = new AtomicBoolean();
+                AtomicReference<CircuitBreaker> responseBreaker = new AtomicReference<>();
+                TransportChannel channel = new TransportChannel() {
+                    @Override
+                    public String getProfileName() {
+                        return "test";
+                    }
+
+                    @Override
+                    public void sendResponse(TransportResponse response) {
+                        sendResponse(response, null);
+                    }
+
+                    @Override
+                    public void sendResponse(TransportResponse response, CircuitBreaker circuitBreaker) {
+                        sent.set(true);
+                        responseBreaker.set(circuitBreaker);
+                        response.decRef();
+                    }
+
+                    @Override
+                    public void sendResponse(Exception exception) {
+                        throw new AssertionError("the fetch must not fail", exception);
+                    }
+                };
+                @SuppressWarnings("unchecked") // the registry of this action takes this request type
+                var registry = (RequestHandlerRegistry<ShardFetchRequest>) transportService.getRequestHandler(action);
+                registry.getHandler()
+                    .messageReceived(
+                        entry.getValue(),
+                        channel,
+                        new SearchShardTask(1, "transport", action, "", TaskId.EMPTY_TASK_ID, Map.of())
+                    );
+
+                assertTrue("[" + action + "] must have answered", sent.get());
+                assertSame(
+                    "[" + action + "] must charge its serialized response to the request breaker",
+                    requestBreaker,
+                    responseBreaker.get()
+                );
+            }
+        } finally {
+            transportService.close();
+            terminate(threadPool);
+        }
     }
 
     /** A route that is handed its reservation, which reports trips to a list. */

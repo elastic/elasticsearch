@@ -497,6 +497,18 @@ public class VectorSimilarityAfterCutIT extends AbstractEsqlIntegTestCase {
         assertThat(run.rows(), equalTo(expected.rows()));
     }
 
+    /** A condition on {@code _score} beside a search sees the score the search added. */
+    public void testScoreConditionBesideARuntimeSearch() {
+        String query = "FROM "
+            + INDEX
+            + " METADATA _score | SORT unique_sort DESC | LIMIT 20"
+            + " | WHERE match(to_text(concat(payload, \" hello\")), \"hello\") AND _score + V_COSINE(vec, [1, 2, 3]) > 1.5"
+            + " | KEEP unique_sort, _score";
+        Run expected = profiled(query, false);
+        assertThat(expected.rows().isEmpty(), equalTo(false));
+        assertThat(profiled(query).rows(), equalTo(expected.rows()));
+    }
+
     /** An {@code EVAL} that reads {@code _score} after a search sees the score the search added. */
     public void testRescoreReadsTheScoreAfterARuntimeSearch() {
         String query = "FROM "

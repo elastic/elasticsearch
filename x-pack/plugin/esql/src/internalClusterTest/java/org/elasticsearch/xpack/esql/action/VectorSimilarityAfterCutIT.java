@@ -469,6 +469,114 @@ public class VectorSimilarityAfterCutIT extends AbstractEsqlIntegTestCase {
         assertThat(((Number) run.rows().getFirst().get(1)).doubleValue(), closeTo(1.0, 1e-5));
     }
 
+    /** A search in the same {@code WHERE} as the call keeps adding to {@code _score}. */
+    public void testVectorPredicateBesideARuntimeSearch() {
+        String query = "FROM "
+            + INDEX
+            + " METADATA _score | SORT unique_sort DESC | LIMIT 20"
+            + " | WHERE match(to_text(concat(payload, \" hello\")), \"hello\") AND V_COSINE(vec, [1, 2, 3]) > 0.1"
+            + " | KEEP unique_sort, _score";
+        Run expected = profiled(query, false);
+        assertThat(expected.rows().size(), equalTo(20));
+        assertThat(expected.rows().getFirst().get(1), equalTo(1.0));
+        Run run = profiled(query);
+        assertThat(run.rows(), equalTo(expected.rows()));
+        assertOnlyTheScoreIsLoaded(run);
+    }
+
+    public void testCallInTheSameConjunctAsARuntimeSearch() {
+        String query = "FROM "
+            + INDEX
+            + " METADATA _score | SORT unique_sort DESC | LIMIT 20"
+            + " | WHERE match(to_text(concat(payload, \" hello\")), \"hello\") OR V_COSINE(vec, [1, 2, 3]) > 0.9"
+            + " | KEEP unique_sort, _score";
+        Run expected = profiled(query, false);
+        assertThat(expected.rows().size(), equalTo(20));
+        Run run = profiled(query);
+        assertThat(run.rows(), equalTo(expected.rows()));
+        assertTrue("the similarity loader should have run: " + run.loaders(), run.computed("V_COSINE"));
+        assertFalse("a vector was loaded as a value: " + run.loaders(), run.loadedVectors());
+    }
+
+    /** An {@code EVAL} that reads {@code _score} after a search stays above it, and only its call moves. */
+    public void testRescoreReadsTheScoreAfterARuntimeSearch() {
+        String query = "FROM "
+            + INDEX
+            + " METADATA _score | SORT unique_sort DESC | LIMIT 20"
+            + " | WHERE match(to_text(concat(payload, \" hello\")), \"hello\")"
+            + " | EVAL s = _score + V_DOT_PRODUCT(vec, [1, 2, 3]) | SORT s DESC, unique_sort | LIMIT 5 | KEEP unique_sort, s";
+        Run expected = profiled(query, false);
+        assertThat(expected.rows().size(), equalTo(5));
+        Run run = profiled(query);
+        assertThat(run.rows(), equalTo(expected.rows()));
+        assertTrue("the dot product should be computed by the loader: " + run.loaders(), run.computed("V_DOT_PRODUCT"));
+        assertFalse("a vector was loaded as a value: " + run.loaders(), run.loadedVectors());
+    }
+
+    /** Hamming distance on a float field compares the vectors as bytes, as the evaluator does. */
+    public void testHammingOnAFloatField() {
+        String query = cut() + " | EVAL s = V_HAMMING(vec, [1, 2, 3]) | SORT s, unique_sort | LIMIT 5 | KEEP unique_sort, s";
+        Run expected = profiled(query, false);
+        assertThat(expected.rows().size(), equalTo(5));
+        Run run = profiled(query);
+        assertThat(run.rows(), equalTo(expected.rows()));
+        assertTrue("the hamming distance should be computed by the loader: " + run.loaders(), run.computed("V_HAMMING"));
+        assertFalse("a vector was loaded as a value: " + run.loaders(), run.loadedVectors());
+    }
+
+    /** One field can be a byte vector in an index and a float vector in another, on the same node. */
+    public void testDotProductAcrossByteAndFloatIndices() throws IOException {
+        createMixedIndices();
+        String query = "FROM mixed_* | SORT unique_sort DESC | LIMIT 20 | EVAL s = V_DOT_PRODUCT(vec, [1, 2, 3]) | KEEP unique_sort, s";
+        Run expected = profiled(query, false);
+        assertThat(expected.rows().size(), equalTo(2));
+        Run run = profiled(query);
+        assertThat(run.rows(), equalTo(expected.rows()));
+        assertTrue("both fields hold the query vector, the loader should compute it: " + run.loaders(), run.computed("V_DOT_PRODUCT"));
+    }
+
+    /** A byte field can't compare a query vector with a fraction, so the evaluator computes it for every index. */
+    public void testFractionalQueryAcrossByteAndFloatIndices() throws IOException {
+        createMixedIndices();
+        String query = "FROM mixed_* | SORT unique_sort DESC | LIMIT 20 | EVAL s = V_DOT_PRODUCT(vec, [0.5, 1, 2]) | KEEP unique_sort, s";
+        Run expected = profiled(query, false);
+        assertThat(expected.rows().size(), equalTo(2));
+        Run run = profiled(query);
+        assertThat(run.rows(), equalTo(expected.rows()));
+        assertFalse("the loader should not compute it: " + run.loaders(), run.computed("V_DOT_PRODUCT"));
+    }
+
+    private void createMixedIndices() throws IOException {
+        String node = internalCluster().getRandomDataNodeName();
+        for (String type : List.of("byte", "float")) {
+            String name = "mixed_" + type;
+            XContentBuilder mapping = XContentFactory.jsonBuilder()
+                .startObject()
+                .startObject("properties")
+                .startObject("unique_sort")
+                .field("type", "long")
+                .endObject()
+                .startObject("vec")
+                .field("type", "dense_vector")
+                .field("dims", 3)
+                .field("element_type", type)
+                .field("index", true)
+                .field("similarity", "cosine")
+                .endObject()
+                .endObject()
+                .endObject();
+            assertAcked(
+                indicesAdmin().prepareCreate(name)
+                    .setSettings(indexSettings(1, 0).put("index.routing.allocation.require._name", node))
+                    .setMapping(mapping)
+            );
+            prepareIndex(name).setId("1")
+                .setSource(Map.of("unique_sort", type.equals("byte") ? 1 : 2, "vec", List.of(1, 2, 3)))
+                .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+                .get();
+        }
+    }
+
     private static void assertOnlyTheScoreIsLoaded(Run run) {
         assertTrue("the similarity loader should have run: " + run.loaders(), run.computed("V_COSINE"));
         assertFalse("a vector was loaded as a value: " + run.loaders(), run.loadedVectors());

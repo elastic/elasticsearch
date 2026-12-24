@@ -202,6 +202,7 @@ class CancellableRateLimitedFluxIterator<T> implements Subscriber<T>, Iterator<T
             // If the source doesn't respect backpressure, we might lose elements,
             // in that case we cancel the subscription and mark this consumer as failed
             // cleaning possibly non-consumed outstanding elements.
+            cleanElement(element);
             cancelSubscription();
             onError(new RuntimeException("Queue is full: Reactive Streams source doesn't respect backpressure"));
         } else if (doneState.get().isDoneWithError()) {

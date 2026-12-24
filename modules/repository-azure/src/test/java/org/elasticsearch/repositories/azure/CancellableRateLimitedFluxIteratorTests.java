@@ -485,7 +485,7 @@ public class CancellableRateLimitedFluxIteratorTests extends ESTestCase {
             try {
                 for (int i = 1; i <= iterations; i++) {
                     while (started.get() < i) {
-                        Thread.onSpinWait();
+                        Thread.yield();
                     }
                     if (started.get() == stop) {
                         return;
@@ -517,7 +517,7 @@ public class CancellableRateLimitedFluxIteratorTests extends ESTestCase {
                 started.set(i);
                 iterator.cancel();
                 while (delivered.get() < i) {
-                    Thread.onSpinWait();
+                    Thread.yield();
                 }
                 if (cleaned.get() != 1) {
                     notCleanedOnce++;
@@ -532,6 +532,22 @@ public class CancellableRateLimitedFluxIteratorTests extends ESTestCase {
             throw new AssertionError("producer failed", producerFailure.get());
         }
         assertThat("elements not cleaned exactly once out of " + iterations, notCleanedOnce, equalTo(0));
+    }
+
+    public void testElementRejectedByFullQueueIsCleaned() {
+        final Set<Integer> cleaned = new HashSet<>();
+        final var iterator = new CancellableRateLimitedFluxIterator<Integer>(1, cleaned::add);
+        iterator.onSubscribe(new Subscription() {
+            @Override
+            public void request(long n) {}
+
+            @Override
+            public void cancel() {}
+        });
+        iterator.onNext(1);
+        iterator.onNext(2);
+        assertThat(cleaned, equalTo(Set.of(1, 2)));
+        assertThat(iterator.getQueue(), is(empty()));
     }
 
     public void runOnNewThread(Runnable runnable) {

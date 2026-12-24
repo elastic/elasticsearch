@@ -1809,15 +1809,13 @@ public class MasterServiceTests extends ESTestCase {
                 assertThat(responses, empty());
             }
 
-            // check that we timeout if commit took too long
-            {
+            // A zero or expired timeout fixes the ack outcome at commit, but the listener must wait for publication.
+            for (var ackTimeout : List.of(TimeValue.ZERO, TimeValue.timeValueMillis(scaledRandomIntBetween(1, 100000)))) {
                 final CountDownLatch latch = new CountDownLatch(2);
-
-                final TimeValue ackTimeout = TimeValue.timeValueMillis(scaledRandomIntBetween(0, 100000));
-
+                final var publication = new AtomicReference<ActionListener<Void>>();
                 publisherRef.set((clusterChangedEvent, publishListener, ackListener) -> {
-                    publishListener.onResponse(null);
-                    ackListener.onCommit(TimeValue.timeValueMillis(ackTimeout.millis() + randomInt(100)));
+                    publication.set(publishListener);
+                    ackListener.onCommit(ackTimeout.millis() == 0 ? TimeValue.ZERO : TimeValue.timeValueMillis(ackTimeout.millis() + 1));
                     ackListener.onNodeAck(node1, null);
                     ackListener.onNodeAck(node2, null);
                     ackListener.onNodeAck(node3, null);
@@ -1861,6 +1859,9 @@ public class MasterServiceTests extends ESTestCase {
                     }
                 );
 
+                deterministicTaskQueue.runAllRunnableTasks();
+                assertEquals(2L, latch.getCount());
+                publication.get().onResponse(null);
                 deterministicTaskQueue.runAllTasksInTimeOrder();
                 safeAwait(latch);
             }

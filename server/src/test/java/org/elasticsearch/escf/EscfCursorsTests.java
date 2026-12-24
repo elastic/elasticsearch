@@ -30,6 +30,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
+import static org.elasticsearch.sourcebatch.SliceTestUtils.slice;
+
 public class EscfCursorsTests extends ESTestCase {
 
     public void testLongTupleCursorDense() {
@@ -611,8 +613,8 @@ public class EscfCursorsTests extends ESTestCase {
         EscfArrayColumn strArray = new EscfArrayColumn(4, null, strChild, intsRef(rowOffsets));
 
         // Slice rows 1..3 (i.e. from=1, count=3): expects [[3], [], [4,5,6]] for long; [["C"], [], ["D","E","F"]] for str
-        EscfArrayColumn longSlice = (EscfArrayColumn) longArray.sliceInternal(1, 3);
-        EscfArrayColumn strSlice = (EscfArrayColumn) strArray.sliceInternal(1, 3);
+        EscfArrayColumn longSlice = (EscfArrayColumn) slice(longArray, 1, 4);
+        EscfArrayColumn strSlice = (EscfArrayColumn) slice(strArray, 1, 4);
 
         // Long cursor on slice: row 0→3, row 1→(empty/skipped), row 2→4,5,6
         List<long[]> longTuples = drainLongTuples(longSlice.longCursor());

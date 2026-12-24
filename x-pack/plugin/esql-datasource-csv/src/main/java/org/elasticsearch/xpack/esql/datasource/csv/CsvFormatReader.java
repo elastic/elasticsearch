@@ -1952,31 +1952,43 @@ public class CsvFormatReader implements SegmentableFormatReader {
         recordReader = sampleRecordReader(recordReader);
         Iterator<List<?>> csvIterator = newCsvIterator(recordReader);
         CircuitBreaker breaker = blockFactory.breaker();
-        SchemaSample sample = collectSampleRows(
-            csvIterator,
-            options.commentPrefix(),
-            schemaSampleSize,
-            breaker,
-            effectivePolicy,
-            recordReader,
-            0L,
-            schemaSampleBytes
+        boolean shortRowIsNotData = shortRowIsNotData();
+        List<CsvSchemaInferrer.Widening> widenings = new ArrayList<>();
+        CsvSchemaInferrer.RowAccumulator accumulator = new CsvSchemaInferrer.RowAccumulator(
+            columnNames.length,
+            options.datetimeFormatter(),
+            widenings
         );
+        long stateBytes = (long) columnNames.length * CsvSchemaInferrer.RowAccumulator.BYTES_PER_COLUMN;
+        if (stateBytes > 0) {
+            breaker.addEstimateBytesAndMaybeBreak(stateBytes, "csv_schema_inference");
+        }
+        long[] diagnosticCharge = { 0L };
         try {
-            maybeHintUndecodedNullMarker(sample.rows(), sourceLocation, warningSink);
-            boolean[] sawUndecodableTemporal = new boolean[columnNames.length];
-            List<CsvSchemaInferrer.Widening> widenings = new ArrayList<>();
-            List<DatasetField> schema = CsvSchemaInferrer.inferSchema(
-                columnNames,
-                typeInferenceRows(sample.rows(), columnNames.length, shortRowIsNotData()),
-                options.datetimeFormatter(),
-                sawUndecodableTemporal,
-                widenings
+            StreamedSample sample = streamSampleRows(
+                csvIterator,
+                options.commentPrefix(),
+                schemaSampleSize,
+                breaker,
+                effectivePolicy,
+                recordReader,
+                schemaSampleBytes,
+                sourceLocation,
+                warningSink,
+                row -> {
+                    int wideningsBefore = widenings.size();
+                    accumulator.accept(shortRowIsNotData && row.length < columnNames.length ? Strings.EMPTY_ARRAY : row);
+                    chargeNewWidenings(widenings, wideningsBefore, breaker, diagnosticCharge);
+                }
             );
+            List<DatasetField> schema = accumulator.build(columnNames);
             reportWidenings(widenings, columnNames, sourceLocation, warningSink).forEach(widenedColumnSink);
-            return new InferredSchema(schema, sample.reservedBytes(), sample.rows().size());
+            return new InferredSchema(schema, sample.sampleBytes(), sample.sampleRows());
         } finally {
-            breaker.addWithoutBreaking(-sample.reservedBytes());
+            long release = stateBytes + diagnosticCharge[0];
+            if (release > 0) {
+                breaker.addWithoutBreaking(-release);
+            }
         }
     }
 
@@ -1989,39 +2001,66 @@ public class CsvFormatReader implements SegmentableFormatReader {
         recordReader = sampleRecordReader(recordReader);
         Iterator<List<?>> csvIterator = newCsvIterator(recordReader);
         CircuitBreaker breaker = blockFactory.breaker();
-        SchemaSample sample = collectSampleRows(
-            csvIterator,
-            options.commentPrefix(),
-            schemaSampleSize,
-            breaker,
-            effectivePolicy,
-            recordReader,
-            0L,
-            schemaSampleBytes
-        );
+        int maxFields = effectiveMaxFields();
+        int prefixLength = options.columnPrefix().length();
+        long perColumnBytes = HeapEstimates.columnBytes(prefixLength + SYNTHETIC_INDEX_DIGITS)
+            + CsvSchemaInferrer.RowAccumulator.BYTES_PER_COLUMN;
+        List<CsvSchemaInferrer.Widening> widenings = new ArrayList<>();
+        CsvSchemaInferrer.RowAccumulator accumulator = new CsvSchemaInferrer.RowAccumulator(0, options.datetimeFormatter(), widenings);
+        long[] syntheticCharge = { 0L };
+        long[] diagnosticCharge = { 0L };
         try {
-            if (sample.rows().isEmpty()) {
+            StreamedSample sample = streamSampleRows(
+                csvIterator,
+                options.commentPrefix(),
+                schemaSampleSize,
+                breaker,
+                effectivePolicy,
+                recordReader,
+                schemaSampleBytes,
+                sourceLocation,
+                warningSink,
+                row -> {
+                    int currentColumns = accumulator.columnCount();
+                    if (row.length > currentColumns) {
+                        checkColumnCap(row.length, maxFields);
+                        long delta = (long) (row.length - currentColumns) * perColumnBytes;
+                        breaker.addEstimateBytesAndMaybeBreak(delta, HeaderBudget.LABEL);
+                        syntheticCharge[0] += delta;
+                        accumulator.growTo(row.length);
+                    }
+                    int wideningsBefore = widenings.size();
+                    accumulator.accept(row);
+                    chargeNewWidenings(widenings, wideningsBefore, breaker, diagnosticCharge);
+                }
+            );
+            if (sample.sampleRows() == 0) {
                 throw new IOException("CSV file has no data rows");
             }
-            maybeHintUndecodedNullMarker(sample.rows(), sourceLocation, warningSink);
-            int columns = syntheticColumnCount(sample.rows());
-            checkColumnCap(columns, effectiveMaxFields());
-            try (Releasable charge = chargeSyntheticColumns(columns)) {
-                boolean[] sawUndecodableTemporal = new boolean[columns];
-                List<CsvSchemaInferrer.Widening> widenings = new ArrayList<>();
-                List<DatasetField> schema = inferSyntheticSchema(
-                    sample.rows(),
-                    options.columnPrefix(),
-                    options.datetimeFormatter(),
-                    sawUndecodableTemporal,
-                    widenings
-                );
-                String[] columnNames = synthesizeColumnNames(columns, options.columnPrefix());
-                reportWidenings(widenings, columnNames, sourceLocation, warningSink).forEach(widenedColumnSink);
-                return new InferredSchema(schema, sample.reservedBytes(), sample.rows().size());
-            }
+            String[] columnNames = synthesizeColumnNames(accumulator.columnCount(), options.columnPrefix());
+            List<DatasetField> schema = accumulator.build(columnNames);
+            reportWidenings(widenings, columnNames, sourceLocation, warningSink).forEach(widenedColumnSink);
+            return new InferredSchema(schema, sample.sampleBytes(), sample.sampleRows());
         } finally {
-            breaker.addWithoutBreaking(-sample.reservedBytes());
+            long release = syntheticCharge[0] + diagnosticCharge[0];
+            if (release > 0) {
+                breaker.addWithoutBreaking(-release);
+            }
+        }
+    }
+
+    private static void chargeNewWidenings(
+        List<CsvSchemaInferrer.Widening> widenings,
+        int fromIndex,
+        CircuitBreaker breaker,
+        long[] diagnosticCharge
+    ) {
+        for (int i = fromIndex; i < widenings.size(); i++) {
+            CsvSchemaInferrer.Widening widening = widenings.get(i);
+            int len = widening.value() != null ? widening.value().length() : 0;
+            long bytes = 64L + 40L + (long) len * 2L;
+            breaker.addEstimateBytesAndMaybeBreak(bytes, "csv_schema_inference");
+            diagnosticCharge[0] += bytes;
         }
     }
 
@@ -2082,27 +2121,38 @@ public class CsvFormatReader implements SegmentableFormatReader {
             return;
         }
         for (int r = 0; r < sampleRows.size(); r++) {
-            String[] row = sampleRows.get(r);
-            if (row == null) {
-                continue;
-            }
-            for (int c = 0; c < row.length; c++) {
-                if (isBackslashNullMarker(row[c])) {
-                    warningSink.accept(
-                        "[\\N] at sample row ["
-                            + (r + 1)
-                            + "], column ["
-                            + (c + 1)
-                            + "] of ["
-                            + sourceLocation
-                            + "] is read as text; "
-                            + (options.escaping() ? "remove [quote]" : "set [mode] to [escaped]")
-                            + " to read it as null"
-                    );
-                    return;
-                }
+            int col = findBackslashNullMarkerColumn(sampleRows.get(r));
+            if (col >= 0) {
+                emitUndecodedNullMarkerHint(r, col, sourceLocation, warningSink);
+                return;
             }
         }
+    }
+
+    private static int findBackslashNullMarkerColumn(String[] row) {
+        if (row == null) {
+            return -1;
+        }
+        for (int c = 0; c < row.length; c++) {
+            if (isBackslashNullMarker(row[c])) {
+                return c;
+            }
+        }
+        return -1;
+    }
+
+    private void emitUndecodedNullMarkerHint(int rowIndex, int colIndex, String sourceLocation, Consumer<String> warningSink) {
+        warningSink.accept(
+            "[\\N] at sample row ["
+                + (rowIndex + 1)
+                + "], column ["
+                + (colIndex + 1)
+                + "] of ["
+                + sourceLocation
+                + "] is read as text; "
+                + (options.escaping() ? "remove [quote]" : "set [mode] to [escaped]")
+                + " to read it as null"
+        );
     }
 
     /** Whether a sampled cell is exactly the two-character {@code \N} — the universal DB-export null marker. */
@@ -2304,6 +2354,9 @@ public class CsvFormatReader implements SegmentableFormatReader {
     /** Schema plus the sample width used to size LIMIT cuts. */
     private record InferredSchema(List<DatasetField> schema, long sampleBytes, int sampleRows) {}
 
+    /** Accumulated sample metrics produced by {@link #streamSampleRows} without retaining rows. */
+    private record StreamedSample(long sampleBytes, int sampleRows) {}
+
     /** The bracket elements {@code null_field} dropped from one cell, held until the row's width is accepted. */
     private record DroppedElements(List<String> messages, String value, DatasetField attr) {}
 
@@ -2318,6 +2371,124 @@ public class CsvFormatReader implements SegmentableFormatReader {
     /** Maximum number of distinct error excerpts captured for the failure message. Keeps the
      *  eventual {@link ExternalClientException} small. */
     private static final int MAX_CAPTURED_SAMPLING_ERRORS = 3;
+
+    /**
+     * Streams sample rows through {@code rowConsumer} without buffering them, charging only the
+     * single row currently being inspected to {@code breaker} so peak breaker usage is
+     * {@code O(columns)} rather than {@code O(sampleSize * columns)}. Mirrors
+     * {@link #collectSampleRows} error-policy, comment-filtering, and byte-budget semantics.
+     */
+    private StreamedSample streamSampleRows(
+        Iterator<List<?>> csvIterator,
+        String commentPrefix,
+        int sampleSize,
+        CircuitBreaker breaker,
+        ErrorPolicy policy,
+        CsvLogicalRecordReader recordReader,
+        long maxSampleBytes,
+        String sourceLocation,
+        Consumer<String> warningSink,
+        Consumer<String[]> rowConsumer
+    ) {
+        int sampledRows = 0;
+        long sampleBytes = 0;
+        List<String> capturedErrors = null;
+        Throwable firstCause = null;
+        long errorCount = 0;
+        long totalRowCount = 0;
+        int consecutiveFailures = 0;
+        boolean failFast = policy.mode() == ErrorPolicy.Mode.FAIL_FAST;
+        boolean hasCommentFilter = commentPrefix != null && commentPrefix.isEmpty() == false;
+        boolean checkNullMarkerHint = options.decodesEscapes() == false;
+        int hintRow = -1;
+        int hintCol = -1;
+        while (sampledRows < sampleSize) {
+            if (recordReader != null && sampledRows > 0 && recordReader.bytesRead() >= maxSampleBytes) {
+                break;
+            }
+            int sampledBefore = sampledRows;
+            String[] row;
+            long rowBytes;
+            try {
+                if (csvIterator.hasNext() == false) {
+                    break;
+                }
+                List<?> rowList = csvIterator.next();
+                totalRowCount++;
+                row = new String[rowList.size()];
+                for (int i = 0; i < rowList.size(); i++) {
+                    Object val = rowList.get(i);
+                    row[i] = val != null ? val.toString() : null;
+                }
+                if (hasCommentFilter && row.length > 0 && row[0] != null) {
+                    if (row[0].trim().startsWith(commentPrefix)) {
+                        continue;
+                    }
+                }
+                rowBytes = estimateRowBytes(row);
+                breaker.addEstimateBytesAndMaybeBreak(rowBytes, "csv_schema_inference");
+                consecutiveFailures = 0;
+            } catch (CircuitBreakingException e) {
+                throw e;
+            } catch (RuntimeException e) {
+                rethrowIfLineSpanningRecord(e);
+                totalRowCount++;
+                errorCount++;
+                if (failFast) {
+                    throw failFastSamplingError(totalRowCount, e);
+                }
+                consecutiveFailures++;
+                if (firstCause == null) {
+                    firstCause = e;
+                }
+                if (capturedErrors == null) {
+                    capturedErrors = new ArrayList<>(MAX_CAPTURED_SAMPLING_ERRORS);
+                }
+                if (capturedErrors.size() < MAX_CAPTURED_SAMPLING_ERRORS) {
+                    capturedErrors.add(rowErrorReason(e.getMessage()));
+                }
+                if (policy.isBudgetExceeded(errorCount, totalRowCount)) {
+                    throw budgetExceededSamplingError(errorCount, totalRowCount, policy, capturedErrors, firstCause);
+                }
+                if (consecutiveFailures >= MAX_CONSECUTIVE_SAMPLING_FAILURES) {
+                    break;
+                }
+                continue;
+            }
+            // Outside the row-parse catch so schema-width refusals and column-state breaker trips
+            // are not counted as malformed CSV rows.
+            try {
+                if (checkNullMarkerHint && hintRow < 0) {
+                    int col = findBackslashNullMarkerColumn(row);
+                    if (col >= 0) {
+                        hintRow = sampledRows;
+                        hintCol = col;
+                    }
+                }
+                rowConsumer.accept(row);
+                sampleBytes += rowBytes;
+                sampledRows++;
+            } finally {
+                breaker.addWithoutBreaking(-rowBytes);
+            }
+            if (recordReader != null && sampledBefore == 0 && sampledRows == 1) {
+                Check.clientError(
+                    recordReader.lastRecordBytes() <= maxSampleBytes,
+                    "schema inference reached the decoded-byte sample limit [{}] before reading a complete record; declare a schema",
+                    ByteSizeValue.ofBytes(maxSampleBytes)
+                );
+            }
+        }
+        if (sampledRows == 0 && capturedErrors != null) {
+            throw zeroRowsSamplingError(capturedErrors, firstCause);
+        }
+        // Defer emitting until sampling completes cleanly so a later FAIL_FAST or budget error
+        // does not leave a stale warning behind.
+        if (hintRow >= 0) {
+            emitUndecodedNullMarkerHint(hintRow, hintCol, sourceLocation, warningSink);
+        }
+        return new StreamedSample(sampleBytes, sampledRows);
+    }
 
     /**
      * Samples rows for schema inference, honouring the given {@link ErrorPolicy} the same way

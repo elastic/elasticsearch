@@ -21,6 +21,8 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.sourcebatch.CompactedColumns;
 import org.elasticsearch.sourcebatch.LuceneColumn;
+import org.elasticsearch.sourcebatch.RowWindowSlicer;
+import org.elasticsearch.sourcebatch.Slicer;
 
 import java.util.List;
 
@@ -122,6 +124,7 @@ final class DenseVectorColumn<T> extends VectorColumn<T> implements LuceneColumn
     }
 
     @Override
+<<<<<<< HEAD
     public VectorValuesCursor<T> values() {
         if (density() == Density.SPARSE) {
             return super.values();
@@ -148,6 +151,23 @@ final class DenseVectorColumn<T> extends VectorColumn<T> implements LuceneColumn
             sliceCount,
             windowValidity(filter, from, sliceCount)
         );
+=======
+    public Slicer<DenseVectorColumn<T>> slicer() {
+        return new RowWindowSlicer<>(count) {
+            @Override
+            protected DenseVectorColumn<T> doSlice(int sliceFrom, int sliceCount) {
+                return new DenseVectorColumn<>(
+                    name(),
+                    luceneFieldType,
+                    vectors,
+                    fieldFactory,
+                    offset + sliceFrom,
+                    sliceCount,
+                    windowValidity(filter, sliceFrom, sliceCount)
+                );
+            }
+        };
+>>>>>>> fc3eecea2f9a9c324a741b4b89260b816c888b69
     }
 
     @Override

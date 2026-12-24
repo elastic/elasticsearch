@@ -82,6 +82,8 @@ public abstract class TransportVersionResourcesService implements BuildService<T
     private final Path transportResourcesDir;
     private final Path rootDir;
     private final AtomicReference<String> baseRefName = new AtomicReference<>();
+    // set with baseRefName, when the commit this change branched from is unknown and the target's head is used instead
+    private volatile boolean baseRefIsTargetHead;
     private final AtomicReference<Set<String>> upstreamResources = new AtomicReference<>(null);
     private final AtomicReference<Set<String>> changedResources = new AtomicReference<>(null);
 
@@ -245,6 +247,33 @@ public abstract class TransportVersionResourcesService implements BuildService<T
         return null;
     }
 
+    /** Fetch a branch from the elastic remote and return a file at its head. The path is relative to the repository root. */
+    public String getFileFromElasticBranch(String branch, String path) {
+        String remote = findElasticRemoteName();
+        if (remote == null) {
+            throw new IllegalStateException(
+                "No git remote points to an elastic GitHub repository, cannot read [" + path + "] from " + branch
+            );
+        }
+        // tasks run in parallel, and two fetches that update the same remote ref at once can fail to lock it. The destination is explicit
+        // since a fetch by name only updates the remote ref when the fetch refspec covers it, which a single branch clone's does not.
+        synchronized (baseRefName) {
+            gitCommand("fetch", remote, "+refs/heads/" + branch + ":refs/remotes/" + remote + "/" + branch);
+        }
+        return gitCommand("show", remote + "/" + branch + ":" + path);
+    }
+
+    /** Return a file at the commit this change branched from the branch it targets, see {@link #getTargetBranchName()}. The path is relative to the repository root. */
+    public String getFileFromBaseRef(String path) {
+        return gitCommand("show", getBaseRefName() + ":" + path);
+    }
+
+    /** Whether {@link #getFileFromBaseRef} reads the target branch's head, because git could not find the commit this change branched from. */
+    public boolean baseRefIsTargetHead() {
+        getBaseRefName();
+        return baseRefIsTargetHead;
+    }
+
     /** Retrieve an upper bound from the given git ref by name, or null if it doesn't exist at that ref */
     public TransportVersionUpperBound getUpperBoundFromRef(String ref, String name) {
         Path resourcePath = getUpperBoundRelativePath(name);
@@ -340,6 +369,7 @@ public abstract class TransportVersionResourcesService implements BuildService<T
                                 + "]; falling back to upstream ref directly for transport version resources"
                         );
                         refName = upstreamRef;
+                        baseRefIsTargetHead = true;
                     } else {
                         mergeBase = mergeBase.strip();
                         // In shallow CI clones the merge-base commit may exist as a ref but its tree objects may
@@ -353,6 +383,7 @@ public abstract class TransportVersionResourcesService implements BuildService<T
                                     + "] for transport version resources"
                             );
                             refName = upstreamRef;
+                            baseRefIsTargetHead = true;
                         } else {
                             refName = mergeBase;
                         }

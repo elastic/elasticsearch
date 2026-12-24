@@ -32,7 +32,11 @@ public final class DiskSpans {
         ADDRESSING,
         LENGTHS,
         NAVIGATION,
-        SKIP
+        SKIP,
+        /** The term states of lookup columns. */
+        TERMS,
+        /** The postings of lookup columns, which sit in the files of a postings format rather than in a file of the column. */
+        POSTINGS
     }
 
     /** The bytes from {@code start} up to, but not including, {@code end}. */

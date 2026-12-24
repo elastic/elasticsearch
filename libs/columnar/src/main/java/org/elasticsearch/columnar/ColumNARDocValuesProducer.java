@@ -27,6 +27,11 @@ import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.IOSupplier;
 import org.apache.lucene.util.IOUtils;
+import org.elasticsearch.columnar.lookup.ColumnarLookupBinaryDocValues;
+import org.elasticsearch.columnar.lookup.LookupColumnMetadata;
+import org.elasticsearch.columnar.lookup.LookupColumnReader;
+import org.elasticsearch.columnar.lookup.LookupSegmentReader;
+import org.elasticsearch.columnar.lookup.PostingsCodec;
 import org.elasticsearch.columnar.numeric.ColumnarNumericBinaryDocValues;
 import org.elasticsearch.columnar.numeric.NumericColumnMetadata;
 import org.elasticsearch.columnar.numeric.NumericColumnReader;
@@ -57,6 +62,9 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
     private final IndexInput navigation;
     private final IndexInput skipIndex;
     private final ColumnInputs inputs;
+    /** The terms file and what reads the postings, present only where the segment has a lookup column. */
+    private final IndexInput terms;
+    private final LookupSegmentReader lookup;
     private final Map<Integer, Column> columns = new HashMap<>();
     private boolean closed = false;
 
@@ -86,7 +94,11 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
                 );
                 for (int fieldNumber = meta.readInt(); fieldNumber != -1; fieldNumber = meta.readInt()) {
                     final long entryStart = meta.getFilePointer() - Integer.BYTES;
-                    columns.put(fieldNumber, readColumn(ColumnarFieldType.fromId(meta.readByte()), meta, metaVersion, entryStart));
+                    final Column column = readColumn(ColumnarFieldType.fromId(meta.readByte()), meta, metaVersion, entryStart);
+                    // A reader of some of the fields, such as the one behind a fake postings format, holds only those.
+                    if (state.fieldInfos.fieldInfo(fieldNumber) != null) {
+                        columns.put(fieldNumber, column);
+                    }
                 }
             } catch (Throwable e) {
                 priorException = e;
@@ -128,12 +140,44 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
                 metaVersion
             );
             inputs = new ColumnInputs(data, addressing, lengths, navigation);
+            final PostingsCodec postingsCodec = postingsCodecOf(columns, state.segmentInfo.name);
+            if (postingsCodec == null) {
+                terms = null;
+                lookup = null;
+            } else {
+                terms = openInput(
+                    state,
+                    state.context.withHints(FileTypeHint.INDEX),
+                    ColumNARDocValuesFormat.TERMS_EXTENSION,
+                    ColumNARDocValuesFormat.TERMS_CODEC,
+                    metaVersion
+                );
+                lookup = new LookupSegmentReader(state, postingsCodec, terms);
+            }
             success = true;
         } finally {
             if (success == false) {
                 IOUtils.closeWhileHandlingException(this);
             }
         }
+    }
+
+    /**
+     * The postings format the segment's lookup columns were written with, or null if it holds none. They share one postings
+     * writer, so they agree.
+     */
+    private static PostingsCodec postingsCodecOf(Map<Integer, Column> columns, String segment) throws IOException {
+        PostingsCodec codec = null;
+        for (Column column : columns.values()) {
+            if (column.metadata() instanceof LookupColumnMetadata lookup) {
+                final PostingsCodec own = PostingsCodec.fromId(lookup.postingsCodec());
+                if (codec != null && codec != own) {
+                    throw new CorruptIndexException("segment [" + segment + "] has lookup columns of different postings formats", segment);
+                }
+                codec = own;
+            }
+        }
+        return codec;
     }
 
     /** Opens one of the segment's files, checking its header against the metadata's format version. */
@@ -150,7 +194,11 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
                     in
                 );
             }
+            // Retrieving the checksum reads the footer, so the input is put back where the header ended: the terms
+            // file holds the postings format's own header next, which it reads from there.
+            final long headerEnd = in.getFilePointer();
             CodecUtil.retrieveChecksum(in);
+            in.seek(headerEnd);
             success = true;
             return in;
         } finally {
@@ -171,6 +219,11 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
                 final boolean singleValued = readSingleValued(meta);
                 final StringColumnMetadata string = StringColumnMetadata.readFrom(meta, maxDoc, formatVersion);
                 yield new Column(type, singleValued, string, meta.getFilePointer() - entryStart);
+            }
+            case LOOKUP -> {
+                final boolean singleValued = readSingleValued(meta);
+                final LookupColumnMetadata column = LookupColumnMetadata.readFrom(meta, maxDoc, formatVersion);
+                yield new Column(type, singleValued, column, meta.getFilePointer() - entryStart);
             }
         };
     }
@@ -195,7 +248,17 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
         return switch (column.metadata()) {
             case NumericColumnMetadata numeric -> numericBinary(numeric);
             case StringColumnMetadata string -> stringBinary(string, column.singleValued());
+            case LookupColumnMetadata lookupColumn -> lookupBinary(field, lookupColumn, column.singleValued());
         };
+    }
+
+    private BinaryDocValues lookupBinary(FieldInfo field, LookupColumnMetadata metadata, boolean singleValued) throws IOException {
+        final StringColumnReader reader = StringColumnReader.open(metadata.values(), inputs, skipIndex);
+        final LookupColumnReader index = lookup.open(field, metadata, reader, navigation);
+        final IOSupplier<StringColumnReader> prefetchColumn = metadata.values().numDocsWithField() == 0
+            ? null
+            : () -> StringColumnReader.open(metadata.values(), inputs.cloneInputs(), skipIndex);
+        return new ColumnarLookupBinaryDocValues(reader, reader.iterator(), singleValued, prefetchColumn, index);
     }
 
     private BinaryDocValues stringBinary(StringColumnMetadata metadata, boolean singleValued) throws IOException {
@@ -264,7 +327,14 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
     @Override
     public long bloomFilterBytes(FieldInfo field) throws IOException {
         final Column column = columns.get(field.number);
-        return column != null && column.metadata() instanceof StringColumnMetadata string ? MembershipFilterRegion.bytes(string) : 0L;
+        if (column == null) {
+            return 0L;
+        }
+        return switch (column.metadata()) {
+            case StringColumnMetadata string -> MembershipFilterRegion.bytes(string);
+            case LookupColumnMetadata lookupColumn -> MembershipFilterRegion.bytes(lookupColumn.values());
+            case NumericColumnMetadata numeric -> 0L;
+        };
     }
 
     @Override
@@ -274,6 +344,10 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
         CodecUtil.checksumEntireFile(lengths);
         CodecUtil.checksumEntireFile(navigation);
         CodecUtil.checksumEntireFile(skipIndex);
+        if (lookup != null) {
+            CodecUtil.checksumEntireFile(terms);
+            lookup.checkIntegrity();
+        }
     }
 
     @Override
@@ -282,6 +356,6 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
             return;
         }
         closed = true;
-        IOUtils.close(data, addressing, lengths, navigation, skipIndex);
+        IOUtils.close(data, addressing, lengths, navigation, skipIndex, lookup, terms);
     }
 }

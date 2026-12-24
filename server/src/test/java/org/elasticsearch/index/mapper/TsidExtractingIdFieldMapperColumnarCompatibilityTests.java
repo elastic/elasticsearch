@@ -9,7 +9,6 @@
 
 package org.elasticsearch.index.mapper;
 
-import org.apache.lucene.document.FieldType;
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.util.BytesRef;
@@ -130,10 +129,7 @@ public class TsidExtractingIdFieldMapperColumnarCompatibilityTests extends Abstr
         if (SyntheticIdField.NAME.equals(fd.name())
             && fd.fieldType().docValuesType() == DocValuesType.BINARY
             && fd.fieldType().indexOptions() != IndexOptions.NONE) {
-            FieldType dvOnly = new FieldType();
-            dvOnly.setDocValuesType(DocValuesType.BINARY);
-            dvOnly.freeze();
-            return new FieldDescriptor(fd.name(), dvOnly, fd.longValue(), fd.bytesValue());
+            return withDocValuesOnly(fd);
         }
         return fd;
     }

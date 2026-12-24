@@ -35,11 +35,7 @@ import java.io.IOException;
  * <p>Which {@link StringColumnLayout} the segment used is invisible here — a layout resolves its own encoding
  * inside the reader, so nothing layout-specific reaches this surface.
  */
-public final class ColumnarStringBinaryDocValues extends BinaryDocValues
-    implements
-        StringColumnSource,
-        PrefetchableDocValues,
-        BytesChargeable {
+public class ColumnarStringBinaryDocValues extends BinaryDocValues implements StringColumnSource, PrefetchableDocValues, BytesChargeable {
 
     private final StringColumnReader reader;
     private final ColumnIterator iterator;

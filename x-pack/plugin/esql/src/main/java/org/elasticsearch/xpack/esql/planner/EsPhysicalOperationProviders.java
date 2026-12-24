@@ -48,12 +48,14 @@ import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.index.codec.tsdb.PartitionedDocValues;
 import org.elasticsearch.index.fielddata.fieldcomparator.LongValuesComparatorSource;
 import org.elasticsearch.index.mapper.BlockLoader;
+import org.elasticsearch.index.mapper.BlockSourceReader;
 import org.elasticsearch.index.mapper.DynamicFieldType;
 import org.elasticsearch.index.mapper.KeywordFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.mapper.MetadataFieldMapper;
 import org.elasticsearch.index.mapper.NestedLookup;
+import org.elasticsearch.index.mapper.NestedObjectMapper;
 import org.elasticsearch.index.mapper.NestedPathFieldMapper;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.index.mapper.SourceLoader;
@@ -95,11 +97,13 @@ import org.elasticsearch.xpack.esql.core.type.CompactMultiTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.core.type.MultiTypeEsField;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.BlockLoaderWarnings;
 import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlScalarFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.AbstractConvertFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedValueSourceFetcher;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsPattern;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
@@ -124,6 +128,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -374,6 +379,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         DefaultShardContext shardContext = ((DefaultShardContext) shardContexts.get(shardId)).withSourceWalk(unmappedFieldsWalk);
         if (attr instanceof UnmappedFieldsAttribute) {
             return ValuesSourceReaderOperator.load(shardContext.ctx.unmappedFields().allFieldsBlockLoader(unmappedFieldsWalk));
+        }
+        if (attr instanceof FieldAttribute fieldAttr && fieldAttr.field() instanceof NestedEsField) {
+            return ValuesSourceReaderOperator.load(shardContext.nestedValueBlockLoader(getFieldName(attr)));
         }
 
         // Apply any block loader function if present
@@ -1050,6 +1058,28 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             return cast == null
                 ? ValuesSourceReaderOperator.LOAD_CONSTANT_NULLS
                 : ValuesSourceReaderOperator.loadAndConvert(keys, new TypeConverter((EsqlScalarFunction) cast));
+        }
+
+        /**
+         * Loads the value of the parent of nested objects at {@code path} from {@code _source}, see {@link NestedValueSourceFetcher},
+         * or gives nulls where this shard maps no nested objects there or keeps no {@code _source}.
+         */
+        public BlockLoader nestedValueBlockLoader(String path) {
+            Map<String, NestedObjectMapper> nestedMappers = ctx.nestedLookup().getNestedMappers();
+            if (ctx.isSourceEnabled() == false || nestedMappers.containsKey(path) == false) {
+                return ConstantNull.INSTANCE;
+            }
+            String prefix = path + ".";
+            Set<String> innerNestedPaths = new HashSet<>();
+            for (String nested : nestedMappers.keySet()) {
+                if (nested.startsWith(prefix)) {
+                    innerNestedPaths.add(nested.substring(prefix.length()));
+                }
+            }
+            return new BlockSourceReader.BytesRefsBlockLoader(
+                new NestedValueSourceFetcher(path, innerNestedPaths, ctx.getIndexSettings().getIgnoredSourceFormat()),
+                BlockSourceReader.lookupMatchingAll()
+            );
         }
 
         /** Loads a field under a nested object from the hidden child documents, or gives nulls where this shard has no such field. */

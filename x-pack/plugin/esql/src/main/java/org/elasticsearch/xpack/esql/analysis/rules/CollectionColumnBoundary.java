@@ -41,7 +41,6 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.TreeMap;
 
 /**
  * A nested collection column stands for the nested documents of a row, which {@code NESTED_EXPAND} and {@code NESTED_ANY} read
@@ -49,15 +48,15 @@ import java.util.TreeMap;
  * or a {@code FORK} branch, is rejected. Copying, moving or returning it is not reading it.
  * <p>
  * Where every node reads the value at {@link NestedEsField#ESQL_NESTED_VALUE}, the parent of an index's nested objects and its copies hold
- * the nested objects of their row, which the data node reads from the child documents: the result returns them, and {@code DEDUP} compares
+ * the nested objects of their row, which the data node reads from {@code _source}: the result returns them, and {@code DEDUP} compares
  * them, in each row of a {@code NESTED_EXPAND} too. The other collection columns hold no value yet: those of a merge, of a
  * {@code LOOKUP JOIN} index, of a dataset, the rows {@code INTO} writes, and all of them on an older cluster. The result shows them as
  * unsupported columns of nulls, see {@link Attribute#isAlwaysNull}.
  * <p>
- * The children a collection column carries are read while the plan is analyzed and, for the value, by the data node. This is the last
- * rule that reads them, so it leaves the plan with what the data node reads: the path and type of each child of a column that holds
- * its value, and no children otherwise. A column is left without its children, a copy as a plain reference, exactly where it holds
- * no value, which is how {@link Attribute#isAlwaysNull} tells them apart.
+ * The children a collection column carries are read only while the plan is analyzed. This is the last rule that reads them, so it
+ * leaves the plan without them, as it is written to other nodes. A column that holds its value keeps a {@link NestedEsField}, without
+ * children, and the others become plain columns, a copy a plain reference, which is how {@link Attribute#isAlwaysNull} tells them
+ * apart.
  * <p>
  * An index's nested parent and a dataset's list of structs are such columns. A dataset's other lists and its maps have the unsupported
  * type, and are unsupported columns like any other. Which collections it covers is decided by their type, see
@@ -172,7 +171,7 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
     }
 
     /**
-     * {@code plan} with the collection columns that hold a value carrying what the data node reads of them, and the others as plain
+     * {@code plan} with the collection columns that hold a value as {@link NestedEsField}s without children, and the others as plain
      * columns: the mapped parents without the fields of their nested objects, and their copies as plain references, which an
      * {@code EVAL} or a {@code RENAME} of a plain parent gives too.
      */
@@ -186,14 +185,14 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
     private static Attribute withoutChildren(Attribute attribute, Set<NameId> values) {
         if (values.contains(attribute.id())) {
             if (attribute instanceof FieldAttribute field && field.field() instanceof NestedEsField nested) {
-                return field.withField(new NestedEsField(nested, readChildren(nested), nested.parentRuntimeFields()));
+                return field.withField(withoutChildren(nested));
             }
             if (attribute instanceof IndexNestedAttribute copy) {
                 return new IndexNestedAttribute(
                     copy.source(),
                     copy.qualifier(),
                     copy.name(),
-                    new NestedEsField(copy.field(), readChildren(copy.field()), copy.field().parentRuntimeFields()),
+                    withoutChildren(copy.field()),
                     copy.fieldPath(),
                     copy.nullable(),
                     copy.id(),
@@ -229,21 +228,9 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
         return attribute;
     }
 
-    /**
-     * The child fields the data node reads for the value of {@code nested}: each field of one nested object by its path, with only its
-     * type. A field of a type conflict or of the private nested schema is written to other nodes as no more than that, and an inner
-     * nested object is no field of the value.
-     */
-    private static Map<String, EsField> readChildren(NestedEsField nested) {
-        Map<String, EsField> children = new TreeMap<>();
-        for (Map.Entry<String, EsField> child : nested.childFields().entrySet()) {
-            EsField field = child.getValue();
-            children.put(
-                child.getKey(),
-                new EsField(child.getKey(), field.getDataType(), Map.of(), field.isAggregatable(), EsField.TimeSeriesFieldType.NONE)
-            );
-        }
-        return children;
+    /** {@code nested} as it is written to other nodes: the field that tells them that the column holds its value. */
+    private static NestedEsField withoutChildren(NestedEsField nested) {
+        return new NestedEsField(nested, Map.of(), Set.of());
     }
 
     /**

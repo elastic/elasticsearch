@@ -64,7 +64,7 @@ setup:
   - length: { values: 4 }
   - match: { values.0.0: "1" }
   - length: { values.0.1: 2 }
-  - match: { values.0.1.0: { "ip": "10.0.0.1", "meta.source": "cache", "name": "a.example", "seen": "2026-01-01T00:00:00.000Z", "ttl": 60, "type": "A" } }
+  - match: { values.0.1.0: { "ip": "10.0.0.1", "meta.source": "cache", "name": "a.example", "seen": "2026-01-01T00:00:00Z", "ttl": 60, "type": "A" } }
   - match: { values.0.1.1: { "name": [ "b.example", "c.example" ], "type": "CNAME" } }
   - match: { values.1: [ "2", null ] }
   - match: { values.2.1: [ { "name": "d.example", "ttl": 30, "type": "AAAA" } ] }
@@ -197,7 +197,7 @@ setup:
   - length: { values.0.2: 2 }
   - length: { values.1.2: 2 }
   - match: { values.0.2.1: { "name": [ "b.example", "c.example" ], "type": "CNAME" } }
-  - match: { values.1.2.0: { "ip": "10.0.0.1", "meta.source": "cache", "name": "a.example", "seen": "2026-01-01T00:00:00.000Z", "ttl": 60, "type": "A" } }
+  - match: { values.1.2.0: { "ip": "10.0.0.1", "meta.source": "cache", "name": "a.example", "seen": "2026-01-01T00:00:00Z", "ttl": 60, "type": "A" } }
 
 ---
 "The nested parent cannot be read as a value":
@@ -209,3 +209,41 @@ setup:
 
   - match: { error.type: verification_exception }
   - contains: { error.reason: "[answers] is a nested collection [answers]; read it with NESTED_EXPAND or NESTED_ANY" }
+
+---
+"A nested object inside a nested object is an array of its objects in the value":
+  - do:
+      indices.create:
+        index: orders_with_parts
+        body:
+          mappings:
+            properties:
+              id:
+                type: keyword
+              items:
+                type: nested
+                properties:
+                  sku:
+                    type: keyword
+                  parts:
+                    type: nested
+                    properties:
+                      id:
+                        type: keyword
+                      qty:
+                        type: long
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "orders_with_parts", "_id": "1" } }
+          - { "id": "1", "items": [ { "sku": "a", "parts": [ { "id": "x", "qty": 2 }, { "id": "y" } ] }, { "sku": "b" } ] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM orders_with_parts | WHERE NESTED_ANY(items.sku IS NOT NULL) | KEEP id, items | LIMIT 10'
+
+  - match: { columns.1.name: items }
+  - match: { columns.1.type: nested }
+  - length: { values: 1 }
+  - match: { values.0.1: [ { "parts": [ { "id": "x", "qty": 2 }, { "id": "y" } ], "sku": "a" }, { "sku": "b" } ] }

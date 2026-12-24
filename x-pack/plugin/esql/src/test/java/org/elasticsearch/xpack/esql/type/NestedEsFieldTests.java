@@ -150,16 +150,22 @@ public class NestedEsFieldTests extends ESTestCase {
         );
     }
 
-    /** A node that reads the value of a nested parent reads the nested fields with it, those of an inner nested object included. */
-    public void testIsReadBackWithItsNestedFields() throws IOException {
+    /** A node that reads the value of a nested parent reads it back as one, which holds its value, without the nested fields. */
+    public void testIsReadBackAsANestedFieldWithoutItsNestedFields() throws IOException {
+        EsField plain = parent(Map.of("stray", value("stray", DataType.LONG)));
         NestedEsField field = new NestedEsField(
-            parent(Map.of("stray", value("stray", DataType.LONG))),
+            plain,
             Map.of("qty", value("qty", DataType.LONG), "parts", nested(Map.of("id", value("id", DataType.KEYWORD)))),
-            Set.of()
+            Set.of("items.calc")
         );
         EsField read = roundTrip(field, NestedEsField.ESQL_NESTED_VALUE);
-        assertThat(read, equalTo(field));
-        assertThat(((NestedEsField) read).children().get("parts"), instanceOf(NestedEsField.class));
+        assertThat(read, equalTo(new NestedEsField(plain, Map.of(), Set.of())));
+    }
+
+    /** The field the coordinator writes for a column that holds its value is read back equal. */
+    public void testAFieldWithoutNestedFieldsIsReadBackEqual() throws IOException {
+        NestedEsField field = new NestedEsField(parent(Map.of("stray", value("stray", DataType.LONG))), Map.of(), Set.of());
+        assertThat(roundTrip(field, NestedEsField.ESQL_NESTED_VALUE), equalTo(field));
     }
 
     private static BytesReference wireBytes(EsField field, TransportVersion version) throws IOException {

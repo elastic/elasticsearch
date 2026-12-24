@@ -288,7 +288,7 @@ public abstract class PositionToXContent {
             };
             case NESTED -> new PositionToXContent(block) {
                 /**
-                 * The value is the json array that {@code NestedJsonPackOperator} writes. The type is given rather than detected
+                 * The value is the json array that {@code NestedValueSourceFetcher} reads. The type is given rather than detected
                  * because detection only takes a json value that starts with an object.
                  */
                 @Override

@@ -150,7 +150,7 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
             LogicalPlan plan = nestedAnalyzerWithValues().statement(query.getKey());
             assertThat(query.getKey(), names(plan), equalTo(query.getValue()));
             assertThat(query.getKey(), columnsOfNulls(plan), is(empty()));
-            assertThat(query.getKey(), ((NestedEsField) mappedParent(plan).field()).childFields().keySet(), hasItems("qty", "sku"));
+            assertThat(query.getKey(), ((NestedEsField) mappedParent(plan).field()).children(), equalTo(Map.of()));
         }
     }
 
@@ -173,8 +173,8 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         }
     }
 
-    /** The parent and its copies carry the path and type of each child the data node reads, and not the private schema. */
-    public void testTheParentAndItsCopiesCarryTheChildrenTheDataNodeReads() {
+    /** The parent and its copies keep the field that says they hold their value, without the children the data node does not read. */
+    public void testTheParentAndItsCopiesAreLeftWithoutTheirChildren() {
         LogicalPlan plan = nestedAnalyzerWithValues().statement("FROM ne | EVAL o = items | KEEP id, o, items");
         List<IndexNestedAttribute> copies = new ArrayList<>();
         plan.forEachDown(p -> p.forEachExpression(IndexNestedAttribute.class, copies::add));
@@ -182,7 +182,7 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         List<NestedEsField> fields = new ArrayList<>(copies.stream().map(IndexNestedAttribute::field).toList());
         fields.add((NestedEsField) mappedParent(plan).field());
         for (NestedEsField field : fields) {
-            assertThat(field.childFields().keySet(), hasItems("qty", "sku"));
+            assertThat(field.children(), equalTo(Map.of()));
         }
         assertThat(columnsOfNulls(plan), is(empty()));
     }

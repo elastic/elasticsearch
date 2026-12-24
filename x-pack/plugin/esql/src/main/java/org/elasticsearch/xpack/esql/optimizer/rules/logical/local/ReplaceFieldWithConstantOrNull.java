@@ -117,7 +117,7 @@ public class ReplaceFieldWithConstantOrNull extends ParameterizedRule<LogicalPla
             || externalFields.contains(f)
             // The expansion reads a child of a nested field from its hidden child documents, which no shard's stats count as a field.
             || nestedChildren.contains(f)
-            // The value of a nested parent is read from its child documents, which no shard's stats count as a field either.
+            // The value of a nested parent is read from _source, and a nested parent has no field type for the stats to count.
             || f.field() instanceof NestedEsField;
 
         boolean nullifyUnmappedFields = localLogicalOptimizerContext.searchStats().mayHoldUnmappedFields() == false;

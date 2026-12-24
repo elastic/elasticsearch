@@ -61,6 +61,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.LongStream;
@@ -348,6 +349,62 @@ public class NestedChildLoadersTests extends ComputeTestCase {
         assertThat(synthetic, equalTo(stored));
     }
 
+    public void testNestedValueReadsTheSameFromStoredAndSyntheticSource() throws IOException {
+        List<String> documents = List.of("""
+            {"items": [{"sku": "a", "qty": 1, "meta": {"source": "web"}}, {"sku": "b", "qty": 2}]}""", """
+            {"items": []}""", """
+            {"other": 1}""", """
+            {"items": {"sku": "c"}}""");
+        String mapping = """
+            {"_doc": {"properties": {
+              "other": {"type": "long"},
+              "items": {"type": "nested", "properties": {
+                "sku": {"type": "keyword"}, "qty": {"type": "long"}, "meta": {"properties": {"source": {"type": "keyword"}}}
+              }}
+            }}}
+            """;
+        List<Object> stored = readNestedValues(Settings.EMPTY, mapping, documents);
+        assertThat(
+            stored,
+            equalTo(
+                Arrays.asList(
+                    "[{\"meta.source\":\"web\",\"qty\":1,\"sku\":\"a\"},{\"qty\":2,\"sku\":\"b\"}]",
+                    null,
+                    null,
+                    "[{\"sku\":\"c\"}]"
+                )
+            )
+        );
+        closeIndexForNextRun();
+        assertThat(readNestedValues(SYNTHETIC, mapping, documents), equalTo(stored));
+    }
+
+    public void testNestedValueHoldsANestedObjectInsideANestedObject() throws IOException {
+        List<String> documents = List.of("""
+            {"items": [{"sku": "a", "parts": [{"id": "x"}, {"id": "y"}]}, {"sku": "b"}]}""");
+        String mapping = """
+            {"_doc": {"properties": {"items": {"type": "nested", "properties": {
+              "sku": {"type": "keyword"},
+              "parts": {"type": "nested", "properties": {"id": {"type": "keyword"}}}
+            }}}}}
+            """;
+        for (Settings settings : List.of(Settings.EMPTY, SYNTHETIC)) {
+            assertThat(
+                readNestedValues(settings, mapping, documents),
+                equalTo(List.of("[{\"parts\":[{\"id\":\"x\"},{\"id\":\"y\"}],\"sku\":\"a\"},{\"sku\":\"b\"}]"))
+            );
+            closeIndexForNextRun();
+        }
+    }
+
+    public void testNestedValueOfAFieldThatIsNoNestedObjectIsNull() throws IOException {
+        List<Object> values = readNestedValues(Settings.EMPTY, """
+            {"_doc": {"properties": {"items": {"properties": {"sku": {"type": "keyword"}}}}}}
+            """, List.of("""
+            {"items": [{"sku": "a"}]}"""));
+        assertThat(values, equalTo(Collections.singletonList(null)));
+    }
+
     private List<Object> runtimeCalc(Settings settings, String mapping, String calc, DataType type) throws IOException {
         List<Object> values = readParents(settings, mapping, List.of("{\"items\": [{\"qty\": 1, \"calc\": " + calc + "}]}"), type);
         closeIndexForNextRun();
@@ -563,20 +620,34 @@ public class NestedChildLoadersTests extends ComputeTestCase {
     /** Indexes {@code documents} and reads {@code items.calc} of every parent with the loader of a top-level field. */
     private List<Object> readParents(Settings settings, String mapping, List<String> documents, DataType type) throws IOException {
         index(settings, mapping, documents);
+        return readParents(
+            "items.calc",
+            type,
+            driverContext -> shard.blockLoader(
+                "items.calc",
+                false,
+                MappedFieldType.FieldExtractPreference.NONE,
+                null,
+                new BlockLoaderWarnings(driverContext, Source.EMPTY),
+                PlannerSettings.DEFAULTS.blockLoaderSizeOrdinals(),
+                PlannerSettings.DEFAULTS.blockLoaderSizeScript()
+            )
+        );
+    }
+
+    /** Indexes {@code documents} and reads the value of the parent {@code items} of every parent document. */
+    private List<Object> readNestedValues(Settings settings, String mapping, List<String> documents) throws IOException {
+        index(settings, mapping, documents);
+        return readParents("items", DataType.NESTED, driverContext -> shard.nestedValueBlockLoader("items"));
+    }
+
+    private List<Object> readParents(String name, DataType type, Function<DriverContext, BlockLoader> loaderFor) {
         BlockFactory blockFactory = blockFactory();
         DriverContext driverContext = new DriverContext(blockFactory.bigArrays(), blockFactory, null);
-        BlockLoader loader = shard.blockLoader(
-            "items.calc",
-            false,
-            MappedFieldType.FieldExtractPreference.NONE,
-            null,
-            new BlockLoaderWarnings(driverContext, Source.EMPTY),
-            PlannerSettings.DEFAULTS.blockLoaderSizeOrdinals(),
-            PlannerSettings.DEFAULTS.blockLoaderSizeScript()
-        );
+        BlockLoader loader = loaderFor.apply(driverContext);
         var infos = List.of(
             new ValuesSourceReaderOperator.FieldInfo(
-                "items.calc",
+                name,
                 PlannerUtils.toElementType(type),
                 false,
                 (dc, s) -> ValuesSourceReaderOperator.load(loader)

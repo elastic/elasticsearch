@@ -28,6 +28,7 @@ import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.expression.function.TimestampAware;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.FilteredExpression;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sparkline;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.TimeSeriesAggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
@@ -257,6 +258,10 @@ public class TimeSeriesAggregate extends Aggregate implements TimestampAware {
         }
 
         for (NamedExpression aggregate : aggregates) {
+            if (Alias.unwrap(aggregate) instanceof FilteredExpression filtered) {
+                // The translation pushes the filter into the aggregate functions, and would drop it if there are none.
+                checkFilterAppliesToAggregateFunction(filtered, failures);
+            }
             if (aggregate instanceof Alias alias && Alias.unwrap(alias) instanceof AggregateFunction outer) {
                 if (outer instanceof Count count && count.field().equals(Literal.keyword(source(), StringUtils.WILDCARD))) {
                     // reject `TS metrics | STATS COUNT(*)`

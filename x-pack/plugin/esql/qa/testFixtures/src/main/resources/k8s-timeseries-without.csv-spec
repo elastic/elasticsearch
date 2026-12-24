@@ -185,3 +185,23 @@ max_cost:double | _timeseries:keyword
 10.75           | "{""cluster"":""prod""}"
 10.875          | "{""cluster"":""qa""}"
 ;
+
+
+// The aliased grouping is readable next to an aggregate function, inside one and in its filter.
+without_alias_read_by_aggregates
+skip_flattened_rewrite: without_unsupported
+required_capability: esql_without_grouping
+required_capability: fix_ts_stats_grouping_in_aggregates
+TS k8s
+| STATS cost = MAX(network.cost) + LENGTH(dims),
+        series = COUNT(dims),
+        qa_series = COUNT(dims) WHERE dims LIKE "*qa*"
+  BY dims = WITHOUT(pod, region)
+| SORT dims
+;
+
+cost:double | series:long | qa_series:long | dims:keyword
+28.75       | 3           | 0              | "{""cluster"":""prod""}"
+26.875      | 3           | 3              | "{""cluster"":""qa""}"
+30.5        | 3           | 0              | "{""cluster"":""staging""}"
+;

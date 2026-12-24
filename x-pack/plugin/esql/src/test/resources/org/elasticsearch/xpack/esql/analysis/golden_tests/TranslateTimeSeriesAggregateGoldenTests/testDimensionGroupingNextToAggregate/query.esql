@@ -1,0 +1,2 @@
+TS k8s
+| STATS m = MAX(RATE(network.total_cost)) + LENGTH(pod), n = MAX(network.cost) BY pod

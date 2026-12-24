@@ -19,6 +19,8 @@ import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.TimeSeriesMetadataAttribute;
 import org.elasticsearch.xpack.esql.expression.AnyParam;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.FilteredExpression;
 import org.elasticsearch.xpack.esql.expression.function.grouping.TimeSeriesWithout;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -28,6 +30,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.core.expression.FieldAttribute.timeSeriesField;
 
@@ -66,14 +69,22 @@ public final class TranslateTimeSeriesWithout extends AnalyzerRules.Parameterize
         return TranslateTimeSeriesUtils.transformTimeSeriesSource(plan, relation -> addLoweredAttributes(relation, loweredAttributes));
     }
 
+    private static Expression replaceAttributes(Expression expression, Map<NameId, TimeSeriesMetadataAttribute> replacements) {
+        return expression.transformDown(Attribute.class, attribute -> {
+            Attribute replacement = replacements.get(attribute.id());
+            return replacement != null ? replacement : attribute;
+        });
+    }
+
     @Override
     protected LogicalPlan rule(TimeSeriesAggregate aggregate, AnalyzerContext context) {
         // Collect TimeSeriesWithout groupings and lower each into a TimeSeriesMetadataAttribute
         // that carries the excluded dimension names.
         var replacements = new LinkedHashMap<NameId, TimeSeriesMetadataAttribute>();
-        // Lowered attributes that stay hidden behind a user alias: they are added to the source relation but
-        // never substituted into the aggregates, which keep referencing the alias by its original id.
-        var aliasedLowered = new ArrayList<TimeSeriesMetadataAttribute>();
+        // Lowered attributes that stay hidden behind a user alias, by the id of the alias. Outside aggregate functions, the
+        // aggregates keep referencing the alias by its original id. Aggregate functions and their filters read the input, where
+        // only the lowered attribute exists.
+        var aliasedLowered = new LinkedHashMap<NameId, TimeSeriesMetadataAttribute>();
         var newGroupings = new ArrayList<Expression>(aggregate.groupings().size());
 
         for (Expression grouping : aggregate.groupings()) {
@@ -124,7 +135,7 @@ public final class TranslateTimeSeriesWithout extends AnalyzerRules.Parameterize
 
                 if (keepAlias) {
                     Alias alias = (Alias) grouping;
-                    aliasedLowered.add(lowered);
+                    aliasedLowered.put(alias.id(), lowered);
                     newGroupings.add(new Alias(alias.source(), alias.name(), lowered, alias.id()));
                 } else {
                     replacements.put(lowered.id(), lowered);
@@ -142,15 +153,21 @@ public final class TranslateTimeSeriesWithout extends AnalyzerRules.Parameterize
         // Propagate the lowered attributes into aggregate expressions that reference the old grouping ids.
         List<NamedExpression> newAggregates = new ArrayList<>(aggregate.aggregates().size());
         for (NamedExpression agg : aggregate.aggregates()) {
-            newAggregates.add((NamedExpression) agg.transformDown(Attribute.class, attribute -> {
-                Attribute replacement = replacements.get(attribute.id());
-                return replacement != null ? replacement : attribute;
-            }));
+            Expression newAggregate = replaceAttributes(agg, replacements).transformDown(e -> switch (e) {
+                case AggregateFunction af -> replaceAttributes(af, aliasedLowered);
+                case FilteredExpression filtered -> new FilteredExpression(
+                    filtered.source(),
+                    filtered.delegate(),
+                    replaceAttributes(filtered.filter(), aliasedLowered)
+                );
+                default -> e;
+            });
+            newAggregates.add((NamedExpression) newAggregate);
         }
 
         // Add the new _timeseries attributes to the EsRelation so field extraction can find them.
         var allLowered = new ArrayList<>(replacements.values());
-        allLowered.addAll(aliasedLowered);
+        allLowered.addAll(aliasedLowered.values());
         LogicalPlan newChild = addLoweredAttributesToTimeSeriesSource(aggregate.child(), allLowered);
         return aggregate.with(newChild, newGroupings, newAggregates);
     }

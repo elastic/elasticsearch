@@ -130,6 +130,18 @@ public class CrossClusterFetchPhaseIT extends AbstractCrossClusterTestCase {
     }
 
     /**
+     * A wildcard names the remote clusters and their indices. The fetch loads {@code _source} from each cluster it matches.
+     */
+    public void testFetchesTheSourceThroughAClusterWildcard() {
+        String from = "FROM " + INDEX + "*,*:" + INDEX + "* METADATA _source";
+        assertSameRowsAsTheEagerQuery(from + " | SORT ts DESC | LIMIT 12 | KEEP _source", 12);
+
+        for (String cluster : CLUSTERS) {
+            assertThat(cluster, served.get(cluster).get(), greaterThan(0));
+        }
+    }
+
+    /**
      * A query that reads remote clusters only has no local data nodes, and fetches from the remote ones alone.
      */
     public void testAQueryOfRemoteClustersOnlyFetchesFromThem() {

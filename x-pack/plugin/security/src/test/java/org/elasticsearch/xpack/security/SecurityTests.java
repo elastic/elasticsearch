@@ -271,6 +271,7 @@ public class SecurityTests extends ESTestCase {
         allowedSettings.add(XPackSettings.AUDIT_ENABLED);
         ClusterSettings clusterSettings = new ClusterSettings(settings, allowedSettings);
         when(clusterService.getClusterSettings()).thenReturn(clusterSettings);
+        when(clusterService.threadPool()).thenReturn(threadPool);
         when(threadPool.relativeTimeInMillis()).thenReturn(1L);
         threadContext = new ThreadContext(Settings.EMPTY);
         when(threadPool.getThreadContext()).thenReturn(threadContext);

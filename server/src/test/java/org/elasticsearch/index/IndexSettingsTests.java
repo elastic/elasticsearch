@@ -939,21 +939,25 @@ public class IndexSettingsTests extends ESTestCase {
     public void testDocValuesFormatSettingsRejectedWhenExplicitInStrictColumnarMode() {
         for (IndexMode columnarMode : strictColumnarIndexModes()) {
             for (Setting<Boolean> setting : docValuesFormatSettings()) {
-                Settings explicit = Settings.builder()
-                    .put(IndexSettings.MODE.getKey(), columnarMode.getName())
-                    .put(SETTING_INDEX_VERSION_CREATED.getKey(), IndexVersion.current())
-                    .put(setting.getKey(), randomBoolean())
-                    .build();
-                IllegalArgumentException error = expectThrows(IllegalArgumentException.class, () -> setting.get(explicit));
-                var expectedErrorMessage = String.format(
-                    Locale.ROOT,
-                    "The setting [%s] cannot be used with [index.mode=%s], " + "which always uses the columnar doc values format.",
-                    setting.getKey(),
-                    columnarMode.getName()
-                );
-                assertThat(error.getMessage(), equalTo(expectedErrorMessage));
+                verifyDocValuesFormatSettingRejectedForMode(setting, columnarMode);
             }
         }
+    }
+
+    private static void verifyDocValuesFormatSettingRejectedForMode(Setting<Boolean> setting, IndexMode columnarMode) {
+        Settings explicit = Settings.builder()
+            .put(IndexSettings.MODE.getKey(), columnarMode.getName())
+            .put(SETTING_INDEX_VERSION_CREATED.getKey(), IndexVersion.current())
+            .put(setting.getKey(), randomBoolean())
+            .build();
+        IllegalArgumentException error = expectThrows(IllegalArgumentException.class, () -> setting.get(explicit));
+        var expectedErrorMessage = String.format(
+            Locale.ROOT,
+            "The setting [%s] cannot be used with [index.mode=%s], " + "which always uses the columnar doc values format.",
+            setting.getKey(),
+            columnarMode.getName()
+        );
+        assertThat(error.getMessage(), equalTo(expectedErrorMessage));
     }
 
     public void testDocValuesFormatSettingsDefaultAllowedInStrictColumnarMode() {

@@ -52,6 +52,11 @@ import static junit.framework.TestCase.fail;
 
 public class ClusterServiceUtils {
 
+    /**
+     * Timeout for {@link #awaitClusterState}. Defaults to 30s.
+     */
+    public static final TimeValue CLUSTER_STATE_TIMEOUT = ESTestCase.overridableTimeout(TimeValue.THIRTY_SECONDS);
+
     public static void setState(ClusterApplierService executor, ClusterState clusterState) {
         CountDownLatch latch = new CountDownLatch(1);
         AtomicReference<Exception> exception = new AtomicReference<>();
@@ -264,7 +269,7 @@ public class ClusterServiceUtils {
      * condition only inspects cluster state. In integration tests, use {@link ESIntegTestCase#awaitClusterState(Predicate)}.
      */
     public static void awaitClusterState(Predicate<ClusterState> statePredicate, ClusterService clusterService) {
-        ESTestCase.safeAwait(addTemporaryStateListener(clusterService, statePredicate, TimeValue.THIRTY_SECONDS), TimeValue.THIRTY_SECONDS);
+        ESTestCase.safeAwait(addTemporaryStateListener(clusterService, statePredicate, CLUSTER_STATE_TIMEOUT), CLUSTER_STATE_TIMEOUT);
     }
 
     public static void awaitNoPendingTasks(ClusterService clusterService) {

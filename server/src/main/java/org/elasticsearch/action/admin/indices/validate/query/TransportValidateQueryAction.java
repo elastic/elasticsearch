@@ -228,10 +228,9 @@ public class TransportValidateQueryAction extends TransportBroadcastAction<
             } else if (shardResponse instanceof BroadcastShardOperationFailedException failure) {
                 if (failure.getCause() instanceof SendRequestTransportException sendFailure
                     && ExceptionsHelper.unwrap(sendFailure, CircuitBreakingException.class) instanceof CircuitBreakingException trip) {
-                    // This node had no room for a request it was sending, such as for the copies of lookup values it carries. That says
-                    // nothing about the query or the shard, so it fails the request. A trip on the node that holds the shard is a failure
-                    // of
-                    // that shard.
+                    // This node had no room for a request it was sending, such as for the copies of lookup values it carries. That
+                    // says nothing about the query or the shard, so it fails the request. A trip on the node that holds the shard is a
+                    // failure of that shard.
                     throw trip;
                 }
                 failedShards++;

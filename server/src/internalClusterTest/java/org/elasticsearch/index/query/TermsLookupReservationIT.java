@@ -289,12 +289,10 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
         CircuitBreaker breaker = requestBreaker(coordinatingNode);
         long atRest = breaker.getUsed();
         // the values, and the copy of them in the one request that sends the query to the data node
-        long chargedForOneRequest = chargedWhileTheQueryWaits(lookups(1)) - chargedWhileTheQueryWaits(
-            QueryBuilders.termQuery("id", "id-0")
-        );
+        long chargedPerLookup = chargedWhileTheQueryWaits(lookups(1)) - chargedWhileTheQueryWaits(QueryBuilders.termQuery("id", "id-0"));
         // room for the values and two copies of them, so the one request of a validate query fits, while the third request of a validate
         // query on all shards trips once it is written
-        long limit = atRest + chargedForOneRequest + copyBytes() + copyBytes() / 2;
+        long limit = atRest + chargedPerLookup + copyBytes() + copyBytes() / 2;
         updateClusterSettings(
             Settings.builder().put(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), limit + "b")
         );

@@ -397,6 +397,24 @@ public class NestedChildLoadersTests extends ComputeTestCase {
         }
     }
 
+    /** {@code NESTED_EXPAND} repeats a parent in a page, and each row of it reads the whole value. */
+    public void testNestedValueOfARepeatedParentIsReadInEveryRow() throws IOException {
+        String mapping = """
+            {"_doc": {"properties": {"items": {"type": "nested", "properties": {"sku": {"type": "keyword"}}}}}}
+            """;
+        for (Settings settings : List.of(Settings.EMPTY, SYNTHETIC)) {
+            index(settings, mapping, List.of("""
+                {"items": [{"sku": "a"}, {"sku": "b"}]}""", """
+                {"items": [{"sku": "c"}]}"""));
+            parentDocs = new int[] { parentDocs[0], parentDocs[0], parentDocs[1], parentDocs[1] };
+            List<Object> values = readParents("items", DataType.NESTED, driverContext -> shard.nestedValueBlockLoader("items"));
+            String ab = "[{\"sku\":\"a\"},{\"sku\":\"b\"}]";
+            String c = "[{\"sku\":\"c\"}]";
+            assertThat(settings.toString(), values, equalTo(List.of(ab, ab, c, c)));
+            closeIndexForNextRun();
+        }
+    }
+
     public void testNestedValueOfAFieldThatIsNoNestedObjectIsNull() throws IOException {
         List<Object> values = readNestedValues(Settings.EMPTY, """
             {"_doc": {"properties": {"items": {"properties": {"sku": {"type": "keyword"}}}}}}
@@ -711,7 +729,9 @@ public class NestedChildLoadersTests extends ComputeTestCase {
             for (int parentDoc : parentDocs) {
                 builder.appendShard(0).appendSegment(0).appendDoc(parentDoc);
             }
-            return builder.build();
+            // A parent repeats where NESTED_EXPAND repeats it
+            boolean repeats = Arrays.stream(parentDocs).distinct().count() < parentDocs.length;
+            return builder.build(DocVector.config().mayContainDuplicates(repeats));
         }
     }
 

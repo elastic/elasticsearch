@@ -48,7 +48,6 @@ import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.index.codec.tsdb.PartitionedDocValues;
 import org.elasticsearch.index.fielddata.fieldcomparator.LongValuesComparatorSource;
 import org.elasticsearch.index.mapper.BlockLoader;
-import org.elasticsearch.index.mapper.BlockSourceReader;
 import org.elasticsearch.index.mapper.DynamicFieldType;
 import org.elasticsearch.index.mapper.KeywordFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
@@ -1076,10 +1075,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                     innerNestedPaths.add(nested.substring(prefix.length()));
                 }
             }
-            return new BlockSourceReader.BytesRefsBlockLoader(
-                new NestedValueSourceFetcher(path, innerNestedPaths, ctx.getIndexSettings().getIgnoredSourceFormat()),
-                BlockSourceReader.lookupMatchingAll()
-            );
+            return NestedValueSourceFetcher.blockLoader(path, innerNestedPaths, ctx.getIndexSettings().getIgnoredSourceFormat());
         }
 
         /** Loads a field under a nested object from the hidden child documents, or gives nulls where this shard has no such field. */

@@ -104,6 +104,7 @@ import org.elasticsearch.xpack.esql.action.EsqlQueryRequestBuilder;
 import org.elasticsearch.xpack.esql.action.EsqlResolveDatasetAction;
 import org.elasticsearch.xpack.esql.action.EsqlResolveFieldsAction;
 import org.elasticsearch.xpack.esql.action.EsqlResolveViewAction;
+import org.elasticsearch.xpack.esql.action.EsqlResponseRenderer;
 import org.elasticsearch.xpack.esql.action.EsqlSearchShardsAction;
 import org.elasticsearch.xpack.esql.action.EsqlStreamDeleteAction;
 import org.elasticsearch.xpack.esql.action.EsqlStreamGetResultAction;
@@ -465,6 +466,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
 
     private final SetOnce<EsqlCapabilities> capabilities = new SetOnce<>();
     private final SetOnce<BooleanSupplier> batchIndexingSupported = new SetOnce<>();
+    private final EsqlResponseRenderer responseRenderer = new EsqlResponseRenderer();
     private final SetOnce<EscfBulkService> escfBulkService = new SetOnce<>();
     private final SetOnce<CircuitBreaker> storedStreamBreaker = new SetOnce<>();
     private final SetOnce<ClusterService> clusterService = new SetOnce<>();
@@ -498,6 +500,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         this.escfBulkService.set(
             new EscfBulkService(services.indexingPressure(), services.threadPool().generic(), services.bigArrays().bytesRefRecycler())
         );
+        this.responseRenderer.setBigArrays(bigArrays);
         this.storedStreamBreaker.set(services.bigArrays().breakerService().getBreaker(CircuitBreaker.REQUEST));
         this.clusterService.set(services.clusterService());
         StreamWriteNotifier writeNotifier = new StreamWriteNotifier(services.threadPool());
@@ -1115,9 +1118,9 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         EsqlCapabilities capabilities = this.capabilities.get();
         List<RestHandler> handlers = new ArrayList<>(
             List.of(
-                new RestEsqlQueryAction(capabilities),
-                new RestEsqlAsyncQueryAction(capabilities),
-                new RestEsqlGetAsyncResultAction(),
+                new RestEsqlQueryAction(capabilities, responseRenderer),
+                new RestEsqlAsyncQueryAction(capabilities, responseRenderer),
+                new RestEsqlGetAsyncResultAction(responseRenderer),
                 new RestEsqlStopAsyncAction(),
                 new RestEsqlDeleteAsyncResultAction(),
                 new RestEsqlListQueriesAction(),

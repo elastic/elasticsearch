@@ -23,6 +23,16 @@ import static org.elasticsearch.xpack.esql.formatter.TextFormat.URL_PARAM_DELIMI
 
 @ServerlessScope(Scope.PUBLIC)
 public class RestEsqlGetAsyncResultAction extends BaseRestHandler {
+    private final EsqlResponseRenderer renderer;
+
+    public RestEsqlGetAsyncResultAction() {
+        this(EsqlResponseRenderer.DISABLED);
+    }
+
+    public RestEsqlGetAsyncResultAction(EsqlResponseRenderer renderer) {
+        this.renderer = renderer;
+    }
+
     @Override
     public List<Route> routes() {
         return List.of(new Route(GET, "/_query/async/{id}"));
@@ -42,7 +52,11 @@ public class RestEsqlGetAsyncResultAction extends BaseRestHandler {
         if (request.hasParam("keep_alive")) {
             get.setKeepAlive(request.paramAsTime("keep_alive", get.getKeepAlive()));
         }
-        return channel -> client.execute(EsqlAsyncGetResultAction.INSTANCE, get, new EsqlResponseListener(channel, request));
+        return channel -> client.execute(
+            EsqlAsyncGetResultAction.INSTANCE,
+            get,
+            new EsqlResponseListener(channel, request, renderer, client.threadPool())
+        );
     }
 
     @Override

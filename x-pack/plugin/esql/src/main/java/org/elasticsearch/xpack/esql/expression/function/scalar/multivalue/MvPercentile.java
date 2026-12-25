@@ -270,9 +270,9 @@ public class MvPercentile extends EsqlScalarFunction implements AnyNullIsNull {
 
         if (valuesBlock.mvSortedAscending()) {
             if (percentile == 0) {
-                return valuesBlock.getDouble(0);
+                return valuesBlock.getDouble(firstValueIndex);
             } else if (percentile == 100) {
-                return valuesBlock.getDouble(valueCount - 1);
+                return valuesBlock.getDouble(firstValueIndex + valueCount - 1);
             } else {
                 assert lowerIndex >= 0 && upperIndex < valueCount;
                 return calculateDoublePercentile(
@@ -330,9 +330,9 @@ public class MvPercentile extends EsqlScalarFunction implements AnyNullIsNull {
 
         if (valuesBlock.mvSortedAscending()) {
             if (percentile == 0) {
-                return valuesBlock.getInt(0);
+                return valuesBlock.getInt(firstValueIndex);
             } else if (percentile == 100) {
-                return valuesBlock.getInt(valueCount - 1);
+                return valuesBlock.getInt(firstValueIndex + valueCount - 1);
             } else {
                 assert lowerIndex >= 0 && upperIndex < valueCount;
                 var lowerValue = valuesBlock.getInt(firstValueIndex + lowerIndex);
@@ -392,9 +392,9 @@ public class MvPercentile extends EsqlScalarFunction implements AnyNullIsNull {
 
         if (valuesBlock.mvSortedAscending()) {
             if (percentile == 0) {
-                return valuesBlock.getLong(0);
+                return valuesBlock.getLong(firstValueIndex);
             } else if (percentile == 100) {
-                return valuesBlock.getLong(valueCount - 1);
+                return valuesBlock.getLong(firstValueIndex + valueCount - 1);
             } else {
                 assert lowerIndex >= 0 && upperIndex < valueCount;
                 return calculateLongPercentile(

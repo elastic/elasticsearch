@@ -1,0 +1,5 @@
+pr: 171168
+summary: Fix unsafely_omit_request_body_checksums unsupported versions list
+area: "Snapshot and restore"
+type: docs
+issues: []

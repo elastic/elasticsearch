@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.TimeSeriesMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.type.MissingEsField;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalOptimizerContext;
@@ -115,7 +116,9 @@ public class ReplaceFieldWithConstantOrNull extends ParameterizedRule<LogicalPla
             || lookupFields.contains(f)
             || externalFields.contains(f)
             // The expansion reads a child of a nested field from its hidden child documents, which no shard's stats count as a field.
-            || nestedChildren.contains(f);
+            || nestedChildren.contains(f)
+            // The value of a nested parent is read from _source, and a nested parent has no field type for the stats to count.
+            || f.field() instanceof NestedEsField;
 
         boolean nullifyUnmappedFields = localLogicalOptimizerContext.searchStats().mayHoldUnmappedFields() == false;
 

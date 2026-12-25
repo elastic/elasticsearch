@@ -484,6 +484,8 @@ public class ArrowResponse implements ChunkedRestResponseBodyPart, Releasable {
             case AGGREGATE_METRIC_DOUBLE -> state -> new AggregateMetricDoubleArrowFormatter(state, type);
             case EXPONENTIAL_HISTOGRAM -> state -> new ExponentialHistogramArrowFormatter(state, type);
             case FLATTENED -> state -> new BytesRefArrowFormatter.AsJson(state, type);
+            // A nested value is always a json array, see NestedValueSourceFetcher, which source detection would not take for json
+            case NESTED -> state -> new BytesRefArrowFormatter.AsJson(state, type, (value, scratch) -> value);
             // Geo grid cells don't fit in GeoArrow. Geohash and geohex are output as their long block value.
             // Geohash uses all 64 bits (60 bits of hash + 4 bits of level), so it's output as unsigned.
             // Geohex never sets bit 63, so signed int64 is fine.
@@ -505,7 +507,7 @@ public class ArrowResponse implements ChunkedRestResponseBodyPart, Releasable {
             case TIME_DURATION -> null;
             case DOC_DATA_TYPE -> null;
             case PARTIAL_AGG -> null;
-            case TIME_SERIES_METADATA_DATA_TYPE, NESTED -> null;
+            case TIME_SERIES_METADATA_DATA_TYPE -> null;
         };
     }
 }

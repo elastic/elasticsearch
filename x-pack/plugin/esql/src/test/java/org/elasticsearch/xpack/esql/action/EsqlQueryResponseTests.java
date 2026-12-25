@@ -97,6 +97,7 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
@@ -1509,6 +1510,38 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                         ]
                       ]
                     }"""));
+            }
+        }
+    }
+
+    public void testNestedXContentAndValues() {
+        String objects = "[{\"name\":\"a.example\",\"seen\":\"1970-01-01T00:00:00.000Z\",\"ttl\":60},"
+            + "{\"name\":[\"b.example\",\"c.example\"]}]";
+        try (BytesRefBlock.Builder answers = blockFactory.newBytesRefBlockBuilder(2)) {
+            answers.appendBytesRef(new BytesRef(objects)).appendNull();
+            try (
+                EsqlQueryResponse response = new EsqlQueryResponse(
+                    List.of(new ColumnInfoImpl("answers", DataType.NESTED, null)),
+                    List.of(new Page(answers.build())),
+                    0,
+                    0,
+                    null,
+                    false,
+                    null,
+                    false,
+                    false,
+                    ZoneOffset.UTC,
+                    0L,
+                    0L,
+                    null
+                )
+            ) {
+                String json = Strings.toString(wrapAsToXContent(response), false, false);
+                assertThat(
+                    json,
+                    containsString("\"columns\":[{\"name\":\"answers\",\"type\":\"nested\"}],\"values\":[[" + objects + "],[null]]")
+                );
+                assertThat(getValuesList(response.values()), equalTo(List.of(List.of(objects), Collections.singletonList(null))));
             }
         }
     }

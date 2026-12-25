@@ -8,54 +8,67 @@
 package org.elasticsearch.xpack.esql.analysis.rules;
 
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.VerificationException;
+import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
 import org.elasticsearch.xpack.esql.common.Failure;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
+import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
-import org.elasticsearch.xpack.esql.rule.Rule;
+import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
- * A nested collection column holds no value: it stands for the nested documents of a row, which {@code NESTED_EXPAND} and
- * {@code NESTED_ANY} read through it. Once they have, a plan that still reads a collection column as a value, in a {@code WHERE}, a
- * {@code STATS}, a function or a {@code FORK} branch, is rejected. Copying, moving or returning it is not reading it: the result
- * shows it as an unsupported column of nulls, see {@link Attribute#isAlwaysNull}.
+ * A nested collection column stands for the nested documents of a row, which {@code NESTED_EXPAND} and {@code NESTED_ANY} read
+ * through it. Once they have, a plan that still reads a collection column as a value, in a {@code WHERE}, a {@code STATS}, a function
+ * or a {@code FORK} branch, is rejected. Copying, moving or returning it is not reading it.
+ * <p>
+ * Where every node reads the value at {@link NestedEsField#ESQL_NESTED_VALUE}, the parent of an index's nested objects and its copies hold
+ * the nested objects of their row, which the data node reads from {@code _source}: the result returns them, and {@code DEDUP} compares
+ * them, in each row of a {@code NESTED_EXPAND} too. The other collection columns hold no value yet: those of a merge, of a
+ * {@code LOOKUP JOIN} index, of a dataset, the rows {@code INTO} writes, and all of them on an older cluster. The result shows them as
+ * unsupported columns of nulls, see {@link Attribute#isAlwaysNull}.
  * <p>
  * The children a collection column carries are read only while the plan is analyzed. This is the last rule that reads them, so it
- * leaves the plan without them, as it is written to other nodes.
+ * leaves the plan without them, as it is written to other nodes. A column that holds its value keeps a {@link NestedEsField}, without
+ * children, and the others become plain columns, a copy a plain reference, which is how {@link Attribute#isAlwaysNull} tells them
+ * apart.
  * <p>
  * An index's nested parent and a dataset's list of structs are such columns. A dataset's other lists and its maps have the unsupported
- * type, and are unsupported columns like any other.
- * <p>
- * This is transitional: once the column holds the nested objects of its row as its value, it is read like any other column, and
- * only the stripping of the children is left. Which collections it covers is decided by their type, see {@link #isCollectionColumn},
- * and not by their source.
+ * type, and are unsupported columns like any other. Which collections it covers is decided by their type, see
+ * {@link #isCollectionColumn}, and not by their source.
  */
-public final class CollectionColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
+public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
     private static final String NOT_A_VALUE = "[{}] is a nested collection [{}]; read it with NESTED_EXPAND or NESTED_ANY";
     private static final String ALREADY_EXPANDED = "[{}] is a nested collection [{}] that NESTED_EXPAND already expanded; "
         + "read its fields, such as [{}.<field>]";
 
     @Override
-    public LogicalPlan apply(LogicalPlan plan) {
+    public LogicalPlan apply(LogicalPlan plan, AnalyzerContext context) {
         if (plan.resolved() == false) {
             return plan;
         }
@@ -63,7 +76,41 @@ public final class CollectionColumnBoundary extends Rule<LogicalPlan, LogicalPla
             return plan;
         }
         checkNoCollectionReads(plan);
-        return withoutCarriedChildren(plan);
+        Set<NameId> values = context.minimumVersion().supports(NestedEsField.ESQL_NESTED_VALUE) ? valueColumns(plan) : Set.of();
+        LogicalPlan carried = withoutCarriedChildren(plan, values);
+        // DEDUP chose its keys while a collection column could not say yet whether it holds a value
+        return carried.transformUp(Dedup.class, dedup -> new Dedup(dedup.source(), dedup.child()));
+    }
+
+    /**
+     * The ids of the columns that hold the nested objects of their row: the parent of an index's nested objects as the index maps it,
+     * and its copies by {@code EVAL} or {@code RENAME}. The parent of a {@code LOOKUP JOIN} index is not one, nor one of a relation
+     * below a merge, whose columns have no value yet, or below {@code INTO}, which writes no collection. Above a {@code NESTED_EXPAND}
+     * the column it expanded still holds all the nested objects of its row, in each row the expansion makes.
+     */
+    private static Set<NameId> valueColumns(LogicalPlan plan) {
+        Set<EsRelation> withoutValues = Collections.newSetFromMap(new IdentityHashMap<>());
+        plan.forEachDown(p -> {
+            if (p instanceof MergePlan || p instanceof Into) {
+                p.forEachDown(EsRelation.class, withoutValues::add);
+            }
+        });
+        Set<NameId> ids = new HashSet<>();
+        plan.forEachUp(p -> {
+            if (p instanceof EsRelation relation && relation.indexMode() != IndexMode.LOOKUP && withoutValues.contains(relation) == false) {
+                for (Attribute column : relation.output()) {
+                    if (isMappedParent(column) && column.dataType() == DataType.NESTED) {
+                        ids.add(column.id());
+                    }
+                }
+            }
+            p.forEachExpression(Alias.class, alias -> {
+                if (alias.child() instanceof Attribute source && ids.contains(source.id())) {
+                    ids.add(alias.id());
+                }
+            });
+        });
+        return ids;
     }
 
     /** Whether {@code plan} reads a source that has a collection column, whichever source it is. */
@@ -124,17 +171,35 @@ public final class CollectionColumnBoundary extends Rule<LogicalPlan, LogicalPla
     }
 
     /**
-     * {@code plan} with the collection columns as plain columns: the mapped parents without the fields of their nested objects, and
-     * their copies as plain references, which an {@code EVAL} or a {@code RENAME} of a plain parent gives too.
+     * {@code plan} with the collection columns that hold a value as {@link NestedEsField}s without children, and the others as plain
+     * columns: the mapped parents without the fields of their nested objects, and their copies as plain references, which an
+     * {@code EVAL} or a {@code RENAME} of a plain parent gives too.
      */
-    private static LogicalPlan withoutCarriedChildren(LogicalPlan plan) {
+    private static LogicalPlan withoutCarriedChildren(LogicalPlan plan, Set<NameId> values) {
         return plan.transformUp(
             LogicalPlan.class,
-            p -> p.transformExpressionsOnly(Attribute.class, CollectionColumnBoundary::withoutChildren)
+            p -> p.transformExpressionsOnly(Attribute.class, attribute -> withoutChildren(attribute, values))
         );
     }
 
-    private static Attribute withoutChildren(Attribute attribute) {
+    private static Attribute withoutChildren(Attribute attribute, Set<NameId> values) {
+        if (values.contains(attribute.id())) {
+            if (attribute instanceof FieldAttribute field && field.field() instanceof NestedEsField nested) {
+                return field.withField(withoutChildren(nested));
+            }
+            if (attribute instanceof IndexNestedAttribute copy) {
+                return new IndexNestedAttribute(
+                    copy.source(),
+                    copy.qualifier(),
+                    copy.name(),
+                    withoutChildren(copy.field()),
+                    copy.fieldPath(),
+                    copy.nullable(),
+                    copy.id(),
+                    copy.synthetic()
+                );
+            }
+        }
         if (attribute instanceof FieldAttribute field && field.field() instanceof NestedEsField nested) {
             return field.withField(
                 new EsField(
@@ -161,6 +226,11 @@ public final class CollectionColumnBoundary extends Rule<LogicalPlan, LogicalPla
             );
         }
         return attribute;
+    }
+
+    /** {@code nested} as it is written to other nodes: the field that tells them that the column holds its value. */
+    private static NestedEsField withoutChildren(NestedEsField nested) {
+        return new NestedEsField(nested, Map.of(), Set.of());
     }
 
     /**
@@ -202,7 +272,12 @@ public final class CollectionColumnBoundary extends Rule<LogicalPlan, LogicalPla
     }
 
     private static void checkNoCollectionRead(LogicalPlan plan, Set<String> expanded) {
-        if (plan instanceof LeafPlan || plan instanceof MergePlan || plan instanceof Project || plan instanceof AbstractNestedExpand) {
+        // DEDUP compares the columns of its child, which is no read of a collection as a value: it keeps only those that hold one
+        if (plan instanceof LeafPlan
+            || plan instanceof MergePlan
+            || plan instanceof Project
+            || plan instanceof AbstractNestedExpand
+            || plan instanceof Dedup) {
             return;
         }
         if (plan instanceof Eval eval) {

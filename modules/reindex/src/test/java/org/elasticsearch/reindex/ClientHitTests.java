@@ -14,6 +14,7 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.document.DocumentField;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.mapper.RoutingFieldMapper;
@@ -30,7 +31,9 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.hamcrest.Matchers.arrayContaining;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.startsWith;
 
 public class ClientHitTests extends ESTestCase {
 
@@ -74,6 +77,120 @@ public class ClientHitTests extends ESTestCase {
             assertThat(clientHit.getXContentType(), equalTo(XContentType.JSON));
             assertThat(clientHit.getRouting(), equalTo(routingValue));
             assertThat(clientHit.getSortValues(), arrayContaining(sortLong, sortString));
+        } finally {
+            clientHit.release();
+            searchHit.decRef();
+        }
+    }
+
+    /**
+     * A _source stored as YAML without its leading "---" can't be indexed again as it is, so the hit hands it on with the marker
+     * put in front. Nothing else changes, so a value such as {@code 1.2300} keeps the text it was indexed with.
+     */
+    public void testMarkerlessYamlSourceGetsTheMarker() {
+        SearchHit searchHit = new SearchHit(randomInt(), randomAlphaOfLengthBetween(1, 20));
+        searchHit.sourceRef(new BytesArray("v: 1.2300\nb:\n  - x\n"));
+        ClientHit clientHit = new ClientHit(searchHit);
+        try {
+            assertThat(clientHit.getSource().utf8ToString(), equalTo("---\nv: 1.2300\nb:\n  - x\n"));
+            assertThat(clientHit.getXContentType(), equalTo(XContentType.YAML));
+            assertThat(XContentHelper.xContentType(clientHit.getSource()), equalTo(XContentType.YAML));
+        } finally {
+            clientHit.release();
+            searchHit.decRef();
+        }
+    }
+
+    /**
+     * YAML that has its own marker after some comments is not recognised by its first bytes either, but a second marker in front of it
+     * would start an empty document, and the source would no longer start with an object. The lines before the real marker are dropped.
+     */
+    public void testYamlSourceWithCommentsBeforeItsMarkerKeepsItsOwnMarker() {
+        for (final String source : new String[] {
+            "# note\n---\nv: 1.2300\n",
+            "\n  # note\n\n# another\n---\nv: 1.2300\n",
+            "# note\r\n---\r\nv: 1.2300\r\n",
+            "# note\n--- # trailing\nv: 1.2300\n" }) {
+            SearchHit searchHit = new SearchHit(randomInt(), randomAlphaOfLengthBetween(1, 20));
+            searchHit.sourceRef(new BytesArray(source));
+            ClientHit clientHit = new ClientHit(searchHit);
+            try {
+                final String handedOn = clientHit.getSource().utf8ToString();
+                assertThat(handedOn, source.contains("trailing") ? equalTo("--- # trailing\nv: 1.2300\n") : startsWith("---"));
+                assertThat("a single marker: " + source, handedOn.indexOf("---", 3), equalTo(-1));
+                assertThat(handedOn, containsString("v: 1.2300"));
+                assertThat(clientHit.getXContentType(), equalTo(XContentType.YAML));
+                assertThat(XContentHelper.xContentType(clientHit.getSource()), equalTo(XContentType.YAML));
+                assertThat(XContentHelper.convertToMap(clientHit.getSource(), false, XContentType.YAML).v2(), equalTo(Map.of("v", 1.23)));
+            } finally {
+                clientHit.release();
+                searchHit.decRef();
+            }
+        }
+    }
+
+    /** A marker that comes after content is a later document, not the start of the first, so the source still gets its own. */
+    public void testYamlSourceWithAMarkerAfterContentStillGetsOne() {
+        SearchHit searchHit = new SearchHit(randomInt(), randomAlphaOfLengthBetween(1, 20));
+        String source = "v: 1\n---\nw: 2\n";
+        searchHit.sourceRef(new BytesArray(source));
+        ClientHit clientHit = new ClientHit(searchHit);
+        try {
+            // The later "---" must not be taken for the start of the first document, which would drop "v: 1" and keep only "w: 2".
+            assertThat(clientHit.getSource().utf8ToString(), equalTo("---\n" + source));
+            assertThat(clientHit.getXContentType(), equalTo(XContentType.YAML));
+            assertThat(XContentHelper.convertToMap(clientHit.getSource(), false, XContentType.YAML).v2(), equalTo(Map.of("v", 1)));
+        } finally {
+            clientHit.release();
+            searchHit.decRef();
+        }
+    }
+
+    /**
+     * JSON that starts with a comment is the other source the primary rejects. It is handed on without the comment, and its numbers
+     * keep the text they were written with, which a keyword field would index as it is.
+     */
+    public void testJsonSourceWithALeadingCommentLosesOnlyTheComment() {
+        SearchHit searchHit = new SearchHit(randomInt(), randomAlphaOfLengthBetween(1, 20));
+        searchHit.sourceRef(new BytesArray("/* note */ {\"v\":1.2300,\"w\":[1e3,-0.0],\"s\":\"x\",\"n\":null,\"t\":true,\"o\":{}}"));
+        ClientHit clientHit = new ClientHit(searchHit);
+        try {
+            assertThat(
+                clientHit.getSource().utf8ToString(),
+                equalTo("{\"v\":1.2300,\"w\":[1e3,-0.0],\"s\":\"x\",\"n\":null,\"t\":true,\"o\":{}}")
+            );
+            assertThat(clientHit.getXContentType(), equalTo(XContentType.JSON));
+            assertThat(XContentHelper.xContentType(clientHit.getSource()), equalTo(XContentType.JSON));
+        } finally {
+            clientHit.release();
+            searchHit.decRef();
+        }
+    }
+
+    /** YAML that does have its marker is recognised as usual, so the bytes and the type are passed through untouched. */
+    public void testMarkedYamlSourceIsPassedThrough() {
+        BytesReference source = new BytesArray("---\na: 1\n");
+        SearchHit searchHit = new SearchHit(randomInt(), randomAlphaOfLengthBetween(1, 20));
+        searchHit.sourceRef(source);
+        ClientHit clientHit = new ClientHit(searchHit);
+        try {
+            assertThat(clientHit.getSource(), equalTo(source));
+            assertThat(clientHit.getXContentType(), equalTo(XContentType.YAML));
+        } finally {
+            clientHit.release();
+            searchHit.decRef();
+        }
+    }
+
+    /** A source that starts like JSON after a comment but is not well-formed is left as it is, for the write to reject. */
+    public void testMalformedJsonSourceWithALeadingCommentIsLeftAsItIs() {
+        BytesReference source = new BytesArray("/* note */ {\"a\":");
+        SearchHit searchHit = new SearchHit(randomInt(), randomAlphaOfLengthBetween(1, 20));
+        searchHit.sourceRef(source);
+        ClientHit clientHit = new ClientHit(searchHit);
+        try {
+            assertThat(clientHit.getSource(), equalTo(source));
+            assertThat(clientHit.getXContentType(), equalTo(XContentType.JSON));
         } finally {
             clientHit.release();
             searchHit.decRef();

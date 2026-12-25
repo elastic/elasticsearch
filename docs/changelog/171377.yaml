@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171377
+summary: Detect YAML `_source` stored without its leading `---`
+type: bug

@@ -17,6 +17,7 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.common.compress.CompressorFactory;
+import org.elasticsearch.common.compress.NotXContentException;
 import org.elasticsearch.common.document.DocumentField;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.util.Maps;
@@ -255,6 +256,55 @@ public class SearchHitTests extends AbstractWireSerializingTestCase<SearchHit> {
         }
     }
 
+    public void testToXContentRendersMarkerlessYamlSource() throws IOException {
+        // A _source stored as YAML without its leading "---" is still detected and rendered, both in the response body and via
+        // getSourceAsString(), via Source's own fallback (see SearchHit#getSourceRef, #toInnerXContent and #getSourceAsString).
+        SearchHit searchHit = new SearchHit(1, "id1");
+        try {
+            searchHit.score(1.5f);
+            searchHit.sourceRef(new BytesArray("a: 1\nb: 2\n"));
+            XContentBuilder builder = JsonXContent.contentBuilder();
+            searchHit.toXContent(builder, ToXContent.EMPTY_PARAMS);
+            assertEquals("""
+                {"_id":"id1","_score":1.5,"_source":{"a":1,"b":2}}""", Strings.toString(builder));
+            assertEquals("{\"a\":1,\"b\":2}", searchHit.getSourceAsString());
+        } finally {
+            searchHit.decRef();
+        }
+    }
+
+    /**
+     * JSON that starts with a comment is written as tokens, not copied as bytes: copied, the comment would end up in the response
+     * and make the whole body invalid JSON.
+     */
+    public void testToXContentDoesNotCopyACommentFromAJsonSource() throws IOException {
+        SearchHit searchHit = new SearchHit(1, "id1");
+        try {
+            searchHit.score(1.5f);
+            searchHit.sourceRef(new BytesArray("/* note */ {\"a\":1,\"b\":[2]}"));
+            XContentBuilder builder = JsonXContent.contentBuilder();
+            searchHit.toXContent(builder, ToXContent.EMPTY_PARAMS);
+            assertEquals("""
+                {"_id":"id1","_score":1.5,"_source":{"a":1,"b":[2]}}""", Strings.toString(builder));
+            assertEquals("{\"a\":1,\"b\":[2]}", searchHit.getSourceAsString());
+        } finally {
+            searchHit.decRef();
+        }
+    }
+
+    public void testToXContentOfGenuinelyUndetectableSourceStillThrows() throws IOException {
+        // Genuinely undetectable bytes (not YAML stored without its leading "---") still fail, as before.
+        SearchHit searchHit = new SearchHit(1, "id1");
+        try {
+            searchHit.sourceRef(new BytesArray(new byte[] { 0x7f, 0x7f, 0x7f, 0x7f }));
+            XContentBuilder builder = JsonXContent.contentBuilder();
+            expectThrows(NotXContentException.class, () -> searchHit.toXContent(builder, ToXContent.EMPTY_PARAMS));
+            expectThrows(NotXContentException.class, searchHit::getSourceAsString);
+        } finally {
+            searchHit.decRef();
+        }
+    }
+
     public void testRankToXContent() throws IOException {
         SearchHit searchHit = new SearchHit(1, "id1");
         try {
@@ -343,6 +393,18 @@ public class SearchHitTests extends AbstractWireSerializingTestCase<SearchHit> {
             assertFalse(searchHit.hasSource());
             searchHit.sourceRef(new BytesArray("{}"));
             assertTrue(searchHit.hasSource());
+        } finally {
+            searchHit.decRef();
+        }
+    }
+
+    public void testGetSourceRefOfMarkerlessYamlSource() {
+        // A _source stored as YAML without its leading "---" marker is still detected: see Source's own fallback.
+        SearchHit searchHit = new SearchHit(0, "id");
+        try {
+            BytesReference bytes = new BytesArray("a: 1\nb: 2\n");
+            searchHit.sourceRef(bytes);
+            assertThat(searchHit.getSourceRef(), equalTo(bytes));
         } finally {
             searchHit.decRef();
         }

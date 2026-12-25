@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 157181
+pr: 170694
+summary: "Push the leading pushable keys of a compound `SORT ... | LIMIT` to Lucene again, keeping the rows that tie on them, to fix a 100x slowdown of partial sorts"
+type: bug

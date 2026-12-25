@@ -77,10 +77,12 @@ final class RecordBoundaryProbe {
 
     /**
      * Initial probe window for {@link #advancingBoundaries} before doubling up to {@code maxRecordBytes}.
-     * Keeps normal short-record boundary probes tiny (8 KiB) instead of issuing full {@code maxRecordBytes}
-     * range GETs on every boundary while still resolving arbitrarily wide records up to the cap.
+     * Tied directly to {@link #MAX_DRAIN_BYTES} so the two cannot drift: 128 KiB is the largest window that
+     * {@link ProbeStream} still drains to keep the pooled connection reusable after a typical short record,
+     * while resolving large records (such as NDJSON lines) up to 128 KiB in a single request. Doubling from
+     * 128 KiB (128 KiB, 256 KiB, 512 KiB, 1 MiB) reaches the default 1 MiB record cap in at most four requests.
      */
-    static final long INITIAL_ADVANCING_PROBE_WINDOW = 8 * 1024;
+    static final long INITIAL_ADVANCING_PROBE_WINDOW = MAX_DRAIN_BYTES;
 
     /**
      * The outcome of probing one offset: a record boundary to cut at, {@link #NONE} when none lies within its
@@ -424,9 +426,9 @@ final class RecordBoundaryProbe {
      * its offset to the boundary it finds, and the next offset is the first grid multiple at or after that
      * boundary, so distinct offsets never read the same byte however wide the windows are. When one offset
      * misses in {@link #INITIAL_ADVANCING_PROBE_WINDOW}, it retries from that same offset with doubled windows
-     * up to the record cap, so that offset rereads its prefix while ordinary rows finish in a single small GET.
-     * That is what lets the ceiling here be the record cap, the widest record any split could usefully start
-     * after anyway.
+     * up to the record cap, so that offset rereads its prefix while ordinary rows finish in a single GET
+     * that still drains and keeps the pooled connection. That is what lets the ceiling here be the record cap,
+     * the widest record any split could usefully start after anyway.
      * <p>
      * Staying on the grid rather than advancing a full stride past each boundary is what keeps the segments as
      * small as the caller asked for. Records narrower than a stride resolve to the same offsets, and so the

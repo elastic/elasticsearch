@@ -480,8 +480,8 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * Proves {@link RecordBoundaryProbe#advancingBoundaries} starts with a small probe window (8 KiB)
-     * rather than reading the full {@code maxRecordBytes} (1 MiB) per boundary on typical short-row CSVs.
+     * Proves {@link RecordBoundaryProbe#advancingBoundaries} starts at {@link RecordBoundaryProbe#MAX_DRAIN_BYTES}
+     * (128 KiB) rather than requesting the full {@code maxRecordBytes} (1 MiB) per boundary on typical short-row CSVs.
      */
     public void testAdvancingBoundariesSmallProbeBytesOn25MiBCsv() throws IOException {
         StringBuilder csv = new StringBuilder("id,val,tag\n");
@@ -513,21 +513,57 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
         );
         int probes = boundaries.size() - 1;
         assertEquals(12, probes);
-        long maxExpectedBytes = (long) probes * 8L * 1024L;
+        long maxExpectedBytes = (long) probes * RecordBoundaryProbe.MAX_DRAIN_BYTES;
         assertThat(
-            "expected <= 8 KiB requested per probe for short CSV rows, got " + requestedBytes.get() + " bytes across " + probes + " probes",
+            "expected <= MAX_DRAIN_BYTES requested per probe for short CSV rows, got "
+                + requestedBytes.get()
+                + " bytes across "
+                + probes
+                + " probes",
             requestedBytes.get(),
             Matchers.lessThanOrEqualTo(maxExpectedBytes)
         );
     }
 
     /**
+     * Proves short-record probes started at {@link RecordBoundaryProbe#MAX_DRAIN_BYTES} drain cleanly for
+     * connection reuse instead of aborting the underlying stream.
+     */
+    public void testAdvancingBoundariesShortRecordDrainsWithoutAbort() throws IOException {
+        StringBuilder csv = new StringBuilder("id,val,tag\n");
+        long row = 0L;
+        while (csv.length() < 5 * 1024 * 1024) {
+            csv.append(row).append(',').append(row * 3L).append(',').append(row % 97L).append('\n');
+            row++;
+        }
+        byte[] payload = csv.toString().getBytes(StandardCharsets.UTF_8);
+        DrainSimulatingStorageObject.Tracking tracking = new DrainSimulatingStorageObject.Tracking();
+        StorageObject object = DrainSimulatingStorageObject.create(payload, tracking);
+        BlockFactory bf = blockFactory();
+        SegmentableFormatReader csvReader = (SegmentableFormatReader) new CsvFormatReader(bf).withConfig(Map.of("mode", "plain"));
+        List<Long> boundaries = RecordBoundaryProbe.advancingBoundaries(
+            csvReader.recordSplitter(SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES),
+            object,
+            payload.length,
+            1024L * 1024L,
+            csvReader.minimumSegmentSize(),
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            RecordBoundaryProbe.READ_CANCELLED_MESSAGE
+        );
+        int probes = boundaries.size() - 1;
+        assertThat("expected multiple boundary probes", probes, Matchers.greaterThanOrEqualTo(2));
+        assertEquals("short-row probes at MAX_DRAIN_BYTES must drain rather than abort", 0, tracking.abortCalls.get());
+        assertThat(tracking.bytesConsumed.get(), Matchers.lessThanOrEqualTo((long) probes * RecordBoundaryProbe.MAX_DRAIN_BYTES));
+    }
+
+    /**
      * Proves geometric window growth in {@link RecordBoundaryProbe#advancingBoundaries} still finds
-     * boundaries past records wider than the initial 8 KiB probe window.
+     * boundaries past records wider than the initial {@link RecordBoundaryProbe#MAX_DRAIN_BYTES} (128 KiB) probe window.
      */
     public void testAdvancingBoundariesGrowsWindowForWideRecord() throws IOException {
         StringBuilder csv = new StringBuilder("id,pad\n");
-        String widePad = "x".repeat(40 * 1024);
+        String widePad = "x".repeat(200 * 1024);
         long row = 0L;
         while (csv.length() < 5 * 1024 * 1024) {
             csv.append(row++).append(',').append(widePad).append('\n');
@@ -554,8 +590,8 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * Proves a CRLF split across the initial 8 KiB window edge retries with a doubled window and cuts after LF
-     * rather than splitting between CR and LF.
+     * Proves a CRLF split across the initial {@link RecordBoundaryProbe#MAX_DRAIN_BYTES} (128 KiB) window edge
+     * retries with a doubled window and cuts after LF rather than splitting between CR and LF.
      */
     public void testAdvancingBoundariesCrlfSplitAtInitialWindowEdge() throws IOException {
         long stride = 1024L * 1024L;
@@ -593,14 +629,14 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * Proves geometric window growth issues the expected number of GETs for a record spanning past 32 KiB.
+     * Proves geometric window growth issues [128 KiB, 256 KiB, 512 KiB] GETs for a 300 KiB record.
      */
     public void testAdvancingBoundariesLongRecordGetCount() throws IOException {
         long stride = 1024L * 1024L;
         int fileLength = 2 * 1024 * 1024 + 512 * 1024;
         byte[] payload = new byte[fileLength];
         Arrays.fill(payload, (byte) 'x');
-        int lfIndex = (int) stride + 40 * 1024;
+        int lfIndex = (int) stride + 300 * 1024;
         payload[lfIndex] = '\n';
         List<Long> getLengths = new ArrayList<>();
         StorageObject object = new InMemoryStorageObject(payload) {
@@ -624,7 +660,7 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
         );
         assertEquals(List.of(0L, lfIndex + 1L), boundaries);
         long init = RecordBoundaryProbe.INITIAL_ADVANCING_PROBE_WINDOW;
-        assertEquals(List.of(init, init * 2L, init * 4L, init * 8L), getLengths);
+        assertEquals(List.of(init, init * 2L, init * 4L), getLengths);
     }
 
     /**

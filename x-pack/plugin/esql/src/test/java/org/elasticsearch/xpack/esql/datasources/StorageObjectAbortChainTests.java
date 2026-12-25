@@ -308,7 +308,7 @@ public class StorageObjectAbortChainTests extends ESTestCase {
             Matchers.greaterThan(RecordBoundaryProbe.MAX_DRAIN_BYTES)
         );
         assertThat("expected multiple parse segments", segments.size(), Matchers.greaterThan(1));
-        // Smaller geometric probe windows (8K..128K) drain cleanly; larger windows (>128K) must abort through the chain.
+        // The initial MAX_DRAIN_BYTES (128K) probe window drains cleanly; wider windows (>128K) must abort through the chain.
         assertTrue("expected abort propagation through the decorator chain on wide-row probes", tracking.abortCalls.get() >= 1);
         assertThat(
             "segment probes must not drain range streams; consumed "

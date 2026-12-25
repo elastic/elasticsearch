@@ -169,6 +169,19 @@ public class VectorSimilarityAfterCutIT extends AbstractEsqlIntegTestCase {
         assertOnlyTheScoreIsLoaded(withoutNodeReduce);
     }
 
+    /** Another call of the same {@code EVAL} that a loader could compute does not stop the score from being computed by it. */
+    public void testScoreBesideAnotherLoaderCall() {
+        String query = cut()
+            + " | EVAL s = V_COSINE(vec, "
+            + QUERY_VECTOR
+            + ") + ROUND_TO(unique_sort, 0, 10, 100) | SORT s DESC, unique_sort | LIMIT 5 | KEEP unique_sort, s";
+        Run expected = profiled(query, false);
+        assertThat(expected.rows().size(), equalTo(5));
+        Run run = profiled(query);
+        assertThat(run.rows(), equalTo(expected.rows()));
+        assertOnlyTheScoreIsLoaded(run);
+    }
+
     public void testRescoreAfterAPlainLimit() {
         Run run = profiled(
             "FROM "

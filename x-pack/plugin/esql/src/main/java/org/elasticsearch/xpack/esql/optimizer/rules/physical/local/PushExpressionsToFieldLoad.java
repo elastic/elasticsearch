@@ -93,8 +93,9 @@ public class PushExpressionsToFieldLoad extends ParameterizedRule<PhysicalPlan, 
     }
 
     /**
-     * @param readsByDoc whether the plan loads fields by the {@code _doc} that an exchange delivers, as a node reduce plan does,
-     *                   so such an exchange is a source of the fields like an {@link EsQueryExec} is
+     * @param readsByDoc whether the plan loads fields by the {@code _doc} that an exchange delivers, as a node reduce plan does. Such
+     *                   an exchange is a source of the fields like an {@link EsQueryExec} is, and only the {@link EvaluatedOnDataNodes}
+     *                   calls are pushed, as the others run on few rows.
      */
     public PushExpressionsToFieldLoad(boolean readsByDoc) {
         this.readsByDoc = readsByDoc;
@@ -245,7 +246,9 @@ public class PushExpressionsToFieldLoad extends ParameterizedRule<PhysicalPlan, 
             }
             PhysicalPlan transformedPlan = plan.transformExpressionsOnly(Expression.class, e -> {
                 // a loader evaluates the call for every row, so a lazy child would lose its guard
-                if (e instanceof BlockLoaderExpression ble && (e instanceof EvaluatedOnDataNodes == false || lazy.contains(e) == false)) {
+                if (e instanceof BlockLoaderExpression ble
+                    && (readsByDoc == false || e instanceof EvaluatedOnDataNodes)
+                    && (e instanceof EvaluatedOnDataNodes == false || lazy.contains(e) == false)) {
                     return transformExpression(plan, e, ble);
                 }
                 return e;

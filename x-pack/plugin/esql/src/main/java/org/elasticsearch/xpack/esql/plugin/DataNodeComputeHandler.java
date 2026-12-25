@@ -2358,6 +2358,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     }
                 });
                 EsqlFlags flags = computeService.createFlags();
+                // planned before anything is started, so a failure here leaves nothing to complete
+                PhysicalPlan nodeReducePlan = runNodeReduce ? nodeReducePlan(request, reductionPlan, plannerSettings, flags) : null;
                 int maxConcurrentShards = request.pragmas().maxConcurrentShardsPerNode();
                 DataNodeRequestExecutor dataNodeRequestExecutor = new DataNodeRequestExecutor(
                     flags,
@@ -2409,7 +2411,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                         null,
                         null
                     ),
-                    nodeReducePlan(request, reductionPlan, plannerSettings, flags),
+                    nodeReducePlan,
                     plannerSettings,
                     // Local physical optimization is aimed at data nodes. For node-reduce-level reduction we precompute the final physical
                     // plan and pass it in reducePlan. We don't need any additional optimizations.

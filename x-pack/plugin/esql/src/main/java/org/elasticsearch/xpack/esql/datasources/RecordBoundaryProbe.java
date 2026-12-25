@@ -76,6 +76,13 @@ final class RecordBoundaryProbe {
     static final long MAX_DRAIN_BYTES = 128 * 1024;
 
     /**
+     * Initial probe window for {@link #advancingBoundaries} before doubling up to {@code maxRecordBytes}.
+     * Keeps normal short-record boundary probes tiny (8 KiB) instead of issuing full {@code maxRecordBytes}
+     * range GETs on every boundary while still resolving arbitrarily wide records up to the cap.
+     */
+    static final long INITIAL_ADVANCING_PROBE_WINDOW = 8 * 1024;
+
+    /**
      * The outcome of probing one offset: a record boundary to cut at, {@link #NONE} when none lies within its
      * probe window, or {@link #TAIL_TOO_SHORT} when the boundary it found would leave too little of the file
      * behind it.
@@ -415,8 +422,11 @@ final class RecordBoundaryProbe {
      * is cut into far fewer pieces than its offsets asked for, and one whose record width divides the stride is
      * not cut at all. Resuming from the boundary gets the same bound out of the walk itself. A probe reads from
      * its offset to the boundary it finds, and the next offset is the first grid multiple at or after that
-     * boundary, so no two probes read the same byte however wide the windows are. That is what lets the window
-     * here be the record cap, the widest record any split could usefully start after anyway.
+     * boundary, so distinct offsets never read the same byte however wide the windows are. When one offset
+     * misses in {@link #INITIAL_ADVANCING_PROBE_WINDOW}, it retries from that same offset with doubled windows
+     * up to the record cap, so that offset rereads its prefix while ordinary rows finish in a single small GET.
+     * That is what lets the ceiling here be the record cap, the widest record any split could usefully start
+     * after anyway.
      * <p>
      * Staying on the grid rather than advancing a full stride past each boundary is what keeps the segments as
      * small as the caller asked for. Records narrower than a stride resolve to the same offsets, and so the
@@ -458,18 +468,26 @@ final class RecordBoundaryProbe {
         boundaries.add(0L);
         long pos = strideBytes;
         while (pos < fileLength && fileLength - pos >= minSegment) {
-            long window = probeWindow(pos, fileLength, maxRecordBytes, maxRecordBytes);
-            Outcome outcome = probeAt(
-                splitter,
-                storageObject,
-                pos,
-                fileLength,
-                minSegment,
-                maxRecordBytes,
-                maxRecordBytes,
-                isCancelled,
-                cancelledMessage
-            );
+            long maxWindow = probeWindow(pos, fileLength, maxRecordBytes, maxRecordBytes);
+            long window = Math.min(INITIAL_ADVANCING_PROBE_WINDOW, maxWindow);
+            Outcome outcome;
+            while (true) {
+                outcome = probeAt(
+                    splitter,
+                    storageObject,
+                    pos,
+                    fileLength,
+                    minSegment,
+                    maxRecordBytes,
+                    window,
+                    isCancelled,
+                    cancelledMessage
+                );
+                if (outcome.kind() != Outcome.Kind.NONE || window >= maxWindow) {
+                    break;
+                }
+                window = Math.min(window * 2L, maxWindow);
+            }
             switch (outcome.kind()) {
                 case FOUND -> {
                     assert outcome.boundary() > boundaries.get(boundaries.size() - 1) : "record boundary must be strictly increasing";
@@ -481,7 +499,7 @@ final class RecordBoundaryProbe {
                 case TAIL_TOO_SHORT -> {
                     return boundaries;
                 }
-                case NONE -> pos = onGridAtOrAfter(pos + window, strideBytes);
+                case NONE -> pos = onGridAtOrAfter(pos + maxWindow, strideBytes);
             }
         }
         return boundaries;

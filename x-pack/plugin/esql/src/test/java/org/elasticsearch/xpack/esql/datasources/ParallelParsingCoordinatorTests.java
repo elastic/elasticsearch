@@ -66,6 +66,7 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -83,6 +84,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
@@ -464,12 +466,165 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
             Matchers.greaterThan(RecordBoundaryProbe.MAX_DRAIN_BYTES)
         );
         assertThat("expected multiple parse segments", segments.size(), Matchers.greaterThan(1));
-        assertTrue("each segment probe must abort the underlying stream", tracking.abortCalls.get() >= segments.size() - 1);
         assertThat(
-            "segment probes must not drain the range streams; consumed " + tracking.bytesConsumed.get() + " of " + fileLength + " bytes",
+            "short-row segment probes must use the small initial window rather than full maxRecordBytes; consumed "
+                + tracking.bytesConsumed.get()
+                + " of "
+                + fileLength
+                + " bytes across "
+                + (segments.size() - 1)
+                + " segments",
             tracking.bytesConsumed.get(),
-            Matchers.lessThan(fileLength / 2)
+            Matchers.lessThanOrEqualTo((long) segments.size() * RecordBoundaryProbe.INITIAL_ADVANCING_PROBE_WINDOW)
         );
+    }
+
+    /**
+     * Proves {@link RecordBoundaryProbe#advancingBoundaries} starts with a small probe window (8 KiB)
+     * rather than reading the full {@code maxRecordBytes} (1 MiB) per boundary on typical short-row CSVs.
+     */
+    public void testAdvancingBoundariesSmallProbeBytesOn25MiBCsv() throws IOException {
+        StringBuilder csv = new StringBuilder("id,val,tag\n");
+        long row = 0L;
+        while (csv.length() < 25 * 1024 * 1024) {
+            csv.append(row).append(',').append(row * 3L).append(',').append(row % 97L).append('\n');
+            row++;
+        }
+        byte[] payload = csv.toString().getBytes(StandardCharsets.UTF_8);
+        AtomicLong requestedBytes = new AtomicLong();
+        StorageObject object = new InMemoryStorageObject(payload) {
+            @Override
+            public InputStream newStream(long position, long length) {
+                requestedBytes.addAndGet(length);
+                return super.newStream(position, length);
+            }
+        };
+        BlockFactory bf = blockFactory();
+        SegmentableFormatReader csvReader = (SegmentableFormatReader) new CsvFormatReader(bf).withConfig(Map.of("mode", "plain"));
+        List<Long> boundaries = RecordBoundaryProbe.advancingBoundaries(
+            csvReader.recordSplitter(SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES),
+            object,
+            payload.length,
+            2L * 1024 * 1024,
+            csvReader.minimumSegmentSize(),
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            RecordBoundaryProbe.READ_CANCELLED_MESSAGE
+        );
+        int probes = boundaries.size() - 1;
+        assertEquals(12, probes);
+        long maxExpectedBytes = (long) probes * 8L * 1024L;
+        assertThat(
+            "expected <= 8 KiB requested per probe for short CSV rows, got " + requestedBytes.get() + " bytes across " + probes + " probes",
+            requestedBytes.get(),
+            Matchers.lessThanOrEqualTo(maxExpectedBytes)
+        );
+    }
+
+    /**
+     * Proves geometric window growth in {@link RecordBoundaryProbe#advancingBoundaries} still finds
+     * boundaries past records wider than the initial 8 KiB probe window.
+     */
+    public void testAdvancingBoundariesGrowsWindowForWideRecord() throws IOException {
+        StringBuilder csv = new StringBuilder("id,pad\n");
+        String widePad = "x".repeat(40 * 1024);
+        long row = 0L;
+        while (csv.length() < 5 * 1024 * 1024) {
+            csv.append(row++).append(',').append(widePad).append('\n');
+        }
+        byte[] payload = csv.toString().getBytes(StandardCharsets.UTF_8);
+        DrainSimulatingStorageObject.Tracking tracking = new DrainSimulatingStorageObject.Tracking();
+        StorageObject object = DrainSimulatingStorageObject.create(payload, tracking);
+        BlockFactory bf = blockFactory();
+        SegmentableFormatReader csvReader = (SegmentableFormatReader) new CsvFormatReader(bf).withConfig(Map.of("mode", "plain"));
+        List<Long> boundaries = RecordBoundaryProbe.advancingBoundaries(
+            csvReader.recordSplitter(SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES),
+            object,
+            payload.length,
+            1024L * 1024L,
+            csvReader.minimumSegmentSize(),
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            RecordBoundaryProbe.READ_CANCELLED_MESSAGE
+        );
+        assertThat(boundaries.size(), Matchers.greaterThanOrEqualTo(3));
+        for (int i = 1; i < boundaries.size(); i++) {
+            assertEquals("boundary must immediately follow newline", '\n', payload[boundaries.get(i).intValue() - 1]);
+        }
+    }
+
+    /**
+     * Proves a CRLF split across the initial 8 KiB window edge retries with a doubled window and cuts after LF
+     * rather than splitting between CR and LF.
+     */
+    public void testAdvancingBoundariesCrlfSplitAtInitialWindowEdge() throws IOException {
+        long stride = 1024L * 1024L;
+        int fileLength = 2 * 1024 * 1024 + 512 * 1024;
+        byte[] payload = new byte[fileLength];
+        Arrays.fill(payload, (byte) 'a');
+        int crIndex = (int) (stride + RecordBoundaryProbe.INITIAL_ADVANCING_PROBE_WINDOW - 1);
+        payload[crIndex] = '\r';
+        payload[crIndex + 1] = '\n';
+        List<Long> getLengths = new ArrayList<>();
+        StorageObject object = new InMemoryStorageObject(payload) {
+            @Override
+            public InputStream newStream(long position, long length) {
+                getLengths.add(length);
+                return super.newStream(position, length);
+            }
+        };
+        BlockFactory bf = blockFactory();
+        SegmentableFormatReader csvReader = (SegmentableFormatReader) new CsvFormatReader(bf).withConfig(Map.of("mode", "plain"));
+        List<Long> boundaries = RecordBoundaryProbe.advancingBoundaries(
+            csvReader.recordSplitter(SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES),
+            object,
+            payload.length,
+            stride,
+            csvReader.minimumSegmentSize(),
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            RecordBoundaryProbe.READ_CANCELLED_MESSAGE
+        );
+        assertEquals(List.of(0L, crIndex + 2L), boundaries);
+        assertEquals(
+            List.of(RecordBoundaryProbe.INITIAL_ADVANCING_PROBE_WINDOW, RecordBoundaryProbe.INITIAL_ADVANCING_PROBE_WINDOW * 2L),
+            getLengths
+        );
+    }
+
+    /**
+     * Proves geometric window growth issues the expected number of GETs for a record spanning past 32 KiB.
+     */
+    public void testAdvancingBoundariesLongRecordGetCount() throws IOException {
+        long stride = 1024L * 1024L;
+        int fileLength = 2 * 1024 * 1024 + 512 * 1024;
+        byte[] payload = new byte[fileLength];
+        Arrays.fill(payload, (byte) 'x');
+        int lfIndex = (int) stride + 40 * 1024;
+        payload[lfIndex] = '\n';
+        List<Long> getLengths = new ArrayList<>();
+        StorageObject object = new InMemoryStorageObject(payload) {
+            @Override
+            public InputStream newStream(long position, long length) {
+                getLengths.add(length);
+                return super.newStream(position, length);
+            }
+        };
+        BlockFactory bf = blockFactory();
+        SegmentableFormatReader csvReader = (SegmentableFormatReader) new CsvFormatReader(bf).withConfig(Map.of("mode", "plain"));
+        List<Long> boundaries = RecordBoundaryProbe.advancingBoundaries(
+            csvReader.recordSplitter(SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES),
+            object,
+            payload.length,
+            stride,
+            csvReader.minimumSegmentSize(),
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            RecordBoundaryProbe.READ_CANCELLED_MESSAGE
+        );
+        assertEquals(List.of(0L, lfIndex + 1L), boundaries);
+        long init = RecordBoundaryProbe.INITIAL_ADVANCING_PROBE_WINDOW;
+        assertEquals(List.of(init, init * 2L, init * 4L, init * 8L), getLengths);
     }
 
     /**

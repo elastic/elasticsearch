@@ -275,14 +275,15 @@ public class StorageObjectAbortChainTests extends ESTestCase {
     /**
      * Regression guard for {@link ParallelParsingCoordinator#computeSegments}: in-file parallel parsing probes
      * record boundaries through the same decorator chain used for uncompressed object-store reads. This fixture's
-     * rows are short, so a probe leaves nearly all of its window untransferred, which is more than
-     * {@link RecordBoundaryProbe#MAX_DRAIN_BYTES}: every probe aborts rather than draining, and the abort must
-     * reach the raw object through the chain.
+     * rows are wider than {@code MAX_DRAIN_BYTES} (128 KiB), so geometric probe growth widens past the drain
+     * threshold and leaves more than {@link RecordBoundaryProbe#MAX_DRAIN_BYTES} untransferred: the final probe
+     * aborts rather than draining, and the abort must reach the raw object through the chain.
      */
     public void testComputeSegmentsAbortPropagatesThroughDecoratorChainWithoutDrain() throws IOException {
         StringBuilder csv = new StringBuilder("id,name\n");
-        for (int i = 0; i < 200_000; i++) {
-            csv.append(i).append(",value_").append(i).append('\n');
+        String wideValue = "v".repeat(280 * 1024);
+        for (int i = 0; i < 20; i++) {
+            csv.append(i).append(',').append(wideValue).append('\n');
         }
         byte[] payload = csv.toString().getBytes(StandardCharsets.UTF_8);
         long fileLength = payload.length;
@@ -307,7 +308,8 @@ public class StorageObjectAbortChainTests extends ESTestCase {
             Matchers.greaterThan(RecordBoundaryProbe.MAX_DRAIN_BYTES)
         );
         assertThat("expected multiple parse segments", segments.size(), Matchers.greaterThan(1));
-        assertTrue("each probe must abort the raw stream", tracking.abortCalls.get() >= segments.size() - 1);
+        // Smaller geometric probe windows (8K..128K) drain cleanly; larger windows (>128K) must abort through the chain.
+        assertTrue("expected abort propagation through the decorator chain on wide-row probes", tracking.abortCalls.get() >= 1);
         assertThat(
             "segment probes must not drain range streams; consumed "
                 + tracking.bytesConsumed.get()

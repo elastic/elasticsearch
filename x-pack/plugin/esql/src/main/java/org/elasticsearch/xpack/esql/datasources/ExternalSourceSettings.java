@@ -895,8 +895,11 @@ public final class ExternalSourceSettings {
      * affinity-bucketed coalescing. Defaults to {@code true} when the ES|QL disk cache is
      * configured ({@link ExternalSourceCacheSettings#DISK_CACHE_ENABLED} is {@code true} and
      * {@link ExternalSourceCacheSettings#DISK_CACHE_MAX_SIZE} is positive), and {@code false}
-     * otherwise. Coordinators derive this default from settings even when they host no local
-     * cache themselves. Dynamic so clusters can explicitly override or A/B toggle without restart.
+     * otherwise. The default is derived from the coordinator's own node settings (even when the
+     * coordinator hosts no local cache itself), so a coordinator without the disk cache configured
+     * keeps affinity off even if data nodes have it enabled. Heterogeneous clusters should set
+     * {@code esql.external.distribution.affinity.enabled} explicitly cluster-wide. Dynamic so
+     * clusters can explicitly override or A/B toggle without restart.
      */
     public static final Setting<Boolean> DISTRIBUTION_AFFINITY_ENABLED = Setting.boolSetting(
         "esql.external.distribution.affinity.enabled",

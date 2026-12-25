@@ -2469,6 +2469,149 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
+     * Proves {@code recordError()} signals {@code stateChanged} before calling
+     * {@code abortLiveStreams()}, so a slow or draining sibling {@code InputStream.close()} cannot
+     * stall a parked {@code AsReadyParallelIterator.hasNext()} for its fallback timeout.
+     */
+    public void testAsReadyConsumerWakesBeforeBlockingSiblingAbort() throws Exception {
+        byte[] content = repeatedLines(200);
+        CountDownLatch siblingStreamOpened = new CountDownLatch(1);
+        CountDownLatch siblingCloseEntered = new CountDownLatch(1);
+        CountDownLatch releaseSiblingClose = new CountDownLatch(1);
+        CountDownLatch releaseFailure = new CountDownLatch(1);
+        CountDownLatch releaseSiblingWorker = new CountDownLatch(1);
+        AtomicBoolean blockCloses = new AtomicBoolean(false);
+        StorageObject obj = new InMemoryStorageObject(content) {
+            @Override
+            public InputStream newStream(long position, long rangeLength) {
+                InputStream delegate = super.newStream(position, rangeLength);
+                return new InputStream() {
+                    @Override
+                    public int read() throws IOException {
+                        return delegate.read();
+                    }
+
+                    @Override
+                    public int read(byte[] b, int off, int len) throws IOException {
+                        return delegate.read(b, off, len);
+                    }
+
+                    @Override
+                    public void close() throws IOException {
+                        if (blockCloses.get()) {
+                            siblingCloseEntered.countDown();
+                            try {
+                                releaseSiblingClose.await(30, TimeUnit.SECONDS);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                        delegate.close();
+                    }
+                };
+            }
+        };
+
+        int segmentCount = ParallelParsingCoordinator.computeSegments(new LineFormatReader(blockFactory()), obj, content.length, 4, 1)
+            .size();
+        assertThat("test needs a genuinely multi-segment file", segmentCount, Matchers.greaterThan(1));
+
+        long fallbackTimeoutMs = 30_000L;
+        long wakeBoundMs = 10_000L;
+        AtomicBoolean siblingOpened = new AtomicBoolean(false);
+        LineFormatReader reader = new LineFormatReader(blockFactory()) {
+            @Override
+            public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) throws IOException {
+                if (context.firstSplit()) {
+                    try {
+                        if (releaseFailure.await(30, TimeUnit.SECONDS) == false) {
+                            throw new IOException("failure gate was never released");
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("interrupted waiting for failure gate", e);
+                    }
+                    throw new IOException("boom-sibling-wake");
+                }
+                if (siblingOpened.compareAndSet(false, true)) {
+                    blockCloses.set(true);
+                    try (InputStream sibling = object.newStream()) {
+                        siblingStreamOpened.countDown();
+                        try {
+                            releaseSiblingWorker.await(30, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+                return new CloseableIterator<>() {
+                    @Override
+                    public boolean hasNext() {
+                        return false;
+                    }
+
+                    @Override
+                    public Page next() {
+                        throw new IllegalStateException("unexpected next()");
+                    }
+
+                    @Override
+                    public void close() {}
+                };
+            }
+        };
+
+        ExecutorService exec = Executors.newFixedThreadPool(segmentCount);
+        Thread consumer = null;
+        CloseableIterator<Page> iter = null;
+        try {
+            iter = ParallelParsingCoordinator.parallelReadWithFallbackTimeoutsForTesting(
+                reader,
+                obj,
+                List.of("line"),
+                50,
+                segmentCount,
+                exec,
+                fallbackTimeoutMs,
+                fallbackTimeoutMs
+            );
+            assertTrue("sibling stream should open and register", siblingStreamOpened.await(10, TimeUnit.SECONDS));
+
+            CloseableIterator<Page> finalIter = iter;
+            AtomicReference<Throwable> consumerError = new AtomicReference<>();
+            CountDownLatch consumerDone = new CountDownLatch(1);
+            consumer = new Thread(() -> {
+                try {
+                    finalIter.hasNext();
+                } catch (Throwable t) {
+                    consumerError.set(t);
+                } finally {
+                    consumerDone.countDown();
+                }
+            }, "as-ready-sibling-abort-consumer");
+            consumer.start();
+            awaitParkedState(consumer);
+
+            releaseFailure.countDown();
+            assertTrue("abortLiveStreams should block inside sibling close", siblingCloseEntered.await(10, TimeUnit.SECONDS));
+            assertTrue("consumer must wake before blocking sibling close finishes", consumerDone.await(wakeBoundMs, TimeUnit.MILLISECONDS));
+            Throwable err = consumerError.get();
+            assertNotNull("consumer must surface worker failure", err);
+            assertThat(err.toString() + " / " + err.getCause(), Matchers.containsString("boom-sibling-wake"));
+        } finally {
+            releaseFailure.countDown();
+            releaseSiblingClose.countDown();
+            releaseSiblingWorker.countDown();
+            if (iter != null) {
+                iter.close();
+            }
+            joinThread(consumer);
+            exec.shutdown();
+            assertTrue("executor did not terminate", exec.awaitTermination(60, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
      * Proves a consumer parked in {@code AsReadyParallelIterator.takeNextPage()} wakes cleanly on
      * {@code close()} while workers are still blocked (so EOF cannot satisfy the wake), comfortably
      * before a 30s fallback timeout.

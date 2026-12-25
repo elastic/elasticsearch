@@ -1588,7 +1588,6 @@ public final class ParallelParsingCoordinator {
 
         private void recordError(Throwable e) {
             if (firstError.compareAndSet(null, e)) {
-                abortLiveStreams();
                 stateLock.lock();
                 try {
                     stateChanged.signalAll();
@@ -1596,6 +1595,7 @@ public final class ParallelParsingCoordinator {
                     stateLock.unlock();
                 }
                 signalReady();
+                abortLiveStreams();
             }
         }
 

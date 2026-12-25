@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.plan.logical;
 
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
@@ -17,6 +18,7 @@ import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -35,15 +37,15 @@ public final class Fetch extends UnaryPlan implements ExecutesOn.Coordinator {
     private final Attribute doc;
     private final List<Attribute> fetchedAttributes;
     private final String indexPattern;
-    private final List<String> originalIndices;
+    private final Map<String, List<String>> originalIndices;
     private volatile List<Attribute> lazyOutput;
 
     /**
      * @param doc               the {@code _doc} column of {@code child}
      * @param fetchedAttributes the columns the fetch appends to each row
      * @param indexPattern      the index pattern of the relation the documents come from
-     * @param originalIndices   the index expressions the user wrote for the local cluster, so a fetch is authorized like
-     *                          the query that selected the documents
+     * @param originalIndices   the index expressions the user wrote for each cluster the documents come from, by its alias
+     *                          and without it, so a fetch is authorized like the query that selected the documents
      */
     public Fetch(
         Source source,
@@ -51,7 +53,7 @@ public final class Fetch extends UnaryPlan implements ExecutesOn.Coordinator {
         Attribute doc,
         List<Attribute> fetchedAttributes,
         String indexPattern,
-        List<String> originalIndices
+        Map<String, List<String>> originalIndices
     ) {
         super(source, child);
         this.doc = doc;
@@ -82,8 +84,13 @@ public final class Fetch extends UnaryPlan implements ExecutesOn.Coordinator {
         return indexPattern;
     }
 
-    public List<String> originalIndices() {
+    public Map<String, List<String>> originalIndices() {
         return originalIndices;
+    }
+
+    /** Whether some of the documents may come from a remote cluster. */
+    public boolean readsARemoteCluster() {
+        return originalIndices.keySet().stream().anyMatch(cluster -> cluster.equals(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY) == false);
     }
 
     @Override

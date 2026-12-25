@@ -37,7 +37,7 @@ public class FetchOperatorFactoryTests extends ESTestCase {
             doc,
             fetched,
             "idx",
-            List.of("idx"),
+            Map.of("", List.of("idx")),
             null
         );
 

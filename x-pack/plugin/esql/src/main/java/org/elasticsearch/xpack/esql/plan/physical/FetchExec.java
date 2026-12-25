@@ -17,6 +17,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -31,7 +32,7 @@ public final class FetchExec extends UnaryExec implements EstimatesRowSize {
     private final Attribute doc;
     private final List<Attribute> fetchedAttributes;
     private final String indexPattern;
-    private final List<String> originalIndices;
+    private final Map<String, List<String>> originalIndices;
     private final Integer estimatedRowSize;
     private volatile List<Attribute> lazyOutput;
 
@@ -39,8 +40,9 @@ public final class FetchExec extends UnaryExec implements EstimatesRowSize {
      * @param doc               the {@code _doc} column of {@code child}
      * @param fetchedAttributes the columns the fetch appends to each row
      * @param indexPattern      the index pattern of the relation the documents come from
-     * @param originalIndices   the index expressions the user wrote for the local cluster. A fetch request carries
-     *                          them so it is authorized like the query that selected the documents.
+     * @param originalIndices   the index expressions the user wrote for each cluster the documents come from, by its alias
+     *                          and without it. A fetch request carries the ones of the cluster of its node, so it is
+     *                          authorized like the query that selected the documents.
      */
     public FetchExec(
         Source source,
@@ -48,7 +50,7 @@ public final class FetchExec extends UnaryExec implements EstimatesRowSize {
         Attribute doc,
         List<Attribute> fetchedAttributes,
         String indexPattern,
-        List<String> originalIndices,
+        Map<String, List<String>> originalIndices,
         Integer estimatedRowSize
     ) {
         super(source, child);
@@ -81,7 +83,7 @@ public final class FetchExec extends UnaryExec implements EstimatesRowSize {
         return indexPattern;
     }
 
-    public List<String> originalIndices() {
+    public Map<String, List<String>> originalIndices() {
         return originalIndices;
     }
 

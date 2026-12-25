@@ -19,9 +19,11 @@ import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
@@ -65,6 +67,7 @@ import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.transport.TransportActionProxy;
 import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
@@ -185,19 +188,26 @@ public final class FetchService {
     }
 
     /**
-     * Sends a fetch request to {@code target}, a node of this cluster, as a child of the task of the query. The response is
-     * read on the search pool, and its pages charge the query. A request to this node is handed over without
-     * serialization, through the same handler and the same authorization.
+     * Sends a fetch request to {@code target}, the node that {@code node} names, as a child of the task of the query. The
+     * response is read on the search pool, and its pages charge the query. A request to this node is handed over without
+     * serialization, through the same handler and the same authorization. A node of a remote cluster that this node isn't
+     * connected to gets the request through a gateway node of its cluster.
      */
-    public void sendFetch(DiscoveryNode target, FetchRequest request, Task parentTask, ActionListener<FetchResponse> listener) {
+    public void sendFetch(
+        FetchNode node,
+        DiscoveryNode target,
+        FetchRequest request,
+        Task parentTask,
+        ActionListener<FetchResponse> listener
+    ) {
         // a part of the query its task already coordinates
         TaskId queryId = new TaskId(clusterService.localNode().getId(), parentTask.getId());
         QueryScheduler.QueryPart part = searchService.queryPart(queryId, parentTask);
-        sendFetch(transportService, blockFactory, bigArrays, part, target, request, parentTask, listener);
+        sendFetch(transportService, blockFactory, bigArrays, part, node, target, request, parentTask, listener);
     }
 
     /**
-     * {@link #sendFetch(DiscoveryNode, FetchRequest, Task, ActionListener)} without the rest of the service, so the tests of
+     * {@link #sendFetch(FetchNode, DiscoveryNode, FetchRequest, Task, ActionListener)} without the rest of the service, so the tests of
      * the fetch operator send their requests the same way.
      *
      * @param blockFactory the root block factory of the node
@@ -209,6 +219,7 @@ public final class FetchService {
         BlockFactory blockFactory,
         BigArrays bigArrays,
         QueryScheduler.QueryPart part,
+        FetchNode node,
         DiscoveryNode target,
         FetchRequest request,
         Task parentTask,
@@ -217,7 +228,7 @@ public final class FetchService {
         ActionListener.run(ActionListener.releaseAfter(listener, part), l -> {
             BlockFactory queryBlockFactory = blockFactory.newQueryFactory(part.breaker(), part.bigArrays(bigArrays));
             transportService.sendChildRequest(
-                target,
+                FetchNodeDirectory.connection(transportService, node, target),
                 FETCH_ACTION_NAME,
                 request,
                 parentTask,
@@ -240,26 +251,33 @@ public final class FetchService {
 
     /**
      * The fetch operators of the query that {@code scope} describes, on its coordinator. Each sends its requests through
-     * this service to the nodes of the local cluster, with the index expressions of its {@link FetchExec} and the indices
+     * this service to the nodes that hold the documents, with the index expressions of its {@link FetchExec} and the indices
      * options of the query's data node requests.
      */
     public FetchOperatorProvider operatorProvider(QueryFetchScope scope) {
+        FetchNodeDirectory nodes = FetchNodeDirectory.create(
+            transportService,
+            clusterService.threadPool().getThreadContext(),
+            () -> clusterService.state().nodes()
+        );
         return new FetchOperatorProvider() {
             @Override
             public Operator.OperatorFactory fetchOperator(FetchExec exec, int docChannel) {
-                OriginalIndices indices = new OriginalIndices(
-                    exec.originalIndices().toArray(String[]::new),
-                    SearchRequest.DEFAULT_INDICES_OPTIONS
+                Map<String, OriginalIndices> indicesByCluster = Maps.transformValues(
+                    exec.originalIndices(),
+                    indices -> new OriginalIndices(indices.toArray(String[]::new), SearchRequest.DEFAULT_INDICES_OPTIONS)
                 );
+                // the operators are built before the data nodes start, so the nodes are known once the fetch needs them
+                indicesByCluster.keySet().forEach(nodes::prepare);
                 return FetchOperator.Factory.forExec(
                     exec,
                     docChannel,
                     new QueryFetchClient(
                         FetchService.this::sendFetch,
                         clusterService.threadPool().getThreadContext(),
-                        () -> clusterService.state().nodes(),
+                        nodes,
                         scope,
-                        indices
+                        indicesByCluster
                     )
                 );
             }
@@ -273,9 +291,10 @@ public final class FetchService {
 
     /**
      * Serves fetch requests on the search pool, where reader contexts open their searchers and document level security
-     * can run queries.
+     * can run queries. A node also forwards requests to the other nodes of its cluster, for the coordinator of another
+     * cluster that isn't connected to them.
      */
-    public void registerHandlers() {
+    public void registerHandlers(NamedWriteableRegistry namedWriteableRegistry) {
         transportService.registerRequestHandler(
             FETCH_ACTION_NAME,
             transportService.getThreadPool().executor(ThreadPool.Names.SEARCH),
@@ -287,6 +306,14 @@ public final class FetchService {
                 channel.getVersion().supports(SEARCH_PEAK_MEMORY),
                 new ChannelActionListener<>(channel, blockFactory.breaker())
             )
+        );
+        // the gateway reads a response only when the versions of its two connections differ, outside any query of its own
+        TransportActionProxy.registerProxyAction(
+            transportService,
+            FETCH_ACTION_NAME,
+            true,
+            in -> readResponse(in, blockFactory, transportService.getThreadPool().getThreadContext()),
+            namedWriteableRegistry
         );
     }
 
@@ -340,8 +367,8 @@ public final class FetchService {
             this.task = task;
             this.peakMemoryHeader = peakMemoryHeader;
             this.listener = listener;
-            this.contexts = new ArrayList<>(request.shards().size());
-            this.indexShards = new ArrayList<>(request.shards().size());
+            this.contexts = new ArrayList<>(request.shardDocs().size());
+            this.indexShards = new ArrayList<>(request.shardDocs().size());
             this.part = searchService.queryPart(task);
             this.queryBlockFactory = blockFactory.newQueryFactory(part.breaker(), part.bigArrays(bigArrays));
         }
@@ -357,9 +384,9 @@ public final class FetchService {
                 task.ensureNotCancelled();
                 ensureTheIndicesHoldEveryShard();
                 Set<String> unmappedFieldNames = unmappedFieldNames(request.attributes());
-                List<FetchDocsSourceOperator.ShardDocs> docs = new ArrayList<>(request.shards().size());
-                for (int position = 0; position < request.shards().size(); position++) {
-                    FetchRequest.ShardDocs shard = request.shards().get(position);
+                List<FetchDocsSourceOperator.ShardDocs> docs = new ArrayList<>(request.shardDocs().size());
+                for (int position = 0; position < request.shardDocs().size(); position++) {
+                    FetchRequest.ShardDocs shard = request.shardDocs().get(position);
                     contexts.add(openShard(position, shard, unmappedFieldNames));
                     docs.add(new FetchDocsSourceOperator.ShardDocs(position, shard.segments(), shard.docs()));
                 }
@@ -426,7 +453,7 @@ public final class FetchService {
                 request
             );
             Set<String> indices = new HashSet<>(Arrays.asList(resolved));
-            for (FetchRequest.ShardDocs shard : request.shards()) {
+            for (FetchRequest.ShardDocs shard : request.shardDocs()) {
                 if (indices.contains(shard.shardId().getIndexName()) == false) {
                     throw new IllegalArgumentException(
                         "shard "
@@ -693,7 +720,7 @@ public final class FetchService {
                 "fetch [{}] loaded [{}] rows from [{}] shards on [{}] drivers in [{}]",
                 request.sessionId(),
                 response.rows(),
-                request.shards().size(),
+                request.shardDocs().size(),
                 drivers.size(),
                 TimeValue.timeValueNanos(response.tookNanos())
             );
@@ -769,7 +796,7 @@ public final class FetchService {
                 @Override
                 protected void doRun() {
                     for (int position = 0; position < contexts.size(); position++) {
-                        FetchRequest.ShardDocs shard = request.shards().get(position);
+                        FetchRequest.ShardDocs shard = request.shardDocs().get(position);
                         if (shard.freeAfterFetch()) {
                             // the request's reference keeps the reader open until it drops it below
                             boolean found = searchService.freeReaderContext(shard.contextId());

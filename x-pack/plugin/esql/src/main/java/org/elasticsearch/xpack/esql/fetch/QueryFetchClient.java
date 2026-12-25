@@ -9,29 +9,27 @@ package org.elasticsearch.xpack.esql.fetch;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.OriginalIndices;
-import org.elasticsearch.client.internal.transport.NoNodeAvailableException;
 import org.elasticsearch.cluster.node.DiscoveryNode;
-import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.tasks.Task;
-import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.plugin.FailedComputeUsageHeader;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
-import java.util.function.Supplier;
 
 /**
  * Sends the fetch requests of one {@link org.elasticsearch.xpack.esql.plan.physical.FetchExec} from the coordinator of its
- * query to the nodes of its cluster, and tells the execution which reader contexts can go, see {@link QueryFetchContexts}.
+ * query to the nodes that hold the documents, and tells the execution which reader contexts can go, see
+ * {@link QueryFetchContexts}.
  * <p>
- * Each request is a child of the query's task, so cancelling the query cancels it. It carries the index expressions of the
- * query with the indices options of its data node requests. Security resolves them to what the user may read now, and the
- * node refuses a shard outside that, so the fetch reads no more than the query could.
+ * Each request is a child of the query's task, so cancelling the query cancels it. It carries the index expressions the
+ * query has for the cluster of its node, with the indices options of its data node requests. Security resolves them to what
+ * the user may read now, and the node refuses a shard outside that, so the fetch reads no more than the query could.
  * The drivers that load the documents count as drivers of the query: their counters and profiles go to the query's compute
  * listener, once per request, whether it succeeds or not. Otherwise the query would wait for them forever.
  */
@@ -41,27 +39,40 @@ public final class QueryFetchClient {
      */
     @FunctionalInterface
     interface Sender {
-        void send(DiscoveryNode target, FetchRequest request, Task parentTask, ActionListener<FetchResponse> listener);
+        /**
+         * @param node   the node to reach, whose cluster decides how
+         * @param target the node that {@code node} names
+         */
+        void send(FetchNode node, DiscoveryNode target, FetchRequest request, Task parentTask, ActionListener<FetchResponse> listener);
     }
+
+    /**
+     * What a node answered.
+     *
+     * @param nodeName     the name of the node, for the profile
+     * @param requestNanos from sending the request to receiving its response, without finding the node
+     */
+    record Fetched(String nodeName, long requestNanos, FetchResponse response) {}
 
     private final Sender sender;
     private final ThreadContext threadContext;
-    private final Supplier<DiscoveryNodes> nodes;
+    private final FetchNodeDirectory nodes;
     private final QueryFetchScope scope;
-    private final OriginalIndices indices;
+    private final Map<String, OriginalIndices> indicesByCluster;
 
     /**
-     * @param nodes   the nodes of the local cluster, as of now
-     * @param indices the index expressions the user wrote for the local cluster, with the indices options of the query
+     * @param nodes            finds the nodes of the query
+     * @param indicesByCluster the index expressions the user wrote for each cluster, without the alias of the cluster and with
+     *                         the indices options of the query
      */
     QueryFetchClient(
         Sender sender,
         ThreadContext threadContext,
-        Supplier<DiscoveryNodes> nodes,
+        FetchNodeDirectory nodes,
         QueryFetchScope scope,
-        OriginalIndices indices
+        Map<String, OriginalIndices> indicesByCluster
     ) {
-        if (indices.indices().length == 0) {
+        if (indicesByCluster.isEmpty() || indicesByCluster.values().stream().anyMatch(indices -> indices.indices().length == 0)) {
             // security would read no expression as every index the user may read
             throw new IllegalArgumentException("a fetch needs the index expressions of its relation");
         }
@@ -69,7 +80,7 @@ public final class QueryFetchClient {
         this.threadContext = threadContext;
         this.nodes = nodes;
         this.scope = scope;
-        this.indices = indices;
+        this.indicesByCluster = Map.copyOf(indicesByCluster);
     }
 
     /**
@@ -80,52 +91,34 @@ public final class QueryFetchClient {
     }
 
     /**
-     * Finds the node in the cluster state. Fails with {@link NoNodeAvailableException} once the node left the cluster, and
-     * refuses a node of a remote cluster, which the fetch phase doesn't reach.
+     * Loads {@code attributes} for the documents of {@code shards} from {@code node}. Fails when the node left its cluster,
+     * and when the query reads no index of that cluster. The listener runs on another thread, and must take the pages of the
+     * response before it returns. The drivers of the request completed by then, so they all count once the fetch operator
+     * heard from every request.
      */
-    DiscoveryNode node(FetchNode node) {
-        if (node.isLocal() == false) {
-            throw new IllegalArgumentException(
-                "the fetch phase reads the local cluster only, not node [" + node.nodeId() + "] of [" + node.clusterAlias() + "]"
+    void fetch(FetchNode node, List<FetchRequest.ShardDocs> shards, List<Attribute> attributes, ActionListener<Fetched> listener) {
+        OriginalIndices indices = indicesByCluster.get(node.clusterAlias());
+        if (indices == null) {
+            listener.onFailure(
+                new IllegalStateException(
+                    "the query reads no index of the cluster [" + node.clusterAlias() + "] of [" + node.nodeId() + "]"
+                )
             );
+            return;
         }
-        DiscoveryNode found = nodes.get().get(node.nodeId());
-        if (found == null) {
-            throw new NoNodeAvailableException("node [" + node.nodeId() + "] left the cluster");
-        }
-        return found;
-    }
-
-    /**
-     * Loads {@code attributes} for the documents of {@code shards} from {@code node}, a node of the local cluster. The
-     * listener runs on another thread, and must take the pages of the response before it returns. The drivers of the
-     * request completed by then, so they all count once the fetch operator heard from every request.
-     */
-    void fetch(
-        DiscoveryNode node,
-        List<FetchRequest.ShardDocs> shards,
-        List<Attribute> attributes,
-        ActionListener<FetchResponse> listener
-    ) {
-        FetchRequest request = new FetchRequest(
-            scope.sessionId(),
-            RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY,
-            indices,
-            shards,
-            scope.configuration(),
-            attributes
-        );
+        FetchRequest request = new FetchRequest(scope.sessionId(), node.clusterAlias(), indices, shards, scope.configuration(), attributes);
+        // before finding the node, which may take a round trip: a query that is cancelled meanwhile must still wait for these
         ActionListener<DriverCompletionInfo> drivers = scope.completionInfo().get();
-        ActionListener<FetchResponse> countingDrivers = ActionListener.notifyOnce(new ActionListener<>() {
+        ActionListener<Fetched> countingDrivers = ActionListener.notifyOnce(new ActionListener<>() {
             @Override
-            public void onResponse(FetchResponse response) {
+            public void onResponse(Fetched fetched) {
                 try {
                     // the response carries the peak memory too, the node sends the header in case the response fails to send
                     FailedComputeUsageHeader.take(threadContext);
-                    drivers.onResponse(response.completionInfo());
+                    drivers.onResponse(fetched.response().completionInfo());
                 } finally {
                     scope.fetchContexts().freedByTheirNode(freedByTheNode(shards));
-                    listener.onResponse(response);
+                    listener.onResponse(fetched);
                 }
             }
 
@@ -139,11 +132,15 @@ public final class QueryFetchClient {
                 }
             }
         });
-        try {
-            sender.send(node, request, scope.rootTask(), countingDrivers);
-        } catch (Exception e) {
-            countingDrivers.onFailure(e);
-        }
+        nodes.find(node, countingDrivers.delegateFailureAndWrap((l, target) -> {
+            long sentNanos = System.nanoTime();
+            // not a map, which expects a listener that never throws. This one may, and then ignores its second completion.
+            ActionListener<FetchResponse> answered = ActionListener.wrap(
+                response -> l.onResponse(new Fetched(target.getName(), System.nanoTime() - sentNanos, response)),
+                l::onFailure
+            );
+            sender.send(node, target, request, scope.rootTask(), answered);
+        }));
     }
 
     /**

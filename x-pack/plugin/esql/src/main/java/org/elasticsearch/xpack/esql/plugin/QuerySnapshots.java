@@ -46,6 +46,7 @@ import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.esql.index.GrantedNames;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.postoptimizer.SplitTimeSeriesByTsid;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Fetch;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MayNeedSnapshot;
@@ -127,10 +128,18 @@ public final class QuerySnapshots {
      * Whether {@code plan} reads its indices through a snapshot: it {@link #available can}, and it reads them more than
      * once. A join that runs its sub plan first reads them in two executions. Each branch of a {@code FORK} is an execution of
      * its own too, and a fetch after the merge reads again the documents that the branches found.
+     * <p>
+     * A fetch from a remote cluster takes a snapshot too, also for a query with one execution. The snapshot holds the
+     * readers of every cluster until the query ends. Without it each remote cluster would have to keep readers for the
+     * querying cluster, and to free the ones no row it sends reads.
      */
     public static boolean needed(LogicalPlan plan, TransportVersion minimumVersion) {
         return available(plan, minimumVersion)
-            && plan.anyMatch(p -> p instanceof SubPlanJoin join && join.needsSubPlan() || readsItsIndicesInEveryBranch(p));
+            && plan.anyMatch(
+                p -> p instanceof SubPlanJoin join && join.needsSubPlan()
+                    || readsItsIndicesInEveryBranch(p)
+                    || p instanceof Fetch fetch && fetch.readsARemoteCluster()
+            );
     }
 
     /**

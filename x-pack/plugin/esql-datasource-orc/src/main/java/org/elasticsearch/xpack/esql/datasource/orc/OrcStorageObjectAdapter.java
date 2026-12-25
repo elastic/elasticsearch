@@ -16,17 +16,28 @@ import org.apache.hadoop.fs.PositionedReadable;
 import org.apache.hadoop.fs.Seekable;
 import org.apache.hadoop.fs.permission.FsPermission;
 import org.apache.hadoop.util.Progressable;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.QlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
+import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
+import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.io.UncheckedIOException;
 import java.net.URI;
+import java.nio.ByteBuffer;
+import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 
 /**
@@ -43,6 +54,7 @@ public class OrcStorageObjectAdapter extends FileSystem {
     private final Path path;
     private final FooterByteCache.Key cacheKey;
     private final FooterByteCache footerBytes;
+    private final CircuitBreaker breaker;
 
     /**
      * Creates an adapter for the given StorageObject.
@@ -51,14 +63,19 @@ public class OrcStorageObjectAdapter extends FileSystem {
      * @param footerBytes the footer byte cache to consult and seed on tail reads. The owning
      *                    format reader passes its own instance so all adapters it creates share
      *                    one cache
+     * @param breaker circuit breaker charged for transient buffers allocated by async reads
      */
     @SuppressWarnings("this-escape")
-    public OrcStorageObjectAdapter(StorageObject storageObject, FooterByteCache footerBytes) {
+    public OrcStorageObjectAdapter(StorageObject storageObject, FooterByteCache footerBytes, CircuitBreaker breaker) {
         if (storageObject == null) {
             throw new QlIllegalArgumentException("storageObject cannot be null");
         }
+        if (breaker == null) {
+            throw new QlIllegalArgumentException("breaker cannot be null");
+        }
         this.storageObject = storageObject;
         this.footerBytes = footerBytes;
+        this.breaker = breaker;
         this.path = new Path(storageObject.path().toString());
         try {
             this.cacheKey = FooterByteCache.Key.keyFor(storageObject);
@@ -84,7 +101,7 @@ public class OrcStorageObjectAdapter extends FileSystem {
 
     @Override
     public FSDataInputStream open(Path f, int bufferSize) throws IOException {
-        return new FSDataInputStream(new StorageObjectInputStream(storageObject, footerBytes));
+        return new FSDataInputStream(new StorageObjectInputStream(storageObject, footerBytes, breaker));
     }
 
     @Override
@@ -157,19 +174,21 @@ public class OrcStorageObjectAdapter extends FileSystem {
         private final StorageObject storageObject;
         private final FooterByteCache.Key cacheKey;
         private final FooterByteCache tailCache;
+        private final DirectBufferFactory bufferFactory;
         private InputStream currentStream;
         private long position;
         private long streamStartPosition;
         private final long length;
 
-        StorageObjectInputStream(StorageObject storageObject, FooterByteCache tailCache) throws IOException {
+        StorageObjectInputStream(StorageObject storageObject, FooterByteCache tailCache, CircuitBreaker breaker) throws IOException {
             this.storageObject = storageObject;
             this.tailCache = tailCache;
+            this.bufferFactory = DirectBufferFactory.forBreaker(breaker);
             this.length = storageObject.length();
             this.cacheKey = StorageRetryCancellation.isSpeculativeRead() ? null : FooterByteCache.Key.keyFor(storageObject);
             this.position = 0;
             this.streamStartPosition = 0;
-            this.currentStream = storageObject.newStream();
+            this.currentStream = null;
         }
 
         // --- Seekable ---
@@ -181,6 +200,11 @@ public class OrcStorageObjectAdapter extends FileSystem {
             }
             if (pos > length) {
                 throw new IOException("Cannot seek beyond end of file: " + pos + " > " + length);
+            }
+
+            if (currentStream == null) {
+                position = pos;
+                return;
             }
 
             if (pos >= streamStartPosition && pos >= position) {
@@ -213,21 +237,32 @@ public class OrcStorageObjectAdapter extends FileSystem {
 
         @Override
         public int read(long pos, byte[] buffer, int offset, int len) throws IOException {
+            Objects.checkFromIndexSize(offset, len, buffer.length);
+            if (pos < 0) {
+                throw new IOException("Cannot read at negative position: " + pos);
+            }
+            if (len == 0) {
+                return 0;
+            }
+            if (pos >= length) {
+                return -1;
+            }
             int fromCache = readFromTailCache(pos, buffer, offset, len);
             if (fromCache >= 0) {
                 return fromCache;
             }
 
-            int bytesRead;
-            try (InputStream stream = storageObject.newStream(pos, len)) {
-                bytesRead = stream.read(buffer, offset, len);
+            int requestLen = (int) Math.min(len, length - pos);
+            int bytesRead = readBytesAt(pos, requestLen, buffer, offset);
+            if (bytesRead <= 0) {
+                return -1;
             }
 
             // Opportunistic cache fill: uses pos + bytesRead (actual bytes returned) rather than
             // pos + len (requested bytes) because PositionedReadable.read may return a short read.
             // This caches a smaller suffix [length - bytesRead, length) which readFromTailCache
             // handles correctly — its bounds check rejects requests that span outside the cached region.
-            if (cacheKey != null && bytesRead > 0 && pos + bytesRead == length) {
+            if (cacheKey != null && pos + bytesRead == length) {
                 byte[] tailBytes = new byte[bytesRead];
                 System.arraycopy(buffer, offset, tailBytes, 0, bytesRead);
                 tailCache.put(cacheKey, tailBytes);
@@ -237,9 +272,19 @@ public class OrcStorageObjectAdapter extends FileSystem {
 
         @Override
         public void readFully(long pos, byte[] buffer, int offset, int len) throws IOException {
+            Objects.checkFromIndexSize(offset, len, buffer.length);
+            if (len == 0) {
+                return;
+            }
+            if (pos < 0) {
+                throw new EOFException("Cannot read at negative position: " + pos);
+            }
+            if (pos > length - len) {
+                throw new EOFException("Reached end of stream before reading " + len + " bytes");
+            }
             boolean isTailRead = pos + len == length;
 
-            if (cacheKey != null && isTailRead && len > 0 && len <= tailCache.maxEntryBytes()) {
+            if (cacheKey != null && isTailRead && len <= tailCache.maxEntryBytes()) {
                 try {
                     byte[] tailBytes = tailCache.getOrLoad(cacheKey, k -> {
                         byte[] loaded = new byte[len];
@@ -255,6 +300,9 @@ public class OrcStorageObjectAdapter extends FileSystem {
                         }
                     }
                 } catch (ExecutionException e) {
+                    if (e.getCause() instanceof CircuitBreakingException cbe) {
+                        throw cbe;
+                    }
                     logger.debug("footer cache load failed; retrying direct I/O", e.getCause());
                 }
             }
@@ -287,7 +335,7 @@ public class OrcStorageObjectAdapter extends FileSystem {
                 return -1;
             }
             long cachedStart = length - cached.length;
-            if (pos >= cachedStart && pos + len <= length) {
+            if (pos >= cachedStart && pos <= length - len) {
                 int from = (int) (pos - cachedStart);
                 System.arraycopy(cached, from, buffer, offset, len);
                 return len;
@@ -296,17 +344,95 @@ public class OrcStorageObjectAdapter extends FileSystem {
         }
 
         private void readFullyFromStorage(long pos, byte[] buffer, int offset, int len) throws IOException {
-            try (InputStream stream = storageObject.newStream(pos, len)) {
-                int remaining = len;
-                int off = offset;
-                while (remaining > 0) {
-                    int bytesRead = stream.read(buffer, off, remaining);
-                    if (bytesRead < 0) {
-                        throw new IOException("Reached end of stream before reading " + len + " bytes");
-                    }
-                    off += bytesRead;
-                    remaining -= bytesRead;
+            int remaining = len;
+            int off = offset;
+            long currentPos = pos;
+            while (remaining > 0) {
+                int bytesRead = readBytesAt(currentPos, remaining, buffer, off);
+                if (bytesRead <= 0) {
+                    throw new EOFException("Reached end of stream before reading " + len + " bytes");
                 }
+                currentPos += bytesRead;
+                off += bytesRead;
+                remaining -= bytesRead;
+            }
+        }
+
+        /**
+         * Executes a single positional read via {@link StorageObject#startReadBytesAsync}, keeping
+         * listener dispatch inline ({@code Runnable::run}) so synchronous providers that do not
+         * release the executor cannot deadlock. Cancels the in-flight handle and prevents late
+         * callbacks from touching {@code buffer} if the calling thread is interrupted.
+         */
+        private int readBytesAt(long pos, int requestLen, byte[] buffer, int offset) throws IOException {
+            CompletableFuture<Integer> future = new CompletableFuture<>();
+            Object copyLock = new Object();
+            boolean[] cancelled = { false };
+
+            Releasable handle = storageObject.startReadBytesAsync(pos, requestLen, bufferFactory, Runnable::run, new ActionListener<>() {
+                @Override
+                public void onResponse(DirectReadBuffer drb) {
+                    try {
+                        int copied;
+                        synchronized (copyLock) {
+                            if (cancelled[0]) {
+                                return;
+                            }
+                            ByteBuffer src = drb.buffer();
+                            copied = src.remaining();
+                            if (copied > requestLen) {
+                                future.completeExceptionally(
+                                    new IOException("Storage returned [" + copied + "] bytes for requested length [" + requestLen + "]")
+                                );
+                                return;
+                            }
+                            if (copied > 0) {
+                                src.get(buffer, offset, copied);
+                            }
+                        }
+                        future.complete(copied);
+                    } catch (Throwable t) {
+                        // Never let an exception escape onResponse after taking ownership of drb,
+                        // otherwise a provider catch block can double-release drb.
+                        future.completeExceptionally(t);
+                    } finally {
+                        drb.close();
+                    }
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    future.completeExceptionally(e);
+                }
+            });
+
+            try {
+                return future.get();
+            } catch (InterruptedException e) {
+                synchronized (copyLock) {
+                    cancelled[0] = true;
+                }
+                try {
+                    handle.close();
+                } catch (Throwable closeFailure) {
+                    e.addSuppressed(closeFailure);
+                }
+                Thread.currentThread().interrupt();
+                InterruptedIOException interrupted = new InterruptedIOException("Interrupted while reading external source");
+                interrupted.initCause(e);
+                throw interrupted;
+            } catch (ExecutionException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof IOException ioe) {
+                    throw ioe;
+                }
+                if (cause instanceof RuntimeException re) {
+                    throw re;
+                }
+                if (cause instanceof Error err) {
+                    throw err;
+                }
+                throw new IOException("Failed to read external source", cause);
             }
         }
 
@@ -314,6 +440,7 @@ public class OrcStorageObjectAdapter extends FileSystem {
 
         @Override
         public int read() throws IOException {
+            ensureStreamOpen();
             int b = currentStream.read();
             if (b >= 0) {
                 position++;
@@ -323,6 +450,7 @@ public class OrcStorageObjectAdapter extends FileSystem {
 
         @Override
         public int read(byte[] b, int off, int len) throws IOException {
+            ensureStreamOpen();
             int bytesRead = currentStream.read(b, off, len);
             if (bytesRead > 0) {
                 position += bytesRead;
@@ -332,6 +460,7 @@ public class OrcStorageObjectAdapter extends FileSystem {
 
         @Override
         public long skip(long n) throws IOException {
+            ensureStreamOpen();
             long skipped = currentStream.skip(n);
             position += skipped;
             return skipped;
@@ -339,6 +468,7 @@ public class OrcStorageObjectAdapter extends FileSystem {
 
         @Override
         public int available() throws IOException {
+            ensureStreamOpen();
             return currentStream.available();
         }
 
@@ -348,6 +478,18 @@ public class OrcStorageObjectAdapter extends FileSystem {
                 currentStream.close();
                 currentStream = null;
             }
+        }
+
+        private void ensureStreamOpen() throws IOException {
+            if (currentStream != null) {
+                return;
+            }
+            if (position == 0) {
+                currentStream = storageObject.newStream();
+            } else {
+                currentStream = storageObject.newStream(position, length - position);
+            }
+            streamStartPosition = position;
         }
 
         private void reopenStreamAt(long newPos) throws IOException {

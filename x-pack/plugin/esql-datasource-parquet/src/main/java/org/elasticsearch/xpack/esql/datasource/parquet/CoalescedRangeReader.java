@@ -17,6 +17,7 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.xpack.esql.datasources.ByteRangeCoalescer;
 import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
@@ -1052,45 +1053,24 @@ final class CoalescedRangeReader {
      * stay at most the useful bytes. Overlapping constituents count once.
      */
     static List<MergedRange> mergeRanges(List<ByteRange> ranges, long maxCoalesceGap, boolean boundWasteToUseful) {
-        if (ranges.size() == 1) {
-            return List.of(new MergedRange(ranges.getFirst().offset, ranges.getFirst().length, List.of(ranges.getFirst())));
+        List<ByteRangeCoalescer.ByteRange> shared = new ArrayList<>(ranges.size());
+        for (ByteRange range : ranges) {
+            shared.add(new ByteRangeCoalescer.ByteRange(range.offset(), range.length()));
         }
-
-        List<ByteRange> sorted = new ArrayList<>(ranges);
-        sorted.sort(Comparator.comparingLong(ByteRange::offset));
-
-        List<MergedRange> result = new ArrayList<>();
-        long groupStart = sorted.getFirst().offset;
-        long groupEnd = sorted.getFirst().end();
-        long usefulBytes = sorted.getFirst().length;
-        List<ByteRange> constituents = new ArrayList<>();
-        constituents.add(sorted.getFirst());
-
-        for (int i = 1; i < sorted.size(); i++) {
-            ByteRange current = sorted.get(i);
-            long prevEnd = groupEnd;
-            long mergedEnd = Math.max(groupEnd, current.end());
-            long gap = current.offset - groupEnd;
-            // Remaining waste budget: useful so far minus holes already in the group.
-            // Capping at usefulBytes itself would admit a 1+2+...+(n-1) chain.
-            long wasteBytes = (groupEnd - groupStart) - usefulBytes;
-            long remainingWaste = Math.max(0L, usefulBytes - wasteBytes);
-            long allowedGap = boundWasteToUseful ? Math.min(maxCoalesceGap, remainingWaste) : maxCoalesceGap;
-            if (gap <= allowedGap && (mergedEnd - groupStart <= MAX_MERGED_RANGE_BYTES || current.offset == groupStart)) {
-                groupEnd = mergedEnd;
-                // Overlaps must not inflate usefulBytes: two [0,100)+[50,150) cover 150, not 200.
-                usefulBytes += gap < 0 ? Math.max(0L, current.end() - prevEnd) : current.length;
-                constituents.add(current);
-            } else {
-                result.add(new MergedRange(groupStart, groupEnd - groupStart, List.copyOf(constituents)));
-                groupStart = current.offset;
-                groupEnd = current.end();
-                usefulBytes = current.length;
-                constituents.clear();
-                constituents.add(current);
+        List<ByteRangeCoalescer.MergedRange> merged = ByteRangeCoalescer.mergeRanges(
+            shared,
+            maxCoalesceGap,
+            MAX_MERGED_RANGE_BYTES,
+            boundWasteToUseful
+        );
+        List<MergedRange> result = new ArrayList<>(merged.size());
+        for (ByteRangeCoalescer.MergedRange group : merged) {
+            List<ByteRange> constituents = new ArrayList<>(group.constituents().size());
+            for (ByteRangeCoalescer.ByteRange c : group.constituents()) {
+                constituents.add(new ByteRange(c.offset(), c.length()));
             }
+            result.add(new MergedRange(group.offset(), group.length(), List.copyOf(constituents)));
         }
-        result.add(new MergedRange(groupStart, groupEnd - groupStart, List.copyOf(constituents)));
         return result;
     }
 

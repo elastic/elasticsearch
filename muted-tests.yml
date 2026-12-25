@@ -419,3 +419,8 @@ tests:
   - :x-pack:plugin:downsample:test
   method: testDownsampleResumeDoesNotReindexAlreadyIndexedBuckets
   issue: https://github.com/elastic/elasticsearch/issues/171615
+- class: org.elasticsearch.xpack.ilm.TimeSeriesDataStreamsIT
+  tasks:
+  - :x-pack:plugin:ilm:javaRestTest
+  method: testShrinkActionInPolicyWithoutHotPhase
+  issue: https://github.com/elastic/elasticsearch/issues/171657

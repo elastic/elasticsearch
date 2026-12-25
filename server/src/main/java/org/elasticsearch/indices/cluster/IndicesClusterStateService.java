@@ -1573,7 +1573,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
 
     private static boolean requiresSourceNode(ShardRouting shardRouting) {
         Type type = shardRouting.recoverySource().getType();
-        return type == Type.PEER || type == Type.RESHARD_SPLIT;
+        return type == Type.PEER;
     }
 
     /// Resolves the source node to recover `shardRouting` from, or null if either this recovery type doesn't
@@ -1582,12 +1582,6 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
     private DiscoveryNode findSourceNode(ClusterState state, ProjectMetadata project, ShardRouting shardRouting) {
         if (shardRouting.recoverySource().getType() == Type.PEER) {
             return findSourceNodeForPeerRecovery(state.routingTable(project.id()), state.nodes(), shardRouting);
-        } else if (shardRouting.recoverySource() instanceof RecoverySource.ReshardSplitRecoverySource reshardSplitRecoverySource) {
-            return findSourceNodeForReshardSplitRecovery(
-                state.routingTable(project.id()),
-                state.nodes(),
-                reshardSplitRecoverySource.getSourceShardId()
-            );
         } else {
             return null;
         }
@@ -1623,43 +1617,6 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
             throw new IllegalStateException(
                 "trying to find source node for peer recovery when routing state means no peer recovery: " + shardRouting
             );
-        }
-        return sourceNode;
-    }
-
-    private static DiscoveryNode findSourceNodeForReshardSplitRecovery(
-        RoutingTable routingTable,
-        DiscoveryNodes nodes,
-        ShardId sourceShardId
-    ) {
-        ShardRouting sourceShardRouting = routingTable.shardRoutingTable(sourceShardId).primaryShard();
-
-        if (sourceShardRouting.active() == false) {
-            // Source shard is unassigned (likely due to failure), we will retry.
-            logger.trace("can't find reshard split source node because source shard {} is not active.", sourceShardRouting.shortSummary());
-            return null;
-        }
-
-        if (sourceShardRouting.relocatingNodeId() != null) {
-            DiscoveryNode sourceNode = nodes.get(sourceShardRouting.relocatingNodeId());
-            if (sourceNode == null) {
-                logger.trace(
-                    "can't find relocation reshard split source node for shard {} because it is assigned to an unknown node [{}].",
-                    sourceShardRouting.shardId(),
-                    sourceShardRouting.relocatingNodeId()
-                );
-                return null;
-            }
-            return sourceNode;
-        }
-        DiscoveryNode sourceNode = nodes.get(sourceShardRouting.currentNodeId());
-        if (sourceNode == null) {
-            assert false : "Source node for reshard does not exist: " + sourceShardRouting.currentNodeId();
-            logger.trace(
-                "can't find reshard split source node because source shard {} is assigned to an unknown node.",
-                sourceShardRouting.shortSummary()
-            );
-            return null;
         }
         return sourceNode;
     }

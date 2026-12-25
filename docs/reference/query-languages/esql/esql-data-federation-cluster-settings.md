@@ -355,10 +355,18 @@ $$$esql-external-cache-disk-range-reads-enabled$$$
 $$$esql-external-cache-disk-data-admission$$$
 
 `esql.external.cache.disk.data_admission` {applies_to}`stack: preview 9.7+`
-:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Admission policy for caching data range reads in the node-local disk byte cache.
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Admission policy for caching data blocks and exact ranges in the node-local disk byte cache.
 
     - **Default:** `second_touch`
-    - **Valid values:** `second_touch` (admits a range after a second access via a rotating 256 KiB Bloom doorkeeper), `always` (case-insensitive)
+    - **Valid values:** `second_touch` (admits a block or exact range after a second access via a rotating 256 KiB Bloom doorkeeper), `always` (case-insensitive)
+
+$$$esql-external-cache-disk-block-size$$$
+
+`esql.external.cache.disk.block_size` {applies_to}`stack: preview 9.7+`
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Fixed block size for file-offset-aligned DATA caching in the node-local disk byte cache. Requires a node restart. Only whole-file views use absolute block alignment; sub-file range views fall back to exact range keys. Full misses smaller than half a block also fall back to exact range keys, and edge blocks expand only when a read covers at least half of the block.
+
+    - **Default:** `2mb`
+    - **Valid values:** `1mb`, `2mb`, `4mb` (powers of two)
 
 :::{note}
 :applies_to: stack: preview 9.6+

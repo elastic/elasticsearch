@@ -2475,7 +2475,6 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
      */
     public void testAsReadyConsumerWakesBeforeBlockingSiblingAbort() throws Exception {
         byte[] content = repeatedLines(200);
-        CountDownLatch siblingStreamOpened = new CountDownLatch(1);
         CountDownLatch siblingCloseEntered = new CountDownLatch(1);
         CountDownLatch releaseSiblingClose = new CountDownLatch(1);
         CountDownLatch releaseFailure = new CountDownLatch(1);
@@ -2515,10 +2514,10 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
         int segmentCount = ParallelParsingCoordinator.computeSegments(new LineFormatReader(blockFactory()), obj, content.length, 4, 1)
             .size();
         assertThat("test needs a genuinely multi-segment file", segmentCount, Matchers.greaterThan(1));
+        CountDownLatch siblingStreamsOpened = new CountDownLatch(segmentCount - 1);
 
         long fallbackTimeoutMs = 30_000L;
         long wakeBoundMs = 10_000L;
-        AtomicBoolean siblingOpened = new AtomicBoolean(false);
         LineFormatReader reader = new LineFormatReader(blockFactory()) {
             @Override
             public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) throws IOException {
@@ -2533,15 +2532,15 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
                     }
                     throw new IOException("boom-sibling-wake");
                 }
-                if (siblingOpened.compareAndSet(false, true)) {
-                    blockCloses.set(true);
-                    try (InputStream sibling = object.newStream()) {
-                        siblingStreamOpened.countDown();
-                        try {
-                            releaseSiblingWorker.await(30, TimeUnit.SECONDS);
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                        }
+                // Gate every non-first worker until cleanup so no extra segment can reach
+                // finishSegment() and spuriously signal stateChanged while abortLiveStreams blocks.
+                blockCloses.set(true);
+                try (InputStream sibling = object.newStream()) {
+                    siblingStreamsOpened.countDown();
+                    try {
+                        releaseSiblingWorker.await(30, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
                     }
                 }
                 return new CloseableIterator<>() {
@@ -2575,7 +2574,7 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
                 fallbackTimeoutMs,
                 fallbackTimeoutMs
             );
-            assertTrue("sibling stream should open and register", siblingStreamOpened.await(10, TimeUnit.SECONDS));
+            assertTrue("all sibling streams should open and register", siblingStreamsOpened.await(10, TimeUnit.SECONDS));
 
             CloseableIterator<Page> finalIter = iter;
             AtomicReference<Throwable> consumerError = new AtomicReference<>();

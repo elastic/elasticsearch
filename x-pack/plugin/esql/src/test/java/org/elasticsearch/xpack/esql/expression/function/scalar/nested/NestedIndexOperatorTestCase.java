@@ -40,14 +40,16 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.hasSize;
 
 /**
  * Runs an operator that reads nested children over a real index, so the circuit breaker and random allocation failures
  * reach the child reads through {@link NestedChildren}, including the text field that loads from the parent's source.
- * Parent {@code i} has {@code i % 4} children, child {@code j} with price {@code 10 * i + j}, note {@code "n<j>"} and, unless
- * {@code (i + j) % 3 == 0}, score {@code 10 * i + j}.
+ * Parent {@code i} has {@code i % 4} children, child {@code j} with price {@code 10 * i + j}, note {@code "n<j>"}, the
+ * {@link #tags} of {@code (i + j) % 3} values and, unless {@code (i + j) % 3 == 0}, score {@code 10 * i + j}. With
+ * {@link #childrenHaveParts}, a child also has nested objects of its own.
  * Parents are in one segment of one shard, unless a subclass overrides {@link #parentsPerSegment} or {@link #shardCount}.
  */
 public abstract class NestedIndexOperatorTestCase extends OperatorTestCase {
@@ -62,7 +64,14 @@ public abstract class NestedIndexOperatorTestCase extends OperatorTestCase {
                 "properties": {
                   "price": { "type": "long" },
                   "score": { "type": "long" },
-                  "note": { "type": "text" }
+                  "note": { "type": "text" },
+                  "tags": { "type": "keyword" },
+                  "parts": {
+                    "type": "nested",
+                    "properties": {
+                      "n": { "type": "long" }
+                    }
+                  }
                 }
               }
             }
@@ -94,6 +103,14 @@ public abstract class NestedIndexOperatorTestCase extends OperatorTestCase {
      */
     protected int shardCount() {
         return 1;
+    }
+
+    /**
+     * Whether child {@code j} of each parent has {@code j} nested objects of its own under {@code parts}. They are documents
+     * before the child's, so {@link #childDoc} doesn't hold.
+     */
+    protected boolean childrenHaveParts() {
+        return false;
     }
 
     /** The price of child {@code child} of {@code parent}, which depends on the shard of the parent. */
@@ -138,6 +155,17 @@ public abstract class NestedIndexOperatorTestCase extends OperatorTestCase {
                         b.field("price", 10L * parent + j + (long) shardId * SHARD_PRICE_OFFSET).field("note", "n" + j);
                         if (score(parent, j) != null) {
                             b.field("score", score(parent, j));
+                        }
+                        List<String> tags = tags(parent, j);
+                        if (tags.isEmpty() == false) {
+                            b.field("tags", tags);
+                        }
+                        if (childrenHaveParts()) {
+                            b.startArray("parts");
+                            for (int n = 0; n < j; n++) {
+                                b.startObject().field("n", n).endObject();
+                            }
+                            b.endArray();
                         }
                         b.endObject();
                     }
@@ -207,6 +235,11 @@ public abstract class NestedIndexOperatorTestCase extends OperatorTestCase {
         return (parent + child) % 3 == 0 ? null : 10L * parent + child;
     }
 
+    /** The tags of child {@code j} of parent {@code i}: {@code (i + j) % 3} of them, in the order doc values keep. */
+    protected static List<String> tags(int parent, int child) {
+        return IntStream.range(0, (parent + child) % 3).mapToObj(t -> "t" + t).toList();
+    }
+
     /** One page of the parents at {@code indexes}, in that order, which may repeat a parent. */
     protected final Page parentsAt(BlockFactory blockFactory, int... indexes) {
         try (DocBlock.Builder builder = DocBlock.newBlockBuilder(blockFactory, indexes.length)) {
@@ -219,6 +252,7 @@ public abstract class NestedIndexOperatorTestCase extends OperatorTestCase {
 
     /** The shard, segment and doc id of child {@code child} of {@code parent}, which precede the parent in its segment. */
     protected final int[] childDoc(int parent, int child) {
+        assert childrenHaveParts() == false : "the nested objects of the children come before them";
         return new int[] { parent % shardCount(), parentSegments[parent], parentDocs[parent] - parent % 4 + child };
     }
 

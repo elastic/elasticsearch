@@ -9,13 +9,16 @@ package org.elasticsearch.compute.data;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.collect.Iterators;
+import org.elasticsearch.common.io.stream.ByteBufferStreamInput;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.util.BytesRefArray;
 import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.test.EqualsHashCodeTestUtils;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
@@ -419,6 +422,23 @@ public class BasicPageTests extends SerializationTestCase {
             }
         } finally {
             origPage.releaseBlocks();
+        }
+    }
+
+    public void testTruncatedBatchMetadataReleasesTheBlocks() throws IOException {
+        int positions = between(1, 100);
+        try (
+            Page page = new Page(blockFactory.newLongArrayVector(LongStream.range(0, positions).toArray(), positions).asBlock());
+            BytesStreamOutput out = new BytesStreamOutput()
+        ) {
+            page.writeTo(out);
+            long used = blockFactory.breaker().getUsed();
+            BytesReference withoutMetadata = out.bytes().slice(0, out.size() - 1);
+            expectThrows(
+                EOFException.class,
+                () -> new Page(new BlockStreamInput(ByteBufferStreamInput.wrap(BytesReference.toBytes(withoutMetadata)), blockFactory))
+            );
+            assertThat(blockFactory.breaker().getUsed(), equalTo(used));
         }
     }
 

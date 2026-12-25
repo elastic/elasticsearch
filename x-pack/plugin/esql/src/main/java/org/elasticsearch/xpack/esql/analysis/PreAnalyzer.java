@@ -93,6 +93,26 @@ public class PreAnalyzer {
             );
         }
 
+        /** The same pre-analysis, but asking for the names under which the query may read its indices. */
+        public PreAnalysis withGrantedNames() {
+            return new PreAnalysis(
+                indexes,
+                enriches,
+                lookupIndices,
+                linkedIndices,
+                useAggregateMetricDoubleWhenNotSupported,
+                useDenseVectorWhenNotSupported,
+                hasTimeSeriesAggregation,
+                requiresAllDimensionFields,
+                needsAnalyzerGroups,
+                needsFieldSemantics,
+                true,
+                externalSourcePaths,
+                inferenceIds,
+                eqlPatterns
+            );
+        }
+
         public static final PreAnalysis EMPTY = new PreAnalysis(
             Map.of(),
             List.of(),

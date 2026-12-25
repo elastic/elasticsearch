@@ -1311,7 +1311,7 @@ public class SubPlansExecutorTests extends ESTestCase {
     private static SubPlan.Merge forkThatFetches(int n) {
         SubPlan.Merge merge = oneMergeNLeaves(n);
         Attribute doc = new FieldAttribute(Source.EMPTY, null, null, EsQueryExec.DOC_ID_FIELD.getName(), EsQueryExec.DOC_ID_FIELD);
-        PhysicalPlan fetch = new FetchExec(Source.EMPTY, merge.plan(), doc, List.of(), "idx", List.of("idx"), null);
+        PhysicalPlan fetch = new FetchExec(Source.EMPTY, merge.plan(), doc, List.of(), "idx", Map.of("", List.of("idx")), null);
         return new SubPlan.Merge(fetch, merge.children(), MergeExec.Kind.UNION);
     }
 

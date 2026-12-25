@@ -19,6 +19,7 @@ import org.elasticsearch.search.internal.ShardSearchContextId;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -269,5 +270,35 @@ public class FetchBatchPlannerTests extends ComputeTestCase {
             new ShardId("index", "uuid", between(0, 10)),
             new ShardSearchContextId(randomAlphaOfLength(6), randomNonNegativeLong())
         );
+    }
+
+    /**
+     * Without the responses of a cluster, its rows read nothing, and the others read the rows the remaining responses hold.
+     */
+    public void testResponseRowsWithoutTheResponsesOfACluster() {
+        FetchBatchPlanner.Batch batch = new FetchBatchPlanner.Batch(
+            List.of(node("remote", 2), node("", 3), node("remote", 1), node("other", 2)),
+            // the rows of the cut, in an order of their own
+            new int[] { 5, 0, 4, 7, 2, 1, 6, 3, 4 },
+            true
+        );
+        assertThat(batch.responseRowsWithout(Set.of("remote")), equalTo(new int[] { -1, -1, 2, 4, 0, -1, 3, 1, 2 }));
+        assertThat(batch.responseRowsWithout(Set.of("", "other")), equalTo(new int[] { 2, 0, -1, -1, -1, 1, -1, -1, -1 }));
+        assertThat(batch.responseRowsWithout(Set.of()), equalTo(batch.responseRows()));
+    }
+
+    private static FetchBatchPlanner.NodeBatch node(String clusterAlias, int docs) {
+        int[] ids = new int[docs];
+        for (int d = 0; d < docs; d++) {
+            ids[d] = d;
+        }
+        FetchRequest.ShardDocs shard = new FetchRequest.ShardDocs(
+            new ShardId("index", "uuid", 0),
+            new ShardSearchContextId("session", 1),
+            false,
+            new int[docs],
+            ids
+        );
+        return new FetchBatchPlanner.NodeBatch(clusterAlias, "node", List.of(shard));
     }
 }

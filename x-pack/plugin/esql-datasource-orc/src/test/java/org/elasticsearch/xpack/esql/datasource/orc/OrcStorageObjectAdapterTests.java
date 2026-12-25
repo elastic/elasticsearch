@@ -12,6 +12,7 @@ import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.Path;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Releasable;
@@ -22,6 +23,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
+import org.elasticsearch.xpack.esql.datasources.spi.HeapFootprint;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -32,6 +34,7 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
+import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
@@ -769,6 +772,267 @@ public class OrcStorageObjectAdapterTests extends ESTestCase {
 
     private StorageObject createRangeReadStorageObject(byte[] data) {
         return createCountingRangeReadStorageObject(data, new AtomicInteger());
+    }
+
+    public void testCloseCancelsInFlightPositionalReadAndSuppressesLateCopy() throws Exception {
+        byte[] data = new byte[] { 10, 20, 30, 40, 50, 60, 70, 80 };
+        AtomicBoolean cancelled = new AtomicBoolean();
+        AtomicBoolean bufferClosed = new AtomicBoolean();
+        CountDownLatch started = new CountDownLatch(1);
+        AtomicReference<ActionListener<DirectReadBuffer>> pending = new AtomicReference<>();
+
+        StorageObject obj = new StorageObject() {
+            @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+            @Override
+            public StorageIdentity storageIdentity() {
+                return NOOP_IDENTITY;
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) {
+                throw new AssertionError("positional read must not open a stream");
+            }
+
+            @Override
+            public Releasable startReadBytesAsync(
+                long position,
+                long length,
+                DirectBufferFactory factory,
+                Executor executor,
+                ActionListener<DirectReadBuffer> listener
+            ) {
+                pending.set(listener);
+                started.countDown();
+                return () -> cancelled.set(true);
+            }
+
+            @Override
+            public long length() {
+                return data.length;
+            }
+
+            @Override
+            public Instant lastModified() {
+                return Instant.EPOCH;
+            }
+
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public StoragePath path() {
+                return StoragePath.of("memory://close-cancel.orc");
+            }
+        };
+
+        OrcStorageObjectAdapter.StorageObjectInputStream in = new OrcStorageObjectAdapter.StorageObjectInputStream(
+            obj,
+            footerByteCache,
+            NoopCircuitBreaker.INSTANCE
+        );
+        byte[] target = new byte[4];
+        AtomicReference<Throwable> readerError = new AtomicReference<>();
+        CountDownLatch readerDone = new CountDownLatch(1);
+        Thread reader = new Thread(() -> {
+            try {
+                in.readFully(0, target, 0, 4);
+            } catch (Throwable t) {
+                readerError.set(t);
+            } finally {
+                readerDone.countDown();
+            }
+        });
+        reader.start();
+        assertTrue(started.await(5, TimeUnit.SECONDS));
+
+        in.close();
+        assertTrue("close() must unblock in-flight positional read", readerDone.await(5, TimeUnit.SECONDS));
+        assertTrue("close() must cancel in-flight handle", cancelled.get());
+        assertThat(readerError.get(), Matchers.instanceOf(IOException.class));
+
+        // Deliver a late response after close; target must remain untouched and buffer must be closed.
+        DirectReadBuffer late = new DirectReadBuffer(ByteBuffer.wrap(new byte[] { 1, 2, 3, 4 }), () -> bufferClosed.set(true));
+        pending.get().onResponse(late);
+        assertArrayEquals(new byte[4], target);
+        assertTrue("late response buffer must still be closed", bufferClosed.get());
+    }
+
+    public void testReadsAndReopenAfterCloseFail() throws Exception {
+        byte[] data = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 };
+        AtomicInteger streamOpens = new AtomicInteger();
+        StorageObject obj = new StorageObject() {
+            @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+            @Override
+            public StorageIdentity storageIdentity() {
+                return NOOP_IDENTITY;
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) {
+                streamOpens.incrementAndGet();
+                return new ByteArrayInputStream(data, (int) position, (int) length);
+            }
+
+            @Override
+            public long length() {
+                return data.length;
+            }
+
+            @Override
+            public Instant lastModified() {
+                return Instant.EPOCH;
+            }
+
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public StoragePath path() {
+                return StoragePath.of("memory://closed.orc");
+            }
+        };
+        OrcStorageObjectAdapter.StorageObjectInputStream in = new OrcStorageObjectAdapter.StorageObjectInputStream(
+            obj,
+            footerByteCache,
+            NoopCircuitBreaker.INSTANCE
+        );
+        in.close();
+
+        byte[] buf = new byte[4];
+        expectThrows(IOException.class, () -> in.seek(2));
+        expectThrows(IOException.class, in::read);
+        expectThrows(IOException.class, () -> in.read(0, buf, 0, 4));
+        expectThrows(IOException.class, () -> in.readFully(0, buf, 0, 4));
+        assertEquals("closed stream must never lazily open a backing stream", 0, streamOpens.get());
+    }
+
+    public void testBufferReleasedBeforeCompletionAndCloseErrorDoesNotEscape() throws Exception {
+        // One-buffer breaker limit: if completion ran before drb.close(), the next allocation would trip the breaker.
+        int bufSize = 4;
+        long oneBufferCharge = HeapFootprint.byteArrayBytes(bufSize);
+        AtomicLong used = new AtomicLong();
+        CircuitBreaker oneBufferBreaker = new NoopCircuitBreaker(CircuitBreaker.REQUEST) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                long next = used.addAndGet(bytes);
+                if (next > oneBufferCharge) {
+                    used.addAndGet(-bytes);
+                    throw new CircuitBreakingException(
+                        "exceeded 1-buffer limit",
+                        next,
+                        oneBufferCharge,
+                        CircuitBreaker.Durability.TRANSIENT
+                    );
+                }
+            }
+
+            @Override
+            public void addWithoutBreaking(long bytes) {
+                used.addAndGet(bytes);
+            }
+        };
+        AtomicInteger closeCount = new AtomicInteger();
+        AtomicBoolean throwOnClose = new AtomicBoolean();
+        AtomicInteger providerCatchCount = new AtomicInteger();
+
+        StorageObject obj = new StorageObject() {
+            @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+            @Override
+            public StorageIdentity storageIdentity() {
+                return NOOP_IDENTITY;
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) {
+                throw new AssertionError("must not open stream");
+            }
+
+            @Override
+            public Releasable startReadBytesAsync(
+                long position,
+                long length,
+                DirectBufferFactory factory,
+                Executor executor,
+                ActionListener<DirectReadBuffer> listener
+            ) {
+                final DirectReadBuffer allocated;
+                try {
+                    allocated = factory.allocateWritableWindow((int) length);
+                } catch (IOException e) {
+                    listener.onFailure(e);
+                    return () -> {};
+                }
+                allocated.buffer().put(new byte[] { 1, 2, 3, 4 });
+                allocated.buffer().flip();
+                DirectReadBuffer tracked = new DirectReadBuffer(allocated.buffer(), () -> {
+                    closeCount.incrementAndGet();
+                    allocated.close();
+                    if (throwOnClose.get()) {
+                        throw new IllegalStateException("close boom");
+                    }
+                });
+                try {
+                    listener.onResponse(tracked);
+                } catch (Throwable t) {
+                    providerCatchCount.incrementAndGet();
+                    tracked.close();
+                }
+                return () -> {};
+            }
+
+            @Override
+            public long length() {
+                return 8;
+            }
+
+            @Override
+            public Instant lastModified() {
+                return Instant.EPOCH;
+            }
+
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public StoragePath path() {
+                return StoragePath.of("memory://release-order.orc");
+            }
+        };
+
+        try (
+            OrcStorageObjectAdapter.StorageObjectInputStream in = new OrcStorageObjectAdapter.StorageObjectInputStream(
+                obj,
+                footerByteCache,
+                oneBufferBreaker
+            )
+        ) {
+            byte[] buf = new byte[bufSize];
+            assertEquals(bufSize, in.read(0, buf, 0, bufSize));
+            assertEquals(0L, used.get());
+            assertEquals(1, closeCount.get());
+            assertEquals(bufSize, in.read(4, buf, 0, bufSize));
+            assertEquals(0L, used.get());
+            assertEquals(2, closeCount.get());
+            assertEquals(0, providerCatchCount.get());
+
+            throwOnClose.set(true);
+            IllegalStateException err = expectThrows(IllegalStateException.class, () -> in.read(0, buf, 0, bufSize));
+            assertEquals("close boom", err.getMessage());
+            assertEquals("close error must not escape onResponse and trigger provider double-close", 0, providerCatchCount.get());
+            assertEquals(0L, used.get());
+        }
     }
 
     private StorageObject createCountingRangeReadStorageObject(byte[] data, AtomicInteger rangeReadCount) {

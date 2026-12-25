@@ -40,7 +40,6 @@ import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.PageCacheRecycler;
-import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -59,6 +58,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
+import org.elasticsearch.xpack.esql.datasources.QueryBudgetTestSupport;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalByteCache;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
@@ -86,7 +86,6 @@ import org.junit.Before;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
-import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -104,9 +103,6 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.Executor;
-import java.util.concurrent.Semaphore;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
@@ -4105,7 +4101,12 @@ public class OrcFormatReaderTests extends ESTestCase {
         long totalRows = 0;
         try (CloseableIterator<Page> it = reader.read(counting, FormatReadContext.of(List.of("id", "val", "tag"), 100))) {
             while (it.hasNext()) {
-                totalRows += it.next().getPositionCount();
+                Page page = it.next();
+                try {
+                    totalRows += page.getPositionCount();
+                } finally {
+                    page.releaseBlocks();
+                }
             }
         }
         assertEquals(15L, totalRows);
@@ -4115,170 +4116,30 @@ public class OrcFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * Regression test for the S3A permit self-deadlock: {@code QueryBudgetedStorageObject} holds
-     * a permit for the entire lifetime of any open {@code InputStream}, while
-     * {@code startReadBytesAsync} releases its permit on completion. With {@code maxPermits = 1}
+     * Regression test for the S3A permit self-deadlock using the real {@code QueryConcurrencyBudget}
+     * and {@code QueryBudgetedStorageObject} via {@link QueryBudgetTestSupport}. With {@code maxPermits = 1}
      * and an eager {@code newStream()} inside {@code StorageObjectInputStream}, opening a split
      * self-deadlocks as soon as ORC reads the footer or stripe footer via {@code readFully}.
-     *
-     * <p>Uses a local {@link Semaphore}-backed mirror because {@code QueryBudgetedStorageObject}
-     * and {@code QueryConcurrencyBudget} are package-private in {@code x-pack/plugin/esql}.
      */
     public void testMultiStripeReadWithSinglePermitDoesNotSelfDeadlock() throws Exception {
         byte[] orcData = createMultiStripeThreeColumnOrc(3, 4);
         StorageObject delegate = createStorageObject(orcData);
-        Semaphore permits = new Semaphore(1);
-        long acquireTimeoutMs = 200L;
-
-        StorageObject permitBudgeted = new StorageObject() {
-            private void acquire() {
-                try {
-                    if (permits.tryAcquire(acquireTimeoutMs, TimeUnit.MILLISECONDS) == false) {
-                        throw new EsRejectedExecutionException(
-                            "Failed to acquire permit: timed out after [" + acquireTimeoutMs + "]ms (max permits [1])",
-                            false
-                        );
+        try (QueryBudgetTestSupport budgeted = QueryBudgetTestSupport.wrap(delegate, 1, 200L)) {
+            OrcFormatReader reader = new OrcFormatReader(blockFactory);
+            long totalRows = 0;
+            try (CloseableIterator<Page> it = reader.read(budgeted.object(), FormatReadContext.of(List.of("id", "val", "tag"), 100))) {
+                while (it.hasNext()) {
+                    Page page = it.next();
+                    try {
+                        totalRows += page.getPositionCount();
+                    } finally {
+                        page.releaseBlocks();
                     }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new EsRejectedExecutionException("Interrupted waiting for permit", false);
                 }
             }
-
-            private InputStream wrapStream(InputStream in) {
-                AtomicBoolean released = new AtomicBoolean();
-                return new FilterInputStream(in) {
-                    @Override
-                    public void close() throws IOException {
-                        try {
-                            super.close();
-                        } finally {
-                            if (released.compareAndSet(false, true)) {
-                                permits.release();
-                            }
-                        }
-                    }
-                };
-            }
-
-            @Override
-            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {
-                delegate.attachMetrics(metrics, scheme);
-            }
-
-            @Override
-            public String version() {
-                return delegate.version();
-            }
-
-            @Override
-            public StorageIdentity storageIdentity() {
-                return delegate.storageIdentity();
-            }
-
-            @Override
-            public InputStream newStream() throws IOException {
-                acquire();
-                try {
-                    return wrapStream(delegate.newStream());
-                } catch (Throwable t) {
-                    permits.release();
-                    throw t;
-                }
-            }
-
-            @Override
-            public InputStream newStream(long position, long length) throws IOException {
-                acquire();
-                try {
-                    return wrapStream(delegate.newStream(position, length));
-                } catch (Throwable t) {
-                    permits.release();
-                    throw t;
-                }
-            }
-
-            @Override
-            public int readBytes(long position, ByteBuffer destination) throws IOException {
-                int pos = (int) position;
-                int len = Math.min(destination.remaining(), orcData.length - pos);
-                if (len <= 0) {
-                    return -1;
-                }
-                destination.put(orcData, pos, len);
-                return len;
-            }
-
-            @Override
-            public Releasable startReadBytesAsync(
-                long position,
-                long length,
-                DirectBufferFactory factory,
-                Executor executor,
-                ActionListener<DirectReadBuffer> listener
-            ) {
-                acquire();
-                AtomicBoolean released = new AtomicBoolean();
-                Runnable releaseOnce = () -> {
-                    if (released.compareAndSet(false, true)) {
-                        permits.release();
-                    }
-                };
-                try {
-                    return StorageObject.super.startReadBytesAsync(position, length, factory, executor, new ActionListener<>() {
-                        @Override
-                        public void onResponse(DirectReadBuffer result) {
-                            releaseOnce.run();
-                            listener.onResponse(result);
-                        }
-
-                        @Override
-                        public void onFailure(Exception e) {
-                            releaseOnce.run();
-                            listener.onFailure(e);
-                        }
-                    });
-                } catch (Throwable t) {
-                    releaseOnce.run();
-                    throw t;
-                }
-            }
-
-            @Override
-            public boolean readBytesAsyncReleasesExecutor() {
-                return false;
-            }
-
-            @Override
-            public long length() throws IOException {
-                return delegate.length();
-            }
-
-            @Override
-            public Instant lastModified() throws IOException {
-                return delegate.lastModified();
-            }
-
-            @Override
-            public boolean exists() throws IOException {
-                return delegate.exists();
-            }
-
-            @Override
-            public StoragePath path() {
-                return delegate.path();
-            }
-        };
-
-        OrcFormatReader reader = new OrcFormatReader(blockFactory);
-        long totalRows = 0;
-        try (CloseableIterator<Page> it = reader.read(permitBudgeted, FormatReadContext.of(List.of("id", "val", "tag"), 100))) {
-            while (it.hasNext()) {
-                totalRows += it.next().getPositionCount();
-            }
+            assertEquals(12L, totalRows);
+            assertEquals("permit must not leak after close", 0, budgeted.inFlight());
         }
-        assertEquals(12L, totalRows);
-        assertEquals("permit must not leak after close", 1, permits.availablePermits());
     }
 
     private byte[] createMultiStripeThreeColumnOrc(int stripeCount, int rowsPerStripe) throws IOException {

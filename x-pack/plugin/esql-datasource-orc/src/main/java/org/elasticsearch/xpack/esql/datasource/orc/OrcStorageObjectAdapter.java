@@ -36,7 +36,11 @@ import java.io.InterruptedIOException;
 import java.io.UncheckedIOException;
 import java.net.URI;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 
@@ -175,10 +179,41 @@ public class OrcStorageObjectAdapter extends FileSystem {
         private final FooterByteCache.Key cacheKey;
         private final FooterByteCache tailCache;
         private final DirectBufferFactory bufferFactory;
+        private final Object stateLock = new Object();
+        private final Set<InFlightRead> inFlightReads = new HashSet<>();
+        private boolean closed;
         private InputStream currentStream;
         private long position;
         private long streamStartPosition;
         private final long length;
+
+        private static final class InFlightRead {
+            final CompletableFuture<Integer> future = new CompletableFuture<>();
+            final Object copyLock = new Object();
+            boolean cancelled;
+            Releasable handle;
+
+            Throwable cancel(Throwable failure) {
+                Releasable toClose;
+                synchronized (copyLock) {
+                    if (cancelled) {
+                        return null;
+                    }
+                    cancelled = true;
+                    toClose = handle;
+                    handle = null;
+                }
+                future.completeExceptionally(failure);
+                if (toClose != null) {
+                    try {
+                        toClose.close();
+                    } catch (Throwable closeFailure) {
+                        return closeFailure;
+                    }
+                }
+                return null;
+            }
+        }
 
         StorageObjectInputStream(StorageObject storageObject, FooterByteCache tailCache, CircuitBreaker breaker) throws IOException {
             this.storageObject = storageObject;
@@ -195,6 +230,7 @@ public class OrcStorageObjectAdapter extends FileSystem {
 
         @Override
         public void seek(long pos) throws IOException {
+            ensureOpen();
             if (pos < 0) {
                 throw new IOException("Cannot seek to negative position: " + pos);
             }
@@ -237,6 +273,7 @@ public class OrcStorageObjectAdapter extends FileSystem {
 
         @Override
         public int read(long pos, byte[] buffer, int offset, int len) throws IOException {
+            ensureOpen();
             Objects.checkFromIndexSize(offset, len, buffer.length);
             if (pos < 0) {
                 throw new IOException("Cannot read at negative position: " + pos);
@@ -272,6 +309,7 @@ public class OrcStorageObjectAdapter extends FileSystem {
 
         @Override
         public void readFully(long pos, byte[] buffer, int offset, int len) throws IOException {
+            ensureOpen();
             Objects.checkFromIndexSize(offset, len, buffer.length);
             if (len == 0) {
                 return;
@@ -361,78 +399,130 @@ public class OrcStorageObjectAdapter extends FileSystem {
         /**
          * Executes a single positional read via {@link StorageObject#startReadBytesAsync}, keeping
          * listener dispatch inline ({@code Runnable::run}) so synchronous providers that do not
-         * release the executor cannot deadlock. Cancels the in-flight handle and prevents late
-         * callbacks from touching {@code buffer} if the calling thread is interrupted.
+         * release the executor cannot deadlock. Tracks the operation so {@link #close()} and
+         * interrupts cancel the in-flight handle outside locks and suppress late copies. Releases
+         * {@link DirectReadBuffer} before publishing completion so transient breaker charges are
+         * refunded before the caller allocates its next buffer.
          */
         private int readBytesAt(long pos, int requestLen, byte[] buffer, int offset) throws IOException {
-            CompletableFuture<Integer> future = new CompletableFuture<>();
-            Object copyLock = new Object();
-            boolean[] cancelled = { false };
+            InFlightRead op = new InFlightRead();
+            synchronized (stateLock) {
+                if (closed) {
+                    throw new IOException("Stream is closed");
+                }
+                inFlightReads.add(op);
+            }
 
-            Releasable handle = storageObject.startReadBytesAsync(pos, requestLen, bufferFactory, Runnable::run, new ActionListener<>() {
-                @Override
-                public void onResponse(DirectReadBuffer drb) {
-                    try {
-                        int copied;
-                        synchronized (copyLock) {
-                            if (cancelled[0]) {
-                                return;
+            try {
+                final Releasable started;
+                try {
+                    started = storageObject.startReadBytesAsync(pos, requestLen, bufferFactory, Runnable::run, new ActionListener<>() {
+                        @Override
+                        public void onResponse(DirectReadBuffer drb) {
+                            Integer copied = null;
+                            Throwable failure = null;
+                            try {
+                                synchronized (op.copyLock) {
+                                    if (op.cancelled) {
+                                        return;
+                                    }
+                                    ByteBuffer src = drb.buffer();
+                                    int remaining = src.remaining();
+                                    if (remaining > requestLen) {
+                                        failure = new IOException(
+                                            "Storage returned [" + remaining + "] bytes for requested length [" + requestLen + "]"
+                                        );
+                                    } else {
+                                        if (remaining > 0) {
+                                            src.get(buffer, offset, remaining);
+                                        }
+                                        copied = remaining;
+                                    }
+                                }
+                            } catch (Throwable t) {
+                                // Never let an exception escape onResponse after taking ownership of drb,
+                                // otherwise a provider catch block can double-release drb.
+                                failure = t;
+                            } finally {
+                                try {
+                                    drb.close();
+                                } catch (Throwable closeFailure) {
+                                    if (failure == null) {
+                                        failure = closeFailure;
+                                    } else {
+                                        failure.addSuppressed(closeFailure);
+                                    }
+                                }
                             }
-                            ByteBuffer src = drb.buffer();
-                            copied = src.remaining();
-                            if (copied > requestLen) {
-                                future.completeExceptionally(
-                                    new IOException("Storage returned [" + copied + "] bytes for requested length [" + requestLen + "]")
-                                );
-                                return;
-                            }
-                            if (copied > 0) {
-                                src.get(buffer, offset, copied);
+                            if (failure != null) {
+                                op.future.completeExceptionally(failure);
+                            } else if (copied != null) {
+                                op.future.complete(copied);
                             }
                         }
-                        future.complete(copied);
-                    } catch (Throwable t) {
-                        // Never let an exception escape onResponse after taking ownership of drb,
-                        // otherwise a provider catch block can double-release drb.
-                        future.completeExceptionally(t);
-                    } finally {
-                        drb.close();
+
+                        @Override
+                        public void onFailure(Exception e) {
+                            op.future.completeExceptionally(e);
+                        }
+                    });
+                } catch (Throwable t) {
+                    op.cancel(t);
+                    if (t instanceof IOException ioe) {
+                        throw ioe;
+                    }
+                    if (t instanceof RuntimeException re) {
+                        throw re;
+                    }
+                    if (t instanceof Error err) {
+                        throw err;
+                    }
+                    throw new IOException("Failed to start read on external source", t);
+                }
+
+                boolean cancelNow;
+                synchronized (op.copyLock) {
+                    cancelNow = op.cancelled;
+                    if (cancelNow == false) {
+                        op.handle = started;
+                    }
+                }
+                if (cancelNow) {
+                    try {
+                        started.close();
+                    } catch (Throwable closeFailure) {
+                        logger.debug("Ignoring failure closing cancelled read handle", closeFailure);
                     }
                 }
 
-                @Override
-                public void onFailure(Exception e) {
-                    future.completeExceptionally(e);
-                }
-            });
-
-            try {
-                return future.get();
-            } catch (InterruptedException e) {
-                synchronized (copyLock) {
-                    cancelled[0] = true;
-                }
                 try {
-                    handle.close();
-                } catch (Throwable closeFailure) {
-                    e.addSuppressed(closeFailure);
+                    return op.future.get();
+                } catch (InterruptedException e) {
+                    Throwable closeFailure = op.cancel(e);
+                    if (closeFailure != null) {
+                        e.addSuppressed(closeFailure);
+                    }
+                    Thread.currentThread().interrupt();
+                    InterruptedIOException interrupted = new InterruptedIOException("Interrupted while reading external source");
+                    interrupted.initCause(e);
+                    throw interrupted;
+                } catch (ExecutionException e) {
+                    Throwable cause = e.getCause();
+                    if (cause instanceof IOException ioe) {
+                        throw ioe;
+                    }
+                    if (cause instanceof RuntimeException re) {
+                        throw re;
+                    }
+                    if (cause instanceof Error err) {
+                        throw err;
+                    }
+                    throw new IOException("Failed to read external source", cause);
                 }
-                Thread.currentThread().interrupt();
-                InterruptedIOException interrupted = new InterruptedIOException("Interrupted while reading external source");
-                interrupted.initCause(e);
-                throw interrupted;
-            } catch (ExecutionException e) {
-                Throwable cause = e.getCause();
-                if (cause instanceof IOException ioe) {
-                    throw ioe;
+            } finally {
+                synchronized (stateLock) {
+                    inFlightReads.remove(op);
                 }
-                if (cause instanceof RuntimeException re) {
-                    throw re;
-                }
-                if (cause instanceof Error err) {
-                    throw err;
-                }
-                throw new IOException("Failed to read external source", cause);
             }
         }
 
@@ -474,32 +564,83 @@ public class OrcStorageObjectAdapter extends FileSystem {
 
         @Override
         public void close() throws IOException {
-            if (currentStream != null) {
-                currentStream.close();
+            InputStream streamToClose;
+            List<InFlightRead> opsToCancel;
+            synchronized (stateLock) {
+                if (closed) {
+                    return;
+                }
+                closed = true;
+                streamToClose = currentStream;
                 currentStream = null;
+                opsToCancel = new ArrayList<>(inFlightReads);
+                inFlightReads.clear();
+            }
+            IOException closeFailure = new IOException("Stream closed");
+            for (InFlightRead op : opsToCancel) {
+                Throwable cancelErr = op.cancel(closeFailure);
+                if (cancelErr != null) {
+                    logger.debug("Ignoring failure closing in-flight read handle during stream close", cancelErr);
+                }
+            }
+            if (streamToClose != null) {
+                streamToClose.close();
+            }
+        }
+
+        private void ensureOpen() throws IOException {
+            synchronized (stateLock) {
+                if (closed) {
+                    throw new IOException("Stream is closed");
+                }
             }
         }
 
         private void ensureStreamOpen() throws IOException {
-            if (currentStream != null) {
-                return;
+            synchronized (stateLock) {
+                if (closed) {
+                    throw new IOException("Stream is closed");
+                }
+                if (currentStream != null) {
+                    return;
+                }
+                if (position == 0) {
+                    currentStream = storageObject.newStream();
+                } else {
+                    currentStream = storageObject.newStream(position, length - position);
+                }
+                streamStartPosition = position;
             }
-            if (position == 0) {
-                currentStream = storageObject.newStream();
-            } else {
-                currentStream = storageObject.newStream(position, length - position);
-            }
-            streamStartPosition = position;
         }
 
         private void reopenStreamAt(long newPos) throws IOException {
-            if (currentStream != null) {
-                currentStream.close();
+            InputStream previous;
+            synchronized (stateLock) {
+                if (closed) {
+                    throw new IOException("Stream is closed");
+                }
+                previous = currentStream;
+                currentStream = null;
+            }
+            if (previous != null) {
+                previous.close();
             }
             long remainingBytes = length - newPos;
-            currentStream = storageObject.newStream(newPos, remainingBytes);
-            streamStartPosition = newPos;
-            position = newPos;
+            InputStream opened = storageObject.newStream(newPos, remainingBytes);
+            boolean closeOpened = false;
+            synchronized (stateLock) {
+                if (closed) {
+                    closeOpened = true;
+                } else {
+                    currentStream = opened;
+                    streamStartPosition = newPos;
+                    position = newPos;
+                }
+            }
+            if (closeOpened) {
+                opened.close();
+                throw new IOException("Stream is closed");
+            }
         }
     }
 }

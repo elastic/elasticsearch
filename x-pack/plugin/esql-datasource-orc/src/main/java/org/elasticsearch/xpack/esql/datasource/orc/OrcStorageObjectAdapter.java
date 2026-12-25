@@ -530,8 +530,8 @@ public class OrcStorageObjectAdapter extends FileSystem {
 
         @Override
         public int read() throws IOException {
-            ensureStreamOpen();
-            int b = currentStream.read();
+            InputStream stream = ensureStreamOpen();
+            int b = stream.read();
             if (b >= 0) {
                 position++;
             }
@@ -540,8 +540,8 @@ public class OrcStorageObjectAdapter extends FileSystem {
 
         @Override
         public int read(byte[] b, int off, int len) throws IOException {
-            ensureStreamOpen();
-            int bytesRead = currentStream.read(b, off, len);
+            InputStream stream = ensureStreamOpen();
+            int bytesRead = stream.read(b, off, len);
             if (bytesRead > 0) {
                 position += bytesRead;
             }
@@ -550,16 +550,16 @@ public class OrcStorageObjectAdapter extends FileSystem {
 
         @Override
         public long skip(long n) throws IOException {
-            ensureStreamOpen();
-            long skipped = currentStream.skip(n);
+            InputStream stream = ensureStreamOpen();
+            long skipped = stream.skip(n);
             position += skipped;
             return skipped;
         }
 
         @Override
         public int available() throws IOException {
-            ensureStreamOpen();
-            return currentStream.available();
+            InputStream stream = ensureStreamOpen();
+            return stream.available();
         }
 
         @Override
@@ -596,20 +596,50 @@ public class OrcStorageObjectAdapter extends FileSystem {
             }
         }
 
-        private void ensureStreamOpen() throws IOException {
-            synchronized (stateLock) {
-                if (closed) {
+        private InputStream ensureStreamOpen() throws IOException {
+            while (true) {
+                final long openPos;
+                synchronized (stateLock) {
+                    if (closed) {
+                        throw new IOException("Stream is closed");
+                    }
+                    if (currentStream != null) {
+                        return currentStream;
+                    }
+                    openPos = position;
+                }
+                // Open outside stateLock so concurrent close() can seal the stream and cancel in-flight
+                // positional reads without waiting on a blocking newStream() call. A hung newStream()
+                // itself is cancelled by the owner via StorageObject.close(), not here, because multiple
+                // streams can share one StorageObject.
+                InputStream opened = openPos == 0 ? storageObject.newStream() : storageObject.newStream(openPos, length - openPos);
+                InputStream existing = null;
+                boolean closeOpened = false;
+                boolean streamClosed = false;
+                synchronized (stateLock) {
+                    if (closed) {
+                        closeOpened = true;
+                        streamClosed = true;
+                    } else if (currentStream != null) {
+                        closeOpened = true;
+                        existing = currentStream;
+                    } else if (position != openPos) {
+                        closeOpened = true;
+                    } else {
+                        currentStream = opened;
+                        streamStartPosition = openPos;
+                        return opened;
+                    }
+                }
+                if (closeOpened) {
+                    opened.close();
+                }
+                if (streamClosed) {
                     throw new IOException("Stream is closed");
                 }
-                if (currentStream != null) {
-                    return;
+                if (existing != null) {
+                    return existing;
                 }
-                if (position == 0) {
-                    currentStream = storageObject.newStream();
-                } else {
-                    currentStream = storageObject.newStream(position, length - position);
-                }
-                streamStartPosition = position;
             }
         }
 

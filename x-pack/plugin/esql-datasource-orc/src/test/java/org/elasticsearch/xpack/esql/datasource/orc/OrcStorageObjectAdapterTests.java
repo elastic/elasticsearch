@@ -1035,6 +1035,139 @@ public class OrcStorageObjectAdapterTests extends ESTestCase {
         }
     }
 
+    public void testCloseProgressesWhileLazyOpenBlocksAndClosesLateStream() throws Exception {
+        CountDownLatch openEntered = new CountDownLatch(1);
+        CountDownLatch allowOpenReturn = new CountDownLatch(1);
+        CountDownLatch asyncReadStarted = new CountDownLatch(1);
+        AtomicBoolean asyncCancelled = new AtomicBoolean(false);
+        AtomicBoolean lateStreamClosed = new AtomicBoolean(false);
+        AtomicBoolean lateStreamInstalledAndRead = new AtomicBoolean(false);
+
+        StorageObject obj = new StorageObject() {
+            @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+            @Override
+            public StorageIdentity storageIdentity() {
+                return NOOP_IDENTITY;
+            }
+
+            @Override
+            public InputStream newStream() throws IOException {
+                return newStream(0, length());
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) throws IOException {
+                openEntered.countDown();
+                try {
+                    if (allowOpenReturn.await(10, TimeUnit.SECONDS) == false) {
+                        throw new IOException("Timed out waiting to release blocked open");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted waiting to release blocked open", e);
+                }
+                return new ByteArrayInputStream(new byte[] { 1, 2, 3, 4 }) {
+                    @Override
+                    public int read() {
+                        lateStreamInstalledAndRead.set(true);
+                        return super.read();
+                    }
+
+                    @Override
+                    public void close() throws IOException {
+                        lateStreamClosed.set(true);
+                        super.close();
+                    }
+                };
+            }
+
+            @Override
+            public Releasable startReadBytesAsync(
+                long position,
+                long length,
+                DirectBufferFactory factory,
+                Executor executor,
+                ActionListener<DirectReadBuffer> listener
+            ) {
+                asyncReadStarted.countDown();
+                return () -> asyncCancelled.set(true);
+            }
+
+            @Override
+            public long length() {
+                return 4;
+            }
+
+            @Override
+            public Instant lastModified() {
+                return Instant.EPOCH;
+            }
+
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public StoragePath path() {
+                return StoragePath.of("memory://blocked-open.orc");
+            }
+        };
+
+        OrcStorageObjectAdapter.StorageObjectInputStream in = new OrcStorageObjectAdapter.StorageObjectInputStream(
+            obj,
+            footerByteCache,
+            NoopCircuitBreaker.INSTANCE
+        );
+        ExecutorService executor = Executors.newFixedThreadPool(3);
+        try {
+            Future<Exception> asyncReadFuture = executor.submit(() -> {
+                try {
+                    in.read(0, new byte[4], 0, 4);
+                    return null;
+                } catch (Exception e) {
+                    return e;
+                }
+            });
+            assertTrue("positional async read should start", asyncReadStarted.await(5, TimeUnit.SECONDS));
+
+            Future<Exception> openReadFuture = executor.submit(() -> {
+                try {
+                    in.read();
+                    return null;
+                } catch (Exception e) {
+                    return e;
+                }
+            });
+            assertTrue("lazy newStream should be entered", openEntered.await(5, TimeUnit.SECONDS));
+
+            // close() must finish immediately while newStream() is still blocked on allowOpenReturn,
+            // and must cancel the in-flight positional async read right away.
+            Future<Void> closeFuture = executor.submit(() -> {
+                in.close();
+                return null;
+            });
+            closeFuture.get(5, TimeUnit.SECONDS);
+            assertTrue("close must cancel in-flight async read even while lazy open blocks", asyncCancelled.get());
+            Exception asyncErr = asyncReadFuture.get(5, TimeUnit.SECONDS);
+            assertNotNull("in-flight async read must fail on close", asyncErr);
+
+            // Release the blocked open: the late stream must be closed and never installed or read.
+            allowOpenReturn.countDown();
+            Exception openErr = openReadFuture.get(5, TimeUnit.SECONDS);
+            assertNotNull("lazy open completing after close must fail", openErr);
+            assertTrue(openErr instanceof IOException);
+            assertTrue("late stream returned after close must be closed", lateStreamClosed.get());
+            assertFalse("late stream must not be read after close", lateStreamInstalledAndRead.get());
+        } finally {
+            allowOpenReturn.countDown();
+            executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
     private StorageObject createCountingRangeReadStorageObject(byte[] data, AtomicInteger rangeReadCount) {
         return new StorageObject() {
             @Override

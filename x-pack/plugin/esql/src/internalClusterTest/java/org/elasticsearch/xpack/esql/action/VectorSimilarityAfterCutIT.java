@@ -38,8 +38,8 @@ import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
- * A vector similarity function after a cut runs in the loader of the vector field on the data nodes, so only the score crosses
- * the exchange.
+ * A vector similarity function after a cut runs in the loader of the vector field on the data nodes, for the rows of the node cut,
+ * so only the score crosses the exchange.
  */
 public class VectorSimilarityAfterCutIT extends AbstractEsqlIntegTestCase {
     private static final String INDEX = "vector_similarity_after_cut";
@@ -144,6 +144,29 @@ public class VectorSimilarityAfterCutIT extends AbstractEsqlIntegTestCase {
             assertThat(((Number) run.rows().get(row).get(1)).doubleValue(), closeTo(cosine(expected.get(row)), 1e-5));
         }
         assertOnlyTheScoreIsLoaded(run);
+    }
+
+    /** The node reduce driver reads rows of every shard of the node, also when the shards are searched in several batches. */
+    public void testRescoreWithTheShardsInSeveralBatches() {
+        Run run = profiled(
+            cut() + " | EVAL s = V_COSINE(vec, " + QUERY_VECTOR + ") | SORT s DESC, unique_sort | LIMIT 5 | KEEP unique_sort, s",
+            true,
+            Settings.builder().put(QueryPragmas.MAX_CONCURRENT_SHARDS_PER_NODE.getKey(), 1).build()
+        );
+        List<Integer> expected = best(44, 63, 5);
+        for (int row = 0; row < 5; row++) {
+            assertThat(((Number) run.rows().get(row).get(0)).intValue(), equalTo(expected.get(row)));
+        }
+        assertOnlyTheScoreIsLoaded(run);
+    }
+
+    /** Without the node reduce, the data drivers score the rows of their own cut, and the rows are the same. */
+    public void testRescoreWithoutTheNodeReduce() {
+        String query = cut() + " | EVAL s = V_COSINE(vec, " + QUERY_VECTOR + ") | SORT s DESC, unique_sort | LIMIT 5 | KEEP unique_sort, s";
+        Run withNodeReduce = profiled(query);
+        Run withoutNodeReduce = profiled(query, true, Settings.builder().put(QueryPragmas.NODE_LEVEL_REDUCTION.getKey(), false).build());
+        assertThat(withoutNodeReduce.rows(), equalTo(withNodeReduce.rows()));
+        assertOnlyTheScoreIsLoaded(withoutNodeReduce);
     }
 
     public void testRescoreAfterAPlainLimit() {
@@ -392,7 +415,7 @@ public class VectorSimilarityAfterCutIT extends AbstractEsqlIntegTestCase {
     }
 
     /** The data nodes score the rows of their local cut, not every document of the index. */
-    public void testScoresTheRowsOfTheLocalCutOnly() {
+    public void testScoresTheRowsOfTheNodeCutOnly() {
         Run run = profiled(
             "FROM "
                 + INDEX
@@ -401,7 +424,7 @@ public class VectorSimilarityAfterCutIT extends AbstractEsqlIntegTestCase {
                 + ") | SORT s DESC, unique_sort | LIMIT 5"
         );
         assertThat(run.scored(), greaterThan(0L));
-        assertThat(run.scored(), lessThanOrEqualTo((long) SHARDS * 10));
+        assertThat(run.scored(), lessThanOrEqualTo((long) internalCluster().numDataNodes() * 10));
     }
 
     public void testScoreFeedsAnAggregation() {
@@ -544,7 +567,7 @@ public class VectorSimilarityAfterCutIT extends AbstractEsqlIntegTestCase {
             + INDEX
             + " METADATA _id, _index, _score | FORK (WHERE "
             + payloadIn(12)
-            + " | SORT _score DESC | LIMIT 20) (WHERE unique_sort > 40 | SORT unique_sort DESC | LIMIT 20) | FUSE"
+            + " | SORT _score DESC, unique_sort | LIMIT 20) (WHERE unique_sort > 40 | SORT unique_sort DESC | LIMIT 20) | FUSE"
             + " | SORT _score DESC, unique_sort | LIMIT 10"
             + " | EVAL s = V_COSINE(vec, [1, 2, 3]) | SORT s DESC, unique_sort | LIMIT 5 | KEEP unique_sort, s";
         Run expected = profiled(query, false);
@@ -635,10 +658,15 @@ public class VectorSimilarityAfterCutIT extends AbstractEsqlIntegTestCase {
     }
 
     private Run profiled(String query, boolean evaluateOnDataNodes) {
+        return profiled(query, evaluateOnDataNodes, Settings.EMPTY);
+    }
+
+    private Run profiled(String query, boolean evaluateOnDataNodes, Settings more) {
         Settings pragmas = Settings.builder()
             .put(QueryPragmas.TASK_CONCURRENCY.getKey(), 1)
             .put(QueryPragmas.DATA_PARTITIONING.getKey(), "shard")
             .put(QueryPragmas.EVALUATE_ON_DATA_NODES.getKey(), evaluateOnDataNodes)
+            .put(more)
             .build();
         EsqlQueryRequest request = syncEsqlQueryRequest(query).acceptedPragmaRisks(true).pragmas(new QueryPragmas(pragmas)).profile(true);
         try (EsqlQueryResponse response = client().execute(EsqlQueryAction.INSTANCE, request).actionGet(1, TimeUnit.MINUTES)) {

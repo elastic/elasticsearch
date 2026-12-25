@@ -18,18 +18,14 @@ import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import java.util.EnumSet;
 
 /**
- * Plans of vector similarity functions after a cut: the function runs below the global cut, and the data driver computes it in
- * the loader of the vector field.
+ * Plans of vector similarity functions after a cut: the function runs below the global cut, in the node reduce driver, which
+ * reads the vectors of the rows its {@code TopN} keeps.
  */
 public class VectorSimilarityAfterCutGoldenTests extends GoldenTestCase {
     private static final QueryPragmas PRAGMAS = new QueryPragmas(
         Settings.builder().put(QueryPragmas.EVALUATE_ON_DATA_NODES.getKey(), true).build()
     );
-    private static final EnumSet<Stage> STAGES = EnumSet.of(
-        Stage.LOGICAL_OPTIMIZATION,
-        Stage.PHYSICAL_OPTIMIZATION,
-        Stage.NODE_REDUCE_LOCAL_PHYSICAL_OPTIMIZATION
-    );
+    private static final EnumSet<Stage> STAGES = EnumSet.of(Stage.LOGICAL_OPTIMIZATION, Stage.NODE_REDUCE);
 
     @ParametersFactory(argumentFormatting = "%1$s")
     public static Iterable<Object[]> parameters() {

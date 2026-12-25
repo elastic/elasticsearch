@@ -9,15 +9,21 @@ package org.elasticsearch.xpack.stateless.lucene;
 
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.StringField;
+import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.IndexFileNames;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.SegmentCommitInfo;
 import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FSDirectory;
+import org.apache.lucene.store.FilterDirectory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
+import org.apache.lucene.store.MMapDirectory;
+import org.apache.lucene.store.MemorySegmentAccessInput;
+import org.apache.lucene.store.NativeFSLockFactory;
 import org.apache.lucene.tests.mockfile.FilterFileChannel;
 import org.apache.lucene.tests.mockfile.FilterFileSystemProvider;
 import org.elasticsearch.blobcache.common.BlobCacheBufferedIndexInput;
@@ -38,6 +44,7 @@ import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.env.TestEnvironment;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.index.store.FsDirectoryFactory;
 import org.elasticsearch.index.store.LuceneFilesExtensions;
 import org.elasticsearch.index.store.PluggableDirectoryMetricsHolder;
 import org.elasticsearch.index.store.ThreadLocalDirectoryMetricHolder;
@@ -62,6 +69,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.FileAttribute;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -75,8 +83,11 @@ import static org.elasticsearch.xpack.stateless.commits.BlobLocationTestUtils.cr
 import static org.elasticsearch.xpack.stateless.commits.BlobLocationTestUtils.createBlobLocation;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -539,6 +550,65 @@ public class IndexDirectoryTests extends ESTestCase {
                 }
             }
         }
+    }
+
+    public void testCompoundFileCreationUsesNIO() throws IOException {
+        final Path path = PathUtils.get(createTempDir().toString());
+        final Set<String> mappedOnReadOnce = new HashSet<>(); // files whose READONCE read was memory mapped
+        final Set<String> mappedOnRead = new HashSet<>(); // files whose regular read was memory mapped
+        try (
+            IndexDirectory directory = new IndexDirectory(
+                new FsDirectoryFactory.HybridDirectory(NativeFSLockFactory.INSTANCE, new MMapDirectory(path), 64),
+                new IndexBlobStoreCacheDirectory(mockedCacheService(), null),
+                null,
+                true
+            )
+        ) {
+            final Directory recordingDirectory = new FilterDirectory(directory) {
+                @Override
+                public IndexInput openInput(String name, IOContext context) throws IOException {
+                    final IndexInput input = super.openInput(name, context);
+
+                    // records the memory mapped reads of per-segment files (i.e., not of `segments_N`)
+                    if (IndexFileNames.CODEC_FILE_PATTERN.matcher(name).matches() && isMemoryMapped(input)) {
+                        // The test writes a segment with a compound file through `HybridDirectory`. Lucene builds the compound file by
+                        // reading each of the segment's files (`.tim`, etc.) with `READONCE` through `Directory.openChecksumInput`
+                        // (e.g., see Lucene's `Lucene90CompoundFormat.writeCompoundFile`), and we verify that none of those reads
+                        // are memory mapped (i.e., `mappedOnReadOnce` is empty).
+
+                        // We want to keep reads (e.g., reading the `.tim` file) memory mapped for performance reasons. Reads use the
+                        // `DEFAULT` context, so we do not introduce the `ReadOnceAnyThread` hint for them, and we therefore expect
+                        // files to still be memory mapped during reading (see `IndexDirectory.openInput`).
+                        (context == IOContext.READONCE ? mappedOnReadOnce : mappedOnRead).add(name);
+                    }
+                    return input;
+                }
+            };
+
+            try (IndexWriter indexWriter = new IndexWriter(recordingDirectory, new IndexWriterConfig().setUseCompoundFile(true))) {
+                for (int i = 0; i < 10; i++) {
+                    final Document doc = new Document();
+                    doc.add(new StringField("id", Integer.toString(i), StringField.Store.YES));
+                    indexWriter.addDocument(doc);
+                }
+                indexWriter.commit();
+            }
+
+            // open directory and read, so that we populate `mappedOnRead`
+            try (DirectoryReader reader = DirectoryReader.open(recordingDirectory)) {
+                assertThat(reader.numDocs(), equalTo(10));
+            }
+        }
+
+        // during reading, the compound file is memory mapped
+        assertThat(mappedOnRead, hasItem(endsWith(".cfs")));
+        // during the compound-file creation, files are not memory mapped
+        assertThat(mappedOnReadOnce, empty());
+    }
+
+    private static boolean isMemoryMapped(IndexInput input) {
+        assertThat(input, instanceOf(IndexDirectory.ReopeningIndexInput.class));
+        return ((IndexDirectory.ReopeningIndexInput) input).getDelegate().getDelegate() instanceof MemorySegmentAccessInput;
     }
 
     private static TestThreadPool getThreadPool(String name) {

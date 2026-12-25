@@ -132,6 +132,12 @@ public class SearchRequest extends UntypedActionRequest implements IndicesReques
      */
     private boolean bufferSubSearchResponseForMultiSearch = false;
 
+    /**
+     * Whether this search charges the requests that carry its query to other nodes while they are sent, see
+     * {@link #setChargeQueryRequestsWhileSent()}.
+     */
+    private boolean chargeQueryRequestsWhileSent = false;
+
     @Nullable
     private String projectRouting;
 
@@ -276,6 +282,7 @@ public class SearchRequest extends UntypedActionRequest implements IndicesReques
         this.resolvedIndexExpressions = searchRequest.resolvedIndexExpressions;
         this.resolvedTargetProjects = searchRequest.resolvedTargetProjects;
         this.bufferSubSearchResponseForMultiSearch = searchRequest.bufferSubSearchResponseForMultiSearch;
+        this.chargeQueryRequestsWhileSent = searchRequest.chargeQueryRequestsWhileSent;
     }
 
     /**
@@ -505,6 +512,20 @@ public class SearchRequest extends UntypedActionRequest implements IndicesReques
 
     boolean bufferSubSearchResponseForMultiSearch() {
         return bufferSubSearchResponseForMultiSearch;
+    }
+
+    /**
+     * Marks this search to charge the requests that carry its query to other nodes to the request breaker while they are sent, see
+     * {@link SearchTask#chargeQueryRequestsWhileSent()}. For the searches that expand collapsed hits: their query holds the values that
+     * the lookups of the search they expand resolved, and the lookup reservation of that search charges no copies of them. Not
+     * serialized, since those searches run on the node of the search they expand.
+     */
+    void setChargeQueryRequestsWhileSent() {
+        this.chargeQueryRequestsWhileSent = true;
+    }
+
+    boolean chargeQueryRequestsWhileSent() {
+        return chargeQueryRequestsWhileSent;
     }
 
     /**

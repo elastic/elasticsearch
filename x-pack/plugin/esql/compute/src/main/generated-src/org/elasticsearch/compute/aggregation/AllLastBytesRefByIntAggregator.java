@@ -95,29 +95,12 @@ public class AllLastBytesRefByIntAggregator {
         }
     }
 
-    private static int dominantTimestampAtPosition(int position, IntBlock timestamps) {
-        assert timestamps.isNull(position) == false : "The timestamp is null at this position";
-        int lo = timestamps.getFirstValueIndex(position);
-        int hi = lo + timestamps.getValueCount(position);
-        int result = timestamps.getInt(lo++);
-
-        for (int i = lo; i < hi; i++) {
-            result = Math.max(result, timestamps.getInt(i));
-        }
-
-        return result;
-    }
-
     public static void combine(AllIntBytesRefState current, @Position int position, BytesRefBlock values, IntBlock timestamps) {
-        int timestamp = timestamps.isNull(position) ? -1 : dominantTimestampAtPosition(position, timestamps);
         boolean timestampPresent = timestamps.isNull(position) == false;
+        int timestamp = timestampPresent ? AbstractAllByIntGroupingState.dominantLastKey(position, timestamps) : -1;
 
-        if (current.observed() == false) {
-            // We never saw a timestamp before, regardless of nullability.
+        if (AbstractAllByIntGroupingState.lastWins(current.observed(), current.v1Seen(), current.v1(), timestampPresent, timestamp)) {
             overrideState(current, timestampPresent, timestamp, values, position);
-        } else if (timestampPresent && (current.v1Seen() == false || timestamp > current.v1())) {
-            // The incoming timestamp wins against the current one because the latter was either null or older/newer.
-            overrideState(current, true, timestamp, values, position);
         }
     }
 
@@ -133,17 +116,7 @@ public class AllLastBytesRefByIntAggregator {
             return;
         }
 
-        if (current.observed()) {
-            // Both the incoming shard and the current shard observed a value, so we must compare timestamps.
-            if (current.v1Seen() == false && timestampPresent == false) {
-                // Both observations have null timestamps. No work is needed.
-                return;
-            }
-            if (timestampPresent && (current.v1Seen() == false || timestamp > current.v1())) {
-                overrideState(current, timestampPresent, timestamp, values, 0);
-            }
-        } else {
-            // The incoming state has observed a value, but we didn't. So we must update.
+        if (AbstractAllByIntGroupingState.lastWins(current.observed(), current.v1Seen(), current.v1(), timestampPresent, timestamp)) {
             overrideState(current, timestampPresent, timestamp, values, 0);
         }
     }
@@ -157,8 +130,9 @@ public class AllLastBytesRefByIntAggregator {
     }
 
     public static void combine(GroupingState current, int group, @Position int position, BytesRefBlock values, IntBlock timestamps) {
-        int timestamp = timestamps.isNull(position) ? 0 : dominantTimestampAtPosition(position, timestamps);
-        current.collectValue(group, timestamps.isNull(position) == false, timestamp, position, values);
+        boolean timestampPresent = timestamps.isNull(position) == false;
+        int timestamp = timestampPresent ? AbstractAllByIntGroupingState.dominantLastKey(position, timestamps) : 0;
+        current.collectValue(group, timestampPresent, timestamp, position, values);
     }
 
     public static void combineIntermediate(
@@ -195,8 +169,6 @@ public class AllLastBytesRefByIntAggregator {
          */
         private ObjectArray<BytesRefArray> tailValues;
 
-        private int maxGroupId = -1;
-
         GroupingState(BigArrays bigArrays, CircuitBreaker breaker) {
             super(bigArrays);
             this.breaker = breaker;
@@ -213,20 +185,11 @@ public class AllLastBytesRefByIntAggregator {
         }
 
         void collectValue(int group, boolean timestampPresent, int timestamp, int position, BytesRefBlock valuesBlock) {
-            if (group <= maxGroupId) {
-                if (hasValue(group) == false // We never saw this group before, even if it's within bounds.
-                    || (nullKey(group) && timestampPresent) // Or, the incoming non-null timestamp wins against the null one in the state.
-                    || (timestampPresent && timestamp > key(group)) // Or, we found a better timestamp for this group.
-                ) {
-                    updateValue(group, timestampPresent, timestamp, valuesBlock, position);
-                }
-            } else {
-                // We must grow all arrays to accommodate this group id
-                grow(group);
-                maxGroupId = group;
+            if (lastReplacesGroup(group, timestampPresent, timestamp)) {
+                ensureGroupCapacity(group);
                 updateValue(group, timestampPresent, timestamp, valuesBlock, position);
+                trackGroupId(group);
             }
-            trackGroupId(group);
         }
 
         private void updateValue(int group, boolean timestampPresent, int timestamp, BytesRefBlock valuesBlock, int position) {
@@ -297,7 +260,7 @@ public class AllLastBytesRefByIntAggregator {
                     // itself was collected. A lower id can be selected because another aggregator created
                     // it. Emitting that id as timestamp-present uses the unset key (often -1 or 0), which
                     // then wins a FIRST merge.
-                    if (group <= maxGroupId && hasValue(group)) {
+                    if (collected(group)) {
                         observedBlockBuilder.appendBoolean(true);
                         hasTimestampBuilder.appendBoolean(nullKey(group) == false);
                         timestampsBuilder.appendInt(key(group));
@@ -356,7 +319,7 @@ public class AllLastBytesRefByIntAggregator {
             try (var valuesBuilder = blockFactory.newBytesRefBlockBuilder(groups.getPositionCount())) {
                 for (int p = 0; p < groups.getPositionCount(); p++) {
                     int group = groups.getInt(p);
-                    if (group > maxGroupId || hasValue(group) == false || nullValue(group)) {
+                    if (collected(group) == false || nullValue(group)) {
                         valuesBuilder.appendNull();
                         continue;
                     }

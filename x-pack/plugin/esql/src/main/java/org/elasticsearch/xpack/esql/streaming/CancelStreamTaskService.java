@@ -43,10 +43,9 @@ import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
  * <p>
  * This service does not wait for the writer. {@link DeleteStreamResultsService} does, before it deletes the stream.
  * <p>
- * TODO: the caller is not checked yet. As in the async delete, only a user with the {@code cancel_task} privilege or the owner of the
- *  stream may cancel it. The owner is the user who sent the POST: it is read from the origin headers of the stream task, or from the stored
- *  metadata when no stream task is running here. Any other caller must get a {@link org.elasticsearch.ResourceNotFoundException}, whether
- *  or not the stream exists. Until then this service must not be reachable from a REST or transport action.
+ * The caller is not checked here: {@link DeleteStreamResultsService} checks that the caller may delete the stream before it cancels
+ * the stream task, as {@code DeleteAsyncResultsService} does for async results. Until another action checks it too, this service must
+ * not be reachable from a REST or transport action other than through that service.
  */
 public class CancelStreamTaskService {
 

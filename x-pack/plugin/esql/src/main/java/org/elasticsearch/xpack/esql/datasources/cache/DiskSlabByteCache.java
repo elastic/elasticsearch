@@ -2352,6 +2352,11 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             return;
         }
         int exactLen = task.encodedLength;
+        // Skip before slab rotation so a duplicate ticketed write cannot evict the live slot
+        // it duplicates; commitSlotUnderPublishLock remains the authoritative publish fence.
+        if (task.ticket != 0L && hasLiveSlotWithTicketAtLeast(task.key, task.ticket)) {
+            return;
+        }
         Slab target = ensureActiveSlab(ring, exactLen, 1, task.stats);
         if (target == null) {
             drops.incrementAndGet();

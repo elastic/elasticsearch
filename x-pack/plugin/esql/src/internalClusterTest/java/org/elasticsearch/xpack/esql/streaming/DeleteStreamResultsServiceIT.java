@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.streaming;
 
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.ResourceNotFoundException;
@@ -32,8 +33,10 @@ import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.project.AbstractProjectResolver;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexNotFoundException;
@@ -45,6 +48,11 @@ import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.xpack.core.ClientHelper;
+import org.elasticsearch.xpack.core.security.SecurityContext;
+import org.elasticsearch.xpack.core.security.action.user.HasPrivilegesAction;
+import org.elasticsearch.xpack.core.security.authc.Authentication;
+import org.elasticsearch.xpack.core.security.user.User;
 import org.elasticsearch.xpack.esql.action.AbstractEsqlIntegTestCase;
 import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryAction;
@@ -57,6 +65,8 @@ import java.io.UncheckedIOException;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
@@ -67,7 +77,9 @@ import java.util.function.Consumer;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
@@ -78,6 +90,9 @@ import static org.hamcrest.Matchers.sameInstance;
  * {@link DeleteStreamResultsService} against the real stream index and the real {@link TaskManager} of one node. Streams are stored
  * directly and stream tasks are registered by hand; {@code CancelStreamTaskServiceIT} and {@code SystemIndexStreamDeleterIT} test the
  * cancel and the deleter on their own.
+ * <p>
+ * Most tests let the caller through as a user with the {@code cancel_task} privilege, see {@link #callerWithCancelTaskPrivilege()},
+ * which skips the owner check. The tests of the owner check use the real {@link StreamSearchSecurity}.
  */
 public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
 
@@ -427,6 +442,351 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         assertThat(pageExists(id, 0), is(true));
     }
 
+    // ---- the owner check, for a caller without the cancel_task privilege: a stored stream ----
+
+    public void testOwnerDeletesTheirStoredStream() {
+        Authentication owner = user("owner");
+        int pages = randomIntBetween(0, 3);
+        String id = store(started(streamId(), headersOf(owner)), pages, randomFrom(Final.values()));
+        assertThat(deleteAs(owner, id).response, is(AcknowledgedResponse.TRUE));
+        assertNothingStored(id, pages);
+    }
+
+    public void testStoredStreamOfAnotherUserIsNotFoundAndStaysStored() {
+        Authentication owner = user("owner");
+        String id = store(started(streamId(), headersOf(owner)), 1, Final.COMPLETE);
+        List<String> requests = Collections.synchronizedList(new ArrayList<>());
+        assertNotFound(id, deleteAs(user("other"), ownerCheckingService(recording(requests)), id).failure);
+        assertThat("only the read of the check", requests, contains(TransportGetAction.TYPE.name()));
+        assertStillStored(id);
+        // Its owner still finds it.
+        assertThat(deleteAs(owner, id).response, is(AcknowledgedResponse.TRUE));
+        assertNothingStored(id, 1);
+    }
+
+    public void testStreamThatIsNotStoredIsNotFoundForACallerThatIsNotItsOwner() {
+        String id = streamId().encoded();
+        assertNotFound(id, deleteAs(user("other"), id).failure);
+    }
+
+    public void testStreamStoredWithSecurityOffIsDeletedByACallerThatIsNotAuthenticated() {
+        String id = storeStream(2, Final.COMPLETE);
+        assertThat(delete(ownerCheckingService(), id), is(AcknowledgedResponse.TRUE));
+        assertNothingStored(id, 2);
+    }
+
+    public void testStoredStreamWithAnOwnerIsNotFoundForACallerThatIsNotAuthenticated() {
+        String id = store(started(streamId(), headersOf(user("owner"))), 1, Final.COMPLETE);
+        assertNotFound(id, deleteFailure(ownerCheckingService(), id));
+        assertStillStored(id);
+    }
+
+    public void testExpiredStoredStreamIsNotFoundForItsOwnerAndForAnotherUser() {
+        Authentication owner = user("owner");
+        String id = store(started(streamId(), Instant.now().minusSeconds(3600), headersOf(owner)), 1, Final.COMPLETE);
+        List<String> requests = Collections.synchronizedList(new ArrayList<>());
+        DeleteStreamResultsService service = ownerCheckingService(recording(requests));
+        assertNotFound(id, deleteAs(user("other"), service, id).failure);
+        assertThat("refused by the check: only its read", requests, contains(TransportGetAction.TYPE.name()));
+
+        requests.clear();
+        // The owner passes the check, which does not look at the expiry, and the deleter then reads the stream and finds it expired.
+        assertNotFound(id, deleteAs(owner, service, id).failure);
+        assertThat(requests, contains(TransportGetAction.TYPE.name(), TransportGetAction.TYPE.name()));
+        assertThat(metadata(id), notNullValue());
+        assertThat(pageExists(id, 0), is(true));
+    }
+
+    // ---- the owner check: a stream task on this node ----
+
+    public void testOwnerStopsAndDeletesTheirRunningStream() {
+        Authentication owner = user("owner");
+        EsqlStreamQueryRequestTask task = registerStreamTask();
+        task.setOriginHeaders(headersOf(owner));
+        String id = store(started(task.streamId(), headersOf(owner)), 1, null);
+        writerFinishesAfterCancel(task, () -> indexMetadata(metadata(id).canceled(10, 1, 1)));
+        assertThat(deleteAs(owner, id).response, is(AcknowledgedResponse.TRUE));
+        assertThat(task.isCancelled(), is(true));
+        assertNothingStored(id, 1);
+    }
+
+    public void testRunningStreamOfAnotherUserIsNotFoundAndKeepsRunning() {
+        Authentication owner = user("owner");
+        EsqlStreamQueryRequestTask task = registerStreamTask();
+        task.setOriginHeaders(headersOf(owner));
+        String id = store(started(task.streamId(), headersOf(owner)), 1, null);
+        List<String> requests = Collections.synchronizedList(new ArrayList<>());
+        DeleteStreamResultsService service = ownerCheckingService(recording(requests));
+        // also a caller that is not authenticated: a stream with an owner is not theirs
+        Outcome outcome = randomBoolean() ? deleteAs(user("other"), service, id) : new Outcome(null, deleteFailure(service, id));
+        assertNotFound(id, outcome.failure);
+        assertThat("nothing was read, cancelled or deleted", requests, empty());
+        assertThat(task.isCancelled(), is(false));
+        assertThat(metadata(id).status(), is(StreamMetadata.Status.RUNNING));
+        assertStillStored(id);
+    }
+
+    public void testStreamTaskWithoutOriginHeadersHasNoOwner() {
+        // The stream POST sets the headers right after it registers the task: until then nobody but a privileged caller may delete.
+        EsqlStreamQueryRequestTask task = registerStreamTask();
+        String id = task.streamId().encoded();
+        List<String> requests = Collections.synchronizedList(new ArrayList<>());
+        assertNotFound(id, deleteAs(user("anyone"), ownerCheckingService(recording(requests)), id).failure);
+        assertThat(requests, empty());
+        assertThat(task.isCancelled(), is(false));
+    }
+
+    public void testRunningStreamStartedWithSecurityOffIsStoppedByACallerThatIsNotAuthenticated() {
+        EsqlStreamQueryRequestTask task = registerStreamTask();
+        task.setOriginHeaders(Map.of());
+        assertThat(delete(ownerCheckingService(), task.streamId().encoded()), is(AcknowledgedResponse.TRUE));
+        assertThat(task.isCancelled(), is(true));
+    }
+
+    // ---- the cancel_task privilege ----
+
+    public void testCancelTaskPrivilegeDeletesTheStoredStreamOfAnotherUser() {
+        String id = store(started(streamId(), headersOf(user("owner"))), 1, Final.COMPLETE);
+        assertThat(deleteAs(user("admin"), service(client(nodeName)), id).response, is(AcknowledgedResponse.TRUE));
+        assertNothingStored(id, 1);
+    }
+
+    public void testCancelTaskPrivilegeStopsTheRunningStreamOfAnotherUser() {
+        EsqlStreamQueryRequestTask task = registerStreamTask();
+        task.setOriginHeaders(headersOf(user("owner")));
+        String id = task.streamId().encoded();
+        assertThat(deleteAs(user("admin"), service(client(nodeName)), id).response, is(AcknowledgedResponse.TRUE));
+        assertThat(task.isCancelled(), is(true));
+    }
+
+    public void testFailedPrivilegeLookupCountsAsNoPrivilege() {
+        Authentication owner = user("owner");
+        Client failingLookup = new FilterClient(client(nodeName)) {
+            @Override
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (action == HasPrivilegesAction.INSTANCE) {
+                    listener.onFailure(new ElasticsearchException("simulated failure of the privilege lookup"));
+                } else {
+                    super.doExecute(action, request, listener);
+                }
+            }
+        };
+        String id = store(started(streamId(), headersOf(owner)), 1, Final.COMPLETE);
+        assertNotFound(id, deleteAs(user("admin"), ownerCheckingService(failingLookup), id).failure);
+        assertStillStored(id);
+        assertThat(
+            "the owner may delete",
+            deleteAs(owner, ownerCheckingService(failingLookup), id).response,
+            is(AcknowledgedResponse.TRUE)
+        );
+        assertNothingStored(id, 1);
+    }
+
+    // ---- a check that fails is the same 404 as a stream that is not stored, whoever asks ----
+
+    public void testStoredStreamWithAnUnknownStatusIsNotFoundForAnyCaller() throws IOException {
+        Authentication owner = user("owner");
+        StreamMetadata stream = started(streamId(), headersOf(owner)).complete(false, 10, 0, 0);
+        String id = stream.streamId();
+        // as a newer node may have stored it
+        IndexRequest request = StreamMetadataDocument.indexRequest(stream);
+        Map<String, Object> source = new HashMap<>(request.sourceAsMap());
+        source.put(EsqlStreamResultsIndexDescriptor.STREAM_STATUS, "STATUS_OF_A_NEWER_NODE");
+        client().index(request.source(source)).actionGet();
+        ensureGreen(INDEX);
+
+        assertNotFound(id, deleteAs(randomBoolean() ? owner : user("other"), id).failure);
+        assertThat("the stream stays stored", getDocument(id, id).isExists(), is(true));
+    }
+
+    public void testFailedReadOfTheOwnerCheckIsNotFoundForAnyCaller() {
+        Authentication owner = user("owner");
+        String id = store(started(streamId(), headersOf(owner)), 1, Final.COMPLETE);
+        // not a 404: a server that is overloaded, or one that failed
+        Exception failure = randomBoolean()
+            ? new EsRejectedExecutionException("simulated rejection")
+            : new IllegalStateException("simulated failure of the read");
+        DeleteStreamResultsService service = ownerCheckingService(failingGets(failure));
+        assertNotFound(id, deleteAs(randomBoolean() ? owner : user("other"), service, id).failure);
+        assertStillStored(id);
+    }
+
+    // ---- the stream task is looked up in the callback of the privilege lookup ----
+
+    public void testStreamTaskOfTheProjectOfTheRequestIsFoundWhenThePrivilegeLookupAnswersOnAnotherThread() {
+        EsqlStreamQueryRequestTask task = registerStreamTask(randomFrom(ProjectId.DEFAULT.id(), null));
+        task.setOriginHeaders(Map.of());
+        DeleteStreamResultsService service = multiProjectService(noPrivilegeAnsweredOnAnotherThread());
+        assertThat(inDefaultProject(l -> service.delete(task.streamId(), false, l)).response, is(AcknowledgedResponse.TRUE));
+        assertThat(task.isCancelled(), is(true));
+    }
+
+    public void testStreamTaskOfAnotherProjectIsNotFoundWhenThePrivilegeLookupAnswersOnAnotherThread() {
+        EsqlStreamQueryRequestTask task = registerStreamTask("another-project");
+        task.setOriginHeaders(Map.of());
+        DeleteStreamResultsService service = multiProjectService(noPrivilegeAnsweredOnAnotherThread());
+        // no task in the project of the request, and nothing stored: not found, and the task of the other project is left alone
+        assertNotFound(task.streamId().encoded(), inDefaultProject(l -> service.delete(task.streamId(), false, l)).failure);
+        assertThat(task.isCancelled(), is(false));
+    }
+
+    public void testFailureInTheCallbackOfThePrivilegeLookupFailsTheDeleteOnce() {
+        IllegalStateException noProject = new IllegalStateException("no project in the context");
+        ProjectResolver resolver = new ProjectResolver() {
+            @Override
+            public ProjectId getProjectId() {
+                throw noProject;
+            }
+
+            @Override
+            public boolean supportsMultipleProjects() {
+                return true;
+            }
+
+            @Override
+            public <E extends Exception> void executeOnProject(ProjectId projectId, CheckedRunnable<E> body) throws E {
+                body.run();
+            }
+        };
+        EsqlStreamQueryRequestTask task = registerStreamTask();
+        task.setOriginHeaders(Map.of());
+        List<String> requests = Collections.synchronizedList(new ArrayList<>());
+        Client client = recording(requests);
+        DeleteStreamResultsService service = new DeleteStreamResultsService(
+            new CancelStreamTaskService(taskManager, client, resolver),
+            randomBoolean() ? callerWithCancelTaskPrivilege() : new StreamSearchSecurity(securityContext(), client),
+            client,
+            threadPool
+        );
+        List<Exception> failures = Collections.synchronizedList(new ArrayList<>());
+        AtomicInteger acknowledged = new AtomicInteger();
+        service.delete(task.streamId(), randomBoolean(), ActionListener.wrap(r -> acknowledged.incrementAndGet(), failures::add));
+        assertThat(acknowledged.get(), equalTo(0));
+        assertThat("the delete fails once, with the failure of the callback", failures, contains(sameInstance(noProject)));
+        assertThat("nothing was cancelled", task.isCancelled(), is(false));
+        assertThat("nothing was read or deleted", requests, empty());
+    }
+
+    // ---- helpers: the owner check, in the order the tests above call them ----
+
+    private static Authentication user(String name) {
+        return Authentication.newRealmAuthentication(new User(name, "role"), new Authentication.RealmRef("realm", "file", "node"));
+    }
+
+    private Map<String, String> headersOf(Authentication user) {
+        ThreadContext context = new ThreadContext(Settings.EMPTY);
+        try {
+            user.writeToContext(context);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return ClientHelper.getPersistableSafeSecurityHeaders(
+            context,
+            internalCluster().getInstance(ClusterService.class, nodeName).state()
+        );
+    }
+
+    private static StreamMetadata started(StreamId id, Map<String, String> headers) {
+        return started(id, Instant.now().plusSeconds(3600), headers);
+    }
+
+    private Outcome deleteAs(Authentication caller, String id) {
+        return deleteAs(caller, ownerCheckingService(), id);
+    }
+
+    private DeleteStreamResultsService ownerCheckingService() {
+        return ownerCheckingService(client(nodeName));
+    }
+
+    private DeleteStreamResultsService ownerCheckingService(Client client) {
+        ProjectResolver projectResolver = internalCluster().getInstance(ProjectResolver.class, nodeName);
+        return new DeleteStreamResultsService(
+            new CancelStreamTaskService(taskManager, client, projectResolver),
+            new StreamSearchSecurity(securityContext(), client),
+            client,
+            threadPool
+        );
+    }
+
+    private SecurityContext securityContext() {
+        return new SecurityContext(Settings.EMPTY, threadPool.getThreadContext());
+    }
+
+    private Outcome deleteAs(Authentication caller, DeleteStreamResultsService service, String id) {
+        return inContext(threadContext -> {
+            try {
+                caller.writeToContext(threadContext);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }, l -> service.delete(StreamId.decode(id), false, l));
+    }
+
+    private Outcome inContext(Consumer<ThreadContext> request, Consumer<ActionListener<AcknowledgedResponse>> delete) {
+        PlainActionFuture<AcknowledgedResponse> result = new PlainActionFuture<>();
+        ThreadContext threadContext = threadPool.getThreadContext();
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            request.accept(threadContext);
+            delete.accept(result);
+        }
+        try {
+            return new Outcome(result.get(30, TimeUnit.SECONDS), null);
+        } catch (ExecutionException e) {
+            return new Outcome(null, (Exception) e.getCause());
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private Client recording(List<String> requests) {
+        return new FilterClient(client(nodeName)) {
+            @Override
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (action != HasPrivilegesAction.INSTANCE) {
+                    requests.add(action.name());
+                }
+                super.doExecute(action, request, listener);
+            }
+        };
+    }
+
+    private void assertStillStored(String id) {
+        assertThat("the stream is not tombstoned", metadata(id).expiration().isAfter(Instant.now()), is(true));
+        assertThat(pageExists(id, 0), is(true));
+    }
+
+    private StreamSearchSecurity noPrivilegeAnsweredOnAnotherThread() {
+        return new StreamSearchSecurity(securityContext(), client(nodeName)) {
+            @Override
+            public void currentUserHasCancelTaskPrivilege(Consumer<Boolean> consumer) {
+                threadPool.generic().execute(() -> consumer.accept(false));
+            }
+        };
+    }
+
+    /**
+     * Most tests are about cancelling, waiting for the writer and deleting, so the caller is let through as a user with the
+     * {@code cancel_task} privilege, which skips the owner check. With the check they would fail: their stream tasks have no origin
+     * headers, so no caller owns them, and for a stream without a stream task the check reads the stored metadata first, which turns a
+     * failed read into a {@code 404}.
+     */
+    private StreamSearchSecurity callerWithCancelTaskPrivilege() {
+        return new StreamSearchSecurity(securityContext(), client(nodeName)) {
+            @Override
+            public void currentUserHasCancelTaskPrivilege(Consumer<Boolean> consumer) {
+                consumer.accept(true);
+            }
+        };
+    }
+
     // ---- helpers: the service ----
 
     private DeleteStreamResultsService service(Client client) {
@@ -437,6 +797,7 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
         ProjectResolver projectResolver = internalCluster().getInstance(ProjectResolver.class, nodeName);
         return new DeleteStreamResultsService(
             new CancelStreamTaskService(taskManager, client, projectResolver),
+            callerWithCancelTaskPrivilege(),
             client,
             threadPool,
             writerTimeout
@@ -467,31 +828,25 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
 
     /** Runs the delete with the default project in the header of the request, as on a node of several projects. */
     private Outcome inDefaultProject(Consumer<ActionListener<AcknowledgedResponse>> delete) {
-        PlainActionFuture<AcknowledgedResponse> result = new PlainActionFuture<>();
-        ThreadContext threadContext = threadPool.getThreadContext();
-        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
-            threadContext.putHeader(Task.X_ELASTIC_PROJECT_ID_HTTP_HEADER, ProjectId.DEFAULT.id());
-            delete.accept(result);
-        }
-        try {
-            return new Outcome(result.get(30, TimeUnit.SECONDS), null);
-        } catch (ExecutionException e) {
-            return new Outcome(null, (Exception) e.getCause());
-        } catch (Exception e) {
-            throw new AssertionError(e);
-        }
+        return inContext(threadContext -> threadContext.putHeader(Task.X_ELASTIC_PROJECT_ID_HTTP_HEADER, ProjectId.DEFAULT.id()), delete);
     }
 
     /**
      * The service of a node of several projects. The cluster has one project, so it gets the real resolver class, which reads the project
-     * from the request and refuses to enter a project twice, as on such a node.
+     * from the request and refuses to enter a project twice, as on such a node. It fails without the project header, so a lookup that
+     * runs without the context of the request is noticed.
      */
     private DeleteStreamResultsService multiProjectService() {
+        return multiProjectService(callerWithCancelTaskPrivilege());
+    }
+
+    private DeleteStreamResultsService multiProjectService(StreamSearchSecurity security) {
         Client nodeClient = client(nodeName);
         ProjectResolver projectResolver = new AbstractProjectResolver(threadPool::getThreadContext) {
             @Override
             protected ProjectId getFallbackProjectId() {
-                return ProjectId.DEFAULT;
+                // every request of these tests names its project: without the header, the context of the request was lost
+                throw new IllegalStateException("no project header in the context of the request");
             }
 
             @Override
@@ -500,7 +855,12 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
             }
         };
         Client client = new FilterClient(nodeClient.settings(), threadPool, projectResolver, nodeClient) {};
-        return new DeleteStreamResultsService(new CancelStreamTaskService(taskManager, client, projectResolver), client, threadPool);
+        return new DeleteStreamResultsService(
+            new CancelStreamTaskService(taskManager, client, projectResolver),
+            security,
+            client,
+            threadPool
+        );
     }
 
     // ---- helpers: stream tasks and their writers ----
@@ -647,13 +1007,17 @@ public class DeleteStreamResultsServiceIT extends AbstractEsqlIntegTestCase {
     }
 
     private static StreamMetadata started(StreamId id, Instant expiration) {
+        return started(id, expiration, Map.of());
+    }
+
+    private static StreamMetadata started(StreamId id, Instant expiration, Map<String, String> headers) {
         return StreamMetadata.started(
             id.encoded(),
             id.taskId(),
             expiration,
             ZoneOffset.UTC,
             List.of(new ColumnInfoImpl("n", "long", null)),
-            Map.of(),
+            headers,
             List.of()
         );
     }

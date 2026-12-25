@@ -7,10 +7,18 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.xpack.esql.core.expression.Alias;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Node;
+import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.FilteredExpression;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Max;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Min;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Describe;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
@@ -77,11 +85,29 @@ public final class ExternalStatsRequirementExtractor {
      */
     public static Set<ExternalSourceSpec> specsRequiringEagerStats(LogicalPlan unresolvedPlan) {
         Set<ExternalSourceSpec> result = new HashSet<>();
-        collect(unresolvedPlan, false, result);
+        collect(unresolvedPlan, false, true, result);
         return result;
     }
 
-    private static void collect(Node<?> node, boolean ungroupedAggAbove, Set<ExternalSourceSpec> result) {
+    /**
+     * Returns every {@link UnresolvedExternalRelation} under an <b>ungrouped</b> {@link Aggregate}
+     * whose outputs may contain an aggregate function (or are empty for synthetic plan tests), with
+     * no {@link Filter}, {@link Limit}, or {@link Sample} on the walk down to the relation,
+     * regardless of whether the aggregate itself is servable from file statistics. This preserves
+     * unbounded listing warming and cache reuse for unservable aggregates such as {@code SUM} and
+     * {@code AVG} while {@link #specsRequiringEagerStats(LogicalPlan)} defers their eager footer
+     * reads and literal-only {@code STATS} stays bounded.
+     *
+     * @param unresolvedPlan the root of the unresolved logical plan
+     * @return the specs whose resolution should keep unbounded listing behavior
+     */
+    public static Set<ExternalSourceSpec> specsRequiringUnboundedListing(LogicalPlan unresolvedPlan) {
+        Set<ExternalSourceSpec> result = new HashSet<>();
+        collect(unresolvedPlan, false, false, result);
+        return result;
+    }
+
+    private static void collect(Node<?> node, boolean ungroupedAggAbove, boolean requireServable, Set<ExternalSourceSpec> result) {
         if (node instanceof Describe
             || (node instanceof Limit limit && SchemaDiscoveryPathExtractor.isLiteralZero(limit.limit()))
             || (node instanceof LimitBy limitBy && SchemaDiscoveryPathExtractor.isLiteralZero(limitBy.limitPerGroup()))
@@ -93,11 +119,15 @@ public final class ExternalStatsRequirementExtractor {
         // aggregate produces an InlineJoin, not the ungrouped-aggregate metadata fast path, so it
         // must not flip the flag — skip the Aggregate node and walk below it with the flag unchanged.
         if (node instanceof InlineStats inlineStats) {
-            collect(inlineStats.aggregate().child(), ungroupedAggAbove, result);
+            collect(inlineStats.aggregate().child(), ungroupedAggAbove, requireServable, result);
             return;
         }
 
-        if (node instanceof Aggregate aggregate && aggregate.groupings().isEmpty() && mayContainAggregateFunction(aggregate.aggregates())) {
+        if (node instanceof Aggregate aggregate
+            && aggregate.groupings().isEmpty()
+            && (requireServable
+                ? allAggregatesServableFromStats(aggregate.aggregates())
+                : mayContainAggregateFunction(aggregate.aggregates()))) {
             // Covers Aggregate and its subclass TimeSeriesAggregate; a grouped/TS aggregate has
             // non-empty groupings, so it does not set the flag.
             ungroupedAggAbove = true;
@@ -120,7 +150,7 @@ public final class ExternalStatsRequirementExtractor {
         }
 
         for (Node<?> child : node.children()) {
-            collect(child, ungroupedAggAbove, result);
+            collect(child, ungroupedAggAbove, requireServable, result);
         }
     }
 
@@ -131,6 +161,97 @@ public final class ExternalStatsRequirementExtractor {
      */
     private static boolean blocksEagerHarvest(Node<?> node) {
         return node instanceof Filter || node instanceof Limit || node instanceof Sample;
+    }
+
+    /**
+     * Checks whether an ungrouped {@link Aggregate} has at least one servable aggregate and every
+     * expression can be split by {@code ReplaceAggregateAggExpressionWithEval} into aggregates that
+     * {@code ExternalSourceAggregatePushdown#resolveFromStats} can answer from file statistics:
+     * unfiltered {@code COUNT}/{@code COUNT(*)}/{@code COUNT(literal)}/{@code COUNT(col)}, or
+     * unfiltered {@code MIN(col)}/{@code MAX(col)}. Scalar/arithmetic expressions wrapping only
+     * servable aggregates and literals (e.g. {@code MAX(a) - MIN(a)}, {@code COUNT(*) + 1},
+     * {@code ROUND(MAX(a))}) remain eager because the optimizer lifts the aggregates out into a
+     * pure stats-servable node with a follow-up {@code Eval}. Any unservable aggregate (e.g.
+     * {@code AVG}, {@code SUM}, filtered aggregates, conversions inside an aggregate) or bare
+     * attribute outside a servable aggregate cannot use the global metadata fast path, so
+     * harvesting every file's stats eagerly would be wasted work. False negatives only defer eager
+     * stats (losing the skip-discovery opportunity) and never change results. Empty aggregate
+     * lists remain allowed for synthetic plan tests.
+     */
+    private static boolean allAggregatesServableFromStats(List<? extends NamedExpression> aggregates) {
+        if (aggregates.isEmpty()) {
+            return true;
+        }
+        boolean[] sawServableAggregate = new boolean[1];
+        for (NamedExpression agg : aggregates) {
+            if (isExprServableFromStats(agg, sawServableAggregate) == false) {
+                return false;
+            }
+        }
+        return sawServableAggregate[0];
+    }
+
+    private static boolean isExprServableFromStats(Expression expr, boolean[] sawServableAggregate) {
+        if (expr instanceof Alias alias) {
+            return isExprServableFromStats(alias.child(), sawServableAggregate);
+        }
+        if (expr instanceof FilteredExpression) {
+            return false;
+        }
+        if (expr instanceof Count count) {
+            if (count.hasFilter() == false && isCountArgServable(count.field())) {
+                sawServableAggregate[0] = true;
+                return true;
+            }
+            return false;
+        }
+        if (expr instanceof Min min) {
+            if (min.hasFilter() == false && min.field() instanceof Attribute) {
+                sawServableAggregate[0] = true;
+                return true;
+            }
+            return false;
+        }
+        if (expr instanceof Max max) {
+            if (max.hasFilter() == false && max.field() instanceof Attribute) {
+                sawServableAggregate[0] = true;
+                return true;
+            }
+            return false;
+        }
+        if (expr instanceof AggregateFunction) {
+            return false;
+        }
+        if (expr instanceof UnresolvedFunction fn) {
+            String name = EsqlFunctionRegistry.normalizeName(fn.name());
+            List<Expression> args = fn.children();
+            if ("count".equals(name)) {
+                if (args.isEmpty() || (args.size() == 1 && isCountArgServable(args.getFirst()))) {
+                    sawServableAggregate[0] = true;
+                    return true;
+                }
+                return false;
+            }
+            if ("min".equals(name) || "max".equals(name)) {
+                if (args.size() == 1 && args.getFirst() instanceof Attribute) {
+                    sawServableAggregate[0] = true;
+                    return true;
+                }
+                return false;
+            }
+            if (EsqlFunctionRegistry.isAggregateFunction(name)) {
+                return false;
+            }
+        }
+        if (expr instanceof Attribute) {
+            return false;
+        }
+        for (Node<?> child : expr.children()) {
+            if (child instanceof Expression childExpr && isExprServableFromStats(childExpr, sawServableAggregate) == false) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -148,6 +269,10 @@ public final class ExternalStatsRequirementExtractor {
             }
         }
         return false;
+    }
+
+    private static boolean isCountArgServable(Expression arg) {
+        return arg instanceof Attribute || (arg.resolved() && arg.foldable());
     }
 
 }

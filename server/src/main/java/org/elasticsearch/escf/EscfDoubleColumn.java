@@ -136,6 +136,12 @@ final class EscfDoubleColumn extends AbstractFixed64Column {
             return spelling == null ? null : spelling.binaryValue(scratch);
         }
 
+        /** The cursor over the spellings, moved up to this cursor's {@link #row()}; only for a column that has spellings. */
+        private EscfColumnCursor lexicalFormsAtRow() {
+            lexicalForms.advanceTo(row());
+            return lexicalForms;
+        }
+
         @Nullable
         private EscfColumnCursor lexicalForm() {
             final int row = current();
@@ -148,13 +154,21 @@ final class EscfDoubleColumn extends AbstractFixed64Column {
     }
 
     @Override
-    EscfColumn sliceInternal(int from, int count) {
+    EscfColumn sliceInternal(@Nullable EscfColumnCursor fromCursor, EscfColumnCursor toCursor) {
+        final int from = fromCursor == null ? 0 : fromCursor.row();
+        final int count = toCursor.row() - from;
         return new EscfDoubleColumn(
             count,
             windowValidity(validity, from, count),
             data.slice(from * 8, count * 8),
-            lexicalForms == null ? null : (EscfStringColumn) lexicalForms.sliceInternal(from, count)
+            lexicalForms == null ? null : sliceLexicalForms((DoubleCursor) fromCursor, (DoubleCursor) toCursor)
         );
+    }
+
+    /** Cuts the spellings of the rows between the cursors, from the cursors over the spellings that walk along with them. */
+    private static EscfStringColumn sliceLexicalForms(@Nullable DoubleCursor from, DoubleCursor to) {
+        final EscfColumnCursor end = to.lexicalFormsAtRow();
+        return (EscfStringColumn) (from == null ? end.slice() : end.slice(from.lexicalFormsAtRow()));
     }
 
     @Override

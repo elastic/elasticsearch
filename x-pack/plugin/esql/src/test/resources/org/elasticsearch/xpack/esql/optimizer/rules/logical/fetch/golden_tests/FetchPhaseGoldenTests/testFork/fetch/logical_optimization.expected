@@ -1,5 +1,5 @@
 Project[[first_name{r}#0, last_name{r}#1, hire_date{r}#2, _fork{r}#3]]
-\_Fetch[_doc{f}#4,[first_name{f}#0, last_name{f}#1],employees,[]]
+\_Fetch[_doc{f}#4,[first_name{f}#0, last_name{f}#1],employees,{=[]}]
   \_TopN[[Order[hire_date{r}#2,DESC,FIRST]],10[INTEGER],false]
     \_Fork[[_doc{f}#4, hire_date{r}#2, _fork{r}#3]]
       |_Project[[_doc{f}#5, hire_date{f}#6, _fork{r}#7]]

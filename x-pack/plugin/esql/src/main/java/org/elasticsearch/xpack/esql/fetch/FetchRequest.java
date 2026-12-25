@@ -35,6 +35,7 @@ import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -48,7 +49,10 @@ import java.util.Objects;
  * now, and the node reads only shards of the indices they resolve to, so a user who can no longer read an index never gets
  * its documents.
  */
-public final class FetchRequest extends AbstractTransportRequest implements IndicesRequest.Replaceable {
+public final class FetchRequest extends AbstractTransportRequest
+    implements
+        IndicesRequest.Replaceable,
+        IndicesRequest.RemoteClusterShardRequest {
     /**
      * The version that introduced the fetch action. Nodes below it have no handler for it.
      */
@@ -209,8 +213,16 @@ public final class FetchRequest extends AbstractTransportRequest implements Indi
         return clusterAlias;
     }
 
-    public List<ShardDocs> shards() {
+    public List<ShardDocs> shardDocs() {
         return shards;
+    }
+
+    /**
+     * The shards the request reads. A remote cluster that authorizes the request by an API key checks each of them.
+     */
+    @Override
+    public Collection<ShardId> shards() {
+        return shards.stream().map(ShardDocs::shardId).toList();
     }
 
     public Configuration configuration() {

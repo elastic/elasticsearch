@@ -21,6 +21,7 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Groups the documents of a cut into one fetch request per node, and remembers which response row each row of the cut
@@ -60,7 +61,38 @@ final class FetchBatchPlanner {
      *                     are read one after the other
      * @param deduplicated whether several rows read the same response row
      */
-    record Batch(List<NodeBatch> nodes, int[] responseRows, boolean deduplicated) {}
+    record Batch(List<NodeBatch> nodes, int[] responseRows, boolean deduplicated) {
+        /**
+         * {@link #responseRows} once the responses of the nodes of {@code clusters} are left out: {@code -1} for a row that reads
+         * one of them, and the row in the remaining responses for any other.
+         */
+        int[] responseRowsWithout(Set<String> clusters) {
+            // the response rows of each node are consecutive, so one shift moves all of them
+            int[] firstRows = new int[nodes.size()];
+            int[] shifts = new int[nodes.size()];
+            int firstRow = 0;
+            int leftOut = 0;
+            for (int n = 0; n < nodes.size(); n++) {
+                NodeBatch node = nodes.get(n);
+                firstRows[n] = firstRow;
+                shifts[n] = leftOut;
+                if (clusters.contains(node.clusterAlias())) {
+                    shifts[n] = LEFT_OUT;
+                    leftOut += node.docCount();
+                }
+                firstRow += node.docCount();
+            }
+            int[] remaining = new int[responseRows.length];
+            for (int r = 0; r < remaining.length; r++) {
+                int found = Arrays.binarySearch(firstRows, responseRows[r]);
+                int node = found >= 0 ? found : -found - 2;
+                remaining[r] = shifts[node] == LEFT_OUT ? -1 : responseRows[r] - shifts[node];
+            }
+            return remaining;
+        }
+
+        private static final int LEFT_OUT = -1;
+    }
 
     /**
      * @param pages          the rows of the cut

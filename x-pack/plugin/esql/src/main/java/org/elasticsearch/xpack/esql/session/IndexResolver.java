@@ -365,6 +365,8 @@ public class IndexResolver {
                 requestFilter,
                 includeAllDimensions,
                 nestedScope,
+                // The original indices of each project come from what its expressions resolved to, so every query asks for that. It
+                // holds the granted names too.
                 true,
                 hasTimeSeriesAggregation
             ),

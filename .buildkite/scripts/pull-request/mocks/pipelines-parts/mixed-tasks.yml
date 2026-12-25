@@ -1,0 +1,8 @@
+steps:
+  - label: "{{matrix.GRADLE_TASK}} / mixed-tasks"
+    command: .ci/scripts/run-gradle.sh {{matrix.GRADLE_TASK}}
+    matrix:
+      setup:
+        GRADLE_TASK:
+          - $CHECK_PART_TASKS
+          - checkRestCompat

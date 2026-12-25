@@ -122,7 +122,9 @@ final class EscfBoolColumn extends EscfColumn {
     }
 
     @Override
-    EscfColumn sliceInternal(int from, int count) {
+    EscfColumn sliceInternal(@Nullable EscfColumnCursor fromCursor, EscfColumnCursor toCursor) {
+        final int from = fromCursor == null ? 0 : fromCursor.row();
+        final int count = toCursor.row() - from;
         return new EscfBoolColumn(count, windowValidity(validity, from, count), windowBitSet(values, from, count));
     }
 

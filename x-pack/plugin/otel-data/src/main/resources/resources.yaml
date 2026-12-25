@@ -9,6 +9,8 @@ component-templates:
   - otel-client-session@mappings
   - otel-client-session@settings
   - logs-otel@mappings
+  - logs-rum.replay.otel@mappings
+  - logs-rum.replay.otel@settings
   - semconv-resource-to-ecs@mappings
   - metrics-otel@mappings
   - metrics-otel@settings
@@ -43,4 +45,5 @@ index-templates:
   - metrics-service_destination.10m.otel@template
   - metrics-service_destination.1m.otel@template
   - logs-client.otel@template
+  - logs-rum.replay.otel@template
   - traces-client.otel@template

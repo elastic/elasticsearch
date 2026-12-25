@@ -65,6 +65,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Dissect;
 import org.elasticsearch.xpack.esql.plan.logical.Drop;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
+import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
@@ -926,6 +927,7 @@ public class Verifier {
                 String command = p instanceof EsRelation esr && esr.indexMode().isTsdb() ? "TS"
                     : p instanceof BranchPlan ? "BranchPlan"
                     : p instanceof ViewSubquery ? "ViewSubquery"
+                    : p instanceof EqlRelation ? "EQL"
                     : p instanceof TelemetryAware ta ? ta.telemetryLabel()
                     : p.nodeName();
                 failures.add(fail(p, loadAllUnsupportedCommandMessage(command)));

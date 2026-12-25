@@ -84,6 +84,7 @@ import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.SliceIndexing;
+import org.elasticsearch.index.query.LookupReservation;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.query.Rewriteable;
@@ -121,6 +122,7 @@ import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.transport.RemoteClusterService;
 import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.transport.Transport;
+import org.elasticsearch.transport.TransportException;
 import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.usage.UsageService;
@@ -603,8 +605,12 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         rewriteContext.setParentTask(new TaskId(clusterService.localNode().getId(), task.getId()));
         rewriteContext.setCancellationCheck(task::ensureNotCancelled);
 
+        // The values that the lookups of the query resolve are part of the rewritten request, so they stay charged until the search
+        // responds.
+        final ActionListener<SearchResponse> responseListener = rewriteContext.holdLookupsUntilCompleted(originalListener);
+
         // Searches run during the rewrite, such as those of compound retrievers, record their phase failures on the rewrite context.
-        final ActionListener<SearchResponse> listenerWithRewriteFailures = originalListener.delegateFailureAndWrap((l, response) -> {
+        final ActionListener<SearchResponse> listenerWithRewriteFailures = responseListener.delegateFailureAndWrap((l, response) -> {
             final var rewriteFailures = rewriteContext.phaseFailures();
             if (rewriteFailures.isEmpty()) {
                 l.onResponse(response);
@@ -613,6 +619,15 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             }
         });
         ActionListener<SearchRequest> rewriteListener = listenerWithRewriteFailures.delegateFailureAndWrap((delegate, rewritten) -> {
+            // Each request that carries the rewritten query to another node holds a copy of the values that its lookups resolved, and
+            // the copy is gone once the request is sent. So the search charges its requests while it sends them, and the reservation
+            // keeps only the values themselves charged until the search responds. A search that expands the collapsed hits of such a
+            // search carries the same values, and its request is marked so that it charges them in the same way, see
+            // SearchRequest#setChargeQueryRequestsWhileSent.
+            final LookupReservation lookups = rewriteContext.lookupReservation();
+            if ((lookups != null && lookups.chargeCopiesWhenSent()) || original.chargeQueryRequestsWhileSent()) {
+                task.setChargeQueryRequestsWhileSent();
+            }
             // Semantic query builders now hold inference results, before shard rewrites turn them into native vector queries.
             onRewritten.accept(rewritten.source());
             if (ccsCheckCompatibility) {
@@ -779,7 +794,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                                     ),
                                     transportService,
                                     forceConnectTimeoutSecs,
-                                    responseBreaker
+                                    responseBreaker,
+                                    searchTransportService.queryRequestOptions(task)
                                 );
                             }
                         })
@@ -870,7 +886,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                         forceConnectTimeoutSecs,
                         resolvesCrossProject,
                         rewritten.getResolvedIndexExpressions(),
-                        rewritten.getProjectRouting()
+                        rewritten.getProjectRouting(),
+                        searchTransportService.queryRequestOptions(task)
                     );
                 }
             }
@@ -1042,7 +1059,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         BiConsumer<SearchRequest, ActionListener<SearchResponse>> localSearchConsumer,
         TransportService transportService,
         TimeValue forceConnectTimeoutSecs,
-        CircuitBreaker circuitBreaker
+        CircuitBreaker circuitBreaker,
+        TransportRequestOptions remoteRequestOptions
     ) {
         final var remoteClientResponseExecutor = threadPool.executor(ThreadPool.Names.SEARCH_COORDINATION);
         if (resolvedIndices.getLocalIndices() == null && resolvedIndices.getRemoteClusterIndices().size() == 1) {
@@ -1128,7 +1146,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                         connection,
                         TransportSearchAction.TYPE.name(),
                         ccsSearchRequest,
-                        TransportRequestOptions.EMPTY,
+                        remoteRequestOptions,
                         new RemoteResponseHandler(responseListener, remoteClientResponseExecutor, circuitBreaker)
                     )
                 )
@@ -1206,7 +1224,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                             connection,
                             TransportSearchAction.REMOTE_TYPE.name(),
                             ccsSearchRequest,
-                            TransportRequestOptions.EMPTY,
+                            remoteRequestOptions,
                             new RemoteResponseHandler(responseListener, remoteClientResponseExecutor, circuitBreaker)
                         )
                     )
@@ -1270,6 +1288,26 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
     static final class RemoteResponseHandler extends ReservingResponseHandler<SearchResponse> {
         RemoteResponseHandler(ActionListener<? super SearchResponse> listener, Executor executor, CircuitBreaker circuitBreaker) {
             super(listener, SearchResponse::new, executor, circuitBreaker, SearchResponseMerger.BREAKER_LABEL);
+        }
+    }
+
+    /**
+     * Reads a remote cluster's search shards response. A trip on this node while the request is written reaches the listener as the
+     * {@link CircuitBreakingException} itself rather than wrapped in a transport exception, as with {@link RemoteResponseHandler}, so that
+     * it fails the search even if the cluster can be skipped, see {@link #isTripOnThisNode}.
+     */
+    static final class SearchShardsResponseHandler extends ActionListenerResponseHandler<SearchShardsResponse> {
+        SearchShardsResponseHandler(ActionListener<? super SearchShardsResponse> listener, Executor executor) {
+            super(listener, SearchShardsResponse::new, executor);
+        }
+
+        @Override
+        public void handleException(TransportException e) {
+            if (ShardResponseReservation.sendTrip(e) instanceof CircuitBreakingException breakerTrip) {
+                listener.onFailure(breakerTrip);
+            } else {
+                super.handleException(e);
+            }
         }
     }
 
@@ -1609,7 +1647,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         TimeValue forceConnectTimeoutSecs,
         boolean resolvesCrossProject,
         ResolvedIndexExpressions originResolvedIdxExpressions,
-        String projectRouting
+        String projectRouting,
+        TransportRequestOptions remoteRequestOptions
     ) {
         RemoteClusterService remoteClusterService = transportService.getRemoteClusterService();
         final CountDown responsesCountDown = new CountDown(remoteIndicesByCluster.size());
@@ -1701,8 +1740,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                         connection,
                         TransportSearchShardsAction.TYPE.name(),
                         searchShardsRequest,
-                        TransportRequestOptions.EMPTY,
-                        new ActionListenerResponseHandler<>(responseListener, SearchShardsResponse::new, responseExecutor)
+                        remoteRequestOptions,
+                        new SearchShardsResponseHandler(responseListener, responseExecutor)
                     );
                 } else {
                     // does not do a can-match

@@ -186,9 +186,9 @@ public class EsqlUsageReportingPlugin extends Plugin {
         return new UsageReportingLifecycle(newReporter, newPublisher, metrics, identity.logLabel(), this::deactivate);
     }
 
-    /** The on-prem usage store; a seam, until the real one exists the default says there is none. */
+    /** The on-prem usage store; a seam so that tests can choose whether there is one. */
     LocalSinkFactory localSinkFactory() {
-        return LocalSinkFactory.NONE;
+        return new StoreLocalSinkFactory();
     }
 
     /**

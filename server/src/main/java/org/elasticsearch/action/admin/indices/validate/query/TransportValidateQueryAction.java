@@ -11,6 +11,7 @@ package org.elasticsearch.action.admin.indices.validate.query;
 
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ResolvedIndices;
 import org.elasticsearch.action.support.ActionFilters;
@@ -32,15 +33,18 @@ import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.Randomness;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.query.ParsedQuery;
+import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.query.QueryShardException;
 import org.elasticsearch.index.query.Rewriteable;
 import org.elasticsearch.indices.IndexClosedException;
 import org.elasticsearch.injection.guice.Inject;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.SearchContext;
@@ -48,6 +52,7 @@ import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.RemoteClusterService;
+import org.elasticsearch.transport.SendRequestTransportException;
 import org.elasticsearch.transport.TransportService;
 
 import java.io.IOException;
@@ -108,18 +113,33 @@ public class TransportValidateQueryAction extends TransportBroadcastAction<
             request.nowInMillis
         );
 
+        // We can safely set the cluster alias and CCS minimize round-trips to null because the validate endpoint can only reference
+        // local indices
+        final QueryRewriteContext rewriteContext = searchService.getRewriteContext(
+            timeProvider,
+            clusterService.state().getMinTransportVersion(),
+            null,
+            resolvedIndices,
+            null,
+            null
+        );
+        final ActionListener<ValidateQueryResponse> responseListener = rewriteContext.holdLookupsUntilCompleted(listener);
         ActionListener<org.elasticsearch.index.query.QueryBuilder> rewriteListener = ActionListener.wrap(rewrittenQuery -> {
             request.query(rewrittenQuery);
             // Construction throws on cluster blocks; convert to listener failure.
-            ActionListener.run(listener, l -> super.doExecute(task, request, l));
+            ActionListener.run(responseListener, l -> super.doExecute(task, request, l));
         }, ex -> {
-            if (ex instanceof IndexNotFoundException || ex instanceof IndexClosedException) {
-                listener.onFailure(ex);
+            // Failures that say nothing about the query fail the request: a missing or closed index, and a 429, such as a breaker trip
+            // while the lookups of the query are read. Any other failure to rewrite makes the query invalid.
+            if (ex instanceof IndexNotFoundException
+                || ex instanceof IndexClosedException
+                || ExceptionsHelper.status(ex) == RestStatus.TOO_MANY_REQUESTS) {
+                responseListener.onFailure(ex);
                 return;
             }
             List<QueryExplanation> explanations = new ArrayList<>();
             explanations.add(new QueryExplanation(null, QueryExplanation.RANDOM_SHARD, false, null, ex.getMessage()));
-            listener.onResponse(
+            responseListener.onResponse(
                 new ValidateQueryResponse(
                     false,
                     explanations,
@@ -135,18 +155,9 @@ public class TransportValidateQueryAction extends TransportBroadcastAction<
         if (request.query() == null) {
             rewriteListener.onResponse(request.query());
         } else {
-            // We can safely set the cluster alias and CCS minimize round-trips to null because the validate endpoint can only reference
-            // local indices
             Rewriteable.rewriteAndFetch(
                 request.query(),
-                searchService.getRewriteContext(
-                    timeProvider,
-                    clusterService.state().getMinTransportVersion(),
-                    null,
-                    resolvedIndices,
-                    null,
-                    null
-                ),
+                rewriteContext,
                 transportService.getThreadPool().executor(ThreadPool.Names.SEARCH),
                 rewriteListener
             );
@@ -220,12 +231,19 @@ public class TransportValidateQueryAction extends TransportBroadcastAction<
             Object shardResponse = shardsResponses.get(i);
             if (shardResponse == null) {
                 // simply ignore non active shards
-            } else if (shardResponse instanceof BroadcastShardOperationFailedException) {
+            } else if (shardResponse instanceof BroadcastShardOperationFailedException failure) {
+                if (failure.getCause() instanceof SendRequestTransportException sendFailure
+                    && ExceptionsHelper.unwrap(sendFailure, CircuitBreakingException.class) instanceof CircuitBreakingException trip) {
+                    // This node had no room for a request it was sending, such as for the copies of lookup values it carries. Like a trip
+                    // while the lookups are read, that says nothing about the query, so it fails the request. A trip on the node that
+                    // holds the shard is a failure of that shard.
+                    throw trip;
+                }
                 failedShards++;
                 if (shardFailures == null) {
                     shardFailures = new ArrayList<>();
                 }
-                shardFailures.add(new DefaultShardOperationFailedException((BroadcastShardOperationFailedException) shardResponse));
+                shardFailures.add(new DefaultShardOperationFailedException(failure));
             } else {
                 ShardValidateQueryResponse validateQueryResponse = (ShardValidateQueryResponse) shardResponse;
                 valid = valid && validateQueryResponse.isValid();

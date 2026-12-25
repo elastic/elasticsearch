@@ -29,6 +29,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.Matchers.containsString;
@@ -210,6 +211,39 @@ public class ExternalFailuresTests extends ESTestCase {
             assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(classified));
             assertThat(classified.getMessage(), org.hamcrest.Matchers.containsString(io.getClass().getSimpleName()));
         }
+    }
+
+    public void testIoWrappingRejectedExecutionPreserves429() {
+        EsRejectedExecutionException rejected = new EsRejectedExecutionException(
+            "Failed to acquire query concurrency budget permit: Timed out after [60000]ms (max permits [6])",
+            false
+        );
+        IOException orcWrapper = new IOException("Problem opening stripe 8 footer in s3://bucket/orc/hits_49.orc", rejected);
+        RuntimeException classified = ExternalFailures.classify(orcWrapper);
+        assertThat(classified, instanceOf(EsRejectedExecutionException.class));
+        assertNull(classified.getCause());
+        assertEquals(RestStatus.TOO_MANY_REQUESTS, ExceptionsHelper.status(classified));
+        assertThat(classified.getMessage(), not(containsString("s3://")));
+    }
+
+    public void testIoWrappingTimeoutAndExternalExceptionsPreserveStatus() {
+        IOException timeoutWrapped = new IOException(
+            "Problem opening stripe 2 footer in s3://bucket/orc/hits_06.orc",
+            new TimeoutException("permit wait timed out")
+        );
+        RuntimeException timeoutClassified = ExternalFailures.classify(timeoutWrapped);
+        assertThat(timeoutClassified, instanceOf(ExternalUnavailableException.class));
+        assertNull(timeoutClassified.getCause());
+        assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(timeoutClassified));
+        assertThat(timeoutClassified.getMessage(), not(containsString("s3://")));
+
+        ExternalServerException serverCause = new ExternalServerException("upstream 500");
+        IOException serverWrapped = new IOException("reader failed s3://bucket/file.orc", serverCause);
+        RuntimeException serverClassified = ExternalFailures.classify(serverWrapped);
+        assertThat(serverClassified, instanceOf(ExternalServerException.class));
+        assertNull(serverClassified.getCause());
+        assertEquals(RestStatus.INTERNAL_SERVER_ERROR, ExceptionsHelper.status(serverClassified));
+        assertThat(serverClassified.getMessage(), not(containsString("s3://")));
     }
 
     public void testIoMessageWithStorageUriIsStripped() {

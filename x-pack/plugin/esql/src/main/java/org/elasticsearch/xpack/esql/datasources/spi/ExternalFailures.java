@@ -24,6 +24,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 
 /**
@@ -306,6 +307,28 @@ public final class ExternalFailures {
         }
         RuntimeException result;
         if (t instanceof IOException || t instanceof UncheckedIOException || isMalformedDataException(t)) {
+            Throwable wrappedTyped = unwrapTypedCause(t);
+            if (wrappedTyped instanceof ExternalException ee) {
+                if (ee.getCause() == null) {
+                    logger.debug("External failure unwrapped from I/O wrapper (cause logged, not forwarded)", t);
+                }
+                ExternalException detached = detach(ee, failureLevel);
+                assert noStoragePathLeaked(detached) : "storage path leaked in ExternalException: " + detached.getMessage();
+                return detached;
+            }
+            if (wrappedTyped instanceof EsRejectedExecutionException rejected) {
+                logger.debug("Rejected execution unwrapped from I/O wrapper (cause logged, not forwarded)", t);
+                return detach(rejected);
+            }
+            if (wrappedTyped instanceof TimeoutException timeout) {
+                logger.log(failureLevel, () -> "External read timed out (wrapped in I/O failure; cause logged, not forwarded)", t);
+                ExternalUnavailableException timeoutResult = new ExternalUnavailableException(
+                    "Timed out reading external source: {}",
+                    safeDetail(timeout)
+                );
+                assert noStoragePathLeaked(timeoutResult) : "storage path leaked in ExternalException: " + timeoutResult.getMessage();
+                return timeoutResult;
+            }
             // IOException messages from storage clients may embed full storage URIs. Log on this node
             // for debugging; do not chain t into the exception so its message and cause chain never
             // cross the wire.
@@ -552,6 +575,24 @@ public final class ExternalFailures {
     private static String safeDetail(Throwable failure) {
         String forwardable = forwardableDetail(failure);
         return forwardable != null ? forwardable : rootCause(failure).getClass().getSimpleName();
+    }
+
+    @Nullable
+    private static Throwable unwrapTypedCause(Throwable t) {
+        Throwable current = t.getCause();
+        for (int depth = 0; current != null && depth < MAX_CAUSE_DEPTH; depth++) {
+            if (current instanceof ExternalException
+                || current instanceof EsRejectedExecutionException
+                || current instanceof TimeoutException) {
+                return current;
+            }
+            Throwable cause = current.getCause();
+            if (cause == null || cause == current) {
+                break;
+            }
+            current = cause;
+        }
+        return null;
     }
 
     private static boolean isMalformedDataException(Throwable t) {

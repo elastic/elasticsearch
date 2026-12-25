@@ -34,13 +34,9 @@ inline void fmai7u(__m256i& acc, const int8_t* pa, const int8_t* pb) {
 }
 
 static inline int32_t doti7u_inner(const int8_t* a, const int8_t* b, const int32_t dims) {
-    int32_t res = 0;
-    int i = 0;
     if (dims >= STRIDE_BYTES_LEN) {
-        i = dims & ~(STRIDE_BYTES_LEN - 1);
-
         constexpr int batches = 4;
-        static_assert(batches % 2 == 0, "batches must be even");
+        static_assert(batches == 4, "remainder handling assumes four batches");
         constexpr int half_batches = batches / 2;
         constexpr int batch_stride = batches * STRIDE_BYTES_LEN;
         constexpr int half_batch_stride = half_batches * STRIDE_BYTES_LEN;
@@ -52,7 +48,7 @@ static inline int32_t doti7u_inner(const int8_t* a, const int8_t* b, const int32
             acc[I] = _mm256_setzero_si256();
         });
 
-        const int8_t* pa_end = a + (i & ~(batch_stride - 1));
+        const int8_t* pa_end = a + (dims & ~(batch_stride - 1));
         while (pa < pa_end) {
             apply_indexed<batches>([&](auto I) {
                 fmai7u<I>(acc[I], pa, pb);
@@ -61,8 +57,8 @@ static inline int32_t doti7u_inner(const int8_t* a, const int8_t* b, const int32
             pb += batch_stride;
         }
 
-        pa_end = a + (i & ~(half_batch_stride - 1));
-        while (pa < pa_end) {
+        // Handle the remaining 64 and 32 bytes.
+        if (dims & half_batch_stride) {
             apply_indexed<half_batches>([&](auto I) {
                 fmai7u<I>(acc[I], pa, pb);
             });
@@ -70,18 +66,30 @@ static inline int32_t doti7u_inner(const int8_t* a, const int8_t* b, const int32
             pb += half_batch_stride;
         }
 
-        pa_end = a + i;
-        while (pa < pa_end) {
+        if (dims & STRIDE_BYTES_LEN) {
             fmai7u<0>(acc[0], pa, pb);
-            pa += STRIDE_BYTES_LEN;
-            pb += STRIDE_BYTES_LEN;
         }
 
-        __m256i total_sum = tree_reduce<batches, __m256i, _mm256_add_epi32>(acc);
-        res = mm256_reduce_epi32<_mm_add_epi32>(total_sum);
+        const int tail = dims & (STRIDE_BYTES_LEN - 1);
+        if (tail != 0) {
+            // Load the last 32 bytes and mask out bytes already counted.
+            const __m256i from_end = _mm256_setr_epi8(
+                31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16,
+                15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+            const __m256i mask = _mm256_cmpgt_epi8(_mm256_set1_epi8((char)tail), from_end);
+            const int start = dims - STRIDE_BYTES_LEN;
+            const __m256i va = _mm256_loadu_si256((const __m256i_u*)(a + start));
+            const __m256i vb = _mm256_loadu_si256((const __m256i_u*)(b + start));
+            const __m256i pairs = _mm256_maddubs_epi16(_mm256_and_si256(va, mask), vb);
+            const __m256i products = _mm256_madd_epi16(_mm256_set1_epi16(1), pairs);
+            acc[batches - 1] = _mm256_add_epi32(acc[batches - 1], products);
+        }
+        const __m256i total_sum = tree_reduce<batches, __m256i, _mm256_add_epi32>(acc);
+        return mm256_reduce_epi32<_mm_add_epi32>(total_sum);
     }
-    // scalar tail
-    for (; i < dims; i++) {
+    // Scalar fallback for fewer than 32 bytes.
+    int32_t res = 0;
+    for (int i = 0; i < dims; i++) {
         res += dot_scalar(a[i], b[i]);
     }
     return res;

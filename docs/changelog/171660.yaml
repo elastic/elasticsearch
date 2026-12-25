@@ -1,0 +1,5 @@
+area: Vector Search
+issues: []
+pr: 171660
+summary: Vectorize the remaining dimensions of int7 dot products on AVX2
+type: enhancement

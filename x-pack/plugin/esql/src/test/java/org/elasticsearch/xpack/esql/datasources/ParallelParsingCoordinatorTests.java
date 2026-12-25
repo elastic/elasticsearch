@@ -423,14 +423,11 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * Regression guard: {@link ParallelParsingCoordinator#computeSegments} opens a range stream for each nominal
-     * split probe and reads only enough bytes to find the next record boundary. Whether it then aborts the stream
-     * or drains the rest of the window first depends on how much of the window is left to transfer, which
-     * {@link RecordBoundaryProbe#MAX_DRAIN_BYTES} bounds. This fixture's rows are short, so a probe leaves nearly
-     * all of a full-width window behind it and every probe must call {@link StorageObject#abortStream}: draining
-     * here would transfer a large fraction of the file to place a handful of boundaries.
+     * Proves {@link ParallelParsingCoordinator#computeSegments} on a pooled remote backend opens each short-row
+     * probe at {@link RecordBoundaryProbe#INITIAL_ADVANCING_PROBE_WINDOW} (128 KiB) and drains cleanly without
+     * aborting the underlying stream.
      */
-    public void testComputeSegmentsDoesNotDrainStream() throws IOException {
+    public void testComputeSegmentsShortRecordDrainsAtInitialWindow() throws IOException {
         BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
 
         StringBuilder csv = new StringBuilder("id,name\n");
@@ -441,7 +438,15 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
         long fileLength = payload.length;
 
         DrainSimulatingStorageObject.Tracking tracking = new DrainSimulatingStorageObject.Tracking();
-        StorageObject object = DrainSimulatingStorageObject.create(payload, tracking);
+        StorageObject delegate = DrainSimulatingStorageObject.create(payload, tracking);
+        List<Long> openedLengths = new ArrayList<>();
+        StorageObject object = new RangeStorageObject(delegate, 0, fileLength) {
+            @Override
+            public InputStream newStream(long position, long length) throws IOException {
+                openedLengths.add(length);
+                return super.newStream(position, length);
+            }
+        };
 
         // Plain mode: the drain contract is format-agnostic, but computeSegments now refuses non-strided
         // splitters (default/quoted CSV), which are read whole-file instead. Plain CSV keeps strided probing.
@@ -454,28 +459,137 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
             csvReader.minimumSegmentSize()
         );
 
-        long stride = Math.max(fileLength / 4, csvReader.minimumSegmentSize());
-        assertThat(
-            "a probe here must be left with more than the drain threshold to transfer, or it is no longer testing the abort path",
-            RecordBoundaryProbe.probeWindow(
-                stride,
-                fileLength,
-                SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
-                SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES
-            ),
-            Matchers.greaterThan(RecordBoundaryProbe.MAX_DRAIN_BYTES)
-        );
         assertThat("expected multiple parse segments", segments.size(), Matchers.greaterThan(1));
         assertThat(
-            "short-row segment probes must use the small initial window rather than full maxRecordBytes; consumed "
+            "expected at least one probe open per emitted boundary",
+            openedLengths.size(),
+            Matchers.greaterThanOrEqualTo(segments.size() - 1)
+        );
+        for (long opened : openedLengths) {
+            assertEquals(
+                "short-row remote probe must open INITIAL_ADVANCING_PROBE_WINDOW",
+                RecordBoundaryProbe.INITIAL_ADVANCING_PROBE_WINDOW,
+                opened
+            );
+        }
+        assertEquals("short-row remote probes at MAX_DRAIN_BYTES must drain rather than abort", 0, tracking.abortCalls.get());
+        assertThat(
+            "short-row segment probes must consume at most INITIAL_ADVANCING_PROBE_WINDOW per probe; consumed "
                 + tracking.bytesConsumed.get()
                 + " of "
                 + fileLength
                 + " bytes across "
-                + (segments.size() - 1)
-                + " segments",
+                + openedLengths.size()
+                + " probes",
             tracking.bytesConsumed.get(),
-            Matchers.lessThanOrEqualTo((long) segments.size() * RecordBoundaryProbe.INITIAL_ADVANCING_PROBE_WINDOW)
+            Matchers.lessThanOrEqualTo((long) openedLengths.size() * RecordBoundaryProbe.INITIAL_ADVANCING_PROBE_WINDOW)
+        );
+    }
+
+    /**
+     * Proves local {@code file://} probes skip the {@link RecordBoundaryProbe#MAX_DRAIN_BYTES} drain and
+     * read only the splitter's 8 KiB buffer, while pooled remote schemes still drain for connection reuse.
+     */
+    public void testAdvancingBoundariesLocalFileDoesNotDrainPastSplitterBuffer() throws IOException {
+        StringBuilder csv = new StringBuilder("id,val,tag\n");
+        long row = 0L;
+        while (csv.length() < 5 * 1024 * 1024) {
+            csv.append(row).append(',').append(row * 3L).append(',').append(row % 97L).append('\n');
+            row++;
+        }
+        byte[] payload = csv.toString().getBytes(StandardCharsets.UTF_8);
+        AtomicLong bytesRead = new AtomicLong();
+        List<Long> openedLengths = new ArrayList<>();
+        StoragePath localPath = StoragePath.of("file:///tmp/test.csv");
+        StorageObject localObject = new AbstractTestStorageObject() {
+            @Override
+            public InputStream newStream() {
+                return newStream(0, payload.length);
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) {
+                openedLengths.add(length);
+                InputStream in = new ByteArrayInputStream(payload, (int) position, (int) length);
+                return new InputStream() {
+                    @Override
+                    public int read() throws IOException {
+                        int b = in.read();
+                        if (b >= 0) {
+                            bytesRead.incrementAndGet();
+                        }
+                        return b;
+                    }
+
+                    @Override
+                    public int read(byte[] b, int off, int len) throws IOException {
+                        int n = in.read(b, off, len);
+                        if (n > 0) {
+                            bytesRead.addAndGet(n);
+                        }
+                        return n;
+                    }
+                };
+            }
+
+            @Override
+            public long length() {
+                return payload.length;
+            }
+
+            @Override
+            public Instant lastModified() {
+                return Instant.EPOCH;
+            }
+
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public StoragePath path() {
+                return localPath;
+            }
+        };
+
+        assertFalse(RecordBoundaryProbe.drainsForConnectionReuse(localObject));
+        DrainSimulatingStorageObject.Tracking s3Tracking = new DrainSimulatingStorageObject.Tracking();
+        assertTrue(RecordBoundaryProbe.drainsForConnectionReuse(DrainSimulatingStorageObject.create(payload, s3Tracking)));
+
+        BlockFactory bf = blockFactory();
+        SegmentableFormatReader csvReader = (SegmentableFormatReader) new CsvFormatReader(bf).withConfig(Map.of("mode", "plain"));
+        List<Long> boundaries = RecordBoundaryProbe.advancingBoundaries(
+            csvReader.recordSplitter(SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES),
+            localObject,
+            payload.length,
+            1024L * 1024L,
+            csvReader.minimumSegmentSize(),
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            RecordBoundaryProbe.READ_CANCELLED_MESSAGE
+        );
+        int probes = boundaries.size() - 1;
+        assertThat("expected multiple boundary probes", probes, Matchers.greaterThanOrEqualTo(2));
+        assertEquals(probes, openedLengths.size());
+        for (int i = 0; i < openedLengths.size(); i++) {
+            long expectedPos = (i + 1L) * 1024L * 1024L;
+            long expectedWindow = RecordBoundaryProbe.probeWindow(
+                expectedPos,
+                payload.length,
+                SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+                SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES
+            );
+            assertEquals("local file probe should not cap window to drain threshold", expectedWindow, openedLengths.get(i).longValue());
+        }
+        assertThat(
+            "local file probes must stop at the splitter's 8 KiB buffer instead of draining 128 KiB; read "
+                + bytesRead.get()
+                + " bytes across "
+                + probes
+                + " probes",
+            bytesRead.get(),
+            Matchers.lessThanOrEqualTo((long) probes * 8L * 1024L)
         );
     }
 

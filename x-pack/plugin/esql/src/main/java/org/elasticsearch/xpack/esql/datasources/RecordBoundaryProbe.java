@@ -11,6 +11,7 @@ import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.datasources.cache.CountingInputStream;
 import org.elasticsearch.xpack.esql.datasources.spi.RecordSplitter;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -83,6 +84,16 @@ final class RecordBoundaryProbe {
      * 128 KiB (128 KiB, 256 KiB, 512 KiB, 1 MiB) reaches the default 1 MiB record cap in at most four requests.
      */
     static final long INITIAL_ADVANCING_PROBE_WINDOW = MAX_DRAIN_BYTES;
+
+    /**
+     * Whether closing a probe stream should drain up to {@link #MAX_DRAIN_BYTES} to keep a pooled
+     * connection reusable. Local {@code file} backends have no connection pool, so draining would
+     * only read past the splitter's 8 KiB buffer for no benefit.
+     */
+    static boolean drainsForConnectionReuse(StorageObject storageObject) {
+        StoragePath path = storageObject.path();
+        return path != null && "file".equalsIgnoreCase(path.scheme()) == false;
+    }
 
     /**
      * The outcome of probing one offset: a record boundary to cut at, {@link #NONE} when none lies within its
@@ -248,7 +259,7 @@ final class RecordBoundaryProbe {
             // A query cancelled while this probe was scanning has no follow-up probe to hand the pooled
             // connection to, so there is nothing to buy by draining the rest of the window.
             throwIfCancelled(isCancelled, cancelledMessage);
-            if (probe.remaining() <= MAX_DRAIN_BYTES) {
+            if (drainsForConnectionReuse(storageObject) && probe.remaining() <= MAX_DRAIN_BYTES) {
                 probe.drain();
             }
         }
@@ -471,7 +482,7 @@ final class RecordBoundaryProbe {
         long pos = strideBytes;
         while (pos < fileLength && fileLength - pos >= minSegment) {
             long maxWindow = probeWindow(pos, fileLength, maxRecordBytes, maxRecordBytes);
-            long window = Math.min(INITIAL_ADVANCING_PROBE_WINDOW, maxWindow);
+            long window = drainsForConnectionReuse(storageObject) ? Math.min(INITIAL_ADVANCING_PROBE_WINDOW, maxWindow) : maxWindow;
             Outcome outcome;
             while (true) {
                 outcome = probeAt(

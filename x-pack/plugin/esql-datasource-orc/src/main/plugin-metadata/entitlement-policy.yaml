@@ -3,3 +3,4 @@ ALL-UNNAMED:
   - write_system_properties:
       properties:
         - jdk.lang.Process.launchMechanism
+        - orc.compression.zstd.impl

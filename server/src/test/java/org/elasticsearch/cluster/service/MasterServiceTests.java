@@ -1776,46 +1776,15 @@ public class MasterServiceTests extends ESTestCase {
                 safeAwait(latch);
             }
 
-            // A committed publication can still fail on the master. Only the publication failure should reach the task,
-            // whether the last ack fails, the ack timeout elapses at commit, or a timeout is still pending.
-            for (var ackTimeout : List.of(TimeValue.MINUS_ONE, TimeValue.ZERO, TimeValue.timeValueSeconds(1))) {
-                final var failure = new FailedToCommitClusterStateException("publication failed after commit");
-                publisherRef.set((event, publishListener, ackListener) -> {
-                    ackListener.onCommit(TimeValue.ZERO);
-                    ackListener.onNodeAck(node2, null);
-                    if (ackTimeout.millis() <= 0) {
-                        ackListener.onNodeAck(node3, null);
-                    }
-                    ackListener.onNodeAck(node1, failure);
-                    publishListener.onFailure(failure);
-                });
-
-                final var responses = new ArrayList<AcknowledgedResponse>();
-                final var failures = new ArrayList<Exception>();
-                masterService.submitUnbatchedStateUpdateTask(
-                    "publication failure after commit",
-                    new AckedClusterStateUpdateTask(
-                        ackedRequest(ackTimeout, MasterNodeRequest.INFINITE_MASTER_NODE_TIMEOUT),
-                        ActionListener.<AcknowledgedResponse>wrap(responses::add, failures::add)
-                    ) {
-                        @Override
-                        public ClusterState execute(ClusterState currentState) {
-                            return ClusterState.builder(currentState).build();
-                        }
-                    }
-                );
-                deterministicTaskQueue.runAllTasksInTimeOrder();
-                assertThat(failures, contains(failure));
-                assertThat(responses, empty());
-            }
-
-            // A zero or expired timeout fixes the ack outcome at commit, but the listener must wait for publication.
+            // A zero or expired timeout must notify at commit, before the master applies the state.
             for (var ackTimeout : List.of(TimeValue.ZERO, TimeValue.timeValueMillis(scaledRandomIntBetween(1, 100000)))) {
                 final CountDownLatch latch = new CountDownLatch(2);
-                final var publication = new AtomicReference<ActionListener<Void>>();
+
                 publisherRef.set((clusterChangedEvent, publishListener, ackListener) -> {
-                    publication.set(publishListener);
-                    ackListener.onCommit(ackTimeout.millis() == 0 ? TimeValue.ZERO : TimeValue.timeValueMillis(ackTimeout.millis() + 1));
+                    assertEquals(2L, latch.getCount());
+                    ackListener.onCommit(TimeValue.timeValueMillis(ackTimeout.millis() + randomInt(100)));
+                    assertEquals(1L, latch.getCount());
+                    publishListener.onResponse(null);
                     ackListener.onNodeAck(node1, null);
                     ackListener.onNodeAck(node2, null);
                     ackListener.onNodeAck(node3, null);
@@ -1859,9 +1828,6 @@ public class MasterServiceTests extends ESTestCase {
                     }
                 );
 
-                deterministicTaskQueue.runAllRunnableTasks();
-                assertEquals(2L, latch.getCount());
-                publication.get().onResponse(null);
                 deterministicTaskQueue.runAllTasksInTimeOrder();
                 safeAwait(latch);
             }

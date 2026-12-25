@@ -472,7 +472,9 @@ public class MetadataCreateIndexService {
         ) {
             this.request = request;
             this.ackTimeout = ackTimeout;
-            this.listener = listener;
+            // An ack timeout can fire at commit and the master can still fail to apply the state. Only the ack response
+            // waits for the reroute, so either it or onFailure can reach the caller first.
+            this.listener = ActionListener.notifyOnce(listener);
         }
 
         @Override
@@ -487,7 +489,8 @@ public class MetadataCreateIndexService {
             listener.onFailure(e);
         }
 
-        private ClusterStateAckListener getAckListener(ActionListener<AcknowledgedResponse> responseListener) {
+        ClusterStateAckListener getAckListener(AllocationActionMultiListener<AcknowledgedResponse> multiListener) {
+            final var responseListener = multiListener.delay(listener);
             return new ClusterStateAckListener() {
                 @Override
                 public boolean mustAck(DiscoveryNode discoveryNode) {
@@ -544,7 +547,7 @@ public class MetadataCreateIndexService {
                         RerouteBehavior.SKIP_REROUTE,
                         rerouteCompletionIsNotRequired()
                     );
-                    taskContext.success(task.getAckListener(allocationActionMultiListener.delay(task.listener)));
+                    taskContext.success(task.getAckListener(allocationActionMultiListener));
                 } catch (Exception e) {
                     taskContext.onFailure(e);
                 }

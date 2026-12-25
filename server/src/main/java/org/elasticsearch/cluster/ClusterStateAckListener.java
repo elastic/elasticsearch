@@ -50,17 +50,30 @@ public interface ClusterStateAckListener {
     void onAckTimeout();
 
     /**
-     * @return the time to wait for a full set of acknowledgements, measured from the start of publication, after the new state
-     *         has been computed and serialized. The timeout takes effect at commit, when a quorum of master-eligible nodes has
-     *         accepted the state. If the deadline has already passed at commit, the acknowledgement outcome is a timeout.
+     * @return acknowledgement timeout, i.e. the maximum time interval to wait for a full set of acknowledgements. This time interval is
+     *         measured from the start of the publication (which is after computing the new cluster state and serializing it as a transport
+     *         message). If the cluster state is committed (i.e. a quorum of master-eligible nodes have accepted the new state) and then the
+     *         timeout elapses then the corresponding listener is completed via {@link
+     *         org.elasticsearch.cluster.ClusterStateAckListener#onAckTimeout()}. Although the time interval is measured from the start of
+     *         the publication, it does not have any effect until the cluster state is committed:
+     *         <ul>
+     *             <li>
+     *                If the cluster state update fails before committing then the failure is always reported via {@link
+     *                org.elasticsearch.cluster.ClusterStateAckListener#onAckFailure(Exception)} rather than {@link
+     *                org.elasticsearch.cluster.ClusterStateAckListener#onAckTimeout()}, and this may therefore happen some time after the
+     *                timeout period elapses.
+     *             </li>
+     *             <li>
+     *                If the cluster state update is eventually committed, but takes longer than {@code ackTimeout} to do so, then the
+     *                corresponding listener will be completed via {@link org.elasticsearch.cluster.ClusterStateAckListener#onAckTimeout()}
+     *                when it is committed, and this may therefore happen some time after the timeout period elapses.
+     *             </li>
+     *         </ul>
      *         <p>
-     *         The master only notifies this listener after publication succeeds, which includes applying the state on the master.
-     *         Thus {@link #onAckTimeout()} may run after the deadline. If publication fails, even after commit, the task receives
-     *         {@link ClusterStateTaskListener#onFailure(Exception)} instead and this listener is not notified.
+     *         A timeout of {@link TimeValue#MINUS_ONE} means that the master should wait indefinitely for acknowledgements.
      *         <p>
-     *         {@link TimeValue#ZERO} records a timeout at commit without waiting for node acknowledgements. It still waits for
-     *         successful publication before calling {@link #onAckTimeout()}. {@link TimeValue#MINUS_ONE} waits indefinitely for
-     *         acknowledgements.
+     *         A timeout of {@link TimeValue#ZERO} means that the master will complete this listener (via {@link #onAckTimeout()}) as soon
+     *         as the state is committed, before any nodes have applied the new state.
      */
     TimeValue ackTimeout();
 

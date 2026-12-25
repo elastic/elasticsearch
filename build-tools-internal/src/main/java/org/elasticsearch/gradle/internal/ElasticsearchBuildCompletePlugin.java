@@ -151,7 +151,6 @@ public abstract class ElasticsearchBuildCompletePlugin implements Plugin<Project
         }
 
         var projectDirFiles = getFileOperations().fileTree(projectDir);
-        projectDirFiles.include("**/*.hprof");
         projectDirFiles.include("**/build/reports/configuration-cache/**");
         projectDirFiles.include("**/build/test-results/**/*.xml");
         projectDirFiles.include("**/build/testclusters/**");
@@ -170,6 +169,7 @@ public abstract class ElasticsearchBuildCompletePlugin implements Plugin<Project
         projectDirFiles.exclude("**/build/testrun/*/temp/**/repo/**");
         projectDirFiles.exclude("**/build/testrun/*/temp/**/extract/**");
         projectDirFiles.exclude("**/build/testrun/*/temp/**/tmp/**");
+        projectDirFiles.exclude("**/*.hprof");
         // GeoIP .mmdb files are static test fixtures copied onto every ES|QL test-cluster
         // node. They account for most of the archive size. The same files come from the
         // geolite2-databases test dependency, not from the failing test.

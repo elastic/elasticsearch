@@ -26,7 +26,14 @@ public class SearchProfileShardResultTests extends AbstractWireSerializingTestCa
 
     @Override
     protected SearchProfileShardResult mutateInstance(SearchProfileShardResult instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        SearchProfileQueryPhaseResult queryPhase = instance.getQueryPhase();
+        ProfileResult fetchPhase = instance.getFetchPhase();
+        switch (between(0, 1)) {
+            case 0 -> queryPhase = randomValueOtherThan(queryPhase, SearchProfileQueryPhaseResultTests::createTestItem);
+            case 1 -> fetchPhase = randomValueOtherThan(fetchPhase, () -> randomBoolean() ? null : ProfileResultTests.createTestItem(2));
+            default -> throw new AssertionError("Illegal randomisation branch");
+        }
+        return new SearchProfileShardResult(queryPhase, fetchPhase);
     }
 
     @Override

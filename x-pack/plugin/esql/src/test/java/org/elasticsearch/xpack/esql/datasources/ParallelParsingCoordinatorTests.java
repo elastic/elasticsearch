@@ -83,6 +83,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
@@ -2315,6 +2316,307 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
             releaseRest.countDown();
             exec.shutdown();
             assertTrue("executor did not terminate", exec.awaitTermination(60, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * Regression for the 200ms EOF tail sleep in {@code AsReadyParallelIterator.takeNextPage()}.
+     * Sets a 30s per-instance fallback timeout and proves a parked consumer wakes on the EOF signal
+     * comfortably before the fallback timeout rather than sleeping out a poll interval.
+     */
+    public void testAsReadyConsumerWakesOnEofBeforeTimeout() throws Exception {
+        byte[] content = repeatedLines(200);
+        InMemoryStorageObject obj = new InMemoryStorageObject(content);
+        int segmentCount = ParallelParsingCoordinator.computeSegments(new LineFormatReader(blockFactory()), obj, content.length, 4, 1)
+            .size();
+        assertThat("test needs a genuinely multi-segment file", segmentCount, Matchers.greaterThan(1));
+
+        long fallbackTimeoutMs = 30_000L;
+        long wakeBoundMs = 10_000L;
+        int rounds = 3;
+        ExecutorService exec = Executors.newFixedThreadPool(segmentCount);
+        try {
+            for (int r = 0; r < rounds; r++) {
+                CountDownLatch allStarted = new CountDownLatch(segmentCount);
+                CountDownLatch releaseWorkers = new CountDownLatch(1);
+                LineFormatReader reader = new GatedTerminalReader(blockFactory(), allStarted, releaseWorkers, null);
+                CloseableIterator<Page> iter = ParallelParsingCoordinator.parallelReadWithFallbackTimeoutsForTesting(
+                    reader,
+                    obj,
+                    List.of("line"),
+                    50,
+                    segmentCount,
+                    exec,
+                    fallbackTimeoutMs,
+                    fallbackTimeoutMs
+                );
+                Thread consumer = null;
+                try (iter) {
+                    assertTrue("all segments should enter read()", allStarted.await(10, TimeUnit.SECONDS));
+                    AtomicReference<Boolean> hasNextResult = new AtomicReference<>();
+                    AtomicReference<Throwable> consumerError = new AtomicReference<>();
+                    CountDownLatch consumerDone = new CountDownLatch(1);
+                    consumer = new Thread(() -> {
+                        try {
+                            hasNextResult.set(iter.hasNext());
+                        } catch (Throwable t) {
+                            consumerError.set(t);
+                        } finally {
+                            consumerDone.countDown();
+                        }
+                    }, "as-ready-eof-consumer-" + r);
+                    consumer.start();
+                    awaitParkedState(consumer);
+
+                    long releasedAt = System.nanoTime();
+                    releaseWorkers.countDown();
+                    assertTrue("consumer must wake on EOF before fallback timeout", consumerDone.await(wakeBoundMs, TimeUnit.MILLISECONDS));
+                    long wakeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - releasedAt);
+                    assertThat(
+                        "expected EOF signal to wake consumer well before "
+                            + fallbackTimeoutMs
+                            + "ms fallback timeout, took "
+                            + wakeMs
+                            + "ms",
+                        wakeMs,
+                        Matchers.lessThan(wakeBoundMs)
+                    );
+                    assertNull("unexpected consumer error: " + consumerError.get(), consumerError.get());
+                    assertEquals(Boolean.FALSE, hasNextResult.get());
+                } finally {
+                    releaseWorkers.countDown();
+                    joinThread(consumer);
+                }
+            }
+        } finally {
+            exec.shutdown();
+            assertTrue("executor did not terminate", exec.awaitTermination(60, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * Proves a consumer parked in {@code AsReadyParallelIterator.takeNextPage()} wakes on worker
+     * failure comfortably before a 30s fallback timeout and surfaces the original failure.
+     */
+    public void testAsReadyConsumerWakesAndSurfacesError() throws Exception {
+        byte[] content = repeatedLines(200);
+        InMemoryStorageObject obj = new InMemoryStorageObject(content);
+        int segmentCount = ParallelParsingCoordinator.computeSegments(new LineFormatReader(blockFactory()), obj, content.length, 4, 1)
+            .size();
+        assertThat("test needs a genuinely multi-segment file", segmentCount, Matchers.greaterThan(1));
+
+        long fallbackTimeoutMs = 30_000L;
+        long wakeBoundMs = 10_000L;
+        CountDownLatch allStarted = new CountDownLatch(segmentCount);
+        CountDownLatch releaseWorkers = new CountDownLatch(1);
+        LineFormatReader reader = new GatedTerminalReader(blockFactory(), allStarted, releaseWorkers, new IOException("boom-wake"));
+
+        ExecutorService exec = Executors.newFixedThreadPool(segmentCount);
+        Thread consumer = null;
+        try {
+            CloseableIterator<Page> iter = ParallelParsingCoordinator.parallelReadWithFallbackTimeoutsForTesting(
+                reader,
+                obj,
+                List.of("line"),
+                50,
+                segmentCount,
+                exec,
+                fallbackTimeoutMs,
+                fallbackTimeoutMs
+            );
+            try (iter) {
+                assertTrue("all segments should enter read()", allStarted.await(10, TimeUnit.SECONDS));
+                AtomicReference<Throwable> consumerError = new AtomicReference<>();
+                CountDownLatch consumerDone = new CountDownLatch(1);
+                consumer = new Thread(() -> {
+                    try {
+                        iter.hasNext();
+                    } catch (Throwable t) {
+                        consumerError.set(t);
+                    } finally {
+                        consumerDone.countDown();
+                    }
+                }, "as-ready-error-consumer");
+                consumer.start();
+                awaitParkedState(consumer);
+
+                long releasedAt = System.nanoTime();
+                releaseWorkers.countDown();
+                assertTrue(
+                    "consumer must wake on worker failure before fallback timeout",
+                    consumerDone.await(wakeBoundMs, TimeUnit.MILLISECONDS)
+                );
+                long wakeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - releasedAt);
+                assertThat(
+                    "expected error signal to wake consumer well before "
+                        + fallbackTimeoutMs
+                        + "ms fallback timeout, took "
+                        + wakeMs
+                        + "ms",
+                    wakeMs,
+                    Matchers.lessThan(wakeBoundMs)
+                );
+                Throwable err = consumerError.get();
+                assertNotNull("consumer must surface worker failure", err);
+                assertThat(err.toString() + " / " + err.getCause(), Matchers.containsString("boom-wake"));
+            }
+        } finally {
+            releaseWorkers.countDown();
+            joinThread(consumer);
+            exec.shutdown();
+            assertTrue("executor did not terminate", exec.awaitTermination(60, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * Proves a consumer parked in {@code AsReadyParallelIterator.takeNextPage()} wakes cleanly on
+     * {@code close()} while workers are still blocked (so EOF cannot satisfy the wake), comfortably
+     * before a 30s fallback timeout.
+     */
+    public void testAsReadyConsumerWakesOnClose() throws Exception {
+        byte[] content = repeatedLines(200);
+        InMemoryStorageObject obj = new InMemoryStorageObject(content);
+        int segmentCount = ParallelParsingCoordinator.computeSegments(new LineFormatReader(blockFactory()), obj, content.length, 4, 1)
+            .size();
+        assertThat("test needs a genuinely multi-segment file", segmentCount, Matchers.greaterThan(1));
+
+        long fallbackTimeoutMs = 30_000L;
+        long wakeBoundMs = 10_000L;
+        CountDownLatch allStarted = new CountDownLatch(segmentCount);
+        CountDownLatch releaseWorkers = new CountDownLatch(1);
+        LineFormatReader reader = new GatedTerminalReader(blockFactory(), allStarted, releaseWorkers, null);
+
+        ExecutorService exec = Executors.newFixedThreadPool(segmentCount);
+        Thread consumer = null;
+        Thread closer = null;
+        try {
+            CloseableIterator<Page> iter = ParallelParsingCoordinator.parallelReadWithFallbackTimeoutsForTesting(
+                reader,
+                obj,
+                List.of("line"),
+                50,
+                segmentCount,
+                exec,
+                fallbackTimeoutMs,
+                fallbackTimeoutMs
+            );
+            assertTrue("all segments should enter read()", allStarted.await(10, TimeUnit.SECONDS));
+            AtomicReference<Boolean> hasNextResult = new AtomicReference<>();
+            AtomicReference<Throwable> consumerError = new AtomicReference<>();
+            CountDownLatch consumerDone = new CountDownLatch(1);
+            consumer = new Thread(() -> {
+                try {
+                    hasNextResult.set(iter.hasNext());
+                } catch (Throwable t) {
+                    consumerError.set(t);
+                } finally {
+                    consumerDone.countDown();
+                }
+            }, "as-ready-close-consumer");
+            consumer.start();
+            awaitParkedState(consumer);
+
+            // Close on a separate thread while workers remain gated, so only close() can wake the consumer.
+            AtomicReference<Throwable> closeError = new AtomicReference<>();
+            long closedAt = System.nanoTime();
+            closer = new Thread(() -> {
+                try {
+                    iter.close();
+                } catch (Throwable t) {
+                    closeError.set(t);
+                }
+            }, "as-ready-close-caller");
+            closer.start();
+            assertTrue("consumer must wake on close while workers remain blocked", consumerDone.await(wakeBoundMs, TimeUnit.MILLISECONDS));
+            long wakeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - closedAt);
+            assertThat(
+                "expected close signal to wake consumer well before " + fallbackTimeoutMs + "ms fallback timeout, took " + wakeMs + "ms",
+                wakeMs,
+                Matchers.lessThan(wakeBoundMs)
+            );
+            assertNull("unexpected consumer error on close: " + consumerError.get(), consumerError.get());
+            assertEquals(Boolean.FALSE, hasNextResult.get());
+
+            // Now release gated workers so closer's await on worker completion finishes cleanly.
+            releaseWorkers.countDown();
+            closer.join(10_000L);
+            assertFalse("closer thread did not finish after releasing workers", closer.isAlive());
+            assertNull("unexpected close error: " + closeError.get(), closeError.get());
+        } finally {
+            releaseWorkers.countDown();
+            joinThread(consumer);
+            joinThread(closer);
+            exec.shutdown();
+            assertTrue("executor did not terminate", exec.awaitTermination(60, TimeUnit.SECONDS));
+        }
+    }
+
+    private static void awaitParkedState(Thread thread) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (System.nanoTime() < deadline) {
+            Thread.State state = thread.getState();
+            if (state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING) {
+                return;
+            }
+            Thread.sleep(1);
+        }
+        fail("expected consumer thread " + thread.getName() + " to park, last state was " + thread.getState());
+    }
+
+    private static void joinThread(Thread thread) throws InterruptedException {
+        if (thread == null || thread.isAlive() == false) {
+            return;
+        }
+        thread.interrupt();
+        thread.join(10_000L);
+        assertFalse("thread " + thread.getName() + " did not terminate", thread.isAlive());
+    }
+
+    private static final class GatedTerminalReader extends LineFormatReader {
+        private final CountDownLatch allStarted;
+        private final CountDownLatch releaseWorkers;
+        private final IOException failureOnFirst;
+
+        GatedTerminalReader(
+            BlockFactory blockFactory,
+            CountDownLatch allStarted,
+            CountDownLatch releaseWorkers,
+            IOException failureOnFirst
+        ) {
+            super(blockFactory);
+            this.allStarted = allStarted;
+            this.releaseWorkers = releaseWorkers;
+            this.failureOnFirst = failureOnFirst;
+        }
+
+        @Override
+        public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) throws IOException {
+            allStarted.countDown();
+            try {
+                if (releaseWorkers.await(30, TimeUnit.SECONDS) == false) {
+                    throw new IOException("gated worker was never released");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("interrupted while waiting on gate", e);
+            }
+            if (failureOnFirst != null && context.firstSplit()) {
+                throw failureOnFirst;
+            }
+            return new CloseableIterator<>() {
+                @Override
+                public boolean hasNext() {
+                    return false;
+                }
+
+                @Override
+                public Page next() {
+                    throw new java.util.NoSuchElementException();
+                }
+
+                @Override
+                public void close() {}
+            };
         }
     }
 

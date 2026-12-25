@@ -90,6 +90,9 @@ public class SingletonOrdinalsBuilder implements BlockLoader.SingletonOrdinalsBu
     }
 
     private BytesRefBlock tryBuildConstantBlock() {
+        if (minOrd > maxOrd) {
+            return (BytesRefBlock) blockFactory.newConstantNullBlock(expectedCount);
+        }
         if (minOrd != maxOrd) {
             return null;
         }
@@ -201,53 +204,138 @@ public class SingletonOrdinalsBuilder implements BlockLoader.SingletonOrdinalsBu
         }
     }
 
-    BytesRefBlock buildRegularBlock() {
+    /**
+     * Sorts the runs of equal ordinals and replaces each ordinal with its position among the distinct ordinals.
+     * Unlike {@link #buildOrdinal()}, the cost doesn't depend on the range of the ordinals.
+     */
+    private BytesRefBlock buildFromRuns(boolean allowOrdinals) {
+        // run = ordinal << 32 | index in starts
+        long[] runs = blockFactory.acquireLongs(expectedCount);
+        int[] starts = null;
+        int[] dict = null;
         try {
-            long breakerSize = RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) expectedCount * Integer.BYTES;
-            // Increment breaker for sorted ords.
-            blockFactory.adjustBreaker(breakerSize);
-            try {
-                int[] sortedOrds = Arrays.copyOf(ords, expectedCount);
-                int uniqueCount = compactToUnique(sortedOrds);
-
-                try (BreakingBytesRefBuilder copies = new BreakingBytesRefBuilder(blockFactory.breaker(), "ords")) {
-                    long offsetsAndLength = RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (uniqueCount + 1L) * Integer.BYTES;
-                    blockFactory.adjustBreaker(offsetsAndLength);
-                    breakerSize += offsetsAndLength;
-                    int[] offsets = new int[uniqueCount + 1];
-                    for (int o = 0; o < uniqueCount; o++) {
-                        BytesRef v = docValues.lookupOrd(sortedOrds[o]);
-                        offsets[o] = copies.length();
-                        copies.append(v);
+            // first row of each run, null runs included
+            starts = blockFactory.acquireInts(expectedCount);
+            int startCount = 0;
+            int runCount = 0;
+            int prev = -2;
+            for (int i = 0; i < expectedCount; i++) {
+                int ord = ords[i];
+                if (ord != prev) {
+                    prev = ord;
+                    if (ord != -1) {
+                        runs[runCount++] = ((long) ord << Integer.SIZE) | startCount;
                     }
-                    offsets[uniqueCount] = copies.length();
-
-                    /*
-                     * It'd be better if BytesRefBlock could run off of a deduplicated list of
-                     * blocks. It can't at the moment. So we copy many times.
-                     */
-                    BytesRef scratch = new BytesRef();
-                    scratch.bytes = copies.bytes();
-                    try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(expectedCount)) {
-                        for (int i = 0; i < expectedCount; i++) {
-                            if (ords[i] == -1) {
-                                builder.appendNull();
-                                continue;
-                            }
-                            int o = Arrays.binarySearch(sortedOrds, 0, uniqueCount, ords[i]);
-                            assert 0 <= o && o < uniqueCount;
-                            scratch.offset = offsets[o];
-                            scratch.length = offsets[o + 1] - scratch.offset;
-                            builder.appendBytesRef(scratch);
-                        }
-                        return builder.build();
-                    }
+                    starts[startCount++] = i;
                 }
-            } finally {
-                blockFactory.adjustBreaker(-breakerSize);
             }
+            Arrays.sort(runs, 0, runCount);
+            dict = blockFactory.acquireInts(runCount);
+            int dictSize = 0;
+            int valueCount = 0;
+            int last = -1;
+            for (int r = 0; r < runCount; r++) {
+                int ord = (int) (runs[r] >>> Integer.SIZE);
+                int start = (int) runs[r];
+                if (ord != last) {
+                    last = ord;
+                    dict[dictSize++] = ord;
+                }
+                int from = starts[start];
+                int to = start + 1 == startCount ? expectedCount : starts[start + 1];
+                Arrays.fill(ords, from, to, dictSize - 1);
+                valueCount += to - from;
+            }
+            if (allowOrdinals && OrdinalBytesRefBlock.isDense(valueCount, dictSize)) {
+                return buildOrdinalFromDict(dict, dictSize);
+            }
+            return buildRegularFromDict(dict, dictSize);
         } catch (IOException e) {
             throw new UncheckedIOException("error resolving ordinals", e);
+        } finally {
+            if (dict != null) {
+                blockFactory.recycleInts(dict);
+            }
+            if (starts != null) {
+                blockFactory.recycleInts(starts);
+            }
+            blockFactory.recycleLongs(runs);
+        }
+    }
+
+    private BytesRefBlock buildOrdinalFromDict(int[] dict, int dictSize) throws IOException {
+        BytesRefVector bytesVector = null;
+        IntBlock ordinalBlock = null;
+        try {
+            try (BytesRefVector.Builder bytesBuilder = blockFactory.newBytesRefVectorBuilder(dictSize)) {
+                for (int d = 0; d < dictSize; d++) {
+                    bytesBuilder.appendBytesRef(docValues.lookupOrd(dict[d]));
+                }
+                bytesVector = bytesBuilder.build();
+            }
+            if (isDense) {
+                IntVector ordinalVector = blockFactory.newIntArrayVector(ords, expectedCount, (long) ords.length * Integer.BYTES);
+                pooledOrds = null;
+                ordinalVector.enablePooling();
+                ordinalBlock = ordinalVector.asBlock();
+            } else {
+                try (IntBlock.Builder ordinalsBuilder = blockFactory.newIntBlockBuilder(expectedCount, true)) {
+                    for (int i = 0; i < expectedCount; i++) {
+                        if (ords[i] == -1) {
+                            ordinalsBuilder.appendNull();
+                        } else {
+                            ordinalsBuilder.appendInt(ords[i]);
+                        }
+                    }
+                    ordinalBlock = ordinalsBuilder.build();
+                }
+            }
+            final OrdinalBytesRefBlock result = new OrdinalBytesRefBlock(ordinalBlock, bytesVector);
+            bytesVector = null;
+            ordinalBlock = null;
+            return result;
+        } finally {
+            Releasables.close(ordinalBlock, bytesVector);
+        }
+    }
+
+    BytesRefBlock buildRegularBlock() {
+        return buildFromRuns(false);
+    }
+
+    private BytesRefBlock buildRegularFromDict(int[] dict, int dictSize) throws IOException {
+        long breakerSize = RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (dictSize + 1L) * Integer.BYTES;
+        blockFactory.adjustBreaker(breakerSize);
+        try (BreakingBytesRefBuilder copies = new BreakingBytesRefBuilder(blockFactory.breaker(), "ords")) {
+            int[] offsets = new int[dictSize + 1];
+            for (int o = 0; o < dictSize; o++) {
+                BytesRef v = docValues.lookupOrd(dict[o]);
+                offsets[o] = copies.length();
+                copies.append(v);
+            }
+            offsets[dictSize] = copies.length();
+
+            /*
+             * It'd be better if BytesRefBlock could run off of a deduplicated list of
+             * blocks. It can't at the moment. So we copy many times.
+             */
+            BytesRef scratch = new BytesRef();
+            scratch.bytes = copies.bytes();
+            try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(expectedCount)) {
+                for (int i = 0; i < expectedCount; i++) {
+                    int o = ords[i];
+                    if (o == -1) {
+                        builder.appendNull();
+                        continue;
+                    }
+                    scratch.offset = offsets[o];
+                    scratch.length = offsets[o + 1] - scratch.offset;
+                    builder.appendBytesRef(scratch);
+                }
+                return builder.build();
+            }
+        } finally {
+            blockFactory.adjustBreaker(-breakerSize);
         }
     }
 
@@ -271,7 +359,7 @@ public class SingletonOrdinalsBuilder implements BlockLoader.SingletonOrdinalsBu
         if (constantBlock != null) {
             return constantBlock;
         }
-        return shouldBuildOrdinalsBlock() ? buildOrdinal() : buildRegularBlock();
+        return shouldBuildOrdinalsBlock() ? buildOrdinal() : buildFromRuns(true);
     }
 
     boolean shouldBuildOrdinalsBlock() {
@@ -299,17 +387,5 @@ public class SingletonOrdinalsBuilder implements BlockLoader.SingletonOrdinalsBu
     @Override
     public Block.Builder mvOrdering(Block.MvOrdering mvOrdering) {
         throw new UnsupportedOperationException();
-    }
-
-    static int compactToUnique(int[] sortedOrds) {
-        Arrays.sort(sortedOrds);
-        int uniqueSize = 0;
-        int prev = -1;
-        for (int i = 0; i < sortedOrds.length; i++) {
-            if (sortedOrds[i] != prev) {
-                sortedOrds[uniqueSize++] = prev = sortedOrds[i];
-            }
-        }
-        return uniqueSize;
     }
 }

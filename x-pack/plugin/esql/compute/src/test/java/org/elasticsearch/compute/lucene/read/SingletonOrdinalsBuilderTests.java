@@ -26,6 +26,7 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.BytesRefVector;
 import org.elasticsearch.compute.data.LocalCircuitBreaker;
+import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.KeywordFieldMapper;
@@ -35,10 +36,11 @@ import org.elasticsearch.indices.CrankyCircuitBreakerService;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
-import static org.elasticsearch.test.ListMatcher.matchesList;
 import static org.elasticsearch.test.MapMatcher.assertMap;
 import static org.elasticsearch.test.MapMatcher.matchesMap;
 import static org.hamcrest.Matchers.equalTo;
@@ -113,27 +115,6 @@ public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
             }
             assertMap(counts, matchesMap().entry("a", docCount).entry("b", docCount).entry("c", docCount).entry("d", docCount));
         }
-    }
-
-    public void testCompactWithNulls() {
-        assertCompactToUnique(new int[] { -1, -1, -1, -1, 0, 1, 2 }, List.of(0, 1, 2));
-    }
-
-    public void testCompactNoNulls() {
-        assertCompactToUnique(new int[] { 0, 1, 2 }, List.of(0, 1, 2));
-    }
-
-    public void testCompactDups() {
-        assertCompactToUnique(new int[] { 0, 0, 0, 1, 2 }, List.of(0, 1, 2));
-    }
-
-    public void testCompactSkips() {
-        assertCompactToUnique(new int[] { 2, 7, 1000 }, List.of(2, 7, 1000));
-    }
-
-    private void assertCompactToUnique(int[] sortedOrds, List<Integer> expected) {
-        int uniqueLength = SingletonOrdinalsBuilder.compactToUnique(sortedOrds);
-        assertMap(Arrays.stream(sortedOrds).mapToObj(Integer::valueOf).limit(uniqueLength).toList(), matchesList(expected));
     }
 
     public void testAllNull() throws IOException {
@@ -241,6 +222,116 @@ public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
         }
         local.close();
         assertThat(parent.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testEmitOrdinalForSparseOrdinals() throws IOException {
+        BlockFactory parent = blockFactory();
+        LocalCircuitBreaker local = new LocalCircuitBreaker(parent.breaker(), 0, 0);
+        testSparseOrdinals(parent.newChildFactory(local), between(2, 50));
+        local.close();
+        assertThat(parent.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testSparseOrdinalsWithCranky() throws IOException {
+        var factory = crankyBlockFactory();
+        try {
+            testSparseOrdinals(factory, between(2, 50));
+            // If we made it this far cranky didn't fail us!
+        } catch (CircuitBreakingException e) {
+            logger.info("cranky", e);
+            assertThat(e.getMessage(), equalTo(CrankyCircuitBreakerService.ERROR_MESSAGE));
+        }
+        assertThat(factory.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testRegularBlockForManyDistinctOrdinals() throws IOException {
+        testSparseOrdinals(blockFactory(), between(3000, 5000));
+    }
+
+    private void testSparseOrdinals(BlockFactory factory, int maxTermsPerPage) throws IOException {
+        int numOrds = between(10_000, 20_000);
+        try (Directory directory = newDirectory(); IndexWriter indexWriter = new IndexWriter(directory, new IndexWriterConfig())) {
+            for (int o = 0; o < numOrds; o++) {
+                indexWriter.addDocument(List.of(new SortedDocValuesField("f", new BytesRef("value-" + o))));
+            }
+            try (IndexReader reader = DirectoryReader.open(indexWriter)) {
+                assertThat(reader.leaves(), hasSize(1));
+                LeafReaderContext ctx = reader.leaves().get(0);
+                for (int count : new int[] { 4000, 1000, 2500 }) {
+                    // first and last ordinal keep the range too wide for buildOrdinal
+                    int[] pageOrds = new int[maxTermsPerPage];
+                    pageOrds[0] = 0;
+                    pageOrds[1] = numOrds - 1;
+                    for (int i = 2; i < pageOrds.length; i++) {
+                        pageOrds[i] = random().nextInt(numOrds);
+                    }
+                    boolean isDense = randomBoolean();
+                    boolean runs = randomBoolean();
+                    int[] rowOrds = new int[count];
+                    int values = 0;
+                    for (int i = 0; i < count; i++) {
+                        if (isDense == false && randomBoolean()) {
+                            rowOrds[i] = -1;
+                        } else {
+                            rowOrds[i] = pageOrds[values < 2 ? values
+                                : runs ? i * pageOrds.length / count
+                                : random().nextInt(pageOrds.length)];
+                            values++;
+                        }
+                    }
+                    if (randomBoolean()) {
+                        // sorted by ordinal
+                        int[] sorted = Arrays.stream(rowOrds).filter(o -> o != -1).sorted().toArray();
+                        for (int i = 0, v = 0; i < count; i++) {
+                            if (rowOrds[i] != -1) {
+                                rowOrds[i] = sorted[v++];
+                            }
+                        }
+                    }
+                    Set<Integer> distinct = new HashSet<>();
+                    try (
+                        var b1 = new SingletonOrdinalsBuilder(factory, ctx.reader().getSortedDocValues("f"), count, isDense);
+                        var b2 = new SingletonOrdinalsBuilder(factory, ctx.reader().getSortedDocValues("f"), count, isDense)
+                    ) {
+                        for (int ord : rowOrds) {
+                            if (ord == -1) {
+                                b1.appendNull();
+                                b2.appendNull();
+                            } else {
+                                appendOrd(b1, ord);
+                                appendOrd(b2, ord);
+                                distinct.add(ord);
+                            }
+                        }
+                        assertThat(b1.shouldBuildOrdinalsBlock(), equalTo(false));
+                        try (BytesRefBlock block1 = b1.build(); BytesRefBlock block2 = b2.buildRegularBlock()) {
+                            assertThat(block1.getPositionCount(), equalTo(count));
+                            assertThat(block1, equalTo(block2));
+                            assertNull(block2.asOrdinals());
+                            SortedDocValues terms = ctx.reader().getSortedDocValues("f");
+                            BytesRef scratch = new BytesRef();
+                            for (int i = 0; i < count; i++) {
+                                if (rowOrds[i] == -1) {
+                                    assertThat(block1.isNull(i), equalTo(true));
+                                } else {
+                                    assertThat(block1.isNull(i), equalTo(false));
+                                    BytesRef value = block1.getBytesRef(block1.getFirstValueIndex(i), scratch);
+                                    assertThat(value, equalTo(terms.lookupOrd(rowOrds[i])));
+                                }
+                            }
+                            if (OrdinalBytesRefBlock.isDense(values, distinct.size())) {
+                                OrdinalBytesRefBlock ordinals = block1.asOrdinals();
+                                assertNotNull(ordinals);
+                                assertThat(ordinals.isDense(), equalTo(true));
+                                assertThat(ordinals.getDictionaryVector().getPositionCount(), equalTo(distinct.size()));
+                            } else {
+                                assertNull(block1.asOrdinals());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private void appendOrd(SingletonOrdinalsBuilder builder, int ord) {

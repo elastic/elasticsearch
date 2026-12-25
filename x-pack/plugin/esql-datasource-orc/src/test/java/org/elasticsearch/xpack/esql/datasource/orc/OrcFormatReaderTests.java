@@ -28,6 +28,7 @@ import org.apache.orc.OrcFile;
 import org.apache.orc.TypeDescription;
 import org.apache.orc.Writer;
 import org.apache.orc.impl.OrcTail;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
@@ -39,6 +40,7 @@ import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.PageCacheRecycler;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -49,6 +51,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.SuppressForbidden;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -62,7 +65,10 @@ import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader.SplitRange;
@@ -97,6 +103,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
@@ -3948,6 +3955,36 @@ public class OrcFormatReaderTests extends ESTestCase {
             page.releaseBlocks();
         });
         return value[0];
+    }
+
+    public void testBatchIoExceptionPreservesTypedStatusInsteadOfIae() {
+        IOException rejectedIo = new IOException(
+            "Problem opening stripe 3 footer",
+            new EsRejectedExecutionException("permit rejected https://secret.s3.amazonaws.com/k", false)
+        );
+        RuntimeException rejectedResult = OrcFormatReader.wrapBatchIoException(rejectedIo);
+        assertTrue(rejectedResult instanceof EsRejectedExecutionException);
+        assertEquals(RestStatus.TOO_MANY_REQUESTS, ExceptionsHelper.status(rejectedResult));
+        assertFalse(rejectedResult.getMessage().contains("https://"));
+
+        IOException timeoutIo = new IOException("stripe timeout", new TimeoutException("wait timed out"));
+        RuntimeException timeoutResult = OrcFormatReader.wrapBatchIoException(timeoutIo);
+        assertTrue(timeoutResult instanceof ExternalUnavailableException);
+        assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(timeoutResult));
+
+        IOException clientIo = new IOException(
+            "bad stripe",
+            new ExternalClientException(ExternalException.Condition.ACCESS_DENIED, StoragePath.NONE, "HTTP 403", "")
+        );
+        RuntimeException clientResult = OrcFormatReader.wrapBatchIoException(clientIo);
+        assertTrue(clientResult instanceof ExternalClientException);
+        assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(clientResult));
+
+        IOException plainIo = new IOException("corrupt batch");
+        RuntimeException plainResult = OrcFormatReader.wrapBatchIoException(plainIo);
+        assertTrue(plainResult instanceof IllegalArgumentException);
+        assertEquals("Failed to read ORC batch", plainResult.getMessage());
+        assertSame(plainIo, plainResult.getCause());
     }
 
     private StorageObject createStorageObject(byte[] data) {

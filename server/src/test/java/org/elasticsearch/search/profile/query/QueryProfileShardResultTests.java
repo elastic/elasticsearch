@@ -14,6 +14,7 @@ import org.elasticsearch.search.SearchResponseUtils;
 import org.elasticsearch.search.profile.ProfileResult;
 import org.elasticsearch.search.profile.ProfileResultTests;
 import org.elasticsearch.test.AbstractXContentSerializingTestCase;
+import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.XContentParser;
 
 import java.io.IOException;
@@ -47,7 +48,16 @@ public class QueryProfileShardResultTests extends AbstractXContentSerializingTes
 
     @Override
     protected QueryProfileShardResult mutateInstance(QueryProfileShardResult instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        List<ProfileResult> queryResults = new ArrayList<>(instance.getQueryResults());
+        long rewriteTime = instance.getRewriteTime();
+        CollectorResult collector = instance.getCollectorResult();
+        switch (between(0, 2)) {
+            case 0 -> queryResults.add(ProfileResultTests.createTestItem(1));
+            case 1 -> rewriteTime = randomValueOtherThan(rewriteTime, ESTestCase::randomNonNegativeLong);
+            case 2 -> collector = randomValueOtherThan(collector, () -> CollectorResultTests.createTestItem(2));
+            default -> throw new AssertionError("Illegal randomisation branch");
+        }
+        return new QueryProfileShardResult(queryResults, rewriteTime, collector, instance.getVectorOperationsCount());
     }
 
     @Override

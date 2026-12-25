@@ -1,6 +1,6 @@
-pr: PR
+pr: 171680
 summary: Read error bodies as UTF-8 in REST client
 area: Java Low Level REST Client
 type: bug
 issues:
- - ISSUE
+ - 171679

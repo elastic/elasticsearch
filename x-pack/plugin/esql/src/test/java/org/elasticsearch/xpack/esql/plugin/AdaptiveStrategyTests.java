@@ -17,7 +17,9 @@ import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.Order;
@@ -577,6 +579,44 @@ public class AdaptiveStrategyTests extends ESTestCase {
 
         QueryPragmas rr = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "round_robin").build());
         assertFalse(ComputeService.useSoftAffinity(rr, true));
+    }
+
+    public void testExternalDistributionAffinityDefaultFollowsDiskCacheSettings() {
+        Settings diskCacheConfigured = Settings.builder()
+            .put(ExternalSourceCacheSettings.DISK_CACHE_ENABLED.getKey(), true)
+            .put(ExternalSourceCacheSettings.DISK_CACHE_MAX_SIZE.getKey(), "1gb")
+            .build();
+        boolean cacheDefault = ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(diskCacheConfigured);
+        assertTrue(ComputeService.useSoftAffinity(QueryPragmas.EMPTY, cacheDefault));
+        AdaptiveStrategy cachedStrategy = (AdaptiveStrategy) ComputeService.resolveExternalDistributionStrategy(
+            QueryPragmas.EMPTY,
+            cacheDefault
+        );
+        assertTrue(cachedStrategy.softAffinity());
+
+        boolean overriddenOff = ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(
+            Settings.builder().put(diskCacheConfigured).put(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.getKey(), false).build()
+        );
+        assertFalse(ComputeService.useSoftAffinity(QueryPragmas.EMPTY, overriddenOff));
+        AdaptiveStrategy overriddenStrategy = (AdaptiveStrategy) ComputeService.resolveExternalDistributionStrategy(
+            QueryPragmas.EMPTY,
+            overriddenOff
+        );
+        assertFalse(overriddenStrategy.softAffinity());
+
+        boolean uncachedDefault = ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(Settings.EMPTY);
+        assertFalse(ComputeService.useSoftAffinity(QueryPragmas.EMPTY, uncachedDefault));
+        AdaptiveStrategy uncachedStrategy = (AdaptiveStrategy) ComputeService.resolveExternalDistributionStrategy(
+            QueryPragmas.EMPTY,
+            uncachedDefault
+        );
+        assertFalse(uncachedStrategy.softAffinity());
+
+        // Coordinator with disk cache configured and explicit non-adaptive pragma still disables soft affinity.
+        QueryPragmas coordinatorOnly = new QueryPragmas(
+            Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only").build()
+        );
+        assertFalse(ComputeService.useSoftAffinity(coordinatorOnly, cacheDefault));
     }
 
     private static ExternalSourceExec createExternalSourceExec() {

@@ -392,7 +392,17 @@ public final class DiversifyRetrieverBuilder extends CompoundRetrieverBuilder<Di
                 diversificationContext
             );
 
-            return diversification.diversify(results);
+            RankDoc[] diversified = diversification.diversify(results);
+            if (explain) {
+                // Keep the original ranks on the documents shared with the inner retriever.
+                for (int i = 0; i < diversified.length; i++) {
+                    RankDoc doc = diversified[i];
+                    RankDoc ranked = new RankDoc(doc.doc, doc.score, doc.shardIndex);
+                    ranked.rank = i + 1;
+                    diversified[i] = ranked;
+                }
+            }
+            return diversified;
         } catch (IOException e) {
             throw new ElasticsearchStatusException("Result diversification failed", RestStatus.INTERNAL_SERVER_ERROR, e);
         }

@@ -58,7 +58,9 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.Index;
+import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.SliceSelection;
+import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
@@ -116,6 +118,7 @@ import org.elasticsearch.xpack.esql.planner.PlanConcurrencyCalculator;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.session.Configuration;
+import org.elasticsearch.xpack.esql.stats.SearchContextStats;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
 
 import java.util.ArrayList;
@@ -123,6 +126,7 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -2405,7 +2409,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                         null,
                         null
                     ),
-                    reductionPlan.nodeReducePlan(),
+                    nodeReducePlan(request, reductionPlan, plannerSettings, flags),
                     plannerSettings,
                     // Local physical optimization is aimed at data nodes. For node-reduce-level reduction we precompute the final physical
                     // plan and pass it in reducePlan. We don't need any additional optimizations.
@@ -2426,6 +2430,58 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 parentListener.onFailure(e);
             }
         }
+    }
+
+    /**
+     * The plan of the node reduce driver, with the calls it evaluates for the rows of the node computed in the field loaders. The
+     * driver reads the fields of rows from any shard of the request, so the choice follows the mappings of all its indices, which
+     * are known before any shard is searched.
+     */
+    private PhysicalPlan nodeReducePlan(
+        DataNodeRequest request,
+        ReductionPlan reductionPlan,
+        PlannerSettings plannerSettings,
+        EsqlFlags flags
+    ) {
+        PhysicalPlan plan = reductionPlan.nodeReducePlan();
+        if (request.pragmas().evaluateOnDataNodes() == false) {
+            return plan;
+        }
+        Map<Index, SearchExecutionContext> contexts = new LinkedHashMap<>();
+        try {
+            for (DataNodeRequest.Shard shard : request.shards()) {
+                Index index = shard.shardId().getIndex();
+                if (contexts.containsKey(index) == false) {
+                    IndexService indexService = searchService.getIndicesService().indexServiceSafe(index);
+                    contexts.put(
+                        index,
+                        indexService.newSearchExecutionContext(
+                            shard.shardId().id(),
+                            0,
+                            null,
+                            System::currentTimeMillis,
+                            request.clusterAlias(),
+                            Map.of(),
+                            null,
+                            null
+                        )
+                    );
+                }
+            }
+        } catch (RuntimeException e) {
+            // an index that is gone or closed fails its own shards later, and until then the calls are evaluated
+            return plan;
+        }
+        Configuration configuration = request.configuration();
+        return PlannerUtils.pushToFieldLoading(
+            plannerSettings,
+            flags,
+            configuration,
+            configuration.newFoldContext(),
+            plan,
+            reductionPlan.dataNodePlan().child() instanceof FragmentExec fragment ? fragment.estimatedRowSize() : 0,
+            SearchContextStats.from(new ArrayList<>(contexts.values()))
+        );
     }
 
     /**

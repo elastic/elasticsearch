@@ -24,7 +24,7 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Moves the {@code EVAL}s after a {@code TopN} or a {@code LIMIT} to the data nodes, below the global cut. It does so when one
+ * Moves the {@code EVAL}s after a {@code TopN} or a {@code LIMIT} below the global cut, to the data nodes. It does so when one
  * of them holds a hoistable call, see {@link EvaluatedOnDataNodes#hoistable}. Only the results cross the exchange.
  * A {@code WHERE} in between stays above the cut.
  * <pre>{@code
@@ -34,7 +34,8 @@ import java.util.Set;
  *     \_EsRelation                                \_TopN[key, 60, local]
  *                                                   \_EsRelation
  * }</pre>
- * Each node evaluates its local cut, which holds its share of the global one, so the results do not change.
+ * Each node evaluates its own cut, which holds its share of the global one, so the results do not change. The node reduce driver
+ * runs the {@code EVAL}s above its {@code TopN}, see {@code LateMaterializationPlanner}. Otherwise the data drivers run them.
  * <p>
  * A {@code WHERE} with a search adds to {@code _score} only once it has filtered, so a run that holds one stays where it is.
  */

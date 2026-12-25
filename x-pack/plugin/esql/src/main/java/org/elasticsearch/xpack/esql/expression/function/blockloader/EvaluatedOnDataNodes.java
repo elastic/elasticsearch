@@ -15,7 +15,8 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
  * Marks a function that reads much more than it returns, like {@code V_COSINE} over a vector. After a cut, a call of it runs on
  * the data nodes, below the global cut. Only its result crosses the exchange.
  * <p>
- * A data node also evaluates rows the global cut drops, so a call that fails on such a row can fail the query.
+ * A data node evaluates the rows of its own cut, which include rows the global cut drops, so a call that fails on such a row can
+ * fail the query.
  */
 public interface EvaluatedOnDataNodes {
     /** Whether {@code expression} is a call of a marked function over one field and constants, which a field loader evaluates. */

@@ -53,6 +53,7 @@ import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.dsltranslate.ViewRequestFilterRewriter;
+import org.elasticsearch.xpack.esql.expression.function.blockloader.EvaluatedOnDataNodes;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamWrapperQueryBuilder;
 import org.elasticsearch.xpack.esql.optimizer.ExternalOptimizerContext;
@@ -60,7 +61,9 @@ import org.elasticsearch.xpack.esql.optimizer.LocalLogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalPlanOptimizer;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.InsertFieldExtraction;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushExpressionsToFieldLoad;
 import org.elasticsearch.xpack.esql.plan.PlanJsonLog;
 import org.elasticsearch.xpack.esql.plan.QueryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
@@ -78,13 +81,16 @@ import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.EstimatesRowSize;
+import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
+import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.IntoExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitByExec;
+import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.LookupJoinExec;
 import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
 import org.elasticsearch.xpack.esql.plan.physical.MetricsInfoExec;
@@ -314,6 +320,9 @@ public class PlannerUtils {
     /** The plan here is used as a fallback if the reduce driver cannot be planned in a way that avoids field extraction after LimitBy. */
     public record LimitByReduction(PhysicalPlan plan) implements PlanReduction {}
 
+    /** The plan here is used as a fallback if the reduce driver cannot be planned in a way that avoids field extraction after Limit. */
+    public record LimitReduction(PhysicalPlan plan) implements PlanReduction {}
+
     public record ReducedPlan(PhysicalPlan plan) implements PlanReduction {}
 
     public static PlanReduction reductionPlan(PhysicalPlan plan) {
@@ -336,6 +345,7 @@ public class PlannerUtils {
             case TopNExec topN -> new TopNReduction(EstimatesRowSize.estimateRowSize(estimatedRowSize, topN));
             case TopNByExec topNBy -> new TopNByReduction(EstimatesRowSize.estimateRowSize(estimatedRowSize, topNBy));
             case LimitByExec limitBy -> new LimitByReduction(EstimatesRowSize.estimateRowSize(estimatedRowSize, limitBy));
+            case LimitExec limit -> new LimitReduction(EstimatesRowSize.estimateRowSize(estimatedRowSize, limit));
             // Time-series queries are grouped by `_tsid, bucket` and the data is sorted by `_tsid`, so the sub-results are basically
             // disjoint between shards/indices (though not between segments); hence, node-reduce doesn't merge/compact them much,
             // and the little it does merge isn't worth its cost, so it's more efficient to disable it.
@@ -444,6 +454,31 @@ public class PlannerUtils {
             }
         });
         return new LocalPlanResult(resultPlan, logicalPlanString.get(), logicalPlanJson.get(), physicalOptimizer.approximationApplied());
+    }
+
+    /**
+     * Computes the hoisted calls of a node-reduce plan in the loading of the fields they read, which the plan loads by {@code _doc}.
+     * {@code searchStats} must describe every shard whose rows the plan can receive, and {@code estimatedRowSize} is the one of the
+     * data driver plan. Returns {@code plan} when it holds no such call.
+     */
+    public static PhysicalPlan pushToFieldLoading(
+        PlannerSettings plannerSettings,
+        EsqlFlags flags,
+        Configuration configuration,
+        FoldContext foldCtx,
+        PhysicalPlan plan,
+        int estimatedRowSize,
+        SearchStats searchStats
+    ) {
+        if (plan.anyMatch(
+            p -> p instanceof EvalExec && p.expressions().stream().anyMatch(e -> e.anyMatch(EvaluatedOnDataNodes.class::isInstance))
+        ) == false) {
+            return plan;
+        }
+        var context = new LocalPhysicalOptimizerContext(plannerSettings, flags, configuration, foldCtx, searchStats);
+        PhysicalPlan withoutExtraction = plan.transformUp(FieldExtractExec.class, FieldExtractExec::child);
+        PhysicalPlan pushed = new PushExpressionsToFieldLoad(true).apply(withoutExtraction, context);
+        return EstimatesRowSize.estimateRowSize(estimatedRowSize, new InsertFieldExtraction().apply(pushed, context));
     }
 
     public static PhysicalPlan localPlan(

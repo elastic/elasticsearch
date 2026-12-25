@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.CompoundOutputEvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
+import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
@@ -85,6 +86,19 @@ import static org.elasticsearch.xpack.esql.core.expression.Attribute.rawTemporar
  * </p>
  */
 public class PushExpressionsToFieldLoad extends ParameterizedRule<PhysicalPlan, PhysicalPlan, LocalPhysicalOptimizerContext> {
+    private final boolean readsByDoc;
+
+    public PushExpressionsToFieldLoad() {
+        this(false);
+    }
+
+    /**
+     * @param readsByDoc whether the plan loads fields by the {@code _doc} that an exchange delivers, as a node reduce plan does,
+     *                   so such an exchange is a source of the fields like an {@link EsQueryExec} is
+     */
+    public PushExpressionsToFieldLoad(boolean readsByDoc) {
+        this.readsByDoc = readsByDoc;
+    }
 
     @Override
     public PhysicalPlan apply(PhysicalPlan plan, LocalPhysicalOptimizerContext context) {
@@ -159,9 +173,13 @@ public class PushExpressionsToFieldLoad extends ParameterizedRule<PhysicalPlan, 
             if (plan.children().isEmpty()) {
                 if (plan instanceof EsQueryExec exec && exec.indexMode() != IndexMode.LOOKUP) {
                     counts.put(plan, 1);
-                } else {
-                    counts.put(plan, UNSUPPORTED);
-                }
+                } else if (readsByDoc
+                    && plan instanceof ExchangeSourceExec exchange
+                    && exchange.output().stream().anyMatch(EsQueryExec::isDocAttribute)) {
+                        counts.put(plan, 1);
+                    } else {
+                        counts.put(plan, UNSUPPORTED);
+                    }
             } else {
                 int total = 0;
                 for (PhysicalPlan child : plan.children()) {

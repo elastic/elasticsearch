@@ -24,6 +24,7 @@ import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
@@ -32,6 +33,7 @@ import org.elasticsearch.search.SearchHits;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.fetch.FetchSearchResult;
+import org.elasticsearch.search.fetch.ShardFetchRequest;
 import org.elasticsearch.search.fetch.ShardFetchSearchRequest;
 import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.internal.ShardSearchRequest;
@@ -43,6 +45,7 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.AbstractTransportRequest;
 import org.elasticsearch.transport.TestProxyConnections;
 import org.elasticsearch.transport.Transport;
+import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportResponseHandler;
 import org.elasticsearch.transport.TransportService;
 
@@ -183,21 +186,125 @@ public class SearchTransportServiceTests extends ESTestCase {
 
     /** A service whose requests are captured rather than sent, so that a test can drive the handler of the last one. */
     private static SearchTransportService newHandlerCapturingService(AtomicReference<TransportResponseHandler<?>> handler) {
+        return newHandlerCapturingService(handler, new AtomicReference<>(), null);
+    }
+
+    /**
+     * Same as {@link #newHandlerCapturingService(AtomicReference)}, and also captures the options of the last request, with
+     * {@code requestBreaker} as the request breaker of the search service.
+     */
+    private static SearchTransportService newHandlerCapturingService(
+        AtomicReference<TransportResponseHandler<?>> handler,
+        AtomicReference<TransportRequestOptions> options,
+        @Nullable CircuitBreaker requestBreaker
+    ) {
         var transportService = mock(TransportService.class);
         // Failed responses take the failed load header off the thread context
         ThreadPool threadPool = mock(ThreadPool.class);
         when(threadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
         when(transportService.getThreadPool()).thenReturn(threadPool);
         doAnswer(invocation -> {
-            handler.set(invocation.getArgument(4));
+            options.set(invocation.getArgument(4));
+            handler.set(invocation.getArgument(5));
             return null;
-        }).when(transportService).sendChildRequest(any(Transport.Connection.class), any(), any(), any(), any());
+        }).when(transportService).sendChildRequest(any(Transport.Connection.class), any(), any(), any(), any(), any());
         SearchTransportService service = new SearchTransportService(transportService, null, (connection, listener) -> listener);
         // Only asked whether fetch is chunked, and the classic fetch route is the one under test
         SearchService searchService = mock(SearchService.class);
         when(searchService.fetchPhaseChunked()).thenReturn(false);
+        when(searchService.getCircuitBreaker()).thenReturn(requestBreaker);
         service.setSearchService(searchService);
         return service;
+    }
+
+    /**
+     * The requests that carry the query of a search hold a copy of the values that its lookups resolved, once for every clause that
+     * uses them. A search that resolved lookup values charges them to the request breaker until they are written, and any other search
+     * charges nothing for them. A scroll fetch carries no query and is never charged.
+     */
+    public void testQueryRequestsAreChargedWhileSentOnlyForSearchesThatResolvedLookups() {
+        CircuitBreaker requestBreaker = newLimitedBreaker(ByteSizeValue.ofMb(100));
+        Transport.Connection connection = new SearchAsyncActionTests.MockConnection(DiscoveryNodeUtils.create("node"));
+        AtomicReference<TransportRequestOptions> options = new AtomicReference<>();
+        SearchTransportService service = newHandlerCapturingService(new AtomicReference<>(), options, requestBreaker);
+
+        Map<String, Consumer<SearchTask>> sends = new LinkedHashMap<>();
+        sends.put(
+            "can match",
+            task -> service.sendCanMatch(connection, mock(CanMatchNodeRequest.class), task, ActionListener.noop(), l -> {}, l -> {})
+        );
+        sends.put(
+            "dfs",
+            task -> service.sendExecuteDfs(connection, mock(ShardSearchRequest.class), task, null, ActionListener.noop(), l -> {}, l -> {})
+        );
+        sends.put(
+            "query",
+            task -> service.sendExecuteQuery(
+                connection,
+                mock(ShardSearchRequest.class),
+                task,
+                null,
+                ActionListener.noop(),
+                l -> {},
+                l -> {}
+            )
+        );
+        sends.put(
+            "query by id",
+            task -> service.sendExecuteQuery(
+                connection,
+                mock(QuerySearchRequest.class),
+                task,
+                null,
+                ActionListener.noop(),
+                l -> {},
+                l -> {}
+            )
+        );
+        sends.put(
+            "rank feature",
+            task -> service.sendExecuteRankFeature(
+                connection,
+                mock(RankFeatureShardRequest.class),
+                task,
+                null,
+                ActionListener.noop(),
+                l -> {},
+                l -> {}
+            )
+        );
+        for (Map.Entry<String, Consumer<SearchTask>> send : sends.entrySet()) {
+            SearchTask task = new SearchTask(0, "n/a", "n/a", () -> "test", null, Map.of());
+            send.getValue().accept(task);
+            assertThat(send.getKey(), options.get(), sameInstance(TransportRequestOptions.EMPTY));
+            send.getValue().accept(null);
+            assertThat(send.getKey(), options.get(), sameInstance(TransportRequestOptions.EMPTY));
+
+            task.setChargeQueryRequestsWhileSent();
+            send.getValue().accept(task);
+            assertThat(send.getKey(), options.get().circuitBreaker(), sameInstance(requestBreaker));
+        }
+
+        // The fetch phase takes the task from the search
+        MockSearchPhaseContext context = new MockSearchPhaseContext(1, newLimitedBreaker(ShardResponseReservationTests.TRIPPING_LIMIT));
+        context.results.close();
+        Runnable fetch = () -> service.sendExecuteFetch(
+            connection,
+            mock(ShardFetchSearchRequest.class),
+            context,
+            new SearchShardTarget(connection.getNode().getId(), new ShardId("idx", "_na_", 0), null),
+            ActionListener.noop(),
+            l -> {},
+            l -> {}
+        );
+        fetch.run();
+        assertThat("fetch", options.get(), sameInstance(TransportRequestOptions.EMPTY));
+        context.getTask().setChargeQueryRequestsWhileSent();
+        fetch.run();
+        assertThat("fetch", options.get().circuitBreaker(), sameInstance(requestBreaker));
+
+        service.sendExecuteFetchScroll(connection, mock(ShardFetchRequest.class), context.getTask(), ActionListener.noop());
+        assertThat("scroll fetch", options.get(), sameInstance(TransportRequestOptions.EMPTY));
     }
 
     /** A route that is handed its reservation, which reports trips to a list. */

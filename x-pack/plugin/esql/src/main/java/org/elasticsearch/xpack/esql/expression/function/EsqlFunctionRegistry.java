@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.expression.SurrogateExpression;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Absent;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AbsentOverTime;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Avg;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AvgOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Changes;
@@ -283,6 +284,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.elasticsearch.xpack.esql.core.type.DataType.BOOLEAN;
 import static org.elasticsearch.xpack.esql.core.type.DataType.CARTESIAN_POINT;
@@ -726,6 +728,17 @@ public class EsqlFunctionRegistry {
 
     public static boolean isSnapshotOnly(Class<? extends Function> functionClass) {
         return SNAPSHOT_FUNCTION_CLASSES.contains(functionClass);
+    }
+
+    private static final Set<String> AGGREGATE_FUNCTION_NAMES = Arrays.stream(functions())
+        .flatMap(Arrays::stream)
+        .filter(def -> AggregateFunction.class.isAssignableFrom(def.clazz()))
+        .flatMap(def -> Stream.concat(Stream.of(def.name()), def.aliases().stream()))
+        .map(EsqlFunctionRegistry::normalizeName)
+        .collect(Collectors.toUnmodifiableSet());
+
+    public static boolean isAggregateFunction(String functionName) {
+        return AGGREGATE_FUNCTION_NAMES.contains(normalizeName(functionName));
     }
 
     public static String normalizeName(String name) {

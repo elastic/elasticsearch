@@ -844,7 +844,9 @@ public class ExternalSourceResolver {
      * listing and schema-map charge. A glob near the planning limit can then trip the request breaker, a retryable 429, where a
      * fresh query would not.
      * <p>
-     * The only entry point, so a test double that overrides it sees every resolution.
+     * Convenience overload delegating to
+     * {@link #resolve(List, Map, Map, Set, Set, Set, Map, boolean, ActionListener)} with no extra unbounded-listing
+     * specs beyond {@code specsRequiringStats}.
      *
      * @param declaredMappings    per-path declared mapping — strict skips inference, non-strict overlays it, and its
      *        derived read-instructions (renames, date formats) ride a typed {@code DeclaredReadSpec} to
@@ -858,10 +860,10 @@ public class ExternalSourceResolver {
      * @param folderRanges per-spec folder-range predicates, built from the TEMPORAL extract before
      *        {@code projectListingHints} drops {@code @timestamp}. A spec absent from the map gets grain INs only.
      * @param externalPagedReducers whether {@code external_paged_reducers} is enabled for the query, allowing Phase 1
-     *        to keep its listing prefix-bounded for {@code EAGER_STATS} when the format reader is registered and does
-     *        not support footer-stats aggregate pushdown (subject to schema mode, file order, partition config, and
-     *        dropping the bound if path-derived partition columns are detected); Phase 2 may still enumerate eagerly
-     *        based on query distribution, partition walks, or listing shape.
+     *        to keep its listing prefix-bounded for {@code EAGER_STATS} / {@code FULL_LISTING} when the format reader
+     *        is registered (subject to schema mode, file order, partition config, and dropping the bound if
+     *        path-derived partition columns are detected); Phase 2 may still enumerate eagerly based on query
+     *        distribution, partition walks, or listing shape.
      */
     public void resolve(
         List<ExternalSourceSpec> specs,
@@ -873,12 +875,45 @@ public class ExternalSourceResolver {
         boolean externalPagedReducers,
         ActionListener<ExternalSourceResolution> listener
     ) {
+        resolve(
+            specs,
+            filterHints,
+            declaredMappings,
+            specsRequiringStats,
+            null,
+            specsReadingNoRows,
+            folderRanges,
+            externalPagedReducers,
+            listener
+        );
+    }
+
+    /**
+     * The canonical entry point, so a test double that overrides it sees every session resolution.
+     *
+     * @param specsRequiringUnboundedListing specs under an ungrouped aggregate whose listing stays unbounded (and
+     *        checks cached unbounded listings under {@code external_paged_reducers}) even when eager footer stats are
+     *        deferred; {@code null} adds no extra specs beyond {@code specsRequiringStats}.
+     *        See {@link ExternalStatsRequirementExtractor#specsRequiringUnboundedListing}.
+     */
+    public void resolve(
+        List<ExternalSourceSpec> specs,
+        @Nullable Map<ExternalSourceSpec, List<PartitionFilterHintExtractor.PartitionFilterHint>> filterHints,
+        @Nullable Map<String, DatasetMapping> declaredMappings,
+        @Nullable Set<ExternalSourceSpec> specsRequiringStats,
+        @Nullable Set<ExternalSourceSpec> specsRequiringUnboundedListing,
+        @Nullable Set<ExternalSourceSpec> specsReadingNoRows,
+        @Nullable Map<ExternalSourceSpec, FolderRangePredicate> folderRanges,
+        boolean externalPagedReducers,
+        ActionListener<ExternalSourceResolution> listener
+    ) {
         objectChangeRetryAhead = true;
         resolveOnce(
             specs,
             filterHints,
             declaredMappings,
             specsRequiringStats,
+            specsRequiringUnboundedListing,
             specsReadingNoRows,
             folderRanges,
             externalPagedReducers,
@@ -895,6 +930,7 @@ public class ExternalSourceResolver {
                     filterHints,
                     declaredMappings,
                     specsRequiringStats,
+                    specsRequiringUnboundedListing,
                     specsReadingNoRows,
                     folderRanges,
                     externalPagedReducers,
@@ -909,6 +945,7 @@ public class ExternalSourceResolver {
         @Nullable Map<ExternalSourceSpec, List<PartitionFilterHintExtractor.PartitionFilterHint>> filterHints,
         @Nullable Map<String, DatasetMapping> declaredMappings,
         @Nullable Set<ExternalSourceSpec> specsRequiringStats,
+        @Nullable Set<ExternalSourceSpec> specsRequiringUnboundedListing,
         @Nullable Set<ExternalSourceSpec> specsReadingNoRows,
         @Nullable Map<ExternalSourceSpec, FolderRangePredicate> folderRanges,
         boolean externalPagedReducers,
@@ -965,6 +1002,7 @@ public class ExternalSourceResolver {
                 filterHints,
                 declaredMappings,
                 specsRequiringStats,
+                specsRequiringUnboundedListing,
                 specsReadingNoRows,
                 folderRanges,
                 externalPagedReducers,
@@ -984,6 +1022,7 @@ public class ExternalSourceResolver {
         @Nullable Map<ExternalSourceSpec, List<PartitionFilterHintExtractor.PartitionFilterHint>> filterHints,
         @Nullable Map<String, DatasetMapping> declaredMappings,
         @Nullable Set<ExternalSourceSpec> specsRequiringStats,
+        @Nullable Set<ExternalSourceSpec> specsRequiringUnboundedListing,
         @Nullable Set<ExternalSourceSpec> specsReadingNoRows,
         @Nullable Map<ExternalSourceSpec, FolderRangePredicate> folderRanges,
         boolean externalPagedReducers,
@@ -999,8 +1038,8 @@ public class ExternalSourceResolver {
         Map<String, Object> config = spec.config();
         List<PartitionFilterHintExtractor.PartitionFilterHint> hints = filterHints != null ? filterHints.get(spec) : null;
         FolderRangePredicate folderRange = folderRanges != null ? folderRanges.get(spec) : null;
-        // The two sets are exclusive by construction, so they collapse into one demand here.
-        ResolutionDemand demand = ResolutionDemand.of(spec, specsRequiringStats, specsReadingNoRows);
+        // The sets collapse into one demand here: EAGER_STATS > FULL_LISTING > SCHEMA_DISCOVERY > ROWS.
+        ResolutionDemand demand = ResolutionDemand.of(spec, specsRequiringStats, specsRequiringUnboundedListing, specsReadingNoRows);
         DatasetMapping declaredMapping = declaredMappings != null ? declaredMappings.get(path) : null;
         // The declared mapping's read-instructions (logical->physical column renames, date formats) travel as a
         // typed DeclaredReadSpec on the ResolvedSource -> ExternalRelation -> ExternalSourceExec seam, rather than as
@@ -1053,6 +1092,7 @@ public class ExternalSourceResolver {
                     filterHints,
                     declaredMappings,
                     specsRequiringStats,
+                    specsRequiringUnboundedListing,
                     specsReadingNoRows,
                     folderRanges,
                     externalPagedReducers,
@@ -2629,7 +2669,7 @@ public class ExternalSourceResolver {
                 expandAndCompactAsync(path, provider, hints, config, storagePath, attemptExtents, memory, folderRange, attemptListener);
             }
         };
-        if ((demand.requiresStats() && extents.boundsFileSet()) == false) {
+        if ((demand.requiresUnboundedListing() && extents.boundsFileSet()) == false) {
             attempt.run(extents, planningMemory(), listener);
             return;
         }
@@ -2877,7 +2917,7 @@ public class ExternalSourceResolver {
         // TEMPLATE partitioning is explicitly configured unless every template column is declared and the
         // glob guarantees fixed directory depth, since Phase 1 would re-list UNBOUNDED anyway once
         // partitions are seen.
-        if (demand.requiresStats()) {
+        if (demand.requiresUnboundedListing()) {
             if (canPageEagerStatsInPhase2(formatName, externalPagedReducers) == false) {
                 return ListingExtents.UNBOUNDED;
             }

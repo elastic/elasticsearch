@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.core.Nullable;
+
 import java.util.Set;
 
 /**
@@ -15,7 +17,7 @@ import java.util.Set;
  * <p>
  * The states are exclusive by construction: {@link ExternalStatsRequirementExtractor} selects a path only when an
  * ungrouped aggregate sits above it, which is exactly what stops {@link SchemaDiscoveryPathExtractor} calling it
- * schema discovery. One value rather than two sets keeps that a property of the type.
+ * schema discovery. One value rather than separate sets keeps that a property of the type.
  */
 public enum ResolutionDemand {
 
@@ -33,6 +35,13 @@ public enum ResolutionDemand {
     ROWS,
 
     /**
+     * An ungrouped aggregate that is not answerable from file metadata (e.g. {@code SUM}, {@code AVG}, filtered
+     * {@code COUNT}): resolution keeps the {@code UNBOUNDED} listing behavior so warmed unbounded listings continue
+     * to be reused and populated, while deferring eager all-file footer reads.
+     */
+    FULL_LISTING,
+
+    /**
      * An ungrouped aggregate answerable from file metadata: resolution reads footers up front and split
      * discovery is skipped. The footers it reads are ones a later phase would have read anyway.
      * <p>
@@ -45,16 +54,39 @@ public enum ResolutionDemand {
     /**
      * Keyed by the {@link ExternalSourceSpec}, as resolution is.
      *
-     * @param requiringStats specs under an ungrouped aggregate, or {@code null} to resolve every spec eagerly
+     * @param requiringStats specs under a stats-servable ungrouped aggregate, or {@code null} to resolve every spec
+     *                       eagerly
      * @param readingNoRows  specs whose rows are all discarded, or {@code null} if the shape was not examined
      */
     public static ResolutionDemand of(
         ExternalSourceSpec spec,
-        Set<ExternalSourceSpec> requiringStats,
-        Set<ExternalSourceSpec> readingNoRows
+        @Nullable Set<ExternalSourceSpec> requiringStats,
+        @Nullable Set<ExternalSourceSpec> readingNoRows
+    ) {
+        return of(spec, requiringStats, Set.of(), readingNoRows);
+    }
+
+    /**
+     * Keyed by the {@link ExternalSourceSpec}, as resolution is.
+     *
+     * @param requiringStats           specs under a stats-servable ungrouped aggregate, or {@code null} to resolve
+     *                                 every spec eagerly
+     * @param requiringUnboundedListing specs under any ungrouped aggregate whose listing should remain unbounded even
+     *                                  when eager footer stats are deferred; {@code null} adds no extra specs beyond
+     *                                  {@code requiringStats}
+     * @param readingNoRows            specs whose rows are all discarded, or {@code null} if the shape was not examined
+     */
+    public static ResolutionDemand of(
+        ExternalSourceSpec spec,
+        @Nullable Set<ExternalSourceSpec> requiringStats,
+        @Nullable Set<ExternalSourceSpec> requiringUnboundedListing,
+        @Nullable Set<ExternalSourceSpec> readingNoRows
     ) {
         if (requiringStats == null || requiringStats.contains(spec)) {
             return EAGER_STATS;
+        }
+        if (requiringUnboundedListing != null && requiringUnboundedListing.contains(spec)) {
+            return FULL_LISTING;
         }
         return readingNoRows != null && readingNoRows.contains(spec) ? SCHEMA_DISCOVERY : ROWS;
     }
@@ -62,6 +94,14 @@ public enum ResolutionDemand {
     /** Whether resolution must eagerly aggregate global statistics across every file. */
     public boolean requiresStats() {
         return this == EAGER_STATS;
+    }
+
+    /**
+     * Whether resolution should keep the unbounded listing path (and check cached unbounded listings when Phase 1
+     * bounds the sample under {@code external_paged_reducers}).
+     */
+    public boolean requiresUnboundedListing() {
+        return this == EAGER_STATS || this == FULL_LISTING;
     }
 
     /**

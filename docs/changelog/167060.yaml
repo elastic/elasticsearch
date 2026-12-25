@@ -1,0 +1,6 @@
+area: Search
+issues:
+- 166808
+pr: 167060
+summary: Fix case-insensitive KQL wildcard queries failing on numeric fields when searching all default fields
+type: bug

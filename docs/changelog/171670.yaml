@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171670
+summary: Use 8 KiB initial advancing probe window
+type: bug

@@ -424,3 +424,8 @@ tests:
   - :x-pack:plugin:ilm:javaRestTest
   method: testShrinkActionInPolicyWithoutHotPhase
   issue: https://github.com/elastic/elasticsearch/issues/171657
+- class: org.elasticsearch.gradle.internal.precommit.ForbiddenApisPrecommitPluginFuncTest
+  tasks:
+  - :integTest
+  method: selects launcher when minimum runtime differs from current jvm
+  issue: https://github.com/elastic/elasticsearch/issues/171665

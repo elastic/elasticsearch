@@ -3959,6 +3959,9 @@ public class EsqlSession {
             // gone. Resurrecting it would drop real data from surviving indices and turn working queries into errors. The retry
             // below stays exception-triggered, so it only fires as a last resort to make an otherwise-failing query valid.
             listener.onResponse(new Versioned<>(plan, result.minimumTransportVersion()));
+        } catch (DestinationIsReadException e) {
+            // Retrying with less filtering only adds indices, so a query that reads its destination still reads it.
+            listener.onFailure(e);
         } catch (VerificationException ve) {
             LOGGER.debug("Analyzing the plan ({}) failed with {}", description, ve.getDetailedMessage());
             if (usedFilter == false) {
@@ -4219,8 +4222,14 @@ public class EsqlSession {
         for (EsRelation source : into.child().collect(EsRelation.class)) {
             if (source.concreteQualifiedIndices().contains(writeIndex)) {
                 String message = "INTO destination [{}] is also read by the query, through [{}]";
-                throw new VerificationException(List.of(Failure.fail(into, message, into.destination(), source.indexPattern())));
+                throw new DestinationIsReadException(List.of(Failure.fail(into, message, into.destination(), source.indexPattern())));
             }
+        }
+    }
+
+    private static class DestinationIsReadException extends VerificationException {
+        DestinationIsReadException(List<Failure> failures) {
+            super(failures);
         }
     }
 

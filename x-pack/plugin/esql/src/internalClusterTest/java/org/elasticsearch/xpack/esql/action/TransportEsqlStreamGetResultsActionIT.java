@@ -10,13 +10,11 @@ package org.elasticsearch.xpack.esql.action;
 import org.apache.http.util.EntityUtils;
 import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchStatusException;
-import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.DocWriteResponse;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
-import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.index.IndexRequestBuilder;
 import org.elasticsearch.action.support.ActionFilter;
 import org.elasticsearch.action.support.ActionFilterChain;
@@ -28,30 +26,18 @@ import org.elasticsearch.client.Response;
 import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.client.ResponseListener;
 import org.elasticsearch.client.RestClient;
-import org.elasticsearch.client.internal.Client;
-import org.elasticsearch.client.internal.OriginSettingClient;
-import org.elasticsearch.cluster.metadata.ProjectId;
-import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.common.unit.ByteSizeValue;
-import org.elasticsearch.common.util.MockBigArrays;
-import org.elasticsearch.common.util.PageCacheRecycler;
-import org.elasticsearch.compute.data.BlockFactory;
-import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.seqno.SequenceNumbers;
-import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.Task;
-import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.tasks.TaskInfo;
 import org.elasticsearch.test.ESIntegTestCase;
-import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
-import org.elasticsearch.xcontent.json.JsonXContent;
-import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
+import org.elasticsearch.xpack.esql.action.StreamQueryTestUtils.Read;
+import org.elasticsearch.xpack.esql.action.StreamQueryTestUtils.StoredStreams.Writer;
 import org.elasticsearch.xpack.esql.plugin.TransportEsqlStreamGetResultsAction;
 import org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesAction;
 import org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest;
@@ -65,7 +51,6 @@ import org.junit.BeforeClass;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
-import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -84,7 +69,10 @@ import java.util.function.Supplier;
 
 import static org.elasticsearch.test.ESIntegTestCase.Scope.TEST;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
-import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
+import static org.elasticsearch.xpack.esql.action.StreamQueryTestUtils.parse;
+import static org.elasticsearch.xpack.esql.action.StreamQueryTestUtils.range;
+import static org.elasticsearch.xpack.esql.action.StreamQueryTestUtils.read;
+import static org.elasticsearch.xpack.esql.action.StreamQueryTestUtils.status;
 import static org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesActionRequestTests.DEFAULT_MAX_BATCH_ROWS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_EXPIRATION_TIME_FIELD;
@@ -103,12 +91,11 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
-import static org.hamcrest.Matchers.startsWith;
 
 /**
- * Tests {@code GET /_query/stream/{id}} over HTTP on a cluster without security: the REST handler, the transport action and the
- * response a client gets. How a stored stream is read (offsets, limits, batches) is tested in {@code StoredStreamPageProducerIT}, and
- * the GET on a cluster with security in {@code EsqlStreamSecurityIT}.
+ * Tests {@code GET /_query/stream/{id}} over HTTP on a cluster without security: the REST handler, the transport action and the response
+ * a client gets. How a stored stream is read (offsets, limits, batches) is tested in {@code StoredStreamPageProducerIT}, and the GET on a
+ * cluster with security in {@code EsqlStreamSecurityIT}.
  * <p>
  * A stream is stored in one of two ways:
  * <ul>
@@ -125,13 +112,9 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         assumeTrue("ES|QL streaming is not available in release builds yet", Build.current().isSnapshot());
     }
 
-    private BlockFactory pageFactory;
-    private final Map<String, RestClient> restClients = new HashMap<>();
+    private StreamQueryTestUtils.StoredStreams streams;
     private String httpNode;
     private static final String SOURCE_INDEX = "stream_get_source";
-    private final List<Writer> writers = new ArrayList<>();
-    private final List<Exception> writerFailures = Collections.synchronizedList(new ArrayList<>());
-    private final Map<String, StreamId> streamIds = new HashMap<>();
 
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
@@ -149,24 +132,18 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
     @Before
     public void setUpStreams() throws IOException {
         updateClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), true));
-        httpNode = internalCluster().getRandomNodeName();
+        streams = new StreamQueryTestUtils.StoredStreams(node -> createRestClient(node));
+        httpNode = streams.httpNode();
         PageReads.count.set(0);
         PageReads.hold = false;
         PageReads.held.set(null);
         MetadataUpdates.intercept = null;
-        pageFactory = BlockFactory.builder(
-            new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofGb(1)).withCircuitBreaking()
-        ).build();
     }
 
     @After
     public void tearDownStreams() throws IOException {
         updateClusterSettings(Settings.builder().putNull(BatchIndexingEnabled.BATCH_INDEXING.getKey()));
-        for (RestClient restClient : restClients.values()) {
-            restClient.close();
-        }
-        assertThat("the writer must not fail", writerFailures, empty());
-        assertThat("every page was released", pageFactory.breaker().getUsed(), equalTo(0L));
+        streams.tearDown();
     }
 
     // ---- reading a stream
@@ -502,7 +479,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         writer.awaitStored();
 
         StreamMetadata ended = stored("running");
-        assertThat(ended.status(), equalTo(writer.status));
+        assertThat(ended.status(), equalTo(writer.status()));
         assertThat("the final status kept the expiration time of the read", ended.expiration(), equalTo(extended.expiration()));
         assertThat(get("running", "max_rows", "5").values(), equalTo(range(0, 5)));
 
@@ -526,7 +503,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
     }
 
     public void testKeepAliveNeverCreatesAStream() throws Exception {
-        String unknown = StreamId.newStreamId(newTaskId()).encoded();
+        String unknown = StreamId.newStreamId(streams.newTaskId()).encoded();
         assertThat(keepAliveStatus(unknown, "1h"), equalTo(404));
         assertFalse("the index must not be created", indexExists(INDEX));
 
@@ -564,7 +541,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         awaitStored();
         StreamMetadata before = stored("limited");
         long seqNoBefore = seqNo(id("limited"));
-        String unknown = StreamId.newStreamId(newTaskId()).encoded();
+        String unknown = StreamId.newStreamId(streams.newTaskId()).encoded();
         String maxKey = RestEsqlStreamQueryAction.STREAM_MAX_KEEP_ALIVE_SETTING.getKey();
         updateClusterSettings(Settings.builder().put(maxKey, "2h"));
         try {
@@ -600,7 +577,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         awaitStored();
         StreamMetadata before = stored("forever");
         long seqNoBefore = seqNo(id("forever"));
-        String unknown = StreamId.newStreamId(newTaskId()).encoded();
+        String unknown = StreamId.newStreamId(streams.newTaskId()).encoded();
         // there is no maximum by default, and now plus this does not fit a long
         String tooLong = Long.MAX_VALUE + "ms";
         for (String streamId : List.of(id("forever"), unknown)) {
@@ -995,92 +972,15 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
     // ---- helpers
 
     private Writer createStream(String label) {
-        return createStream(label, Instant.now().plusSeconds(3600), List.of());
+        return streams.createStream(label);
     }
 
     private Writer createStream(String label, Instant expiration, List<String> warnings) {
-        String node = internalCluster().getRandomDataNodeName();
-        Client client = internalCluster().client(node);
-        SystemIndexStreamWriter streamWriter = new SystemIndexStreamWriter(
-            new OriginSettingClient(client.projectClient(ProjectId.DEFAULT), ESQL_ORIGIN),
-            internalCluster().getInstance(EscfBulkService.class, node),
-            internalCluster().getInstance(CircuitBreakerService.class, node).getBreaker(CircuitBreaker.REQUEST),
-            TransportVersion.current(),
-            writerFailures::add
-        );
-        id(label);
-        List<ColumnInfo> columns = List.of(new ColumnInfoImpl("n", "long", null));
-        streamWriter.createStarted(streamIds.get(label), expiration, ZoneOffset.UTC, columns, Map.of(), warnings);
-        Writer writer = new Writer(id(label), streamWriter);
-        writers.add(writer);
-        return writer;
+        return streams.createStream(label, expiration, warnings);
     }
 
     private String id(String label) {
-        return streamIds.computeIfAbsent(label, l -> StreamId.newStreamId(newTaskId())).encoded();
-    }
-
-    private TaskId newTaskId() {
-        return new TaskId(clusterService().localNode().getId(), randomNonNegativeLong());
-    }
-
-    private final class Writer {
-        final String id;
-        private final SystemIndexStreamWriter writer;
-        long rows = 0;
-        int pages = 0;
-        /** The status the metadata document has when everything written so far is stored. */
-        private StreamMetadata.Status status = StreamMetadata.Status.RUNNING;
-        private int pagesChecked = 0;
-
-        Writer(String id, SystemIndexStreamWriter writer) {
-            this.id = id;
-            this.writer = writer;
-        }
-
-        Writer append(int pageRows) {
-            long[] values = new long[pageRows];
-            for (int i = 0; i < pageRows; i++) {
-                values[i] = rows + i;
-            }
-            Page page = new Page(pageFactory.newLongArrayVector(values, pageRows).asBlock());
-            try {
-                writer.appendPage(rows, page);
-            } finally {
-                page.releaseBlocks();
-            }
-            rows += pageRows;
-            pages++;
-            return this;
-        }
-
-        Writer complete() {
-            writer.markComplete(false, 5);
-            status = StreamMetadata.Status.COMPLETE;
-            return this;
-        }
-
-        Writer fail(Exception e) {
-            writer.markFailed(5, e);
-            status = StreamMetadata.Status.FAILED;
-            return this;
-        }
-
-        void awaitStored() throws Exception {
-            if (status != StreamMetadata.Status.RUNNING) {
-                // every copy has the final status once the writer is finished
-                safeAwait((ActionListener<Void> l) -> writer.onFinished(ActionListener.running(() -> l.onResponse(null))));
-            }
-            awaitMetadataStatus(id, status);
-            assertBusy(() -> {
-                for (int seq = pagesChecked; seq < pages; seq++) {
-                    String pageId = id + "_" + seq;
-                    assertTrue("page [" + pageId + "] must exist", client().prepareGet(INDEX, pageId).setRouting(id).get().isExists());
-                }
-            });
-            pagesChecked = pages;
-            indicesAdmin().prepareRefresh(INDEX).get();
-        }
+        return streams.id(label);
     }
 
     private StreamMetadata stored(String label) {
@@ -1127,74 +1027,24 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         assertThat(e.getMessage(), containsString(message));
     }
 
-    private record Read(int httpStatus, Map<String, Object> first, List<Long> values, Map<String, Object> last, int firstLineBytes) {}
-
     private Read get(String label, String... params) throws Exception {
-        return getFrom(httpNode, id(label), params);
+        return streams.get(label, params);
     }
 
     private Read getFrom(String node, String streamId, String... params) throws Exception {
-        awaitStored();
-        Request request = new Request("GET", "/_query/stream/" + streamId);
-        for (int i = 0; i < params.length; i += 2) {
-            request.addParameter(params[i], params[i + 1]);
-        }
-        Response response = restClient(node).performRequest(request);
-        assertThat(response.getStatusLine().getStatusCode(), equalTo(200));
-        return read(response);
+        return streams.getFrom(node, streamId, params);
     }
 
     private void awaitStored() throws Exception {
-        for (Writer writer : writers) {
-            writer.awaitStored();
-        }
+        streams.awaitStored();
     }
 
     private void awaitMetadataStatus(String streamId, StreamMetadata.Status status) throws Exception {
-        StreamQueryTestUtils.awaitMetadataStatus(client(), streamId, status);
+        streams.awaitMetadataStatus(streamId, status);
     }
 
-    private synchronized RestClient restClient(String node) throws IOException {
-        RestClient restClient = restClients.get(node);
-        if (restClient == null) {
-            restClient = createRestClient(node);
-            restClients.put(node, restClient);
-        }
-        return restClient;
-    }
-
-    /** Parses an NDJSON body: the first line, the rows and the last line. */
-    private static Read read(Response response) throws IOException {
-        assertThat(response.getEntity().getContentType().getValue(), startsWith("application/x-ndjson"));
-        String[] lines = EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8).split("\n");
-        List<Long> values = new ArrayList<>();
-        for (int i = 1; i < lines.length - 1; i++) {
-            try (var parser = JsonXContent.jsonXContent.createParser(XContentParserConfiguration.EMPTY, lines[i])) {
-                values.add(((Number) parser.list().get(0)).longValue());
-            }
-        }
-        // the first line and its newline
-        return new Read(
-            response.getStatusLine().getStatusCode(),
-            parse(lines[0]),
-            values,
-            parse(lines[lines.length - 1]),
-            lines[0].getBytes(StandardCharsets.UTF_8).length + 1
-        );
-    }
-
-    private static Map<String, Object> parse(String line) throws IOException {
-        try (var parser = JsonXContent.jsonXContent.createParser(XContentParserConfiguration.EMPTY, line)) {
-            return parser.map();
-        }
-    }
-
-    private static List<Long> range(long from, long to) {
-        List<Long> values = new ArrayList<>();
-        for (long i = from; i < to; i++) {
-            values.add(i);
-        }
-        return values;
+    private RestClient restClient(String node) {
+        return streams.restClient(node);
     }
 
     /**
@@ -1239,27 +1089,8 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         return new Stored(streamId, header);
     }
 
-    /**
-     * Runs a query as {@code POST /_query/stream} with {@code store: all} does, on a random node, and waits until the stream is stored
-     * as complete.
-     *
-     * @return the lines of the response of the POST
-     */
     private List<String> postAndStore(String query) throws Exception {
-        String postNode = randomFrom(internalCluster().getNodeNames());
-        Client postClient = internalCluster().client(postNode);
-        List<String> lines = StreamQueryTestUtils.executeStreamRequestOverRest(
-            postClient,
-            postClient,
-            internalCluster().getInstance(EscfBulkService.class, postNode),
-            internalCluster().getInstance(CircuitBreakerService.class, postNode).getBreaker(CircuitBreaker.REQUEST),
-            EsqlQueryRequest.syncEsqlQueryRequest(query),
-            new StreamOptions(StreamOptions.Store.ALL, StreamOptions.NO_LIMIT, StreamOptions.NO_LIMIT)
-        );
-        String streamId = (String) parse(lines.getFirst()).get("stream_id");
-        assertNotNull("the first line must carry the stream id", streamId);
-        awaitMetadataStatus(streamId, StreamMetadata.Status.COMPLETE);
-        return lines;
+        return streams.postAndStore(query);
     }
 
     private void awaitReadable(String streamId) throws Exception {
@@ -1281,10 +1112,6 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         assertThat(e.getMessage(), status(e), equalTo(400));
         assertThat(e.getMessage(), containsString(message));
         return e;
-    }
-
-    private static int status(ResponseException e) {
-        return e.getResponse().getStatusLine().getStatusCode();
     }
 
     private List<TaskInfo> getTasks() {

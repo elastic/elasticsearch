@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.apache.http.util.EntityUtils;
 import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ResourceNotFoundException;
@@ -22,8 +23,10 @@ import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.client.ResponseListener;
+import org.elasticsearch.client.RestClient;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.project.ProjectResolver;
+import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
@@ -52,7 +55,9 @@ import org.junit.Before;
 import org.junit.BeforeClass;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -72,6 +77,7 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_SEQ_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_ID_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.createSystemIndexClient;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -83,8 +89,9 @@ import static org.hamcrest.Matchers.nullValue;
 
 /**
  * Cancels the stream task of a {@code POST /_query/stream} that stores its results while the task is still running, and checks what
- * happens to the writer of the stored stream. This is the cancel step of deleting a running stream; deleting the stored documents is not
- * tested here yet.
+ * happens to the writer of the stored stream. {@link #testDeleteEndpointStopsARunningStreamAndDeletesIt} deletes such a stream with
+ * {@code DELETE /_query/stream/{id}} over HTTP; the delete of streams that are stored is tested in
+ * {@code TransportEsqlStreamDeleteActionIT}.
  * <p>
  * The {@code testTaskManagerCancel*} tests cancel the task with the task manager and not with {@code CancelStreamTaskService}, the
  * {@code testServiceCancel*} tests cancel with the service. Neither writes the status of the stream: a {@code CANCELED} status in the
@@ -327,6 +334,52 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
         assertThat("the final status is stored when the writer is done", status(task.streamId()), equalTo(StreamMetadata.Status.CANCELED));
     }
 
+    public void testDeleteEndpointStopsARunningStreamAndDeletesIt() throws Exception {
+        RunningStream stream = startRunningStream(null);
+        StreamId streamId = stream.streamId();
+        // Another node than the one of the stream task if there is one, so that the delete is forwarded. The cluster may have one node.
+        List<String> otherNodes = Arrays.stream(internalCluster().getNodeNames())
+            .filter(name -> nodeId(name).equals(streamId.taskId().getNodeId()) == false)
+            .toList();
+        String node = otherNodes.isEmpty() ? internalCluster().getNodeNames()[0] : randomFrom(otherNodes);
+        try (RestClient restClient = createRestClient(node)) {
+            PlainActionFuture<Response> deleted = new PlainActionFuture<>();
+            restClient.performRequestAsync(new Request("DELETE", "/_query/stream/" + streamId.encoded()), new ResponseListener() {
+                @Override
+                public void onSuccess(Response response) {
+                    deleted.onResponse(response);
+                }
+
+                @Override
+                public void onFailure(Exception exception) {
+                    deleted.onFailure(exception);
+                }
+            });
+            // the blocked query does not look at the cancellation, so the task ends once the query is let go, as in cancelWithService
+            assertBusy(() -> assertTrue("the task is cancelled", stream.task().isCancelled()));
+            scriptPermits.release(numberOfDocs());
+
+            Response response = safeGet(deleted);
+            assertThat(response.getStatusLine().getStatusCode(), equalTo(200));
+            assertThat(EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8), containsString("\"acknowledged\":true"));
+            assertTaskEnded(stream.task());
+            assertEndedByTheCancellation(stream.outcome(), streamId);
+
+            assertThat("the stream is not stored any more", status(streamId), nullValue());
+            assertThat("no page is left", storedPageSeqs(streamId), empty());
+            ResponseException notFound = expectThrows(
+                ResponseException.class,
+                () -> restClient.performRequest(new Request("GET", "/_query/stream/" + streamId.encoded()))
+            );
+            assertThat(notFound.getResponse().getStatusLine().getStatusCode(), equalTo(404));
+            notFound = expectThrows(
+                ResponseException.class,
+                () -> restClient.performRequest(new Request("DELETE", "/_query/stream/" + streamId.encoded()))
+            );
+            assertThat("the second delete finds nothing", notFound.getResponse().getStatusLine().getStatusCode(), equalTo(404));
+        }
+    }
+
     // ---- helpers ----
 
     private record RunningStream(StreamId streamId, EsqlStreamQueryRequestTask task, Future<StreamOutcome> response) {
@@ -397,6 +450,10 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
         EsqlStreamQueryRequestTask task = as(taskManagerOf(streamId).getTask(streamId.taskId().getId()), EsqlStreamQueryRequestTask.class);
         assertThat(task.streamId(), equalTo(streamId));
         return task;
+    }
+
+    private String nodeId(String nodeName) {
+        return internalCluster().getInstance(ClusterService.class, nodeName).localNode().getId();
     }
 
     private void awaitStatus(StreamId streamId, StreamMetadata.Status expected) throws Exception {

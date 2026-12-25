@@ -114,6 +114,7 @@ public class StatelessReshardMixedOperationsIT extends StatelessReshardDisruptio
             .put(RESHARD_SPLIT_DELETE_UNOWNED_GRACE_PERIOD.getKey(), TimeValue.timeValueMillis(100))
             // Reduce the delay between retries to speed up the test.
             .put(SplitSourceService.STATE_MACHINE_RETRY_DELAY.getKey(), TimeValue.timeValueMillis(10))
+            .put(SplitTargetService.RESOLVE_SOURCE_SHARD_TIMEOUT.getKey(), TimeValue.timeValueSeconds(5))
             .put(SplitTargetService.START_SPLIT_RETRY_TIMEOUT.getKey(), TimeValue.timeValueSeconds(5));
     }
 
@@ -125,7 +126,11 @@ public class StatelessReshardMixedOperationsIT extends StatelessReshardDisruptio
     public static class AddSettingPlugin extends Plugin {
         @Override
         public List<Setting<?>> getSettings() {
-            return List.of(SplitSourceService.STATE_MACHINE_RETRY_DELAY, SplitTargetService.START_SPLIT_RETRY_TIMEOUT);
+            return List.of(
+                SplitSourceService.STATE_MACHINE_RETRY_DELAY,
+                SplitTargetService.RESOLVE_SOURCE_SHARD_TIMEOUT,
+                SplitTargetService.START_SPLIT_RETRY_TIMEOUT
+            );
         }
     }
 

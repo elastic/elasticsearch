@@ -87,11 +87,23 @@ public class SplitTargetService {
         Setting.Property.NodeScope
     );
 
+    /// Timeout for a cluster state observer that waits for the source shard to be assigned and started.
+    /// It's important to time out in some very specific circumstances.
+    /// For example, there is only one recovery slot on the node and the target shard occupies that slot, preventing
+    /// the source shard from recovering.
+    /// In this situation we want to time out eventually and allow the source shard to recover or we'll "deadlock".
+    /// This setting is only configured in tests and is not registered.
+    public static final Setting<TimeValue> RESOLVE_SOURCE_SHARD_TIMEOUT = Setting.positiveTimeSetting(
+        "reshard.split.resolve_source_shard_timeout",
+        TimeValue.timeValueSeconds(60),
+        Setting.Property.NodeScope
+    );
+
     /// Timeout for internal retries when sending start split request to the source shard.
     /// This setting is only configured in tests and is not registered.
     public static final Setting<TimeValue> START_SPLIT_RETRY_TIMEOUT = Setting.positiveTimeSetting(
         "reshard.split.target_shard_start_split_retry_timeout",
-        TimeValue.timeValueSeconds(60),
+        TimeValue.timeValueMinutes(5),
         Setting.Property.NodeScope
     );
 
@@ -100,6 +112,7 @@ public class SplitTargetService {
     private final Client client;
     private final ClusterService clusterService;
     private final ReshardIndexService reshardIndexService;
+    private final TimeValue resolveSourceShardTimeout;
     private final TimeValue startSplitRetryTimeout;
     private final TimeValue searchShardsOnlineTimeout;
     private final TimeValue splitStateAppliedTimeout;
@@ -110,6 +123,7 @@ public class SplitTargetService {
         this.client = client;
         this.clusterService = clusterService;
         this.reshardIndexService = reshardIndexService;
+        this.resolveSourceShardTimeout = RESOLVE_SOURCE_SHARD_TIMEOUT.get(settings);
         this.startSplitRetryTimeout = START_SPLIT_RETRY_TIMEOUT.get(settings);
         this.searchShardsOnlineTimeout = RESHARD_SPLIT_SEARCH_SHARDS_ONLINE_TIMEOUT.get(settings);
         this.splitStateAppliedTimeout = RESHARD_SPLIT_SPLIT_STATE_APPLIED_TIMEOUT.get(settings);
@@ -144,10 +158,7 @@ public class SplitTargetService {
                     () -> onGoingSplits.remove(indexShard),
                     reshardIndexService.getReshardMetrics(),
                     clusterService.threadPool().relativeTimeInMillisSupplier(),
-                    new StateMachine.State.Clone(
-                        new StateMachine.StartSplitRetryState(clusterService.threadPool().relativeTimeInMillis(), startSplitRetryTimeout),
-                        recoveryListener
-                    )
+                    new StateMachine.State.Clone(StateMachine.StartSplitRetryState.initial(startSplitRetryTimeout), recoveryListener)
                 );
                 if (registerStateMachine(indexShard, stateMachine)) {
                     stateMachine.run();
@@ -230,7 +241,7 @@ public class SplitTargetService {
             () -> {},
             ReshardMetrics.NOOP,
             () -> 0,
-            new StateMachine.State.Clone(new StateMachine.StartSplitRetryState(0, startSplitRetryTimeout), recoveryListener)
+            new StateMachine.State.Clone(StateMachine.StartSplitRetryState.initial(startSplitRetryTimeout), recoveryListener)
         );
         registerStateMachine(indexShard, stateMachine);
 
@@ -731,14 +742,6 @@ public class SplitTargetService {
                 return getStartedSourceShardRouting(state, splitMetadata).isPresent();
             };
 
-            Optional<TimeValue> timeout = retryState.getRemainingTime(clusterService.threadPool().relativeTimeInMillis());
-            if (timeout.isEmpty()) {
-                listener.onFailure(
-                    new ElasticsearchTimeoutException("Timed out while waiting for a split source shard to be available for split")
-                );
-                return;
-            }
-
             // We specifically use waitForState because it won't wait for the next cluster state version
             // if predicate already matches (which is most of the time).
             ClusterStateObserver.waitForState(
@@ -777,7 +780,7 @@ public class SplitTargetService {
                     }
                 },
                 predicate,
-                timeout.get(),
+                resolveSourceShardTimeout,
                 logger
             );
         }
@@ -1029,12 +1032,12 @@ public class SplitTargetService {
         }
 
         private static class StartSplitRetryState {
-            private final long startedMillis;
             private final TimeValue retryTimeout;
-
             private final Iterator<TimeValue> backoffPolicyIterator;
 
-            StartSplitRetryState(long startedMillis, TimeValue retryTimeout) {
+            private Long startedMillis;
+
+            private StartSplitRetryState(Long startedMillis, TimeValue retryTimeout) {
                 this.startedMillis = startedMillis;
                 this.retryTimeout = retryTimeout;
 
@@ -1045,19 +1048,21 @@ public class SplitTargetService {
                 ).iterator();
             }
 
+            static StartSplitRetryState initial(TimeValue retryTimeout) {
+                return new StartSplitRetryState(null, retryTimeout);
+            }
+
             Optional<TimeValue> getRetryDelay(long currentTimeMillis) {
+                if (startedMillis == null) {
+                    startedMillis = currentTimeMillis;
+                }
+
                 if (currentTimeMillis > startedMillis + retryTimeout.millis()) {
                     return Optional.empty();
                 }
 
                 assert backoffPolicyIterator.hasNext(); // since we don't limit the number of retries
                 return Optional.of(backoffPolicyIterator.next());
-            }
-
-            Optional<TimeValue> getRemainingTime(long currentTimeMillis) {
-                long elapsed = currentTimeMillis - startedMillis;
-                long remaining = retryTimeout.millis() - elapsed;
-                return remaining <= 0 ? Optional.empty() : Optional.of(TimeValue.timeValueMillis(remaining));
             }
         }
 

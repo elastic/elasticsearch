@@ -734,6 +734,47 @@ public class ES970DiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestCa
         }
     }
 
+    public void testShardAccountsForLoadedQueryProjections() throws IOException {
+        try (Directory raw = newDirectory(); IndexWriter w = shardWriter(raw)) {
+            int[] docs = { MIN_LEARNED - 1, MIN_LEARNED - 1, FULL_SAMPLE, FULL_SAMPLE };
+            writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), docs);
+            Directory dir = w.getDirectory();
+            long before;
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                assertThat(reader.leaves(), hasSize(docs.length));
+                before = ShardCodecStateDirectory.ramBytesUsed(dir);
+                long oneProjection = 0;
+                // The first two segments share a seeded object. The others decode separate copies of the same learned W.
+                int[] expectedCopies = { 1, 1, 2, 3 };
+                for (LeafReaderContext ctx : reader.leaves()) {
+                    LeafReader leaf = ctx.reader();
+                    float[] target = VectorTestUtils.randomFloatVector(MERGE_DIMS);
+                    for (int i = 0; i < 2; i++) {
+                        leaf.searchNearestVectors(
+                            "f",
+                            target,
+                            1,
+                            AcceptDocs.fromLiveDocs(leaf.getLiveDocs(), leaf.maxDoc()),
+                            Integer.MAX_VALUE
+                        );
+                        long loaded = ShardCodecStateDirectory.ramBytesUsed(dir) - before;
+                        if (ctx.ord == 0 && i == 0) {
+                            oneProjection = loaded;
+                            int nDims = IvfSegmentConfig.AshConfig.defaults().projectedDims(MERGE_DIMS);
+                            assertThat(oneProjection, greaterThan((long) nDims * (MERGE_DIMS + Float.BYTES)));
+                        }
+                        assertEquals(oneProjection * expectedCopies[ctx.ord], loaded);
+                    }
+                }
+                assertEquals(
+                    ES970DiskASHVectorsReader.projectionMatrixId(reader.leaves().get(2).reader(), "f").orElseThrow(),
+                    ES970DiskASHVectorsReader.projectionMatrixId(reader.leaves().get(3).reader(), "f").orElseThrow()
+                );
+            }
+            assertEquals(before, ShardCodecStateDirectory.ramBytesUsed(dir));
+        }
+    }
+
     /** A writer over a shard directory, see {@link #shardDirectory}, writing a segment per commit. */
     private static IndexWriter shardWriter(Directory raw) throws IOException {
         return new IndexWriter(shardDirectory(raw), segmentPerCommitConfig(ashTestFormat()));

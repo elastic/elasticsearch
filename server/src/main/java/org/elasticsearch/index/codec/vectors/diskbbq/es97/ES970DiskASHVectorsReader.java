@@ -66,6 +66,7 @@ public class ES970DiskASHVectorsReader extends IVFVectorsReader<ES970DiskASHVect
      * cache holds it weakly, so the readers that use it are what keep it in memory.
      */
     private final ConcurrentHashMap<String, CachedSupplier<AshQueryProjection>> queryProjections;
+    private final AshQueryProjection.Tracker projectionTracker;
 
     public ES970DiskASHVectorsReader(SegmentReadState state, GenericFlatVectorReaders.LoadFlatVectorsReader getFormatReader)
         throws IOException {
@@ -83,11 +84,13 @@ public class ES970DiskASHVectorsReader extends IVFVectorsReader<ES970DiskASHVect
             ES970DiskASHVectorsFormat.DYNAMIC_VISIT_RATIO
         );
         this.queryProjections = new ConcurrentHashMap<>();
+        this.projectionTracker = new AshQueryProjection.Tracker(state.segmentInfo.dir);
     }
 
     private ES970DiskASHVectorsReader(ES970DiskASHVectorsReader other, GenericFlatVectorReaders genericReaders) {
         super(other, genericReaders);
         this.queryProjections = other.queryProjections;
+        this.projectionTracker = other.projectionTracker;
     }
 
     @Override
@@ -218,11 +221,20 @@ public class ES970DiskASHVectorsReader extends IVFVectorsReader<ES970DiskASHVect
         );
     }
 
+    @Override
+    public void close() throws IOException {
+        try {
+            super.close();
+        } finally {
+            projectionTracker.close();
+        }
+    }
+
     private AshQueryProjection getQueryProjection(FieldInfo fieldInfo) throws IOException {
         try {
             return queryProjections.computeIfAbsent(fieldInfo.name, name -> CachedSupplier.wrap(() -> {
                 try {
-                    return AshProjectionMatrix.readQueryProjection(projectionMatrixSlice(fieldInfo));
+                    return projectionTracker.track(AshProjectionMatrix.readQueryProjection(projectionMatrixSlice(fieldInfo)));
                 } catch (IOException e) {
                     throw new UncheckedIOException(e);
                 }

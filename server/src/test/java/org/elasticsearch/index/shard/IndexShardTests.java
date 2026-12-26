@@ -132,6 +132,7 @@ import org.elasticsearch.index.seqno.RetentionLeases;
 import org.elasticsearch.index.seqno.SeqNoStats;
 import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.index.store.ReleaseCountingShardCodecState;
+import org.elasticsearch.index.store.ShardCodecState;
 import org.elasticsearch.index.store.ShardCodecStateDirectory;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.store.StoreStats;
@@ -299,6 +300,21 @@ public class IndexShardTests extends IndexShardTestCase {
             shardStateMetadata = load(logger, env.availableShardPaths(id));
             assertEquals(shardStateMetadata, state3);
             assertEquals("fooUUID", state3.indexUUID);
+        }
+    }
+
+    public void testSegmentStatsIncludeShardCodecStateOnce() throws Exception {
+        IndexShard shard = newStartedShard();
+        try {
+            var directory = shard.store().directory();
+            long before = shard.segmentStats(false, false).getCodecMemoryInBytes();
+            ShardCodecStateDirectory.getOrCreate(directory, ShardCodecState.class, () -> () -> 1024L);
+            long expected = ShardCodecStateDirectory.ramBytesUsed(directory);
+            assertTrue(expected >= before + 1024);
+            assertEquals(expected, shard.segmentStats(false, false).getCodecMemoryInBytes());
+            assertEquals(expected, shard.segmentStats(true, true).getCodecMemoryInBytes());
+        } finally {
+            closeShards(shard);
         }
     }
 

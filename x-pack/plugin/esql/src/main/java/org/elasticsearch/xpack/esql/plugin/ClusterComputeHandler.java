@@ -174,7 +174,7 @@ final class ClusterComputeHandler implements TransportRequestHandler<ClusterComp
         );
     }
 
-    private void updateExecutionInfo(
+    static void updateExecutionInfo(
         EsqlExecutionInfo executionInfo,
         String clusterAlias,
         ComputeResponse resp,
@@ -197,19 +197,18 @@ final class ClusterComputeHandler implements TransportRequestHandler<ClusterComp
                     accumulateShardStats
                 );
             }
-            if (v.getTook() != null && resp.getTook() != null) {
-                // This can happen when we had some subplan executions before the main plan - we need to accumulate the took time
-                builder.setTook(TimeValue.timeValueNanos(v.getTook().nanos() + resp.getTook().nanos()));
-            } else {
-                if (resp.getTook() != null) {
-                    builder.setTook(
-                        TimeValue.timeValueNanos(executionInfo.queryProfile().planning().timeTook().nanos() + resp.getTook().nanos())
-                    );
-                } else {
-                    // if the cluster is an older version and does not send back took time, then calculate it here on the coordinator
-                    // and leave shard info unset, so it is not shown in the CCS metadata section of the JSON response
-                    builder.setTook(executionInfo.queryProfile().total().timeSinceStarted());
-                }
+            if (resp.getTook() != null) {
+                builder.setTook(
+                    executionInfo.accumulateClusterSearchTook(
+                        clusterAlias,
+                        v.getTook(),
+                        resp.getTook(),
+                        executionInfo.queryProfile().planning().timeTook()
+                    )
+                );
+            } else if (executionInfo.clusterReportsSearchTook(clusterAlias) == false) {
+                // An older node may omit took. Estimate it on the coordinator, but don't overwrite measured search time.
+                builder.setTook(executionInfo.queryProfile().total().timeSinceStarted());
             }
             // Always keep this response's failures. Builder copies any already-recorded list; adding v.getFailures() again would duplicate
             // them. Later merge branches can report after an earlier leaf set SUCCESSFUL.

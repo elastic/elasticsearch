@@ -22,6 +22,7 @@ import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.FieldExistsQuery;
 import org.apache.lucene.search.IndexOrDocValuesQuery;
 import org.apache.lucene.search.TermQuery;
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.index.mapper.DateFieldMapper;
@@ -385,6 +386,49 @@ public class SingleDimensionValuesSourceTests extends ESTestCase {
         LongValuesSource indexedWithAfter = longSource(indexedDate, true);
         indexedWithAfter.setAfter(100L);
         assertNotNull(indexedWithAfter.createSortedDocsProducerOrNull(reader, null));
+    }
+
+    /**
+     * The sorted docs producers only visit documents that have a value, so with an after key they must not be used
+     * when the missing bucket sorts after the values, or that bucket is never returned.
+     */
+    public void testMissingBucketSortedLastAfterTheKeyIsRejected() {
+        IndexReader reader = mockIndexReader(1, 1);
+        MappedFieldType keyword = new KeywordFieldMapper.KeywordFieldType("keyword");
+        MappedFieldType number = new NumberFieldMapper.NumberFieldType("number", NumberFieldMapper.NumberType.LONG);
+        for (MissingOrder missingOrder : MissingOrder.values()) {
+            BinaryValuesSource binary = new BinaryValuesSource(
+                BigArrays.NON_RECYCLING_INSTANCE,
+                breaker -> {},
+                keyword,
+                context -> null,
+                DocValueFormat.RAW,
+                true,
+                missingOrder,
+                1,
+                1
+            );
+            binary.setAfter(new BytesRef("a"));
+            LongValuesSource numeric = new LongValuesSource(
+                BigArrays.NON_RECYCLING_INSTANCE,
+                number,
+                context -> null,
+                value -> value,
+                DocValueFormat.RAW,
+                true,
+                missingOrder,
+                1,
+                1
+            );
+            numeric.setAfter(1L);
+            if (missingOrder == MissingOrder.LAST) {
+                assertNull(binary.createSortedDocsProducerOrNull(reader, null));
+                assertNull(numeric.createSortedDocsProducerOrNull(reader, null));
+            } else {
+                assertNotNull(binary.createSortedDocsProducerOrNull(reader, null));
+                assertNotNull(numeric.createSortedDocsProducerOrNull(reader, null));
+            }
+        }
     }
 
     private static MappedFieldType dateFieldType(String name, IndexType indexType) {

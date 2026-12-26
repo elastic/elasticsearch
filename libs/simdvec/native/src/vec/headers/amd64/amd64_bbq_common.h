@@ -72,7 +72,7 @@ static inline void dotd1q_inner_bulk(
 template <
     typename TData,
     const int8_t*(*mapper)(const TData*, const int32_t, const int32_t*, const int32_t),
-    int64_t (*dotd1q_op)(const int8_t* a, const int8_t* q, const int32_t length),
+    int64_t (*dotd2q_op)(const int8_t* a, const int8_t* q, const int32_t length),
     int32_t(*out_mapper)(const int32_t*, const int32_t) = compact_output
 >
 static inline void dotd2q_inner_bulk(
@@ -93,8 +93,8 @@ static inline void dotd2q_inner_bulk(
     const int8_t* current_vecs[batches];
     init_pointers<batches, TData, int8_t, mapper>(current_vecs, a, pitch, offsets, 0, count);
 
-    // Process 2 vectors at a time, after instructing the CPU to
-    // prefetch the next vectors (both stripes).
+    // Keep the two-plane prefetch for large working sets and non-sequential access.
+    // The scorer consumes both planes in one pass, including for an unpaired last document.
     for (; c + batches - 1 < count; c += batches) {
         const int8_t* next_vecs[batches];
         const bool has_next = c + 2 * batches - 1 < count;
@@ -107,9 +107,7 @@ static inline void dotd2q_inner_bulk(
         }
 
         apply_indexed<batches>([&](auto I) {
-            results[out_mapper(offsets, c + I)] = (f32_t)(
-                dotd1q_op(current_vecs[I], query, bit_length)
-                + (dotd1q_op(current_vecs[I] + bit_length, query, bit_length) << 1));
+            results[out_mapper(offsets, c + I)] = (f32_t)dotd2q_op(current_vecs[I], query, length);
         });
 
         if (has_next) {
@@ -120,9 +118,7 @@ static inline void dotd2q_inner_bulk(
     // Tail-handling: remaining vectors
     for (; c < count; c++) {
         const int8_t* a0 = mapper(a, c, offsets, pitch);
-        int64_t lower = dotd1q_op(a0, query, bit_length);
-        int64_t upper = dotd1q_op(a0 + bit_length, query, bit_length);
-        results[out_mapper(offsets, c)] = (f32_t)(lower + (upper << 1));
+        results[out_mapper(offsets, c)] = (f32_t)dotd2q_op(a0, query, length);
     }
 }
 

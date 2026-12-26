@@ -937,16 +937,22 @@ public abstract class AbstractInSubqueryJoin extends Join
                     colEqs.add(new Equals(source, leftFields.get(col), literal));
                 }
             }
-            Expression nonNullColumnsMatch = Predicates.combineAnd(colEqs);
-            if (hasNull) {
-                // Do not write Equals(leftField, NULL) here. The Case preserves FALSE for a known mismatch and returns NULL only
-                // after all non-NULL tuple components match. For example, (10002, "Developer") compared with (10001, NULL) is FALSE,
-                // not NULL, while (10001, "Developer") compared with (10001, NULL) is NULL.
-                rowPredicates.add(
-                    new Case(source, nonNullColumnsMatch, List.of(new Literal(source, null, DataType.BOOLEAN), Literal.FALSE))
-                );
+            if (hasNull && colEqs.isEmpty()) {
+                // Every component of the right tuple is NULL, so any row comparison is UNKNOWN. Add a NULL boolean predicate
+                // instead of passing an empty conjunction (null) to Case, which rejects null children.
+                rowPredicates.add(new Literal(source, null, DataType.BOOLEAN));
             } else {
-                rowPredicates.add(nonNullColumnsMatch);
+                Expression nonNullColumnsMatch = Predicates.combineAnd(colEqs);
+                if (hasNull) {
+                    // Do not write Equals(leftField, NULL) here. The Case preserves FALSE for a known mismatch and returns NULL only
+                    // after all non-NULL tuple components match. For example, (10002, "Developer") compared with (10001, NULL) is FALSE,
+                    // not NULL, while (10001, "Developer") compared with (10001, NULL) is NULL.
+                    rowPredicates.add(
+                        new Case(source, nonNullColumnsMatch, List.of(new Literal(source, null, DataType.BOOLEAN), Literal.FALSE))
+                    );
+                } else {
+                    rowPredicates.add(nonNullColumnsMatch);
+                }
             }
         }
         return Predicates.combineOr(rowPredicates);

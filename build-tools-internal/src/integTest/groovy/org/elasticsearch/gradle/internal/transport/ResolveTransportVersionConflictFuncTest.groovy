@@ -209,4 +209,55 @@ class ResolveTransportVersionConflictFuncTest extends AbstractTransportVersionFu
         assertReferableDefinition("new_tv", "8123001")
         assertUpperBound("9.2", "new_tv,8123001")
     }
+
+    def "merging a branch which is not main uses a single base"() {
+        given:
+        setupInProgressMerge("lucene_snapshot")
+
+        when:
+        def result = gradleRunnerWithEnv(Map.of("BUILDKITE_PULL_REQUEST_BASE_BRANCH", "lucene_snapshot"),
+            ":myserver:validateTransportVersionResources", ":myserver:resolveTransportVersionConflict", "--info").build()
+
+        then:
+        assertResolveAndValidateSuccess(result)
+        assertOutputMissing(result.output, "using main merge-base as second transport version base")
+        assertUpperBound("9.2", "new_a,8124000")
+    }
+
+    def "syncing main into a branch with its own transport version resolves and validates"() {
+        given:
+        // the long lived branch adds its own transport version
+        execute("git checkout -b lucene_snapshot main")
+        referableAndReferencedTransportVersion("lucene_tv", "8124000")
+        transportVersionUpperBound("9.2", "lucene_tv", "8124000")
+        commitAll("lucene-tv")
+        // while main took the same id for a different transport version
+        execute("git checkout main")
+        referableAndReferencedTransportVersion("main_tv", "8124000")
+        transportVersionUpperBound("9.2", "main_tv", "8124000")
+        commitAll("main-tv")
+        // the sync conflicts on the upper bound
+        execute("git checkout -b test-sync lucene_snapshot")
+        execute("git merge main", testProjectDir.root, true)
+        def env = Map.of("BUILDKITE_PULL_REQUEST_BASE_BRANCH", "lucene_snapshot")
+
+        when:
+        def resolved = gradleRunnerWithEnv(env,
+            ":myserver:validateTransportVersionResources", ":myserver:resolveTransportVersionConflict").build()
+
+        then:
+        assertResolveAndValidateSuccess(resolved)
+        // the transport version of the branch is renumbered after the one from main
+        assertReferableDefinition("main_tv", "8124000")
+        assertReferableDefinition("lucene_tv", "8125000")
+        assertUpperBound("9.2", "lucene_tv,8125000")
+
+        when:
+        execute("git add .")
+        execute("git commit --no-edit")
+        def validated = gradleRunnerWithEnv(env, ":myserver:validateTransportVersionResources", "--rerun", "--info").build()
+
+        then:
+        validated.task(":myserver:validateTransportVersionResources").outcome == TaskOutcome.SUCCESS
+    }
 }

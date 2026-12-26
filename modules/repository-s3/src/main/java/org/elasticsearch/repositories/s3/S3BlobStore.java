@@ -104,6 +104,8 @@ class S3BlobStore implements BlobStore {
 
     private final ByteSizeValue maxCopySizeBeforeMultipart;
 
+    private final int maxMultipartParts;
+
     private final boolean serverSideEncryption;
 
     private final ObjectCannedACL cannedACL;
@@ -166,6 +168,7 @@ class S3BlobStore implements BlobStore {
         this.serverSideEncryption = serverSideEncryption;
         this.bufferSize = bufferSize;
         this.maxCopySizeBeforeMultipart = service.settings(projectId, repositoryMetadata).maxCopySizeBeforeMultipart;
+        this.maxMultipartParts = S3Repository.MAX_MULTIPART_PARTS.get(repositoryMetadata.settings());
         this.cannedACL = initCannedACL(cannedACL);
         this.fallbackStorageClass = initStorageClass(fallbackStorageClass, false);
         this.dataStorageClass = Strings.hasText(dataStorageClass) ? initStorageClass(dataStorageClass, true) : this.fallbackStorageClass;
@@ -326,6 +329,10 @@ class S3BlobStore implements BlobStore {
 
     public long maxCopySizeBeforeMultipart() {
         return maxCopySizeBeforeMultipart.getBytes();
+    }
+
+    public int maxMultipartParts() {
+        return maxMultipartParts;
     }
 
     public RepositoryMetadata getRepositoryMetadata() {

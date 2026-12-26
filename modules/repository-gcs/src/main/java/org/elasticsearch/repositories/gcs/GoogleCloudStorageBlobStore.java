@@ -102,6 +102,25 @@ class GoogleCloudStorageBlobStore implements BlobStore {
     // https://cloud.google.com/storage/docs/json_api/v1/how-tos/resumable-upload
     public static final int LARGE_BLOB_THRESHOLD_BYTE_SIZE;
 
+    /**
+     * The largest number of parts that a multipart upload with the GCS XML API may have.
+     * See https://cloud.google.com/storage/quotas#requests
+     */
+    static final int MAX_MULTIPART_UPLOAD_PARTS = 10_000;
+
+    /**
+     * The largest size that the parts of a multipart upload are grown to in order to fit a blob in {@link #MAX_MULTIPART_UPLOAD_PARTS}
+     * parts. See {@link #multipartUploadPartSize}.
+     * <p>
+     * This is a limit on heap usage rather than a limit of GCS: each part is read into the heap before it is uploaded, and several parts
+     * are uploaded at the same time, so an upload holds this many bytes for each of its concurrent parts. The value is a trade-off
+     * between that and the size of the largest blob that can be uploaded, which is 10,000 parts of 52mb, or about 507gb. That is
+     * enough, with a little room to spare, for the largest blob that a stateless node uploads: the first commit of a shard restored
+     * from a snapshot contains the whole shard, and the largest shard that is allocated to an indexing node to be restored is about
+     * 472gb. If larger shards become restorable, for instance because indexing nodes get larger disks, this limit must be raised too.
+     */
+    static final long MAX_GROWN_MULTIPART_UPLOAD_PART_SIZE = ByteSizeValue.ofMb(52).getBytes();
+
     // MAX deletes per batch is 100 https://docs.cloud.google.com/storage/docs/batch#overview
     public static final int MAX_DELETES_PER_BATCH = 100;
 
@@ -689,7 +708,8 @@ class GoogleCloudStorageBlobStore implements BlobStore {
         if (failIfAlreadyExists) {
             throw new UnsupportedOperationException("GCS XML API multipart upload does not support failIfAlreadyExists");
         }
-        final int nbParts = ConcurrentMultipartHelper.numberOfParts(blobSize, multipartUploadChunkSize);
+        final long partSize = multipartUploadPartSize(blobSize, multipartUploadChunkSize);
+        final int nbParts = ConcurrentMultipartHelper.numberOfParts(blobSize, partSize);
 
         final StorageClass storageClass = resolveStorageClass(purpose);
         final var createRequestBuilder = CreateMultipartUploadRequest.builder().bucket(bucketName).key(blobName);
@@ -705,25 +725,20 @@ class GoogleCloudStorageBlobStore implements BlobStore {
         boolean succeeded = false;
         try {
             final CompletedPart[] completedParts = new CompletedPart[nbParts];
-            ConcurrentMultipartHelper.runConcurrentParts(
-                blobSize,
-                multipartUploadChunkSize,
-                executor,
-                (partNum, offset, partSize, lastPart) -> {
-                    final var partRequest = UploadPartRequest.builder()
-                        .bucket(bucketName)
-                        .key(blobName)
-                        .uploadId(uploadId)
-                        .partNumber(partNum + 1)
-                        .build();
-                    try (var stream = provider.apply(offset, partSize); var storageRef = client()) {
-                        final byte[] partBytes = stream.readNBytes(Math.toIntExact(partSize));
-                        final var partResponse = storageRef.storage()
-                            .meteredUploadPart(purpose, partRequest, RequestBody.of(ByteBuffer.wrap(partBytes)));
-                        completedParts[partNum] = CompletedPart.builder().partNumber(partNum + 1).eTag(partResponse.eTag()).build();
-                    }
+            ConcurrentMultipartHelper.runConcurrentParts(blobSize, partSize, executor, (partNum, offset, currentPartSize, lastPart) -> {
+                final var partRequest = UploadPartRequest.builder()
+                    .bucket(bucketName)
+                    .key(blobName)
+                    .uploadId(uploadId)
+                    .partNumber(partNum + 1)
+                    .build();
+                try (var stream = provider.apply(offset, currentPartSize); var storageRef = client()) {
+                    final byte[] partBytes = stream.readNBytes(Math.toIntExact(currentPartSize));
+                    final var partResponse = storageRef.storage()
+                        .meteredUploadPart(purpose, partRequest, RequestBody.of(ByteBuffer.wrap(partBytes)));
+                    completedParts[partNum] = CompletedPart.builder().partNumber(partNum + 1).eTag(partResponse.eTag()).build();
                 }
-            );
+            });
             try (var storageRef = client()) {
                 storageRef.storage()
                     .meteredCompleteMultipartUpload(
@@ -750,6 +765,31 @@ class GoogleCloudStorageBlobStore implements BlobStore {
                 }
             }
         }
+    }
+
+    /**
+     * Returns the size of the parts of a multipart upload of a blob of {@code blobSize} bytes. It is {@code chunkSize}, unless the blob
+     * needs more parts of that size than a multipart upload may have, in which case the parts are as large as it takes to fit.
+     * <p>
+     * Each part is read into memory before it is sent, and parts are uploaded concurrently, so the part size is not allowed to grow
+     * beyond {@link #MAX_GROWN_MULTIPART_UPLOAD_PART_SIZE}. A chunk size that is configured to be larger than that is used as it is.
+     *
+     * @throws IllegalArgumentException if the parts would have to be larger than that limit
+     */
+    // package private for testing
+    static long multipartUploadPartSize(long blobSize, long chunkSize) {
+        final long partSize = ConcurrentMultipartHelper.partSize(blobSize, chunkSize, MAX_MULTIPART_UPLOAD_PARTS);
+        if (partSize > Math.max(chunkSize, MAX_GROWN_MULTIPART_UPLOAD_PART_SIZE)) {
+            throw new IllegalArgumentException(
+                "Multipart upload request size ["
+                    + blobSize
+                    + "] can't be uploaded in at most ["
+                    + MAX_MULTIPART_UPLOAD_PARTS
+                    + "] parts no larger than "
+                    + ByteSizeValue.ofBytes(Math.max(chunkSize, MAX_GROWN_MULTIPART_UPLOAD_PART_SIZE))
+            );
+        }
+        return partSize;
     }
 
     /**

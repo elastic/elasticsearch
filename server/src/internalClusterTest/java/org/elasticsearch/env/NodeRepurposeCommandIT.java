@@ -34,6 +34,7 @@ public class NodeRepurposeCommandIT extends ESIntegTestCase {
 
         logger.info("--> creating index");
         prepareCreate(indexName, indexSettings(1, 0)).get();
+        final String indexUUID = resolveIndex(indexName).getUUID();
 
         logger.info("--> indexing a simple document");
         prepareIndex(indexName).setId("1").setSource("field1", "value1").get();
@@ -64,16 +65,16 @@ public class NodeRepurposeCommandIT extends ESIntegTestCase {
         logger.info("--> restarting node with node.data=false and node.master=false");
         IllegalStateException ex = expectThrows(
             IllegalStateException.class,
-            "Node started with node.data=false and node.master=false while having existing index metadata must fail",
+            "Node started with node.data=false and node.master=false while holding shard data must fail",
             () -> internalCluster().startCoordinatingOnlyNode(dataNodeDataPathSettings)
         );
 
         logger.info("--> Repurposing node 1");
-        executeRepurposeCommand(noMasterNoDataSettingsForDataNode, 1, 1);
+        executeRepurposeCommand(noMasterNoDataSettingsForDataNode, 1, 1, "no name for uuid: " + indexUUID);
 
         ElasticsearchException lockedException = expectThrows(
             ElasticsearchException.class,
-            () -> executeRepurposeCommand(noMasterNoDataSettingsForMasterNode, 1, 1)
+            () -> executeRepurposeCommand(noMasterNoDataSettingsForMasterNode, 1, 1, indexName)
         );
 
         assertThat(lockedException.getMessage(), containsString(NodeRepurposeCommand.FAILED_TO_OBTAIN_NODE_LOCK_MSG));
@@ -89,7 +90,7 @@ public class NodeRepurposeCommandIT extends ESIntegTestCase {
         internalCluster().stopNode(internalCluster().getRandomNodeName());
         internalCluster().stopNode(internalCluster().getRandomNodeName());
 
-        executeRepurposeCommand(noMasterNoDataSettingsForMasterNode, 1, 0);
+        executeRepurposeCommand(noMasterNoDataSettingsForMasterNode, 1, 0, indexName);
 
         // by restarting as master and data node, we can check that the index definition was really deleted and also that the tool
         // does not mess things up so much that the nodes cannot boot as master or data node any longer.
@@ -102,13 +103,13 @@ public class NodeRepurposeCommandIT extends ESIntegTestCase {
         assertFalse(indexExists(indexName));
     }
 
-    private void executeRepurposeCommand(Settings settings, int expectedIndexCount, int expectedShardCount) throws Exception {
-        boolean verbose = randomBoolean();
+    private void executeRepurposeCommand(Settings settings, int expectedIndexCount, int expectedShardCount, String expectedIndexDescription)
+        throws Exception {
         Settings settingsWithPath = Settings.builder().put(internalCluster().getDefaultSettings()).put(settings).build();
         Matcher<String> matcher = allOf(
             containsString(NodeRepurposeCommand.noMasterMessage(expectedIndexCount, expectedShardCount, 0)),
-            NodeRepurposeCommandTests.conditionalNot(containsString("test-repurpose"), verbose == false)
+            containsString(expectedIndexDescription)
         );
-        NodeRepurposeCommandTests.verifySuccess(settingsWithPath, matcher, verbose);
+        NodeRepurposeCommandTests.verifySuccess(settingsWithPath, matcher, true);
     }
 }

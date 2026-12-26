@@ -500,7 +500,7 @@ public class GatewayMetaState implements Closeable {
     }
 
     /**
-     * Keeps a backup of committed cluster states on data-only nodes. The first commit after startup confirms that the elected master
+     * Keeps a backup of committed global metadata on data-only nodes. The first commit after startup confirms that the elected master
      * obtained a publication quorum while this node was master-ineligible. Until then, preserve the existing Lucene state and
      * legacy node metadata so that a node which fails to join can return to its previous version or role.
      * <p>
@@ -545,7 +545,7 @@ public class GatewayMetaState implements Closeable {
                     try {
                         // The synchronous first write deliberately delays local application and its acknowledgement until persistence
                         // completes.
-                        persistedState = writeFirstCommit(resetVotingConfiguration(committedState));
+                        persistedState = writeFirstCommit(stateForPersistence(committedState));
                     } catch (IOException e) {
                         throw new ElasticsearchException(e);
                     }
@@ -562,7 +562,7 @@ public class GatewayMetaState implements Closeable {
 
         // Overridden by the in-memory disk simulation in the coordination tests.
         PersistedState writeFirstCommit(ClusterState committedState) throws IOException {
-            final var persistedState = new LucenePersistedState(persistedClusterStateService, committedState.term(), committedState);
+            final var persistedState = new GlobalMetadataOnlyLucenePersistedState(committedState);
             boolean success = false;
             try {
                 persistedClusterStateService.writeLegacyNodeMetadata(committedState);
@@ -597,22 +597,28 @@ public class GatewayMetaState implements Closeable {
                         assert committedState != null;
                         pendingCommittedState = null;
                     }
-                    // The committed state's term was the current term when the commit was received. Persist it before the state.
+                    // Use the committed state's term as the current term for this write.
                     if (persistedState.getCurrentTerm() < committedState.term()) {
                         persistedState.setCurrentTerm(committedState.term());
                     }
-                    persistedState.setLastAcceptedState(resetVotingConfiguration(committedState));
+                    persistedState.setLastAcceptedState(stateForPersistence(committedState));
                 }
             });
         }
 
-        static ClusterState resetVotingConfiguration(ClusterState clusterState) {
-            CoordinationMetadata newCoordinationMetadata = CoordinationMetadata.builder(clusterState.coordinationMetadata())
-                .lastAcceptedConfiguration(STALE_STATE_CONFIGURATION)
-                .lastCommittedConfiguration(STALE_STATE_CONFIGURATION)
-                .build();
+        /// Removes all index metadata and sets the voting configurations to [STALE_STATE_CONFIGURATION].
+        private static ClusterState stateForPersistence(ClusterState clusterState) {
             return ClusterState.builder(clusterState)
-                .metadata(clusterState.metadata().withCoordinationMetadata(newCoordinationMetadata))
+                .metadata(
+                    Metadata.builder(clusterState.metadata())
+                        .coordinationMetadata(
+                            CoordinationMetadata.builder(clusterState.coordinationMetadata())
+                                .lastAcceptedConfiguration(STALE_STATE_CONFIGURATION)
+                                .lastCommittedConfiguration(STALE_STATE_CONFIGURATION)
+                                .build()
+                        )
+                        .forEachProject(ProjectMetadata.Builder::removeAllIndices)
+                )
                 .build();
         }
 
@@ -625,6 +631,30 @@ public class GatewayMetaState implements Closeable {
                 synchronized (mutex) {
                     IOUtils.close(persistedState);
                 }
+            }
+        }
+
+        /// Backs up the global metadata, skipping term-only writes as they don't matter for the backup. If assertions enabled, checks that
+        /// index metadata is filtered out from all states it sees.
+        private class GlobalMetadataOnlyLucenePersistedState extends LucenePersistedState {
+            GlobalMetadataOnlyLucenePersistedState(ClusterState initialState) throws IOException {
+                super(persistedClusterStateService, initialState.term(), assertGlobalMetadataOnly(initialState));
+            }
+
+            @Override
+            protected void writeCurrentTermToDisk(long currentTerm) {
+                // Not needed for the backup. It gets captured in the next write via `setLastAcceptedState()`.
+            }
+
+            @Override
+            public void setLastAcceptedState(ClusterState clusterState) {
+                super.setLastAcceptedState(assertGlobalMetadataOnly(clusterState));
+            }
+
+            private static ClusterState assertGlobalMetadataOnly(ClusterState clusterState) {
+                assert clusterState.metadata().projects().values().stream().allMatch(project -> project.indices().isEmpty())
+                    : "expected only global metadata";
+                return clusterState;
             }
         }
     }

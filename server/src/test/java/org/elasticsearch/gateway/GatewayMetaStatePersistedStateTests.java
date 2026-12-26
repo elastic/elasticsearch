@@ -33,6 +33,10 @@ import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
+import org.elasticsearch.cluster.routing.IndexRoutingTable;
+import org.elasticsearch.cluster.routing.RoutingTable;
+import org.elasticsearch.cluster.routing.ShardRoutingState;
+import org.elasticsearch.cluster.routing.TestShardRouting;
 import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
@@ -48,6 +52,7 @@ import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.env.NodeMetadata;
 import org.elasticsearch.env.TestEnvironment;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.NodeRoles;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -653,19 +658,37 @@ public class GatewayMetaStatePersistedStateTests extends ESTestCase {
         }
     }
 
-    public void testDataOnlyNodePersistsOnlyCommittedStates() throws IOException {
+    public void testDataOnlyNodePersistsOnlyCommittedGlobalMetadata() throws IOException {
         final var taskQueue = new DeterministicTaskQueue();
         final var executor = new StoppableExecutorServiceWrapper(taskQueue.getThreadPool().generic());
         final var disk = newPersistedClusterStateService();
         final var dataNode = DiscoveryNodeUtils.builder(nodeEnvironment.nodeId()).roles(Set.of(DiscoveryNodeRole.DATA_ROLE)).build();
         final String clusterUuid = randomAlphaOfLength(10);
+        final String indexName = randomAlphaOfLength(10);
         try (var gateway = new MockGatewayMetaState(dataNode, executor)) {
             gateway.start(NodeRoles.dataOnlyNode(settings), nodeEnvironment, xContentRegistry());
             final var persistedState = gateway.getPersistedState();
-            final var firstPublication = createClusterState(
-                1L,
-                Metadata.builder().coordinationMetadata(createCoordinationMetadata(1L)).clusterUUID(clusterUuid).build()
+            final var indexMetadata = createIndexMetadata(indexName, 1, 1L);
+            final var shard = TestShardRouting.newShardRouting(
+                new ShardId(indexMetadata.getIndex(), 0),
+                dataNode.getId(),
+                true,
+                ShardRoutingState.STARTED
             );
+            final var firstPublication = ClusterState.builder(clusterName)
+                .version(1L)
+                .nodes(DiscoveryNodes.builder().add(dataNode).localNodeId(dataNode.getId()))
+                .metadata(
+                    Metadata.builder()
+                        .coordinationMetadata(createCoordinationMetadata(1L))
+                        .clusterUUID(clusterUuid)
+                        .put(indexMetadata, false)
+                )
+                .putRoutingTable(
+                    Metadata.DEFAULT_PROJECT_ID,
+                    RoutingTable.builder().add(IndexRoutingTable.builder(indexMetadata.getIndex()).addShard(shard)).build()
+                )
+                .build();
             persistedState.setCurrentTerm(firstPublication.term());
             persistedState.setLastAcceptedState(firstPublication);
             assertFalse(taskQueue.hasAnyTasks());
@@ -680,20 +703,25 @@ public class GatewayMetaStatePersistedStateTests extends ESTestCase {
                 firstPublication.getLastAcceptedConfiguration(),
                 persistedState.getLastAcceptedState().getLastCommittedConfiguration()
             );
+            assertEquals(indexMetadata, persistedState.getLastAcceptedState().metadata().getProject().index(indexMetadata.getIndex()));
             assertDataOnlyBackup(disk, persistedState.getLastAcceptedState());
 
             // Drain each batch with a fresher accepted publication still waiting for its commit.
             ClusterState lastCommit = persistedState.getLastAcceptedState();
-            final String indexName = randomAlphaOfLength(10);
             for (int batch = 0; batch < 2; batch++) {
                 final int commits = randomIntBetween(2, 5);
+                // Exercise writes within the same term and after a term change.
+                final var coordinationMetadata = batch == 0
+                    ? lastCommit.coordinationMetadata()
+                    : createCoordinationMetadata(lastCommit.term() + 1);
                 for (int i = 0; i < commits; i++) {
                     final var publication = ClusterState.builder(persistedState.getLastAcceptedState())
                         .incrementVersion()
                         .metadata(
                             Metadata.builder(lastCommit.metadata())
-                                .coordinationMetadata(createCoordinationMetadata(lastCommit.term() + 1))
-                                .put(createIndexMetadata(indexName, 1, lastCommit.version()), false)
+                                .coordinationMetadata(coordinationMetadata)
+                                .persistentSettings(Settings.builder().put("test.saved.setting", lastCommit.version() + 1).build())
+                                .put(createIndexMetadata(indexName, 1, lastCommit.version() + 1), false)
                         )
                         .build();
                     persistedState.setCurrentTerm(publication.term());
@@ -836,7 +864,7 @@ public class GatewayMetaStatePersistedStateTests extends ESTestCase {
         assertEquals(GatewayMetaState.STALE_STATE_CONFIGURATION, backup.metadata.coordinationMetadata().getLastAcceptedConfiguration());
         assertEquals(GatewayMetaState.STALE_STATE_CONFIGURATION, backup.metadata.coordinationMetadata().getLastCommittedConfiguration());
         assertEquals(committedState.metadata().persistentSettings(), backup.metadata.persistentSettings());
-        assertEquals(committedState.metadata().getProject().indices(), backup.metadata.getProject().indices());
+        assertTrue(backup.metadata.getProject().indices().isEmpty());
     }
 
     public void testStatePersistenceWithIOIssues() throws IOException {

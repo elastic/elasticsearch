@@ -1,0 +1,5 @@
+area: Cluster Coordination
+issues: []
+pr: 170507
+summary: Persist only global metadata on data-only nodes
+type: enhancement

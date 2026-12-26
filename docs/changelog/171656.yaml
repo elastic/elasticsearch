@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171656
+summary: Fix node crash on compressed ORC reads
+type: bug

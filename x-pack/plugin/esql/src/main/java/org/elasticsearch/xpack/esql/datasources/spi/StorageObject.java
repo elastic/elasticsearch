@@ -511,6 +511,25 @@ public interface StorageObject {
     }
 
     /**
+     * Snapshot of per-object disk-cache activity accumulated on this storage object.
+     * Implementations that do not sit in front of a disk cache return {@link DiskCacheStats#ZERO}.
+     * Decorator wrappers must forward to the wrapped object so counters propagate through the
+     * decorator chain.
+     */
+    default DiskCacheStats diskCacheStats() {
+        return DiskCacheStats.ZERO;
+    }
+
+    /**
+     * Attaches a query/operator-owned disk-cache collector so asynchronous cache events
+     * (including writes, drops, and evictions completing after this object closes) attribute
+     * directly to {@code target}. Returns {@code true} if a collector was attached.
+     */
+    default boolean attachDiskCacheStats(DiskCacheStatsCounters target) {
+        return false;
+    }
+
+    /**
      * Attaches the node telemetry sink and the storage {@code scheme} dimension so that this object's
      * read/retry events are published to {@link ExternalSourceMetrics} (in addition to the profile
      * counters surfaced by {@link #metrics()}). Called once by the operator wiring when it opens the

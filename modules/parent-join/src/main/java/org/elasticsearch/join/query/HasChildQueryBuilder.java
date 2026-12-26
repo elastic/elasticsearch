@@ -9,18 +9,32 @@
 package org.elasticsearch.join.query;
 
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.IndexReader;
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.OrdinalMap;
+import org.apache.lucene.index.SortedDocValues;
+import org.apache.lucene.search.Collector;
+import org.apache.lucene.search.DocIdSetIterator;
+import org.apache.lucene.search.FilterCollector;
 import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.LeafCollector;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryVisitor;
+import org.apache.lucene.search.Scorable;
+import org.apache.lucene.search.Weight;
 import org.apache.lucene.search.join.JoinUtil;
 import org.apache.lucene.search.join.ScoreMode;
 import org.apache.lucene.search.similarities.Similarity;
+import org.apache.lucene.util.FixedBitSet;
+import org.apache.lucene.util.LongBitSet;
+import org.apache.lucene.util.LongValues;
+import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.ParsingException;
+import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.lucene.search.Queries;
@@ -43,8 +57,10 @@ import org.elasticsearch.xcontent.XContentParser;
 
 import java.io.IOException;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.LongConsumer;
 
 import static org.elasticsearch.search.SearchService.ALLOW_EXPENSIVE_QUERIES;
 
@@ -54,6 +70,7 @@ import static org.elasticsearch.search.SearchService.ALLOW_EXPENSIVE_QUERIES;
 public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder> {
 
     private static final MatchNoDocsQuery CANNOT_LOAD_EMPTY_READER = new MatchNoDocsQuery("Can't load against an empty reader");
+    private static final MatchNoDocsQuery NO_JOIN_VALUES = new MatchNoDocsQuery("No join values");
     public static final String NAME = "has_child";
 
     /**
@@ -65,6 +82,8 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
      */
     public static final int DEFAULT_MIN_CHILDREN = 1;
     private static final ScoreMode DEFAULT_SCORE_MODE = ScoreMode.None;
+    /** Request breaker label for the memory the {@code has_child} join keeps, see {@link LateParsingQuery}. */
+    static final String BREAKER_LABEL = ChildMemoryCircuitBreaker.CATEGORY_QUERY + "[" + NAME + "]";
 
     /**
      * The default value for ignore_unmapped.
@@ -358,7 +377,9 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
             parentJoinField,
             scoreMode,
             fieldData,
-            context.getSearchSimilarity()
+            context.getSearchSimilarity(),
+            context,
+            BREAKER_LABEL
         );
     }
 
@@ -370,9 +391,15 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
      * This query is exclusively used by the {@link HasChildQueryBuilder} and {@link HasParentQueryBuilder} to get access
      * to the {@link DirectoryReader} used by the current search in order to retrieve the {@link OrdinalMap}.
      * The {@link OrdinalMap} is required by {@link JoinUtil} to execute the join.
+     * <p>
+     * The join runs the inner query on its own {@link IndexSearcher} during rewrite and keeps what it collected until the request ends,
+     * so the rewrite charges that memory to the request breaker before Lucene allocates it.
      */
     // TODO: Find a way to remove this query and let doToQuery(...) just return the query from JoinUtil.createJoinQuery(...)
     public static final class LateParsingQuery extends Query {
+
+        /** The block size of the scores and counts of Lucene's {@code GlobalOrdinalsWithScoreCollector}. */
+        private static final int JOIN_BLOCK_SIZE = 4096;
 
         private final Query toQuery;
         private final Query innerQuery;
@@ -382,7 +409,16 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
         private final ScoreMode scoreMode;
         private final SortedSetOrdinalsIndexFieldData fieldDataJoin;
         private final Similarity similarity;
+        private final SearchExecutionContext context;
+        private final String breakerLabel;
+        // reused when rewritten again on the same reader, as QueryRescorer#explain does for every hit
+        private Object joinReaderId;
+        private Query join;
 
+        /**
+         * @param context the context whose request breaker is charged for the memory the join keeps until the request ends
+         * @param breakerLabel the label the join is charged under, and released under when it was charged ahead
+         */
         LateParsingQuery(
             Query toQuery,
             Query innerQuery,
@@ -391,7 +427,9 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
             String joinField,
             ScoreMode scoreMode,
             SortedSetOrdinalsIndexFieldData fieldData,
-            Similarity similarity
+            Similarity similarity,
+            SearchExecutionContext context,
+            String breakerLabel
         ) {
             this.toQuery = toQuery;
             this.innerQuery = innerQuery;
@@ -401,31 +439,52 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
             this.scoreMode = scoreMode;
             this.fieldDataJoin = fieldData;
             this.similarity = similarity;
+            this.context = context;
+            this.breakerLabel = breakerLabel;
         }
 
         @Override
-        public Query rewrite(IndexSearcher searcher) throws IOException {
+        public synchronized Query rewrite(IndexSearcher searcher) throws IOException {
             Query rewritten = super.rewrite(searcher);
             if (rewritten != this) {
                 return rewritten;
             }
             IndexReader reader = searcher.getIndexReader();
             if (reader instanceof DirectoryReader) {
-                IndexSearcher indexSearcher = new IndexSearcher(reader);
-                indexSearcher.setQueryCache(null);
-                indexSearcher.setSimilarity(similarity);
+                Object readerId = searcher.getTopReaderContext().id();
+                if (join != null && joinReaderId == readerId) {
+                    return join;
+                }
                 IndexOrdinalsFieldData indexParentChildFieldData = fieldDataJoin.loadGlobal((DirectoryReader) reader);
                 OrdinalMap ordinalMap = indexParentChildFieldData.getOrdinalMap();
-                return JoinUtil.createJoinQuery(
-                    joinField,
-                    innerQuery,
-                    toQuery,
-                    indexSearcher,
-                    scoreMode,
-                    ordinalMap,
-                    minChildren,
-                    maxChildren
-                );
+                long valueCount = joinValueCount(reader, ordinalMap);
+                if (valueCount == 0) {
+                    // no document has a join value, so nothing can match. Returned before the inner query is rewritten, which may search.
+                    join = NO_JOIN_VALUES;
+                } else {
+                    IndexSearcher indexSearcher = configure(chargingSearcher(reader, ordinalMap, valueCount));
+                    // rewritten on a plain searcher, so that a search the inner query runs to rewrite itself, such as the oversampled
+                    // search of a vector rescore, is not charged as join blocks. The join's own rewrite then returns it unchanged.
+                    Query rewrittenInnerQuery = indexSearcher instanceof BlockChargingSearcher
+                        ? configure(new IndexSearcher(reader)).rewrite(innerQuery)
+                        : innerQuery;
+                    join = JoinUtil.createJoinQuery(
+                        joinField,
+                        rewrittenInnerQuery,
+                        toQuery,
+                        indexSearcher,
+                        scoreMode,
+                        ordinalMap,
+                        minChildren,
+                        maxChildren
+                    );
+                    if (indexSearcher instanceof BlockChargingSearcher blockChargingSearcher) {
+                        // the join is done collecting, so it never allocates the blocks charged ahead that it did not reach
+                        context.releaseQueryConstructionMemory(blockChargingSearcher.unreachedChargedBytes(), breakerLabel);
+                    }
+                }
+                joinReaderId = readerId;
+                return join;
             } else {
                 if (reader.leaves().isEmpty() && reader.numDocs() == 0) {
                     // asserting reader passes down a MultiReader during rewrite which makes this
@@ -438,6 +497,63 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
                     "can't load global ordinals for reader of type: " + searcher.getClass() + " must be a DirectoryReader"
                 );
             }
+        }
+
+        private IndexSearcher configure(IndexSearcher indexSearcher) {
+            indexSearcher.setQueryCache(null);
+            indexSearcher.setSimilarity(similarity);
+            return indexSearcher;
+        }
+
+        /**
+         * The number of join values {@link JoinUtil} sizes its collector by. As in {@link JoinUtil}, a single segment uses its own
+         * ordinals, since there is no {@link OrdinalMap} then.
+         */
+        private long joinValueCount(IndexReader reader, OrdinalMap ordinalMap) throws IOException {
+            List<LeafReaderContext> leaves = reader.leaves();
+            if (leaves.size() == 1) {
+                SortedDocValues values = leaves.getFirst().reader().getSortedDocValues(joinField);
+                return values == null ? 0 : values.getValueCount();
+            }
+            return ordinalMap == null ? 0 : ordinalMap.getValueCount();
+        }
+
+        /**
+         * Charges what {@link JoinUtil} keeps for a join over {@code valueCount} join values, and returns the searcher to run it with.
+         * Lucene allocates a bit per value up front. It also keeps a float score per value unless {@code scoreMode} is
+         * {@link ScoreMode#None}, and an int count per value for {@link ScoreMode#Avg} or bounded children, in blocks of 4096 values that
+         * it allocates when it first collects a value of a block. Those blocks are charged as the inner query first reaches them, so a
+         * join over a few parents is charged for a few blocks, however many children match.
+         */
+        private IndexSearcher chargingSearcher(IndexReader reader, OrdinalMap ordinalMap, long valueCount) {
+            assert valueCount > 0 : valueCount;
+            boolean scores = scoreMode != ScoreMode.None;
+            boolean counts = scoreMode == ScoreMode.Avg || minChildren > 1 || maxChildren < Integer.MAX_VALUE;
+            int blocks = Math.toIntExact((valueCount + JOIN_BLOCK_SIZE - 1) / JOIN_BLOCK_SIZE);
+            // TODO: these sizes match Lucene 10.5 and must follow its collector on an upgrade. testRewriteChargesJoinMemory checks them
+            // exactly, so it fails when they no longer match.
+            long blockPointers = arrayBytes(blocks, RamUsageEstimator.NUM_BYTES_OBJECT_REF);
+            context.addCircuitBreakerMemory(
+                arrayBytes(LongBitSet.bits2words(valueCount), Long.BYTES) + (scores ? blockPointers : 0) + (counts ? blockPointers : 0),
+                breakerLabel
+            );
+            long blockBytes = (scores ? arrayBytes(JOIN_BLOCK_SIZE, Float.BYTES) : 0) + (counts
+                ? arrayBytes(JOIN_BLOCK_SIZE, Integer.BYTES)
+                : 0);
+            return blockBytes == 0
+                ? new IndexSearcher(reader)
+                : new BlockChargingSearcher(
+                    reader,
+                    joinField,
+                    ordinalMap,
+                    blocks,
+                    blockBytes,
+                    bytes -> context.addCircuitBreakerMemory(bytes, breakerLabel)
+                );
+        }
+
+        private static long arrayBytes(long length, int elementBytes) {
+            return RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + length * elementBytes);
         }
 
         @Override
@@ -487,6 +603,104 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
 
         public Similarity getSimilarity() {
             return similarity;
+        }
+    }
+
+    /**
+     * Runs the inner query of a join that keeps scores or counts, and charges a block of them before Lucene's collector can allocate it,
+     * which is when the collector first reaches a join value of the block. Until every block is reached, it reads the join value of each
+     * collected document as the collector does. Blocks are charged ahead in chunks that grow to {@link #MAX_CHUNK_BLOCKS}, to keep
+     * breaker calls few, and those that the join never reaches are released once it is done collecting.
+     */
+    private static final class BlockChargingSearcher extends IndexSearcher {
+        private static final int MAX_CHUNK_BLOCKS = 64;
+
+        private final String joinField;
+        private final OrdinalMap ordinalMap;
+        private final int blocks;
+        private final long blockBytes;
+        private final LongConsumer charge;
+        // not shared across threads, since the searcher has no executor and searches one leaf at a time
+        private final FixedBitSet reachedBlocks;
+        private int reachedBlockCount;
+        private int chargedBlocks;
+
+        BlockChargingSearcher(
+            IndexReader reader,
+            String joinField,
+            OrdinalMap ordinalMap,
+            int blocks,
+            long blockBytes,
+            LongConsumer charge
+        ) {
+            super(reader);
+            this.joinField = joinField;
+            this.ordinalMap = ordinalMap;
+            this.blocks = blocks;
+            this.blockBytes = blockBytes;
+            this.charge = charge;
+            this.reachedBlocks = new FixedBitSet(blocks);
+        }
+
+        @Override
+        protected void searchLeaf(LeafReaderContext ctx, int minDocId, int maxDocId, Weight weight, Collector collector)
+            throws IOException {
+            if (reachedBlockCount == blocks) {
+                // every block is reached and charged, so there is nothing left to track
+                super.searchLeaf(ctx, minDocId, maxDocId, weight, collector);
+                return;
+            }
+            SortedDocValues joinValues = DocValues.getSorted(ctx.reader(), joinField);
+            LongValues globalOrds = ordinalMap == null ? LongValues.IDENTITY : ordinalMap.getGlobalOrds(ctx.ord);
+            super.searchLeaf(ctx, minDocId, maxDocId, weight, new FilterCollector(collector) {
+                @Override
+                public LeafCollector getLeafCollector(LeafReaderContext context) throws IOException {
+                    LeafCollector leafCollector = super.getLeafCollector(context);
+                    return new LeafCollector() {
+                        @Override
+                        public void setScorer(Scorable scorer) throws IOException {
+                            leafCollector.setScorer(scorer);
+                        }
+
+                        @Override
+                        public void collect(int doc) throws IOException {
+                            if (reachedBlockCount < blocks && joinValues.advanceExact(doc)) {
+                                int block = (int) (globalOrds.get(joinValues.ordValue()) / LateParsingQuery.JOIN_BLOCK_SIZE);
+                                if (reachedBlocks.getAndSet(block) == false) {
+                                    reachBlock();
+                                }
+                            }
+                            leafCollector.collect(doc);
+                        }
+
+                        @Override
+                        public DocIdSetIterator competitiveIterator() throws IOException {
+                            return leafCollector.competitiveIterator();
+                        }
+
+                        @Override
+                        public void finish() throws IOException {
+                            leafCollector.finish();
+                        }
+                    };
+                }
+            });
+        }
+
+        private void reachBlock() {
+            if (reachedBlockCount == chargedBlocks) {
+                int chunk = Math.min(Math.clamp(chargedBlocks, 1, MAX_CHUNK_BLOCKS), blocks - chargedBlocks);
+                charge.accept(chunk * blockBytes);
+                chargedBlocks += chunk;
+            }
+            reachedBlockCount++;
+        }
+
+        /**
+         * The bytes charged ahead for blocks that no collected document has reached yet.
+         */
+        long unreachedChargedBytes() {
+            return (chargedBlocks - reachedBlockCount) * blockBytes;
         }
     }
 

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
 
+import org.apache.logging.log4j.Level;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.client.internal.Client;
@@ -16,6 +17,7 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.MockLog;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
 import org.elasticsearch.xpack.core.esql.action.EsqlClusterInfo;
 import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQueryParam;
@@ -32,7 +34,9 @@ import org.elasticsearch.xpack.core.ml.job.messages.Messages;
 import org.elasticsearch.xpack.ml.datafeed.DatafeedTimingStatsReporter;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
+import org.elasticsearch.xpack.ml.notifications.AnomalyDetectionAuditor;
 import org.junit.Before;
+import org.mockito.ArgumentCaptor;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -42,6 +46,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
@@ -49,8 +54,11 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 public class EsqlDataExtractorFactoryTests extends ESTestCase {
@@ -73,7 +81,15 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
     public void testNewExtractorShouldMapContextFields() {
         Job job = buildJob("job-1", TIME_FIELD, null);
         DatafeedConfig datafeed = buildDatafeed("datafeed-1", "job-1", null, null);
-        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, RAW_TIME_COLUMN, null);
+        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(
+            client,
+            datafeed,
+            job,
+            timingStatsReporter,
+            RAW_TIME_COLUMN,
+            null,
+            EsqlColumnProjection.NONE
+        );
 
         EsqlDataExtractor extractor = factory.newEsqlExtractor(1000L, 2000L);
 
@@ -231,14 +247,30 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
         if (frequency != null) {
             datafeed.setFrequency(frequency);
         }
-        return new EsqlDataExtractorFactory(client, datafeed.build(), jobBuilder.build(new Date()), timingStatsReporter, timeColumn, null);
+        return new EsqlDataExtractorFactory(
+            client,
+            datafeed.build(),
+            jobBuilder.build(new Date()),
+            timingStatsReporter,
+            timeColumn,
+            null,
+            EsqlColumnProjection.NONE
+        );
     }
 
     public void testNewExtractorShouldPassTheExtraFilterIntoContext() {
         Job job = buildJob("job-1", TIME_FIELD, null);
         DatafeedConfig datafeed = buildDatafeed("datafeed-1", "job-1", null, null);
         QueryBuilder extra = QueryBuilders.boolQuery().mustNot(QueryBuilders.termsQuery("_tier", "data_frozen", "data_cold"));
-        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, RAW_TIME_COLUMN, extra);
+        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(
+            client,
+            datafeed,
+            job,
+            timingStatsReporter,
+            RAW_TIME_COLUMN,
+            extra,
+            EsqlColumnProjection.NONE
+        );
 
         EsqlDataExtractor extractor = factory.newEsqlExtractor(1000L, 2000L);
 
@@ -263,7 +295,15 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
     public void testDelayedDataCheckEnabledShouldSetRequiredSummaryCountFieldOnNewExtractor() {
         Job job = buildJob("job-1", TIME_FIELD, SUMMARY_COUNT_FIELD);
         DatafeedConfig datafeed = buildDatafeed("datafeed-1", "job-1", DelayedDataCheckConfig.defaultDelayedDataCheckConfig(), null);
-        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, RAW_TIME_COLUMN, null);
+        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(
+            client,
+            datafeed,
+            job,
+            timingStatsReporter,
+            RAW_TIME_COLUMN,
+            null,
+            EsqlColumnProjection.NONE
+        );
 
         EsqlDataExtractor extractor = factory.newEsqlExtractor(0L, 1000L);
 
@@ -274,7 +314,15 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
         Job job = buildJob("job-1", TIME_FIELD, null);
         Map<String, String> headers = Map.of("es-security-runas-user", "test-user");
         DatafeedConfig datafeed = buildDatafeed("datafeed-1", "job-1", null, headers);
-        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, RAW_TIME_COLUMN, null);
+        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(
+            client,
+            datafeed,
+            job,
+            timingStatsReporter,
+            RAW_TIME_COLUMN,
+            null,
+            EsqlColumnProjection.NONE
+        );
 
         EsqlDataExtractor extractor = factory.newEsqlExtractor(0L, 1000L);
 
@@ -284,7 +332,15 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
     public void testProjectRoutingShouldBeCopiedIntoContextOnNewExtractor() {
         Job job = buildJob("job-1", TIME_FIELD, null);
         DatafeedConfig datafeed = buildDatafeedWithProjectRouting("datafeed-1", "job-1", "_alias:_origin");
-        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, RAW_TIME_COLUMN, null);
+        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(
+            client,
+            datafeed,
+            job,
+            timingStatsReporter,
+            RAW_TIME_COLUMN,
+            null,
+            EsqlColumnProjection.NONE
+        );
 
         EsqlDataExtractor extractor = factory.newEsqlExtractor(0L, 1000L);
 
@@ -298,11 +354,144 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
 
         assertThat(factory.timeColumn(), equalTo(RAW_TIME_COLUMN));
         assertThat(factory.timeBucketMillis(), equalTo(0L));
-        assertThat(
-            runner.queries,
-            equalTo(List.of(ESQL_QUERY + "\n| DESCRIBE\n| WHERE name IN (?describeTimeColumn, ?describeCountColumn)\n| LIMIT 2"))
+        assertThat(runner.queries, equalTo(List.of(EsqlColumnProjection.describeQuery(ESQL_QUERY, 1))));
+        assertThat(runner.params, equalTo(EsqlColumnProjection.describeParams(List.of(TIME_FIELD))));
+        assertFalse(factory.projection().isActive());
+    }
+
+    public void testCreateShouldProjectToTheJobColumnsWhenTheOutputHasMoreAndPassThemToTheExtractors() {
+        StubRunner runner = new StubRunner(
+            describeResponse(
+                row(TIME_FIELD, "date", "time", TIME_FIELD, "mapped", null),
+                row("bytes", "long", "numeric", "bytes", "mapped", null),
+                row("host.name", "keyword", "attribute", "host.name", "mapped", null),
+                row("message", "keyword", "attribute", "message", "mapped", null)
+            )
         );
-        assertThat(runner.params, equalTo(describeParams(TIME_FIELD, TIME_FIELD)));
+
+        EsqlDataExtractorFactory factory = createFactory(
+            runner,
+            buildDatafeed("datafeed-1", "job-1", null, null),
+            buildJobWithFields("job-1", "bytes", "host.name")
+        );
+
+        List<String> needed = List.of(TIME_FIELD, "bytes", "host.name");
+        assertThat(factory.projection().columns(), equalTo(needed));
+        assertThat(runner.queries, equalTo(List.of(EsqlColumnProjection.describeQuery(ESQL_QUERY, 3))));
+        assertThat(runner.params, equalTo(EsqlColumnProjection.describeParams(needed)));
+        assertThat(factory.newEsqlExtractor(0L, 1000L).getContext().projection(), equalTo(factory.projection()));
+    }
+
+    public void testCreateShouldNotProjectWhenANeededColumnIsMissingFromTheOutput() {
+        StubRunner runner = new StubRunner(
+            describeResponse(
+                row(TIME_FIELD, "date", "time", TIME_FIELD, "mapped", null),
+                row("bytes", "long", "numeric", "bytes", "mapped", null),
+                row("message", "keyword", "attribute", "message", "mapped", null)
+            )
+        );
+
+        EsqlDataExtractorFactory factory = createFactory(
+            runner,
+            buildDatafeed("datafeed-1", "job-1", null, null),
+            buildJobWithFields("job-1", "bytes", "host.name")
+        );
+
+        assertFalse(factory.projection().isActive());
+    }
+
+    public void testCreateShouldLogAtInfoWhenANeededColumnIsMissingFromTheOutput() {
+        StubRunner runner = new StubRunner(
+            describeResponse(
+                row(TIME_FIELD, "date", "time", TIME_FIELD, "mapped", null),
+                row("bytes", "long", "numeric", "bytes", "mapped", null),
+                row("message", "keyword", "attribute", "message", "mapped", null)
+            )
+        );
+        MockLog.assertThatLogger(() -> {
+            assertFalse(
+                createFactory(runner, buildDatafeed("datafeed-1", "job-1", null, null), buildJobWithFields("job-1", "bytes", "host.name"))
+                    .projection()
+                    .isActive()
+            );
+        },
+            EsqlDataExtractorFactory.class,
+            new MockLog.SeenEventExpectation(
+                "unprojected fallback",
+                EsqlDataExtractorFactory.class.getCanonicalName(),
+                Level.INFO,
+                "without a KEEP projection"
+            ),
+            new MockLog.SeenEventExpectation(
+                "missing column name",
+                EsqlDataExtractorFactory.class.getCanonicalName(),
+                Level.INFO,
+                "host.name"
+            )
+        );
+    }
+
+    public void testCreateShouldAuditAWarningWhenANeededColumnIsMissingFromTheOutput() {
+        StubRunner runner = new StubRunner(
+            describeResponse(
+                row(TIME_FIELD, "date", "time", TIME_FIELD, "mapped", null),
+                row("bytes", "long", "numeric", "bytes", "mapped", null),
+                row("message", "keyword", "attribute", "message", "mapped", null)
+            )
+        );
+        AnomalyDetectionAuditor auditor = mock(AnomalyDetectionAuditor.class);
+
+        createFactory(
+            runner,
+            buildDatafeed("datafeed-1", "job-1", null, null),
+            buildJobWithFields("job-1", "bytes", "host.name"),
+            null,
+            auditor
+        );
+
+        ArgumentCaptor<String> message = ArgumentCaptor.forClass(String.class);
+        verify(auditor).warning(eq("job-1"), message.capture());
+        assertThat(message.getValue(), allOf(containsString("host.name"), containsString("without a KEEP projection")));
+    }
+
+    public void testCreateShouldNotAuditWhenEveryNeededColumnIsInTheOutput() {
+        StubRunner runner = new StubRunner(
+            describeResponse(
+                row(TIME_FIELD, "date", "time", TIME_FIELD, "mapped", null),
+                row("bytes", "long", "numeric", "bytes", "mapped", null),
+                row("message", "keyword", "attribute", "message", "mapped", null)
+            )
+        );
+        AnomalyDetectionAuditor auditor = mock(AnomalyDetectionAuditor.class);
+
+        createFactory(runner, buildDatafeed("datafeed-1", "job-1", null, null), buildJobWithFields("job-1", "bytes", null), null, auditor);
+
+        verifyNoInteractions(auditor);
+    }
+
+    public void testCreateShouldNotLogUnprojectedFallbackWhenProjectionIsActive() {
+        StubRunner runner = new StubRunner(
+            describeResponse(
+                row(TIME_FIELD, "date", "time", TIME_FIELD, "mapped", null),
+                row("bytes", "long", "numeric", "bytes", "mapped", null),
+                row("host.name", "keyword", "attribute", "host.name", "mapped", null),
+                row("message", "keyword", "attribute", "message", "mapped", null)
+            )
+        );
+        MockLog.assertThatLogger(
+            () -> assertTrue(
+                createFactory(runner, buildDatafeed("datafeed-1", "job-1", null, null), buildJobWithFields("job-1", "bytes", "host.name"))
+                    .projection()
+                    .isActive()
+            ),
+            EsqlDataExtractorFactory.class,
+            new MockLog.UnseenEventExpectation(
+                "unprojected fallback",
+                EsqlDataExtractorFactory.class.getCanonicalName(),
+                Level.INFO,
+                "without a KEEP projection"
+            )
+        );
     }
 
     public void testCreateShouldTakeBucketLengthFromTheIntervalOfTheTimeColumn() {
@@ -382,15 +571,7 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
 
         createFactory(runner, datafeed, job);
 
-        assertThat(runner.params, equalTo(describeParams(TIME_FIELD, SUMMARY_COUNT_FIELD)));
-    }
-
-    public void testCreateShouldDescribeOnlyTheTimeColumnWhenNoSummaryCountIsRequired() {
-        StubRunner runner = new StubRunner(describeResponse(row(TIME_FIELD, "date", "time", null, "computed", null)));
-
-        createFactory(runner);
-
-        assertThat(runner.params, equalTo(describeParams(TIME_FIELD, TIME_FIELD)));
+        assertThat(runner.params, equalTo(EsqlColumnProjection.describeParams(List.of(TIME_FIELD, SUMMARY_COUNT_FIELD))));
     }
 
     public void testCreateShouldFailWhenTimeColumnIsBucketedAndJobHasNoSummaryCountField() {
@@ -473,6 +654,16 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
     }
 
     private EsqlDataExtractorFactory createFactory(StubRunner runner, DatafeedConfig datafeed, Job job, QueryBuilder extraFilters) {
+        return createFactory(runner, datafeed, job, extraFilters, null);
+    }
+
+    private EsqlDataExtractorFactory createFactory(
+        StubRunner runner,
+        DatafeedConfig datafeed,
+        Job job,
+        QueryBuilder extraFilters,
+        AnomalyDetectionAuditor auditor
+    ) {
         AtomicReference<DataExtractorFactory> onResponse = new AtomicReference<>();
         AtomicReference<Exception> onFailure = new AtomicReference<>();
         EsqlDataExtractorFactory.create(
@@ -482,6 +673,7 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
             job,
             timingStatsReporter,
             extraFilters,
+            auditor,
             ActionListener.wrap(onResponse::set, onFailure::set)
         );
         assertThat(onFailure.get(), nullValue());
@@ -508,18 +700,12 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
             job,
             timingStatsReporter,
             null,
+            null,
             ActionListener.wrap(onResponse::set, onFailure::set)
         );
         assertThat(onResponse.get(), nullValue());
         assertThat(onFailure.get(), notNullValue());
         return onFailure.get();
-    }
-
-    private static List<EsqlQueryParam> describeParams(String timeField, String countField) {
-        return List.of(
-            new EsqlQueryParam("describeTimeColumn", timeField, EsqlQueryParam.ParamClassification.VALUE),
-            new EsqlQueryParam("describeCountColumn", countField, EsqlQueryParam.ParamClassification.VALUE)
-        );
     }
 
     private static final List<String> DESCRIBE_COLUMNS = List.of("name", "type", "role", "field", "origin", "interval");
@@ -608,6 +794,17 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
         Job.Builder builder = new Job.Builder(jobId);
         builder.setAnalysisConfig(analysisConfig);
         builder.setDataDescription(new DataDescription.Builder().setTimeField(timeField));
+        return builder.build(new Date());
+    }
+
+    private static Job buildJobWithFields(String jobId, String fieldName, String byFieldName) {
+        Detector.Builder detector = new Detector.Builder("mean", fieldName);
+        detector.setByFieldName(byFieldName);
+        AnalysisConfig.Builder analysisConfig = new AnalysisConfig.Builder(List.of(detector.build()));
+        analysisConfig.setBucketSpan(TimeValue.timeValueMinutes(5));
+        Job.Builder builder = new Job.Builder(jobId);
+        builder.setAnalysisConfig(analysisConfig);
+        builder.setDataDescription(new DataDescription.Builder().setTimeField(TIME_FIELD));
         return builder.build(new Date());
     }
 

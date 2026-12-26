@@ -58,7 +58,8 @@ final class EsqlDataExtractorQueryUtils {
     }
 
     /**
-     * Appends {@code SORT} on the time field, then {@link #INJECTED_ROW_LIMIT}. A smaller user {@code LIMIT} still wins, because
+     * Appends {@code KEEP} when active (fixed at task start; {@link EsqlColumnProjection#of}), then {@code SORT} on the time field, then
+     * {@link #INJECTED_ROW_LIMIT}. A smaller user {@code LIMIT} still wins, because
      * it comes earlier in the pipeline; a larger one is capped so truncation is detectable. Capped chunks keep the earliest rows.
      * <p>
      * Known limitation: a user {@code LIMIT} below {@link #INJECTED_ROW_LIMIT} caps each chunk before the {@code SORT}, so it keeps
@@ -66,13 +67,18 @@ final class EsqlDataExtractorQueryUtils {
      * larger than intended. ML cannot detect a user {@code LIMIT} without parsing the query, so users must not put an outer
      * {@code LIMIT} in an ES|QL datafeed query.
      */
-    static String buildOrderedQuery(String query) {
-        return appendPipe(appendPipe(query, TIME_SORT), ROW_LIMIT);
+    static String buildOrderedQuery(String query, EsqlColumnProjection projection) {
+        String projected = projection.isActive() ? appendPipe(query, projection.keepPipe()) : query;
+        return appendPipe(appendPipe(projected, TIME_SORT), ROW_LIMIT);
     }
 
-    /** Appends only {@link #INJECTED_ROW_LIMIT}: the extractor buffers by bucket, so row order does not matter. */
-    static String buildWindowQuery(String query) {
-        return appendPipe(query, ROW_LIMIT);
+    /**
+     * Appends {@code KEEP} when active, then {@link #INJECTED_ROW_LIMIT}: the extractor buffers by bucket, so row order does not
+     * matter.
+     */
+    static String buildWindowQuery(String query, EsqlColumnProjection projection) {
+        String projected = projection.isActive() ? appendPipe(query, projection.keepPipe()) : query;
+        return appendPipe(projected, ROW_LIMIT);
     }
 
     /** One-row MIN/MAX/COUNT over the output of the user query; {@code ??timeField} is the emitted time column. */

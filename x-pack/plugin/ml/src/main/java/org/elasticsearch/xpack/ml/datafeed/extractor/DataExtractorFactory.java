@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.ml.datafeed.extractor;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.license.RemoteClusterLicenseChecker;
@@ -28,6 +29,7 @@ import org.elasticsearch.xpack.ml.datafeed.extractor.aggregation.RollupDataExtra
 import org.elasticsearch.xpack.ml.datafeed.extractor.chunked.ChunkedDataExtractorFactory;
 import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlDataExtractorFactory;
 import org.elasticsearch.xpack.ml.datafeed.extractor.scroll.ScrollDataExtractorFactory;
+import org.elasticsearch.xpack.ml.notifications.AnomalyDetectionAuditor;
 
 public interface DataExtractorFactory {
 
@@ -54,7 +56,7 @@ public interface DataExtractorFactory {
      * When {@link DatafeedConfig#getEsqlQuery()} is set, routing uses {@link EsqlDataExtractorFactory}
      * before rollup index-cap lookup. That path adds {@code extraFilters} to the ES|QL request filter, does not record
      * {@link DatafeedSearchTelemetry}, and does not run the DSL rollup/scroll factory probes used at start. It runs one
-     * {@code DESCRIBE}.
+     * {@code DESCRIBE}. {@code auditor}, when not null, receives the ES|QL projection warnings.
      */
     static void create(
         Client client,
@@ -65,6 +67,7 @@ public interface DataExtractorFactory {
         NamedXContentRegistry xContentRegistry,
         DatafeedTimingStatsReporter timingStatsReporter,
         DatafeedSearchTelemetry searchTelemetry,
+        @Nullable AnomalyDetectionAuditor auditor,
         ActionListener<DataExtractorFactory> listener
     ) {
         final Client searchClient = cloudCredentialManager.wrapClient(client, datafeed.getCloudInternalCredential());
@@ -78,7 +81,7 @@ public interface DataExtractorFactory {
         );
 
         if (datafeed.getEsqlQuery() != null) {
-            EsqlDataExtractorFactory.create(searchClient, datafeed, job, timingStatsReporter, extraFilters, listener);
+            EsqlDataExtractorFactory.create(searchClient, datafeed, job, timingStatsReporter, extraFilters, auditor, listener);
             return;
         }
 

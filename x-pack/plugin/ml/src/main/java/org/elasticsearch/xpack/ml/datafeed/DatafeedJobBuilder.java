@@ -191,6 +191,7 @@ public class DatafeedJobBuilder {
             xContentRegistry,
             timingStatsReporter,
             searchTelemetry,
+            auditor,
             dataExtractorFactoryHandler
         );
     }

@@ -26,5 +26,6 @@ record EsqlDataExtractorContext(
     Map<String, String> headers,
     @Nullable String requiredSummaryCountField,
     @Nullable String projectRouting,
-    @Nullable QueryBuilder extraFilters
+    @Nullable QueryBuilder extraFilters,
+    EsqlColumnProjection projection
 ) {}

@@ -412,7 +412,18 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
             }
             Client client = mock(Client.class);
             when(client.threadPool()).thenReturn(mock(ThreadPool.class));
-            var context = new EsqlDataExtractorContext("job", query, TIME_FIELD, start, end, Map.of(), null, null, null);
+            var context = new EsqlDataExtractorContext(
+                "job",
+                query,
+                TIME_FIELD,
+                start,
+                end,
+                Map.of(),
+                null,
+                null,
+                null,
+                EsqlColumnProjection.NONE
+            );
             queries = new EsqlDataExtractor(client, context, mock(DatafeedTimingStatsReporter.class), (sent, filter, params) -> {
                 RangeQueryBuilder range = (RangeQueryBuilder) filter;
                 long from = ((Number) range.from()).longValue();

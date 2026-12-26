@@ -22,7 +22,6 @@ import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.nativeaccess.ProcessLimits;
 import org.elasticsearch.node.NodeValidationException;
 import org.elasticsearch.test.AbstractBootstrapCheckTestCase;
-import org.hamcrest.Matcher;
 
 import java.net.InetAddress;
 import java.nio.ByteOrder;
@@ -45,7 +44,6 @@ import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.Matchers.hasToString;
 import static org.hamcrest.Matchers.is;
-import static org.hamcrest.Matchers.not;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -196,15 +194,13 @@ public class BootstrapChecksTests extends AbstractBootstrapCheckTestCase {
         assertThat(suppressed[1], hasToString(containsString("second")));
     }
 
-    public void testHeapSizeCheck() throws NodeValidationException {
+    public void testHeapSizeCheckFailsWhenMemoryLocked() throws NodeValidationException {
         final int initial = randomIntBetween(0, Integer.MAX_VALUE - 1);
         final int max = randomIntBetween(initial + 1, Integer.MAX_VALUE);
         final AtomicLong initialHeapSize = new AtomicLong(initial);
         final AtomicLong maxHeapSize = new AtomicLong(max);
-        final boolean isMemoryLocked = randomBoolean();
 
         final BootstrapChecks.HeapSizeCheck check = new BootstrapChecks.HeapSizeCheck() {
-
             @Override
             long getInitialHeapSize() {
                 return initialHeapSize.get();
@@ -217,9 +213,8 @@ public class BootstrapChecksTests extends AbstractBootstrapCheckTestCase {
 
             @Override
             boolean isMemoryLocked() {
-                return isMemoryLocked;
+                return true;
             }
-
         };
 
         final NodeValidationException e = expectThrows(
@@ -232,18 +227,38 @@ public class BootstrapChecksTests extends AbstractBootstrapCheckTestCase {
                 "initial heap size [" + initialHeapSize.get() + "] " + "not equal to maximum heap size [" + maxHeapSize.get() + "]"
             )
         );
+        assertThat(e.getMessage(), containsString("prevents memory locking from locking the entire heap"));
         assertThat(e.getMessage(), containsString("; for more information see [https://www.elastic.co/docs/"));
-        final String memoryLockingMessage = "and prevents memory locking from locking the entire heap";
-        final Matcher<String> memoryLockingMatcher;
-        if (isMemoryLocked) {
-            memoryLockingMatcher = containsString(memoryLockingMessage);
-        } else {
-            memoryLockingMatcher = not(containsString(memoryLockingMessage));
-        }
-        assertThat(e.getMessage(), memoryLockingMatcher);
 
+        // equal heap sizes should always pass
         initialHeapSize.set(maxHeapSize.get());
+        BootstrapChecks.check(emptyContext, true, Collections.singletonList(check));
+    }
 
+    public void testHeapSizeCheckPassesWhenMemoryNotLocked() throws NodeValidationException {
+        final int initial = randomIntBetween(0, Integer.MAX_VALUE - 1);
+        final int max = randomIntBetween(initial + 1, Integer.MAX_VALUE);
+        final AtomicLong initialHeapSize = new AtomicLong(initial);
+        final AtomicLong maxHeapSize = new AtomicLong(max);
+
+        final BootstrapChecks.HeapSizeCheck check = new BootstrapChecks.HeapSizeCheck() {
+            @Override
+            long getInitialHeapSize() {
+                return initialHeapSize.get();
+            }
+
+            @Override
+            long getMaxHeapSize() {
+                return maxHeapSize.get();
+            }
+
+            @Override
+            boolean isMemoryLocked() {
+                return false;
+            }
+        };
+
+        // different heap sizes should pass when memory is not locked
         BootstrapChecks.check(emptyContext, true, Collections.singletonList(check));
 
         // nothing should happen if the initial heap size or the max

@@ -16,6 +16,7 @@ import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.search.SearchResponseUtils;
 import org.elasticsearch.search.SearchShardTarget;
+import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.test.AbstractXContentSerializingTestCase;
 import org.elasticsearch.xcontent.XContentParser;
 
@@ -29,7 +30,10 @@ import static org.elasticsearch.common.xcontent.XContentParserUtils.ensureFieldN
 
 public class SearchProfileResultsTests extends AbstractXContentSerializingTestCase<SearchProfileResults> {
     public static SearchProfileResults createTestItem() {
-        int size = rarely() ? 0 : randomIntBetween(1, 2);
+        return new SearchProfileResults(createShardResults(rarely() ? 0 : randomIntBetween(1, 2)));
+    }
+
+    private static Map<String, SearchProfileShardResult> createShardResults(int size) {
         Map<String, SearchProfileShardResult> shards = Maps.newMapWithExpectedSize(size);
         for (int i = 0; i < size; i++) {
             SearchProfileQueryPhaseResult searchResult = SearchProfileQueryPhaseResultTests.createTestItem();
@@ -41,7 +45,7 @@ public class SearchProfileResultsTests extends AbstractXContentSerializingTestCa
             );
             shards.put(target.toString(), new SearchProfileShardResult(searchResult, fetchResult));
         }
-        return new SearchProfileResults(shards);
+        return shards;
     }
 
     public void testParseCompositeProfileShardId() {
@@ -103,7 +107,19 @@ public class SearchProfileResultsTests extends AbstractXContentSerializingTestCa
 
     @Override
     protected SearchProfileResults mutateInstance(SearchProfileResults instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        Map<String, SearchProfileShardResult> shards = instance.getShardResults();
+        SearchSourceBuilder source = instance.getOriginalSource();
+        String[] indices = instance.getRequestIndices();
+        switch (between(0, 2)) {
+            case 0 -> shards = shards.isEmpty() ? createShardResults(1) : Map.of();
+            case 1 -> source = source == null ? new SearchSourceBuilder().size(randomIntBetween(1, 10)) : null;
+            case 2 -> indices = indices == null ? new String[] { randomIdentifier() } : null;
+            default -> throw new AssertionError("Illegal randomisation branch");
+        }
+        SearchProfileResults mutated = new SearchProfileResults(shards);
+        mutated.setOriginalSource(source);
+        mutated.setRequestIndices(indices);
+        return mutated;
     }
 
     @Override

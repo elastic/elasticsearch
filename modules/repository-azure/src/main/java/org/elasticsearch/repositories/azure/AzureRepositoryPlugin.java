@@ -58,6 +58,7 @@ public class AzureRepositoryPlugin extends Plugin implements RepositoryPlugin, R
         RepositoriesMetrics repositoriesMetrics,
         SnapshotMetrics snapshotMetrics
     ) {
+        final AzureRepositoriesMetrics azureRepositoriesMetrics = new AzureRepositoriesMetrics(repositoriesMetrics);
         return Collections.singletonMap(AzureRepository.TYPE, (projectId, metadata) -> {
             AzureStorageService storageService = azureStoreService.get();
             assert storageService != null;
@@ -69,7 +70,7 @@ public class AzureRepositoryPlugin extends Plugin implements RepositoryPlugin, R
                 clusterService,
                 bigArrays,
                 recoverySettings,
-                repositoriesMetrics,
+                azureRepositoriesMetrics,
                 snapshotMetrics
             );
         });

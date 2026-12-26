@@ -34,7 +34,6 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.mocksocket.MockHttpServer;
-import org.elasticsearch.repositories.RepositoriesMetrics;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -171,7 +170,7 @@ public class AzureBlobContainerAccessTierTests extends ESTestCase {
                 repositoryMetadata,
                 service,
                 BigArrays.NON_RECYCLING_INSTANCE,
-                RepositoriesMetrics.NOOP,
+                AzureRepositoriesMetrics.NOOP,
                 dataAccessTier,
                 metadataAccessTier
             )

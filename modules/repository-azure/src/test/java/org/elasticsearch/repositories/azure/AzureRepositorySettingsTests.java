@@ -28,7 +28,6 @@ import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.repositories.InvalidRepository;
-import org.elasticsearch.repositories.RepositoriesMetrics;
 import org.elasticsearch.repositories.RepositoriesService;
 import org.elasticsearch.repositories.RepositoryException;
 import org.elasticsearch.repositories.SnapshotMetrics;
@@ -107,7 +106,7 @@ public class AzureRepositorySettingsTests extends ESTestCase {
             BlobStoreTestUtil.mockClusterService(),
             MockBigArrays.NON_RECYCLING_INSTANCE,
             new RecoverySettings(internalSettings, new ClusterSettings(internalSettings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)),
-            RepositoriesMetrics.NOOP,
+            AzureRepositoriesMetrics.NOOP,
             SnapshotMetrics.NOOP
         );
     }
@@ -145,7 +144,7 @@ public class AzureRepositorySettingsTests extends ESTestCase {
             BlobStoreTestUtil.mockClusterService(),
             MockBigArrays.NON_RECYCLING_INSTANCE,
             new RecoverySettings(settings, new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)),
-            RepositoriesMetrics.NOOP,
+            AzureRepositoriesMetrics.NOOP,
             SnapshotMetrics.NOOP
         );
         assertThat(azureRepository.getProjectId(), equalTo(projectId));

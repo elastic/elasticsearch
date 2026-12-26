@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171670
+summary: Start advancing probes at the drain window
+type: bug

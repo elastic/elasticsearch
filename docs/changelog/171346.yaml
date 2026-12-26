@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171346
+summary: Push a sort prefix to Lucene for unsortable fields
+type: enhancement

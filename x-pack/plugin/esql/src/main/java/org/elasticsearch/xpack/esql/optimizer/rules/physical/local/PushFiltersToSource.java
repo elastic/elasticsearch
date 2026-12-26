@@ -156,6 +156,7 @@ public class PushFiltersToSource extends PhysicalOptimizerRules.ParameterizedOpt
                     queryExec.output(),
                     queryExec.limit(),
                     queryExec.sorts(),
+                    queryExec.keepSortTies(),
                     queryExec.estimatedRowSize(),
                     List.of(new EsQueryExec.QueryBuilderAndTags(query, List.of()))
                 )

@@ -53,6 +53,14 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
     private final List<Sort> sorts;
 
     /**
+     * Whether the source also returns the documents that tie with the last of its top N on all of {@link #sorts}, which
+     * makes it return more than {@link #limit} rows. It is set when the sorts are only a prefix of the sort keys of a
+     * {@link TopNExec} that stays in the plan: the documents that tie on the prefix are ordered by its other keys, so any
+     * of them can be part of its top N.
+     */
+    private final boolean keepSortTies;
+
+    /**
      * Estimate of the number of bytes that'll be loaded per position before
      * the stream of pages is consumed.
      */
@@ -146,12 +154,27 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
         Integer estimatedRowSize,
         List<QueryBuilderAndTags> queryBuilderAndTags
     ) {
+        this(source, indexPattern, indexMode, attrs, limit, sorts, false, estimatedRowSize, queryBuilderAndTags);
+    }
+
+    public EsQueryExec(
+        Source source,
+        String indexPattern,
+        IndexMode indexMode,
+        List<Attribute> attrs,
+        Expression limit,
+        List<Sort> sorts,
+        boolean keepSortTies,
+        Integer estimatedRowSize,
+        List<QueryBuilderAndTags> queryBuilderAndTags
+    ) {
         super(source);
         this.indexPattern = indexPattern;
         this.indexMode = indexMode;
         this.attrs = attrs;
         this.limit = limit;
         this.sorts = sorts;
+        this.keepSortTies = keepSortTies;
         this.estimatedRowSize = estimatedRowSize;
         // cannot keep the ctor with QueryBuilder as it has the same number of arguments as this ctor, EsqlNodeSubclassTests will fail
         this.queryBuilderAndTags = queryBuilderAndTags;
@@ -184,7 +207,18 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
 
     @Override
     protected NodeInfo<EsQueryExec> info() {
-        return NodeInfo.create(this, EsQueryExec::new, indexPattern, indexMode, attrs, limit, sorts, estimatedRowSize, queryBuilderAndTags);
+        return NodeInfo.create(
+            this,
+            EsQueryExec::new,
+            indexPattern,
+            indexMode,
+            attrs,
+            limit,
+            sorts,
+            keepSortTies,
+            estimatedRowSize,
+            queryBuilderAndTags
+        );
     }
 
     public String indexPattern() {
@@ -217,6 +251,10 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
         return sorts;
     }
 
+    public boolean keepSortTies() {
+        return keepSortTies;
+    }
+
     public List<Attribute> attrs() {
         return attrs;
     }
@@ -243,14 +281,16 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
         }
         return Objects.equals(this.estimatedRowSize, size)
             ? this
-            : passIdentityTo(new EsQueryExec(source(), indexPattern, indexMode, attrs, limit, sorts, size, queryBuilderAndTags));
+            : passIdentityTo(
+                new EsQueryExec(source(), indexPattern, indexMode, attrs, limit, sorts, keepSortTies, size, queryBuilderAndTags)
+            );
     }
 
     public EsQueryExec withLimit(Expression limit) {
         return Objects.equals(this.limit, limit)
             ? this
             : passIdentityTo(
-                new EsQueryExec(source(), indexPattern, indexMode, attrs, limit, sorts, estimatedRowSize, queryBuilderAndTags)
+                new EsQueryExec(source(), indexPattern, indexMode, attrs, limit, sorts, keepSortTies, estimatedRowSize, queryBuilderAndTags)
             );
     }
 
@@ -258,15 +298,30 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
         return indexMode.isTsdb() == false;
     }
 
+    /**
+     * Sorts by all the sort keys of a top N, so the source returns exactly its top N.
+     */
     public EsQueryExec withSorts(List<Sort> sorts) {
+        return withSorts(sorts, false);
+    }
+
+    /**
+     * Sorts by the first sort keys of a top N that stays in the plan to order the rows by all of its keys. The source
+     * returns its top N on these keys and the documents that tie with the last of them, see {@link #keepSortTies()}.
+     */
+    public EsQueryExec withSortPrefix(List<Sort> sorts) {
+        return withSorts(sorts, true);
+    }
+
+    private EsQueryExec withSorts(List<Sort> sorts, boolean keepSortTies) {
         if (indexMode.isTsdb()) {
             assert false : "time-series index mode doesn't support sorts";
             throw new UnsupportedOperationException("time-series index mode doesn't support sorts");
         }
-        return Objects.equals(this.sorts, sorts)
+        return Objects.equals(this.sorts, sorts) && this.keepSortTies == keepSortTies
             ? this
             : passIdentityTo(
-                new EsQueryExec(source(), indexPattern, indexMode, attrs, limit, sorts, estimatedRowSize, queryBuilderAndTags)
+                new EsQueryExec(source(), indexPattern, indexMode, attrs, limit, sorts, keepSortTies, estimatedRowSize, queryBuilderAndTags)
             );
     }
 
@@ -287,6 +342,7 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
                     attrs,
                     limit,
                     sorts,
+                    keepSortTies,
                     estimatedRowSize,
                     List.of(new QueryBuilderAndTags(query, List.of()))
                 )
@@ -331,7 +387,7 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
 
     @Override
     public int hashCode() {
-        return Objects.hash(indexPattern, indexMode, attrs, limit, sorts, queryBuilderAndTags);
+        return Objects.hash(indexPattern, indexMode, attrs, limit, sorts, keepSortTies, queryBuilderAndTags);
     }
 
     @Override
@@ -350,6 +406,7 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
             && Objects.equals(attrs, other.attrs)
             && Objects.equals(limit, other.limit)
             && Objects.equals(sorts, other.sorts)
+            && keepSortTies == other.keepSortTies
             && Objects.equals(estimatedRowSize, other.estimatedRowSize)
             && Objects.equals(queryBuilderAndTags, other.queryBuilderAndTags);
     }
@@ -364,6 +421,7 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
         // under an anonymizing mapper, with no identity branch.
         sb.append("sort[")
             .append(mapper.opaque(sorts != null ? sorts.toString() : ""))
+            .append(keepSortTies ? "] keepSortTies[true" : "")
             .append("] estimatedRowSize[")
             .append(estimatedRowSize)
             .append("] queryBuilderAndTags [")

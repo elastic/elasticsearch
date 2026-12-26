@@ -1866,6 +1866,43 @@ TXL      | Berlin-Tegel Int'l      | POINT (13.2903090925074 52.5544287044101) |
 BRE      | Bremen                  | POINT (8.7858617703132 53.052287104156)   | 380.5
 ;
 
+airportsSortDistanceFromCopenhagenTrainStationAndNonPushableKey
+required_capability: st_distance
+required_capability: fix_partial_prefix_compound_topn_pushdown
+
+FROM airports
+| EVAL distance = ST_DISTANCE(location, TO_GEOPOINT("POINT(12.565 55.673)")), name_length = LENGTH(name)
+| SORT distance ASC, name_length ASC
+| LIMIT 5
+| KEEP abbrev, name, country, city
+;
+
+abbrev:k | name:text               | country:k | city:k
+CPH      | Copenhagen              | Denmark   | Copenhagen
+GOT      | Gothenburg              | Sweden    | Gothenburg
+HAM      | Hamburg                 | Germany   | Norderstedt
+TXL      | Berlin-Tegel Int'l      | Germany   | Hohen Neuendorf
+BRE      | Bremen                  | Germany   | Bremen
+;
+
+airportsSortCityDistanceTiesBrokenByNonPushableKey
+required_capability: st_distance
+required_capability: fix_partial_prefix_compound_topn_pushdown
+
+// Three airports share the city location of Chicago, so they tie on the distance, the only sort key that is pushed to
+// Lucene. The 'scale' key is not pushable and orders the ties, so they must not be cut at the limit before it is applied.
+FROM airports
+| EVAL distance = ST_DISTANCE(city_location, TO_GEOPOINT("POINT(-87.6866 41.8375)")), scale = 10 - scalerank
+| SORT distance ASC, scale DESC
+| LIMIT 2
+| KEEP abbrev, name, scalerank, distance
+;
+
+abbrev:k | name:text            | scalerank:i | distance:d
+ORD      | Chicago O'Hare Int'l | 2           | 0.0
+GYY      | Gary/Chicago Int'l   | 7           | 0.0
+;
+
 airportsSortDistanceFromAirportToCity
 required_capability: st_distance
 

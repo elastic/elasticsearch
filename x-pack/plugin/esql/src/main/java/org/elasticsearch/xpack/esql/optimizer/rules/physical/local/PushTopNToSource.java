@@ -38,7 +38,7 @@ import java.util.List;
 import java.util.function.BiFunction;
 
 /**
- * We handle two main scenarios here:
+ * We handle four main scenarios here:
  * <ol>
  *     <li>
  *         Queries like `FROM index | SORT field` will be pushed to the source if the field is an indexed field.
@@ -59,6 +59,16 @@ import java.util.function.BiFunction;
  *         </ul>
  *     </li>
  *     <li>
+ *         Queries like `FROM index | EVAL ref = ... | SORT field, ref` where only the first sort keys can be pushed, as above,
+ *         push those keys and the limit to the source and keep the TopN, which sorts by all the keys. The source also returns
+ *         the documents that tie with the last of its top N on the pushed keys (see {@link EsQueryExec#keepSortTies()}),
+ *         because the TopN orders the documents that tie on the pushed keys by its other keys, so any of them can be part of
+ *         the result.
+ *     </li>
+ *     <li>
+ *         Queries like `FROM index | SORT field, other` where `other` is a field that Lucene can not sort on, such as a text
+ *         field with no keyword subfield, are handled the same way: the first keys and the limit are pushed, the source
+ *         keeps the ties and the TopN stays.
  *     </li>
  * </ol>
  */
@@ -133,6 +143,26 @@ public class PushTopNToSource extends PhysicalOptimizerRules.ParameterizedOptimi
         }
     }
 
+    /**
+     * Only the first sort keys are pushed, so the source returns its top N on them plus the documents that tie with the
+     * last of them, and the TopN stays to sort by all the keys.
+     */
+    record PushablePrefixExec(EvalExec evalExec, EsQueryExec queryExec, List<EsQueryExec.Sort> pushableSorts) implements Pushable {
+        public PhysicalPlan rewrite(TopNExec topNExec) {
+            return topNExec.replaceChild(evalExec.replaceChild(queryExec.withSortPrefix(pushableSorts).withLimit(topNExec.limit())));
+        }
+    }
+
+    /**
+     * As {@link PushablePrefixExec}, for a TopN directly over the source: one of its sort keys is a field that Lucene
+     * can not sort on.
+     */
+    record PushableSourcePrefixExec(EsQueryExec queryExec, List<EsQueryExec.Sort> pushableSorts) implements Pushable {
+        public PhysicalPlan rewrite(TopNExec topNExec) {
+            return topNExec.replaceChild(queryExec.withSortPrefix(pushableSorts).withLimit(topNExec.limit()));
+        }
+    }
+
     private static Pushable evaluatePushable(
         PlannerSettings plannerSettings,
         FoldContext ctx,
@@ -148,6 +178,27 @@ public class PushTopNToSource extends PhysicalOptimizerRules.ParameterizedOptimi
             && tooManyKeywordSortFields(topNExec.order(), maxKeywordSortFields) == false) {
             // With the simplest case of `FROM index | SORT ...` we only allow pushing down if the sort is on a field
             return new PushableQueryExec(queryExec);
+        }
+        if (child instanceof EsQueryExec queryExec && queryExec.canPushSorts() && canPushLimit(topNExec, plannerSettings)) {
+            // `FROM index | SORT field, other` where only the first sort keys are fields that Lucene can sort on. The source
+            // sorts on those and keeps the ties, and the TopN stays to sort by all the keys, as with an EVAL below.
+            List<EsQueryExec.Sort> pushableSorts = new ArrayList<>();
+            for (Order order : topNExec.order()) {
+                if (lucenePushdownPredicates.isPushableFieldAttribute(order.child()) == false) {
+                    break;
+                }
+                pushableSorts.add(
+                    new EsQueryExec.FieldSort(((FieldAttribute) order.child()).exactAttribute(), order.direction(), order.nullsPosition())
+                );
+            }
+            // If every key is a pushable field then the sort was not pushed as a whole for some other reason, and that
+            // reason holds for its first keys too.
+            if (pushableSorts.size() < topNExec.order().size()
+                && tooManyKeywordFieldSorts(pushableSorts, maxKeywordSortFields) == false
+                && canPushSortPrefix(queryExec, pushableSorts)) {
+                return new PushableSourcePrefixExec(queryExec, pushableSorts);
+            }
+            return NO_OP;
         }
         if (child instanceof EvalExec evalExec
             && evalExec.child() instanceof EsQueryExec queryExec
@@ -209,19 +260,44 @@ public class PushTopNToSource extends PhysicalOptimizerRules.ParameterizedOptimi
                     break;
                 }
             }
-            // Only push down when every sort key is pushable. Pushing a strict prefix of the sort keys together with the
-            // limit (see PushableCompoundExec#rewrite) lets Lucene truncate to `limit` documents ordered by that prefix
-            // alone; any remaining, non-pushed sort keys are then applied only to the survivors. When the pushed prefix has
-            // ties that straddle the limit boundary, documents the full sort would have ranked into the top-N are dropped at
-            // the source and can never be recovered, so the query returns wrong results (e.g. a non-pushable trailing key
-            // such as `SORT score, ABS(x) | LIMIT n`). Requiring full coverage mirrors the all-or-nothing PushableQueryExec
-            // path (see canPushDownOrders) and keeps the compute-layer TopN authoritative whenever a non-pushable key is
-            // present.
-            if (pushableSorts.size() == orders.size() && tooManyKeywordFieldSorts(pushableSorts, maxKeywordSortFields) == false) {
+            if (tooManyKeywordFieldSorts(pushableSorts, maxKeywordSortFields)) {
+                return NO_OP;
+            }
+            if (pushableSorts.size() == orders.size()) {
                 return new PushableCompoundExec(evalExec, queryExec, pushableSorts);
+            }
+            // Only the first sort keys are pushable. Lucene's own top N on them would cut the documents that tie with its last
+            // one at the limit, though the remaining keys could rank any of them into the top N (e.g. a non-pushable trailing
+            // key such as `SORT score, ABS(x) | LIMIT n`). So the source has to return those ties too, and the TopN stays in
+            // the plan to sort by all the keys.
+            if (canPushSortPrefix(queryExec, pushableSorts)) {
+                return new PushablePrefixExec(evalExec, queryExec, pushableSorts);
             }
         }
         return NO_OP;
+    }
+
+    /**
+     * Whether the first sort keys of a TopN can be pushed to the source on their own, with the rest left to the TopN.
+     */
+    private static boolean canPushSortPrefix(EsQueryExec queryExec, List<EsQueryExec.Sort> pushableSorts) {
+        if (pushableSorts.isEmpty()) {
+            return false;
+        }
+        // The TopN stays in the plan, so this rule sees it again with the sorts it has already pushed
+        if (queryExec.sorts() != null && queryExec.sorts().isEmpty() == false) {
+            return false;
+        }
+        // The source keeps the score of a document as one more sort key next to its doc id, and no two documents tie on those
+        if (queryExec.hasScoring()) {
+            return false;
+        }
+        for (EsQueryExec.Sort sort : pushableSorts) {
+            if (sort instanceof EsQueryExec.ScoreSort) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean canPushDownOrders(List<Order> orders, LucenePushdownPredicates lucenePushdownPredicates) {

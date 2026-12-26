@@ -15,7 +15,9 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.escf.EscfArrayColumns;
 import org.elasticsearch.escf.EscfBatch;
+import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
@@ -23,12 +25,14 @@ import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.index.IndexVersionUtils;
+import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -36,6 +40,7 @@ import java.util.Set;
 import java.util.stream.IntStream;
 
 import static org.elasticsearch.cluster.metadata.IndexMetadata.SETTING_INDEX_VERSION_CREATED;
+import static org.elasticsearch.sourcebatch.SliceTestUtils.slice;
 import static org.hamcrest.Matchers.equalTo;
 
 public class ColumnarTsidCalculatorTests extends ESTestCase {
@@ -132,6 +137,42 @@ public class ColumnarTsidCalculatorTests extends ESTestCase {
             toJson(Map.of("dim.active", false, "dim.archived", true))
         );
         assertColumnarMatchesSourceParser(sources, strategy);
+    }
+
+    public void testBooleanArrayDimensions() throws IOException {
+        var strategy = forIndexDimensions("dim.*");
+        List<BytesReference> sources = List.of(
+            toJson(Map.of("dim.host", "a", "dim.flags", List.of(true, false, true))),
+            toJson(Map.of("dim.host", "b")),
+            toJson(Map.of("dim.host", "c", "dim.flags", List.of())),
+            toJson(Map.of("dim.host", "d", "dim.flags", List.of(false, false)))
+        );
+        try (
+            EscfEncoder encoder = new EscfEncoder(
+                BytesRefRecycler.NON_RECYCLING_INSTANCE,
+                true,
+                Set.of(),
+                new EscfArrayColumns(false, true)
+            )
+        ) {
+            for (BytesReference source : sources) {
+                encoder.addDocument(source, XContentType.JSON, 0);
+            }
+            try (EscfBatch batch = encoder.buildPartition(0)) {
+                assertTrue(
+                    IntStream.range(0, batch.schema().leafCount()).anyMatch(c -> batch.column(c).leafValueKind() == EscfColumnKind.BOOL)
+                );
+                BytesRef[] actual = ColumnarTsidCalculator.computeTsids(batch, strategy::matchesField, strategy.tsidLayout);
+                for (int i = 0; i < sources.size(); i++) {
+                    assertEquals(strategy.buildTsid(XContentType.JSON, sources.get(i)), actual[i]);
+                }
+                // The slice starts with a missing field and an empty array before the next run of bits.
+                try (EscfBatch slice = (EscfBatch) slice(batch, 1, batch.docCount())) {
+                    BytesRef[] sliced = ColumnarTsidCalculator.computeTsids(slice, strategy::matchesField, strategy.tsidLayout);
+                    assertArrayEquals(Arrays.copyOfRange(actual, 1, actual.length), sliced);
+                }
+            }
+        }
     }
 
     public void testExplicitNullsAreSkipped() throws IOException {

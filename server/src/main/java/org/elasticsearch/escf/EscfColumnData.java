@@ -31,7 +31,7 @@ import org.elasticsearch.sourcebatch.SourceValueType;
  *   <li>{@code data} — the recycler-backed value payload; {@code null} for BOOL (values live in {@code values})
  *       and for ARRAY (the payload lives in {@code child}).</li>
  *   <li>{@code child} — the dense primitive sub-column for ARRAY (itself a native
- *       {@link EscfColumnData} of kind LONG, DOUBLE, FLOAT, or STRING); {@code null} for every other kind.
+ *       {@link EscfColumnData} of kind LONG, DOUBLE, FLOAT, BOOL, or STRING); {@code null} for every other kind.
  *       Kept native rather than pre-serialized so the "native in-memory" invariant above also holds for
  *       ARRAY; it is only flattened to {@code child_kind(1) | child_values} bytes at the wire boundary in
  *       {@link EscfBatch}.</li>

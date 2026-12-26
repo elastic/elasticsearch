@@ -54,6 +54,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.escf.EscfArrayColumns;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexingPressure;
@@ -211,7 +212,7 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
         this.router = BatchRouterSet.create(
             bulkRequest,
             batchIndexingSupported(bulkRequest, batchIndexingEnabled, clusterService),
-            BulkBatchEncoders.supportsFloatArrayColumns(clusterService.state()),
+            EscfArrayColumns.supportedBy(clusterService.state().getMinTransportVersion()),
             recycler
         );
     }

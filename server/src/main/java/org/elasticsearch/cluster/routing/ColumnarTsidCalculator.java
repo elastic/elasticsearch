@@ -189,6 +189,14 @@ public final class ColumnarTsidCalculator {
         MurmurHash3.Hash128 valueHash
     ) {
         switch (valueKind) {
+            case EscfColumnKind.BOOL -> {
+                // Scalar booleans go through scanBoolColumn. Each bit here belongs to an array element.
+                assert col.kind() == EscfColumnKind.ARRAY;
+                EscfColumnCursor cursor = col.cursor();
+                while (cursor.nextPresent()) {
+                    addArrayElements(cursor.arrayValue(), cursor.row(), dc, pathGroup, accumulator, valueHash);
+                }
+            }
             case EscfColumnKind.LONG -> {
                 LongTupleCursor cursor = col.longCursor();
                 int r;

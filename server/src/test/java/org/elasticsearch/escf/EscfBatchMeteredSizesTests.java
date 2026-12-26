@@ -16,7 +16,9 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.plugins.internal.MeteringModel;
 import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.sourcebatch.SourceSchema;
+import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
@@ -166,6 +168,24 @@ public class EscfBatchMeteredSizesTests extends ESTestCase {
             assertKnownSize(json, excludingEx, 3);
         }
         assertKnownSize("{\"ex\":1,\"exact\":\"abc\"}", excludingEx, 3);
+    }
+
+    public void testBooleanArraysCountElementsEvenWhenAllFalse() throws IOException {
+        try (EscfColumnBatchBuilder builder = new EscfColumnBatchBuilder(BytesRefRecycler.NON_RECYCLING_INSTANCE, true)) {
+            EscfColumnBuilder column = builder.column("b");
+            column.addBoolean(false);
+            column.addAbsent();
+            column.addArray(SourceValueType.UNION_ARRAY, new byte[0]);
+            column.addArray(SourceValueType.UNION_ARRAY, new byte[] { SourceValueType.FALSE, SourceValueType.FALSE });
+            builder.commitRows(4);
+            try (EscfBatch batch = builder.build()) {
+                assertArrayEquals(new long[] { 7, 0, 0, 14 }, batch.meteredRowSizes(model(Set.of(), 0, 0, 8, 7)));
+                int[] sizes = new int[4];
+                batch.column(0).addSizesInBytes(sizes);
+                assertArrayEquals(new int[] { 1, 0, 0, 2 }, sizes);
+                assertEquals(2, batch.column(0).sizeInBytes(3));
+            }
+        }
     }
 
     public void testRandomDocuments() throws IOException {

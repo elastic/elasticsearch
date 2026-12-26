@@ -1077,7 +1077,12 @@ class NodeConstruction {
         );
 
         final IndexingPressure indexingLimits = new IndexingPressure(settings);
-        final EscfBulkService escfBulkService = new EscfBulkService(indexingLimits, threadPool.generic(), bigArrays.bytesRefRecycler());
+        final EscfBulkService escfBulkService = new EscfBulkService(
+            indexingLimits,
+            threadPool.generic(),
+            bigArrays.bytesRefRecycler(),
+            () -> clusterService.state().getMinTransportVersion()
+        );
 
         final var linkedProjectConfigService = pluginsService.loadSingletonServiceProvider(
             LinkedProjectConfigService.Provider.class,

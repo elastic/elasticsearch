@@ -30,10 +30,8 @@ import java.util.List;
  * kind is one {@link EscfColumnKind#ARRAY} column, which the batch mappers take, rather than a {@link EscfColumnKind#UNION},
  * whichever order the rows come in. A stored {@code _source} then shows a single value of such a column as an array of one.
  *
- * <p>Only {@link EscfColumnKind#LONG}, {@link EscfColumnKind#DOUBLE}, {@link EscfColumnKind#STRING} and
- * {@link EscfColumnKind#BINARY} values merge, as those are the kinds an {@link EscfColumnKind#ARRAY} column holds. A column
- * that holds an array of another kind, such as an array of booleans, or an array whose elements are of different kinds, such
- * as longs and strings, is a {@link EscfColumnKind#UNION}.
+ * <p>Booleans merge only when all readers support boolean array children. Arrays whose elements are of different kinds,
+ * such as longs and strings, always make a {@link EscfColumnKind#UNION}.
  *
  * <p>Usage: write each column of a run of rows into the builder that {@link #column(String)} returns, then call
  * {@link #commitRows(int)}. Repeat for further runs, then call {@link #build()} once.
@@ -44,6 +42,7 @@ public final class EscfColumnBatchBuilder implements Releasable {
     static final int ROOT = 0;
 
     private final Recycler<BytesRef> recycler;
+    private final boolean booleanArrayColumns;
     private final SourceSchema schema = new SourceSchema();
     /** The builder of each leaf, by leaf index. */
     private final List<EscfColumnBuilder> columns = new ArrayList<>();
@@ -59,6 +58,12 @@ public final class EscfColumnBatchBuilder implements Releasable {
 
     /** Creates a builder using {@code recycler} to back column byte buffers. */
     public EscfColumnBatchBuilder(Recycler<BytesRef> recycler) {
+        this(recycler, false);
+    }
+
+    /** Enable boolean array children only when every node that can read the batch supports them. */
+    public EscfColumnBatchBuilder(Recycler<BytesRef> recycler, boolean booleanArrayColumns) {
+        this.booleanArrayColumns = booleanArrayColumns;
         this.recycler = recycler;
     }
 
@@ -102,7 +107,11 @@ public final class EscfColumnBatchBuilder implements Releasable {
         assert built == false : "column written after the batch was built";
         final int leaf = schema.appendLeaf(name, parent);
         while (columns.size() <= leaf) {
-            EscfColumnBuilder column = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.MERGE_PRESERVE_ABSENTS, recycler);
+            EscfColumnBuilder column = new EscfColumnBuilder(
+                EscfColumnBuilder.CollisionPolicy.MERGE_PRESERVE_ABSENTS,
+                recycler,
+                booleanArrayColumns
+            );
             column.addAbsents(docCount);
             columns.add(column);
         }

@@ -412,11 +412,43 @@ public class EscfBatchScattererTests extends ESTestCase {
         }
     }
 
-    /**
-     * Boolean arrays ([true, false]) are stored as inline UNION_ARRAY payloads on a UNION column —
-     * there is no EscfArrayColumn with a BOOL child. The raw-bytes scatter copies the payload
-     * verbatim and values must round-trip.
-     */
+    public void testBooleanArraySliceRoundTripsAndScatters() throws IOException {
+        List<BytesReference> docs = List.of(
+            // Start the slice at bit 63 so its first array spans two words of the unsliced child.
+            json("{\"v\":[" + "true,".repeat(62) + "true]}"),
+            json("{\"v\":[false,true,false]}"),
+            json("{\"v\":[]}"),
+            json("{}"),
+            json("{\"v\":[false,false]}"),
+            json("{}"),
+            json("{\"v\":[true,false]}"),
+            json("{\"v\":[true]}")
+        );
+        try (
+            EscfBatch source = encode(docs);
+            EscfBatch slice = (EscfBatch) slice(source, 1, 7);
+            EscfBatch parsed = EscfBatch.parse(slice.data(), () -> {})
+        ) {
+            assertEquals(EscfColumnKind.BOOL, column(parsed, "v").leafValueKind());
+            for (int row = 0; row < parsed.docCount(); row++) {
+                assertEquals(reconstruct(source, row + 1), reconstruct(parsed, row));
+            }
+            for (EscfBatch batch : List.of(slice, parsed)) {
+                int[] selectors = { 0, 1, 1, 2, 0, 0 };
+                EscfBatch[] parts = scatter(batch, selectors, 3);
+                try {
+                    assertRoundTripRows(batch, selectors, parts);
+                    for (EscfBatch part : parts) {
+                        assertEquals(EscfColumnKind.BOOL, column(part, "v").leafValueKind());
+                    }
+                } finally {
+                    closeAll(parts);
+                }
+            }
+        }
+    }
+
+    /** A different scalar kind in the same column forces the boolean arrays back to inline values. */
     public void testUnionBoolArray() throws IOException {
         List<BytesReference> docs = List.of(
             json("{\"v\":[true,false,true]}"),
@@ -849,7 +881,7 @@ public class EscfBatchScattererTests extends ESTestCase {
     /** As {@link #encode(List)}, keeping the elements of the arrays at {@code floatElementPaths} in 4-byte FLOAT children. */
     private static EscfBatch encode(List<BytesReference> sources, Set<String> floatElementPaths) throws IOException {
         Recycler<BytesRef> recycler = new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY));
-        try (EscfEncoder encoder = new EscfEncoder(recycler, true, floatElementPaths, true)) {
+        try (EscfEncoder encoder = new EscfEncoder(recycler, true, floatElementPaths, new EscfArrayColumns(true, true))) {
             for (BytesReference source : sources) {
                 encoder.addDocument(source, XContentType.JSON, 0);
             }

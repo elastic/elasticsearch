@@ -27,6 +27,8 @@ import org.elasticsearch.action.admin.indices.rollover.RolloverAction;
 import org.elasticsearch.action.admin.indices.rollover.RolloverRequest;
 import org.elasticsearch.action.admin.indices.shrink.ResizeRequest;
 import org.elasticsearch.action.admin.indices.shrink.TransportResizeAction;
+import org.elasticsearch.action.admin.indices.template.delete.TransportDeleteComposableIndexTemplateAction;
+import org.elasticsearch.action.admin.indices.template.put.TransportPutComposableIndexTemplateAction;
 import org.elasticsearch.action.bulk.BulkItemRequest;
 import org.elasticsearch.action.bulk.BulkShardRequest;
 import org.elasticsearch.action.bulk.TransportShardBulkAction;
@@ -45,12 +47,14 @@ import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.UnsupportedSelectorException;
 import org.elasticsearch.action.support.replication.TransportReplicationAction.ConcreteShardRequest;
 import org.elasticsearch.action.update.TransportUpdateAction;
+import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.DataStreamAction;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.common.settings.Settings;
@@ -61,6 +65,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.indices.InvalidIndexNameException;
+import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.license.XPackLicenseState;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
 import org.elasticsearch.search.crossproject.InvalidProjectRoutingException;
@@ -125,9 +130,11 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.stream.Stream;
 
 import static org.elasticsearch.action.ResolvedIndexExpression.LocalIndexResolutionResult.CONCRETE_RESOURCE_UNAUTHORIZED;
 import static org.elasticsearch.action.support.ContextPreservingActionListener.wrapPreservingContext;
@@ -168,6 +175,7 @@ public class AuthorizationService {
     private final XPackLicenseState licenseState;
     private final OperatorPrivilegesService operatorPrivilegesService;
     private final RestrictedIndices restrictedIndices;
+    private final SystemIndices systemIndices;
     private final AuthorizationDenialMessages authorizationDenialMessages;
     private final ProjectResolver projectResolver;
 
@@ -193,6 +201,7 @@ public class AuthorizationService {
         IndexNameExpressionResolver resolver,
         OperatorPrivilegesService operatorPrivilegesService,
         RestrictedIndices restrictedIndices,
+        SystemIndices systemIndices,
         AuthorizationDenialMessages authorizationDenialMessages,
         LinkedProjectConfigService linkedProjectConfigService,
         ProjectResolver projectResolver,
@@ -204,6 +213,7 @@ public class AuthorizationService {
         this.clusterService = clusterService;
         this.auditTrailService = auditTrailService;
         this.restrictedIndices = restrictedIndices;
+        this.systemIndices = systemIndices;
         this.projectRoutingResolver = projectRoutingResolver;
         this.indicesAndAliasesResolver = new IndicesAndAliasesResolver(
             settings,
@@ -511,7 +521,7 @@ public class AuthorizationService {
             final ActionListener<AuthorizationResult> clusterAuthzListener = wrapPreservingContext(
                 new AuthorizationResultListener<>(result -> {
                     securityContext.putIndicesAccessControl(allowAll());
-                    listener.onResponse(null);
+                    authorizeUnmanagedSystemDataStreamTemplates(requestInfo, requestId, authzInfo, authzEngine, listener);
                 }, listener::onFailure, requestInfo, requestId, authzInfo),
                 threadContext
             );
@@ -1046,6 +1056,70 @@ public class AuthorizationService {
                 wrapPreservingContext(
                     new AuthorizationResultListener<>(
                         authorizationResult -> runRequestInterceptors(requestInfo, authzInfo, authorizationEngine, listener),
+                        listener::onFailure,
+                        dsRequestInfo,
+                        requestId,
+                        authzInfo
+                    ),
+                    threadContext
+                )
+            );
+    }
+
+    /**
+     * Putting or deleting the template of an unmanaged system data stream also requires the privilege for the action on that data stream.
+     */
+    private void authorizeUnmanagedSystemDataStreamTemplates(
+        final RequestInfo requestInfo,
+        final String requestId,
+        final AuthorizationInfo authzInfo,
+        final AuthorizationEngine authzEngine,
+        final ActionListener<Void> listener
+    ) {
+        final TransportRequest request = requestInfo.getRequest();
+        if (request instanceof TransportPutComposableIndexTemplateAction.Request == false
+            && request instanceof TransportDeleteComposableIndexTemplateAction.Request == false) {
+            listener.onResponse(null);
+            return;
+        }
+        final ProjectMetadata projectMetadata = projectResolver.getProjectMetadata(clusterService.state());
+        final Stream<ComposableIndexTemplate> templates;
+        if (request instanceof TransportPutComposableIndexTemplateAction.Request putRequest) {
+            // replacing a template also removes the existing one
+            templates = Stream.of(putRequest.indexTemplate(), projectMetadata.templatesV2().get(putRequest.name()));
+        } else {
+            final String[] names = ((TransportDeleteComposableIndexTemplateAction.Request) request).names();
+            templates = projectMetadata.templatesV2()
+                .entrySet()
+                .stream()
+                .filter(entry -> Regex.simpleMatch(names, entry.getKey()))
+                .map(Map.Entry::getValue);
+        }
+        final List<String> dataStreamNames = templates.filter(Objects::nonNull)
+            .map(systemIndices::findUnmanagedDataStreamForTemplate)
+            .filter(Objects::nonNull)
+            .distinct()
+            .toList();
+        if (dataStreamNames.isEmpty()) {
+            listener.onResponse(null);
+            return;
+        }
+        final RequestInfo dsRequestInfo = new RequestInfo(
+            requestInfo.getAuthentication(),
+            new SystemDataStreamTemplateAuthorizationRequest(dataStreamNames.toArray(String[]::new)),
+            requestInfo.getAction(),
+            null // passing null for originatingContext so this runs as an independent authorization check
+        );
+        authzEngine.authorizeIndexAction(
+            dsRequestInfo,
+            authzInfo,
+            () -> SubscribableListener.newSucceeded(new ResolvedIndices(dataStreamNames, Collections.emptyList())),
+            projectMetadata
+        )
+            .addListener(
+                wrapPreservingContext(
+                    new AuthorizationResultListener<>(
+                        authorizationResult -> listener.onResponse(null),
                         listener::onFailure,
                         dsRequestInfo,
                         requestId,
@@ -1630,6 +1704,16 @@ public class AuthorizationService {
 
         ResizeAuthorizationRequest(String[] names) {
             super(names);
+        }
+    }
+
+    /**
+     * Identifies an additional authorization pass for the template of an unmanaged system data stream in the audit trail.
+     */
+    private static final class SystemDataStreamTemplateAuthorizationRequest extends SecondaryAuthorizationRequest {
+
+        SystemDataStreamTemplateAuthorizationRequest(String[] dataStreamNames) {
+            super(dataStreamNames);
         }
     }
 

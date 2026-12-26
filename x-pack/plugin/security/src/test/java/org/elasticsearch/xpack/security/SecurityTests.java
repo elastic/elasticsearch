@@ -945,6 +945,8 @@ public class SecurityTests extends ESTestCase {
         final String uncoveredDisabledDataLifecycle = ".uncovered-disabled-data-lifecycle";
         final String uncoveredDisabledFailuresLifecycle = ".uncovered-disabled-failures-lifecycle";
         final String uncoveredNoLifecycle = ".uncovered-no-lifecycle";
+        // Its lifecycle comes from a template that is only known at runtime
+        final String uncoveredUnmanaged = ".uncovered-unmanaged";
         final SystemIndices systemIndices = new SystemIndices(
             List.of(
                 new SystemIndices.Feature(
@@ -981,7 +983,17 @@ public class SecurityTests extends ESTestCase {
                                 ),
                             Map.of()
                         ),
-                        systemDataStreamDescriptor(uncoveredNoLifecycle, Template.builder(), Map.of())
+                        systemDataStreamDescriptor(uncoveredNoLifecycle, Template.builder(), Map.of()),
+                        new SystemDataStreamDescriptor(
+                            uncoveredUnmanaged,
+                            "unmanaged system data stream for testing",
+                            SystemDataStreamDescriptor.Type.EXTERNAL_UNMANAGED,
+                            null,
+                            Map.of(),
+                            List.of("test"),
+                            "test",
+                            null
+                        )
                     )
                 )
             )
@@ -990,7 +1002,7 @@ public class SecurityTests extends ESTestCase {
 
         assertThat(
             Security.systemDataStreamsNotManageableByDataStreamLifecycle(systemIndices, restrictedIndices),
-            containsInAnyOrder(uncoveredDataLifecycle, uncoveredComponentTemplateLifecycle, uncoveredFailureStoreOnly)
+            containsInAnyOrder(uncoveredDataLifecycle, uncoveredComponentTemplateLifecycle, uncoveredFailureStoreOnly, uncoveredUnmanaged)
         );
     }
 

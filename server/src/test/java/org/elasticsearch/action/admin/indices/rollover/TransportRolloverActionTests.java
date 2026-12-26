@@ -129,6 +129,7 @@ public class TransportRolloverActionTests extends ESTestCase {
     final DataStreamAutoShardingService dataStreamAutoShardingService = new DataStreamAutoShardingService(
         Settings.EMPTY,
         mockClusterService,
+        EmptySystemIndices.INSTANCE,
         System::currentTimeMillis
     );
 

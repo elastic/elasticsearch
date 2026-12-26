@@ -32,6 +32,7 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.shard.IndexingStats;
+import org.elasticsearch.indices.SystemIndices;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -186,6 +187,7 @@ public class DataStreamAutoShardingService {
     );
 
     private final ClusterService clusterService;
+    private final SystemIndices systemIndices;
     private final boolean isAutoShardingEnabled;
     private final LongSupplier nowSupplier;
     private final Consumer<Decision> decisionLogger;
@@ -199,8 +201,13 @@ public class DataStreamAutoShardingService {
     private volatile int minNumberOfShards;
     private volatile int timeSeriesMinNumberOfShards;
 
-    public DataStreamAutoShardingService(Settings settings, ClusterService clusterService, LongSupplier nowSupplier) {
-        this(settings, clusterService, nowSupplier, createPeriodicLoggingDecisionConsumer(nowSupplier));
+    public DataStreamAutoShardingService(
+        Settings settings,
+        ClusterService clusterService,
+        SystemIndices systemIndices,
+        LongSupplier nowSupplier
+    ) {
+        this(settings, clusterService, systemIndices, nowSupplier, createPeriodicLoggingDecisionConsumer(nowSupplier));
     }
 
     private static Consumer<Decision> createPeriodicLoggingDecisionConsumer(LongSupplier nowSupplier) {
@@ -212,10 +219,12 @@ public class DataStreamAutoShardingService {
     DataStreamAutoShardingService(
         Settings settings,
         ClusterService clusterService,
+        SystemIndices systemIndices,
         LongSupplier nowSupplier,
         Consumer<Decision> decisionLogger
     ) {
         this.clusterService = clusterService;
+        this.systemIndices = systemIndices;
         this.isAutoShardingEnabled = settings.getAsBoolean(DATA_STREAMS_AUTO_SHARDING_ENABLED, false);
         this.increaseShardsCooldown = DATA_STREAMS_AUTO_SHARDING_INCREASE_SHARDS_COOLDOWN.get(settings);
         this.decreaseShardsCooldown = DATA_STREAMS_AUTO_SHARDING_DECREASE_SHARDS_COOLDOWN.get(settings);
@@ -568,11 +577,12 @@ public class DataStreamAutoShardingService {
 
     /**
      * Attempt to resolve the index mode the next backing index will have after rollover (from the matching template merged with the
-     * data stream settings) or, if that's not possible, just use the current value from the data stream.
+     * data stream settings) or, if that's not possible, just use the current value from the data stream. As on rollover, an unmanaged
+     * system data stream only matches the template for its name.
      */
     @Nullable
-    private static IndexMode resolveIndexMode(ProjectMetadata project, DataStream dataStream) {
-        String templateName = MetadataIndexTemplateService.findV2Template(project, dataStream.getName(), false);
+    private IndexMode resolveIndexMode(ProjectMetadata project, DataStream dataStream) {
+        String templateName = MetadataIndexTemplateService.findV2Template(project, dataStream.getName(), false, systemIndices);
         if (templateName != null) {
             ComposableIndexTemplate template = project.templatesV2().get(templateName);
             if (template != null) {

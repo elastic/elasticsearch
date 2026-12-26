@@ -25,6 +25,8 @@ import org.elasticsearch.action.support.master.AcknowledgedResponse;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.OriginSettingClient;
 import org.elasticsearch.cluster.metadata.AutoExpandReplicas;
+import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
+import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.metadata.SystemIndexMetadataUpgradeService;
@@ -404,6 +406,49 @@ public class SystemIndices {
      */
     public @Nullable SystemDataStreamDescriptor findMatchingDataStreamDescriptor(String name) {
         return dataStreamDescriptors.get(name);
+    }
+
+    /**
+     * Whether the name is that of a system data stream whose template is installed by its owning product instead of its descriptor.
+     */
+    public boolean isUnmanagedSystemDataStream(String name) {
+        SystemDataStreamDescriptor descriptor = findMatchingDataStreamDescriptor(name);
+        return descriptor != null && descriptor.isAutomaticallyManaged() == false;
+    }
+
+    public enum DataStreamTemplateSource {
+        /** Regular data streams use the matching composable template with the highest priority. */
+        MATCHING_TEMPLATE,
+        /** Unmanaged system data streams use the composable template with the highest priority whose only index pattern is their name. */
+        EXACT_NAME_TEMPLATE,
+        /**
+         * Managed system data streams use the templates of their descriptor and ignore the composable templates. System data streams
+         * whose descriptor is missing have this source too, so callers must handle a {@code null} descriptor.
+         */
+        DESCRIPTOR
+    }
+
+    /**
+     * Where the given data stream takes its template from. As in the template lookups, an unmanaged system data stream is found by its
+     * name, which is also the case before {@link DataStream#isSystem()} is set for it.
+     */
+    public DataStreamTemplateSource getTemplateSource(DataStream dataStream) {
+        if (isUnmanagedSystemDataStream(dataStream.getName())) {
+            return DataStreamTemplateSource.EXACT_NAME_TEMPLATE;
+        }
+        return dataStream.isSystem() ? DataStreamTemplateSource.DESCRIPTOR : DataStreamTemplateSource.MATCHING_TEMPLATE;
+    }
+
+    /**
+     * Unmanaged system data streams only use templates whose only index pattern is the data stream name.
+     * @return the name of the unmanaged system data stream the template is for, or {@code null} if it isn't for one
+     */
+    public @Nullable String findUnmanagedDataStreamForTemplate(ComposableIndexTemplate template) {
+        if (template.indexPatterns().size() != 1) {
+            return null;
+        }
+        String dataStreamName = template.indexPatterns().getFirst();
+        return isUnmanagedSystemDataStream(dataStreamName) ? dataStreamName : null;
     }
 
     /**

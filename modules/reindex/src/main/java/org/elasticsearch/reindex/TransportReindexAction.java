@@ -27,6 +27,7 @@ import org.elasticsearch.index.reindex.BulkByPaginatedSearchResponse;
 import org.elasticsearch.index.reindex.BulkByPaginatedSearchTask;
 import org.elasticsearch.index.reindex.ReindexAction;
 import org.elasticsearch.index.reindex.ReindexRequest;
+import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.script.ScriptService;
@@ -72,7 +73,8 @@ public class TransportReindexAction extends HandledTransportAction<ReindexReques
         ReindexSettings reindexSettings,
         FeatureService featureService,
         TaskResultsService taskResultsService,
-        CircuitBreakerService circuitBreakerService
+        CircuitBreakerService circuitBreakerService,
+        SystemIndices systemIndices
     ) {
         this(
             ReindexAction.NAME,
@@ -93,7 +95,8 @@ public class TransportReindexAction extends HandledTransportAction<ReindexReques
             reindexSettings,
             featureService,
             taskResultsService,
-            circuitBreakerService
+            circuitBreakerService,
+            systemIndices
         );
     }
 
@@ -116,7 +119,8 @@ public class TransportReindexAction extends HandledTransportAction<ReindexReques
         ReindexSettings reindexSettings,
         FeatureService featureService,
         TaskResultsService taskResultsService,
-        CircuitBreakerService circuitBreakerService
+        CircuitBreakerService circuitBreakerService,
+        SystemIndices systemIndices
     ) {
         super(name, transportService, actionFilters, ReindexRequest::new, EsExecutors.DIRECT_EXECUTOR_SERVICE);
         this.client = client;
@@ -125,7 +129,8 @@ public class TransportReindexAction extends HandledTransportAction<ReindexReques
             clusterService,
             indexNameExpressionResolver,
             projectResolver,
-            autoCreateIndex
+            autoCreateIndex,
+            systemIndices
         );
         this.reindexer = new Reindexer(
             clusterService,
@@ -141,7 +146,8 @@ public class TransportReindexAction extends HandledTransportAction<ReindexReques
             relocationNodePicker,
             featureService,
             taskResultsService,
-            circuitBreakerService
+            circuitBreakerService,
+            systemIndices
         );
     }
 

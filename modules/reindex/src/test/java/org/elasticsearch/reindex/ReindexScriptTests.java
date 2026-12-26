@@ -20,6 +20,7 @@ import org.elasticsearch.common.lucene.uid.Versions;
 import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.reindex.BulkByPaginatedSearchResponse;
 import org.elasticsearch.index.reindex.ReindexRequest;
+import org.elasticsearch.indices.EmptySystemIndices;
 import org.elasticsearch.script.ScriptService;
 import org.mockito.Mockito;
 
@@ -417,7 +418,8 @@ public class ReindexScriptTests extends AbstractAsyncBulkByPaginatedSearchAction
             randomPositiveTimeValue(),
             null,
             new ReindexSettings(),
-            NoopCircuitBreaker.INSTANCE
+            NoopCircuitBreaker.INSTANCE,
+            EmptySystemIndices.INSTANCE
         );
     }
 

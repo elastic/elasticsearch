@@ -25,6 +25,7 @@ import org.elasticsearch.index.IndexSettingProviders;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MapperServiceTestCase;
+import org.elasticsearch.indices.EmptySystemIndices;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.snapshots.Snapshot;
 import org.elasticsearch.snapshots.SnapshotId;
@@ -902,7 +903,8 @@ public class MetadataDataStreamsServiceTests extends MapperServiceTestCase {
             mock(ClusterService.class),
             mock(IndicesService.class),
             DataStreamLifecycleSettings.create(ClusterSettings.createBuiltInClusterSettings()),
-            IndexSettingProviders.EMPTY
+            IndexSettingProviders.EMPTY,
+            EmptySystemIndices.INSTANCE
         );
     }
 

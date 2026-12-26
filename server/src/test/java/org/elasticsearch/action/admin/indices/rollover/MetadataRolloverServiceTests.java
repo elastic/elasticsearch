@@ -748,7 +748,8 @@ public class MetadataRolloverServiceTests extends ESTestCase {
                 clusterService,
                 indicesService,
                 DataStreamLifecycleSettings.create(ClusterSettings.createBuiltInClusterSettings()),
-                IndexSettingProviders.EMPTY
+                IndexSettingProviders.EMPTY,
+                EmptySystemIndices.INSTANCE
             );
             for (String settingName : metadataDataStreamsService.getEffectiveSettings(
                 clusterState.metadata().getProject(projectId),

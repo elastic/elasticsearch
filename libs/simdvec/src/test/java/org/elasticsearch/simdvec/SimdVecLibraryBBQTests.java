@@ -210,9 +210,19 @@ public class SimdVecLibraryBBQTests extends SimdVecLibraryTests {
         assumeTrue(notSupportedMsg(), supported());
 
         final int count = randomIntBetween(1, Integer.SIZE);
-        final int mask = randomBulkMask(count);
-        final TestData testData = createTestData(count, size, type, Float.BYTES);
+        assertBulkMaskedWithPitch(createTestData(count, size, type, Float.BYTES), randomBulkMask(count));
 
+        if (type == SimdVecLibrary.BBQType.D2Q2) {
+            // Put the last selected vector at slot 31, both in a full batch and in the single-vector remainder.
+            final TestData block = createTestData(Integer.SIZE, size, type, Float.BYTES);
+            for (int selected = 1; selected <= 5; selected++) {
+                assertBulkMaskedWithPitch(block, BulkMask.select(BulkMask.all(selected - 1), Integer.SIZE - 1));
+            }
+        }
+    }
+
+    private void assertBulkMaskedWithPitch(TestData testData, int mask) {
+        final int count = testData.unpackedIndexVectors.length;
         float[] expectedScores = unselectedScores(count);
         ScalarOperations.bulkMasked(function, testData.unpackedQueryVector, testData.unpackedIndexVectors, mask, expectedScores);
 

@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.cluster.metadata.View;
+import org.elasticsearch.common.logging.activity.QueryMetrics;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.util.Maps;
@@ -19,6 +20,7 @@ import org.elasticsearch.indices.SystemIndexDescriptor;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.plugins.SystemIndexPlugin;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.TestTelemetryPlugin;
 import org.elasticsearch.xpack.esql.telemetry.PlanTelemetryManager;
@@ -27,6 +29,7 @@ import org.elasticsearch.xpack.esql.view.PutViewAction;
 import org.junit.Before;
 
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
@@ -167,6 +170,22 @@ public class QueryDurationMetricIT extends AbstractEsqlIntegTestCase {
         assertRecorded("FROM", null, "success");
     }
 
+    public void testCostByKibanaContext() {
+        var request = syncEsqlQueryRequest("FROM logs | LIMIT 1");
+        client().filterWithHeader(Map.of(Task.X_OPAQUE_ID_HTTP_HEADER, "r1;kibana:application:discover:"))
+            .execute(EsqlQueryAction.INSTANCE, request)
+            .actionGet()
+            .close();
+
+        List<Measurement> load = measurements(p -> p.getLongCounterMeasurement(QueryMetrics.QUERY_LOAD_TIME));
+        assertThat(load, hasSize(1));
+        assertThat(
+            load.getFirst().attributes(),
+            equalTo(Map.of(QueryMetrics.LANGUAGE_ATTRIBUTE, "esql", QueryMetrics.KIBANA_CONTEXT_ATTRIBUTE, "discover"))
+        );
+        telemetryPlugins().forEach(TestTelemetryPlugin::resetMeter);
+    }
+
     public void testStreaming() throws Exception {
         var filter = new RangeQueryBuilder("@timestamp").gte("now-2d").lte("now");
         var subscriber = new StreamQueryTestUtils.CountingStreamSubscriber();
@@ -186,6 +205,17 @@ public class QueryDurationMetricIT extends AbstractEsqlIntegTestCase {
         List<Measurement> counts = measurements(p -> p.getLongCounterMeasurement(PlanTelemetryManager.QUERY_TOTAL));
         assertThat(counts, hasSize(1));
         assertThat(counts.getFirst().attributes(), equalTo(Maps.copyMapWithAddedEntry(attributes, OUTCOME, outcome)));
+
+        // The same query is also counted with the queries of every language.
+        List<Measurement> all = measurements(p -> p.getLongCounterMeasurement(QueryMetrics.QUERY_TOTAL));
+        assertThat(all, hasSize(1));
+        Map<String, Object> allAttributes = new HashMap<>(
+            Map.of(QueryMetrics.LANGUAGE_ATTRIBUTE, "esql", QueryMetrics.OUTCOME_ATTRIBUTE, outcome)
+        );
+        if (timeRangeFilterFrom != null) {
+            allAttributes.put(QueryMetrics.TIME_RANGE_ATTRIBUTE, timeRangeFilterFrom);
+        }
+        assertThat(all.getFirst().attributes(), equalTo(allAttributes));
 
         List<Measurement> durations = measurements(p -> p.getLongHistogramMeasurement(PlanTelemetryManager.QUERY_DURATION_HISTOGRAM));
         if (outcome.equals("success")) {

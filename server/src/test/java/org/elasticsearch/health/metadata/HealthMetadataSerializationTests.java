@@ -55,7 +55,15 @@ public class HealthMetadataSerializationTests extends SimpleDiffableWireSerializ
 
     @Override
     protected ClusterState.Custom mutateInstance(ClusterState.Custom instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        HealthMetadata metadata = (HealthMetadata) instance;
+        return switch (between(0, 1)) {
+            case 0 -> new HealthMetadata(
+                randomValueOtherThan(metadata.getDiskMetadata(), () -> mutate(metadata.getDiskMetadata())),
+                metadata.getShardLimitsMetadata()
+            );
+            case 1 -> new HealthMetadata(metadata.getDiskMetadata(), mutate(metadata.getShardLimitsMetadata()));
+            default -> throw new AssertionError("Illegal randomisation branch");
+        };
     }
 
     private static HealthMetadata randomHealthMetadata() {

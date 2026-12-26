@@ -20,6 +20,7 @@ import org.elasticsearch.xcontent.json.JsonXContent;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -62,7 +63,32 @@ public class DataStreamAliasTests extends AbstractXContentSerializingTestCase<Da
 
     @Override
     protected DataStreamAlias mutateInstance(DataStreamAlias instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        String name = instance.getName();
+        List<String> dataStreams = instance.getDataStreams();
+        String writeDataStream = instance.getWriteDataStream();
+        Map<String, Map<String, Object>> filters = new HashMap<>();
+        for (var entry : instance.dataStreamToFilterMap.entrySet()) {
+            filters.put(entry.getKey(), XContentHelper.convertToMap(entry.getValue().uncompressed(), true).v2());
+        }
+        switch (between(0, 3)) {
+            case 0 -> name = randomValueOtherThan(name, () -> randomAlphaOfLength(5));
+            case 1 -> {
+                List<String> mutated = new ArrayList<>(dataStreams);
+                mutated.add(randomValueOtherThanMany(mutated::contains, () -> randomAlphaOfLength(5)));
+                dataStreams = List.copyOf(mutated);
+            }
+            case 2 -> writeDataStream = writeDataStream == null ? randomFrom(dataStreams) : null;
+            case 3 -> {
+                String dataStream = randomFrom(dataStreams);
+                Map<String, Object> filter = randomValueOtherThan(
+                    filters.get(dataStream),
+                    () -> Map.of("term", Map.of("field", randomAlphaOfLength(5)))
+                );
+                filters.put(dataStream, filter);
+            }
+            default -> throw new AssertionError("Illegal randomisation branch");
+        }
+        return new DataStreamAlias(name, dataStreams, writeDataStream, filters);
     }
 
     public void testUpdate() {

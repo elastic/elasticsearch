@@ -61,7 +61,8 @@ public class DesiredNodesMetadataSerializationTests extends ChunkedToXContentDif
 
     @Override
     protected Metadata.ClusterCustom mutateInstance(Metadata.ClusterCustom instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        DesiredNodesMetadata metadata = (DesiredNodesMetadata) instance;
+        return mutate(metadata);
     }
 
     private static DesiredNodesMetadata randomDesiredNodesMetadata() {

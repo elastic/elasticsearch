@@ -27,23 +27,54 @@ public class ClusterStateResponseTests extends AbstractWireSerializingTestCase<C
     @Override
     protected ClusterStateResponse createTestInstance() {
         ClusterName clusterName = new ClusterName(randomAlphaOfLength(4));
-        ClusterState clusterState = null;
-        if (randomBoolean()) {
-            ClusterState.Builder clusterStateBuilder = ClusterState.builder(clusterName).version(randomNonNegativeLong());
-            if (randomBoolean()) {
-                final DiscoveryNode masterNode = DiscoveryNodeUtils.builder(randomAlphaOfLength(4))
-                    .roles(new HashSet<>(DiscoveryNodeRole.roles()))
-                    .build();
-                clusterStateBuilder.nodes(DiscoveryNodes.builder().add(masterNode).masterNodeId(masterNode.getId()).build());
-            }
-            clusterState = clusterStateBuilder.build();
-        }
+        ClusterState clusterState = randomBoolean() ? randomClusterState(clusterName) : null;
         return new ClusterStateResponse(clusterName, clusterState, randomBoolean());
+    }
+
+    private static ClusterState randomClusterState(ClusterName clusterName) {
+        ClusterState.Builder clusterStateBuilder = ClusterState.builder(clusterName).version(randomNonNegativeLong());
+        if (randomBoolean()) {
+            final DiscoveryNode masterNode = DiscoveryNodeUtils.builder(randomAlphaOfLength(4))
+                .roles(new HashSet<>(DiscoveryNodeRole.roles()))
+                .build();
+            clusterStateBuilder.nodes(DiscoveryNodes.builder().add(masterNode).masterNodeId(masterNode.getId()).build());
+        }
+        return clusterStateBuilder.build();
     }
 
     @Override
     protected ClusterStateResponse mutateInstance(ClusterStateResponse instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        ClusterName clusterName = instance.getClusterName();
+        ClusterState clusterState = instance.getState();
+        boolean waitForTimedOut = instance.isWaitForTimedOut();
+        switch (between(0, 3)) {
+            case 0 -> clusterName = randomValueOtherThan(clusterName, () -> new ClusterName(randomAlphaOfLength(4)));
+            case 1 -> waitForTimedOut = waitForTimedOut == false;
+            case 2 -> {
+                if (clusterState == null) {
+                    clusterState = randomClusterState(clusterName);
+                } else {
+                    clusterState = ClusterState.builder(clusterState)
+                        .version(randomValueOtherThan(clusterState.version(), () -> randomNonNegativeLong()))
+                        .build();
+                }
+            }
+            case 3 -> {
+                if (clusterState == null) {
+                    clusterState = randomClusterState(clusterName);
+                } else {
+                    String currentMasterNodeId = clusterState.nodes().getMasterNodeId();
+                    final DiscoveryNode masterNode = DiscoveryNodeUtils.builder(
+                        randomValueOtherThan(currentMasterNodeId, () -> randomAlphaOfLength(4))
+                    ).roles(new HashSet<>(DiscoveryNodeRole.roles())).build();
+                    clusterState = ClusterState.builder(clusterState)
+                        .nodes(DiscoveryNodes.builder().add(masterNode).masterNodeId(masterNode.getId()).build())
+                        .build();
+                }
+            }
+            default -> throw new AssertionError("Illegal randomisation branch");
+        }
+        return new ClusterStateResponse(clusterName, clusterState, waitForTimedOut);
     }
 
     @Override

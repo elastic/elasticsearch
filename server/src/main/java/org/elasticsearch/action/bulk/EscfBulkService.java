@@ -33,10 +33,17 @@ public final class EscfBulkService {
      * @param executor settles the bulks and calls the writers back, off the threads that complete the bulks
      */
     public EscfBulkService(IndexingPressure indexingPressure, Executor executor, Recycler<BytesRef> recycler) {
+        this(indexingPressure, executor, recycler, EscfBulkWriter.Policy.DEFAULT_BULKS_IN_FLIGHT);
+    }
+
+    /**
+     * @param maxBulksInFlight the most bulks a default writer keeps in flight, usually the size of the write thread pool
+     */
+    public EscfBulkService(IndexingPressure indexingPressure, Executor executor, Recycler<BytesRef> recycler, int maxBulksInFlight) {
         this.indexingPressure = indexingPressure;
         this.executor = executor;
         this.recycler = recycler;
-        this.defaultPolicy = EscfBulkWriter.Policy.fromIndexingPressure(indexingPressure);
+        this.defaultPolicy = EscfBulkWriter.Policy.fromIndexingPressure(indexingPressure, maxBulksInFlight);
     }
 
     /** This node's {@link EscfBulkWriter.Policy#fromIndexingPressure} policy. */

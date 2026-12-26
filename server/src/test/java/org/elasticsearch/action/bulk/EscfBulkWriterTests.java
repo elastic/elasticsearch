@@ -303,11 +303,13 @@ public class EscfBulkWriterTests extends ESTestCase {
 
     public void testDefaultPolicyFollowsIndexingPressure() {
         assertThat(defaultPolicy("20mb", "4mb", "1gb"), equalTo(new EscfBulkWriter.Policy(5, ONE_MB * 4, ONE_MB * 20)));
-        // a large heap still keeps few bulks in flight until rejected bulks are retried
+        // the bulks in flight follow the size given by the caller, within the budget
         assertThat(
             defaultPolicy("2gb", "4mb", "8gb"),
-            equalTo(new EscfBulkWriter.Policy(EscfBulkWriter.Policy.MAX_DEFAULT_BULKS_IN_FLIGHT, ONE_MB * 4, ONE_MB * 2048))
+            equalTo(new EscfBulkWriter.Policy(EscfBulkWriter.Policy.DEFAULT_BULKS_IN_FLIGHT, ONE_MB * 4, ONE_MB * 2048))
         );
+        assertThat(defaultPolicy("2gb", "4mb", "8gb", 48), equalTo(new EscfBulkWriter.Policy(48, ONE_MB * 4, ONE_MB * 2048)));
+        assertThat(defaultPolicy("2gb", "4mb", "8gb", 0), equalTo(new EscfBulkWriter.Policy(1, ONE_MB * 4, ONE_MB * 2048)));
         // half the coordinating limit when it is below the watermark
         assertThat(defaultPolicy("64mb", "4mb", "8mb"), equalTo(new EscfBulkWriter.Policy(1, ONE_MB * 4, ONE_MB * 4)));
         // batches shrink to a budget below one batch
@@ -315,11 +317,20 @@ public class EscfBulkWriterTests extends ESTestCase {
         // batches stay within what a writer may build
         assertThat(
             defaultPolicy("1gb", "1gb", "4gb"),
-            equalTo(new EscfBulkWriter.Policy(EscfBulkWriter.Policy.MAX_DEFAULT_BULKS_IN_FLIGHT, MAX_TARGET, ONE_MB * 1024))
+            equalTo(new EscfBulkWriter.Policy(EscfBulkWriter.Policy.DEFAULT_BULKS_IN_FLIGHT, MAX_TARGET, ONE_MB * 1024))
         );
     }
 
     private static EscfBulkWriter.Policy defaultPolicy(String lowWatermark, String lowWatermarkSize, String coordinatingLimit) {
+        return defaultPolicy(lowWatermark, lowWatermarkSize, coordinatingLimit, EscfBulkWriter.Policy.DEFAULT_BULKS_IN_FLIGHT);
+    }
+
+    private static EscfBulkWriter.Policy defaultPolicy(
+        String lowWatermark,
+        String lowWatermarkSize,
+        String coordinatingLimit,
+        int maxBulksInFlight
+    ) {
         IndexingPressure pressure = new IndexingPressure(
             Settings.builder()
                 .put(IndexingPressure.SPLIT_BULK_LOW_WATERMARK.getKey(), lowWatermark)
@@ -327,10 +338,10 @@ public class EscfBulkWriterTests extends ESTestCase {
                 .put(IndexingPressure.MAX_COORDINATING_BYTES.getKey(), coordinatingLimit)
                 .build()
         );
-        return new EscfBulkService(pressure, Runnable::run, BytesRefRecycler.NON_RECYCLING_INSTANCE).defaultPolicy();
+        return new EscfBulkService(pressure, Runnable::run, BytesRefRecycler.NON_RECYCLING_INSTANCE, maxBulksInFlight).defaultPolicy();
     }
 
-    public void testOpenBatchesCountTowardsTheNodeLimit() {
+    public void testOwnBytesDoNotCountTowardsTheNodeLimit() {
         long oneRow;
         EscfBulkService measure = service(UNBOUNDED);
         try (EscfBulkWriter.Producer producer = writer(measure, new EscfBulkWriter.Policy(1, MAX_TARGET)).newProducer()) {
@@ -339,27 +350,23 @@ public class EscfBulkWriterTests extends ESTestCase {
         }
         answer();
         EscfBulkService service = service(UNBOUNDED);
-        // free slots and batches that never fill: only the node's usage holds the producers
-        EscfBulkWriter writer = writer(service, new EscfBulkWriter.Policy(8, MAX_TARGET, 2 * oneRow + oneRow / 2));
-        List<EscfBulkWriter.Producer> producers = List.of(writer.newProducer(), writer.newProducer(), writer.newProducer());
-        for (int i = 0; i < producers.size(); i++) {
+        // a limit below one row: only the bytes of others could hold the producers
+        EscfBulkWriter writer = writer(service, new EscfBulkWriter.Policy(8, 1, oneRow / 2));
+        List<EscfBulkWriter.Producer> producers = new ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            producers.add(writer.newProducer());
             assertTrue(producers.get(i).hasCapacity());
             producers.get(i).add(page(i, 1), false);
         }
-        // the row that reached the limit gave its batch, which waits since one bulk is in flight
-        assertThat(client.bulks, hasSize(1));
-        assertThat(coordinatingBytes(service), equalTo(3 * oneRow));
+        // every row went out in its own bulk, whatever the writer itself holds
+        assertThat(client.bulks, hasSize(8));
+        assertThat(coordinatingBytes(service), equalTo(8 * oneRow));
         for (EscfBulkWriter.Producer producer : producers) {
-            assertFalse(producer.hasCapacity());
+            assertTrue(producer.hasCapacity());
         }
-        // two rows are below the limit
-        answer();
-        assertThat(ids(client.bulks.getFirst()), equalTo(List.of("id-2")));
-        assertTrue(producers.get(0).hasCapacity());
-        // the idle writer takes the batch left open
-        answer();
-        assertThat(ids(client.bulks.getFirst()), equalTo(List.of("id-1")));
-        answer();
+        for (int i = 0; i < 8; i++) {
+            answer();
+        }
         Releasables.close(producers);
     }
 

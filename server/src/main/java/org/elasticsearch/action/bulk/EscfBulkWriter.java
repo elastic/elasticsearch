@@ -63,8 +63,8 @@ public final class EscfBulkWriter implements Releasable {
      */
     public record Policy(int maxBulksInFlight, long targetBulkBytes, long maxNodeBytes) {
         public static final long MAX_TARGET_BULK_BYTES = ByteSizeValue.ofMb(64).getBytes();
-        /** Caps the bulks in flight of a {@link #fromIndexingPressure default} writer until rejected bulks are retried. */
-        public static final int MAX_DEFAULT_BULKS_IN_FLIGHT = 8;
+        /** The bulks in flight of a {@link #fromIndexingPressure default} writer when the caller does not size them. */
+        public static final int DEFAULT_BULKS_IN_FLIGHT = 8;
 
         /** A policy that does not look at the node's indexing pressure usage. */
         public Policy(int maxBulksInFlight, long targetBulkBytes) {
@@ -88,17 +88,18 @@ public final class EscfBulkWriter implements Releasable {
         /**
          * A policy for writers that do not need their rows in order. A writer slows down to one bulk once the node's usage reaches
          * the low watermark, or half the coordinating limit if lower, so that other bulks keep the rest. Batches take the size of a
-         * streaming bulk chunk above the low watermark, or of that budget if smaller.
+         * streaming bulk chunk above the low watermark, or of that budget if smaller. At most {@code maxBulksInFlight} bulks are in
+         * flight, which callers size to the threads that index them.
          */
-        public static Policy fromIndexingPressure(IndexingPressure indexingPressure) {
+        public static Policy fromIndexingPressure(IndexingPressure indexingPressure, int maxBulksInFlight) {
             long maxNodeBytes = Math.max(1, Math.min(indexingPressure.splitBulkLowWatermark(), indexingPressure.coordinatingLimit() / 2));
             long targetBulkBytes = Math.clamp(
                 Math.min(indexingPressure.splitBulkLowWatermarkSize(), maxNodeBytes),
                 1,
                 MAX_TARGET_BULK_BYTES
             );
-            int maxBulksInFlight = Math.clamp(maxNodeBytes / targetBulkBytes, 1, MAX_DEFAULT_BULKS_IN_FLIGHT);
-            return new Policy(maxBulksInFlight, targetBulkBytes, maxNodeBytes);
+            int bulksInFlight = Math.clamp(maxNodeBytes / targetBulkBytes, 1, Math.max(1, maxBulksInFlight));
+            return new Policy(bulksInFlight, targetBulkBytes, maxNodeBytes);
         }
     }
 
@@ -482,8 +483,9 @@ public final class EscfBulkWriter implements Releasable {
         return tripped == 0 && (chunks.isEmpty() || bulksInFlight < policy.maxBulksInFlight()) && (bulksInFlight == 0 || nodeBelowLimit());
     }
 
+    /** Looks at what the rest of the node holds, since this writer's own bytes are bounded by its bulks in flight. */
     private boolean nodeBelowLimit() {
-        return service.indexingPressure().currentUsageInBytes() < policy.maxNodeBytes();
+        return service.indexingPressure().currentUsageInBytes() - charged.get() < policy.maxNodeBytes();
     }
 
     @Nullable

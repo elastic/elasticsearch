@@ -182,7 +182,7 @@ class IntoTestUtils {
     }
 
     /** Bulks in flight in the default policy of {@link #bulks()}. */
-    static final int IN_FLIGHT = EscfBulkWriter.Policy.MAX_DEFAULT_BULKS_IN_FLIGHT;
+    static final int IN_FLIGHT = EscfBulkWriter.Policy.DEFAULT_BULKS_IN_FLIGHT;
 
     /**
      * An {@link EscfBulkService} whose callbacks run on the calling thread, so {@code answer()} settles a writer before it returns.

@@ -22,8 +22,10 @@ import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.Subquery;
@@ -38,35 +40,38 @@ import static org.elasticsearch.xpack.esql.core.expression.Attribute.SYNTHETIC_A
 import static org.elasticsearch.xpack.esql.core.expression.Attribute.rawTemporaryName;
 
 /**
- * Push down filters that can be evaluated by the {@code UnionAll} branch to each branch, and below {@code Subquery},
- * so that the filters can be pushed down further to the data source when possible. Filters that cannot be pushed down
- * remain above the {@code UnionAll}.
+ * Push down filters that can be evaluated by the branches of a {@link MergePlan} ({@code UnionAll} or {@code Fork}) to each branch, and
+ * below {@code Subquery}, so that the filters can be pushed down further to the data source when possible. Filters that cannot be pushed
+ * down remain above the merge.
  *
- * This rule applies for certain patterns of {@code UnionAll} branches. The branches of a {@code UnionAll}/{@code Fork} plan has a similar
- * pattern, {@code Fork} adds {@code EsqlProject}, an optional {@code Eval} and an implicit {@code Limit} on top of each branch. However
- * {@code UnionAll} branches do not have the implicit {@code Limit} appended to each branch, this is difference between {@code Fork}
- * and {@code UnionAll}.
+ * <p>A {@code Fork} takes the filter only when at least one branch can accept a pipeline breaker, see
+ * {@link PushDownUtils#shouldPushDownPipelineBreakerIntoMergeBranch}: an unbounded {@code SORT}, or a branch that has
+ * an {@code EsRelation} and no pipeline breaker. That choice decides whether a full text function after the
+ * {@code FORK} searches an index-backed column in the branch or the merged column above it, and so which error the
+ * query gets. A {@code UnionAll} has no breaker gate.
  *
- * In case there is mismatched data types on the same field across different {@code UnionAll} branches, a {@code ConvertFunction} could
+ * <p>Both operators push only when the filter's child is the merge, every branch is a {@code Project}, an
+ * {@code EsRelation}, or an {@code ExternalRelation}, and every pushed conjunct resolves by name against every branch.
+ * Otherwise, the original filter stays in place. An {@code AND} is split, so a conjunct that does not resolve stays
+ * above the merge while the others are pushed.
+ *
+ * <p>Pushing below {@code Subquery}, and bounding {@code Knn} and unbounded sorts with a {@code Limit}, apply to
+ * {@code UnionAll} only.
+ *
+ * In case there is mismatched data types on the same field across different branches, a {@code ConvertFunction} could
  * also be added in the optional {@code Eval}.
  *
- * If the patterns of the {@code UnionAll} branches do not match the following expected patterns, the rule is not applied.
+ * Supported direct children:
  *
  *   Project
- *     Eval (optional) - added when the output of each UnionAll branch are not exactly the same
- *         EsRelation
- * or
- *   Project
- *     Eval (optional)
- *         Subquery
- * or
- *     Subquery - CombineProjections may remove the EsqlProject on top of the subquery
+ *   EsRelation
+ *   ExternalRelation
  */
 public class PushDownFilterAndLimitIntoUnionAll extends OptimizerRules.ParameterizedOptimizerRule<LogicalPlan, LogicalOptimizerContext> {
 
-    private static final String UNIONALL = "unionall";
+    private static final String MERGEPLAN = "mergeplan";
 
-    private static final String prefix = Attribute.SYNTHETIC_ATTRIBUTE_NAME_PREFIX + UNIONALL + SYNTHETIC_ATTRIBUTE_NAME_SEPARATOR;
+    private static final String prefix = Attribute.SYNTHETIC_ATTRIBUTE_NAME_PREFIX + MERGEPLAN + SYNTHETIC_ATTRIBUTE_NAME_SEPARATOR;
 
     public PushDownFilterAndLimitIntoUnionAll() {
         super(OptimizerRules.TransformDirection.DOWN);
@@ -74,14 +79,14 @@ public class PushDownFilterAndLimitIntoUnionAll extends OptimizerRules.Parameter
 
     @Override
     protected LogicalPlan rule(LogicalPlan logicalPlan, LogicalOptimizerContext context) {
-        // push down filter below UnionAll if possible
-        LogicalPlan planWithFilterPushedDownPastUnionAll = logicalPlan.transformDown(
+        // push down filter below the merge (UnionAll or Fork) if possible
+        LogicalPlan planWithFilterPushedDownPastMergePlan = logicalPlan.transformDown(
             Filter.class,
-            filter -> filter.child() instanceof UnionAll unionAll ? maybePushDownPastUnionAll(filter, unionAll) : filter
+            filter -> filter.child() instanceof MergePlan mergePlan ? maybePushDownPastMergePlan(filter, mergePlan) : filter
         );
 
         // push down filter below Subquery
-        LogicalPlan planWithFilterPushedDownPastSubquery = planWithFilterPushedDownPastUnionAll.transformDown(
+        LogicalPlan planWithFilterPushedDownPastSubquery = planWithFilterPushedDownPastMergePlan.transformDown(
             Filter.class,
             PushDownFilterAndLimitIntoUnionAll::pushFilterPastSubquery
         );
@@ -99,12 +104,19 @@ public class PushDownFilterAndLimitIntoUnionAll extends OptimizerRules.Parameter
         return planWithImplicitLimitAdded.transformDown(Limit.class, PushDownFilterAndLimitIntoUnionAll::pushLimitPastSubquery);
     }
 
-    private static LogicalPlan maybePushDownPastUnionAll(Filter filter, UnionAll unionAll) {
-        AttributeSet unionAllOutputSet = unionAll.outputSet();
-        // check ReferenceAttribute name and id to make sure it is from the UnionAll output
+    private static LogicalPlan maybePushDownPastMergePlan(Filter filter, MergePlan mergePlan) {
+        // A FORK only takes the filter when at least one branch can then accept a pipeline breaker (a following SORT + LIMIT is pushed
+        // into it, see PushDownLimitAndOrderByIntoMergePlan). Otherwise, the filter stays above the FORK, which decides the error
+        // reported for a full text function searching the merged column.
+        if (mergePlan instanceof Fork
+            && mergePlan.children().stream().anyMatch(PushDownUtils::shouldPushDownPipelineBreakerIntoMergeBranch) == false) {
+            return filter;
+        }
+        AttributeSet mergePlanOutputSet = mergePlan.outputSet();
+        // check ReferenceAttribute name and id to make sure it is from the merge output
         Tuple<List<Expression>, List<Expression>> pushablesAndNonPushables = splitPushableAndNonPushablePredicates(
             Predicates.splitAnd(filter.condition()),
-            exp -> isSubset(exp.references(), unionAllOutputSet) == false
+            exp -> isSubset(exp.references(), mergePlanOutputSet) == false
         );
         List<Expression> pushable = pushablesAndNonPushables.v1();
         List<Expression> nonPushable = pushablesAndNonPushables.v2();
@@ -112,20 +124,23 @@ public class PushDownFilterAndLimitIntoUnionAll extends OptimizerRules.Parameter
         if (pushable.isEmpty()) {
             return filter; // nothing to push down
         }
-        // Push the filter down to each child of the UnionAll.
+        // Push the filter down to each child of the merge.
         // Supported branch shapes:
-        // • Project (> Eval?) > {EsRelation | Subquery} — subquery-shape from FORK
+        // • Project over any plan — AlignMergeBranches puts one on top of a merge branch when its columns need aligning
         // • EsRelation or ExternalRelation — direct-leaf shape from heterogeneous FROM
         // If any branch has an unrecognised shape or cannot resolve the predicate, leave the filter
-        // above the UnionAll unchanged.
+        // above the merge unchanged.
         List<LogicalPlan> newChildren = new ArrayList<>();
         boolean changed = false;
-        for (LogicalPlan child : unionAll.children()) {
+        for (LogicalPlan child : mergePlan.children()) {
+            // Errors about the pushed filter are reported at its source. A FORK keeps the source of the WHERE the user wrote after it, so
+            // the error points at that clause; a UnionAll uses the source of the branch the filter lands in.
+            Source pushedFilterSource = mergePlan instanceof Fork ? filter.source() : child.source();
             LogicalPlan newChild;
             if (child instanceof Project project) {
-                newChild = maybePushDownFilterPastProjectForUnionAllChild(pushable, project);
+                newChild = maybePushDownFilterPastProjectForMergePlanChild(pushedFilterSource, pushable, project);
             } else if (child instanceof EsRelation || child instanceof ExternalRelation) {
-                newChild = maybePushDownFilterPastLeafForUnionAllChild(pushable, child);
+                newChild = maybePushDownFilterPastLeafForMergePlanChild(pushedFilterSource, pushable, child);
             } else {
                 // Unexpected pattern, keep plan unchanged without pushing down filters
                 return filter;
@@ -141,7 +156,7 @@ public class PushDownFilterAndLimitIntoUnionAll extends OptimizerRules.Parameter
                 newChildren.add(newChild);
             } else {
                 // Theoretically, all the pushable predicates should be pushed down into each child, in case one child is not changed
-                // it is because the plan pattern is not as expected, preserve the filter on top of UnionAll to make sure correct results
+                // it is because the plan pattern is not as expected, preserve the filter on top of the merge to make sure correct results
                 // are returned and avoid infinite loop of the rule.
                 return filter;
             }
@@ -151,26 +166,26 @@ public class PushDownFilterAndLimitIntoUnionAll extends OptimizerRules.Parameter
             return filter;
         }
 
-        LogicalPlan newUnionAll = unionAll.replaceChildren(newChildren);
+        LogicalPlan newMergePlan = mergePlan.replaceChildren(newChildren);
         if (nonPushable.isEmpty()) {
-            return newUnionAll;
+            return newMergePlan;
         } else {
-            return filter.with(newUnionAll, Predicates.combineAnd(nonPushable));
+            return filter.with(newMergePlan, Predicates.combineAnd(nonPushable));
         }
     }
 
     /**
-     * Handle UnionAll branch pattern below, if the pattern does not match, the plan is returned unchanged
+     * Handle the merge branch pattern below, if the pattern does not match, the plan is returned unchanged
      * Filter (pushable predicates)
-     *   UnionAll
+     *   UnionAll (or Fork)
      *     Project
      *       Eval (optional)
      *           EsRelation
      *      Project
      *        Eval (optional)
      *            Subquery
-     *  becomes the following after pushing down the filters that can be evaluated by the UnionAll branches
-     *  UnionAll
+     *  becomes the following after pushing down the filters that can be evaluated by the merge branches
+     *  UnionAll (or Fork)
      *    Filter (pushable predicates)
      *      Project
      *        Eval (optional)
@@ -182,34 +197,42 @@ public class PushDownFilterAndLimitIntoUnionAll extends OptimizerRules.Parameter
      *  {@code PushDownAndCombineFilters} will be able to combine the filters pushed down into each branch further,
      *  closer to {@code EsRelation} or {@code Subquery}
      */
-    private static LogicalPlan maybePushDownFilterPastProjectForUnionAllChild(List<Expression> pushable, Project project) {
+    private static LogicalPlan maybePushDownFilterPastProjectForMergePlanChild(
+        Source filterSource,
+        List<Expression> pushable,
+        Project project
+    ) {
         List<Expression> resolvedPushable = resolvePushableAgainstOutput(pushable, project.projections());
         if (resolvedPushable == null) {
             return project;
         }
-        return filterWithPlanAsChild(project, resolvedPushable);
+        return filterWithPlanAsChild(filterSource, project, resolvedPushable);
     }
 
     /**
-     * Handle a direct-leaf UnionAll branch ({@link EsRelation} or {@link ExternalRelation}).
+     * Handle a direct-leaf merge branch ({@link EsRelation} or {@link ExternalRelation}).
      * Resolves the pushable predicates by name against the leaf's output and wraps the leaf in a
      * new {@link Filter}. Returns the original {@code leaf} unchanged if any predicate cannot be
-     * resolved (caller treats this as "cannot push", keeping the filter above the UnionAll).
+     * resolved (caller treats this as "cannot push", keeping the filter above the merge).
      */
-    private static LogicalPlan maybePushDownFilterPastLeafForUnionAllChild(List<Expression> pushable, LogicalPlan leaf) {
+    private static LogicalPlan maybePushDownFilterPastLeafForMergePlanChild(
+        Source filterSource,
+        List<Expression> pushable,
+        LogicalPlan leaf
+    ) {
         List<Expression> resolved = resolvePushableAgainstOutput(pushable, leaf.output());
         if (resolved == null) {
             return leaf;
         }
-        return filterWithPlanAsChild(leaf, resolved);
+        return filterWithPlanAsChild(filterSource, leaf, resolved);
     }
 
     /**
-     * Create a filter on top of the logical plan.
+     * Create a filter with the given source on top of the logical plan.
      */
-    private static Filter filterWithPlanAsChild(LogicalPlan logicalPlan, List<Expression> predicates) {
+    private static Filter filterWithPlanAsChild(Source filterSource, LogicalPlan logicalPlan, List<Expression> predicates) {
         Expression combined = Predicates.combineAnd(predicates);
-        return new Filter(logicalPlan.source(), logicalPlan, combined);
+        return new Filter(filterSource, logicalPlan, combined);
     }
 
     /**
@@ -242,8 +265,8 @@ public class PushDownFilterAndLimitIntoUnionAll extends OptimizerRules.Parameter
     }
 
     /**
-     * Resolve the pushable predicates against the output of UnionAll, so that the attributes in the predicates can be matched by
-     * the attributes in the UnionAll child. If the pushable predicates have no references, they are considered pushable as is,
+     * Resolve the pushable predicates against the output of the merge, so that the attributes in the predicates can be matched by
+     * the attributes in the merge child. If the pushable predicates have no references, they are considered pushable as is,
      * for example some full text functions like QSTR and KQL do not reference any field or reference attribute.
      */
     private static List<Expression> resolvePushableAgainstOutput(List<Expression> pushable, List<? extends NamedExpression> output) {
@@ -255,7 +278,7 @@ public class PushDownFilterAndLimitIntoUnionAll extends OptimizerRules.Parameter
                 resolved.add(exp);
                 continue;
             }
-            Expression resolvedExp = resolveUnionAllOutputByName(exp, output);
+            Expression resolvedExp = resolveMergePlanOutputByName(exp, output);
             // Make sure the pushable predicates can find their corresponding attributes in the output,
             // if there is any predicate that cannot be resolved, return null to indicate the whole filter push down cannot be done.
             if (resolvedExp == null || resolvedExp == exp) {
@@ -266,7 +289,7 @@ public class PushDownFilterAndLimitIntoUnionAll extends OptimizerRules.Parameter
         }
         // If some pushable predicates cannot be resolved against the output, cannot push filter down.
         // This should not happen, however we need to be cautious here, if the predicate is removed from
-        // the main query, and it is not pushed down into the UnionAll child, the result will be incorrect.
+        // the main query, and it is not pushed down into the merge child, the result will be incorrect.
         return resolved.size() == pushable.size() ? resolved : null;
     }
 
@@ -274,15 +297,15 @@ public class PushDownFilterAndLimitIntoUnionAll extends OptimizerRules.Parameter
      * The MergePlan outputs have the same names as their children's outputs, however they have different ids.
      * Convert the pushable predicates to use the child's attributes, so that they can be pushed down further.
      */
-    private static Expression resolveUnionAllOutputByName(Expression expr, List<? extends NamedExpression> namedExpressions) {
+    private static Expression resolveMergePlanOutputByName(Expression expr, List<? extends NamedExpression> namedExpressions) {
         // A temporary expression is created with temporary attributes names, as sometimes transform expression does not transform
         // one ReferenceAttribute to another ReferenceAttribute with the same name, different id successfully.
-        // rename the output of the UnionAll to a temporary name with a prefix
+        // rename the output of the merge to a temporary name with a prefix
         Expression renamed = expr.transformUp(Attribute.class, attr -> {
             for (NamedExpression ne : namedExpressions) {
                 if (ne.name().equals(attr.name())) {
-                    // $$subquery$attr.name()
-                    return attr.withName(rawTemporaryName(UNIONALL, ne.name()));
+                    // $$mergeplan$attr.name()
+                    return attr.withName(rawTemporaryName(MERGEPLAN, ne.name()));
                 }
             }
             return attr;
@@ -403,7 +426,7 @@ public class PushDownFilterAndLimitIntoUnionAll extends OptimizerRules.Parameter
      *         Subquery
      *           EsRelation[colors]
      * </pre>
-     * The middle level's {@code knn} is pushed into both inner branches by {@link #maybePushDownPastUnionAll} before this method runs -
+     * The middle level's {@code knn} is pushed into both inner branches by {@link #maybePushDownPastMergePlan} before this method runs -
      * they are earlier steps of the same {@link #rule} invocation - and {@code PushDownAndCombineFilters} merges it with each branch's
      * own {@code knn} into one {@code Filter}. So by the time this runs both {@code Knn}s on a path sit in a single node,
      * {@link #maxImplicitK} takes the larger of the two, and one {@code Limit} bounds both; {@code PushLimitToKnn} then re-derives the

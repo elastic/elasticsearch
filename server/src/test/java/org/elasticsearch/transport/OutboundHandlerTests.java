@@ -216,6 +216,33 @@ public class OutboundHandlerTests extends ESTestCase {
         assertEquals("header_value", header.getHeaders().v1().get("header"));
     }
 
+    public void testRemoteClusterRequestWritesCredentialsFirst() throws IOException {
+        final var remoteChannel = new FakeTcpChannel(false, RemoteClusterPortSettings.REMOTE_CLUSTER_PROFILE, new AtomicReference<>());
+        final var context = threadPool.getThreadContext();
+        context.putHeader("other-header", "other-value");
+        context.putHeader(RemoteClusterPortSettings.CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER, "credentials");
+
+        handler.sendRequest(
+            node,
+            remoteChannel,
+            1L,
+            "test-action",
+            new TestRequest("message"),
+            options,
+            TransportVersion.current(),
+            null,
+            false
+        );
+        try (StreamInput in = remoteChannel.getMessageCaptor().get().streamInput()) {
+            in.skip(TcpHeader.HEADER_SIZE);
+            assertEquals(2, in.readVInt());
+            assertEquals(RemoteClusterPortSettings.CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER, in.readString());
+            assertEquals("credentials", in.readString());
+        } finally {
+            remoteChannel.getListenerCaptor().get().onResponse(null);
+        }
+    }
+
     public void testSendResponse() throws IOException {
         ThreadContext threadContext = threadPool.getThreadContext();
         String action = "handshake";

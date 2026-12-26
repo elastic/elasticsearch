@@ -1,0 +1,5 @@
+area: Security
+issues: []
+pr: 166531
+summary: Authenticate RCS credentials before large headers
+type: enhancement

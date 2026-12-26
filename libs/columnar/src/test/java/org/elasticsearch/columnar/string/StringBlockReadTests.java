@@ -451,6 +451,40 @@ public class StringBlockReadTests extends ColumnarStringTestCase {
         }
     }
 
+    /**
+     * Pages are read a block of ordinals at a time, so what matters is how a page's addresses sit against the blocks: a stretch of
+     * one address after the other that runs over a block boundary, a jump to a far block, a document read twice, and a page that
+     * starts inside a block. Every one of them has to give the values the documents hold, with the escaped ones among them.
+     */
+    public void testPagesThatCrossBlocksJumpAndRepeat() throws IOException {
+        final String[] terms = { "alpha", "bravo", "charlie", "delta", "echo" };
+        final BytesRef[] docValues = new BytesRef[5000];
+        for (int d = 0; d < docValues.length; d++) {
+            // Runs of 40 over blocks of 128, and a value the dictionary does not name now and then.
+            docValues[d] = d % 97 == 5 ? new BytesRef("escaped-" + d) : new BytesRef(terms[(d / 40) % terms.length]);
+        }
+        withColumn(docValues, 128, randomChunkCodec(), randomTargetChunkBytes(), ROOMY, (metadata, reader) -> {
+            for (int page = 0; page < 30; page++) {
+                final int[] docs = new int[between(1, 700)];
+                int doc = between(0, docValues.length / 2);
+                for (int i = 0; i < docs.length; i++) {
+                    docs[i] = Math.min(doc, docValues.length - 1);
+                    switch (between(0, 3)) {
+                        // The next document, which is most of what a scan reads.
+                        case 0, 1 -> doc++;
+                        // The same document again.
+                        case 2 -> {
+                        }
+                        // A jump, often into another block.
+                        case 3 -> doc += between(2, 400);
+                        default -> throw new AssertionError("unexpected branch");
+                    }
+                }
+                assertPage(reader, docValues, docs, 0, docs.length, Shape.ANY);
+            }
+        });
+    }
+
     /** Documents read out of order, and not all of them, which is what a filtered aggregation hands over. */
     public void testScatteredPage() throws IOException {
         final String[] terms = { "alpha", "bravo", "charlie", "delta" };

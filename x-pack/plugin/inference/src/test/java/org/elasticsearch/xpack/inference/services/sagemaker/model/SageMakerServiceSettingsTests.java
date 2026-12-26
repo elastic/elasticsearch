@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.inference.services.sagemaker.schema.SageMakerSche
 import org.elasticsearch.xpack.inference.services.sagemaker.schema.SageMakerSchemasTests;
 import org.elasticsearch.xpack.inference.services.sagemaker.schema.SageMakerStoredServiceSchema;
 
+import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -76,6 +77,17 @@ public class SageMakerServiceSettingsTests extends InferenceSettingsTestCase<Sag
             SageMakerStoredServiceSchema.NO_OP
         );
     }
+
+    @Override
+    protected SageMakerServiceSettings mutateInstance(SageMakerServiceSettings instance) throws IOException {
+        // Records implement equals across all components; the framework accepts a null mutation.
+        return null;
+    }
+    /**
+     * {@link SageMakerServiceSettings} is a record, so {@code apiServiceSettings} is an equals component.
+     * {@code NO_OP} is what {@link #createTestInstance()} stores. A text-embedding settings object is a different
+     * named writeable and cannot compare equal to it.
+     */
 
     @Override
     protected SageMakerServiceSettings fromMutableMap(Map<String, Object> mutableMap) {

@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171649
+summary: Resolve names through the name index when reading children
+type: bug

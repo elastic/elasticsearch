@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171672
+summary: Wake `AsReady` consumer on EOF and error
+type: bug

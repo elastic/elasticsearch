@@ -70,8 +70,9 @@ public final class SortFieldValidation {
                 }
                 SortField.Type curType = getType(curSortFields[i]);
                 if (curType == SortField.Type.CUSTOM) {
-                    // for custom types that we can't resolve, we can't do the check
-                    return new Sort(nonEmptyResults.getFirst().fields);
+                    // Custom sort fields are compared by their own comparator source, so their type cannot be validated here.
+                    // Skip only this sort position and keep validating and reconciling the other positions.
+                    continue;
                 }
                 if (firstTypes[i] == null) {
                     firstTypes[i] = curType;

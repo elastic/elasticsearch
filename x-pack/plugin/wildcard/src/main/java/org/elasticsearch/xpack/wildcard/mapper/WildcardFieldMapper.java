@@ -123,6 +123,7 @@ import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -131,6 +132,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -948,16 +950,30 @@ public class WildcardFieldMapper extends FieldMapper {
             }
         }
 
+        // Only the code point and the index analyzer affect these forms. Bound the cache across all fields and
+        // queries, keeping the full key in each slot so that collisions only cost another normalization.
+        private static final AtomicReferenceArray<CaseForms> CASE_FORMS = new AtomicReferenceArray<>(2048);
+
+        private record CaseForms(int codePoint, NamedAnalyzer analyzer, Set<String> forms) {}
+
         /**
          * The forms under which a character could have been indexed, given every character Lucene matches with it
          * case-insensitively, including itself.
          */
         Set<String> caseVariantForms(int codePoint) {
-            Set<String> forms = new LinkedHashSet<>();
+            int slot = codePoint % CASE_FORMS.length();
+            CaseForms cached = CASE_FORMS.get(slot);
+            if (cached != null && cached.codePoint == codePoint && cached.analyzer == analyzer) {
+                return cached.forms;
+            }
+            var forms = new LinkedHashSet<String>();
             for (int variant : caseVariants(codePoint)) {
                 forms.add(normalizeFragment(Character.toString(variant)));
             }
-            return forms;
+            // Preserve iteration order for ngram expansion. Most characters have just one indexed form.
+            Set<String> result = forms.size() == 1 ? Set.of(forms.getFirst()) : Collections.unmodifiableSet(forms);
+            CASE_FORMS.set(slot, new CaseForms(codePoint, analyzer, result));
+            return result;
         }
 
         /** Every character Lucene matches with the given one case-insensitively, including itself. */
@@ -980,7 +996,7 @@ public class WildcardFieldMapper extends FieldMapper {
          */
         final class CaseInsensitiveNgrams implements QueryNgrams {
             private final int maxForms;
-            // Created for each query, so these remember each character's analysis only while that query is built
+            // Keep each character's analysis for the duration of the query, even if its shared entry is evicted.
             private final Map<Integer, List<Integer>> variantsByCodePoint = new HashMap<>();
             private final Map<Integer, Set<String>> formsByCodePoint = new HashMap<>();
             private final Map<Integer, Integer> canonicalByCodePoint = new HashMap<>();

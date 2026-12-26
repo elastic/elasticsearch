@@ -248,7 +248,7 @@ public final class StreamQueryTestUtils {
         public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {
             this.header = header;
             this.subscription = subscription;
-            subscription.request(1);
+            subscription.requestNext();
         }
 
         @Override
@@ -257,7 +257,7 @@ public final class StreamQueryTestUtils {
                 rowCount.addAndGet(page.getPositionCount());
                 page.releaseBlocks();
             } finally {
-                subscription.request(1);
+                subscription.requestNext();
             }
         }
 

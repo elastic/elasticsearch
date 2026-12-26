@@ -119,13 +119,13 @@ public class EsqlStreamListenerAdapterTests extends ESTestCase {
         EsqlStreamListenerAdapter adapter = new EsqlStreamListenerAdapter(listener);
         adapter.onStart(header(), subscription);
 
-        listener.stream.request(3);
-        listener.stream.request(4);
+        listener.stream.requestNext();
+        listener.stream.requestNext();
         IllegalStateException failure = new IllegalStateException("the consumer failed");
         listener.stream.fail(failure);
         listener.stream.cancel();
 
-        assertThat(subscription.requested, equalTo(7L));
+        assertThat(subscription.requested, equalTo(2));
         assertThat(subscription.failure, sameInstance(failure));
         assertTrue(subscription.cancelled);
     }
@@ -246,13 +246,13 @@ public class EsqlStreamListenerAdapterTests extends ESTestCase {
     }
 
     private static final class RecordingSubscription implements EsqlStreamSubscription {
-        private long requested;
+        private int requested;
         private boolean cancelled;
         private Exception failure;
 
         @Override
-        public void request(long n) {
-            requested += n;
+        public void requestNext() {
+            requested++;
         }
 
         @Override

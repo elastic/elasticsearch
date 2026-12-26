@@ -71,6 +71,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -362,7 +363,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             @Override
             public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {
                 subscriptionRef.set(subscription);
-                subscription.request(1);
+                subscription.requestNext();
             }
 
             @Override
@@ -399,7 +400,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             @Override
             public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {
                 subscriptionRef.set(subscription);
-                subscription.request(1);
+                subscription.requestNext();
             }
 
             @Override
@@ -442,7 +443,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         var consumer = new EsqlStreamListener() {
             @Override
             public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {
-                subscription.request(1);
+                subscription.requestNext();
             }
 
             @Override
@@ -484,12 +485,13 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         AtomicReference<EsqlStreamSubscription> subscriptionRef = new AtomicReference<>();
         AtomicInteger pages = new AtomicInteger();
         AtomicInteger rows = new AtomicInteger();
+        AtomicBoolean drain = new AtomicBoolean();
         CountDownLatch completed = new CountDownLatch(1);
         var consumer = new EsqlStreamListener() {
             @Override
             public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {
                 subscriptionRef.set(subscription);
-                subscription.request(1);
+                subscription.requestNext();
             }
 
             @Override
@@ -497,6 +499,9 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
                 pages.incrementAndGet();
                 rows.addAndGet(page.getPositionCount());
                 page.releaseBlocks();
+                if (drain.get()) {
+                    subscriptionRef.get().requestNext();
+                }
             }
 
             @Override
@@ -530,7 +535,8 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         assertThat(pages.get(), equalTo(1));
         assertFalse(future.isDone());
 
-        subscriptionRef.get().request(Long.MAX_VALUE);
+        drain.set(true);
+        subscriptionRef.get().requestNext();
         future.actionGet(TEST_REQUEST_TIMEOUT);
         safeAwait(completed);
         assertThat(rows.get(), equalTo(docCount));

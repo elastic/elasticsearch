@@ -129,7 +129,7 @@ public class EsqlListQueriesActionIT extends AbstractPausableIntegTestCase {
         @Override
         public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {
             this.subscription = subscription;
-            subscription.request(1);
+            subscription.requestNext();
         }
 
         @Override
@@ -137,7 +137,7 @@ public class EsqlListQueriesActionIT extends AbstractPausableIntegTestCase {
             try {
                 page.releaseBlocks();
             } finally {
-                subscription.request(1);
+                subscription.requestNext();
             }
         }
 

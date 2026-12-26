@@ -48,7 +48,7 @@ public class EsqlStreamInternalQueryActionIT extends AbstractEsqlIntegTestCase {
 
     public void testReadsEveryRowWithoutAnImplicitLimit() {
         int docCount = indexDocs(between(1001, 1500));
-        RecordingListener listener = new RecordingListener((header, stream) -> stream.request(Long.MAX_VALUE));
+        RecordingListener listener = RecordingListener.readingEveryPage();
 
         execute(client(), "FROM " + SOURCE_INDEX + " | KEEP value", ExecutionMetadata.NEVER, listener).actionGet(TEST_REQUEST_TIMEOUT);
 
@@ -60,7 +60,7 @@ public class EsqlStreamInternalQueryActionIT extends AbstractEsqlIntegTestCase {
 
     public void testExecutionMetadataReportsTheClusters() {
         indexDocs(between(1, 10));
-        RecordingListener listener = new RecordingListener((header, stream) -> stream.request(Long.MAX_VALUE));
+        RecordingListener listener = RecordingListener.readingEveryPage();
 
         execute(client(), "FROM " + SOURCE_INDEX, ExecutionMetadata.ALWAYS, listener).actionGet(TEST_REQUEST_TIMEOUT);
 
@@ -87,7 +87,7 @@ public class EsqlStreamInternalQueryActionIT extends AbstractEsqlIntegTestCase {
         indexDocs(between(1, 10));
         ElasticsearchException failure = new ElasticsearchException("the consumer failed");
         boolean throwFromOnPage = randomBoolean();
-        RecordingListener listener = new RecordingListener((header, stream) -> stream.request(1));
+        RecordingListener listener = new RecordingListener((header, stream) -> stream.requestNext());
         listener.onPage = stream -> {
             if (throwFromOnPage) {
                 throw failure;
@@ -136,6 +136,12 @@ public class EsqlStreamInternalQueryActionIT extends AbstractEsqlIntegTestCase {
 
         RecordingListener(BiConsumer<Header, Stream> onStarted) {
             this.onStarted = onStarted;
+        }
+
+        static RecordingListener readingEveryPage() {
+            RecordingListener listener = new RecordingListener((header, stream) -> stream.requestNext());
+            listener.onPage = Stream::requestNext;
+            return listener;
         }
 
         @Override

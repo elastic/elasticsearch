@@ -123,7 +123,12 @@ public class GoogleVertexAiChatCompletionModelTests extends ESTestCase {
     public void testBuildStreamingUri() throws URISyntaxException {
         var expectedUri = new URI(Strings.format("""
             https://%s-aiplatform.googleapis.com/v1/projects/%s\
-            /locations/global/publishers/google/models/%s:streamGenerateContent?alt=sse""", TEST_LOCATION, TEST_PROJECT_ID, TEST_MODEL_ID));
+            /locations/%s/publishers/google/models/%s:streamGenerateContent?alt=sse""",
+            TEST_LOCATION,
+            TEST_PROJECT_ID,
+            TEST_LOCATION,
+            TEST_MODEL_ID
+        ));
         URI actualUri = GoogleVertexAiChatCompletionModel.buildStreamingUri(TEST_LOCATION, TEST_PROJECT_ID, TEST_MODEL_ID);
         assertThat(actualUri, is(expectedUri));
     }
@@ -131,7 +136,7 @@ public class GoogleVertexAiChatCompletionModelTests extends ESTestCase {
     public void testBuildNonStreamingUri() throws URISyntaxException {
         URI expectedUri = new URI(Strings.format("""
             https://%s-aiplatform.googleapis.com/v1/projects/%s\
-            /locations/global/publishers/google/models/%s:generateContent""", TEST_LOCATION, TEST_PROJECT_ID, TEST_MODEL_ID));
+            /locations/%s/publishers/google/models/%s:generateContent""", TEST_LOCATION, TEST_PROJECT_ID, TEST_LOCATION, TEST_MODEL_ID));
         URI actualUri = GoogleVertexAiChatCompletionModel.buildNonStreamingUri(TEST_LOCATION, TEST_PROJECT_ID, TEST_MODEL_ID);
         assertThat(actualUri, is(expectedUri));
     }

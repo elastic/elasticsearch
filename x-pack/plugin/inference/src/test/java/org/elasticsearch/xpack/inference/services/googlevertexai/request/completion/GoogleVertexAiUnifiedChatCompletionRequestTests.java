@@ -79,10 +79,11 @@ public class GoogleVertexAiUnifiedChatCompletionRequestTests extends ESTestCase 
 
         var uri = URI.create(
             Strings.format(
-                "https://%s-aiplatform.googleapis.com/v1/projects/%s/locations/global/publishers"
+                "https://%s-aiplatform.googleapis.com/v1/projects/%s/locations/%s/publishers"
                     + "/google/models/%s:streamGenerateContent?alt=sse",
                 location,
                 projectId,
+                location,
                 modelId
             )
         );

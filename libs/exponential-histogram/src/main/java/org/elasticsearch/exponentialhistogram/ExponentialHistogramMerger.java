@@ -30,6 +30,9 @@ import java.util.OptionalDouble;
 import java.util.function.DoubleBinaryOperator;
 import java.util.function.LongBinaryOperator;
 
+import static org.elasticsearch.exponentialhistogram.ExponentialScaleUtils.compareExponentiallyScaledValues;
+import static org.elasticsearch.exponentialhistogram.ExponentialScaleUtils.reduceScale;
+
 /**
  * Allows accumulating multiple {@link ExponentialHistogram} into a single one
  * while keeping the bucket count in the result below a given limit.
@@ -55,8 +58,7 @@ public class ExponentialHistogramMerger implements Accountable, Releasable {
      */
     private final MergerFactoryImpl factory;
 
-    // Our algorithm is not in-place, therefore we use two histograms and ping-pong between them
-    // The temporary buffer is managed by the factory to allow sharing between multiple mergers
+    // Only structural changes need a second buffer, shared through the factory.
     @Nullable
     private FixedCapacityExponentialHistogram result;
     private boolean closed = false;
@@ -177,19 +179,9 @@ public class ExponentialHistogramMerger implements Accountable, Releasable {
         return (result == null) ? ExponentialHistogram.empty() : result;
     }
 
-    // This algorithm is very efficient if B has roughly as many buckets as A.
-    // However, if B is much smaller we still have to iterate over all buckets of A.
-    // This can be optimized by buffering the buckets of small histograms and only merging them when we have enough buckets.
-    // The buffered histogram buckets would first be merged with each other, and then be merged with accumulator.
-    //
-    // However, benchmarks of a PoC implementation have shown that this only brings significant improvements
-    // if the accumulator size is 500+ and the merged histograms are smaller than 50 buckets
-    // and otherwise slows down the merging.
-    // It would be possible to only enable the buffering for small histograms,
-    // but the optimization seems not worth the added complexity at this point.
-
     /**
      * Merges the given histogram into the current result.
+     * Updating existing buckets avoids scanning the accumulator without buffering small inputs per group.
      *
      * @param toAdd the histogram to merge
      */
@@ -197,8 +189,262 @@ public class ExponentialHistogramMerger implements Accountable, Releasable {
         if (toAdd.isEmpty()) {
             return;
         }
+        if (result != null && tryAddInPlace(result, toAdd)) {
+            return;
+        }
         ExponentialHistogram a = result == null ? ExponentialHistogram.empty() : result;
         setToMerged(a, toAdd);
+    }
+
+    /**
+     * Fast path for merging {@code toAdd} into {@code target} in place when {@code toAdd} does not require
+     * downscaling {@code target} or increasing its zero threshold. If a bucket of {@code toAdd} is not already
+     * present in {@code target} (or overlaps its zero bucket), falls back to {@link #mergeRemaining} with the
+     * unconsumed tail of {@code toAdd} and still returns {@code true} because the merge is complete.
+     */
+    private boolean tryAddInPlace(FixedCapacityExponentialHistogram target, ExponentialHistogram toAdd) {
+        int scaleReduction = toAdd.scale() - target.scale();
+        if (scaleReduction < 0 || target.scale() > factory.maxScale) {
+            return false;
+        }
+        ZeroBucket targetZb = target.zeroBucket();
+        if (toAdd instanceof CompressedExponentialHistogram compressed) {
+            if (compressed.rawZeroThreshold() != 0.0) {
+                return false;
+            }
+            long addedBucketCount = compressed.encodedData().tryAddInPlace(target, compressed, this);
+            if (addedBucketCount < 0) {
+                return true;
+            }
+            long toAddZeroCount = compressed.valueCount() - addedBucketCount;
+            if (toAddZeroCount > 0) {
+                target.setZeroBucket(targetZb.merge(ZeroBucket.minimalWithCount(toAddZeroCount)));
+            }
+            updateAggregates(target, toAdd);
+            return true;
+        }
+
+        ZeroBucket toAddZb = toAdd.zeroBucket();
+        if (toAddZb.count() > 0 && toAddZb.compareZeroThreshold(targetZb) > 0) {
+            return false;
+        }
+
+        if (toAdd instanceof FixedCapacityExponentialHistogram src) {
+            if (tryAddFixedCapacityRangeInPlace(target, src, false, scaleReduction, targetZb) == false) {
+                return true;
+            }
+            if (tryAddFixedCapacityRangeInPlace(target, src, true, scaleReduction, targetZb) == false) {
+                return true;
+            }
+        } else {
+            if (tryAddIteratorRangeInPlace(target, toAdd, toAdd.negativeBuckets().iterator(), false, scaleReduction, targetZb) == false) {
+                return true;
+            }
+            if (tryAddIteratorRangeInPlace(target, toAdd, toAdd.positiveBuckets().iterator(), true, scaleReduction, targetZb) == false) {
+                return true;
+            }
+        }
+
+        if (toAddZb.count() > 0) {
+            target.setZeroBucket(targetZb.merge(toAddZb));
+        }
+        updateAggregates(target, toAdd);
+        return true;
+    }
+
+    private boolean tryAddFixedCapacityRangeInPlace(
+        FixedCapacityExponentialHistogram target,
+        FixedCapacityExponentialHistogram src,
+        boolean isPositive,
+        int scaleReduction,
+        ZeroBucket targetZb
+    ) {
+        int srcStart = src.rangeStartSlot(isPositive);
+        int srcEnd = src.rangeEndSlot(isPositive);
+        if (srcStart == srcEnd) {
+            return true;
+        }
+        int targetScale = target.scale();
+        int lo = target.rangeStartSlot(isPositive);
+        int end = target.rangeEndSlot(isPositive);
+        boolean checkFirst = targetZb.isMinimalThreshold() == false;
+        boolean anyMutated = false;
+
+        for (int i = srcStart; i < srcEnd; i++) {
+            long idx = reduceScale(src.bucketIndexAt(i), scaleReduction);
+            if (checkFirst) {
+                checkFirst = false;
+                if (compareExponentiallyScaledValues(idx, targetScale, targetZb.index(), targetZb.scale()) < 0) {
+                    finishFixedCapacityFallback(target, src, isPositive, anyMutated, i, srcEnd);
+                    return false;
+                }
+            }
+            int slot = target.findBucketSlot(idx, lo, end);
+            if (slot < 0) {
+                finishFixedCapacityFallback(target, src, isPositive, anyMutated, i, srcEnd);
+                return false;
+            }
+            target.addCountAtSlot(slot, src.bucketCountAt(i));
+            anyMutated = true;
+            lo = scaleReduction == 0 ? slot + 1 : slot;
+        }
+
+        if (anyMutated) {
+            target.invalidateCachedCountsSum(isPositive);
+        }
+        return true;
+    }
+
+    private void finishFixedCapacityFallback(
+        FixedCapacityExponentialHistogram target,
+        FixedCapacityExponentialHistogram src,
+        boolean isPositive,
+        boolean anyMutated,
+        int missedSlot,
+        int srcEnd
+    ) {
+        if (anyMutated) {
+            target.invalidateCachedCountsSum(isPositive);
+        }
+        CopyableBucketIterator remaining = src.iteratorFromSlot(missedSlot, srcEnd);
+        if (isPositive) {
+            mergeRemaining(target, src, ExponentialHistogram.empty().negativeBuckets().iterator(), remaining);
+        } else {
+            mergeRemaining(target, src, remaining, src.positiveBuckets().iterator());
+        }
+    }
+
+    private boolean tryAddIteratorRangeInPlace(
+        FixedCapacityExponentialHistogram target,
+        ExponentialHistogram toAdd,
+        CopyableBucketIterator it,
+        boolean isPositive,
+        int scaleReduction,
+        ZeroBucket targetZb
+    ) {
+        if (it.hasNext() == false) {
+            return true;
+        }
+        int targetScale = target.scale();
+        int lo = target.rangeStartSlot(isPositive);
+        int end = target.rangeEndSlot(isPositive);
+        boolean checkFirst = targetZb.isMinimalThreshold() == false;
+        boolean anyMutated = false;
+
+        while (it.hasNext()) {
+            long count = it.peekCount();
+            if (count == 0) {
+                it.advance();
+                continue;
+            }
+            long idx = reduceScale(it.peekIndex(), scaleReduction);
+            if (checkFirst) {
+                checkFirst = false;
+                if (compareExponentiallyScaledValues(idx, targetScale, targetZb.index(), targetZb.scale()) < 0) {
+                    finishIteratorFallback(target, toAdd, isPositive, anyMutated, it);
+                    return false;
+                }
+            }
+            int slot = target.findBucketSlot(idx, lo, end);
+            if (slot < 0) {
+                finishIteratorFallback(target, toAdd, isPositive, anyMutated, it);
+                return false;
+            }
+            target.addCountAtSlot(slot, count);
+            anyMutated = true;
+            lo = scaleReduction == 0 ? slot + 1 : slot;
+            it.advance();
+        }
+
+        if (anyMutated) {
+            target.invalidateCachedCountsSum(isPositive);
+        }
+        return true;
+    }
+
+    private void finishIteratorFallback(
+        FixedCapacityExponentialHistogram target,
+        ExponentialHistogram toAdd,
+        boolean isPositive,
+        boolean anyMutated,
+        CopyableBucketIterator remaining
+    ) {
+        if (anyMutated) {
+            target.invalidateCachedCountsSum(isPositive);
+        }
+        if (isPositive) {
+            mergeRemaining(target, toAdd, ExponentialHistogram.empty().negativeBuckets().iterator(), remaining);
+        } else {
+            mergeRemaining(target, toAdd, remaining, toAdd.positiveBuckets().iterator());
+        }
+    }
+
+    private static void updateAggregates(FixedCapacityExponentialHistogram target, ExponentialHistogram toAdd) {
+        target.setSum(target.sum() + toAdd.sum());
+        target.setMin(nanAwareAggregate(target.min(), toAdd.min(), Math::min));
+        target.setMax(nanAwareAggregate(target.max(), toAdd.max(), Math::max));
+    }
+
+    private static void undoPrefix(
+        FixedCapacityExponentialHistogram target,
+        BucketIterator input,
+        BucketIterator remaining,
+        boolean positive
+    ) {
+        long stop = remaining.hasNext() ? remaining.peekIndex() : Long.MAX_VALUE;
+        int reduction = input.scale() - target.scale();
+        int start = target.rangeStartSlot(positive);
+        int end = target.rangeEndSlot(positive);
+        while (input.hasNext() && input.peekIndex() < stop) {
+            if (input.peekCount() != 0) {
+                int slot = target.findBucketSlot(reduceScale(input.peekIndex(), reduction), start, end);
+                target.addCountAtSlot(slot, -input.peekCount());
+            }
+            input.advance();
+        }
+    }
+
+    void mergeRemaining(
+        FixedCapacityExponentialHistogram target,
+        ExponentialHistogram toAdd,
+        CopyableBucketIterator remainingNegB,
+        CopyableBucketIterator remainingPosB
+    ) {
+        ZeroBucket zeroBucket = target.zeroBucket().merge(toAdd.zeroBucket());
+        int maxBuckets = populatedBucketCount(target) + populatedBucketCount(toAdd);
+        FixedCapacityExponentialHistogram buffer;
+        try {
+            buffer = factory.acquireBuffer(maxBuckets);
+        } catch (RuntimeException e) {
+            // Replay only on breaker failure so that successful merges need no undo buffer.
+            undoPrefix(target, toAdd.negativeBuckets().iterator(), remainingNegB, false);
+            if (remainingNegB.hasNext() == false) {
+                undoPrefix(target, toAdd.positiveBuckets().iterator(), remainingPosB, true);
+            }
+            throw e;
+        }
+        try {
+            buffer.setSum(target.sum() + toAdd.sum());
+            buffer.setMin(nanAwareAggregate(target.min(), toAdd.min(), Math::min));
+            buffer.setMax(nanAwareAggregate(target.max(), toAdd.max(), Math::max));
+
+            mergeBucketsInto(
+                zeroBucket,
+                target.negativeBuckets().iterator(),
+                target.positiveBuckets().iterator(),
+                remainingNegB,
+                remainingPosB,
+                target.scale(),
+                Long::sum,
+                buffer,
+                maxBuckets
+            );
+            FixedCapacityExponentialHistogram temp = result;
+            result = buffer;
+            buffer = temp;
+        } finally {
+            factory.releaseBuffer(buffer);
+        }
     }
 
     public void setToMerged(ExponentialHistogram a, ExponentialHistogram b) {
@@ -214,7 +460,8 @@ public class ExponentialHistogramMerger implements Accountable, Releasable {
         ZeroBucket zeroBucket = a.zeroBucket().merge(b.zeroBucket());
 
         // Merging never increases the number of buckets, so the result has at most as many buckets as both inputs combined
-        FixedCapacityExponentialHistogram buffer = factory.acquireBuffer(populatedBucketCount(a) + populatedBucketCount(b));
+        int maxBuckets = populatedBucketCount(a) + populatedBucketCount(b);
+        FixedCapacityExponentialHistogram buffer = factory.acquireBuffer(maxBuckets);
         try {
 
             buffer.setSum(a.sum() + b.sum());
@@ -223,7 +470,7 @@ public class ExponentialHistogramMerger implements Accountable, Releasable {
 
             int targetScale = Math.min(factory.maxScale, Math.min(a.scale(), b.scale()));
 
-            mergeBucketsInto(zeroBucket, negBucketsA, posBucketsA, negBucketsB, posBucketsB, targetScale, Long::sum, buffer);
+            mergeBucketsInto(zeroBucket, negBucketsA, posBucketsA, negBucketsB, posBucketsB, targetScale, Long::sum, buffer, maxBuckets);
             FixedCapacityExponentialHistogram temp = result;
             result = buffer;
             buffer = temp;
@@ -244,18 +491,20 @@ public class ExponentialHistogramMerger implements Accountable, Releasable {
         CopyableBucketIterator posBucketsB,
         int targetScale,
         LongBinaryOperator countCombineFunction,
-        FixedCapacityExponentialHistogram output
+        FixedCapacityExponentialHistogram output,
+        int maxOutputBuckets
     ) {
-        DownscaleStats downscaleStats = factory.downscaleStats;
+        boolean canOverflow = maxOutputBuckets > output.getCapacity();
+        DownscaleStats downscaleStats = canOverflow ? factory.downscaleStats : null;
         MergingBucketIterator positiveMerged = new MergingBucketIterator(
-            posBucketsA.copy(),
-            posBucketsB.copy(),
+            canOverflow ? posBucketsA.copy() : posBucketsA,
+            canOverflow ? posBucketsB.copy() : posBucketsB,
             targetScale,
             countCombineFunction
         );
         MergingBucketIterator negativeMerged = new MergingBucketIterator(
-            negBucketsA.copy(),
-            negBucketsB.copy(),
+            canOverflow ? negBucketsA.copy() : negBucketsA,
+            canOverflow ? negBucketsB.copy() : negBucketsB,
             targetScale,
             countCombineFunction
         );
@@ -267,11 +516,14 @@ public class ExponentialHistogramMerger implements Accountable, Releasable {
         // If we fail, we reduce the target scale to make everything fit and redo the merge
 
         output.resetBuckets(targetScale);
-        downscaleStats.reset();
+        if (downscaleStats != null) {
+            downscaleStats.reset();
+        }
         int overflowCount = putBuckets(output, negativeMerged, false, downscaleStats);
         overflowCount += putBuckets(output, positiveMerged, true, downscaleStats);
 
         if (overflowCount > 0) {
+            assert canOverflow : "Unexpected overflow when maxOutputBuckets <= output capacity";
             // UDD-sketch approach: decrease the scale and retry.
             int reduction = downscaleStats.getRequiredScaleReductionToReduceBucketCountBy(overflowCount);
             targetScale -= reduction;
@@ -435,7 +687,8 @@ public class ExponentialHistogramMerger implements Accountable, Releasable {
         };
 
         // Buckets only present in b are clamped to zero and dropped, so the result never has more buckets than a
-        FixedCapacityExponentialHistogram buffer = factory.acquireBuffer(populatedBucketCount(a));
+        int maxBuckets = populatedBucketCount(a);
+        FixedCapacityExponentialHistogram buffer = factory.acquireBuffer(maxBuckets);
         try {
             mergeBucketsInto(
                 subtractedZeroBucket,
@@ -445,7 +698,8 @@ public class ExponentialHistogramMerger implements Accountable, Releasable {
                 posBucketsB,
                 Math.min(a.scale(), b.scale()),
                 bucketDifferenceOperator,
-                buffer
+                buffer,
+                maxBuckets
             );
 
             // we might have clamped negative buckets away, so we need to scale down the remaining buckets to compensate for that

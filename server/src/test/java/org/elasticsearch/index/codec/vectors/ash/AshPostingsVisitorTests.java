@@ -11,12 +11,14 @@ package org.elasticsearch.index.codec.vectors.ash;
 
 import org.apache.lucene.index.FloatVectorValues;
 import org.apache.lucene.index.VectorSimilarityFunction;
+import org.apache.lucene.search.TopKnnCollector;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.elasticsearch.index.codec.vectors.VectorTestUtils;
+import org.elasticsearch.index.codec.vectors.diskbbq.PostingMetadata;
 import org.elasticsearch.search.vectors.CountingQueryTransformCache;
 import org.elasticsearch.test.ESTestCase;
 
@@ -113,6 +115,51 @@ public class AshPostingsVisitorTests extends ESTestCase {
             AshPostingsVisitor second = slicedVisitor(projection, query, input, layout, centroid, values, sliceEnd, docs, transforms);
             assertThat(transforms.computed(), equalTo(1));
             assertThat(second.preparedQuery, sameInstance(first.preparedQuery));
+        }
+    }
+
+    /** A sliced visitor must use its own posting's centroid and the tail block's column stride. */
+    public void testSlicedScoreCorrections() throws IOException {
+        float[] centroid = new float[ORIGINAL_DIM];
+        centroid[0] = 1f;
+        float[] doc = centroid.clone();
+        doc[1] = 1f;
+        var values = FloatVectorValues.fromFloats(List.of(centroid, doc), ORIGINAL_DIM);
+        for (AshCodeLayout layout : AshCodeLayout.values()) {
+            try (Directory dir = new ByteBuffersDirectory()) {
+                try (IndexOutput out = dir.createOutput("postings", IOContext.DEFAULT)) {
+                    out.writeVInt(2);
+                    out.writeVInt(0);
+                    out.writeInt(Float.floatToIntBits(1f));
+                    out.writeByte((byte) 0); // No doc IDs in a sliced flush.
+                    int bytes = 2 * layout.codeBytes(N_DIMS);
+                    out.writeBytes(new byte[bytes], bytes);
+                    // Query equals the centroid. Zero scales and offsets make the raw codes irrelevant.
+                    for (float value : new float[] { 0f, 0f, 0f, 0f, 1f, 1f, 0f, 1f }) {
+                        out.writeInt(Float.floatToIntBits(value));
+                    }
+                }
+                try (IndexInput input = dir.openInput("postings", IOContext.DEFAULT)) {
+                    var visitor = slicedVisitor(
+                        randomProjection(),
+                        centroid,
+                        input,
+                        layout,
+                        centroid,
+                        values,
+                        1,
+                        2,
+                        new CountingQueryTransformCache()
+                    );
+                    visitor.resetPostingsScorer(new PostingMetadata(0, input.length(), 0, 0f));
+                    var collector = new TopKnnCollector(1, Integer.MAX_VALUE);
+                    assertEquals(1, visitor.visit(collector));
+                    var hit = collector.topDocs().scoreDocs[0];
+                    assertEquals(1, hit.doc);
+                    assertEquals(0.5f, hit.score, 0f);
+                    assertEquals(input.length(), input.getFilePointer());
+                }
+            }
         }
     }
 

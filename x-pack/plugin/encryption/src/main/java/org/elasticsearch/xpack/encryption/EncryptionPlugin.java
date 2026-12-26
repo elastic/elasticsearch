@@ -77,8 +77,6 @@ public class EncryptionPlugin extends Plugin
     private volatile Settings pekSettings;
 
     private final PasswordPekEncryption pekEncryption = new PasswordPekEncryption(() -> this.pekSettings);
-    private final ProjectEncryptionKeyMetadata.DegradedBlobHolder degradedBlobHolder =
-        new ProjectEncryptionKeyMetadata.DegradedBlobHolder();
 
     public EncryptionPlugin(Settings settings) {
         this.stateless = DiscoveryNode.isStateless(settings);
@@ -129,6 +127,7 @@ public class EncryptionPlugin extends Plugin
             services.projectResolver(),
             pekService,
             pekEncryption,
+            handlerRegistry,
             coordinator::nodesThatCannotPersist,
             persistsClusterState
         );
@@ -165,6 +164,10 @@ public class EncryptionPlugin extends Plugin
         Settings updated = ProjectEncryptionKeyPasswordSettings.cloneSettings(settings);
         if (persistsClusterState && state != null && PasswordPekEncryption.passwordsFromClusterSecrets(state, stateless) == false) {
             ProjectEncryptionKeyPasswordSettings.validateReload(pekEncryption.canWrapForGateway(), updated);
+            // on stateless only the elected master persists the key
+            if (stateless == false || state.nodes().isLocalNodeElectedMaster()) {
+                pekEncryption.validateReloadKeepsCopyReadable(pekSettings, updated);
+            }
         }
         this.pekSettings = updated;
         KeyRotationCoordinator localCoordinator = this.coordinator.get();
@@ -280,7 +283,7 @@ public class EncryptionPlugin extends Plugin
             new NamedWriteableRegistry.Entry(
                 Metadata.ProjectCustom.class,
                 ProjectEncryptionKeyMetadata.TYPE,
-                in -> new ProjectEncryptionKeyMetadata(in, pekEncryption, degradedBlobHolder)
+                in -> new ProjectEncryptionKeyMetadata(in, pekEncryption)
             ),
             new NamedWriteableRegistry.Entry(NamedDiff.class, ProjectEncryptionKeyMetadata.TYPE, ProjectEncryptionKeyMetadata::readDiffFrom)
         );
@@ -292,7 +295,7 @@ public class EncryptionPlugin extends Plugin
             new NamedXContentRegistry.Entry(
                 Metadata.ProjectCustom.class,
                 new ParseField(ProjectEncryptionKeyMetadata.TYPE),
-                parser -> ProjectEncryptionKeyMetadata.fromXContent(parser, pekEncryption, degradedBlobHolder)
+                parser -> ProjectEncryptionKeyMetadata.fromXContent(parser, pekEncryption)
             )
         );
     }

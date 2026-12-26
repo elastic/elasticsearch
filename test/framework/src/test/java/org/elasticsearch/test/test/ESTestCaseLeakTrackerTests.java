@@ -10,11 +10,15 @@
 package org.elasticsearch.test.test;
 
 import org.elasticsearch.core.AbstractRefCounted;
+import org.elasticsearch.core.Assertions;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.transport.LeakTracker;
 
+import java.io.IOException;
+
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.instanceOf;
 
 public class ESTestCaseLeakTrackerTests extends ESTestCase {
 
@@ -27,10 +31,12 @@ public class ESTestCaseLeakTrackerTests extends ESTestCase {
     }
 
     public void testUnclosedWrapFailsVerify() throws Exception {
+        assumeLeakTrackingEnabled();
         new UnclosedWrapFixture().assertTeardownDetectsLeak();
     }
 
     public void testFailureMessageMentionsLeak() throws Exception {
+        assumeLeakTrackingEnabled();
         new UnclosedWrapFixture().assertMessageContainsCreatedAt();
     }
 
@@ -40,7 +46,24 @@ public class ESTestCaseLeakTrackerTests extends ESTestCase {
     }
 
     public void testUnclosedSearchHitFailsVerify() throws Exception {
+        assumeLeakTrackingEnabled();
         new UnclosedSearchHitFixture().assertTeardownDetectsLeak();
+    }
+
+    public void testTeardownReportsLeakEvenIfCleanupFails() {
+        assumeLeakTrackingEnabled();
+        var closeFailure = new IOException("deferred close failed");
+        try (var leaked = LeakTracker.track(new Object()); var released = LeakTracker.track(new Object())) {
+            closeBeforeLeakCheck(() -> { throw closeFailure; });
+            closeBeforeLeakCheck(released::close);
+
+            var failure = expectThrows(IOException.class, this::verifyNoOutstandingLeakTrackerLeaks);
+            assertSame(closeFailure, failure);
+            assertEquals(1, failure.getSuppressed().length);
+            var leakReport = failure.getSuppressed()[0];
+            assertThat(leakReport, instanceOf(AssertionError.class));
+            assertThat(leakReport.getMessage(), containsString("Leaked resources (1)"));
+        }
     }
 
     public void testFreshCollectorAfterClearIsEmpty() {
@@ -54,6 +77,10 @@ public class ESTestCaseLeakTrackerTests extends ESTestCase {
 
     public void testTeardownWithoutBeforeDoesNotThrow() throws Exception {
         new SkippedBeforeFixture().verifyNoOutstandingLeakTrackerLeaks();
+    }
+
+    private static void assumeLeakTrackingEnabled() {
+        assumeTrue("Leak tracking requires assertions", Assertions.ENABLED);
     }
 
     private static final class SkippedBeforeFixture extends ESTestCase {

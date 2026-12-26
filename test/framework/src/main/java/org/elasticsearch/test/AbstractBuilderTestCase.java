@@ -797,7 +797,9 @@ public abstract class AbstractBuilderTestCase extends ESTestCase {
         }
 
         @Override
-        public void close() throws IOException {}
+        public void close() throws IOException {
+            mapperService.close();
+        }
 
         SearchExecutionContext createShardContext(IndexSearcher searcher) {
             return new SearchExecutionContext(

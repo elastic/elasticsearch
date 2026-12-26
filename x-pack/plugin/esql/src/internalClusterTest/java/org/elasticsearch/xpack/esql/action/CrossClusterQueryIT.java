@@ -137,6 +137,28 @@ public class CrossClusterQueryIT extends AbstractCrossClusterTestCase {
         }
     }
 
+    public void testQueryWithAllRemoteClustersExcluded() throws Exception {
+        setupTwoClusters();
+        String remoteIndex = REMOTE_CLUSTER_1 + ":" + REMOTE_INDEX;
+        for (String index : List.of(LOCAL_INDEX, remoteIndex)) {
+            try (var response = runQuery("FROM " + index, true)) {
+                assertThat("control query for [" + index + "]", getValuesList(response), hasSize(greaterThan(0)));
+            }
+        }
+
+        var emptyExpressions = emptyIndexExpressions();
+        emptyExpressions.add(new String[] { remoteIndex, "-" + REMOTE_CLUSTER_1 + ":*" });
+        emptyExpressions.add(new String[] { "missing*:index" });
+        for (String[] expressions : emptyExpressions) {
+            String query = "FROM " + Strings.arrayToCommaDelimitedString(expressions);
+            try (var response = runQuery(query, true)) {
+                assertTrue(query, getValuesList(response).isEmpty());
+                assertFalse(query, response.isPartial());
+                assertTrue(query, response.getExecutionInfo().clusterAliases().isEmpty());
+            }
+        }
+    }
+
     public void testSearchesAgainstNonMatchingIndicesWithLocalOnly() throws Exception {
         Map<String, Object> testClusterInfo = setupTwoClusters();
         String localIndex = (String) testClusterInfo.get("local.index");

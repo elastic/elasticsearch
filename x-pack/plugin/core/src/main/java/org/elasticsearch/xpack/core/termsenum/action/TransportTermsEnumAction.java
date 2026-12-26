@@ -21,7 +21,6 @@ import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.DefaultShardOperationFailedException;
 import org.elasticsearch.action.support.HandledTransportAction;
-import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.broadcast.BroadcastShardOperationFailedException;
 import org.elasticsearch.cluster.ProjectState;
 import org.elasticsearch.cluster.block.ClusterBlockException;
@@ -99,7 +98,7 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
 
 import static org.elasticsearch.action.search.TransportSearchHelper.checkCCSVersionCompatibility;
 import static org.elasticsearch.core.Strings.format;
-import static org.elasticsearch.search.crossproject.CrossProjectIndexResolutionValidator.indicesOptionsForCrossProjectFanout;
+import static org.elasticsearch.search.crossproject.CrossProjectIndexResolutionValidator.groupIndicesForCrossProjectFanout;
 import static org.elasticsearch.xpack.core.security.SecurityField.DOCUMENT_LEVEL_SECURITY_FEATURE;
 
 public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRequest, TermsEnumResponse> {
@@ -570,10 +569,9 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
             }
 
             this.resolveCrossProject = crossProjectModeDecider.resolvesCrossProject(request);
-            IndicesOptions groupingOptions = resolveCrossProject
-                ? indicesOptionsForCrossProjectFanout(request.indicesOptions())
-                : request.indicesOptions();
-            this.remoteClusterIndices = remoteClusterService.groupIndices(groupingOptions, request.indices());
+            this.remoteClusterIndices = resolveCrossProject
+                ? groupIndicesForCrossProjectFanout(remoteClusterService, request.indicesOptions(), request.indices(), true)
+                : remoteClusterService.groupIndices(request.indicesOptions(), request.indices());
             this.localIndices = remoteClusterIndices.remove(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
 
             // update to concrete indices

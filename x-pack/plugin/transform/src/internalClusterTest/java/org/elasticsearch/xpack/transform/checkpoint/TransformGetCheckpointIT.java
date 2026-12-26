@@ -14,8 +14,10 @@ import org.elasticsearch.action.admin.indices.refresh.RefreshRequest;
 import org.elasticsearch.action.admin.indices.stats.IndicesStatsResponse;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.test.NodeRoles;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.core.transform.action.GetCheckpointAction;
 import org.elasticsearch.xpack.transform.TransformSingleNodeTestCase;
@@ -38,6 +40,11 @@ import static org.hamcrest.Matchers.startsWith;
  * Test suite for checkpointing using transform getcheckpoint API
  */
 public class TransformGetCheckpointIT extends TransformSingleNodeTestCase {
+
+    @Override
+    protected Settings nodeSettings() {
+        return NodeRoles.remoteClusterClientNode(super.nodeSettings());
+    }
 
     public void testGetCheckpoint() throws Exception {
         final String indexNamePrefix = "test_index-";

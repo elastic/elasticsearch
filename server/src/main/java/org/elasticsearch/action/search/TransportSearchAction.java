@@ -525,12 +525,11 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 namedWriteableRegistry
             );
         } else {
-            resolvedIndices = ResolvedIndices.resolveWithIndexNamesAndOptions(
-                original.indices(),
-                resolutionIdxOpts,
+            var groups = remoteClusterService.groupIndices(resolutionIdxOpts, original.indices(), true, original.indicesOptions());
+            resolvedIndices = ResolvedIndices.resolveWithClusterGroups(
+                groups,
                 projectState.metadata(),
                 indexNameExpressionResolver,
-                remoteClusterService,
                 timeProvider.absoluteStartMillis()
             );
             frozenIndexCheck(resolvedIndices);

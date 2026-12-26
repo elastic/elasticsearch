@@ -63,6 +63,7 @@ import org.elasticsearch.indices.InvalidIndexNameException;
 import org.elasticsearch.indices.TestIndexNameExpressionResolver;
 import org.elasticsearch.license.MockLicenseState;
 import org.elasticsearch.protocol.xpack.graph.GraphExploreRequest;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
 import org.elasticsearch.search.crossproject.NoMatchingProjectException;
 import org.elasticsearch.search.crossproject.ProjectRoutingInfo;
@@ -1364,6 +1365,26 @@ public class IndicesAndAliasesResolverTests extends ESTestCase {
         ResolvedIndexExpressions actual = request.getResolvedIndexExpressions();
         assertThat(actual, is(notNullValue()));
         assertThat(actual.expressions(), is(empty()));
+    }
+
+    public void testSearchWithNoMatchingRemoteClusters() {
+        var authorized = buildAuthorizedIndices(user, TransportSearchAction.TYPE.name());
+        for (String[] expressions : List.of(
+            new String[] { "remote:indexName", "-remote:*" },
+            new String[] { "missing*:indexName" },
+            new String[] { "-missing*:*" }
+        )) {
+            for (boolean ignoreUnavailable : List.of(false, true)) {
+                var lenientOptions = IndicesOptions.fromOptions(ignoreUnavailable, true, true, false);
+                var allowed = new SearchRequest(expressions).indicesOptions(lenientOptions);
+                assertNoIndices(allowed, resolveIndices(allowed, authorized));
+
+                var strictOptions = IndicesOptions.fromOptions(ignoreUnavailable, false, true, false);
+                var strict = new SearchRequest(expressions).indicesOptions(strictOptions);
+                var exception = expectThrows(IndexNotFoundException.class, () -> resolveIndices(strict, authorized));
+                assertEquals(RestStatus.NOT_FOUND, exception.status());
+            }
+        }
     }
 
     public void testSearchWithRemoteAndLocalIndices() {
@@ -3508,6 +3529,36 @@ public class IndicesAndAliasesResolverTests extends ESTestCase {
                 resolvedIndexExpression(excludeExpression, Set.of(), NONE, Set.of(excludeExpression))
             )
         );
+    }
+
+    public void testCpsKeepsOriginalExpressionsForAnExcludedProject() {
+        when(crossProjectModeDecider.resolvesCrossProject(any(IndicesRequest.Replaceable.class))).thenReturn(true);
+        var authorized = buildAuthorizedIndices(user, TransportSearchAction.TYPE.name());
+        var targetProjects = new TargetProjects(createRandomProjectWithAlias("local"), List.of(createRandomProjectWithAlias("P1")));
+        String include = "P1:missing";
+        String exclude = "-P1:*";
+        for (boolean allowNoIndices : List.of(false, true)) {
+            var options = IndicesOptions.fromOptions(false, allowNoIndices, true, false);
+            var request = new SearchRequest(include, exclude).indicesOptions(options);
+            var resolved = defaultIndicesResolver.resolveIndicesAndAliases(
+                TransportSearchAction.TYPE.name(),
+                request,
+                projectMetadata,
+                authorized,
+                targetProjects
+            );
+
+            assertThat(resolved.getLocal(), emptyIterable());
+            assertThat(resolved.getRemote(), contains(include, exclude));
+            assertThat(request.indices(), arrayContaining(include, exclude));
+            assertThat(
+                request.getResolvedIndexExpressions().expressions(),
+                contains(
+                    resolvedIndexExpression(include, Set.of(), NONE, Set.of(include)),
+                    resolvedIndexExpression(exclude, Set.of(), NONE, Set.of(exclude))
+                )
+            );
+        }
     }
 
     public void testCpsResolveIndexWithQualifiedRemoteWildcardExclusions() {

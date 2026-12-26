@@ -1092,6 +1092,17 @@ public class EsqlCCSUtilsTests extends ESTestCase {
         assertThat(EsqlCCSUtils.concreteIndexRequested(","), equalTo(false));
     }
 
+    public void testInitCrossClusterStateWithoutRemainingClusters() {
+        var executionInfo = createEsqlExecutionInfo(true);
+        initCrossClusterState((options, expressions, returnLocalAll) -> {
+            assertFalse(returnLocalAll);
+            assertArrayEquals(new String[] { "remote:index", "-remote:*" }, expressions);
+            return new HashMap<>();
+        }, null, Set.of(new IndexPattern(EMPTY, "remote:index,-remote:*")), executionInfo);
+        assertTrue(executionInfo.clusterAliases().isEmpty());
+        assertFalse(executionInfo.isCrossClusterSearch());
+    }
+
     public void testInitCrossClusterState() {
         final TestIndicesExpressionGrouper indicesGrouper = new TestIndicesExpressionGrouper();
 

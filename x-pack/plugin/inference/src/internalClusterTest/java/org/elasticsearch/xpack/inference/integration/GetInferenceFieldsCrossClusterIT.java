@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.inference.integration;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.RemoteClusterClient;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.inference.DataFormat;
@@ -126,6 +127,28 @@ public class GetInferenceFieldsCrossClusterIT extends AbstractMultiClustersTestC
             "foo"
         );
         assertFailedRequest.accept(wildcardClusterAndIndexRequest);
+    }
+
+    public void testNoMatchingRemoteIndicesReturnsNoInferenceFields() {
+        var client = client(LOCAL_CLUSTER);
+        var fields = generateDefaultWeightFieldMap(Set.of(INFERENCE_FIELD));
+        var localRequest = new GetInferenceFieldsInternalAction.Request(new String[] { INDEX_NAME }, fields, false, false, "foo");
+        var localResponse = client.execute(GetInferenceFieldsInternalAction.INSTANCE, localRequest).actionGet(TEST_REQUEST_TIMEOUT);
+        assertInferenceFieldsMap(
+            localResponse.getInferenceFieldsMap(),
+            Map.of(INDEX_NAME, Set.of(new GetInferenceFieldsIT.InferenceFieldWithTestMetadata(INFERENCE_FIELD, INFERENCE_ID, 1.0f)))
+        );
+        assertInferenceResultsMap(localResponse.getInferenceResultsMap(), Map.of(INFERENCE_ID, TextExpansionResults.class));
+
+        var emptyExpressions = emptyIndexExpressions();
+        emptyExpressions.add(new String[] { REMOTE_CLUSTER + ":" + INDEX_NAME, "-" + REMOTE_CLUSTER + ":*" });
+        for (String[] expressions : emptyExpressions) {
+            String pattern = Strings.arrayToCommaDelimitedString(expressions);
+            var request = new GetInferenceFieldsInternalAction.Request(expressions, fields, false, false, "foo");
+            var response = client.execute(GetInferenceFieldsInternalAction.INSTANCE, request).actionGet(TEST_REQUEST_TIMEOUT);
+            assertTrue("inference fields should be empty for [" + pattern + "]", response.getInferenceFieldsMap().isEmpty());
+            assertTrue("inference results should be empty for [" + pattern + "]", response.getInferenceResultsMap().isEmpty());
+        }
     }
 
     public void testRemoteClusterAction() {

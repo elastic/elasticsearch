@@ -35,8 +35,6 @@ public abstract class RemoteClusterAware implements LinkedProjectConfigService.L
     public static final char REMOTE_CLUSTER_INDEX_SEPARATOR = ':';
     public static final String LOCAL_CLUSTER_GROUP_KEY = "";
     public static final String CCS_CHAINING_DEPRECATION_WARNING = "Index name [{}] contains multiple cluster prefixes, which is deprecated";
-    public static final String ALL_INDICES_EXCLUDED_MESSAGE_PREFIX =
-        "The '-' exclusions in the index expression list excludes all indexes. Nothing to search.";
 
     protected final Settings settings;
     private final String nodeName;
@@ -142,7 +140,7 @@ public abstract class RemoteClusterAware implements LinkedProjectConfigService.L
     /**
      * Groups indices per cluster by splitting remote cluster-alias, index-name pairs on {@link #REMOTE_CLUSTER_INDEX_SEPARATOR}. All
      * indices per cluster are collected as a list in the returned map keyed by the cluster alias. Local indices are grouped under
-     * {@link #LOCAL_CLUSTER_GROUP_KEY}. The returned map is mutable.
+     * {@link #LOCAL_CLUSTER_GROUP_KEY}. The returned map is mutable and can be empty, including when all groups are excluded.
      *
      * This method supports excluding clusters by using the {@code -cluster:*} index expression.
      * Expressions are processed left to right, and order is significant: a cluster can only be excluded if it has been included
@@ -165,7 +163,6 @@ public abstract class RemoteClusterAware implements LinkedProjectConfigService.L
     protected Map<String, List<String>> groupClusterIndices(Set<String> remoteClusterNames, String[] requestIndices) {
         Map<String, List<String>> perClusterIndices = new HashMap<>();
         Set<String> everIncluded = new HashSet<>();
-        boolean hasExclusions = false;
         for (String index : requestIndices) {
             // ensure that `index` is a remote name and not a datemath expression which includes ':' symbol
             // Remote names can not start with '<' so we are assuming that if the first character is '<' then it is a datemath expression.
@@ -195,7 +192,6 @@ public abstract class RemoteClusterAware implements LinkedProjectConfigService.L
                     Tuple<String, String> indexAndSelector = IndexNameExpressionResolver.splitSelectorExpression(indexName);
                     String indexPart = indexAndSelector.v1();
                     String selectorString = indexAndSelector.v2();
-                    hasExclusions = true;
                     if (indexPart.equals("*")) {
                         if (selectorString != null) {
                             throw new IllegalArgumentException(
@@ -248,9 +244,6 @@ public abstract class RemoteClusterAware implements LinkedProjectConfigService.L
             } else {
                 perClusterIndices.computeIfAbsent(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY, k -> new ArrayList<>()).add(index);
             }
-        }
-        if (hasExclusions && perClusterIndices.isEmpty()) {
-            throw new IllegalArgumentException(ALL_INDICES_EXCLUDED_MESSAGE_PREFIX + " Input: [" + String.join(",", requestIndices) + "]");
         }
         return perClusterIndices;
     }

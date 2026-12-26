@@ -1,0 +1,5 @@
+area: CCS
+issues: []
+pr: 171509
+summary: Fix handling of index expressions resolving to empty for CCS/CPS
+type: bug

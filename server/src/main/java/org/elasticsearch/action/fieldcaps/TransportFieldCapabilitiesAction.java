@@ -96,6 +96,7 @@ import java.util.stream.Collectors;
 
 import static org.elasticsearch.action.fieldcaps.FieldCapabilitiesRequest.RESOLVED_FIELDS_CAPS;
 import static org.elasticsearch.action.search.TransportSearchHelper.checkCCSVersionCompatibility;
+import static org.elasticsearch.search.crossproject.CrossProjectIndexResolutionValidator.groupIndicesForCrossProjectFanout;
 import static org.elasticsearch.search.crossproject.CrossProjectIndexResolutionValidator.indicesOptionsForCrossProjectFanout;
 
 public class TransportFieldCapabilitiesAction extends HandledTransportAction<FieldCapabilitiesRequest, FieldCapabilitiesResponse> {
@@ -219,12 +220,10 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
         final var minTransportVersion = new AtomicReference<>(clusterService.state().getMinTransportVersion());
         final IndicesOptions originalIndicesOptions = request.indicesOptions();
         final boolean resolveCrossProject = crossProjectModeDecider.resolvesCrossProject(request);
-        final Map<String, OriginalIndices> remoteClusterIndices = transportService.getRemoteClusterService()
-            .groupIndices(
-                resolveCrossProject ? indicesOptionsForCrossProjectFanout(originalIndicesOptions) : originalIndicesOptions,
-                request.indices(),
-                request.returnLocalAll()
-            );
+        final var remoteClusterService = transportService.getRemoteClusterService();
+        final Map<String, OriginalIndices> remoteClusterIndices = resolveCrossProject
+            ? groupIndicesForCrossProjectFanout(remoteClusterService, originalIndicesOptions, request.indices(), request.returnLocalAll())
+            : remoteClusterService.groupIndices(originalIndicesOptions, request.indices(), request.returnLocalAll());
         final OriginalIndices localIndices = remoteClusterIndices.remove(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
 
         final String[] concreteLocalIndices;
@@ -243,8 +242,7 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
             // only if the request is includeResolvedTo()
             List<ResolvedIndexExpression> resolvedLocallyList = new ArrayList<>();
             if (localIndices == null) {
-                // in the case we have one or more remote indices but no local we don't expand to all local indices
-                // in this case resolvedLocallyList will remain empty
+                // No local group means the request did not select local indices, even if it selected no remotes either.
                 concreteLocalIndices = Strings.EMPTY_ARRAY;
             } else {
                 concreteLocalIndices = indexNameExpressionResolver.concreteIndexNames(projectState.metadata(), localIndices);

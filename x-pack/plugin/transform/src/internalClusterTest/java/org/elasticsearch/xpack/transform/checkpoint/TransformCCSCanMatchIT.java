@@ -295,7 +295,6 @@ public class TransformCCSCanMatchIT extends AbstractMultiClustersTestCase {
 
     /**
      * A source whose only expressions are cluster wildcards matching no registered remote must not checkpoint local indices.
-     * {@code RemoteClusterService.groupIndices} returns an empty local group for such input, which means local {@code _all}.
      */
     public void testGetCheckpointAction_UnmatchedRemoteClusterWildcardDoesNotCheckpointLocalIndices() throws InterruptedException {
         testGetCheckpointAction(
@@ -305,6 +304,12 @@ public class TransformCCSCanMatchIT extends AbstractMultiClustersTestCase {
             QueryBuilders.matchAllQuery(),
             Set.of()
         );
+    }
+
+    public void testGetCheckpointAction_AllRemoteClustersExcluded() throws InterruptedException {
+        for (var expressions : emptyIndexExpressions()) {
+            testGetCheckpointAction(client().threadPool().getThreadContext(), null, expressions, QueryBuilders.matchAllQuery(), Set.of());
+        }
     }
 
     private void testGetCheckpointAction(

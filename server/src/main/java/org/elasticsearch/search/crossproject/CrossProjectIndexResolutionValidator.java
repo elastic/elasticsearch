@@ -13,6 +13,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchSecurityException;
+import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.ResolvedIndexExpression;
 import org.elasticsearch.action.ResolvedIndexExpressions;
 import org.elasticsearch.action.support.IndicesOptions;
@@ -21,6 +22,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.transport.RemoteClusterAware;
+import org.elasticsearch.transport.RemoteClusterService;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -334,6 +336,23 @@ public class CrossProjectIndexResolutionValidator {
             .wildcardOptions(IndicesOptions.WildcardOptions.builder(indicesOptions.wildcardOptions()).allowEmptyExpressions(true).build())
             .crossProjectModeOptions(IndicesOptions.CrossProjectModeOptions.DEFAULT)
             .build();
+    }
+
+    /**
+     * Groups indices with relaxed resolution options for CPS fan-out and validates the selection with the original options.
+     */
+    public static Map<String, OriginalIndices> groupIndicesForCrossProjectFanout(
+        RemoteClusterService remoteClusterService,
+        IndicesOptions originalOptions,
+        String[] indices,
+        boolean returnLocalAll
+    ) {
+        return remoteClusterService.groupIndices(
+            indicesOptionsForCrossProjectFanout(originalOptions),
+            indices,
+            returnLocalAll,
+            originalOptions
+        );
     }
 
     private ResolutionFailure checkSingleRemoteExpression(String projectAlias, String resource, String remoteExpression) {

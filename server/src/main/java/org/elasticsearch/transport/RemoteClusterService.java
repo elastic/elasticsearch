@@ -31,6 +31,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.FixForMultiProject;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.indices.IndicesExpressionGrouper;
 import org.elasticsearch.node.ReportingService;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
@@ -116,45 +117,35 @@ public final class RemoteClusterService extends RemoteClusterAware
      * @param indices Multiple index expressions as string[].
      * @param returnLocalAll whether to support the _all functionality needed by _search
      *        (See https://github.com/elastic/elasticsearch/pull/33899). If true, and no indices are specified,
-     *        then a Map with one entry for the local cluster with an empty index array is returned.
-     *        If false, an empty map is returned when no indices are specified.
-     * @return Map keyed by cluster alias having OriginalIndices as the map value parsed from the String[] indices argument
+     *        then a map containing only the local cluster with an empty index array is returned.
+     *        If false, omitted indices and the explicit match-none expression ({@code *,-*}) produce an empty map.
+     *        Match-none also produces an empty map if wildcard expansion is disabled and {@code allow_no_indices} is true.
+     * @return a new mutable map from cluster alias to its {@link OriginalIndices} (can be empty)
      */
-    public Map<String, OriginalIndices> groupIndices(
+    Map<String, OriginalIndices> groupIndices(
         Set<String> remoteClusterNames,
         IndicesOptions indicesOptions,
         String[] indices,
         boolean returnLocalAll
     ) {
         final Map<String, OriginalIndices> originalIndicesMap = new HashMap<>();
-        final Map<String, List<String>> groupedIndices;
-        /*
-         * returnLocalAll is used to control whether we'd like to fallback to the local cluster.
-         * While this is acceptable in a few cases, there are cases where we should not fallback to the local
-         * cluster. Consider _resolve/cluster where the specified patterns do not match any remote clusters.
-         * Falling back to the local cluster and returning its details in such cases is not ok. This is why
-         * TransportResolveClusterAction sets returnLocalAll to false wherever it uses groupIndices().
-         *
-         * If such a fallback isn't allowed and the given indices match a pattern whose semantics mean that
-         * it's ok to return an empty result (denoted via ["*", "-*"]), empty groupIndices.
-         */
-        if (returnLocalAll == false && IndexNameExpressionResolver.isNoneExpression(indices)) {
-            groupedIndices = Map.of();
-        } else {
-            groupedIndices = groupClusterIndices(remoteClusterNames, indices);
-        }
-
-        if (groupedIndices.isEmpty()) {
+        if (indices.length == 0) {
             if (returnLocalAll) {
-                // search on _all in the local cluster if neither local indices nor remote indices were specified
                 originalIndicesMap.put(LOCAL_CLUSTER_GROUP_KEY, new OriginalIndices(Strings.EMPTY_ARRAY, indicesOptions));
             }
-        } else {
-            for (Map.Entry<String, List<String>> entry : groupedIndices.entrySet()) {
-                String clusterAlias = entry.getKey();
-                List<String> originalIndices = entry.getValue();
-                originalIndicesMap.put(clusterAlias, new OriginalIndices(originalIndices.toArray(new String[0]), indicesOptions));
-            }
+            return originalIndicesMap;
+        }
+        if (IndexNameExpressionResolver.isNoneExpression(indices)
+            && (returnLocalAll == false || (indicesOptions.expandWildcardExpressions() == false && indicesOptions.allowNoIndices()))) {
+            // Security can rewrite a request to match none even when wildcard expansion is disabled.
+            return originalIndicesMap;
+        }
+
+        final Map<String, List<String>> groups = groupClusterIndices(remoteClusterNames, indices);
+        for (Map.Entry<String, List<String>> entry : groups.entrySet()) {
+            String clusterAlias = entry.getKey();
+            List<String> originalIndices = entry.getValue();
+            originalIndicesMap.put(clusterAlias, new OriginalIndices(originalIndices.toArray(new String[0]), indicesOptions));
         }
         return originalIndicesMap;
     }
@@ -168,16 +159,43 @@ public final class RemoteClusterService extends RemoteClusterAware
      * @return Map keyed by cluster alias having OriginalIndices as the map value parsed from the String[] indices argument
      */
     public Map<String, OriginalIndices> groupIndices(Set<String> remoteClusterNames, IndicesOptions indicesOptions, String[] indices) {
-        return groupIndices(remoteClusterNames, indicesOptions, indices, true);
+        final var groups = groupIndices(remoteClusterNames, indicesOptions, indices, true);
+        validateClusterGroups(indices, groups, indicesOptions);
+        return groups;
     }
 
     @Override
     public Map<String, OriginalIndices> groupIndices(IndicesOptions indicesOptions, String[] indices, boolean returnLocalAll) {
-        return groupIndices(getRegisteredRemoteClusterNames(), indicesOptions, indices, returnLocalAll);
+        return groupIndices(indicesOptions, indices, returnLocalAll, indicesOptions);
     }
 
     public Map<String, OriginalIndices> groupIndices(IndicesOptions indicesOptions, String[] indices) {
-        return groupIndices(getRegisteredRemoteClusterNames(), indicesOptions, indices, true);
+        return groupIndices(indicesOptions, indices, true);
+    }
+
+    /**
+     * Groups indices with the options used for index resolution, then validates the cluster selection with the original request options.
+     * The options can differ when a coordinator relaxes index resolution for fan-out.
+     */
+    public Map<String, OriginalIndices> groupIndices(
+        IndicesOptions resolutionOptions,
+        String[] indices,
+        boolean returnLocalAll,
+        IndicesOptions requestOptions
+    ) {
+        final var groups = groupIndices(getRegisteredRemoteClusterNames(), resolutionOptions, indices, returnLocalAll);
+        validateClusterGroups(indices, groups, requestOptions);
+        return groups;
+    }
+
+    private static void validateClusterGroups(String[] indices, Map<String, OriginalIndices> groups, IndicesOptions indicesOptions) {
+        // Omitted expressions and the internal match-none expression are not failed cluster selections.
+        if (indicesOptions.allowNoIndices() == false
+            && groups.isEmpty()
+            && indices.length > 0
+            && IndexNameExpressionResolver.isNoneExpression(indices) == false) {
+            throw new IndexNotFoundException(String.join(",", indices));
+        }
     }
 
     /**

@@ -319,22 +319,23 @@ public class DownsampleConfig implements NamedWriteable, ToXContentObject {
      * the provided index was already downsampled, we'll use the original source index (of the
      * current provided downsample index) as the base index name.
      */
-    public static String generateDownsampleIndexName(
-        String prefix,
-        IndexMetadata sourceIndexMetadata,
-        DateHistogramInterval fixedInterval
-    ) {
+    public static String generateDownsampleIndexName(IndexMetadata sourceIndexMetadata, DateHistogramInterval fixedInterval) {
+        return DOWNSAMPLED_INDEX_PREFIX + fixedInterval + "-" + baseIndexName(sourceIndexMetadata);
+    }
+
+    /**
+     * The name that generated downsample index names end with: the original index name when the source is itself a downsample index,
+     * otherwise the name of the source.
+     */
+    private static String baseIndexName(IndexMetadata sourceIndexMetadata) {
         String downsampleOriginName = IndexMetadata.INDEX_DOWNSAMPLE_ORIGIN_NAME.get(sourceIndexMetadata.getSettings());
-        String sourceIndexName;
         if (Strings.hasText(downsampleOriginName)) {
-            sourceIndexName = downsampleOriginName;
+            return downsampleOriginName;
         } else if (Strings.hasText(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_NAME.get(sourceIndexMetadata.getSettings()))) {
             // bwc for downsample indices created pre 8.10 which didn't configure the origin
-            sourceIndexName = IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_NAME.get(sourceIndexMetadata.getSettings());
-        } else {
-            sourceIndexName = sourceIndexMetadata.getIndex().getName();
+            return IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_NAME.get(sourceIndexMetadata.getSettings());
         }
-        return prefix + fixedInterval + "-" + sourceIndexName;
+        return sourceIndexMetadata.getIndex().getName();
     }
 
     public enum SamplingMethod implements Writeable {

@@ -16,7 +16,6 @@ import org.elasticsearch.index.Index;
 import org.elasticsearch.search.aggregations.bucket.histogram.DateHistogramInterval;
 
 import static org.elasticsearch.action.downsample.DownsampleConfig.generateDownsampleIndexName;
-import static org.elasticsearch.xpack.core.ilm.DownsampleAction.DOWNSAMPLED_INDEX_PREFIX;
 
 /**
  * An ILM step that sets the target index to use in the {@link DownsampleStep}.
@@ -46,7 +45,7 @@ public class DownsamplePrepareLifeCycleStateStep extends ClusterStateActionStep 
         LifecycleExecutionState lifecycleState = indexMetadata.getLifecycleExecutionState();
 
         LifecycleExecutionState.Builder newLifecycleState = LifecycleExecutionState.builder(lifecycleState);
-        final String downsampleIndexName = generateDownsampleIndexName(DOWNSAMPLED_INDEX_PREFIX, indexMetadata, fixedInterval);
+        final String downsampleIndexName = generateDownsampleIndexName(indexMetadata, fixedInterval);
         newLifecycleState.setDownsampleIndexName(downsampleIndexName);
 
         return projectState.updateProject(projectState.metadata().withLifecycleState(indexMetadata.getIndex(), newLifecycleState.build()));

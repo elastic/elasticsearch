@@ -124,7 +124,7 @@ public class DownsampleConfigTests extends AbstractXContentSerializingTestCase<D
         {
             String indexName = "test";
             IndexMetadata indexMeta = IndexMetadata.builder(indexName).settings(indexSettings(IndexVersion.current(), 1, 0)).build();
-            assertThat(generateDownsampleIndexName("downsample-", indexMeta, new DateHistogramInterval("1h")), is("downsample-1h-test"));
+            assertThat(generateDownsampleIndexName(indexMeta, new DateHistogramInterval("1h")), is("downsample-1h-test"));
         }
 
         {
@@ -132,7 +132,7 @@ public class DownsampleConfigTests extends AbstractXContentSerializingTestCase<D
             IndexMetadata indexMeta = IndexMetadata.builder(downsampledIndex)
                 .settings(indexSettings(IndexVersion.current(), 1, 0).put(IndexMetadata.INDEX_DOWNSAMPLE_ORIGIN_NAME_KEY, "test"))
                 .build();
-            assertThat(generateDownsampleIndexName("downsample-", indexMeta, new DateHistogramInterval("8h")), is("downsample-8h-test"));
+            assertThat(generateDownsampleIndexName(indexMeta, new DateHistogramInterval("8h")), is("downsample-8h-test"));
         }
 
         {
@@ -144,7 +144,7 @@ public class DownsampleConfigTests extends AbstractXContentSerializingTestCase<D
                         .put(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_NAME_KEY, "downsample-1s-test")
                 )
                 .build();
-            assertThat(generateDownsampleIndexName("downsample-", indexMeta, new DateHistogramInterval("8h")), is("downsample-8h-test"));
+            assertThat(generateDownsampleIndexName(indexMeta, new DateHistogramInterval("8h")), is("downsample-8h-test"));
         }
     }
 

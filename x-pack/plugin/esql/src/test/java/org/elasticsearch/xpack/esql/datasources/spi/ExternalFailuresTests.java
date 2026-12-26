@@ -29,6 +29,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.Matchers.containsString;
@@ -210,6 +211,123 @@ public class ExternalFailuresTests extends ESTestCase {
             assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(classified));
             assertThat(classified.getMessage(), org.hamcrest.Matchers.containsString(io.getClass().getSimpleName()));
         }
+    }
+
+    public void testIoWrappingRejectedExecutionPreserves429() {
+        EsRejectedExecutionException rejected = new EsRejectedExecutionException(
+            "Failed to acquire query concurrency budget permit: Timed out after [60000]ms (max permits [6])",
+            false
+        );
+        IOException orcWrapper = new IOException("Problem opening stripe 8 footer in s3://bucket/orc/hits_49.orc", rejected);
+        RuntimeException classified = ExternalFailures.classify(orcWrapper);
+        assertThat(classified, instanceOf(EsRejectedExecutionException.class));
+        assertNull(classified.getCause());
+        assertEquals(RestStatus.TOO_MANY_REQUESTS, ExceptionsHelper.status(classified));
+        assertThat(classified.getMessage(), not(containsString("s3://")));
+    }
+
+    public void testIoWrappingRejectedExecutionSanitizesInnerUnsafeMessage() {
+        EsRejectedExecutionException leaky = new EsRejectedExecutionException(
+            "Rejected fetching https://bucket.s3.amazonaws.com/key?X-Amz-Signature=deadbeef",
+            true
+        );
+        IOException wrapper = new IOException("reader failed", leaky);
+        RuntimeException classified = ExternalFailures.classify(wrapper);
+        assertThat(classified, instanceOf(EsRejectedExecutionException.class));
+        assertTrue(((EsRejectedExecutionException) classified).isExecutorShutdown());
+        assertNull(classified.getCause());
+        assertEquals(RestStatus.TOO_MANY_REQUESTS, ExceptionsHelper.status(classified));
+        assertThat(classified.getMessage(), not(containsString("https://")));
+        assertThat(classified.getMessage(), not(containsString("deadbeef")));
+        assertThat(classified.getMessage(), containsString("EsRejectedExecutionException"));
+    }
+
+    public void testExplicit4xxBarrierStopsCauseUnwrap() {
+        ElasticsearchStatusException barrier = new ElasticsearchStatusException(
+            "forbidden",
+            RestStatus.FORBIDDEN,
+            new TimeoutException("deeper timeout")
+        );
+        RuntimeException classifiedTimeout = ExternalFailures.classify(new IOException("wrapper", barrier));
+        assertThat(classifiedTimeout, instanceOf(ExternalClientException.class));
+        assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(classifiedTimeout));
+
+        ElasticsearchStatusException barrierRejected = new ElasticsearchStatusException(
+            "bad request",
+            RestStatus.BAD_REQUEST,
+            new EsRejectedExecutionException("deeper rejection", false)
+        );
+        RuntimeException classifiedRejected = ExternalFailures.classify(new IOException("wrapper", barrierRejected));
+        assertThat(classifiedRejected, instanceOf(ExternalClientException.class));
+        assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(classifiedRejected));
+    }
+
+    public void testCauseUnwrapRespectsDepthLimitAndCycles() {
+        Throwable chain = new EsRejectedExecutionException("too deep", false);
+        for (int i = 0; i < 13; i++) {
+            chain = new IOException("layer-" + i, chain);
+        }
+        RuntimeException classifiedDeep = ExternalFailures.classify(chain);
+        assertThat(classifiedDeep, instanceOf(ExternalClientException.class));
+        assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(classifiedDeep));
+
+        IOException cyclic = new IOException("cycle") {
+            @Override
+            public Throwable getCause() {
+                return this;
+            }
+        };
+        RuntimeException classifiedCycle = ExternalFailures.classify(cyclic);
+        assertThat(classifiedCycle, instanceOf(ExternalClientException.class));
+        assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(classifiedCycle));
+
+        // Two-node cycle is bounded by MAX_CAUSE_DEPTH.
+        IOException[] pair = new IOException[2];
+        pair[0] = new IOException("a") {
+            @Override
+            public Throwable getCause() {
+                return pair[1];
+            }
+        };
+        pair[1] = new IOException("b") {
+            @Override
+            public Throwable getCause() {
+                return pair[0];
+            }
+        };
+        RuntimeException classifiedPairCycle = ExternalFailures.classify(pair[0]);
+        assertThat(classifiedPairCycle, instanceOf(ExternalClientException.class));
+        assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(classifiedPairCycle));
+    }
+
+    public void testBareTimeoutIs500WhileWrappedTimeoutIs503() {
+        RuntimeException bare = ExternalFailures.classify(new TimeoutException("bare timeout"));
+        assertThat(bare, instanceOf(ExternalServerException.class));
+        assertEquals(RestStatus.INTERNAL_SERVER_ERROR, ExceptionsHelper.status(bare));
+
+        RuntimeException wrapped = ExternalFailures.classify(new IOException("outer", new TimeoutException("permit timeout")));
+        assertThat(wrapped, instanceOf(ExternalUnavailableException.class));
+        assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(wrapped));
+    }
+
+    public void testIoWrappingTimeoutAndExternalExceptionsPreserveStatus() {
+        IOException timeoutWrapped = new IOException(
+            "Problem opening stripe 2 footer in s3://bucket/orc/hits_06.orc",
+            new TimeoutException("permit wait timed out")
+        );
+        RuntimeException timeoutClassified = ExternalFailures.classify(timeoutWrapped);
+        assertThat(timeoutClassified, instanceOf(ExternalUnavailableException.class));
+        assertNull(timeoutClassified.getCause());
+        assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(timeoutClassified));
+        assertThat(timeoutClassified.getMessage(), not(containsString("s3://")));
+
+        ExternalServerException serverCause = new ExternalServerException("upstream 500");
+        IOException serverWrapped = new IOException("reader failed s3://bucket/file.orc", serverCause);
+        RuntimeException serverClassified = ExternalFailures.classify(serverWrapped);
+        assertThat(serverClassified, instanceOf(ExternalServerException.class));
+        assertNull(serverClassified.getCause());
+        assertEquals(RestStatus.INTERNAL_SERVER_ERROR, ExceptionsHelper.status(serverClassified));
+        assertThat(serverClassified.getMessage(), not(containsString("s3://")));
     }
 
     public void testIoMessageWithStorageUriIsStripped() {

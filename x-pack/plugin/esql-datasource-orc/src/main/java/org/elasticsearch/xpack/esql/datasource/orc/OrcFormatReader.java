@@ -38,6 +38,7 @@ import org.apache.orc.TypeDescription;
 import org.apache.orc.impl.BufferChunk;
 import org.apache.orc.impl.OrcTail;
 import org.apache.orc.impl.ReaderImpl;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.time.DateFormatter;
 import org.elasticsearch.compute.data.Block;
@@ -70,6 +71,9 @@ import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThresholdAware;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalException;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadCounters;
@@ -1536,6 +1540,14 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         }
     }
 
+    static RuntimeException wrapBatchIoException(IOException e) {
+        RuntimeException classified = ExternalFailures.classify(e);
+        if (classified.getClass() == ExternalClientException.class && ExceptionsHelper.unwrap(e, ExternalException.class) == null) {
+            return new IllegalArgumentException("Failed to read ORC batch", e);
+        }
+        return classified;
+    }
+
     private static class OrcPageIterator implements CloseableIterator<Page> {
         private final Reader reader;
         private final RecordReader rows;
@@ -1892,7 +1904,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
                     }
                 }
             } catch (IOException e) {
-                throw new IllegalArgumentException("Failed to read ORC batch", e);
+                throw wrapBatchIoException(e);
             }
         }
 

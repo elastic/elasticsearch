@@ -343,7 +343,7 @@ public final class AsymmetricHashingQuantizer {
         return (ints + block * originalDim + block * nDims) * Float.BYTES;
     }
 
-    /** The most vectors of a segment on which {@link #useSharedIfFits} estimates the energy a W retains. */
+    /** The most vectors on which a flush or merge estimates the energy a W retains. */
     static final int FIT_CHECK_SAMPLE_SIZE = 1024;
 
     /**
@@ -675,6 +675,9 @@ public final class AsymmetricHashingQuantizer {
      * the sample, as {@link #train} learns it. The fractions depend neither on the vectors' scale nor on a rotation within
      * the subspace. A W that doesn't fit is not refined, as a short refinement stays anchored to it. Without dimensionality
      * reduction every rotation retains all the energy, so the check cannot judge a W.
+     * <p>
+     * For a large sample, try the same estimate as a flush first. It can miss a mild shift, but avoids building the
+     * second-moment matrix on a match. If the estimate falls short, check the full training sample before replacing W.
      */
     TrainedProjection reuseIfFits(
         CheckedIntFunction<float[], IOException> vectors,
@@ -684,6 +687,28 @@ public final class AsymmetricHashingQuantizer {
         AshProjectionMatrix candidate,
         double retainedEnergyTolerance
     ) throws IOException {
+        if (candidate.nDims() < originalDim
+            && candidate.retainedEnergy() > 0
+            && learnsFrom(count, originalDim)
+            && trainingSize(count, originalDim) > FIT_CHECK_SAMPLE_SIZE) {
+            int nDims = nDims(originalDim);
+            candidate.requireShape(originalDim, nDims);
+            TrainedProjection unchanged = unchangedProjection(candidate);
+            double estimate;
+            try (Releasable ignored = reserve(sampledEnergyBytes(count, originalDim, nDims), "ash_merge_fit")) {
+                estimate = sampledRetainedEnergy(vectors, count, centroids, originalDim, unchanged.w(), nDims);
+            }
+            boolean reuse = estimate >= (1 - retainedEnergyTolerance) * candidate.retainedEnergy();
+            logger.debug(
+                "ASH sampled merge check: candidate [{}] retains [{}] of what it retained when learned, [{}]",
+                candidate.id(),
+                estimate / candidate.retainedEnergy(),
+                reuse ? "reused" : "checking full sample"
+            );
+            if (reuse) {
+                return unchanged;
+            }
+        }
         ReservedSample sample = trainingSample(vectors, count, originalDim, centroids, candidate, "ash_reuse");
         if (sample == null) {
             return unchangedProjection(candidate);

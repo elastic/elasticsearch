@@ -1,0 +1,6 @@
+area: SQL
+issues:
+ - 65889
+pr: 171163
+summary: Reject malformed numeric expectations in SQL JDBC CSV tests instead of treating them as null
+type: bug

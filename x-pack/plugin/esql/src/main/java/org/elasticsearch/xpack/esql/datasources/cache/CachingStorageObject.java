@@ -18,6 +18,8 @@ import org.elasticsearch.xpack.esql.datasources.ResumeBypassingStorageObject;
 import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
+import org.elasticsearch.xpack.esql.datasources.spi.DiskCacheStats;
+import org.elasticsearch.xpack.esql.datasources.spi.DiskCacheStatsCounters;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.RowGroupIo;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
@@ -52,20 +54,31 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
     private final DiskSlabByteCache cache;
     @Nullable
     private final ThreadContext threadContext;
+    private final DiskCacheStatsCounters diskCacheStats;
 
     public CachingStorageObject(StorageObject delegate, DiskSlabByteCache cache) {
         this(delegate, cache, null);
     }
 
     public CachingStorageObject(StorageObject delegate, DiskSlabByteCache cache, @Nullable ThreadContext threadContext) {
+        this(delegate, cache, threadContext, new DiskCacheStatsCounters());
+    }
+
+    private CachingStorageObject(
+        StorageObject delegate,
+        DiskSlabByteCache cache,
+        @Nullable ThreadContext threadContext,
+        DiskCacheStatsCounters diskCacheStats
+    ) {
         this.delegate = Objects.requireNonNull(delegate, "delegate must not be null");
         this.cache = Objects.requireNonNull(cache, "cache must not be null");
         this.threadContext = threadContext;
+        this.diskCacheStats = diskCacheStats;
     }
 
     /** Returns a copy wrapping {@code wrapper.apply(delegate)} so inner decorators stay below this cache layer. */
     public CachingStorageObject wrappingDelegate(UnaryOperator<StorageObject> wrapper) {
-        return new CachingStorageObject(wrapper.apply(delegate), cache, threadContext);
+        return new CachingStorageObject(wrapper.apply(delegate), cache, threadContext, diskCacheStats);
     }
 
     @Override
@@ -75,11 +88,13 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
 
     @Override
     public InputStream newStream() throws IOException {
+        diskCacheStats.recordDataBypassStream();
         return delegate.newStream();
     }
 
     @Override
     public InputStream newStream(long position, long length) throws IOException {
+        diskCacheStats.recordDataBypassStream();
         return delegate.newStream(position, length);
     }
 
@@ -152,11 +167,13 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
 
     @Override
     public int readBytes(long position, ByteBuffer target) throws IOException {
+        diskCacheStats.recordDataBypassSync();
         return delegate.readBytes(position, target);
     }
 
     @Override
     public void readBytesAsync(long position, ByteBuffer target, Executor executor, ActionListener<Integer> listener) {
+        diskCacheStats.recordDataBypassSync();
         delegate.readBytesAsync(position, target, executor, listener);
     }
 
@@ -199,13 +216,16 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
             return serveFromCache(key, position, length, factory, executor, listener, barge);
         }
         cache.recordMiss();
+        diskCacheStats.recordDataMiss();
         ActionListener<DirectReadBuffer> writeBackListener = new ActionListener<>() {
             @Override
             public void onResponse(DirectReadBuffer buf) {
                 try {
                     ByteBuffer bb = buf.buffer();
-                    if (bb.remaining() == key.length()) {
-                        cache.offerAsync(key, bb);
+                    int remaining = bb.remaining();
+                    diskCacheStats.recordDataBytesFromSource(remaining);
+                    if (remaining == key.length()) {
+                        cache.offerAsync(key, bb, diskCacheStats);
                     }
                 } catch (RuntimeException e) {
                     logger.debug("disk cache offerAsync failed for key [{}]", key, e);
@@ -247,7 +267,7 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
                         listener.onFailure(new TaskCancelledException("disk cache read cancelled"));
                         return;
                     }
-                    DiskSlabByteCache.ReadLease lease = cache.tryAcquireRead(key);
+                    DiskSlabByteCache.ReadLease lease = cache.tryAcquireRead(key, diskCacheStats);
                     if (lease == null) {
                         startFallback();
                         return;
@@ -266,7 +286,7 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
                     boolean ok = false;
                     boolean drbClosed = false;
                     try {
-                        ok = cache.readInto(lease, drb.buffer());
+                        ok = cache.readInto(lease, drb.buffer(), diskCacheStats);
                     } catch (Exception e) {
                         logger.debug("disk cache readInto threw for key [{}]; failing open", key, e);
                     } catch (Error err) {
@@ -290,6 +310,7 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
                             listener.onFailure(new TaskCancelledException("disk cache read cancelled"));
                             return;
                         }
+                        diskCacheStats.recordDataMiss();
                         startFallback();
                         return;
                     }
@@ -333,7 +354,14 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
                     return;
                 }
                 try {
-                    Releasable fallback = delegate.startReadBytesAsync(position, length, factory, executor, listener, barge);
+                    Releasable fallback = delegate.startReadBytesAsync(
+                        position,
+                        length,
+                        factory,
+                        executor,
+                        bytesFromSourceListener(listener),
+                        barge
+                    );
                     fallbackHandle.set(fallback);
                     if (cancelled.get()) {
                         fallback.close();
@@ -349,11 +377,31 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
         try {
             cache.submitRead(task);
         } catch (RejectedExecutionException rejected) {
-            return delegate.startReadBytesAsync(position, length, factory, executor, listener, barge);
+            diskCacheStats.recordDataMiss();
+            return delegate.startReadBytesAsync(position, length, factory, executor, bytesFromSourceListener(listener), barge);
         }
         return () -> {
             cancelled.set(true);
             fallbackHandle.get().close();
+        };
+    }
+
+    private ActionListener<DirectReadBuffer> bytesFromSourceListener(ActionListener<DirectReadBuffer> listener) {
+        return new ActionListener<>() {
+            @Override
+            public void onResponse(DirectReadBuffer buf) {
+                try {
+                    diskCacheStats.recordDataBytesFromSource(buf.buffer().remaining());
+                } catch (RuntimeException ignored) {
+                    // Best-effort telemetry must never break the response callback.
+                }
+                listener.onResponse(buf);
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                listener.onFailure(e);
+            }
         };
     }
 
@@ -379,40 +427,53 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
 
     @Nullable
     private DiskSlabByteCache.RangeKey tryBuildRangeKey(long position, long length) {
-        if (position < 0 || length <= 0 || length > cache.maxEntryBytes()) {
+        if (position < 0 || length <= 0) {
+            diskCacheStats.recordDataBypassOther();
+            return null;
+        }
+        if (length > cache.maxEntryBytes()) {
+            diskCacheStats.recordDataBypassOversized(length);
             return null;
         }
         StoragePath path = delegate.path();
         if (path == null || "file".equalsIgnoreCase(path.scheme())) {
+            diskCacheStats.recordDataBypassOther();
             return null;
         }
         String version = delegate.version();
         if (version == null) {
+            diskCacheStats.recordDataBypassOther();
             return null;
         }
         StorageIdentity identity = delegate.storageIdentity();
         if (identity == null) {
+            diskCacheStats.recordDataBypassOther();
             return null;
         }
         if (delegate.knownLength() <= 0) {
+            diskCacheStats.recordDataBypassOther();
             return null;
         }
         final long fileLength;
         try {
             fileLength = delegate.lengthForFooterCacheKey();
         } catch (IOException e) {
+            diskCacheStats.recordDataBypassOther();
             return null;
         }
         if (fileLength <= 0) {
+            diskCacheStats.recordDataBypassOther();
             return null;
         }
         final long absOffset;
         try {
             absOffset = delegate.offsetForFooterCache(position);
         } catch (ArithmeticException e) {
+            diskCacheStats.recordDataBypassOther();
             return null;
         }
         if (absOffset < 0) {
+            diskCacheStats.recordDataBypassOther();
             return null;
         }
         return new DiskSlabByteCache.RangeKey(identity, path.toString(), version, fileLength, absOffset, (int) length);
@@ -431,6 +492,20 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
     @Override
     public StorageObjectMetrics metrics() {
         return delegate.metrics();
+    }
+
+    @Override
+    public DiskCacheStats diskCacheStats() {
+        DiskCacheStats own = diskCacheStats.snapshot();
+        DiskCacheStats inner = delegate.diskCacheStats();
+        return inner.isZero() ? own : own.add(inner);
+    }
+
+    @Override
+    public boolean attachDiskCacheStats(DiskCacheStatsCounters target) {
+        diskCacheStats.attachSink(target);
+        delegate.attachDiskCacheStats(target);
+        return true;
     }
 
     @Override

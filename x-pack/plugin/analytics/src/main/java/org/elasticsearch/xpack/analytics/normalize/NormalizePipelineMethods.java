@@ -91,22 +91,32 @@ class NormalizePipelineMethods {
     static class Softmax implements DoubleUnaryOperator {
         static final String NAME = "softmax";
 
+        private final double max;
         private final double sumExp;
 
         Softmax(double[] values) {
-            double _sumExp = 0.0;
-            for (Double value : values) {
-                if (value.isNaN() == false) {
-                    _sumExp += Math.exp(value);
+            double _max = Double.NEGATIVE_INFINITY;
+            for (double value : values) {
+                if (Double.isNaN(value) == false) {
+                    _max = Math.max(value, _max);
                 }
             }
 
+            // Subtracting the maximum leaves the result unchanged and keeps exp() from overflowing or summing to zero
+            double _sumExp = 0.0;
+            for (Double value : values) {
+                if (value.isNaN() == false) {
+                    _sumExp += Math.exp(value - _max);
+                }
+            }
+
+            this.max = _max;
             this.sumExp = _sumExp;
         }
 
         @Override
         public double applyAsDouble(double value) {
-            return Math.exp(value) / sumExp;
+            return Math.exp(value - max) / sumExp;
         }
     }
 

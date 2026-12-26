@@ -113,6 +113,27 @@ public class NormalizePipelineMethodsTests extends ESTestCase {
         assertNormalized(normalizer, normalized);
     }
 
+    public void testSoftmaxWithLargeValues() {
+        double denominator = 1 + Math.exp(-100);
+        assertSoftmax(new double[] { 100, 800, 900 }, 0.0, Math.exp(-100) / denominator, 1 / denominator);
+    }
+
+    public void testSoftmaxWhenSumOfExponentsOverflows() {
+        assertSoftmax(new double[] { 709, 709, 709 }, 1.0 / 3, 1.0 / 3, 1.0 / 3);
+    }
+
+    public void testSoftmaxWithLargeNegativeValues() {
+        double denominator = 1 + Math.exp(-1);
+        assertSoftmax(new double[] { -800, -801 }, 1 / denominator, Math.exp(-1) / denominator);
+    }
+
+    private void assertSoftmax(double[] values, double... expected) {
+        NormalizePipelineMethods.Softmax normalizer = new NormalizePipelineMethods.Softmax(values);
+        for (int i = 0; i < values.length; i++) {
+            assertThat(normalizer.applyAsDouble(values[i]), closeTo(expected[i], 0.00000000001));
+        }
+    }
+
     private void assertSinglePassStatistics(NormalizePipelineMethods.SinglePassSimpleStatisticsMethod normalizer) {
         assertThat(normalizer.min, equalTo(MIN));
         assertThat(normalizer.max, equalTo(MAX));

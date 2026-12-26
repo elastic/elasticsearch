@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/mv_max.svg
-:alt: Embedded
+:alt: Syntax diagram for the MV_MAX function
 :class: text-center
 :::
+
+```esql
+MV_MAX(field)
+```
 
 
 :::{include} ../parameters/mv_max.md

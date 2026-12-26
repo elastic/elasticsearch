@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/mv_slice.svg
-:alt: Embedded
+:alt: Syntax diagram for the MV_SLICE function
 :class: text-center
 :::
+
+```esql
+MV_SLICE(field, start[, end])
+```
 
 
 :::{include} ../parameters/mv_slice.md

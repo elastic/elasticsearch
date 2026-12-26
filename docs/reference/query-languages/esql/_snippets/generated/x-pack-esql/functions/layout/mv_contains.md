@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/mv_contains.svg
-:alt: Embedded
+:alt: Syntax diagram for the MV_CONTAINS function
 :class: text-center
 :::
+
+```esql
+MV_CONTAINS(superset, subset)
+```
 
 
 :::{include} ../parameters/mv_contains.md

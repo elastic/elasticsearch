@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_lower.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_LOWER function
 :class: text-center
 :::
+
+```esql
+TO_LOWER(str)
+```
 
 
 :::{include} ../parameters/to_lower.md

@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_exponential_histogram.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_EXPONENTIAL_HISTOGRAM function
 :class: text-center
 :::
+
+```esql
+TO_EXPONENTIAL_HISTOGRAM(field)
+```
 
 
 :::{include} ../parameters/to_exponential_histogram.md

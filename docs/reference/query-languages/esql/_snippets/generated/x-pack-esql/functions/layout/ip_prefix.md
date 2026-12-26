@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/ip_prefix.svg
-:alt: Embedded
+:alt: Syntax diagram for the IP_PREFIX function
 :class: text-center
 :::
+
+```esql
+IP_PREFIX(ip, prefixLengthV4, prefixLengthV6)
+```
 
 
 :::{include} ../parameters/ip_prefix.md

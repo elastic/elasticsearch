@@ -122,6 +122,8 @@ The following example shows the detection of a step change:
 
 Each function has its own standalone page under `functions-operators/<group>/` that includes a generated layout snippet from `_snippets/generated/<plugin-name>/functions/layout/`.
 
+The layout's Syntax section shows a railroad diagram, then the same signature as text in an `esql` code block. Both are generated from the function's arguments by `RailRoadDiagram`. In the text signature, `[ ]` marks optional arguments and `...` marks arguments that can repeat. `CASE` and `JSON_STRING` repeat pairs of arguments, so their text signatures are written by hand in `RailRoadDiagram`. The notation is explained for readers in [Syntax conventions](esql-syntax.md#esql-syntax-conventions).
+
 Generated snippets are organized by the Elasticsearch plugin that provides the function. The `<plugin-name>` matches the `name` field in the module's `esplugin { }` block in `build.gradle` (e.g. `x-pack-esql` for the core plugin, `x-pack-esql-function-math` for the math function plugin).
 
 To add a new function called `<my_func>` to the `<group>` group (e.g. `string-functions`):
@@ -349,6 +351,8 @@ Use `9.x` format, not `9.x.0`.
 **Operators:**
 
 Operator reference pages in [`_snippets/operators/layout/`](https://github.com/elastic/elasticsearch/tree/main/docs/reference/query-languages/esql/_snippets/operators/layout) are hand-written and pull in generated snippets (types, examples) with `:::{include}`. The `@FunctionAppliesTo` annotation does not generate the operator page badge, so set the lifecycle by hand.
+
+The syntax diagram's alt text and the text signature are hand-written too. Use the alt text `Syntax diagram for the <name> operator`, and put the signature in an `esql` code block directly after the image.
 
 1. Add or update the `{applies_to}` block directly after the heading in `_snippets/operators/layout/<operator>.md`. Like list entries, the badge names both `stack` and `serverless`:
 

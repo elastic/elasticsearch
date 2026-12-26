@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/st_extent_agg.svg
-:alt: Embedded
+:alt: Syntax diagram for the ST_EXTENT_AGG function
 :class: text-center
 :::
+
+```esql
+ST_EXTENT_AGG(field)
+```
 
 
 :::{include} ../parameters/st_extent_agg.md

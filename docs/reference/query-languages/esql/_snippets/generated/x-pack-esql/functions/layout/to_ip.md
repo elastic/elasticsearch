@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_ip.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_IP function
 :class: text-center
 :::
+
+```esql
+TO_IP(field[, options])
+```
 
 
 :::{include} ../parameters/to_ip.md

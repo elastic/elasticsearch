@@ -994,17 +994,28 @@ public abstract class DocsV3Support {
         ) throws IOException {
             // H2 heading generation removed here
             String pluginName = pluginName();
+            Set<Integer> argCounts = signatures.get()
+                .stream()
+                .filter(sig -> shouldHideSignature(sig.argTypes(), sig.returnType()) == false)
+                .map(sig -> sig.argTypes().size())
+                .collect(Collectors.toSet());
             StringBuilder rendered = new StringBuilder(
                 docsWarning() + """
                     $BRIEF_SUMMARY$
                     ## Syntax
 
                     :::{image} /reference/query-languages/esql/images/generated/$PLUGIN_NAME$/$CATEGORY$/$NAME$.svg
-                    :alt: Embedded
+                    :alt: Syntax diagram for the $UPPER_NAME$ function
                     :class: text-center
                     :::
 
-                    """.replace("$NAME$", name)
+                    ```esql
+                    $SIGNATURE$
+                    ```
+
+                    """.replace("$UPPER_NAME$", name.toUpperCase(Locale.ROOT))
+                    .replace("$SIGNATURE$", RailRoadDiagram.functionSignatureText(definition, argCounts))
+                    .replace("$NAME$", name)
                     .replace("$CATEGORY$", category)
                     .replace("$PLUGIN_NAME$", pluginName)
                     .replace("$BRIEF_SUMMARY$", addInclude("briefSummary").stripLeading())

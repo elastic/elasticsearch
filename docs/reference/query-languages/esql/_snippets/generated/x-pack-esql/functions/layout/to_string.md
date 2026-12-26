@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_string.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_STRING function
 :class: text-center
 :::
+
+```esql
+TO_STRING(field)
+```
 
 
 :::{include} ../parameters/to_string.md

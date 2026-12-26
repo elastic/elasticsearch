@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/st_disjoint.svg
-:alt: Embedded
+:alt: Syntax diagram for the ST_DISJOINT function
 :class: text-center
 :::
+
+```esql
+ST_DISJOINT(geomA, geomB)
+```
 
 
 :::{include} ../parameters/st_disjoint.md

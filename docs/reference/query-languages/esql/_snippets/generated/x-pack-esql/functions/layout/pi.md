@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/pi.svg
-:alt: Embedded
+:alt: Syntax diagram for the PI function
 :class: text-center
 :::
+
+```esql
+PI()
+```
 
 
 :::{include} ../parameters/pi.md

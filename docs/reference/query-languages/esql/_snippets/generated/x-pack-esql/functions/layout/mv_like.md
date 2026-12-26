@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/mv_like.svg
-:alt: Embedded
+:alt: Syntax diagram for the MV_LIKE function
 :class: text-center
 :::
+
+```esql
+MV_LIKE(field, pattern)
+```
 
 
 :::{include} ../parameters/mv_like.md

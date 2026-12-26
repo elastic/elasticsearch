@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/signum.svg
-:alt: Embedded
+:alt: Syntax diagram for the SIGNUM function
 :class: text-center
 :::
+
+```esql
+SIGNUM(number)
+```
 
 
 :::{include} ../parameters/signum.md

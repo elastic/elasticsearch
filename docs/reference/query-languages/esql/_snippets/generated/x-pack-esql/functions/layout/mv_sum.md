@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/mv_sum.svg
-:alt: Embedded
+:alt: Syntax diagram for the MV_SUM function
 :class: text-center
 :::
+
+```esql
+MV_SUM(number)
+```
 
 
 :::{include} ../parameters/mv_sum.md

@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_dateperiod.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_DATEPERIOD function
 :class: text-center
 :::
+
+```esql
+TO_DATEPERIOD(field)
+```
 
 
 :::{include} ../parameters/to_dateperiod.md

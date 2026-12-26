@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/atan2.svg
-:alt: Embedded
+:alt: Syntax diagram for the ATAN2 function
 :class: text-center
 :::
+
+```esql
+ATAN2(y_coordinate, x_coordinate)
+```
 
 
 :::{include} ../parameters/atan2.md

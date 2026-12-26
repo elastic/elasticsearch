@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/changes.svg
-:alt: Embedded
+:alt: Syntax diagram for the CHANGES function
 :class: text-center
 :::
+
+```esql
+CHANGES(field[, window])
+```
 
 
 :::{include} ../parameters/changes.md

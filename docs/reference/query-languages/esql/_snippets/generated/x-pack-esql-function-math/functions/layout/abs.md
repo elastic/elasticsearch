@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql-function-math/functions/abs.svg
-:alt: Embedded
+:alt: Syntax diagram for the ABS function
 :class: text-center
 :::
+
+```esql
+ABS(number)
+```
 
 
 :::{include} ../parameters/abs.md

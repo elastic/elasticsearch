@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_version.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_VERSION function
 :class: text-center
 :::
+
+```esql
+TO_VERSION(field)
+```
 
 
 :::{include} ../parameters/to_version.md

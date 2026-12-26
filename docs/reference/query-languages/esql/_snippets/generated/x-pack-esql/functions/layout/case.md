@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/case.svg
-:alt: Embedded
+:alt: Syntax diagram for the CASE function
 :class: text-center
 :::
+
+```esql
+CASE(condition1, trueValue1[, condition2, trueValue2, ...][, elseValue])
+```
 
 
 :::{include} ../parameters/case.md

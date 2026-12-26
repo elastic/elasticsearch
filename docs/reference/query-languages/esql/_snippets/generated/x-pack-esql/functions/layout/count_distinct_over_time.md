@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/count_distinct_over_time.svg
-:alt: Embedded
+:alt: Syntax diagram for the COUNT_DISTINCT_OVER_TIME function
 :class: text-center
 :::
+
+```esql
+COUNT_DISTINCT_OVER_TIME(field[, precision])
+```
 
 
 :::{include} ../parameters/count_distinct_over_time.md

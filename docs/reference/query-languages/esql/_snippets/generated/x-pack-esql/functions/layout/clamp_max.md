@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/clamp_max.svg
-:alt: Embedded
+:alt: Syntax diagram for the CLAMP_MAX function
 :class: text-center
 :::
+
+```esql
+CLAMP_MAX(field, max)
+```
 
 
 :::{include} ../parameters/clamp_max.md

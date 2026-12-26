@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/v_dot_product.svg
-:alt: Embedded
+:alt: Syntax diagram for the V_DOT_PRODUCT function
 :class: text-center
 :::
+
+```esql
+V_DOT_PRODUCT(left, right)
+```
 
 
 :::{include} ../parameters/v_dot_product.md

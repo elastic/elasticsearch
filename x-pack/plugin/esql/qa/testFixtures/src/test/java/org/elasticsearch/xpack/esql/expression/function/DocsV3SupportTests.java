@@ -385,9 +385,13 @@ public class DocsV3SupportTests extends ESTestCase {
                 ## Syntax
 
                 :::{image} /reference/query-languages/esql/images/generated/test-plugin-name/functions/count.svg
-                :alt: Embedded
+                :alt: Syntax diagram for the COUNT function
                 :class: text-center
                 :::
+
+                ```esql
+                COUNT(str)
+                ```
 
 
                 :::{include} ../parameters/count.md

@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/ceil.svg
-:alt: Embedded
+:alt: Syntax diagram for the CEIL function
 :class: text-center
 :::
+
+```esql
+CEIL(number)
+```
 
 
 :::{include} ../parameters/ceil.md

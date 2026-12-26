@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_timeduration.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_TIMEDURATION function
 :class: text-center
 :::
+
+```esql
+TO_TIMEDURATION(field)
+```
 
 
 :::{include} ../parameters/to_timeduration.md

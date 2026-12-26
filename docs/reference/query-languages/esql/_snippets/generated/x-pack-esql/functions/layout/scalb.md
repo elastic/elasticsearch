@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/scalb.svg
-:alt: Embedded
+:alt: Syntax diagram for the SCALB function
 :class: text-center
 :::
+
+```esql
+SCALB(d, scaleFactor)
+```
 
 
 :::{include} ../parameters/scalb.md

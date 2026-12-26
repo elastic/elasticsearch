@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/min.svg
-:alt: Embedded
+:alt: Syntax diagram for the MIN function
 :class: text-center
 :::
+
+```esql
+MIN(field)
+```
 
 
 :::{include} ../parameters/min.md

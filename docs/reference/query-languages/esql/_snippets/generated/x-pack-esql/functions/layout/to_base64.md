@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_base64.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_BASE64 function
 :class: text-center
 :::
+
+```esql
+TO_BASE64(string)
+```
 
 
 :::{include} ../parameters/to_base64.md

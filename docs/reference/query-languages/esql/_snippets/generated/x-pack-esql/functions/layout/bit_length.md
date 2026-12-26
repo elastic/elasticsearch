@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/bit_length.svg
-:alt: Embedded
+:alt: Syntax diagram for the BIT_LENGTH function
 :class: text-center
 :::
+
+```esql
+BIT_LENGTH(string)
+```
 
 
 :::{include} ../parameters/bit_length.md

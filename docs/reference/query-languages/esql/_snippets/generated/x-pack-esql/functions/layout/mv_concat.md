@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/mv_concat.svg
-:alt: Embedded
+:alt: Syntax diagram for the MV_CONCAT function
 :class: text-center
 :::
+
+```esql
+MV_CONCAT(string, delim)
+```
 
 
 :::{include} ../parameters/mv_concat.md

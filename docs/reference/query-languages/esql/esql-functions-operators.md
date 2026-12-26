@@ -12,6 +12,10 @@ mapped_pages:
 
 {{esql}} provides a comprehensive set of functions and operators for working with data. The reference documentation is divided into the following categories:
 
+:::{tip}
+To learn how to read the syntax on the reference pages, refer to [](/reference/query-languages/esql/esql-syntax.md#esql-syntax-conventions).
+:::
+
 ## Functions overview [esql-functions]
 
 ### Aggregate functions

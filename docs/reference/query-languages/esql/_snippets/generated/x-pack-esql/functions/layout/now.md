@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/now.svg
-:alt: Embedded
+:alt: Syntax diagram for the NOW function
 :class: text-center
 :::
+
+```esql
+NOW()
+```
 
 
 :::{include} ../parameters/now.md

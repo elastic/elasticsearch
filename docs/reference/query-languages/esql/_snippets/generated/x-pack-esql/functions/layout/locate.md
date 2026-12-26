@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/locate.svg
-:alt: Embedded
+:alt: Syntax diagram for the LOCATE function
 :class: text-center
 :::
+
+```esql
+LOCATE(string, substring[, start])
+```
 
 
 :::{include} ../parameters/locate.md

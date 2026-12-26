@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_aggregate_metric_double.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_AGGREGATE_METRIC_DOUBLE function
 :class: text-center
 :::
+
+```esql
+TO_AGGREGATE_METRIC_DOUBLE(number)
+```
 
 
 :::{include} ../parameters/to_aggregate_metric_double.md

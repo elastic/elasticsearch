@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/asin.svg
-:alt: Embedded
+:alt: Syntax diagram for the ASIN function
 :class: text-center
 :::
+
+```esql
+ASIN(number)
+```
 
 
 :::{include} ../parameters/asin.md

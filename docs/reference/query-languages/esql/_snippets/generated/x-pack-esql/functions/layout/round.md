@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/round.svg
-:alt: Embedded
+:alt: Syntax diagram for the ROUND function
 :class: text-center
 :::
+
+```esql
+ROUND(number[, decimals])
+```
 
 
 :::{include} ../parameters/round.md

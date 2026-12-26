@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/present_over_time.svg
-:alt: Embedded
+:alt: Syntax diagram for the PRESENT_OVER_TIME function
 :class: text-center
 :::
+
+```esql
+PRESENT_OVER_TIME(field[, window])
+```
 
 
 :::{include} ../parameters/present_over_time.md

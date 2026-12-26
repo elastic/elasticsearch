@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/st_geohash.svg
-:alt: Embedded
+:alt: Syntax diagram for the ST_GEOHASH function
 :class: text-center
 :::
+
+```esql
+ST_GEOHASH(geometry, precision[, bounds])
+```
 
 
 :::{include} ../parameters/st_geohash.md

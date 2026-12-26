@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/earliest.svg
-:alt: Embedded
+:alt: Syntax diagram for the EARLIEST function
 :class: text-center
 :::
+
+```esql
+EARLIEST(field)
+```
 
 
 :::{include} ../parameters/earliest.md

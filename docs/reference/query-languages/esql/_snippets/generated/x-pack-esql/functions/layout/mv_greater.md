@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/mv_greater.svg
-:alt: Embedded
+:alt: Syntax diagram for the MV_GREATER function
 :class: text-center
 :::
+
+```esql
+MV_GREATER(field, bound[, options])
+```
 
 
 :::{include} ../parameters/mv_greater.md

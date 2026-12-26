@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/date_trunc.svg
-:alt: Embedded
+:alt: Syntax diagram for the DATE_TRUNC function
 :class: text-center
 :::
+
+```esql
+DATE_TRUNC(interval, date)
+```
 
 
 :::{include} ../parameters/date_trunc.md

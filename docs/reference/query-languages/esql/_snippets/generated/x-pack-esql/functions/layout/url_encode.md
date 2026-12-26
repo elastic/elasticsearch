@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/url_encode.svg
-:alt: Embedded
+:alt: Syntax diagram for the URL_ENCODE function
 :class: text-center
 :::
+
+```esql
+URL_ENCODE(string)
+```
 
 
 :::{include} ../parameters/url_encode.md

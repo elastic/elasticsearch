@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/range_intersects.svg
-:alt: Embedded
+:alt: Syntax diagram for the RANGE_INTERSECTS function
 :class: text-center
 :::
+
+```esql
+RANGE_INTERSECTS(left, right)
+```
 
 
 :::{include} ../parameters/range_intersects.md

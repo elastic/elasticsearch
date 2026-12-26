@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/atan.svg
-:alt: Embedded
+:alt: Syntax diagram for the ATAN function
 :class: text-center
 :::
+
+```esql
+ATAN(number)
+```
 
 
 :::{include} ../parameters/atan.md

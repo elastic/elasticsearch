@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/deriv.svg
-:alt: Embedded
+:alt: Syntax diagram for the DERIV function
 :class: text-center
 :::
+
+```esql
+DERIV(field[, window])
+```
 
 
 :::{include} ../parameters/deriv.md

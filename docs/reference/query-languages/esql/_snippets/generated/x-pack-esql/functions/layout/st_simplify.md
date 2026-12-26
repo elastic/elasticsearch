@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/st_simplify.svg
-:alt: Embedded
+:alt: Syntax diagram for the ST_SIMPLIFY function
 :class: text-center
 :::
+
+```esql
+ST_SIMPLIFY(geometry, tolerance)
+```
 
 
 :::{include} ../parameters/st_simplify.md

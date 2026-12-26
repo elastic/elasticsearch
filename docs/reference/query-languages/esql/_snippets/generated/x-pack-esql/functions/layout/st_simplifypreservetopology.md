@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/st_simplifypreservetopology.svg
-:alt: Embedded
+:alt: Syntax diagram for the ST_SIMPLIFYPRESERVETOPOLOGY function
 :class: text-center
 :::
+
+```esql
+ST_SIMPLIFYPRESERVETOPOLOGY(geometry, tolerance)
+```
 
 
 :::{include} ../parameters/st_simplifypreservetopology.md

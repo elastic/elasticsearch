@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/count_distinct.svg
-:alt: Embedded
+:alt: Syntax diagram for the COUNT_DISTINCT function
 :class: text-center
 :::
+
+```esql
+COUNT_DISTINCT(field[, precision])
+```
 
 
 :::{include} ../parameters/count_distinct.md

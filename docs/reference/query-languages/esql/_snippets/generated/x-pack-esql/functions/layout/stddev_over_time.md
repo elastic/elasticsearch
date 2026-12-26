@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/stddev_over_time.svg
-:alt: Embedded
+:alt: Syntax diagram for the STDDEV_OVER_TIME function
 :class: text-center
 :::
+
+```esql
+STDDEV_OVER_TIME(field[, window])
+```
 
 
 :::{include} ../parameters/stddev_over_time.md

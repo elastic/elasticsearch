@@ -247,3 +247,37 @@ FROM library
 ```
 % TEST[setup:library]
 
+## Syntax conventions [esql-syntax-conventions]
+
+The reference pages for [commands](/reference/query-languages/esql/esql-commands.md) and [functions and operators](/reference/query-languages/esql/esql-functions-operators.md) describe syntax with the following notation.
+
+| Notation | Meaning |
+| --- | --- |
+| `UPPERCASE` | A keyword or a function name. Type it as shown. Keywords are case-insensitive. |
+| `lowercase` | A placeholder. Replace it with your own value, such as a column name or a literal. |
+| `[ ]` | An optional part. Don't type the brackets. |
+| `...` | The preceding item can repeat. Don't type the dots. |
+
+For example, this is the syntax of the [`ROUND`](/reference/query-languages/esql/functions-operators/math-functions/round.md) function:
+
+```esql
+ROUND(number[, decimals])
+```
+
+`number` is required and `decimals` is optional, so you can call `ROUND` with one or two arguments:
+
+```esql
+ROW height = 1.756
+| EVAL rounded = ROUND(height), one_decimal = ROUND(height, 1)
+```
+
+:::{note}
+Some syntax uses literal square brackets.
+For example, [`ROW`](/reference/query-languages/esql/commands/row.md) uses them to create a column with multiple values.
+The page says so when brackets are part of the syntax.
+:::
+
+Function and operator pages also show a syntax diagram.
+Read it from left to right.
+A path that bypasses an item means the item is optional.
+A path that loops back means the item can repeat.

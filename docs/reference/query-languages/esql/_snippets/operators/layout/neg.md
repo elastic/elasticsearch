@@ -8,9 +8,13 @@ The only unary operator is negation (`-`):
 **Syntax**
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/operators/neg.svg
-:alt: Embedded
+:alt: Syntax diagram for the Negation operator
 :class: text-center
 :::
+
+```esql
+-v
+```
 
 
 :::{include} ../../generated/x-pack-esql/operators/types/neg.md

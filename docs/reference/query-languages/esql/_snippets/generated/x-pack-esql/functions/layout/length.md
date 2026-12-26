@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/length.svg
-:alt: Embedded
+:alt: Syntax diagram for the LENGTH function
 :class: text-center
 :::
+
+```esql
+LENGTH(string)
+```
 
 
 :::{include} ../parameters/length.md

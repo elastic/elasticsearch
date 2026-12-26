@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_geopoint.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_GEOPOINT function
 :class: text-center
 :::
+
+```esql
+TO_GEOPOINT(field)
+```
 
 
 :::{include} ../parameters/to_geopoint.md

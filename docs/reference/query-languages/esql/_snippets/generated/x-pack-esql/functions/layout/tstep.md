@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/tstep.svg
-:alt: Embedded
+:alt: Syntax diagram for the TSTEP function
 :class: text-center
 :::
+
+```esql
+TSTEP(step[, from, to])
+```
 
 
 :::{include} ../parameters/tstep.md

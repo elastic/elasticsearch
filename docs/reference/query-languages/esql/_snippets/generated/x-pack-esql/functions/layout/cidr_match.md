@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/cidr_match.svg
-:alt: Embedded
+:alt: Syntax diagram for the CIDR_MATCH function
 :class: text-center
 :::
+
+```esql
+CIDR_MATCH(ip, blockX, ...)
+```
 
 
 :::{include} ../parameters/cidr_match.md

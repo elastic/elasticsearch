@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/from_base64.svg
-:alt: Embedded
+:alt: Syntax diagram for the FROM_BASE64 function
 :class: text-center
 :::
+
+```esql
+FROM_BASE64(string)
+```
 
 
 :::{include} ../parameters/from_base64.md

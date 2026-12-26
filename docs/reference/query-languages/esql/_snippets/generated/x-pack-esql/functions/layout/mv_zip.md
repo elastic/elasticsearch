@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/mv_zip.svg
-:alt: Embedded
+:alt: Syntax diagram for the MV_ZIP function
 :class: text-center
 :::
+
+```esql
+MV_ZIP(string1, string2[, delim])
+```
 
 
 :::{include} ../parameters/mv_zip.md

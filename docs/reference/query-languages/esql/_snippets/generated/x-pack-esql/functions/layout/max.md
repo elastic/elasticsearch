@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/max.svg
-:alt: Embedded
+:alt: Syntax diagram for the MAX function
 :class: text-center
 :::
+
+```esql
+MAX(field)
+```
 
 
 :::{include} ../parameters/max.md

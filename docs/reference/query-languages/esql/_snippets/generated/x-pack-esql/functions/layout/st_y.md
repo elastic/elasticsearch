@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/st_y.svg
-:alt: Embedded
+:alt: Syntax diagram for the ST_Y function
 :class: text-center
 :::
+
+```esql
+ST_Y(point)
+```
 
 
 :::{include} ../parameters/st_y.md

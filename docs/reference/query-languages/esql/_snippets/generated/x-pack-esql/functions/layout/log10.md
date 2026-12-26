@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/log10.svg
-:alt: Embedded
+:alt: Syntax diagram for the LOG10 function
 :class: text-center
 :::
+
+```esql
+LOG10(number)
+```
 
 
 :::{include} ../parameters/log10.md

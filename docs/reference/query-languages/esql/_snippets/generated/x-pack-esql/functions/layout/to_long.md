@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_long.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_LONG function
 :class: text-center
 :::
+
+```esql
+TO_LONG(field[, base])
+```
 
 
 :::{include} ../parameters/to_long.md

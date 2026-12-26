@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/st_centroid_agg.svg
-:alt: Embedded
+:alt: Syntax diagram for the ST_CENTROID_AGG function
 :class: text-center
 :::
+
+```esql
+ST_CENTROID_AGG(field)
+```
 
 
 :::{include} ../parameters/st_centroid_agg.md

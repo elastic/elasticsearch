@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_radians.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_RADIANS function
 :class: text-center
 :::
+
+```esql
+TO_RADIANS(number)
+```
 
 
 :::{include} ../parameters/to_radians.md

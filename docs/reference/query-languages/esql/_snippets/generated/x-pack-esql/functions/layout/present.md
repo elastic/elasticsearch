@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/present.svg
-:alt: Embedded
+:alt: Syntax diagram for the PRESENT function
 :class: text-center
 :::
+
+```esql
+PRESENT(field)
+```
 
 
 :::{include} ../parameters/present.md

@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/mv_difference.svg
-:alt: Embedded
+:alt: Syntax diagram for the MV_DIFFERENCE function
 :class: text-center
 :::
+
+```esql
+MV_DIFFERENCE(field1, field2)
+```
 
 
 :::{include} ../parameters/mv_difference.md

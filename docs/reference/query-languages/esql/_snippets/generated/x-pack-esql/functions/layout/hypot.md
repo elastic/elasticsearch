@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/hypot.svg
-:alt: Embedded
+:alt: Syntax diagram for the HYPOT function
 :class: text-center
 :::
+
+```esql
+HYPOT(number1, number2)
+```
 
 
 :::{include} ../parameters/hypot.md

@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/range_within.svg
-:alt: Embedded
+:alt: Syntax diagram for the RANGE_WITHIN function
 :class: text-center
 :::
+
+```esql
+RANGE_WITHIN(left, right)
+```
 
 
 :::{include} ../parameters/range_within.md

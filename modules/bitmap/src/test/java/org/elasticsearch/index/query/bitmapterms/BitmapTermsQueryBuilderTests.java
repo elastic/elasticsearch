@@ -75,9 +75,11 @@ public class BitmapTermsQueryBuilderTests extends AbstractQueryTestCase<BitmapTe
     private enum LookupDocument {
         MISSING_DOCUMENT,
         MISSING_PATH,
+        EMPTY_ARRAY,
         BITMAP,
         ARRAY,
-        NUMBER
+        NUMBER,
+        NOT_BASE64
     }
 
     private LookupDocument lookupDocument;
@@ -87,6 +89,8 @@ public class BitmapTermsQueryBuilderTests extends AbstractQueryTestCase<BitmapTe
      * The content type of the lookup document. JSON and YAML hold the bitmap as a base64 string; CBOR and SMILE hold it as raw bytes.
      */
     private XContentType lookupSourceType;
+    /** Whether the bitmap is the only element of an array, as it is at a path through an array of objects. */
+    private boolean lookupBitmapInArray;
     /** The mapped type of the lookup path that field capabilities report, or {@code null} for an unmapped path. */
     private String lookupFieldType;
     /** The concrete index the GET reports reading from, if not the requested one, as when an alias moves after field caps. */
@@ -100,9 +104,15 @@ public class BitmapTermsQueryBuilderTests extends AbstractQueryTestCase<BitmapTe
 
     @Before
     public void initLookupDocument() {
-        lookupDocument = randomFrom(LookupDocument.MISSING_DOCUMENT, LookupDocument.MISSING_PATH, LookupDocument.BITMAP);
+        lookupDocument = randomFrom(
+            LookupDocument.MISSING_DOCUMENT,
+            LookupDocument.MISSING_PATH,
+            LookupDocument.EMPTY_ARRAY,
+            LookupDocument.BITMAP
+        );
         lookupBitmap = randomBitmap();
         lookupSourceType = randomFrom(XContentType.values()).canonical();
+        lookupBitmapInArray = randomBoolean();
         lookupFieldType = "binary";
         getIndex = null;
         fieldCapsIndices = null;
@@ -165,9 +175,18 @@ public class BitmapTermsQueryBuilderTests extends AbstractQueryTestCase<BitmapTe
             switch (lookupDocument) {
                 case MISSING_PATH -> builder.field("other", "value");
                 // as a client indexes a binary value: base64 in JSON and YAML, raw bytes in CBOR and SMILE
-                case BITMAP -> builder.field(LOOKUP_PATH, Base64.getDecoder().decode(lookupBitmap));
+                case EMPTY_ARRAY -> builder.startArray(LOOKUP_PATH).endArray();
+                case BITMAP -> {
+                    byte[] bitmap = Base64.getDecoder().decode(lookupBitmap);
+                    if (lookupBitmapInArray) {
+                        builder.startArray(LOOKUP_PATH).value(bitmap).endArray();
+                    } else {
+                        builder.field(LOOKUP_PATH, bitmap);
+                    }
+                }
                 case ARRAY -> builder.array(LOOKUP_PATH, lookupBitmap, lookupBitmap);
                 case NUMBER -> builder.field(LOOKUP_PATH, 42);
+                case NOT_BASE64 -> builder.field(LOOKUP_PATH, "bitmap\u00e9");
                 case MISSING_DOCUMENT -> throw new AssertionError("handled above");
             }
             source = BytesReference.bytes(builder.endObject());
@@ -258,8 +277,10 @@ public class BitmapTermsQueryBuilderTests extends AbstractQueryTestCase<BitmapTe
 
     public void testFetchesStopOnceTheLimitIsExceeded() {
         lookupDocument = LookupDocument.BITMAP;
-        int fitting = randomIntBetween(1, 5);
-        nodeSettings = Settings.builder().put("http.max_content_length", (long) lookupBitmap.length() * fitting + "b").build();
+        // none fitting: the first bitmap alone exceeds the limit
+        int fitting = randomIntBetween(0, 5);
+        long limit = fitting == 0 ? lookupBitmap.length() - 1 : (long) lookupBitmap.length() * fitting;
+        nodeSettings = Settings.builder().put("http.max_content_length", limit + "b").build();
         BoolQueryBuilder query = new BoolQueryBuilder();
         int distinct = fitting + randomIntBetween(2, 10);
         for (int i = 0; i < distinct; i++) {
@@ -268,6 +289,28 @@ public class BitmapTermsQueryBuilderTests extends AbstractQueryTestCase<BitmapTe
         expectThrows(IllegalArgumentException.class, () -> rewriteAndFetch(query, createQueryRewriteContext()));
         // fetches run one at a time, each charged before the next starts, so the one that exceeded the limit is the last
         assertEquals(fitting + 1, getCount.get());
+    }
+
+    /** The per-clause charge runs after caching, so only the check on raw bytes can keep an oversized bitmap out of the cache. */
+    public void testOversizedRawBitmapIsNotCached() {
+        lookupDocument = LookupDocument.BITMAP;
+        lookupBitmap = bitmap(5, 15);
+        nodeSettings = Settings.builder().put("http.max_content_length", (2 * lookupBitmap.length() - 1) + "b").build();
+        for (XContentType type : List.of(XContentType.CBOR, XContentType.SMILE)) {
+            lookupSourceType = type;
+            QueryRewriteContext context = createQueryRewriteContext();
+            BitmapLookups lookups = context.getOrCreateSharedState(BitmapLookups.class, BitmapLookups::new);
+            TermsLookup first = randomLookup();
+            TermsLookup second = randomLookup();
+            rewriteAndFetch(new BitmapTermsQueryBuilder(INT_FIELD_NAME, first), context);
+            assertEquals(lookupBitmap, lookups.fetched(first).orElseThrow());
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> rewriteAndFetch(new BitmapTermsQueryBuilder(INT_FIELD_NAME, second), context)
+            );
+            assertThat(e.getMessage(), containsString("[http.max_content_length]"));
+            assertNull(lookups.fetched(second));
+        }
     }
 
     /**
@@ -365,14 +408,19 @@ public class BitmapTermsQueryBuilderTests extends AbstractQueryTestCase<BitmapTe
     }
 
     public void testLookupValueMustBeSingleString() {
-        lookupDocument = randomFrom(LookupDocument.ARRAY, LookupDocument.NUMBER);
+        lookupDocument = randomFrom(LookupDocument.ARRAY, LookupDocument.NUMBER, LookupDocument.NOT_BASE64);
         BitmapTermsQueryBuilder query = new BitmapTermsQueryBuilder(INT_FIELD_NAME, randomLookup());
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
             () -> rewriteAndFetch(query, createQueryRewriteContext())
         );
         assertThat(e.getMessage(), containsString("must hold a single base64-encoded bitmap, but holds "));
-        assertThat(e.getMessage(), containsString(lookupDocument == LookupDocument.ARRAY ? "an array" : "a value of type [Integer]"));
+        assertThat(e.getMessage(), containsString(switch (lookupDocument) {
+            case ARRAY -> "an array";
+            case NUMBER -> "a value of type [Integer]";
+            case NOT_BASE64 -> "a string that is not base64";
+            case MISSING_DOCUMENT, MISSING_PATH, EMPTY_ARRAY, BITMAP -> throw new AssertionError(lookupDocument);
+        }));
     }
 
     public void testRemoteLookupIndexIsRejected() {

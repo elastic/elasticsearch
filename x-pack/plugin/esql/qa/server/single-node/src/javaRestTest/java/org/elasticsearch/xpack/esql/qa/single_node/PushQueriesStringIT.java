@@ -434,6 +434,30 @@ public class PushQueriesStringIT extends ESRestTestCase {
         testPushQuery(value, differentValue, esqlQuery, List.of(luceneQuery), dataNodeSignature, hasItem(List.of(value)));
     }
 
+    /** Empty LIKE must select only the empty value whether the filter runs before or after LIMIT. */
+    public void testEmptyLike() throws IOException {
+        assumeTrue("requires a keyword or wildcard field", type == Type.KEYWORD || type == Type.WILDCARD);
+        indexValue("", "a");
+        Request missing = new Request("POST", "/test/_doc");
+        missing.addParameter("refresh", "true");
+        missing.setJsonEntity("{}");
+        client().performRequest(missing);
+
+        for (String field : List.of("test", "TO_LOWER(test)")) {
+            String filter = "WHERE " + field + " LIKE \"\"";
+            for (String pipeline : List.of(filter + " | LIMIT 10", "LIMIT 10 | " + filter)) {
+                String query = "FROM test | " + pipeline + " | KEEP test";
+                Map<String, Object> result = runEsql(
+                    requestObjectBuilder().query(query),
+                    new AssertWarnings.NoWarnings(),
+                    profileLogger,
+                    RestEsqlTestCase.Mode.SYNC
+                );
+                assertEquals(query, List.of(List.of("")), result.get("values"));
+            }
+        }
+    }
+
     public void testLike() throws IOException {
         String value = "v".repeat(between(1, 256));
         String differentValue = randomValueOtherThan(value, () -> randomAlphaOfLength(value.length()));

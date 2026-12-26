@@ -2,7 +2,7 @@
   { "name": "int", "type": "list<int32>", "nullable": true,
     "metadata": {"elastic:type": "integer"},
     "children": [
-      {"name": "$data$", "type": "int32", "nullable": false, "metadata": {"elastic:type": "integer"}}
+      {"name": "$data$", "type": "int32", "nullable": true, "metadata": {"elastic:type": "integer"}}
     ],
     "values": [
       [1, 2, 3],
@@ -12,7 +12,7 @@
   { "name": "lng", "type": "list<int64>", "nullable": true,
     "metadata": {"elastic:type": "long"},
     "children": [
-      {"name": "$data$", "type": "int64", "nullable": false, "metadata": {"elastic:type": "long"}}
+      {"name": "$data$", "type": "int64", "nullable": true, "metadata": {"elastic:type": "long"}}
     ],
     "values": [
       [-5, 10000000000],
@@ -22,7 +22,7 @@
   { "name": "dbl", "type": "list<double>", "nullable": true,
     "metadata": {"elastic:type": "double"},
     "children": [
-      {"name": "$data$", "type": "double", "nullable": false, "metadata": {"elastic:type": "double"}}
+      {"name": "$data$", "type": "double", "nullable": true, "metadata": {"elastic:type": "double"}}
     ],
     "values": [
       [-2.5, 1.5],
@@ -32,7 +32,7 @@
   { "name": "bool", "type": "list<bool>", "nullable": true,
     "metadata": {"elastic:type": "boolean"},
     "children": [
-      {"name": "$data$", "type": "bool", "nullable": false, "metadata": {"elastic:type": "boolean"}}
+      {"name": "$data$", "type": "bool", "nullable": true, "metadata": {"elastic:type": "boolean"}}
     ],
     "values": [
       [false, true],
@@ -42,7 +42,7 @@
   { "name": "dt", "type": "list<timestamp[ms]>", "nullable": true,
     "metadata": {"elastic:type": "date"},
     "children": [
-      {"name": "$data$", "type": "timestamp[ms]", "nullable": false, "metadata": {"elastic:type": "date"}}
+      {"name": "$data$", "type": "timestamp[ms]", "nullable": true, "metadata": {"elastic:type": "date"}}
     ],
     "values": [
       [1700000000123, 1700006400000],
@@ -52,7 +52,7 @@
   { "name": "dn", "type": "list<timestamp[ns]>", "nullable": true,
     "metadata": {"elastic:type": "date_nanos"},
     "children": [
-      {"name": "$data$", "type": "timestamp[ns]", "nullable": false, "metadata": {"elastic:type": "date_nanos"}}
+      {"name": "$data$", "type": "timestamp[ns]", "nullable": true, "metadata": {"elastic:type": "date_nanos"}}
     ],
     "rawValues": [
       ["1700000000123456789", "1700000000123456790"],
@@ -67,7 +67,7 @@
   { "name": "ul", "type": "list<uint64>", "nullable": true,
     "metadata": {"elastic:type": "unsigned_long"},
     "children": [
-      {"name": "$data$", "type": "uint64", "nullable": false, "metadata": {"elastic:type": "unsigned_long"}}
+      {"name": "$data$", "type": "uint64", "nullable": true, "metadata": {"elastic:type": "unsigned_long"}}
     ],
     "values": [
       [0, "18446744073709551615"],
@@ -77,7 +77,7 @@
   { "name": "ip", "type": "list<binary>", "nullable": true,
     "metadata": {"elastic:type": "ip"},
     "children": [
-      {"name": "$data$", "type": "binary", "nullable": false, "metadata": {"elastic:type": "ip"}}
+      {"name": "$data$", "type": "binary", "nullable": true, "metadata": {"elastic:type": "ip"}}
     ],
     "values": [
       [{"base64": "wKgAAQ=="}, {"base64": "IAENuAAAAAAAAQAAAAAAAQ=="}],
@@ -87,7 +87,7 @@
   { "name": "v", "type": "list<string>", "nullable": true,
     "metadata": {"elastic:type": "version"},
     "children": [
-      {"name": "$data$", "type": "string", "nullable": false, "metadata": {"elastic:type": "version"}}
+      {"name": "$data$", "type": "string", "nullable": true, "metadata": {"elastic:type": "version"}}
     ],
     "values": [
       ["1.0.1", "2.3.4-beta"],
@@ -97,7 +97,7 @@
   { "name": "tx", "type": "list<string>", "nullable": true,
     "metadata": {"elastic:type": "text"},
     "children": [
-      {"name": "$data$", "type": "string", "nullable": false, "metadata": {"elastic:type": "text"}}
+      {"name": "$data$", "type": "string", "nullable": true, "metadata": {"elastic:type": "text"}}
     ],
     "values": [
       ["some text", "tëxt"],
@@ -107,7 +107,7 @@
   { "name": "kw", "type": "list<string>", "nullable": true,
     "metadata": {"elastic:type": "keyword"},
     "children": [
-      {"name": "$data$", "type": "string", "nullable": false, "metadata": {"elastic:type": "keyword"}}
+      {"name": "$data$", "type": "string", "nullable": true, "metadata": {"elastic:type": "keyword"}}
     ],
     "values": [
       ["a", "b"],
@@ -117,7 +117,7 @@
   { "name": "gp", "type": "list<binary>", "nullable": true,
     "metadata": {"elastic:type": "geo_point"},
     "children": [
-      {"name": "$data$", "type": "binary", "nullable": false, "metadata": {"ARROW:extension:name": "geoarrow.wkb", "ARROW:extension:metadata": "{\"crs\":\"OGC:CRS84\",\"crs_type\":\"authority_code\"}", "elastic:type": "geo_point"}}
+      {"name": "$data$", "type": "binary", "nullable": true, "metadata": {"ARROW:extension:name": "geoarrow.wkb", "ARROW:extension:metadata": "{\"crs\":\"OGC:CRS84\",\"crs_type\":\"authority_code\"}", "elastic:type": "geo_point"}}
     ],
     "geojson": [[{"type": "Point", "coordinates": [90, 45]}, {"type": "Point", "coordinates": [-90, -45]}], null, [{"type": "Point", "coordinates": [45, 22.5]}]],
     "values": [
@@ -128,7 +128,7 @@
   { "name": "gs", "type": "list<binary>", "nullable": true,
     "metadata": {"elastic:type": "geo_shape"},
     "children": [
-      {"name": "$data$", "type": "binary", "nullable": false, "metadata": {"ARROW:extension:name": "geoarrow.wkb", "ARROW:extension:metadata": "{\"crs\":\"OGC:CRS84\",\"crs_type\":\"authority_code\"}", "elastic:type": "geo_shape"}}
+      {"name": "$data$", "type": "binary", "nullable": true, "metadata": {"ARROW:extension:name": "geoarrow.wkb", "ARROW:extension:metadata": "{\"crs\":\"OGC:CRS84\",\"crs_type\":\"authority_code\"}", "elastic:type": "geo_shape"}}
     ],
     "geojson": [[{"type": "LineString", "coordinates": [[0, 0], [90, 45]]}, {"type": "Point", "coordinates": [45, 22.5]}], null, [{"type": "Point", "coordinates": [-45, -22.5]}]],
     "values": [
@@ -139,7 +139,7 @@
   { "name": "cp", "type": "list<binary>", "nullable": true,
     "metadata": {"elastic:type": "cartesian_point"},
     "children": [
-      {"name": "$data$", "type": "binary", "nullable": false, "metadata": {"ARROW:extension:name": "geoarrow.wkb", "elastic:type": "cartesian_point"}}
+      {"name": "$data$", "type": "binary", "nullable": true, "metadata": {"ARROW:extension:name": "geoarrow.wkb", "elastic:type": "cartesian_point"}}
     ],
     "geojson": [[{"type": "Point", "coordinates": [1.5, 2.5]}, {"type": "Point", "coordinates": [-1.5, 0.5]}], null, [{"type": "Point", "coordinates": [0.5, 0.5]}]],
     "values": [
@@ -150,7 +150,7 @@
   { "name": "cs", "type": "list<binary>", "nullable": true,
     "metadata": {"elastic:type": "cartesian_shape"},
     "children": [
-      {"name": "$data$", "type": "binary", "nullable": false, "metadata": {"ARROW:extension:name": "geoarrow.wkb", "elastic:type": "cartesian_shape"}}
+      {"name": "$data$", "type": "binary", "nullable": true, "metadata": {"ARROW:extension:name": "geoarrow.wkb", "elastic:type": "cartesian_shape"}}
     ],
     "geojson": [[{"type": "LineString", "coordinates": [[0, 0], [1.5, 2.5]]}, {"type": "Point", "coordinates": [2.5, 1.5]}], null, [{"type": "Point", "coordinates": [3.5, -1.5]}]],
     "values": [
@@ -161,7 +161,7 @@
   { "name": "dr", "type": "list<struct<from: timestamp[ms], to: timestamp[ms]>>", "nullable": true,
     "metadata": {"elastic:type": "date_range"},
     "children": [
-      {"name": "$data$", "type": "struct<from: timestamp[ms], to: timestamp[ms]>", "nullable": false, "metadata": {"elastic:type": "date_range"}, "children": [{"name": "from", "type": "timestamp[ms]", "nullable": true, "metadata": {}}, {"name": "to", "type": "timestamp[ms]", "nullable": true, "metadata": {}}]}
+      {"name": "$data$", "type": "struct<from: timestamp[ms], to: timestamp[ms]>", "nullable": true, "metadata": {"elastic:type": "date_range"}, "children": [{"name": "from", "type": "timestamp[ms]", "nullable": true, "metadata": {}}, {"name": "to", "type": "timestamp[ms]", "nullable": true, "metadata": {}}]}
     ],
     "values": [
       [{"from": 1577836800000, "to": 1609459200000}, {"from": 1700000000000, "to": 1700006400000}],
@@ -171,7 +171,7 @@
   { "name": "dbr", "type": "list<struct<from: double, to: double>>", "nullable": true,
     "metadata": {"elastic:type": "double_range"},
     "children": [
-      {"name": "$data$", "type": "struct<from: double, to: double>", "nullable": false, "metadata": {"elastic:type": "double_range"}, "children": [{"name": "from", "type": "double", "nullable": true, "metadata": {}}, {"name": "to", "type": "double", "nullable": true, "metadata": {}}]}
+      {"name": "$data$", "type": "struct<from: double, to: double>", "nullable": true, "metadata": {"elastic:type": "double_range"}, "children": [{"name": "from", "type": "double", "nullable": true, "metadata": {}}, {"name": "to", "type": "double", "nullable": true, "metadata": {}}]}
     ],
     "values": [
       [{"from": 1.5, "to": 2.5}, {"from": 5, "to": 6}],

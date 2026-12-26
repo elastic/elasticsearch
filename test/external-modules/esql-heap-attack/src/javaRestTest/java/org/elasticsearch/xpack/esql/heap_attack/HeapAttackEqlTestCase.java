@@ -11,9 +11,7 @@ import org.elasticsearch.client.Request;
 import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.client.RestClient;
 import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.junit.After;
-import org.junit.Before;
 
 import java.io.IOException;
 import java.util.List;
@@ -37,14 +35,9 @@ public abstract class HeapAttackEqlTestCase extends HeapAttackTestCase {
     protected static final int VALUES_PER_WIDE_DOC = 10;
     private static final long FIRST_TIMESTAMP = 1_700_000_000_000L;
 
-    @Before
-    public void checkCapability() {
-        assumeTrue("the EQL command is snapshot-only", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
-    }
-
     @After
     public void assertEqlSequenceBreakerEmpty() throws Exception {
-        if (previousFailureSkipsRemaining() || EsqlCapabilities.Cap.EQL_COMMAND.isEnabled() == false) {
+        if (previousFailureSkipsRemaining()) {
             return;
         }
         assertBusy(() -> {

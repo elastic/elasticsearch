@@ -1616,7 +1616,6 @@ public class InMemoryViewServiceTests extends AbstractStatementParserTests {
     }
 
     public void testViewNextToIndexInEqlTargetIsRejected() {
-        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         addView("view_a", "FROM emp");
         addView("view_b", "FROM emp");
         expectThrows(
@@ -1627,7 +1626,6 @@ public class InMemoryViewServiceTests extends AbstractStatementParserTests {
     }
 
     public void testViewAsEqlTargetInViewBodyIsRejected() {
-        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         addView("inner_view", "FROM emp");
         addView("outer_view", "EQL inner_view \"process where true\"");
         expectThrows(
@@ -1641,7 +1639,6 @@ public class InMemoryViewServiceTests extends AbstractStatementParserTests {
     }
 
     public void testViewAsEqlTargetInSubqueryIsRejected() {
-        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         addView("view_a", "FROM emp");
         expectThrows(
             VerificationException.class,
@@ -1651,7 +1648,6 @@ public class InMemoryViewServiceTests extends AbstractStatementParserTests {
     }
 
     public void testViewRepeatedInEqlTargetIsReportedOnce() {
-        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         addView("view_a", "FROM emp");
         expectThrows(
             VerificationException.class,
@@ -1661,7 +1657,6 @@ public class InMemoryViewServiceTests extends AbstractStatementParserTests {
     }
 
     public void testEveryViewInEqlTargetIsReported() {
-        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         addView("view_a", "FROM emp");
         addView("view_b", "FROM emp");
         expectThrows(
@@ -1672,13 +1667,11 @@ public class InMemoryViewServiceTests extends AbstractStatementParserTests {
     }
 
     public void testEqlTargetMatchingAViewOnlyThroughAWildcardIsLeftAlone() {
-        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         addView("view_a", "FROM emp");
         assertThat(eqlTarget(replaceViews(query("EQL view_* \"process where true\""), true)), equalTo("view_*"));
     }
 
     public void testViewExcludedFromEqlTargetIsLeftAlone() {
-        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         addView("view_a", "FROM emp");
         for (String pattern : List.of("emp,-view_a", "emp,view_a,-view_a", "emp,view_a,-view_*")) {
             assertThat(eqlTarget(replaceViews(query("EQL " + pattern + " \"any where true\""))), equalTo(pattern));
@@ -1686,7 +1679,6 @@ public class InMemoryViewServiceTests extends AbstractStatementParserTests {
     }
 
     public void testRemoteEqlTargetIsNotLookedUpOutsideCrossProjectMode() {
-        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         addView("view_a", "FROM emp");
         for (String pattern : List.of("remote:view_a", "*:view_a", "remote:view_a,remote:-view_a")) {
             InMemoryViewResolver resolver = viewService.getViewResolver();
@@ -1696,7 +1688,6 @@ public class InMemoryViewServiceTests extends AbstractStatementParserTests {
     }
 
     public void testRemoteNameNextToAViewInEqlTargetIsNotLookedUp() {
-        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         addView("view_a", "FROM emp");
         InMemoryViewResolver resolver = viewService.getViewResolver();
         expectThrows(
@@ -1708,7 +1699,6 @@ public class InMemoryViewServiceTests extends AbstractStatementParserTests {
     }
 
     public void testRemoteEqlTargetIsLookedUpInCrossProjectMode() {
-        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         addView("view_a", "FROM emp");
         InMemoryViewResolver resolver = cpsViewResolver();
         assertThat(eqlTarget(replaceViews(query("EQL remote:view_a \"process where true\""), resolver)), equalTo("remote:view_a"));

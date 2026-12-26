@@ -45,8 +45,10 @@ in `EVAL` and in the per-aggregate `WHERE` of `STATS` and `INLINE STATS`.
 The subquery starts with a source command followed by zero or more piped
 processing commands, all enclosed in parentheses. The source command is usually
 [`FROM`](/reference/query-languages/esql/commands/from.md), and
-[`ROW`](/reference/query-languages/esql/commands/row.md) and
-[`TS`](/reference/query-languages/esql/commands/ts.md) are also supported.
+[`ROW`](/reference/query-languages/esql/commands/row.md),
+[`TS`](/reference/query-languages/esql/commands/ts.md) and
+[`EQL`](/reference/query-languages/esql/commands/eql.md) {applies_to}`serverless: preview` {applies_to}`stack: ga 9.7`
+are also supported.
 
 For a single-column `IN` subquery, the subquery must return exactly one column,
 whose values are compared against the left-hand side of the `IN` subquery. For a

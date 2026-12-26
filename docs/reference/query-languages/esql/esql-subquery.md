@@ -23,6 +23,7 @@ A subquery starts with one of the following source commands:
 - [`FROM`](/reference/query-languages/esql/commands/from.md): read from an index pattern.
 - [`TS`](/reference/query-languages/esql/commands/ts.md): read from a time series index pattern.
 - [`ROW`](/reference/query-languages/esql/commands/row.md): synthesize rows from literal values.
+- [`EQL`](/reference/query-languages/esql/commands/eql.md) {applies_to}`serverless: preview` {applies_to}`stack: ga 9.7`: run an EQL query and read its matches.
 
 ## Supported processing commands
 

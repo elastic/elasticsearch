@@ -1827,6 +1827,58 @@ warning:Line 3:28: Field 'l' shadowed by field at line 3:39
 74970 | 4
 ;
 
+byCalculatedShadowingAndAliasOfShadowedColumn
+required_capability: fix_grouping_shadowing_read_column
+
+FROM sample_data
+| STATS c = COUNT() BY message = TO_UPPER(message), original = message
+| SORT message
+;
+
+c:long | message:keyword       | original:keyword
+1      | CONNECTED TO 10.1.0.1 | Connected to 10.1.0.1
+1      | CONNECTED TO 10.1.0.2 | Connected to 10.1.0.2
+1      | CONNECTED TO 10.1.0.3 | Connected to 10.1.0.3
+3      | CONNECTION ERROR      | Connection error
+1      | DISCONNECTED          | Disconnected
+;
+
+byBucketNamedTimestampAndTimestamp
+required_capability: fix_grouping_shadowing_read_column
+
+FROM sample_data
+| STATS c = COUNT() BY @timestamp = BUCKET(@timestamp, 1 hour), t = @timestamp
+| SORT t
+;
+
+c:long | @timestamp:datetime      | t:datetime
+1      | 2023-10-23T12:00:00.000Z | 2023-10-23T12:15:03.360Z
+1      | 2023-10-23T12:00:00.000Z | 2023-10-23T12:27:28.948Z
+1      | 2023-10-23T13:00:00.000Z | 2023-10-23T13:33:34.937Z
+1      | 2023-10-23T13:00:00.000Z | 2023-10-23T13:51:54.732Z
+1      | 2023-10-23T13:00:00.000Z | 2023-10-23T13:52:55.015Z
+1      | 2023-10-23T13:00:00.000Z | 2023-10-23T13:53:55.832Z
+1      | 2023-10-23T13:00:00.000Z | 2023-10-23T13:55:01.543Z
+;
+
+byCalculatedShadowingAndAliasWithoutAggs
+required_capability: fix_grouping_shadowing_read_column
+
+FROM sample_data
+| STATS BY event_duration = event_duration + 1, original = event_duration
+| SORT original
+;
+
+event_duration:long | original:long
+725449              | 725448
+1232383             | 1232382
+1756468             | 1756467
+2764890             | 2764889
+3450234             | 3450233
+5033756             | 5033755
+8268154             | 8268153
+;
+
 nestedAggsOverGroupingWithAliasAndProjection
 FROM employees
 | STATS e = length(f) + 1, c = count(*) by f = first_name

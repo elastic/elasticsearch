@@ -940,10 +940,50 @@ FROM airports
 ;
 warning:Line 6:4: Field 'x' shadowed by field at line 7:3
 
-abbrev:keyword | scalerank:integer |             location:geo_point             | min_sl:integer| x:double 
-           ZRH |                 3 | POINT (8.56221279534765 47.4523895064915)  | 2             | 10 
+abbrev:keyword | scalerank:integer |             location:geo_point             | min_sl:integer| x:double
+           ZRH |                 3 | POINT (8.56221279534765 47.4523895064915)  | 2             | 10
            ZNZ |                 4 | POINT (39.2223319841558 -6.21857034620282) | 2             | 40
            ZLO |                 7 | POINT (-104.560095200097 19.1480860285854) | 2             | -100
+;
+
+byCalculatedShadowingAndAliasOfShadowedColumn
+required_capability: inline_stats
+required_capability: fix_grouping_shadowing_read_column
+
+FROM sample_data
+| INLINE STATS c = COUNT() BY message = TO_UPPER(message), original = message
+| KEEP event_duration, c, message, original
+| SORT event_duration
+;
+
+event_duration:long | c:long | message:keyword       | original:keyword
+725448              | 3      | CONNECTION ERROR      | Connection error
+1232382             | 1      | DISCONNECTED          | Disconnected
+1756467             | 1      | CONNECTED TO 10.1.0.1 | Connected to 10.1.0.1
+2764889             | 1      | CONNECTED TO 10.1.0.2 | Connected to 10.1.0.2
+3450233             | 1      | CONNECTED TO 10.1.0.3 | Connected to 10.1.0.3
+5033755             | 3      | CONNECTION ERROR      | Connection error
+8268153             | 3      | CONNECTION ERROR      | Connection error
+;
+
+byBucketNamedTimestampAndTimestamp
+required_capability: inline_stats
+required_capability: fix_grouping_shadowing_read_column
+
+FROM sample_data
+| INLINE STATS c = COUNT() BY @timestamp = BUCKET(@timestamp, 1 hour), t = @timestamp
+| KEEP event_duration, c, @timestamp, t
+| SORT event_duration
+;
+
+event_duration:long | c:long | @timestamp:datetime      | t:datetime
+725448              | 1      | 2023-10-23T13:00:00.000Z | 2023-10-23T13:51:54.732Z
+1232382             | 1      | 2023-10-23T13:00:00.000Z | 2023-10-23T13:33:34.937Z
+1756467             | 1      | 2023-10-23T13:00:00.000Z | 2023-10-23T13:55:01.543Z
+2764889             | 1      | 2023-10-23T12:00:00.000Z | 2023-10-23T12:27:28.948Z
+3450233             | 1      | 2023-10-23T12:00:00.000Z | 2023-10-23T12:15:03.360Z
+5033755             | 1      | 2023-10-23T13:00:00.000Z | 2023-10-23T13:53:55.832Z
+8268153             | 1      | 2023-10-23T13:00:00.000Z | 2023-10-23T13:52:55.015Z
 ;
 
 

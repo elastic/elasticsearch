@@ -578,3 +578,89 @@ FROM flattened_otel_logs
 latest_attrs:flattened
 "{""agent.id"":""5e7a960a-4653-4973-a000-450130a32a37"",""agent.type"":""filebeat"",""host.name"":""infra-filebeat-cpcmv""}"
 ;
+
+# ----------------------------------------------------------------------------------------------------------------------
+# A grouping named @timestamp must not shadow the @timestamp column that EARLIEST and LATEST read.
+
+earliest and latest by bucket named timestamp
+required_capability: earliest_latest_aggs
+required_capability: fix_grouping_shadowing_read_column
+
+FROM sample_data
+| STATS earliest_message = EARLIEST(message), latest_message = LATEST(message) BY @timestamp = BUCKET(@timestamp, 1 hour)
+| SORT @timestamp
+;
+
+earliest_message:keyword | latest_message:keyword | @timestamp:datetime
+Connected to 10.1.0.3    | Connected to 10.1.0.2  | 2023-10-23T12:00:00.000Z
+Disconnected             | Connected to 10.1.0.1  | 2023-10-23T13:00:00.000Z
+;
+
+latest by date_trunc named timestamp and another grouping
+required_capability: earliest_latest_aggs
+required_capability: fix_grouping_shadowing_read_column
+
+FROM sample_data
+| STATS last_duration = LATEST(event_duration) BY @timestamp = DATE_TRUNC(1 hour, @timestamp), client_ip
+| SORT @timestamp, client_ip
+;
+
+last_duration:long | @timestamp:datetime      | client_ip:ip
+2764889            | 2023-10-23T12:00:00.000Z | 172.21.2.113
+3450233            | 2023-10-23T12:00:00.000Z | 172.21.2.162
+1232382            | 2023-10-23T13:00:00.000Z | 172.21.0.5
+1756467            | 2023-10-23T13:00:00.000Z | 172.21.3.15
+;
+
+latest by non-date grouping named timestamp
+required_capability: earliest_latest_aggs
+required_capability: fix_grouping_shadowing_read_column
+
+FROM sample_data
+| STATS latest_message = LATEST(message) BY @timestamp = client_ip
+| SORT @timestamp
+;
+
+latest_message:keyword | @timestamp:ip
+Disconnected           | 172.21.0.5
+Connected to 10.1.0.2  | 172.21.2.113
+Connected to 10.1.0.3  | 172.21.2.162
+Connected to 10.1.0.1  | 172.21.3.15
+;
+
+latest by bucket named timestamp in inline stats
+required_capability: earliest_latest_aggs
+required_capability: inline_stats
+required_capability: fix_grouping_shadowing_read_column
+
+FROM sample_data
+| INLINE STATS latest_message = LATEST(message) BY @timestamp = BUCKET(@timestamp, 1 hour)
+| KEEP event_duration, latest_message, @timestamp
+| SORT event_duration
+;
+
+event_duration:long | latest_message:keyword | @timestamp:datetime
+725448              | Connected to 10.1.0.1  | 2023-10-23T13:00:00.000Z
+1232382             | Connected to 10.1.0.1  | 2023-10-23T13:00:00.000Z
+1756467             | Connected to 10.1.0.1  | 2023-10-23T13:00:00.000Z
+2764889             | Connected to 10.1.0.2  | 2023-10-23T12:00:00.000Z
+3450233             | Connected to 10.1.0.2  | 2023-10-23T12:00:00.000Z
+5033755             | Connected to 10.1.0.1  | 2023-10-23T13:00:00.000Z
+8268153             | Connected to 10.1.0.1  | 2023-10-23T13:00:00.000Z
+;
+
+latest by categorize named timestamp
+required_capability: earliest_latest_aggs
+required_capability: categorize_v6
+required_capability: fix_grouping_shadowing_read_column
+
+FROM sample_data
+| STATS latest_duration = LATEST(event_duration) BY @timestamp = CATEGORIZE(message)
+| SORT @timestamp
+;
+
+latest_duration:long | @timestamp:keyword
+1756467              | .*?Connected.+?to.*?
+5033755              | .*?Connection.+?error.*?
+1232382              | .*?Disconnected.*?
+;

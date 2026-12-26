@@ -31,7 +31,9 @@ import org.elasticsearch.cluster.metadata.MetadataIndexAliasesService;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.project.ProjectResolver;
+import org.elasticsearch.cluster.routing.RerouteService;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.Priority;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
@@ -70,6 +72,7 @@ public class TransportIndicesAliasesAction extends TransportMasterNodeAction<Ind
     private final IndexNameExpressionResolver indexNameExpressionResolver;
     private final RequestValidators<IndicesAliasesRequest> requestValidators;
     private final SystemIndices systemIndices;
+    private final RerouteService rerouteService;
 
     @Inject
     public TransportIndicesAliasesAction(
@@ -81,7 +84,8 @@ public class TransportIndicesAliasesAction extends TransportMasterNodeAction<Ind
         final ProjectResolver projectResolver,
         final IndexNameExpressionResolver indexNameExpressionResolver,
         final RequestValidators<IndicesAliasesRequest> requestValidators,
-        final SystemIndices systemIndices
+        final SystemIndices systemIndices,
+        final RerouteService rerouteService
     ) {
         super(
             NAME,
@@ -98,6 +102,7 @@ public class TransportIndicesAliasesAction extends TransportMasterNodeAction<Ind
         this.indexNameExpressionResolver = indexNameExpressionResolver;
         this.requestValidators = Objects.requireNonNull(requestValidators);
         this.systemIndices = systemIndices;
+        this.rerouteService = rerouteService;
     }
 
     @Override
@@ -273,7 +278,20 @@ public class TransportIndicesAliasesAction extends TransportMasterNodeAction<Ind
             unmodifiableList(actionResults)
         );
 
-        indexAliasesService.indicesAliases(updateRequest, listener.delegateResponse((l, e) -> {
+        final ActionListener<IndicesAliasesResponse> responseListener = finalActions.stream()
+            .anyMatch(AliasAction.RemoveIndex.class::isInstance) ? listener.delegateFailureAndWrap((l, response) -> {
+                // Deleting indices may free up capacity for shards that are waiting to be allocated
+                rerouteService.reroute(
+                    "deleted indices by alias actions",
+                    Priority.NORMAL,
+                    ActionListener.wrap(
+                        r -> logger.trace("reroute after deleting indices by alias actions completed"),
+                        e -> logger.debug("reroute after deleting indices by alias actions failed", e)
+                    )
+                );
+                l.onResponse(response);
+            }) : listener;
+        indexAliasesService.indicesAliases(updateRequest, responseListener.delegateResponse((l, e) -> {
             logger.debug("failed to perform aliases", e);
             l.onFailure(e);
         }));

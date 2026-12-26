@@ -127,6 +127,26 @@ public class MappingLookupTests extends ESTestCase {
         assertThat(mappingLookup.fieldTypesLookup().get("object.subfield"), instanceOf(TestRuntimeField.TestRuntimeFieldType.class));
     }
 
+    public void testIsRuntimeField() {
+        MockFieldMapper mapped = new MockFieldMapper("mapped");
+        MockFieldMapper overridden = new MockFieldMapper("overridden");
+        MappingLookup mappingLookup = createMappingLookup(
+            List.of(mapped, overridden),
+            emptyList(),
+            List.of(new TestRuntimeField("runtime", "type"), new TestRuntimeField("overridden", "type"))
+        );
+        assertTrue(mappingLookup.isRuntimeField("runtime"));
+        assertTrue(mappingLookup.isRuntimeField("overridden"));
+        assertFalse(mappingLookup.isRuntimeField("mapped"));
+        assertFalse(mappingLookup.isRuntimeField("unmapped"));
+    }
+
+    public void testIsRuntimeFieldWithoutRuntimeFields() {
+        MappingLookup mappingLookup = createMappingLookup(List.of(new MockFieldMapper("mapped")), emptyList(), emptyList());
+        assertFalse(mappingLookup.isRuntimeField("mapped"));
+        assertFalse(mappingLookup.isRuntimeField("unmapped"));
+    }
+
     public void testAnalyzers() throws IOException {
         FakeFieldType fieldType1 = new FakeFieldType("field1");
         FieldMapper fieldMapper1 = new FakeFieldMapper(fieldType1, "index1");

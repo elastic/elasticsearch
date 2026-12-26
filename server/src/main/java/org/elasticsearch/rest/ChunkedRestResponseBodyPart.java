@@ -56,6 +56,10 @@ public interface ChunkedRestResponseBodyPart {
     boolean isPartComplete();
 
     /**
+     * <p>The REST layer also calls this before it encodes the first chunk of the first part. A part that answers {@code true} at that
+     * point is the whole body, and the REST layer encodes its first chunk on the thread that sends the response. If that chunk completes
+     * the part, the response gets a content length in place of the chunked transfer encoding.</p>
+     *
      * @return {@code true} if this is the last chunked body part in the response, or {@code false} if the REST layer should request further
      * chunked bodies by calling {@link #getNextPart}.
      */
@@ -83,6 +87,8 @@ public interface ChunkedRestResponseBodyPart {
     /**
      * Serializes approximately as many bytes of the response as request by {@code sizeHint} to a {@link ReleasableBytesReference} that
      * is created from buffers backed by the given {@code recycler}.
+     *
+     * <p>Called on a transport thread, except for the first chunk of a body with one part, see {@link #isLastPart}.</p>
      *
      * @param sizeHint how many bytes to approximately serialize for the given chunk
      * @param recycler recycler used to acquire buffers

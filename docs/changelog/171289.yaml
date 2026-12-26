@@ -1,0 +1,6 @@
+area: Engine
+issues:
+ - 171009
+pr: 171289
+summary: Abort merge tasks promptly when their merge is aborted
+type: bug

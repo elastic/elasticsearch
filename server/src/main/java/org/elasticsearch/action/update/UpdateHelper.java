@@ -99,10 +99,10 @@ public class UpdateHelper {
         IndexShard indexShard,
         LongSupplier nowInMillis,
         FetchSourceContext fetchSourceContext,
-        SplitShardCountSummary splitShardCountSummary
+        SplitShardCountSummary splitShardCountSummary,
+        GetSearcherPins searcherPins
     ) {
-        final Engine.GetResult getResult = indexShard.getService()
-            .preResolveForUpdate(request.id(), request.routing(), splitShardCountSummary);
+        Engine.GetResult getResult = indexShard.getService().preResolveForUpdate(request.id(), request.routing(), splitShardCountSummary);
         // a missing document has nothing to prefetch (the upsert path keeps today's semantics), and holding a
         // translog-served get result would pin an in-memory copy of the document for the whole bulk while its reads
         // never touch stored fields
@@ -110,6 +110,7 @@ public class UpdateHelper {
             getResult.close();
             return null;
         }
+        getResult = searcherPins.share(getResult);
         return new PreResolvedUpdate(request, indexShard, nowInMillis, fetchSourceContext, getResult, splitShardCountSummary);
     }
 

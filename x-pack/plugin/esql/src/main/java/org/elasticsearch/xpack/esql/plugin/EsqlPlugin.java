@@ -208,6 +208,7 @@ import org.elasticsearch.xpack.esql.session.EsqlLicenseChecker;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor;
 import org.elasticsearch.xpack.esql.streaming.ShardRefresher;
+import org.elasticsearch.xpack.esql.streaming.StreamResultsMaintenanceService;
 import org.elasticsearch.xpack.esql.streaming.StreamWriteNotifier;
 import org.elasticsearch.xpack.esql.streaming.StreamingPageOperator;
 import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
@@ -809,7 +810,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             )
         );
         shutdownAdmissionMetrics.set(new ShutdownAdmissionMetrics(services.telemetryProvider().getMeterRegistry(), exchangeService.get()));
-        return List.of(
+        List<Object> components = List.of(
             writeNotifier,
             shardRefresher,
             new PlanExecutor(
@@ -864,6 +865,21 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 Federation.isAvailable(settings)
             )
         );
+        if (EsqlStreamResultsIndexDescriptor.FEATURE_FLAG.isEnabled() && DiscoveryNode.canContainData(settings)) {
+            // it only runs where a primary of the stream index is
+            components = new ArrayList<>(components);
+            components.add(
+                new StreamResultsMaintenanceService(
+                    services.clusterService(),
+                    services.nodeEnvironment().nodeId(),
+                    settings,
+                    services.threadPool(),
+                    services.client(),
+                    streamMetrics.get()
+                )
+            );
+        }
+        return components;
     }
 
     @Override
@@ -959,6 +975,9 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
 
         // The batch settings of stored result reads, registered only where results are stored.
         settings.addAll(TransportEsqlStreamGetResultsAction.settings());
+
+        // The interval of the removal of expired stored results, registered only where results are stored.
+        settings.addAll(StreamResultsMaintenanceService.settings());
 
         return Collections.unmodifiableList(settings);
     }

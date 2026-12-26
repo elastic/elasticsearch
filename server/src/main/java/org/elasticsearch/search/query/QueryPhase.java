@@ -13,6 +13,8 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.ReaderUtil;
+import org.apache.lucene.internal.hppc.IntHashSet;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.Collector;
@@ -23,11 +25,15 @@ import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.TopDocs;
+import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.search.Weight;
+import org.apache.lucene.util.Bits;
+import org.elasticsearch.action.search.SearchType;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.lucene.search.TopDocsAndMaxScore;
 import org.elasticsearch.common.util.concurrent.EsThreadPoolExecutor;
 import org.elasticsearch.common.util.concurrent.TaskExecutionTimeTrackingEsThreadPoolExecutor;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.lucene.queries.SearchAfterSortedDocQuery;
 import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.SearchContextSourcePrinter;
@@ -44,6 +50,7 @@ import org.elasticsearch.search.sort.SortAndFormats;
 import org.elasticsearch.search.suggest.SuggestPhase;
 import org.elasticsearch.threadpool.ThreadPool;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -213,15 +220,17 @@ public class QueryPhase {
                     );
                 }
 
-                CollectorManager<Collector, QueryPhaseResult> collectorManager = QueryPhaseCollectorManager
-                    .createQueryPhaseCollectorManager(
-                        postFilterWeight,
-                        searchContext.aggregations() == null ? null : searchContext.aggregations().getAggsCollectorManager(),
-                        searchContext,
-                        hasFilterCollector
-                    );
-
-                QueryPhaseResult queryPhaseResult = searcher.search(query, collectorManager);
+                QueryPhaseResult queryPhaseResult = tryShardTopDocsProvider(searchContext, query, hasFilterCollector);
+                if (queryPhaseResult == null) {
+                    CollectorManager<Collector, QueryPhaseResult> collectorManager = QueryPhaseCollectorManager
+                        .createQueryPhaseCollectorManager(
+                            postFilterWeight,
+                            searchContext.aggregations() == null ? null : searchContext.aggregations().getAggsCollectorManager(),
+                            searchContext,
+                            hasFilterCollector
+                        );
+                    queryPhaseResult = searcher.search(query, collectorManager);
+                }
 
                 if (searchContext.getProfilers() != null) {
                     searchContext.getProfilers().getCurrentQueryProfiler().setCollectorResult(queryPhaseResult.collectorResult());
@@ -252,6 +261,101 @@ public class QueryPhase {
             }
         } catch (Exception e) {
             throw new QueryPhaseExecutionException(searchContext.shardTarget(), "Failed to execute main query", e);
+        }
+    }
+
+    @Nullable
+    private static QueryPhaseResult tryShardTopDocsProvider(SearchContext context, Query query, boolean hasFilterCollector)
+        throws IOException {
+        ShardTopDocsProvider provider = context.shardTopDocsProvider();
+        if (provider == null
+            || context.searchType() != SearchType.QUERY_THEN_FETCH
+            || context.size() == 0
+            || context.sort() != null
+            || context.searchAfter() != null
+            || context.scrollContext() != null
+            || context.collapse() != null
+            || context.terminateAfter() != SearchContext.DEFAULT_TERMINATE_AFTER
+            || hasFilterCollector
+            || context.aggregations() != null
+            || context.rescore().isEmpty() == false
+            || context.suggest() != null
+            || context.getProfilers() != null
+            || context.queryPhaseRankShardContext() != null) {
+            return null;
+        }
+        // Compare before rewrite since alias, nested and slice filters can be rewritten away.
+        if (context.query() != context.parsedQuery().query()) {
+            return null;
+        }
+        var source = context.request().source();
+        if (source != null && (source.rankBuilder() != null || source.knnSearch().isEmpty() == false)) {
+            return null;
+        }
+
+        ContextIndexSearcher searcher = context.searcher();
+        searcher.checkCancelled();
+        IndexReader reader = searcher.getIndexReader();
+        int numHits = Math.min(context.from() + context.size(), Math.max(1, reader.numDocs()));
+        int threshold = context.trackTotalHitsUpTo();
+        TopDocs hits = provider.search(searcher, query, numHits, threshold);
+        searcher.checkCancelled();
+        if (hits == null) {
+            return null;
+        }
+        validateTopDocs(hits, reader, numHits, threshold);
+        if (threshold == TRACK_TOTAL_HITS_DISABLED) {
+            hits = new TopDocs(Lucene.TOTAL_HITS_GREATER_OR_EQUAL_TO_ZERO, hits.scoreDocs);
+        }
+        float maxScore = hits.scoreDocs.length == 0 ? Float.NaN : hits.scoreDocs[0].score;
+        return new QueryPhaseResult(new TopDocsAndMaxScore(hits, maxScore), null, false, null);
+    }
+
+    private static void validateTopDocs(TopDocs hits, IndexReader reader, int numHits, int trackTotalHitsUpTo) {
+        if (hits.getClass() != TopDocs.class || hits.scoreDocs.length > numHits || hits.totalHits.value() > reader.numDocs()) {
+            throw new IllegalArgumentException("Invalid top hits from shard top docs provider");
+        }
+        if (hits.totalHits.relation() == TotalHits.Relation.EQUAL_TO) {
+            if (hits.scoreDocs.length != Math.min(numHits, hits.totalHits.value())) {
+                throw new IllegalArgumentException("Inconsistent hit count from shard top docs provider");
+            }
+        } else if (trackTotalHitsUpTo != TRACK_TOTAL_HITS_DISABLED) {
+            if (hits.totalHits.value() < trackTotalHitsUpTo || hits.scoreDocs.length != numHits) {
+                throw new IllegalArgumentException("Insufficient hit count from shard top docs provider");
+            }
+        }
+        boolean inDocOrder = true;
+        ScoreDoc previous = null;
+        for (ScoreDoc hit : hits.scoreDocs) {
+            if (hit == null || hit.getClass() != ScoreDoc.class || hit.doc < 0 || hit.doc >= reader.maxDoc() || hit.shardIndex != -1) {
+                throw new IllegalArgumentException("Invalid document from shard top docs provider");
+            }
+            if (reader.hasDeletions()) {
+                LeafReaderContext leaf = reader.leaves().get(ReaderUtil.subIndex(hit.doc, reader.leaves()));
+                Bits liveDocs = leaf.reader().getLiveDocs();
+                if (liveDocs != null && liveDocs.get(hit.doc - leaf.docBase) == false) {
+                    throw new IllegalArgumentException("Shard top docs provider returned a document that is not live");
+                }
+            }
+            if (Float.isFinite(hit.score) == false || hit.score < 0) {
+                throw new IllegalArgumentException("Invalid score from shard top docs provider");
+            }
+            if (previous != null) {
+                if (hit.score > previous.score || (hit.score == previous.score && hit.doc <= previous.doc)) {
+                    throw new IllegalArgumentException("Unsorted hits from shard top docs provider");
+                }
+                inDocOrder &= hit.doc > previous.doc;
+            }
+            previous = hit;
+        }
+        // A strictly increasing sequence is already unique. Avoid allocating a set for these hits.
+        if (inDocOrder == false) {
+            IntHashSet seen = new IntHashSet(hits.scoreDocs.length);
+            for (ScoreDoc hit : hits.scoreDocs) {
+                if (seen.add(hit.doc) == false) {
+                    throw new IllegalArgumentException("Duplicate document from shard top docs provider");
+                }
+            }
         }
     }
 

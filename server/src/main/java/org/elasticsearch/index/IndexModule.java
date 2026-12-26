@@ -69,6 +69,7 @@ import org.elasticsearch.indices.recovery.RecoveryState;
 import org.elasticsearch.plugins.IndexStorePlugin;
 import org.elasticsearch.script.ScriptService;
 import org.elasticsearch.search.aggregations.support.ValuesSourceRegistry;
+import org.elasticsearch.search.query.ShardTopDocsProvider;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 
@@ -188,6 +189,7 @@ public final class IndexModule {
     private final Map<String, IndexStorePlugin.DirectoryFactory> directoryFactories;
     private final SetOnce<BiFunction<IndexSettings, IndicesQueryCache, QueryCache>> forceQueryCacheProvider = new SetOnce<>();
     private final List<SearchOperationListener> searchOperationListeners;
+    private final SetOnce<ShardTopDocsProvider> shardTopDocsProvider = new SetOnce<>();
     private final List<IndexingOperationListener> indexOperationListeners = new ArrayList<>();
     private final IndexNameExpressionResolver expressionResolver;
     private final AtomicBoolean frozen = new AtomicBoolean(false);
@@ -345,6 +347,14 @@ public final class IndexModule {
         }
 
         this.searchOperationListeners.add(listener);
+    }
+
+    /**
+     * Registers a single provider of score-sorted top hits for this index. The provider is shared by all shards on this node.
+     */
+    public void setShardTopDocsProvider(ShardTopDocsProvider provider) {
+        ensureNotFrozen();
+        shardTopDocsProvider.set(Objects.requireNonNull(provider));
     }
 
     /**
@@ -577,6 +587,7 @@ public final class IndexModule {
                 mapperRegistry,
                 indicesFieldDataCache,
                 searchOperationListeners,
+                shardTopDocsProvider.get(),
                 indexOperationListeners,
                 namedWriteableRegistry,
                 idFieldDataEnabled,

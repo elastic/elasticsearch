@@ -16,6 +16,7 @@ import org.elasticsearch.index.mapper.MappedFieldType;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.LongUnaryOperator;
 
 /**
  * Parses the {@link IndexSortConfig#INDEX_SORT_SETTING} expression, which uses the ES|QL {@code SORT} syntax, and resolves its
@@ -43,6 +44,20 @@ public interface IndexSortParser {
         IndexSettings indexSettings,
         Function<String, MappedFieldType> fieldTypeLookup
     );
+
+    /**
+     * The key of a field's values, which never decreases as the value grows from {@code from} on.
+     */
+    record NonDecreasingKey(LongUnaryOperator key, long from) {}
+
+    /**
+     * The key of each value of {@code field} if {@code computedKey} reads only that field and never decreases as it grows, or
+     * {@code null}. A segment sorted on such a key holds the field's values in runs of equal keys.
+     */
+    @Nullable
+    default NonDecreasingKey nonDecreasingKey(String computedKey, String field, Function<String, MappedFieldType> fieldTypeLookup) {
+        return null;
+    }
 
     /** The parser of this node, or {@code null} without the ES|QL plugin. */
     @Nullable

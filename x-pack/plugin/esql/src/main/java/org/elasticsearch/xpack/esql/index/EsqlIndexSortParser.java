@@ -8,10 +8,13 @@
 package org.elasticsearch.xpack.esql.index;
 
 import org.apache.lucene.search.SortField;
+import org.elasticsearch.common.cache.Cache;
+import org.elasticsearch.common.cache.CacheBuilder;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexSortConfig;
 import org.elasticsearch.index.IndexSortConfig.SortEntry;
 import org.elasticsearch.index.IndexSortParser;
+import org.elasticsearch.index.IndexSortParser.NonDecreasingKey;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.search.MultiValueMode;
 import org.elasticsearch.search.sort.SortOrder;
@@ -24,7 +27,9 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
 import java.util.function.Function;
 
 /**
@@ -32,6 +37,12 @@ import java.util.function.Function;
  * it as a field, or as {@code MV_MIN} or {@code MV_MAX} of one, and any other expression is an {@link EsqlSortKey}.
  */
 public final class EsqlIndexSortParser implements IndexSortParser {
+    /**
+     * {@link #nonDecreasingKey} by key, field and field type.
+     */
+    private final Cache<List<String>, Optional<NonDecreasingKey>> nonDecreasingKeys = CacheBuilder.<
+        List<String>,
+        Optional<NonDecreasingKey>>builder().setMaximumWeight(1000).build();
 
     @Override
     public List<SortEntry> parse(String expression) {
@@ -90,5 +101,21 @@ public final class EsqlIndexSortParser implements IndexSortParser {
         Function<String, MappedFieldType> fieldTypeLookup
     ) {
         return new EsqlSortField(EsqlSortKey.resolve(computedKey, indexSettings, fieldTypeLookup), reverse, nullsFirst);
+    }
+
+    @Override
+    public NonDecreasingKey nonDecreasingKey(String computedKey, String field, Function<String, MappedFieldType> fieldTypeLookup) {
+        MappedFieldType fieldType = fieldTypeLookup.apply(field);
+        if (fieldType == null) {
+            return null;
+        }
+        try {
+            return nonDecreasingKeys.computeIfAbsent(
+                List.of(computedKey, field, fieldType.typeName()),
+                k -> Optional.ofNullable(EsqlSortKey.nonDecreasingKey(computedKey, field, fieldTypeLookup))
+            ).orElse(null);
+        } catch (ExecutionException e) {
+            throw new IllegalStateException(e.getCause());
+        }
     }
 }

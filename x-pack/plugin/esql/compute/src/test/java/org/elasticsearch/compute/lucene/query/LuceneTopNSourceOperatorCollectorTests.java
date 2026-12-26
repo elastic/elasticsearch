@@ -38,7 +38,11 @@ import org.apache.lucene.tests.analysis.MockAnalyzer;
 import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.tests.search.AssertingQuery;
 import org.apache.lucene.tests.util.TestUtil;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.lucene.search.Queries;
+import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.compute.data.DocBlock;
 import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.compute.data.DoubleBlock;
@@ -677,6 +681,44 @@ public class LuceneTopNSourceOperatorCollectorTests extends ComputeTestCase {
         SortedNumericDocValues values = leaf.reader().getSortedNumericDocValues("s");
         assertTrue(values.advanceExact(doc - leaf.docBase));
         return new SortKeys(score, values.nextValue());
+    }
+
+    /**
+     * The collector charges the breaker for its queue before it allocates the queue, and refunds the charge if building fails.
+     */
+    public void testChargesBeforeBuildingTheQueue() throws IOException {
+        setupIndex(1);
+        ShardContext ctx = createMockShardContext(0, FIELD);
+        long reserved = between(1, 1000);
+        LimitedBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofBytes(reserved));
+        long[] usedWhenBuilding = { -1 };
+        var failing = new LuceneTopNSourceOperator.PerShardCollectorProvider(10, false, FIELD.builders()) {
+            @Override
+            LuceneTopNSourceOperator.PerShardCollector newPerShardCollector(ShardContext c, boolean shareBottom, boolean matchesAllDocs)
+                throws IOException {
+                usedWhenBuilding[0] = breaker.getUsed();
+                throw new IOException("fail");
+            }
+        };
+        expectThrows(IOException.class, () -> new LuceneTopNCollector(ctx, failing, 10, 1, false, false, null, breaker, reserved));
+        assertThat(usedWhenBuilding[0], equalTo(reserved));
+        assertThat(breaker.getUsed(), equalTo(0L));
+
+        // A reservation the breaker rejects allocates nothing
+        boolean[] built = { false };
+        var rejected = new LuceneTopNSourceOperator.PerShardCollectorProvider(10, false, FIELD.builders()) {
+            @Override
+            LuceneTopNSourceOperator.PerShardCollector newPerShardCollector(ShardContext c, boolean shareBottom, boolean matchesAllDocs) {
+                built[0] = true;
+                throw new AssertionError("built the queue");
+            }
+        };
+        expectThrows(
+            CircuitBreakingException.class,
+            () -> new LuceneTopNCollector(ctx, rejected, 10, 1, false, false, null, breaker, reserved + 1)
+        );
+        assertFalse(built[0]);
+        assertThat(breaker.getUsed(), equalTo(0L));
     }
 
     private void setupIndex(int numDocs) throws IOException {

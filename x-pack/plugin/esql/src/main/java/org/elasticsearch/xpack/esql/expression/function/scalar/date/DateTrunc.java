@@ -16,10 +16,12 @@ import org.elasticsearch.compute.ann.Evaluator;
 import org.elasticsearch.compute.ann.Fixed;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexSortParser.NonDecreasingKey;
 import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.NonDecreasing;
 import org.elasticsearch.xpack.esql.core.expression.Reproducible;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -39,6 +41,7 @@ import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.io.IOException;
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Period;
 import java.time.ZoneId;
@@ -53,7 +56,7 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isTyp
 import static org.elasticsearch.xpack.esql.core.type.DataType.DATETIME;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DATE_NANOS;
 
-public class DateTrunc extends EsqlConfigurationFunction implements AnyNullIsNull, Reproducible {
+public class DateTrunc extends EsqlConfigurationFunction implements AnyNullIsNull, Reproducible, NonDecreasing {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         Expression.class,
         "DateTrunc",
@@ -392,6 +395,53 @@ public class DateTrunc extends EsqlConfigurationFunction implements AnyNullIsNul
             );
         }
         return evaluator(dataType(), source(), fieldEvaluator, createRounding(foldedInterval, zoneId(), null, null));
+    }
+
+    @Override
+    public Expression nonDecreasingArgument() {
+        return field();
+    }
+
+    @Override
+    public NonDecreasingKey nonDecreasingFunction(FoldContext ctx) {
+        if (interval().foldable() == false) {
+            return null;
+        }
+        Object interval = interval().fold(ctx);
+        if (interval instanceof Period == false && interval instanceof Duration == false) {
+            return null;
+        }
+        Rounding.Prepared rounding = createRounding(interval, zoneId(), null, null);
+        if (field().dataType() == DATE_NANOS) {
+            // The first date_nanos values truncate to null when their bucket starts before 1970
+            return rounding.round(0) < 0 ? null : new NonDecreasingKey(v -> processDateNanos(v, rounding), 0);
+        }
+        return field().dataType() == DATETIME ? new NonDecreasingKey(v -> processDatetime(v, rounding), firstTruncated(rounding)) : null;
+    }
+
+    /**
+     * The smallest date whose truncation doesn't overflow. Smaller dates wrap around to a large key, after the date itself.
+     */
+    private static long firstTruncated(Rounding.Prepared rounding) {
+        long low = Long.MIN_VALUE;
+        long high = 0;
+        while (low < high) {
+            long mid = (low >> 1) + (high >> 1) + (low & high & 1);
+            if (truncates(rounding, mid)) {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        return low;
+    }
+
+    private static boolean truncates(Rounding.Prepared rounding, long value) {
+        try {
+            return processDatetime(value, rounding) <= value;
+        } catch (ArithmeticException | IllegalArgumentException | DateTimeException e) {
+            return false;
+        }
     }
 
     public static ExpressionEvaluator.Factory evaluator(

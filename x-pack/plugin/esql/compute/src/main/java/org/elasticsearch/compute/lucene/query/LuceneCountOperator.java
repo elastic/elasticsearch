@@ -23,9 +23,11 @@ import org.elasticsearch.compute.data.LongVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.lucene.ShardContext;
+import org.elasticsearch.compute.lucene.pass.PassSource;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.compute.querydsl.query.QueryWarnings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.Releasables;
 
@@ -46,6 +48,8 @@ public class LuceneCountOperator extends LuceneOperator {
     public static class Factory extends LuceneOperator.Factory {
         private final IndexedByShardId<? extends RefCounted> shardRefCounters;
         private final List<ElementType> tagTypes;
+        @Nullable
+        private PassSource passSource;
 
         public Factory(
             IndexedByShardId<? extends ShardContext> contexts,
@@ -81,9 +85,18 @@ public class LuceneCountOperator extends LuceneOperator {
             this.tagTypes = tagTypes;
         }
 
+        /**
+         * Makes the operators of this factory count the docs a pass accepts over the docs their query matches. Called once, before the
+         * factory builds an operator.
+         */
+        public Factory runPass(PassSource passSource) {
+            this.passSource = passSource;
+            return this;
+        }
+
         @Override
         public SourceOperator get(DriverContext driverContext) {
-            return new LuceneCountOperator(
+            LuceneCountOperator operator = new LuceneCountOperator(
                 shardRefCounters,
                 driverContext,
                 sliceQueue,
@@ -92,6 +105,10 @@ public class LuceneCountOperator extends LuceneOperator {
                 directoryBytesRead,
                 singleValueQueryWarnings
             );
+            if (passSource != null) {
+                operator.runPass(passSource);
+            }
+            return operator;
         }
 
         @Override
@@ -160,6 +177,21 @@ public class LuceneCountOperator extends LuceneOperator {
         PerTagsState state = tagsToState.computeIfAbsent(scorer.tags(), t -> new PerTagsState());
         Weight weight = scorer.weight();
         var leafReaderContext = scorer.leafReaderContext();
+        // The leaf-wide count of the query ignores the pass, so a pass counts the docs it keeps instead
+        if (scorer.passBatches() != null) {
+            scorer.scorePassRange(
+                leafReaderContext.reader().getLiveDocs(),
+                Math.min(remainingDocs, NUM_DOCS_INTERVAL),
+                null,
+                (passing, carried) -> {
+                    int counted = Math.min(passing.count(), remainingDocs);
+                    state.totalHits += counted;
+                    remainingDocs -= counted;
+                    return remainingDocs > 0;
+                }
+            );
+            return;
+        }
         // The Weight.count(leaf) shortcut returns the leaf-wide count, which is correct only when
         // this driver owns the full leaf. For DOC-partitioned slices the shortcut would over-count:
         // every sibling driver would apply the same leaf-total to its own range. Fall through to

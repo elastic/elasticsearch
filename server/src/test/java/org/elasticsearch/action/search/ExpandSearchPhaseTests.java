@@ -769,7 +769,7 @@ public class ExpandSearchPhaseTests extends ESTestCase {
     ) {
         return new ExpandSearchPhase(mockSearchPhaseContext, searchResponseSections, queryPhaseResults) {
             @Override
-            protected SearchPhase nextPhase() {
+            protected SearchPhase getNextPhase() {
                 return new SearchPhase("test") {
                     @Override
                     public void run() {

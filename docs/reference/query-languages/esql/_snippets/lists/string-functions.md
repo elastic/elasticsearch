@@ -19,6 +19,9 @@
 * [`FIELD_EXTRACT`](../../functions-operators/string-functions/field_extract.md) {applies_to}`serverless: ga` {applies_to}`stack: preview 9.5, ga 9.6`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/field_extract.md
   :::
+* [`FIELD_EXTRACT_FLATTENED`](../../functions-operators/string-functions/field_extract_flattened.md) {applies_to}`serverless: preview` {applies_to}`stack: preview 9.7`
+  :::{include} ../generated/x-pack-esql/functions/briefSummary/field_extract_flattened.md
+  :::
 * [`FROM_BASE64`](../../functions-operators/string-functions/from_base64.md) {applies_to}`serverless: ga` {applies_to}`stack: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/from_base64.md
   :::

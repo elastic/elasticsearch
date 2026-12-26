@@ -901,8 +901,7 @@ public class IpFieldMapperTests extends MapperTestCase {
 
     private void assertColumnarArrayOrderRoundTrip(IndexVersion version, boolean keepsNull) throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        DocumentMapper mapper = createMapperService(version, settings, mapping(b -> b.startObject("field").field("type", "ip").endObject()))
-            .documentMapper();
+        MapperService mapper = createMapperService(version, settings, mapping(b -> b.startObject("field").field("type", "ip").endObject()));
 
         // Arrival order differs from the binary-sorted order (10.0.0.1 < 172.16.5.4 < 192.168.1.10); the duplicate must survive.
         String result = syntheticSource(mapper, b -> {

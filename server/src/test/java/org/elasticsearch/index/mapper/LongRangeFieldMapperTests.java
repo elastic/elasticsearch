@@ -81,7 +81,7 @@ public class LongRangeFieldMapperTests extends RangeFieldMapperTests {
     public void testColumnarKeepsArrayOrderWithExclusiveBounds() throws IOException {
         MapperService mapperService = columnarMapperService(IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER, fieldMapping(this::minimalMapping));
         assertThat(
-            syntheticSource(mapperService.documentMapper(), b -> b.array("field", COLUMNAR_RANGES)),
+            syntheticSource(mapperService, b -> b.array("field", COLUMNAR_RANGES)),
             equalTo("{\"field\":[{\"gte\":10,\"lte\":20},{\"gte\":2,\"lte\":4},{\"gte\":10,\"lte\":20}]}")
         );
         assertThat(

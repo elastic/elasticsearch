@@ -1020,16 +1020,16 @@ public class DateFieldMapperTests extends MapperTestCase {
     public void testColumnarDateArrayOrderRoundTrip() throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.name()).build();
         // Use epoch_millis format so input numbers and synthetic-source output both serialize as raw millis strings without ambiguity.
-        DocumentMapper mapper = createMapperService(
+        MapperService mapperService = createMapperService(
             settings,
             mapping(b -> b.startObject("field").field("type", "date").field("format", "epoch_millis").endObject())
-        ).documentMapper();
+        );
         // Cap at year ~2096 to stay well within Java's date range.
         long v1 = randomLongBetween(0L, 4_000_000_000_000L);
         long v2 = randomLongBetween(0L, 4_000_000_000_000L);
         long v3 = randomLongBetween(0L, 4_000_000_000_000L);
         // Out-of-order with v2 duplicated — sorted-deduped output would collapse the run.
-        String src = syntheticSource(mapper, b -> b.array("field", v2, v1, v3, v2));
+        String src = syntheticSource(mapperService, b -> b.array("field", v2, v1, v3, v2));
         // epoch_millis values are emitted as quoted strings under strict columnar synthetic source.
         assertThat(src, containsString("\"field\":[\"" + v2 + "\",\"" + v1 + "\",\"" + v3 + "\",\"" + v2 + "\"]"));
     }
@@ -1039,7 +1039,7 @@ public class DateFieldMapperTests extends MapperTestCase {
      * array order in the offsets sidecar like the mappers that {@link OffsetDocValuesLoaderTestCase} covers, but has no subclass of it.
      */
     public void testColumnarDateDropsNulls() throws IOException {
-        DocumentMapper mapper = columnarDateMapper(IndexVersion.current());
+        MapperService mapper = columnarDateMapper(IndexVersion.current());
         String absent = syntheticSource(mapper, b -> {});
         assertEquals(absent, syntheticSource(mapper, b -> b.nullField("field")));
         assertEquals(absent, syntheticSource(mapper, b -> b.startObject("obj").nullField("field").endObject()));
@@ -1064,7 +1064,7 @@ public class DateFieldMapperTests extends MapperTestCase {
      * an element of the field's own array.
      */
     public void testLegacyColumnarDateKeepsOnlyNullsInsideTheFieldsArray() throws IOException {
-        DocumentMapper mapper = columnarDateMapper(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS));
+        MapperService mapper = columnarDateMapper(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS));
         String absent = syntheticSource(mapper, b -> {});
         assertEquals(absent, syntheticSource(mapper, b -> b.nullField("field")));
         assertEquals(absent, syntheticSource(mapper, b -> b.startObject("obj").nullField("field").endObject()));
@@ -1086,14 +1086,14 @@ public class DateFieldMapperTests extends MapperTestCase {
         assertEquals("{\"field\":[null,null]}", syntheticSource(mapper, b -> b.startArray("field").nullValue().nullValue().endArray()));
     }
 
-    private DocumentMapper columnarDateMapper(IndexVersion version) throws IOException {
+    private MapperService columnarDateMapper(IndexVersion version) throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.name()).build();
         return createMapperService(version, settings, mapping(b -> {
             b.startObject("field").field("type", "date").field("format", "epoch_millis").endObject();
             b.startObject("obj").startObject("properties");
             b.startObject("field").field("type", "date").field("format", "epoch_millis").endObject();
             b.endObject().endObject();
-        })).documentMapper();
+        }));
     }
 
     @Override

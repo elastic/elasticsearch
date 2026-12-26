@@ -570,30 +570,31 @@ public class PointFieldMapperTests extends CartesianFieldMapperTests {
     }
 
     public void testColumnarKeepsArrayOrder() throws IOException {
-        DocumentMapper mapper = columnarDocumentMapper(IndexVersions.COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER);
-        assertThat(mapper.mappers().getMapper("field").getOffsetFieldName(), equalTo("field.offsets"));
+        MapperService mapperService = columnarMapperService(IndexVersions.COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER);
+        assertThat(mapperService.documentMapper().mappers().getMapper("field").getOffsetFieldName(), equalTo("field.offsets"));
         assertThat(
-            syntheticSource(mapper, b -> b.array("field", "POINT (57.5 44.5)", "POINT (19.5 39.5)", "POINT (57.5 44.5)")),
+            syntheticSource(mapperService, b -> b.array("field", "POINT (57.5 44.5)", "POINT (19.5 39.5)", "POINT (57.5 44.5)")),
             equalTo("{\"field\":[{\"x\":57.5,\"y\":44.5},{\"x\":19.5,\"y\":39.5},{\"x\":57.5,\"y\":44.5}]}")
         );
     }
 
     /** An index created before {@link IndexVersions#COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER} keeps returning the points sorted. */
     public void testColumnarBeforeArrayOrderSortsValues() throws IOException {
-        DocumentMapper mapper = columnarDocumentMapper(
+        MapperService mapperService = columnarMapperService(
             IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER)
         );
-        assertNull(mapper.mappers().getMapper("field").getOffsetFieldName());
-        ParsedDocument doc = mapper.parse(source(b -> b.array("field", "POINT (57.5 44.5)", "POINT (19.5 39.5)", "POINT (57.5 44.5)")));
+        assertNull(mapperService.documentMapper().mappers().getMapper("field").getOffsetFieldName());
+        ParsedDocument doc = mapperService.documentMapper()
+            .parse(source(b -> b.array("field", "POINT (57.5 44.5)", "POINT (19.5 39.5)", "POINT (57.5 44.5)")));
         assertThat(doc.rootDoc().getFields("field.offsets"), empty());
         assertThat(
-            syntheticSource(mapper, b -> b.array("field", "POINT (57.5 44.5)", "POINT (19.5 39.5)", "POINT (57.5 44.5)")),
+            syntheticSource(mapperService, b -> b.array("field", "POINT (57.5 44.5)", "POINT (19.5 39.5)", "POINT (57.5 44.5)")),
             equalTo("{\"field\":[{\"x\":19.5,\"y\":39.5},{\"x\":57.5,\"y\":44.5},{\"x\":57.5,\"y\":44.5}]}")
         );
     }
 
-    private DocumentMapper columnarDocumentMapper(IndexVersion version) throws IOException {
+    private MapperService columnarMapperService(IndexVersion version) throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        return createMapperService(version, settings, fieldMapping(b -> b.field("type", "point"))).documentMapper();
+        return createMapperService(version, settings, fieldMapping(b -> b.field("type", "point")));
     }
 }

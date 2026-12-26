@@ -181,12 +181,12 @@ public class AshProjectionRegistryTests extends ESTestCase {
 
     /** A pending sum whose matrix is reserved on {@code breaker}, as an accumulator hands it off. */
     private static AshProjectionRegistry.PendingSum pendingSum(CircuitBreaker breaker) {
-        float[] secondMoment = new float[DIMS * DIMS];
-        long bytes = RamUsageEstimator.sizeOf(secondMoment);
+        float[] packedSecondMoment = new float[DIMS * (DIMS + 1) / 2];
+        long bytes = RamUsageEstimator.sizeOf(packedSecondMoment);
         breaker.addEstimateBytesAndMaybeBreak(bytes, "test");
         Releasable reservation = Releasables.assertOnce(() -> breaker.addWithoutBreaking(-bytes));
         return new AshProjectionRegistry.PendingSum(
-            new SecondMomentAccumulator.Completed(secondMoment, FULL_SAMPLE, reservation),
+            new SecondMomentAccumulator.Completed(packedSecondMoment, FULL_SAMPLE, reservation),
             DIMS,
             N_DIMS
         );
@@ -260,7 +260,7 @@ public class AshProjectionRegistryTests extends ESTestCase {
         complete(registry, pending);
         assertThat(
             registry.ramBytesUsed(),
-            equalTo(empty + RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY + RamUsageEstimator.sizeOf(pending.sum().secondMoment()))
+            equalTo(empty + RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY + RamUsageEstimator.sizeOf(pending.sum().packedSecondMoment()))
         );
         assertThat(
             "none while a sum is pending",

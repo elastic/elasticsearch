@@ -35,7 +35,8 @@ import java.util.function.BiConsumer;
  * the rows deposited meanwhile if they complete the sample. A flush that learns its own W {@link #addSecondMoment adds} its
  * matrix instead. One lock guards the sum, the buffer and whether a batch builds; at most one batch builds at a time, and one
  * that ends after the sum completed or was discarded is dropped. The flush that completes the sum hands it off, unless it
- * has no variance.
+ * has no variance. Each matrix is symmetric, so the sum keeps only the upper triangle, including the diagonal, in row
+ * order. Only the merge that learns W from the sum needs to expand it.
  * <p>
  * The sum, from the first batch taken or the first flush that learns its own W, which {@link #reserveSumFor reserves} it
  * before its training, the buffer and a batch building are reserved on the breaker before they are allocated. A handed-off
@@ -107,10 +108,36 @@ public final class SecondMomentAccumulator implements Accountable {
     record Batch(float[] rows, int size) {}
 
     /**
-     * A completed sum handed off: the {@code originalDim x originalDim} second-moment matrix of {@code sampleSize} rows.
-     * It keeps the matrix's reservation on the accumulator's breaker until closed.
+     * A completed sum handed off: the packed upper triangle of the second-moment matrix of {@code sampleSize} rows.
+     * It keeps the triangle's reservation on the accumulator's breaker until closed.
      */
-    public record Completed(float[] secondMoment, int sampleSize, Releasable reservation) implements Releasable {
+    public record Completed(float[] packedSecondMoment, int sampleSize, Releasable reservation) implements Releasable {
+        /** The diagonal is the first entry of each packed row. Check for variance without expanding the sum. */
+        private double trace(int dim) {
+            double trace = 0;
+            int offset = 0;
+            for (int row = 0; row < dim; row++) {
+                trace += packedSecondMoment[offset];
+                offset += dim - row;
+            }
+            return trace;
+        }
+
+        /** Restores the symmetric matrix for subspace iteration. The caller reserves the full matrix before unpacking. */
+        float[] unpack(int dim) {
+            assert packedSecondMoment.length == packedLength(dim);
+            float[] matrix = new float[dim * dim];
+            int offset = 0;
+            for (int row = 0; row < dim; row++) {
+                for (int col = 0; col < row; col++) {
+                    matrix[row * dim + col] = matrix[col * dim + row];
+                }
+                System.arraycopy(packedSecondMoment, offset, matrix, row * dim + row, dim - row);
+                offset += dim - row;
+            }
+            return matrix;
+        }
+
         @Override
         public void close() {
             reservation.close();
@@ -206,7 +233,7 @@ public final class SecondMomentAccumulator implements Accountable {
         }
         Batch batch = new Batch(buffer, buffered);
         long transposeBytes = floatArrayBytes((long) batch.size() * originalDim);
-        long matrixBytes = floatArrayBytes((long) originalDim * originalDim);
+        long matrixBytes = fullMatrixBytes(originalDim);
         // the rows are reserved as the buffer
         if (reserve(sumBytesToAllocate() + transposeBytes + matrixBytes) == false) {
             return Optional.empty();
@@ -217,6 +244,11 @@ public final class SecondMomentAccumulator implements Accountable {
         buffer = null;
         buffered = 0;
         return Optional.of(batch);
+    }
+
+    /** Both building a batch and learning W from the sum require a full matrix in addition to the packed sum. */
+    static long fullMatrixBytes(int dim) {
+        return floatArrayBytes((long) dim * dim);
     }
 
     /** The size of a float array of {@code length}: building a batch allocates its transpose and matrix only later. */
@@ -335,7 +367,12 @@ public final class SecondMomentAccumulator implements Accountable {
     private Completed addToSum(float[] secondMoment, int rows) {
         assert Thread.holdsLock(mutex);
         assert sum != null : "the sum is allocated before a batch is built or a matrix added";
-        ESVectorUtil.linearCombination(1f, secondMoment, sum);
+        int offset = 0;
+        for (int row = 0; row < originalDim; row++) {
+            int length = originalDim - row;
+            ESVectorUtil.linearCombination(1f, secondMoment, row * originalDim + row, sum, offset, length);
+            offset += length;
+        }
         sampleSize += rows;
         if (sampleSize < requiredSampleSize) {
             return null;
@@ -351,15 +388,19 @@ public final class SecondMomentAccumulator implements Accountable {
         return complete;
     }
 
+    private static int packedLength(int dim) {
+        return Math.toIntExact((long) dim * (dim + 1L) / 2);
+    }
+
     /** The bytes {@link #allocateSum} allocates: none once the sum is allocated. */
     private long sumBytesToAllocate() {
-        return sum == null ? floatArrayBytes((long) originalDim * originalDim) : 0;
+        return sum == null ? floatArrayBytes(packedLength(originalDim)) : 0;
     }
 
     /** Allocates the sum, reserved by the caller, if it isn't yet. */
     private void allocateSum() {
         if (sum == null) {
-            sum = new float[originalDim * originalDim];
+            sum = new float[packedLength(originalDim)];
         }
     }
 
@@ -368,7 +409,7 @@ public final class SecondMomentAccumulator implements Accountable {
         if (complete == null) {
             return;
         }
-        if (AshUtils.trace(complete.secondMoment(), originalDim) <= 0) {
+        if (complete.trace(originalDim) <= 0) {
             logger.debug("no variance in [{}] summed vectors, every one its centroid: discarding their sum", complete.sampleSize());
             complete.close();
         } else {

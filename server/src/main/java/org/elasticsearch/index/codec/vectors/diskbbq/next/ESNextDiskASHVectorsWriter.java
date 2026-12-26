@@ -340,7 +340,7 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         SecondMomentAccumulator.Completed sum = pendingSum.sum();
         try {
             AshProjectionMatrix learned = AsymmetricHashingQuantizer.of(config, config.trainingFactor(), quantizerExec, segmentBuildBreaker)
-                .learnedFromSecondMoment(sum.secondMoment(), sum.sampleSize(), originalDim);
+                .learnedFromSecondMoment(sum, originalDim);
             // another flush or merge may have shared a W while this one learned
             return Optional.of(projectionRegistry.offer(field, learned, sharedSampleSize(config, originalDim)));
         } catch (CircuitBreakingException e) {

@@ -108,6 +108,7 @@ import org.elasticsearch.xpack.stateless.lucene.SearchDirectory;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService;
 import org.elasticsearch.xpack.stateless.recovery.TransportRegisterCommitForRecoveryAction;
 import org.elasticsearch.xpack.stateless.recovery.metering.StatelessPrimaryRelocationMetricsCollector.PrewarmWaitOutcome;
+import org.elasticsearch.xpack.stateless.recovery.metering.StatelessSearchNodeRecoveryMetricsCollector;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -157,6 +158,7 @@ import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -186,7 +188,6 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         plugins.add(MockRepository.Plugin.class);
         plugins.add(InternalSettingsPlugin.class);
         plugins.add(ShutdownPlugin.class);
-        plugins.add(TestTelemetryPlugin.class);
         plugins.add(MockTransportService.TestPlugin.class);
         return plugins;
     }
@@ -1601,6 +1602,10 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             .put(STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT.getKey(), true)
             .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_OPEN_ENGINE_DURING_WARMING_ENABLED_SETTING.getKey(), true)
             .put(DefaultWarmingRatioProviderFactory.SEARCH_RECOVERY_WARMING_RATIO_SETTING.getKey(), 1.0d)
+            .put(SearchCommitPrefetcherDynamicSettings.PREFETCH_COMMITS_UPON_NOTIFICATIONS_ENABLED_SETTING.getKey(), true)
+            // Without this, prepareRefresh skips prefetching and its metadata read fills the small commit's cache region, leaving
+            // nothing for prepareFlush to prefetch from the object store.
+            .put(SearchCommitPrefetcher.PREFETCH_NON_UPLOADED_COMMITS_SETTING.getKey(), true)
             // Speed up search context keepalive checks so the relocated PIT context on sourceSearchNode reaps before teardown.
             .put(SearchService.KEEPALIVE_INTERVAL_SETTING.getKey(), TimeValue.timeValueSeconds(1))
             .put(disableIndexingDiskAndMemoryControllersNodeSettings())
@@ -1623,10 +1628,12 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         indexDocs(indexName, initialDocs);
         flushAndRefresh(indexName);
         ensureGreen(indexName);
+        // Query sourceSearchNode so it records a non-zero lastSearcherAcquiredTime to share with targetSearchNode.
+        // Without this, SearchCommitPrefetcher skips Phase 2 commits as IDLING while searchReadyGate is closed.
+        assertHitCount(client(sourceSearchNode).prepareSearch(indexName).setPreference("_local").setSize(0), initialDocs);
         BytesReference pitId = null;
         if (relocation) {
             // Open a PIT against the initial commit to verify PIT handoff still sees the original commit after early commits are applied.
-            assertHitCount(client(sourceSearchNode).prepareSearch(indexName).setSize(0), initialDocs);
             pitId = safeGet(
                 client(sourceSearchNode).execute(
                     TransportOpenPointInTimeAction.TYPE,
@@ -1638,6 +1645,8 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         final var targetSearchNode = startSearchNode(nodeSettings);
         ensureStableCluster(3);
 
+        final var targetTelemetry = getTelemetryPlugin(targetSearchNode);
+        targetTelemetry.resetMeter();
         final var warmingServiceOnTargetNode = getSharedBlobCacheWarmingService(targetSearchNode);
         final var offlineWarmingCompleted = new PlainActionFuture<CompletedWarmingDetails>();
         warmingServiceOnTargetNode.holdSearchWarmingCompletion();
@@ -1675,6 +1684,9 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             targetShard.waitForSearchReady(searchReady);
             assertFalse("searchReadyGate must stay closed during offline warming", searchReady.isDone());
 
+            // Wait for SearchShardInformationIndexListener to propagate lastSearcherAcquiredTime from sourceSearchNode.
+            assertBusy(() -> assertThat(targetEngine.getLastSearcherAcquiredTime(), greaterThan(0L)));
+
             // Index new docs and refresh/flush while target shard is STILL RECOVERING during offline warming.
             // Use the admin client directly because ESIntegTestCase#refresh waits for relocations to finish first.
             final int docsDuringWarming = randomIntBetween(20, 50);
@@ -1682,11 +1694,18 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             safeGet(client().admin().indices().prepareRefresh(indexName).execute());
             safeGet(client().admin().indices().prepareFlush(indexName).execute());
 
-            // Commit notifications and _refresh must have advanced the recovering SearchEngine without waiting on offline warming.
+            // Commit notifications, _refresh, and commit prefetching must have advanced the recovering SearchEngine without waiting on
+            // offline warming.
             assertBusy(() -> {
                 assertThat(targetDirectory.getCurrentCommit().generation(), greaterThan(generationBeforeCommits));
                 assertThat(targetEngine.getLastSyncedGlobalCheckpoint(), greaterThan(checkpointBeforeCommits));
+                assertThat(
+                    targetDirectory.totalBytesPrefetchedFromObjectStore() + targetDirectory.totalBytesPrefetchedFromIndexing(),
+                    greaterThan(0L)
+                );
             });
+            final long prefetchedDuringRecovery = targetDirectory.totalBytesPrefetchedFromObjectStore() + targetDirectory
+                .totalBytesPrefetchedFromIndexing();
             assertThat(targetShard.state(), equalTo(IndexShardState.RECOVERING));
             assertFalse("searchReadyGate must still be closed before offline warming finishes", searchReady.isDone());
             assertFalse(
@@ -1699,6 +1718,20 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             warmingServiceOnTargetNode.releaseSearchWarmingCompletion();
             ensureGreen(indexName);
             safeGet(searchReady);
+
+            // Recovery telemetry must record the bytes prefetched during Phase 2. Use bounds rather than exact equality because
+            // concurrent merges/flushes after recovery completes can keep incrementing the live SearchDirectory counters.
+            final long prefetchedFromOs = assertSearchRecoveryPrefetchedMetric(
+                targetTelemetry,
+                StatelessSearchNodeRecoveryMetricsCollector.RECOVERY_BYTES_PREFETCHED_FROM_OBJECT_STORE_METRIC,
+                targetDirectory.totalBytesPrefetchedFromObjectStore()
+            );
+            final long prefetchedFromIndexing = assertSearchRecoveryPrefetchedMetric(
+                targetTelemetry,
+                StatelessSearchNodeRecoveryMetricsCollector.RECOVERY_BYTES_PREFETCHED_FROM_INDEXING_METRIC,
+                targetDirectory.totalBytesPrefetchedFromIndexing()
+            );
+            assertThat(prefetchedFromOs + prefetchedFromIndexing, greaterThanOrEqualTo(prefetchedDuringRecovery));
             assertTrue(
                 "reshard warming must be enabled once recovery completes",
                 SearchEngineTestUtils.isReshardWarmingEnabled(targetEngine)
@@ -1724,6 +1757,18 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         } finally {
             warmingServiceOnTargetNode.releaseSearchWarmingCompletion();
         }
+    }
+
+    private static long assertSearchRecoveryPrefetchedMetric(TestTelemetryPlugin telemetry, String name, long maxBytes) {
+        final List<Measurement> measurements = telemetry.getLongCounterMeasurement(name);
+        assertFalse("Metric [" + name + "] is not recorded", measurements.isEmpty());
+        assertThat(measurements.size(), equalTo(1));
+        final Measurement measurement = measurements.getFirst();
+        assertThat(measurement.attributes().get("es_is_primary"), equalTo(false));
+        final long value = measurement.getLong();
+        assertThat(value, greaterThanOrEqualTo(0L));
+        assertThat(value, lessThanOrEqualTo(maxBytes));
+        return value;
     }
 
     // TODO: remove once the setting is enabled by default

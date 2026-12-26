@@ -50,7 +50,23 @@ public class SearchProfileQueryPhaseResultTests extends AbstractWireSerializingT
 
     @Override
     protected SearchProfileQueryPhaseResult mutateInstance(SearchProfileQueryPhaseResult instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        SearchProfileDfsPhaseResult dfsProfile = instance.getSearchProfileDfsPhaseResult();
+        List<QueryProfileShardResult> queryProfiles = instance.getQueryProfileResults();
+        AggregationProfileShardResult aggregationProfile = instance.getAggregationProfileResults();
+        List<ProfileResult> rescoreProfiles = instance.getRescoreProfileResults();
+        switch (between(0, 3)) {
+            case 0 -> dfsProfile = dfsProfile == null ? new SearchProfileDfsPhaseResult(null, null) : null;
+            case 1 -> queryProfiles = queryProfiles.isEmpty() ? List.of(QueryProfileShardResultTests.createTestItem()) : List.of();
+            case 2 -> aggregationProfile = randomValueOtherThan(
+                aggregationProfile,
+                () -> AggregationProfileShardResultTests.createTestItem(1)
+            );
+            case 3 -> rescoreProfiles = rescoreProfiles.isEmpty() ? List.of(ProfileResultTests.createTestItem(2)) : List.of();
+            default -> throw new AssertionError("unreachable");
+        }
+        SearchProfileQueryPhaseResult mutated = new SearchProfileQueryPhaseResult(queryProfiles, aggregationProfile, rescoreProfiles);
+        mutated.setSearchProfileDfsPhaseResult(dfsProfile);
+        return mutated;
     }
 
     @Override

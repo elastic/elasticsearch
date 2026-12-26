@@ -97,6 +97,7 @@ public class PushCountByKeywordToSource extends PhysicalOptimizerRules.Parameter
             queryExec.attrs(),
             queryExec.limit(),
             queryExec.sorts(),
+            queryExec.keepSortTies(),
             queryExec.estimatedRowSize(),
             queries
         );

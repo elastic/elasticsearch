@@ -113,6 +113,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
         });
 
         assertFalse(refCounted.hasReferences());
+        handler.close();
     }
 
     public void testBufferedResourcesReleasedOnClose() {
@@ -202,6 +203,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
 
             expectThrows(EsRejectedExecutionException.class, future::actionGet);
             assertFalse(refCounted.hasReferences());
+            handler.close();
         }
     }
 
@@ -273,6 +275,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
         BulkResponse bulkResponse = safeGet(future);
         assertNoFailures(bulkResponse);
         assertFalse(refCounted.hasReferences());
+        handler.close();
     }
 
     public void testIncrementalBulkHighWatermarkBackOff() throws Exception {
@@ -341,6 +344,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
             h.lastItems(List.of(indexRequest(index)), refCounted::decRef, future);
             BulkResponse bulkResponse = safeGet(future);
             assertNoFailures(bulkResponse);
+            h.close();
         }
 
         assertBusy(() -> assertThat(indexingPressure.stats().getCurrentCombinedCoordinatingAndPrimaryBytes(), equalTo(0L)));
@@ -362,6 +366,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
 
             BulkResponse bulkResponse = executeBulk(docs, index, handler, executorService);
             assertNoFailures(bulkResponse);
+            handler.close();
 
             refresh(index);
 
@@ -400,6 +405,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
                 assertFalse(refCounted.hasReferences());
                 expectThrows(EsRejectedExecutionException.class, future::actionGet);
             }
+            handler.close();
         }
     }
 
@@ -447,6 +453,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
 
             // Should not throw because some succeeded
             BulkResponse bulkResponse = safeGet(future);
+            handler.close();
 
             assertTrue(bulkResponse.hasFailures());
             BulkItemResponse[] items = bulkResponse.getItems();
@@ -515,6 +522,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
         handler.lastItems(List.of(indexRequest(index)), refCounted::decRef, future);
 
         BulkResponse bulkResponse = safeGet(future);
+        handler.close();
         assertTrue(bulkResponse.hasFailures());
         for (int i = 0; i < hits.get(); ++i) {
             assertFalse(bulkResponse.getItems()[i].isFailed());
@@ -608,6 +616,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
         handler.lastItems(List.of(indexRequest(index)), refCounted::decRef, future);
 
         BulkResponse bulkResponse = safeGet(future);
+        handler.close();
         assertTrue(bulkResponse.hasFailures());
         for (int i = 0; i < hits.get(); ++i) {
             assertFalse(bulkResponse.getItems()[i].isFailed());
@@ -952,6 +961,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
 
                 BulkResponse bulkResponse = executeBulk(docs, index, handler, executorService);
                 assertNoFailures(bulkResponse);
+                handler.close();
                 // Verify that normal completion cancelled the pending timeout and unregistered the session task.
                 assertTrue(sessionTask(taskManager).isEmpty());
 

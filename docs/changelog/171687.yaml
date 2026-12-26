@@ -1,0 +1,6 @@
+pr: 171687
+summary: Fix normalize softmax NaN for large values
+area: Aggregations
+type: bug
+issues:
+ - 171686

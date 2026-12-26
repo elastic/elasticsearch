@@ -2750,6 +2750,11 @@ public abstract class ESIntegTestCase extends ESTestCase {
         boolean enableConcurrentSearch = enableConcurrentSearch();
         if (enableConcurrentSearch) {
             initialNodeSettings.put(SearchService.MINIMUM_DOCS_PER_SLICE.getKey(), 1);
+            if (randomBoolean()) {
+                // DiskBBQ's parallel scan, with parts allowed to score a single vector, so that test segments can be split
+                initialNodeSettings.put(SearchService.IVF_PARALLEL_SCAN_ENABLED.getKey(), true);
+                initialNodeSettings.put(SearchService.IVF_PARALLEL_SCAN_MIN_VECTORS_TO_SCORE_PER_PART.getKey(), 1);
+            }
         } else {
             initialNodeSettings.put(SearchService.QUERY_PHASE_PARALLEL_COLLECTION_ENABLED.getKey(), false);
         }

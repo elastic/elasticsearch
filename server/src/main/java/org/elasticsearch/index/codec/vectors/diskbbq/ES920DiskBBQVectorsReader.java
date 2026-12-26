@@ -69,18 +69,12 @@ public class ES920DiskBBQVectorsReader extends IVFVectorsReader<IVFVectorsReader
         return new ES920DiskBBQVectorsReader(this, genericReaders);
     }
 
-    public CentroidIterator getPostingListPrefetchIterator(CentroidIterator centroidIterator, IndexInput postingListSlice)
-        throws IOException {
-        return new PrefetchingCentroidIterator(centroidIterator, postingListSlice);
-    }
-
     @Override
     public CentroidIterator getCentroidIterator(
         FieldInfo fieldInfo,
         int numCentroids,
         IndexInput centroids,
         QueryTarget queryTarget,
-        IndexInput postingListSlice,
         AcceptDocs acceptDocs,
         float approximateCost,
         KnnVectorValues values,
@@ -133,7 +127,7 @@ public class ES920DiskBBQVectorsReader extends IVFVectorsReader<IVFVectorsReader
                 globalCentroidDp
             );
         }
-        return getPostingListPrefetchIterator(centroidIterator, postingListSlice);
+        return centroidIterator;
     }
 
     @Override
@@ -385,6 +379,20 @@ public class ES920DiskBBQVectorsReader extends IVFVectorsReader<IVFVectorsReader
     }
 
     @Override
+    protected PostingListBounds postingListBounds(FieldInfo fieldInfo, FieldEntry entry) {
+        // as its posting visitor reads a list: the centroid in floats, its float dot product, the size (a vint) and the doc id
+        // encoding (a byte), then blocks of entries, an entry being the 1-bit vector, three float corrections and a short
+        // component sum
+        int dims = fieldInfo.getVectorDimension();
+        long fixedHeaderBytes = (long) dims * Float.BYTES + Float.BYTES + Byte.BYTES;
+        return PostingListBounds.withDocIdBlocks(
+            discretize(dims, 64) / 8 + 3 * Float.BYTES + Short.BYTES,
+            fixedHeaderBytes + PostingListBounds.MAX_VINT_BYTES,
+            BULK_SIZE
+        );
+    }
+
+    @Override
     public PostingVisitor getPostingVisitor(
         FieldInfo fieldInfo,
         KnnVectorValues values,
@@ -609,7 +617,7 @@ public class ES920DiskBBQVectorsReader extends IVFVectorsReader<IVFVectorsReader
                         scores
                     );
                 }
-                if (knnCollector.minCompetitiveSimilarity() < maxScore) {
+                if (PostingVisitor.isCompetitive(knnCollector, maxScore)) {
                     collectBulk(knnCollector, scores);
                 }
                 scoredDocs += docsToBulkScore;
@@ -641,7 +649,7 @@ public class ES920DiskBBQVectorsReader extends IVFVectorsReader<IVFVectorsReader
                         qcDist
                     );
                     scoredDocs++;
-                    if (knnCollector.minCompetitiveSimilarity() < score) {
+                    if (PostingVisitor.isCompetitive(knnCollector, score)) {
                         knnCollector.collect(doc, score);
                     }
                 } else {

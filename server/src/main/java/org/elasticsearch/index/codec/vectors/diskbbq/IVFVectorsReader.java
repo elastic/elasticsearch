@@ -32,12 +32,16 @@ import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.packed.DirectWriter;
 import org.elasticsearch.core.IOUtils;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.codec.vectors.GenericFlatVectorReaders;
+import org.elasticsearch.index.codec.vectors.OptimizedScalarQuantizer;
 import org.elasticsearch.index.codec.vectors.cluster.ClusteringFloatVectorValues;
 import org.elasticsearch.index.codec.vectors.cluster.ClusteringVectorValues;
+import org.elasticsearch.index.codec.vectors.diskbbq.IVFSegmentScan.SegmentSearchPlan;
 import org.elasticsearch.search.vectors.ESAcceptDocs;
 import org.elasticsearch.search.vectors.IVFKnnSearchStrategy;
 import org.elasticsearch.search.vectors.QueryTransformCache;
+import org.elasticsearch.simdvec.ScoringQuery;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -201,7 +205,6 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         int numCentroids,
         IndexInput centroids,
         QueryTarget queryTarget,
-        IndexInput postingListSlice,
         AcceptDocs acceptDocs,
         float approximateCost,
         KnnVectorValues values,
@@ -391,12 +394,17 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
      * Returns true if this field has an IVF structure (centroids), false if it should fall back to the raw delegate.
      */
     private boolean hasIvfStructure(String field) {
+        return numPostingLists(field) > 0;
+    }
+
+    /** How many posting lists the field holds in this segment, or 0 if it has no IVF structure. */
+    public int numPostingLists(String field) {
         final FieldInfo fieldInfo = state.fieldInfos.fieldInfo(field);
         if (fieldInfo == null || fieldInfo.getVectorDimension() == 0) {
-            return false;
+            return 0;
         }
         FieldEntry entry = fields.get(fieldInfo.number);
-        return entry != null && entry.numCentroids > 0;
+        return entry == null ? 0 : entry.numCentroids;
     }
 
     @Override
@@ -404,6 +412,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         if (hasIvfStructure(field)) {
             doSearch(field, new QueryTarget.FloatQuery(target, QueryTransformCache.NONE), knnCollector, acceptDocs);
         } else {
+            assert segmentScan(knnCollector) == null : "only a search of posting lists can be split into parts";
             getReaderForField(field).search(field, target, knnCollector, acceptDocs);
         }
     }
@@ -413,6 +422,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         if (hasIvfStructure(field)) {
             doSearch(field, new QueryTarget.ByteQuery(target, QueryTransformCache.NONE), knnCollector, acceptDocs);
         } else {
+            assert segmentScan(knnCollector) == null : "only a search of posting lists can be split into parts";
             // No IVF structure — byte fields on legacy codecs (which skip byte IVF indexing) fall
             // through here. Inline brute-force matches main's behavior and is required for CheckIndex
             // compatibility (delegating to getReaderForField().search() fails CheckIndex validation).
@@ -429,14 +439,60 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
     }
 
     /**
-     * Shared IVF search implementation. Uses the sealed {@link QueryTarget} to dispatch between
-     * native byte[] quantization and float[] quantization paths.
+     * Plans the scan that the collector's search strategy shares between the parts of a search of this segment, and visits no
+     * posting list: called once, before the parts start, so that they find the posting lists they take listed. Only for a
+     * field with posting lists ({@link #hasIvfStructure}).
      */
-    private void doSearch(String field, QueryTarget target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
+    public final void planSegmentScan(String field, float[] target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
+        planSegmentScan(field, new QueryTarget.FloatQuery(target, QueryTransformCache.NONE), knnCollector, acceptDocs);
+    }
+
+    /** As {@link #planSegmentScan(String, float[], KnnCollector, AcceptDocs)}, for a byte query. */
+    public final void planSegmentScan(String field, byte[] target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
+        planSegmentScan(field, new QueryTarget.ByteQuery(target, QueryTransformCache.NONE), knnCollector, acceptDocs);
+    }
+
+    private void planSegmentScan(String field, QueryTarget target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
+        final IVFSegmentScan segmentScan = segmentScan(knnCollector);
+        assert segmentScan != null && hasIvfStructure(field) : "only a search of posting lists split into parts is planned ahead";
+        final FieldQuery<E> query = fieldQuery(field, target, knnCollector, acceptDocs);
+        assert query != null : "a field with posting lists has vectors";
+        final SegmentSearchPlan plan = planSearch(query, knnCollector, acceptDocs);
+        if (plan == null) {
+            segmentScan.nothingToSearch();
+            return;
+        }
+        // Only one thread can advance the centroid order. So that no part waits for another, the lists they take are listed here.
+        // A filtered search goes on past its budget, and its parts with it: the lists it may go on to are listed too.
+        final long budget = plan.budget();
+        final long listed = plan.acceptBits() == null
+            ? budget
+            : filteredContinuationBudget(budget, plan.percentFiltered(), knnCollector.k());
+        final PostingListBounds bounds = postingListBounds(query.fieldInfo(), query.entry());
+        segmentScan.setPlan(
+            plan,
+            postingOrder(plan.centroidOrder(), listed, bounds),
+            sharedQuantizedQueryBytes(query.fieldInfo(), query.entry()),
+            query.entry().postingListSlice(ivfClusters)
+        );
+    }
+
+    /** A query of the segment's field: what planning a search and visiting posting lists both need. */
+    private record FieldQuery<F extends FieldEntry>(
+        FieldInfo fieldInfo,
+        F entry,
+        QueryTarget target,
+        ESAcceptDocs esAcceptDocs,
+        KnnVectorValues values
+    ) {}
+
+    /** The query of the field, or null if the segment has no vectors for it. */
+    private FieldQuery<E> fieldQuery(String field, QueryTarget target, KnnCollector knnCollector, AcceptDocs acceptDocs)
+        throws IOException {
         final FieldInfo fieldInfo = state.fieldInfos.fieldInfo(field);
         final E entry = fields.get(fieldInfo.number);
         if (hasNoVectors(fieldInfo, entry)) {
-            return;
+            return null;
         }
         final int queryDimension = target.dimension();
         if (fieldInfo.getVectorDimension() != queryDimension) {
@@ -452,19 +508,98 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
             esAcceptDocs = null;
         }
 
-        final KnnVectorValues values;
-        if (fieldInfo.getVectorEncoding().equals(VectorEncoding.BYTE)) {
-            values = getByteVectorValues(field);
-        } else {
-            values = getFloatVectorValues(field);
-        }
+        final KnnVectorValues values = vectorValues(fieldInfo);
         if (values == null) {
+            return null;
+        }
+        // the query target, with the transformations of its vector shared across the leaves of the query, if any
+        final QueryTransformCache transformCache = knnCollector.getSearchStrategy() instanceof IVFKnnSearchStrategy ivfSearchStrategy
+            ? ivfSearchStrategy.getQueryTransformCache()
+            : QueryTransformCache.NONE;
+        final QueryTarget queryTarget = switch (target) {
+            case QueryTarget.FloatQuery fq -> new QueryTarget.FloatQuery(fq.vector(), transformCache);
+            case QueryTarget.ByteQuery bq -> new QueryTarget.ByteQuery(bq.vector(), transformCache);
+        };
+        return new FieldQuery<>(fieldInfo, entry, queryTarget, esAcceptDocs, values);
+    }
+
+    /**
+     * Shared IVF search implementation. Uses the sealed {@link QueryTarget} to dispatch between
+     * native byte[] quantization and float[] quantization paths.
+     */
+    private void doSearch(String field, QueryTarget target, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
+        final FieldQuery<E> query = fieldQuery(field, target, knnCollector, acceptDocs);
+        if (query == null) {
             return;
         }
+        final IVFSegmentScan scan = segmentScan(knnCollector);
+        if (scan == null) {
+            searchAlone(query, knnCollector, acceptDocs);
+        } else {
+            searchPart(query, scan, knnCollector, acceptDocs);
+        }
+    }
+
+    /** A search on its own: it walks the centroid order as it visits, one posting list prefetched ahead of the one it scores. */
+    private void searchAlone(FieldQuery<E> query, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
+        final SegmentSearchPlan plan = planSearch(query, knnCollector, acceptDocs);
+        if (plan == null) {
+            return; // no vectors in this segment / slice
+        }
+        // TODO we may want to prefetch more, with a limit so we don't prefetch many lists we won't end up scoring
+        CentroidIterator postings = new PrefetchingCentroidIterator(plan.centroidOrder(), query.entry().postingListSlice(ivfClusters));
+        PostingVisitor visitor = postingVisitor(query, plan.acceptBits());
+        IVFSegmentScan.visitPostingLists(postings, plan, visitor, knnCollector, 0, 0);
+    }
+
+    /** One part of a search split into parts: it takes posting lists from the order planned before they started. */
+    private void searchPart(FieldQuery<E> query, IVFSegmentScan scan, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
+        final SegmentSearchPlan plan = scan.plan();
+        if (plan == null) {
+            return; // no vectors in this segment / slice
+        }
+        // own live docs per part (Lucene's test readers check that the acquiring thread reads them); a filter's are shared
+        Bits visitorBits = acceptDocs instanceof ESAcceptDocs.BitsAcceptDocs ? acceptDocs.bits() : plan.acceptBits();
+        PostingVisitor visitor = postingVisitor(query, visitorBits);
+        Map<Integer, QueryQuantizerResult> sharedQuantizedQueries = scan.sharedQuantizedQueries();
+        if (sharedQuantizedQueries != null) {
+            visitor.setQuantizedQueryCache(sharedQuantizedQueries);
+        }
+        scan.search(visitor, query.entry().postingListSlice(ivfClusters), knnCollector);
+    }
+
+    private PostingVisitor postingVisitor(FieldQuery<E> query, Bits acceptBits) throws IOException {
+        return getPostingVisitor(
+            query.fieldInfo(),
+            query.values(),
+            query.entry().postingListSlice(ivfClusters),
+            query.target(),
+            acceptBits,
+            query.entry().centroidSlice(ivfCentroids),
+            query.esAcceptDocs()
+        );
+    }
+
+    private KnnVectorValues vectorValues(FieldInfo fieldInfo) throws IOException {
+        return fieldInfo.getVectorEncoding().equals(VectorEncoding.BYTE)
+            ? getByteVectorValues(fieldInfo.name)
+            : getFloatVectorValues(fieldInfo.name);
+    }
+
+    /** The scan this search shares with other parts of the same segment's search, or null if it searches alone. */
+    private static IVFSegmentScan segmentScan(KnnCollector knnCollector) {
+        return knnCollector.getSearchStrategy() instanceof IVFKnnSearchStrategy ivfStrategy ? ivfStrategy.getSegmentScan() : null;
+    }
+
+    /** What any search of the segment needs before it visits a posting list. Null if the segment (or slice) has no vectors. */
+    private SegmentSearchPlan planSearch(FieldQuery<E> query, KnnCollector knnCollector, AcceptDocs acceptDocs) throws IOException {
+        final E entry = query.entry();
+        final KnnVectorValues values = query.values();
+        final ESAcceptDocs esAcceptDocs = query.esAcceptDocs();
         final IndexInput centroids = entry.centroidSlice(ivfCentroids);
         final int numVectors = getNumberOfVectors(entry, values, centroids, esAcceptDocs);
         if (numVectors == 0) {
-            return; // nothing more to do if there are no vectors in this segment / slice
+            return null;
         }
         final float approximateCost;
         if (esAcceptDocs instanceof ESAcceptDocs.ESAcceptDocsAll) {
@@ -476,77 +611,101 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         int k = knnCollector.k();
         int numCands = k;
         float visitRatio = dynamicVisitRatio;
-        QueryTransformCache transformCache = QueryTransformCache.NONE;
         // Search strategy may be null if this is being called from checkIndex (e.g. from a test)
         if (knnCollector.getSearchStrategy() instanceof IVFKnnSearchStrategy ivfSearchStrategy) {
             visitRatio = ivfSearchStrategy.getVisitRatio();
             numCands = ivfSearchStrategy.getNumCands();
             k = ivfSearchStrategy.getK();
-            transformCache = ivfSearchStrategy.getQueryTransformCache();
         }
-        // the query target, with the transformations of its vector shared across the leaves of the query, if any
-        final QueryTarget queryTarget = switch (target) {
-            case QueryTarget.FloatQuery fq -> new QueryTarget.FloatQuery(fq.vector(), transformCache);
-            case QueryTarget.ByteQuery bq -> new QueryTarget.ByteQuery(bq.vector(), transformCache);
-        };
-
         if (visitRatio == dynamicVisitRatio) {
-            visitRatio = Math.min(
-                computeDynamicVisitRatio(numCands, k) * computeSmallSegmentBoost(k, numVectors),
-                computeSegmentSizeCap(numVectors)
-            );
+            visitRatio = segmentVisitRatio(numCands, k, numVectors);
         }
-        long maxVectorVisited = maxVectorsToVisit(entry, visitRatio, numVectors);
-        IndexInput postListSlice = entry.postingListSlice(ivfClusters);
-        CentroidIterator centroidPrefetchingIterator = getCentroidIterator(
-            fieldInfo,
+        CentroidIterator centroidOrder = getCentroidIterator(
+            query.fieldInfo(),
             entry.numCentroids,
             centroids,
-            queryTarget,
-            postListSlice,
+            query.target(),
             acceptDocs,
             approximateCost,
             values,
             visitRatio
         );
-        Bits acceptDocsBits = acceptDocs.bits();
-        PostingVisitor scorer = getPostingVisitor(
-            fieldInfo,
-            values,
-            postListSlice,
-            queryTarget,
-            acceptDocsBits,
-            entry.centroidSlice(ivfCentroids),
-            esAcceptDocs
-        );
-        long expectedDocs = 0;
-        long actualDocs = 0;
-        // initially we visit only the "centroids to search"
-        // Note, numCollected is doing the bare minimum here.
-        // TODO do we need to handle nested doc counts similarly to how we handle
-        // filtering? E.g. keep exploring until we hit an expected number of parent documents vs. child vectors?
-        while (centroidPrefetchingIterator.hasNext()
-            && (maxVectorVisited > expectedDocs || knnCollector.minCompetitiveSimilarity() == Float.NEGATIVE_INFINITY)) {
-            PostingMetadata postingMetadata = centroidPrefetchingIterator.nextPosting();
-            expectedDocs += scorer.resetPostingsScorer(postingMetadata);
-            actualDocs += scorer.visit(knnCollector);
-            if (knnCollector.getSearchStrategy() != null) {
-                knnCollector.getSearchStrategy().nextVectorsBlock();
-            }
+        long budget = maxVectorsToVisit(entry, visitRatio, numVectors);
+        return new SegmentSearchPlan(centroidOrder, budget, numVectors, percentFiltered, acceptDocs.bits());
+    }
+
+    /**
+     * How many entries a filtered search is expected to visit, if the filter's matches are spread evenly over the posting lists.
+     * Past its budget it goes on until it scored twice the filter's share of the budget, at most half of it and at least k docs;
+     * an entry it visits scores {@code percentFiltered} of a doc. Its parts take lists up to these entries.
+     */
+    static long filteredContinuationBudget(long budget, float percentFiltered, int k) {
+        if (percentFiltered <= 0f) {
+            return budget;
         }
-        if (acceptDocsBits != null) {
-            // TODO Adjust the value here when using centroid filtering
-            float unfilteredRatioVisited = (float) expectedDocs / numVectors;
-            int filteredVectors = (int) Math.ceil(numVectors * percentFiltered);
-            float expectedScored = Math.min(2 * filteredVectors * unfilteredRatioVisited, expectedDocs / 2f);
-            while (centroidPrefetchingIterator.hasNext() && (actualDocs < expectedScored || actualDocs < knnCollector.k())) {
-                PostingMetadata postingMetadata = centroidPrefetchingIterator.nextPosting();
-                scorer.resetPostingsScorer(postingMetadata);
-                actualDocs += scorer.visit(knnCollector);
-                if (knnCollector.getSearchStrategy() != null) {
-                    knnCollector.getSearchStrategy().nextVectorsBlock();
-                }
-            }
+        // the docs it scores over the docs an entry scores: min(2 budget pf, budget / 2) / pf, and at least k / pf
+        double entries = Math.max(Math.min(2.0 * budget, budget / (2.0 * percentFiltered)), k / (double) percentFiltered);
+        return Math.max(budget, (long) Math.ceil(entries));
+    }
+
+    /**
+     * The posting lists a budget of entries can reach, best first: listed until the fewest entries they hold, by their lengths,
+     * reach the budget. So a search on its own visits none past them within the budget.
+     */
+    static PostingMetadata[] postingOrder(CentroidIterator centroidOrder, long budget, PostingListBounds bounds) throws IOException {
+        List<PostingMetadata> order = new ArrayList<>();
+        for (long fewestEntries = 0; fewestEntries < budget && centroidOrder.hasNext();) {
+            PostingMetadata posting = centroidOrder.nextPosting();
+            order.add(posting);
+            fewestEntries += bounds.fewestEntries(posting.length());
+        }
+        return order.toArray(PostingMetadata[]::new);
+    }
+
+    /**
+     * The fewest entries the field's posting lists hold, by their lengths, as the format lays them out: what a scan's plan lists
+     * them by, a list's entry count being only in its header.
+     */
+    protected abstract PostingListBounds postingListBounds(FieldInfo fieldInfo, E entry) throws IOException;
+
+    /**
+     * Returns the size of the query quantized against one centroid if the parts of a split search share quantized queries
+     * ({@link PostingVisitor#setQuantizedQueryCache}), or 0 if they don't.
+     */
+    protected int sharedQuantizedQueryBytes(FieldInfo fieldInfo, E entry) {
+        return 0;
+    }
+
+    /**
+     * The fewest entries a posting list holds, by its length in bytes.
+     * @param maxEntryBytes the most bytes an entry takes, its doc id included
+     * @param maxOverheadBytes the most bytes a list takes on top of {@code maxEntryBytes} an entry: its header, for one
+     */
+    protected record PostingListBounds(long maxEntryBytes, long maxOverheadBytes) {
+
+        /** The most bytes a vint takes. */
+        public static final int MAX_VINT_BYTES = 5;
+
+        public PostingListBounds {
+            assert 0 < maxEntryBytes && 0 <= maxOverheadBytes : "bounds [" + maxEntryBytes + ", " + maxOverheadBytes + "]";
+        }
+
+        /**
+         * For lists of a header, then blocks of entries, each led by its doc ids as {@link DocIdsWriter} writes them: any block
+         * of at least 3 entries takes at most 4 bytes a doc ({@code BPV_32} writes no vint and {@code DELTA_BPV_16} takes at most
+         * {@code 5 + 2 * count <= 4 * count}), and a shorter tail block exceeds 4 bytes a doc by at most {@link #MAX_VINT_BYTES},
+         * counted with the header.
+         * @param entryBytes the bytes an entry takes besides its doc id
+         * @param maxHeaderBytes the most bytes a list's header takes
+         */
+        public static PostingListBounds withDocIdBlocks(long entryBytes, long maxHeaderBytes, int blockSize) {
+            assert blockSize >= 3 : "DocIdsWriter bounds assume blockSize >= 3, got [" + blockSize + "]";
+            return new PostingListBounds(entryBytes + Integer.BYTES, maxHeaderBytes + MAX_VINT_BYTES);
+        }
+
+        /** The fewest entries a list of this length holds. */
+        long fewestEntries(long length) {
+            return Math.max(0, length - maxOverheadBytes) / maxEntryBytes;
         }
     }
 
@@ -557,6 +716,16 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
      * budget where the centroid iterator's own bound governs how many postings are drained).
      */
     protected long maxVectorsToVisit(E entry, float visitRatio, int numVectors) {
+        return visitBudget(visitRatio, numVectors);
+    }
+
+    /** The dynamic visit ratio of a segment. Public so that query-side work estimates agree with the search loop. */
+    public static float segmentVisitRatio(int numCands, int k, int numVectors) {
+        return Math.min(computeDynamicVisitRatio(numCands, k) * computeSmallSegmentBoost(k, numVectors), computeSegmentSizeCap(numVectors));
+    }
+
+    /** The posting list entries a search visits: twice the visit ratio, as SOAR puts a vector in up to two posting lists. */
+    public static long visitBudget(float visitRatio, int numVectors) {
         return (long) (2.0 * visitRatio * numVectors);
     }
 
@@ -824,12 +993,30 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         ESAcceptDocs acceptDocs
     ) throws IOException;
 
+    /** The query quantized against one centroid. Computed once per centroid, and shared by the parts of a segment's search. */
+    public record QueryQuantizerResult(OptimizedScalarQuantizer.QuantizationResult queryCorrections, ScoringQuery quantizedTarget) {}
+
     public interface PostingVisitor {
         /** returns the number of documents in the posting list */
         int resetPostingsScorer(PostingMetadata metadata) throws IOException;
 
+        /**
+         * Sets the cache of quantized queries shared by the parts of a split search, so that the query is quantized once per
+         * centroid; {@code null} goes back to the visitor's own cache. Only formats that report
+         * {@link IVFVectorsReader#sharedQuantizedQueryBytes} use it.
+         */
+        default void setQuantizedQueryCache(@Nullable Map<Integer, QueryQuantizerResult> cache) {}
+
         /** returns the number of scored documents */
         int visit(KnnCollector collector) throws IOException;
+
+        /**
+         * Whether docs with this best score should be offered to the collector. Ties with its worst hit are offered too: the
+         * collector breaks them by doc id, so the hits don't depend on visiting order or on how a search was split.
+         */
+        static boolean isCompetitive(KnnCollector collector, float bestScore) {
+            return collector.minCompetitiveSimilarity() <= bestScore;
+        }
     }
 
 }

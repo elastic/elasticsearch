@@ -65,6 +65,11 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
         return similarityFunction == VectorSimilarityFunction.EUCLIDEAN ? 4 * Float.BYTES : 2 * Float.BYTES;
     }
 
+    /** Bytes a vector takes in a posting list besides its doc id: its code, in {@code layout}, and its corrections. */
+    public static int bytesPerVector(AshCodeLayout layout, int nDims, VectorSimilarityFunction similarityFunction) {
+        return layout.codeBytes(nDims) + correctionBytes(similarityFunction);
+    }
+
     /**
      * Factory method that creates a fully-configured {@link AshPostingsVisitor}, encapsulating query projection and
      * preparation, and scorer selection.
@@ -315,7 +320,7 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
             }
         }
 
-        if (knnCollector.minCompetitiveSimilarity() < maxScore) {
+        if (IVFVectorsReader.PostingVisitor.isCompetitive(knnCollector, maxScore)) {
             collectBulk(knnCollector, blockSize, mask, docsToScore, maxScore);
         }
         return docsToScore;

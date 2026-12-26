@@ -9,6 +9,7 @@
 package org.elasticsearch.search.vectors;
 
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.search.AcceptDocs;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.Weight;
@@ -101,6 +102,22 @@ public class IVFKnnByteSlicedVectorQuery extends IVFKnnByteVectorQuery {
             leafQuery == query,
             (context, f, collector, acceptDocs) -> context.reader().searchNearestVectors(f, leafQuery, collector, acceptDocs)
         );
+    }
+
+    @Override
+    boolean canSplitLeaves() {
+        // several slices are several scans of a leaf, which its parts cannot share
+        return sliceKeys.isSingle();
+    }
+
+    @Override
+    AcceptDocs splitLeafAcceptDocs(LeafReaderContext ctx, Weight filterWeight) throws IOException {
+        return IVFSlicedSearchHelper.onlySliceAcceptDocs(ctx, filterWeight, sliceField, sliceKeys);
+    }
+
+    @Override
+    int searchedVectors(LeafReaderContext ctx, int numVectors) throws IOException {
+        return IVFSlicedSearchHelper.approximateSliceVectors(ctx, numVectors, sliceField, sliceKeys);
     }
 
     @Override

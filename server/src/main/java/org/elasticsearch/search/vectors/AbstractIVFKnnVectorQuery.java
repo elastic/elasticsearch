@@ -9,20 +9,27 @@
 
 package org.elasticsearch.search.vectors;
 
+import org.apache.lucene.codecs.KnnVectorsReader;
+import org.apache.lucene.codecs.perfield.PerFieldKnnVectorsFormat;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.internal.hppc.IntObjectHashMap;
+import org.apache.lucene.search.AcceptDocs;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.FieldExistsQuery;
 import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.KnnCollector;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.ScoreMode;
+import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.TaskExecutor;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TopDocsCollector;
@@ -30,12 +37,20 @@ import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.search.knn.KnnCollectorManager;
 import org.apache.lucene.search.knn.KnnSearchStrategy;
+import org.apache.lucene.util.Bits;
+import org.apache.lucene.util.IOConsumer;
+import org.apache.lucene.util.IOSupplier;
+import org.apache.lucene.util.SetOnce;
+import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.codec.vectors.cluster.BulkNeighborQueue;
+import org.elasticsearch.index.codec.vectors.diskbbq.IVFSegmentScan;
+import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfQueryConfigResolver;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfSegmentConfig;
 import org.elasticsearch.lucene.store.ThreadConfinedArena;
+import org.elasticsearch.search.internal.ContextIndexSearcher;
 import org.elasticsearch.search.profile.query.QueryProfiler;
 
 import java.io.IOException;
@@ -43,6 +58,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.Callable;
+import java.util.function.LongSupplier;
 
 /**
  * Base class for IVF kNN vector queries. {@link #k} is the final result size (after any outer rescore) - callers
@@ -73,7 +89,7 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
 
     // Stashed during rewrite() so the post-filter orchestrator can read back the raw per-leaf
     // candidates without re-running: one TopDocs per leaf, doc ids already shifted to global by
-    // searchLeaf (buildPerLeafCandidates regroups them by leaf via ReaderUtil.subIndex).
+    // keepBestCopies (buildPerLeafCandidates regroups them by leaf via ReaderUtil.subIndex).
     // Only populated for a delegate - nothing reads them otherwise, and retaining
     // them would keep the pool and the reader's leaf contexts alive for the whole search context.
     private List<LeafReaderContext> leaves;
@@ -184,9 +200,14 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
             }
         }
 
-        // Sharing a cutoff only helps when more than one leaf can search. Post-filter delegates do not share one:
-        // PostFilterKnnQuery reads the un-merged per-leaf candidates, and those below a shared cutoff depend on leaf timing.
-        final SharedMinCompetitiveScore sharedScore = leavesWithField > 1 && postFilterDelegate == false
+        // a query that cannot split its leaves, or has no leaf worth splitting, is searched as without a parallel scan
+        final int maxParallelTasks = ContextIndexSearcher.maximumParallelTasks(indexSearcher);
+        final boolean maySplit = maxParallelTasks > 1 && canSplitLeaves() && ContextIndexSearcher.ivfParallelScanEnabled(indexSearcher);
+        // Sharing a cutoff only helps when more than one leaf, or the parts of a split leaf, can search. The parts of a leaf
+        // gather the best hits of all of theirs: none under a part's own cutoff is among them, so sharing it changes no hit.
+        // Post-filter delegates share none, not even between the parts of a leaf: PostFilterKnnQuery reads the un-merged
+        // per-leaf candidates, and those below a cutoff shared between leaves depend on leaf timing.
+        final SharedMinCompetitiveScore sharedScore = (leavesWithField > 1 || maySplit) && postFilterDelegate == false
             ? new SharedMinCompetitiveScore()
             : null;
         // Also shared by the named slices a sliced query searches within a single leaf, so created even when only one
@@ -195,15 +216,15 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
         final QueryTransformCache queryTransformCache = QueryTransformCache.perQuery();
         final int maxLeafBudget = leafCollectorBudget(maxRescoreOversampleAcrossLeaves);
 
-        List<Callable<TopDocs>> tasks = new ArrayList<>(leafReaderContexts.size());
+        List<LeafInput> leafInputs = new ArrayList<>(leafReaderContexts.size());
         for (int i = 0; i < leafReaderContexts.size(); i++) {
             LeafReaderContext context = leafReaderContexts.get(i);
             IvfSegmentConfig resolved = resolvedPerLeaf[i];
 
             if (resolved == null) {
                 // No FieldInfo for the field, so the segment has no vectors and cannot return hits.
-                // A task is still queued so perLeafResults stays aligned with leaf ordinals.
-                tasks.add(() -> NO_RESULTS);
+                // It is still listed, with no collector manager, so perLeafResults stays aligned with leaf ordinals.
+                leafInputs.add(new LeafInput(context, null, false));
                 continue;
             }
 
@@ -222,10 +243,23 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
             // query. The shared query field is never mutated, so segments that disagree on
             // preconditioning (and the exact-rescore query) each see the correct vector.
             final boolean usePrecondition = resolved.usePrecondition();
-            tasks.add(() -> searchLeaf(context, filterWeight, knnCollectorManagerForSegment, visitRatio, usePrecondition));
+            leafInputs.add(new LeafInput(context, knnCollectorManagerForSegment, usePrecondition));
         }
 
-        TopDocs[] perLeafResults = taskExecutor.invokeAll(tasks).toArray(TopDocs[]::new);
+        final IVFParallelScan parallelScan = maySplit
+            ? new IVFParallelScan(
+                this,
+                filterWeight,
+                visitRatio,
+                leafInputs,
+                maxParallelTasks,
+                ContextIndexSearcher.ivfParallelScanMinVectorsToScorePerPart(indexSearcher),
+                ContextIndexSearcher.getLeafCharger(indexSearcher)
+            )
+            : null;
+        TopDocs[] perLeafResults = parallelScan != null && parallelScan.splitsALeaf()
+            ? parallelScan.search(taskExecutor)
+            : searchLeaves(taskExecutor, filterWeight, visitRatio, leafInputs);
         if (postFilterDelegate) {
             this.rawPerLeafResults = perLeafResults;
         }
@@ -294,25 +328,41 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
         return new TopDocs(new TotalHits(totalHitsValue, relation), mergedScoreDocs);
     }
 
-    private TopDocs searchLeaf(
-        LeafReaderContext ctx,
-        Weight filterWeight,
-        IVFCollectorManager knnCollectorManager,
-        float visitRatio,
-        boolean usePrecondition
-    ) throws IOException {
+    /** What {@link #rewrite} prepares for one leaf. The collector manager is null if the leaf has no vectors for the field. */
+    record LeafInput(LeafReaderContext ctx, @Nullable IVFCollectorManager collectorManager, boolean usePrecondition) {}
+
+    /** One task per leaf, each searching its whole leaf. */
+    private TopDocs[] searchLeaves(TaskExecutor taskExecutor, Weight filterWeight, float visitRatio, List<LeafInput> leafInputs)
+        throws IOException {
+        List<Callable<TopDocs>> tasks = new ArrayList<>(leafInputs.size());
+        for (LeafInput leaf : leafInputs) {
+            if (leaf.collectorManager() == null) {
+                tasks.add(() -> NO_RESULTS);
+            } else {
+                tasks.add(() -> searchLeaf(leaf, filterWeight, visitRatio));
+            }
+        }
+        return taskExecutor.invokeAll(tasks).toArray(TopDocs[]::new);
+    }
+
+    /** Searches one leaf whole. Returns its hits with shard-wide doc ids, each doc once. */
+    TopDocs searchLeaf(LeafInput leaf, Weight filterWeight, float visitRatio) throws IOException {
         TopDocs results = ThreadConfinedArena.withConfinedArena(
-            () -> getLeafResults(ctx, filterWeight, knnCollectorManager, visitRatio, usePrecondition)
+            () -> getLeafResults(leaf.ctx(), filterWeight, leaf.collectorManager(), visitRatio, leaf.usePrecondition())
         );
+        return keepBestCopies(results, leaf.ctx().docBase);
+    }
+
+    /** Shifts a leaf's hits to shard-wide doc ids, in place, and keeps the best of a doc's SOAR copies. */
+    static TopDocs keepBestCopies(TopDocs results, int docBase) {
         IntObjectHashMap<ScoreDoc> dedupByDoc = new IntObjectHashMap<>(results.scoreDocs.length * 4 / 3);
         for (ScoreDoc scoreDoc : results.scoreDocs) {
-            int globalDoc = scoreDoc.doc + ctx.docBase;
+            int globalDoc = scoreDoc.doc + docBase;
             ScoreDoc existing = dedupByDoc.get(globalDoc);
             if (existing == null) {
                 scoreDoc.doc = globalDoc;
                 dedupByDoc.put(globalDoc, scoreDoc);
             } else if (scoreDoc.score > existing.score) {
-                // SOAR overspill copies of a doc score differently; keep the best
                 existing.score = scoreDoc.score;
             }
         }
@@ -331,6 +381,110 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
         float visitRatio,
         boolean usePrecondition
     ) throws IOException;
+
+    /**
+     * Whether a leaf's search may be split into parts sharing one scan, which {@link #segmentPartSearch} then sets up. A query
+     * type can split if it scans a leaf once. Nested queries can too: each part keeps its best child per parent, and the scan
+     * gathers them into one collector before it counts parents.
+     */
+    boolean canSplitLeaves() {
+        return false;
+    }
+
+    /**
+     * How to search a leaf's parts: {@code plan} plans the scan they share, once, before they start, and visits no posting list;
+     * {@code search} runs one part. Each takes a collector of its own, whose search strategy holds the scan. Given a collector that
+     * holds no scan, {@code search} searches the leaf whole, as when the plan's memory is refused.
+     */
+    record SegmentPartSearch(IOConsumer<KnnCollector> plan, IOConsumer<KnnCollector> search) {}
+
+    /** Searches a leaf, or plans the scan its parts share, with the query vector for the leaf's segment. */
+    @FunctionalInterface
+    interface LeafVectorSearch {
+        void search(KnnCollector collector, AcceptDocs acceptDocs) throws IOException;
+    }
+
+    /**
+     * Works out the search of a leaf's parts, once. Only called when {@link #canSplitLeaves()}, for a leaf with posting lists
+     * ({@link #postingListsReader}). A query type that can split implements it with {@link #segmentPartSearch(LeafReaderContext,
+     * Weight, LeafVectorSearch, LeafVectorSearch)}.
+     */
+    SegmentPartSearch segmentPartSearch(LeafReaderContext ctx, Weight filterWeight, boolean usePrecondition) throws IOException {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * The search of a leaf's parts, which {@code plan} and {@code search} run with the leaf's accepted docs
+     * ({@link #splitLeafAcceptDocs}). A filter is read once, by the plan, and the parts reuse its accepted docs, of which they only
+     * read what the plan has already computed. Without a filter, the plan and each part build their own, on their own thread:
+     * Lucene's test readers check that live docs are read by the thread that acquired them.
+     */
+    final SegmentPartSearch segmentPartSearch(LeafReaderContext ctx, Weight filterWeight, LeafVectorSearch plan, LeafVectorSearch search) {
+        SetOnce<AcceptDocs> planned = new SetOnce<>(); // the plan's, which the parts reuse if there is a filter
+        return new SegmentPartSearch(collector -> {
+            AcceptDocs acceptDocs = splitLeafAcceptDocs(ctx, filterWeight);
+            if (acceptDocs != null) {
+                planned.set(acceptDocs);
+                plan.search(collector, acceptDocs);
+                // The parts share these and only read them, so their bits and slice range are built here, on one thread. After
+                // the plan: built before it, the bits would change its estimate of the filter's size from a lone search's.
+                acceptDocs.bits();
+            }
+        }, collector -> {
+            AcceptDocs acceptDocs = filterWeight == null ? splitLeafAcceptDocs(ctx, null) : planned.get();
+            if (acceptDocs != null) {
+                search.search(collector, acceptDocs);
+            }
+        });
+    }
+
+    /**
+     * The docs the search of a split leaf may match: those of {@link #leafAcceptDocs}, unless the query searches a data slice.
+     * Null if there are none.
+     */
+    AcceptDocs splitLeafAcceptDocs(LeafReaderContext ctx, Weight filterWeight) throws IOException {
+        return leafAcceptDocs(ctx, filterWeight);
+    }
+
+    /**
+     * The leaf's reader of the field's DiskBBQ posting lists, or null if the leaf has fewer than two posting lists to split
+     * across parts: a field can hold segments of other formats or single-cluster flushes. Reached past the leaf's reader
+     * wrappers, which only the plan of a split leaf skips.
+     */
+    static IVFVectorsReader<?> postingListsReader(LeafReader reader, String field) {
+        SegmentReader segmentReader = Lucene.tryUnwrapSegmentReader(reader);
+        if (segmentReader == null) {
+            return null;
+        }
+        KnnVectorsReader vectorsReader = segmentReader.getVectorReader();
+        if (vectorsReader instanceof PerFieldKnnVectorsFormat.FieldsReader perField) {
+            vectorsReader = perField.getFieldReader(field);
+        }
+        return vectorsReader instanceof IVFVectorsReader<?> ivf && ivf.numPostingLists(field) > 1 ? ivf : null;
+    }
+
+    /** How many of a leaf's vectors the query considers: all, unless it searches a data slice. Sizes the leaf's scoring estimate. */
+    int searchedVectors(LeafReaderContext ctx, int numVectors) throws IOException {
+        return numVectors;
+    }
+
+    /** The docs a leaf's search may match: its live docs, within the filter's. Null if the filter matches nothing in the leaf. */
+    static AcceptDocs leafAcceptDocs(LeafReaderContext ctx, Weight filterWeight) throws IOException {
+        final LeafReader reader = ctx.reader();
+        final Bits liveDocs = reader.getLiveDocs();
+        final int maxDoc = reader.maxDoc();
+        if (filterWeight == null) {
+            return liveDocs == null ? new ESAcceptDocs.ESAcceptDocsAll() : new ESAcceptDocs.BitsAcceptDocs(liveDocs, maxDoc);
+        }
+        ScorerSupplier supplier = filterWeight.scorerSupplier(ctx);
+        if (supplier == null) {
+            return null;
+        }
+        // the iterator is pulled once, so it needs no caching
+        IOSupplier<DocIdSetIterator> docIdIteratorSupplier = () -> supplier.get(Long.MAX_VALUE).iterator();
+        LongSupplier costSupplier = supplier::cost;
+        return new ESAcceptDocs.ScorerSupplierAcceptDocs(docIdIteratorSupplier, costSupplier, liveDocs, maxDoc);
+    }
 
     /**
      * Rebuilds this query as a new instance of the same concrete type via {@link IVFKnnQueryFactory}.
@@ -407,7 +561,7 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
         if (rawPerLeafResults == null) {
             return new ScoreDoc[leaves.size()][];
         }
-        // rewrite() queues exactly one task per leaf, in leaf order, so entry i is leaf i's result
+        // rewrite() produces exactly one result per leaf, in leaf order, so entry i is leaf i's result
         assert rawPerLeafResults.length == leaves.size()
             : "expected one TopDocs per leaf, got " + rawPerLeafResults.length + " for " + leaves.size() + " leaves";
         ScoreDoc[][] perLeafCandidates = new ScoreDoc[leaves.size()][];
@@ -480,12 +634,27 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
          * @param searchesQueryVector whether the leaf searches with the query's own vector
          */
         IVFKnnSearchStrategy newSearchStrategy(float visitRatio, int numCands, int queryK, boolean searchesQueryVector) {
+            return newSearchStrategy(visitRatio, numCands, queryK, searchesQueryVector, null);
+        }
+
+        /**
+         * As {@link #newSearchStrategy(float, int, int, boolean)}, for one part of the leaf's search.
+         * @param segmentScan shared by the parts of the leaf's search, or null if the leaf is searched whole
+         */
+        IVFKnnSearchStrategy newSearchStrategy(
+            float visitRatio,
+            int numCands,
+            int queryK,
+            boolean searchesQueryVector,
+            @Nullable IVFSegmentScan segmentScan
+        ) {
             return new IVFKnnSearchStrategy(
                 visitRatio,
                 numCands,
                 queryK,
                 sharedScore,
-                searchesQueryVector ? queryTransformCache : QueryTransformCache.NONE
+                searchesQueryVector ? queryTransformCache : QueryTransformCache.NONE,
+                segmentScan
             );
         }
 

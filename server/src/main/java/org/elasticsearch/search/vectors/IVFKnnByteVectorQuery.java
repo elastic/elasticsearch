@@ -15,16 +15,13 @@ import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.search.AcceptDocs;
-import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
-import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TopDocsCollector;
 import org.apache.lucene.search.Weight;
-import org.apache.lucene.util.Bits;
-import org.apache.lucene.util.IOSupplier;
 import org.elasticsearch.common.lucene.Lucene;
+import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfQueryConfigResolver;
 import org.elasticsearch.index.codec.vectors.diskbbq.Preconditioner;
 import org.elasticsearch.index.codec.vectors.diskbbq.VectorPreconditioner;
@@ -32,7 +29,6 @@ import org.elasticsearch.index.codec.vectors.diskbbq.VectorPreconditioner;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
-import java.util.function.LongSupplier;
 
 /**
  * An IVF kNN query for byte-encoded vector fields. The raw byte[] query is passed directly to
@@ -162,35 +158,27 @@ public class IVFKnnByteVectorQuery extends AbstractIVFKnnVectorQuery {
         float visitRatio,
         boolean usePrecondition
     ) throws IOException {
-        final LeafReader reader = ctx.reader();
-        final Bits liveDocs = reader.getLiveDocs();
-        final int maxDoc = reader.maxDoc();
-        final byte[] leafQuery = segmentQuery(ctx, usePrecondition);
-
-        if (filterWeight == null) {
-            return approximateSearch(
-                ctx,
-                liveDocs == null ? new ESAcceptDocs.ESAcceptDocsAll() : new ESAcceptDocs.BitsAcceptDocs(liveDocs, maxDoc),
-                Integer.MAX_VALUE,
-                knnCollectorManager,
-                visitRatio,
-                leafQuery
-            );
-        }
-
-        ScorerSupplier supplier = filterWeight.scorerSupplier(ctx);
-        if (supplier == null) {
+        AcceptDocs acceptDocs = leafAcceptDocs(ctx, filterWeight);
+        if (acceptDocs == null) {
             return TopDocsCollector.EMPTY_TOPDOCS;
         }
-        IOSupplier<DocIdSetIterator> docIdIteratorSupplier = () -> supplier.get(Long.MAX_VALUE).iterator();
-        LongSupplier costSupplier = supplier::cost;
-        return approximateSearch(
+        return approximateSearch(ctx, acceptDocs, Integer.MAX_VALUE, knnCollectorManager, visitRatio, segmentQuery(ctx, usePrecondition));
+    }
+
+    @Override
+    boolean canSplitLeaves() {
+        return true;
+    }
+
+    @Override
+    SegmentPartSearch segmentPartSearch(LeafReaderContext ctx, Weight filterWeight, boolean usePrecondition) throws IOException {
+        byte[] leafQuery = segmentQuery(ctx, usePrecondition);
+        IVFVectorsReader<?> postingLists = postingListsReader(ctx.reader(), field);
+        return segmentPartSearch(
             ctx,
-            new ESAcceptDocs.ScorerSupplierAcceptDocs(docIdIteratorSupplier, costSupplier, liveDocs, maxDoc),
-            Integer.MAX_VALUE,
-            knnCollectorManager,
-            visitRatio,
-            leafQuery
+            filterWeight,
+            (collector, acceptDocs) -> postingLists.planSegmentScan(field, leafQuery, collector, acceptDocs),
+            (collector, acceptDocs) -> ctx.reader().searchNearestVectors(field, leafQuery, collector, acceptDocs)
         );
     }
 

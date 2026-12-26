@@ -75,6 +75,11 @@ final class IVFSlicedSearchHelper {
         boolean isAll() {
             return this == ALL;
         }
+
+        /** Whether the query searches exactly one slice. */
+        boolean isSingle() {
+            return keys.length == 1;
+        }
     }
 
     /**
@@ -197,6 +202,69 @@ final class IVFSlicedSearchHelper {
     }
 
     /**
+     * The docs a search of the only slice a query asks for may match in this leaf: the slice's live docs, within the filter's.
+     * Null if the leaf has no doc of the slice, or the filter matches none. Each part of a split leaf without a filter calls this
+     * on its own thread, so everything read from the leaf here belongs to the calling thread.
+     */
+    static AcceptDocs onlySliceAcceptDocs(LeafReaderContext ctx, Weight filterWeight, String sliceField, SliceKeys sliceKeys)
+        throws IOException {
+        assert sliceKeys.isSingle();
+        final LeafReader reader = ctx.reader();
+        final SortedDocValues sortedDocValues = reader.getSortedDocValues(sliceField);
+        final DocValuesSkipper skipper = reader.getDocValuesSkipper(sliceField);
+        if (sortedDocValues == null || skipper == null) {
+            throw new IllegalArgumentException("sliceField [" + sliceField + "] must be indexed as a SortedDocValues field with a skipper");
+        }
+        final int sliceOrd = sortedDocValues.lookupTerm(sliceKeys.keys()[0]);
+        if (sliceOrd < 0) {
+            return null; // the leaf has no doc of the slice
+        }
+        IOSupplier<DocIdSetIterator> filterDocs = null;
+        LongSupplier filterCost = null;
+        if (filterWeight != null) {
+            ScorerSupplier supplier = filterWeight.scorerSupplier(ctx);
+            if (supplier == null) {
+                return null; // the filter matches nothing in the leaf
+            }
+            filterDocs = () -> supplier.get(Long.MAX_VALUE).iterator(); // pulled once, as there is only one slice
+            filterCost = supplier::cost;
+        }
+        return sliceAcceptDocs(sortedDocValues, skipper, sliceOrd, filterDocs, filterCost, reader.getLiveDocs(), reader.maxDoc());
+    }
+
+    /**
+     * About how many of a leaf's vectors lie in the only slice a query asks for: the slice's share of the leaf's docs, read off
+     * the skipper. It can be wrong by one skipper interval, and is far cheaper than the slice's exact doc range.
+     */
+    static int approximateSliceVectors(LeafReaderContext ctx, int numVectors, String sliceField, SliceKeys sliceKeys) throws IOException {
+        assert sliceKeys.isSingle();
+        final LeafReader reader = ctx.reader();
+        final SortedDocValues sortedDocValues = reader.getSortedDocValues(sliceField);
+        final DocValuesSkipper skipper = reader.getDocValuesSkipper(sliceField);
+        if (sortedDocValues == null || skipper == null) {
+            return 0; // the leaf has no slice field, which its search reports
+        }
+        final int sliceOrd = sortedDocValues.lookupTerm(sliceKeys.keys()[0]);
+        if (sliceOrd < 0) {
+            return 0; // the leaf has no doc of the slice
+        }
+        // Docs are sorted by slice: it starts in the first interval that holds its ordinal, and ends in the first that holds
+        // a higher one.
+        long start = 0;
+        if (skipper.minValue() != sliceOrd) {
+            skipper.advance(sliceOrd, Long.MAX_VALUE);
+            start = skipper.minDocID(0);
+        }
+        long end = skipper.docCount();
+        if (skipper.maxValue() != sliceOrd) {
+            skipper.advance(sliceOrd + 1, Long.MAX_VALUE);
+            end = skipper.minDocID(0);
+        }
+        double share = (double) Math.max(0, end - start) / reader.maxDoc();
+        return (int) Math.min(numVectors, Math.ceil(numVectors * share));
+    }
+
+    /**
      * Slice-restricted version of {@link KnnQueryUtils#computeSelectivity}: a sliced query only ever visits
      * the requested slices, so estimating its filter selectivity against the whole reader measures a corpus
      * it will not touch.
@@ -287,27 +355,38 @@ final class IVFSlicedSearchHelper {
         String field,
         SliceSearcher sliceSearcher
     ) throws IOException {
+        AcceptDocs acceptDocs = sliceAcceptDocs(sortedDocValues, skipper, sliceOrd, docIdIteratorSupplier, costSupplier, liveDocs, maxDoc);
+        sliceSearcher.search(context, field, knnCollector, acceptDocs);
+    }
+
+    /** The docs of one slice a search may match: its live docs, within the filter's if {@code docIdIteratorSupplier} is set. */
+    private static AcceptDocs sliceAcceptDocs(
+        SortedDocValues sortedDocValues,
+        DocValuesSkipper skipper,
+        int sliceOrd,
+        IOSupplier<DocIdSetIterator> docIdIteratorSupplier,
+        LongSupplier costSupplier,
+        Bits liveDocs,
+        int maxDoc
+    ) {
         final IOSupplier<ESAcceptDocs.SliceAcceptDocs> sliceAcceptDocsSupplier = () -> getSliceAcceptDocsSupplier(
             sortedDocValues,
             skipper,
             sliceOrd
         );
-        final AcceptDocs acceptDocs;
         if (docIdIteratorSupplier == null) {
-            acceptDocs = liveDocs == null
+            return liveDocs == null
                 ? new ESAcceptDocs.ESAcceptDocsAll(sliceOrd, sliceAcceptDocsSupplier)
                 : new ESAcceptDocs.BitsAcceptDocs(liveDocs, maxDoc, sliceOrd, sliceAcceptDocsSupplier);
-        } else {
-            acceptDocs = new ESAcceptDocs.ScorerSupplierAcceptDocs(
-                docIdIteratorSupplier,
-                costSupplier,
-                liveDocs,
-                maxDoc,
-                sliceOrd,
-                sliceAcceptDocsSupplier
-            );
         }
-        sliceSearcher.search(context, field, knnCollector, acceptDocs);
+        return new ESAcceptDocs.ScorerSupplierAcceptDocs(
+            docIdIteratorSupplier,
+            costSupplier,
+            liveDocs,
+            maxDoc,
+            sliceOrd,
+            sliceAcceptDocsSupplier
+        );
     }
 
     /**

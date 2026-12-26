@@ -11,8 +11,10 @@ package org.elasticsearch.cluster.routing.allocation.allocator;
 
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.routing.ShardRouting;
+import org.elasticsearch.cluster.routing.UnassignedInfo;
 import org.elasticsearch.cluster.routing.allocation.NodeAllocationStatsAndWeightsCalculator.NodeAllocationStatsAndWeight;
 import org.elasticsearch.cluster.routing.allocation.decider.AllocationDeciders;
+import org.elasticsearch.cluster.routing.allocation.decider.MaxRetryAllocationDecider;
 import org.elasticsearch.telemetry.metric.DoubleAsyncMeasurement;
 import org.elasticsearch.telemetry.metric.LongAsyncMeasurement;
 import org.elasticsearch.telemetry.metric.LongGauge;
@@ -22,6 +24,7 @@ import org.elasticsearch.telemetry.metric.MeterRegistry;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongSupplier;
 import java.util.function.ToLongFunction;
 
 /**
@@ -75,9 +78,22 @@ public class DesiredBalanceMetrics {
      * @param undesiredAllocationsExcludingShuttingDownNodes Shards that are assigned to a node but must move to alleviate a resource
      *                                                       constraint per the {@link AllocationDeciders}. Excludes shards that must move
      *                                                       because of a node shutting down.
+     * @param shardsWithExhaustedRetries Number of unassigned shards that have failed allocation {@code index.allocation.max_retries}
+     *                                   times, so the {@link MaxRetryAllocationDecider} stops the allocator from trying again.
+     * @param oldestUnassignedWithExhaustedRetriesTimeMillis The earliest {@link UnassignedInfo#unassignedTimeMillis()} of the
+     *                                                       {@code shardsWithExhaustedRetries}, or {@code 0} if there are none.
      */
-    public record RoleAllocationStats(long totalAllocations, long undesiredAllocationsExcludingShuttingDownNodes) {
+    public record RoleAllocationStats(
+        long totalAllocations,
+        long undesiredAllocationsExcludingShuttingDownNodes,
+        long shardsWithExhaustedRetries,
+        long oldestUnassignedWithExhaustedRetriesTimeMillis
+    ) {
         public static final RoleAllocationStats EMPTY = new RoleAllocationStats(0L, 0L);
+
+        public RoleAllocationStats(long totalAllocations, long undesiredAllocationsExcludingShuttingDownNodes) {
+            this(totalAllocations, undesiredAllocationsExcludingShuttingDownNodes, 0L, 0L);
+        }
 
         /**
          * Return the ratio of undesired allocations to the total number of allocations.
@@ -99,6 +115,16 @@ public class DesiredBalanceMetrics {
     // Reconciliation metrics.
     /** See {@link #unassignedShards} */
     public static final String UNASSIGNED_SHARDS_METRIC_NAME = "es.allocator.desired_balance.shards.unassigned.current";
+    /** See {@link RoleAllocationStats#shardsWithExhaustedRetries()} */
+    public static final String SHARDS_WITH_EXHAUSTED_RETRIES_METRIC_NAME =
+        "es.allocator.desired_balance.shards.unassigned.retries_exhausted.current";
+    /**
+     * Time since {@link RoleAllocationStats#oldestUnassignedWithExhaustedRetriesTimeMillis()}. Only reported for roles with a non-zero
+     * {@link RoleAllocationStats#shardsWithExhaustedRetries()}.
+     */
+    public static final String SHARDS_WITH_EXHAUSTED_RETRIES_MAX_AGE_METRIC_NAME =
+        "es.allocator.desired_balance.shards.unassigned.retries_exhausted.max_age.current";
+    public static final String SHARD_ROLE_ATTRIBUTE = "es_shard_role";
     /** See {@link #totalAllocations} */
     public static final String TOTAL_SHARDS_METRIC_NAME = "es.allocator.desired_balance.shards.current";
     /** See {@link #undesiredAllocations} */
@@ -197,6 +223,7 @@ public class DesiredBalanceMetrics {
     public static final DesiredBalanceMetrics NOOP = new DesiredBalanceMetrics(MeterRegistry.NOOP);
 
     private final MeterRegistry meterRegistry;
+    private final LongSupplier absoluteTimeMillisSupplier;
     private volatile boolean nodeIsMaster = false;
 
     /**
@@ -232,7 +259,15 @@ public class DesiredBalanceMetrics {
     }
 
     public DesiredBalanceMetrics(MeterRegistry meterRegistry) {
+        // Absolute (wall-clock) time, because the age is measured from UnassignedInfo#unassignedTimeMillis, which is taken
+        // from System.currentTimeMillis() when the shard fails. Metrics are collected infrequently, so we read the clock
+        // directly rather than use the ThreadPool's cached absolute time, whose coarser resolution would add to any skew.
+        this(meterRegistry, System::currentTimeMillis);
+    }
+
+    DesiredBalanceMetrics(MeterRegistry meterRegistry, LongSupplier absoluteTimeMillisSupplier) {
         this.meterRegistry = meterRegistry;
+        this.absoluteTimeMillisSupplier = absoluteTimeMillisSupplier;
         this.writeLoadDeciderMaxQueueLatencyGauge = meterRegistry.registerLongGauge(
             WRITE_LOAD_DECIDER_MAX_LATENCY_VALUE,
             "max latency for write load decider",
@@ -261,6 +296,18 @@ public class DesiredBalanceMetrics {
             "Current number of unassigned shards",
             "{shard}",
             this::recordUnassignedShardsMetrics
+        );
+        meterRegistry.registerLongAsyncGauge(
+            SHARDS_WITH_EXHAUSTED_RETRIES_METRIC_NAME,
+            "Current number of unassigned shards that have failed allocation index.allocation.max_retries times and are no longer retried",
+            "{shard}",
+            this::recordShardsWithExhaustedRetriesMetrics
+        );
+        meterRegistry.registerLongAsyncGauge(
+            SHARDS_WITH_EXHAUSTED_RETRIES_MAX_AGE_METRIC_NAME,
+            "Time since the longest-waiting unassigned shard that is no longer retried last failed allocation",
+            "ms",
+            this::recordShardsWithExhaustedRetriesMaxAgeMetrics
         );
         meterRegistry.registerLongAsyncGauge(
             TOTAL_SHARDS_METRIC_NAME,
@@ -426,6 +473,32 @@ public class DesiredBalanceMetrics {
 
     private void recordUnassignedShardsMetrics(LongAsyncMeasurement measurement) {
         recordIfPublishing(AllocationStats::unassignedShards, measurement);
+    }
+
+    private void recordShardsWithExhaustedRetriesMetrics(LongAsyncMeasurement measurement) {
+        final var currentStats = lastReconciliationAllocationStats;
+        if (nodeIsMaster == false || currentStats == EMPTY_ALLOCATION_STATS) {
+            return;
+        }
+        for (var entry : currentStats.allocationStatsByRole().entrySet()) {
+            measurement.record(entry.getValue().shardsWithExhaustedRetries(), Map.of(SHARD_ROLE_ATTRIBUTE, entry.getKey().name()));
+        }
+    }
+
+    private void recordShardsWithExhaustedRetriesMaxAgeMetrics(LongAsyncMeasurement measurement) {
+        final var currentStats = lastReconciliationAllocationStats;
+        if (nodeIsMaster == false || currentStats == EMPTY_ALLOCATION_STATS) {
+            return;
+        }
+        final long nowMillis = absoluteTimeMillisSupplier.getAsLong();
+        for (var entry : currentStats.allocationStatsByRole().entrySet()) {
+            final var roleStats = entry.getValue();
+            if (roleStats.shardsWithExhaustedRetries() > 0) {
+                // The shard may have failed on a previous master whose clock was ahead of ours
+                final long ageMillis = Math.max(0L, nowMillis - roleStats.oldestUnassignedWithExhaustedRetriesTimeMillis());
+                measurement.record(ageMillis, Map.of(SHARD_ROLE_ATTRIBUTE, entry.getKey().name()));
+            }
+        }
     }
 
     private void recordDesiredBalanceNodeWeightMetrics(DoubleAsyncMeasurement measurement) {

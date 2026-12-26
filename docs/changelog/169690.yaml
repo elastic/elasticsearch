@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 156465
+pr: 169690
+summary: Fix rare delay in stopping a cancelled query
+type: bug

@@ -1,3 +1,4 @@
 ALL-UNNAMED:
-  - set_https_connection_properties # required by google-http-client
+  - set_https_connection_properties # temporary required by google-http-client, remove with JavaNet transport
   - outbound_network
+  - manage_threads # apache http client creates a thread that closes stale connections

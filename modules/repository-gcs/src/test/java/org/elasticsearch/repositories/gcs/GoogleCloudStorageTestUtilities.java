@@ -12,8 +12,11 @@ package org.elasticsearch.repositories.gcs;
 import com.google.api.services.storage.StorageScopes;
 import com.google.auth.oauth2.ServiceAccountCredentials;
 
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.Tuple;
+import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -21,6 +24,9 @@ import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.UUID;
+
+import static org.elasticsearch.xcontent.XContentFactory.jsonBuilder;
 
 public class GoogleCloudStorageTestUtilities {
 
@@ -48,5 +54,24 @@ public class GoogleCloudStorageTestUtilities {
               "token_uri": "%s"
             }""", clientName, clientName, encodedPrivateKey, clientName, clientName, tokenServerUri);
         return Tuple.tuple(credentialBuilder.build(), serviceAccount.getBytes(StandardCharsets.UTF_8));
+    }
+
+    public static byte[] serviceAccountFileContent(String projectId, @Nullable String tokenUri) throws Exception {
+        final KeyPairGenerator keyPairGenerator = KeyPairGenerator.getInstance("RSA");
+        keyPairGenerator.initialize(2048);
+        final KeyPair keyPair = keyPairGenerator.generateKeyPair();
+        final String encodedKey = Base64.getEncoder().encodeToString(keyPair.getPrivate().getEncoded());
+        final XContentBuilder serviceAccountBuilder = jsonBuilder().startObject()
+            .field("type", "service_account")
+            .field("project_id", projectId)
+            .field("private_key_id", UUID.randomUUID().toString())
+            .field("private_key", "-----BEGIN PRIVATE KEY-----\n" + encodedKey + "\n-----END PRIVATE KEY-----\n")
+            .field("client_email", "integration_test@appspot.gserviceaccount.com")
+            .field("client_id", "client_id");
+        if (tokenUri != null) {
+            serviceAccountBuilder.field("token_uri", tokenUri);
+        }
+        serviceAccountBuilder.endObject();
+        return BytesReference.toBytes(BytesReference.bytes(serviceAccountBuilder));
     }
 }

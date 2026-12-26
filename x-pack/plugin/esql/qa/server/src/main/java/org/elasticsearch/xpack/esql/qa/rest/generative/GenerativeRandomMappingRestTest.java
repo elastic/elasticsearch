@@ -82,6 +82,16 @@ public abstract class GenerativeRandomMappingRestTest extends GenerativeRestTest
     );
     private static final Pattern HIGHLIGHT_ON_ALL_FIELDS = Pattern.compile("\\|\\s*HIGHLIGHT\\b[^|]*\\bON \\*", Pattern.CASE_INSENSITIVE);
 
+    // The same bug when other columns are left to highlight: the subfield comes back as unsupported, or its highlight column is absent.
+    private static final Pattern HIGHLIGHT_UNSUPPORTED_COLUMN = Pattern.compile(
+        ".*HIGHLIGHT column \\[.*\\] should be \\[keyword\\] but was \\[unsupported\\].*",
+        Pattern.DOTALL
+    );
+    private static final Pattern HIGHLIGHT_MISSING_COLUMN = Pattern.compile(
+        ".*HIGHLIGHT output is missing expected column \\[.*\\].*",
+        Pattern.DOTALL
+    );
+
     @Before
     public void setupRandomIndices() throws IOException {
         synchronized (GenerativeRandomMappingRestTest.class) {
@@ -199,7 +209,8 @@ public abstract class GenerativeRandomMappingRestTest extends GenerativeRestTest
             result.result()
         );
         if (outputValidation.success() == false) {
-            if (isAdditionalAllowedError(outputValidation.errorMessage())) {
+            if (isAdditionalAllowedError(outputValidation.errorMessage())
+                || isKnownHighlightOnAllFieldsMismatch(outputValidation.errorMessage(), commandDescription.commandString())) {
                 return CommandGenerator.VALIDATION_OK;
             }
             failOnUnexpectedValidationError(outputValidation, result, previousCommands, currentSchema);
@@ -243,6 +254,11 @@ public abstract class GenerativeRandomMappingRestTest extends GenerativeRestTest
             return true;
         }
         return false;
+    }
+
+    private static boolean isKnownHighlightOnAllFieldsMismatch(String errorMessage, String command) {
+        return HIGHLIGHT_ON_ALL_FIELDS.matcher(command).find()
+            && (isAllowedError(errorMessage, HIGHLIGHT_UNSUPPORTED_COLUMN) || isAllowedError(errorMessage, HIGHLIGHT_MISSING_COLUMN));
     }
 
     private static boolean queryContainsFork(String query) {

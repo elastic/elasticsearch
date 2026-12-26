@@ -72,6 +72,29 @@ count:long | bucket:double_range | total:long
 1          | 6.0..7.0            | 15471
 ;
 
+// The only aggregate over the histogram is shadowed by the grouping, which still needs the histogram merged per series
+bucket shadows the only aggregate over the histogram in TS
+required_capability: fn_bucket_histogram_types
+required_capability: ts_command_v0
+required_capability: fix_ts_stats_duplicate_grouping_names
+
+TS exp_histo_sample
+| WHERE NOT STARTS_WITH(instance, "dummy")
+| STATS bucket = COUNT(responseTime, bucket) BY bucket = BUCKET(responseTime, 1)
+| SORT RANGE_MIN(bucket)
+;
+
+warning:Line 3:9: Field 'bucket' shadowed by field at line 3:49
+
+bucket:double_range
+0.0..1.0
+1.0..2.0
+2.0..3.0
+3.0..4.0
+5.0..6.0
+6.0..7.0
+;
+
 count last_over_time with bucket in TS
 required_capability: fn_bucket_histogram_types
 required_capability: ts_command_v0

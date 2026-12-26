@@ -1,0 +1,241 @@
+// Note:
+// The "test_decision" endpoint answers deterministically from the hash of the input and the question name.
+
+predicate choice and score on a single input
+required_capability: decision_command
+
+ROW ticket = "I was charged twice for my order"
+| DECISION
+    complaint = PREDICATE("Is the customer complaining?"),
+    team = CHOICE("Which team should handle this?", {"billing": "Charges and invoices", "shipping": null, "other": null}),
+    anger = SCORE("How angry is the customer?", ["calm", "annoyed", "furious"])
+  ON ticket
+  WITH { "inference_id" : "test_decision" }
+| EVAL anger = ROUND(anger, 2)
+;
+
+ticket:keyword                   | complaint:double | team:keyword | anger:double
+I was charged twice for my order | 0.09             | other        | 0.45
+;
+
+
+confidence columns
+required_capability: decision_command
+
+ROW ticket = "Thanks, all good"
+| DECISION
+    complaint = PREDICATE("Is the customer complaining?"),
+    team = CHOICE("Which team should handle this?", ["billing", "shipping", "other"])
+  ON ticket
+  WITH { "inference_id" : "test_decision", "confidence" : true }
+;
+
+ticket:keyword   | complaint:double | team:keyword | team_confidence:double
+Thanks, all good | 0.66             | shipping     | 0.7
+;
+
+
+several input fields are sent as a JSON object
+required_capability: decision_command
+
+ROW subject = "Refund", body = "Charged twice"
+| DECISION complaint = PREDICATE("Is the customer complaining?"), team = CHOICE("Which team?", ["billing", "shipping", "other"])
+  ON subject, body
+  WITH { "inference_id" : "test_decision" }
+;
+
+subject:keyword | body:keyword  | complaint:double | team:keyword
+Refund          | Charged twice | 0.17             | billing
+;
+
+
+null input gets null answers
+required_capability: decision_command
+
+ROW ticket = null::keyword
+| DECISION complaint = PREDICATE("Is the customer complaining?") ON ticket WITH { "inference_id" : "test_decision" }
+;
+
+ticket:keyword | complaint:double
+null           | null
+;
+
+
+decisions over an index and a filter on the answers
+required_capability: decision_command
+
+FROM employees
+| WHERE emp_no <= 10003
+| KEEP emp_no, first_name
+| DECISION senior = PREDICATE("Is this a senior engineer?"), team = CHOICE("Which team?", ["search", "platform"])
+  ON first_name
+  WITH { "inference_id" : "test_decision" }
+| WHERE senior > 0.9
+| SORT emp_no
+;
+
+emp_no:integer | first_name:keyword | senior:double | team:keyword
+10001          | Georgi             | 0.97          | search
+10002          | Bezalel            | 0.91          | search
+;
+
+
+decision predicate over an index for docs
+required_capability: decision_command
+
+// tag::decisionSingleQuestionForDocs[]
+FROM books
+| WHERE book_no IN ("7480", "8605")
+| DECISION fantasy = PREDICATE("Is this a fantasy book?") ON title WITH { "inference_id" : "test_decision" }
+| SORT book_no
+| KEEP book_no, title, fantasy
+// end::decisionSingleQuestionForDocs[]
+;
+
+book_no:keyword | title:text | fantasy:double
+7480            | The Hobbit | 0.35
+8605            | Dead Souls | 0.94
+;
+
+
+decision several questions for docs
+required_capability: decision_command
+
+// tag::decisionSeveralQuestionsForDocs[]
+FROM books
+| WHERE book_no IN ("7480", "8605")
+| DECISION
+    fantasy = PREDICATE("Is this a fantasy book?"),
+    audience = CHOICE("Who is the book for?", ["children", "adults"]),
+    pace = SCORE("How fast-paced is the book?", ["slow", "moderate", "fast"])
+  ON title
+  WITH { "inference_id" : "test_decision" }
+| SORT book_no
+| KEEP book_no, title, fantasy, audience, pace
+// end::decisionSeveralQuestionsForDocs[]
+;
+
+book_no:keyword | title:text | fantasy:double | audience:keyword | pace:double
+7480            | The Hobbit | 0.35           | adults           | 1.5499999999999998
+8605            | Dead Souls | 0.94           | children         | 1.0
+;
+
+
+decision several inputs for docs
+required_capability: decision_command
+
+// tag::decisionSeveralInputsForDocs[]
+FROM books
+| WHERE book_no IN ("7480", "8605")
+| DECISION
+    classic = PREDICATE("Is this a classic of world literature?")
+  ON title, published = TO_STRING(year)
+  WITH { "inference_id" : "test_decision" }
+| SORT book_no
+| KEEP book_no, title, classic
+// end::decisionSeveralInputsForDocs[]
+;
+
+book_no:keyword | title:text | classic:double
+7480            | The Hobbit | 0.66
+8605            | Dead Souls | 0.83
+;
+
+
+decision confidence for docs
+required_capability: decision_command
+
+// tag::decisionConfidenceForDocs[]
+FROM books
+| WHERE book_no IN ("7480", "8605")
+| DECISION audience = CHOICE("Who is the book for?", ["children", "adults"])
+  ON title
+  WITH { "inference_id" : "test_decision", "confidence" : true }
+| SORT book_no
+| KEEP book_no, title, audience, audience_confidence
+// end::decisionConfidenceForDocs[]
+;
+
+book_no:keyword | title:text | audience:keyword | audience_confidence:double
+7480            | The Hobbit | adults           | 0.7
+8605            | Dead Souls | children         | 0.7
+;
+
+
+decision then stats for docs
+required_capability: decision_command
+
+// tag::decisionThenStatsForDocs[]
+FROM books
+| WHERE year > 2010
+| SORT ratings DESC
+| LIMIT 20
+| DECISION audience = CHOICE("Who is the book for?", ["children", "adults"])
+  ON title
+  WITH { "inference_id" : "test_decision" }
+| STATS books = COUNT(*) BY audience
+| SORT audience
+// end::decisionThenStatsForDocs[]
+;
+
+books:long | audience:keyword
+10         | adults
+10         | children
+;
+
+
+a column called decision needs no quotes
+required_capability: decision_command
+
+ROW decision = "approved"
+| DECISION decision = PREDICATE("Is this positive?") ON decision WITH { "inference_id" : "test_decision" }
+| EVAL decision = ROUND(decision, 2)
+;
+
+decision:double
+0.08
+;
+
+
+decision after decision
+required_capability: decision_command
+
+ROW ticket = "Charged twice"
+| DECISION complaint = PREDICATE("Is the customer complaining?") ON ticket WITH { "inference_id" : "test_decision" }
+| DECISION team = CHOICE("Which team?", ["billing", "shipping"]) ON ticket, complaint WITH { "inference_id" : "test_decision" }
+| KEEP ticket, complaint, team
+;
+
+ticket:keyword | complaint:double | team:keyword
+Charged twice  | 0.81             | shipping
+;
+
+
+non string input is converted
+required_capability: decision_command
+
+ROW year = 2024
+| DECISION recent = PREDICATE("Is this recent?") ON year WITH { "inference_id" : "test_decision" }
+;
+
+year:integer | recent:double
+2024         | 0.96
+;
+
+
+limit after a filter on the answers is not pushed below decision
+required_capability: decision_command
+
+FROM employees
+| WHERE emp_no <= 10005
+| KEEP emp_no, first_name
+| SORT emp_no
+| DECISION senior = PREDICATE("Is this a senior engineer?") ON first_name WITH { "inference_id" : "test_decision" }
+| WHERE senior < 0.9
+| LIMIT 1
+| KEEP emp_no, senior
+;
+
+emp_no:integer | senior:double
+10003          | 0.88
+;

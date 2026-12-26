@@ -24,6 +24,7 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.CountDown;
+import org.elasticsearch.common.util.concurrent.ThrottledIterator;
 import org.elasticsearch.common.xcontent.ParsedContentReservation;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Predicates;
@@ -59,12 +60,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.search.SearchService.DEFAULT_ALLOW_PARTIAL_SEARCH_RESULTS;
@@ -73,6 +76,9 @@ import static org.elasticsearch.search.SearchService.DEFAULT_ALLOW_PARTIAL_SEARC
  * Context object used to rewrite {@link QueryBuilder} instances into simplified version.
  */
 public class QueryRewriteContext {
+
+    /** At most this many actions that fetch a document run at a time, see {@link #executeAsyncActions}. */
+    static final int MAX_CONCURRENT_FETCHES = 4;
 
     protected final MapperService mapperService;
     protected final MappingLookup mappingLookup;
@@ -93,6 +99,8 @@ public class QueryRewriteContext {
     // Added to from the responses of searches that run during the rewrite, which complete on arbitrary threads.
     private final List<SearchPhaseFailure> phaseFailures = new CopyOnWriteArrayList<>();
     protected final Map<QueryRewriteAsyncAction<?, ?>, List<Consumer<?>>> uniqueAsyncActions = new HashMap<>();
+    // Read and created from rewrites and from async actions, which complete on arbitrary threads.
+    private final Map<Class<?>, Object> sharedState = new ConcurrentHashMap<>();
     protected boolean allowUnmappedFields;
     protected boolean mapUnmappedFieldAsString;
     protected Predicate<String> allowedFields;
@@ -111,6 +119,8 @@ public class QueryRewriteContext {
     @Nullable
     private TaskId parentTaskId;
     private Runnable cancellationCheck = () -> {};
+    @Nullable
+    private LookupReservation lookupReservation;
 
     public QueryRewriteContext(
         final XContentParserConfiguration parserConfiguration,
@@ -562,6 +572,31 @@ public class QueryRewriteContext {
     }
 
     /**
+     * Sets the reservation that charges the values that the lookups of this rewrite keep in the rewritten query.
+     */
+    public void setLookupReservation(LookupReservation lookupReservation) {
+        this.lookupReservation = Objects.requireNonNull(lookupReservation);
+    }
+
+    /**
+     * The reservation that charges the values that the lookups of this rewrite keep in the rewritten query, or {@code null} if this
+     * context does not charge them.
+     */
+    @Nullable
+    public LookupReservation lookupReservation() {
+        return lookupReservation;
+    }
+
+    /**
+     * Returns {@code listener} wrapped to keep the values that the lookups of this rewrite resolve charged until it completes, for a
+     * caller that keeps using the rewritten query after the rewrite, such as to send it to the shards. Has to be called before the
+     * rewrite starts, since the rewrite releases the charge once it completes unless something else holds it.
+     */
+    public <T> ActionListener<T> holdLookupsUntilCompleted(ActionListener<T> listener) {
+        return lookupReservation == null ? listener : ActionListener.releaseBefore(lookupReservation.hold(), listener);
+    }
+
+    /**
      * Records failures of search phases that ran as part of this rewrite, for example a reranker that failed in a search run by a
      * compound retriever. They did not fail the search, and are added to the final search response by the coordinating node.
      */
@@ -592,6 +627,13 @@ public class QueryRewriteContext {
     /**
      * Executes all registered async actions and notifies the listener once it's done. The value that is passed to the listener is always
      * <code>null</code>. The list of registered actions is cleared once this method returns.
+     *
+     * <p>The actions run all at once, except those that {@linkplain QueryRewriteAsyncAction#fetchesDocument() fetch a document}, of
+     * which at most {@value #MAX_CONCURRENT_FETCHES} run at a time. A fetched document is on the heap from when it is read from its
+     * shard until the action has taken what it needs from it, and nothing bounds how many documents wait at that point: on a node that
+     * holds the shards, the get thread pool reads the documents of every fetch it has queued before it hands the first of them back.
+     * Running a few fetches at a time bounds how many documents are on the heap, however many a request fetches, and lets the fetches
+     * of a request overlap.
      */
     public void executeAsyncActions(ActionListener<Void> listener) {
         if (hasAsyncActions() == false) {
@@ -626,9 +668,25 @@ public class QueryRewriteContext {
 
             var copyUniqueAsyncActions = new HashMap<>(uniqueAsyncActions);
             uniqueAsyncActions.clear();
+            final List<QueryRewriteAsyncAction<?, ?>> documentFetches = new ArrayList<>();
             for (var entry : copyUniqueAsyncActions.keySet()) {
-                entry.execute(actionClient, internalListener, copyUniqueAsyncActions.get(entry));
+                if (entry.fetchesDocument()) {
+                    documentFetches.add(entry);
+                } else {
+                    entry.execute(actionClient, internalListener, copyUniqueAsyncActions.get(entry));
+                }
             }
+            ThrottledIterator.run(documentFetches.iterator(), (releasable, fetch) -> {
+                if (countDown.isCountedDown()) {
+                    // an action has already failed the round, so nothing would use the document
+                    releasable.close();
+                } else {
+                    ActionListener.run(ActionListener.releaseAfter(internalListener, releasable), l -> {
+                        cancellationCheck.run();
+                        fetch.execute(actionClient, l, copyUniqueAsyncActions.get(fetch));
+                    });
+                }
+            }, MAX_CONCURRENT_FETCHES, () -> {});
         }
     }
 
@@ -920,5 +978,17 @@ public class QueryRewriteContext {
         Consumer<T> consumer
     ) {
         uniqueAsyncActions.computeIfAbsent(action, k -> new ArrayList<>()).add(consumer);
+    }
+
+    /**
+     * Returns the state of the given type that every rewrite round using this context shares, creating it with {@code factory} the
+     * first time it is asked for.
+     * <p>
+     * Async actions are registered and run one rewrite round at a time, and parts of a request, such as a retriever and the
+     * aggregations, are rewritten in different rounds. A rewriteable that must limit what all its instances in a request do together,
+     * such as the memory the results of their async actions retain, keeps that limit here, where every round sees it.
+     */
+    public <T> T getOrCreateSharedState(Class<T> type, Supplier<T> factory) {
+        return type.cast(sharedState.computeIfAbsent(type, k -> factory.get()));
     }
 }

@@ -11,7 +11,6 @@ import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
-import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.test.IntOrLongMatcher;
 import org.elasticsearch.test.MapMatcher;
 import org.elasticsearch.xpack.core.async.GetAsyncResultRequest;
@@ -125,7 +124,7 @@ public class EsqlListQueriesActionIT extends AbstractPausableIntegTestCase {
     private static class DrainingSubscriber implements EsqlStreamListener {
 
         private volatile EsqlStreamSubscription subscription;
-        private final AtomicReference<Throwable> failure = new AtomicReference<>();
+        private final AtomicReference<Exception> failure = new AtomicReference<>();
 
         @Override
         public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {
@@ -143,19 +142,17 @@ public class EsqlListQueriesActionIT extends AbstractPausableIntegTestCase {
         }
 
         @Override
-        public void onError(StreamFooter footer, Throwable throwable) {
-            failure.set(throwable);
+        public void onError(StreamFooter footer, Exception e) {
+            failure.set(e);
         }
 
         @Override
         public void onComplete(StreamFooter footer) {}
 
         void rethrowIfFailed() throws Exception {
-            Throwable t = failure.get();
-            if (t instanceof Exception e) {
+            Exception e = failure.get();
+            if (e != null) {
                 throw e;
-            } else if (t != null) {
-                throw new AssertionError("subscriber received unexpected error", t);
             }
         }
     }

@@ -2380,6 +2380,26 @@ content:text
 the quick brown fox
 ;
 
+// Options that only state what a runtime match already does must match the same rows as no options: OR is the
+// default operator, boost 1 changes no score, zero_terms_query none matches nothing for an empty query, and the
+// standard analyzer is the one a text expression gets when none is declared.
+matchOnRuntimeTextWithRedundantOptions
+
+required_capability: match_function
+required_capability: fn_match_runtime_options
+
+ROW content = to_text(["the quick brown fox", "the lazy dog", "a FOX", "the quick cat"])
+| MV_EXPAND content
+| WHERE match(content, "quick fox", {"operator": "OR", "boost": 1.0, "zero_terms_query": "none", "analyzer": "standard"})
+| SORT content
+;
+
+content:text
+a FOX
+the quick brown fox
+the quick cat
+;
+
 matchOnRuntimeTextWithMinimumShouldMatch
 
 required_capability: match_function
@@ -2934,6 +2954,23 @@ max_score:double | min_score:double
 3.0              | 3.0
 ;
 
+// The same scores as matchOnRuntimeTextMultipleTermsWithScore: an option that only states the default operator does not change them
+matchOnRuntimeTextWithRedundantOptionsAndScore
+required_capability: match_function
+required_capability: metadata_score
+required_capability: fn_match_runtime_score
+required_capability: fn_match_runtime_options
+
+FROM books METADATA _score
+| EVAL content = to_text(concat(title, " ", description))
+| WHERE match(content, "Tolkien Rings", {"operator": "OR"})
+| STATS max_score = max(_score), min_score = min(_score)
+;
+
+max_score:double | min_score:double
+2.0              | 1.0
+;
+
 matchOnRuntimeKeywordWithScore
 required_capability: match_function
 required_capability: metadata_score
@@ -3114,6 +3151,113 @@ book_no:keyword | _score:double
 5335            | 2.0
 7140            | 2.0
 7350            | 2.0
+;
+
+matchOnRuntimeLookupJoinColumnWithScore
+required_capability: match_function
+required_capability: metadata_score
+required_capability: fn_match_runtime_score
+required_capability: join_lookup_v12
+
+// the match on a column of the lookup index runs above the join and scores its point there
+FROM employees METADATA _score
+| WHERE emp_no <= 10010
+| EVAL language_code = languages
+| LOOKUP JOIN languages_lookup ON language_code
+| WHERE MATCH(TO_TEXT(language_name), "French")
+| KEEP emp_no, language_name, _score
+| SORT emp_no
+;
+
+emp_no:integer | language_name:keyword | _score:double
+10001          | French                | 1.0
+10008          | French                | 1.0
+;
+
+matchOnRuntimeLookupJoinColumnAndScoreFilterInOneWhere
+required_capability: match_function
+required_capability: metadata_score
+required_capability: fn_match_runtime_score
+required_capability: join_lookup_v12
+required_capability: fix_score_predicate_pushed_below_join
+
+// the _score filter stays above the join with the match, so it sees the match's score, not the 0.0 baseline
+FROM employees METADATA _score
+| WHERE emp_no <= 10010
+| EVAL language_code = languages
+| LOOKUP JOIN languages_lookup ON language_code
+| WHERE MATCH(TO_TEXT(language_name), "French") AND _score > 0
+| KEEP emp_no, language_name, _score
+| SORT emp_no
+;
+
+emp_no:integer | language_name:keyword | _score:double
+10001          | French                | 1.0
+10008          | French                | 1.0
+;
+
+matchOnRuntimeLookupJoinColumnThenScoreFilterInLaterWhere
+required_capability: match_function
+required_capability: metadata_score
+required_capability: fn_match_runtime_score
+required_capability: join_lookup_v12
+required_capability: fix_score_predicate_pushed_below_join
+
+// the two filters combine above the join, so the _score filter stays above it with the match, as in one WHERE
+FROM employees METADATA _score
+| WHERE emp_no <= 10010
+| EVAL language_code = languages
+| LOOKUP JOIN languages_lookup ON language_code
+| WHERE MATCH(TO_TEXT(language_name), "French")
+| WHERE _score > 0
+| KEEP emp_no, language_name, _score
+| SORT emp_no
+;
+
+emp_no:integer | language_name:keyword | _score:double
+10001          | French                | 1.0
+10008          | French                | 1.0
+;
+
+matchOnRuntimeTextAfterInlineStatsByScoreAndScoreFilterInOneWhere
+required_capability: match_function
+required_capability: metadata_score
+required_capability: fn_match_runtime_score
+required_capability: inline_stats
+required_capability: full_text_functions_after_inline_stats
+required_capability: fix_score_predicate_pushed_below_join
+
+// the _score filter is on a grouping, which could go below the join, but it stays above with the match to see the match's score
+FROM employees METADATA _score
+| WHERE emp_no <= 10010
+| INLINE STATS c = COUNT(*) BY _score, gender
+| WHERE MATCH(TO_TEXT(first_name), "Georgi") AND _score > 0 AND gender == "M"
+| KEEP emp_no, first_name, gender, c, _score
+;
+
+emp_no:integer | first_name:keyword | gender:keyword | c:long | _score:double
+10001          | Georgi             | M              | 5      | 1.0
+;
+
+matchOnRuntimeTextAfterInlineStatsByScoreThenScoreFilterInLaterWhere
+required_capability: match_function
+required_capability: metadata_score
+required_capability: fn_match_runtime_score
+required_capability: inline_stats
+required_capability: full_text_functions_after_inline_stats
+required_capability: fix_score_predicate_pushed_below_join
+
+// the two filters combine above the join, so the _score filter stays above it with the match, as in one WHERE
+FROM employees METADATA _score
+| WHERE emp_no <= 10010
+| INLINE STATS c = COUNT(*) BY _score, gender
+| WHERE MATCH(TO_TEXT(first_name), "Georgi")
+| WHERE _score > 0 AND gender == "M"
+| KEEP emp_no, first_name, gender, c, _score
+;
+
+emp_no:integer | first_name:keyword | gender:keyword | c:long | _score:double
+10001          | Georgi             | M              | 5      | 1.0
 ;
 
 matchTwiceOnRuntimeTextWithScoreFilterBetween

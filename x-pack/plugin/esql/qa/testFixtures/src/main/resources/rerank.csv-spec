@@ -420,3 +420,45 @@ b:double | r:double | _score:double
 8.95     | 0.03     | 0.03
 4.19     | 0.02     | 0.02
 ;
+
+reranker score after mv_expand of a copy of the search score is not merged with another copy
+required_capability: rerank
+required_capability: match_operator_colon
+required_capability: routing_function_update
+required_capability: fix_stats_after_mv_expand_potential_cycle
+
+FROM books METADATA _score
+| WHERE title:"war and peace" AND author:"Tolstoy"
+| EVAL bm25 = _score, s = _score
+| RERANK "war and peace" ON title WITH { "inference_id" : "test_reranker" }
+| MV_EXPAND s
+| INLINE STATS c = COUNT(*)
+| STATS b = MAX(bm25), r = MAX(_score), mc = MAX(c)
+| EVAL b = ROUND(b, 2), r = ROUND(r, 2)
+;
+
+mc:long | b:double | r:double
+4       | 11.74    | 0.08
+;
+
+reranker score after mv_expand of a copy of the search score is not merged through an equal expression
+required_capability: rerank
+required_capability: match_operator_colon
+required_capability: routing_function_update
+required_capability: fix_stats_after_mv_expand_potential_cycle
+
+FROM books METADATA _score
+| WHERE title:"war and peace" AND author:"Tolstoy"
+| EVAL u = _score + 100
+| EVAL s = _score
+| RERANK "war and peace" ON title WITH { "inference_id" : "test_reranker" }
+| MV_EXPAND s
+| INLINE STATS c = COUNT(*)
+| EVAL v = _score + 100
+| STATS b = MAX(u), r = MAX(v), mc = MAX(c)
+| EVAL b = ROUND(b, 2), r = ROUND(r, 2)
+;
+
+mc:long | b:double | r:double
+4       | 111.74   | 100.08
+;

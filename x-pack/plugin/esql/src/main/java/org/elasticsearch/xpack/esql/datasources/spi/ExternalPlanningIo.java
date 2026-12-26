@@ -32,6 +32,9 @@ public final class ExternalPlanningIo {
     private final AtomicLong refillFilesScanned = new AtomicLong();
     private final AtomicLong refillSplitsScanned = new AtomicLong();
     private final AtomicLong refillBytesPlanned = new AtomicLong();
+    private final AtomicLong refillPages = new AtomicLong();
+    private final AtomicLong refillEmptyWaits = new AtomicLong();
+    private final DiskCacheStatsCounters diskCacheStats = DiskCacheStatsCounters.root();
 
     /**
      * Post-prune, pre-coalesce external scan totals accumulated across appended refill pages.
@@ -41,6 +44,12 @@ public final class ExternalPlanningIo {
      * three counters if a late refill races with the fold.
      */
     public record RefillScanStats(int filesScanned, int splitsScanned, long bytesPlanned) {}
+
+    /**
+     * Continuation refill page and empty-queue wait counts accumulated on coordinator
+     * {@code ExternalSliceQueue} instances beyond Page 1.
+     */
+    public record RefillPagingStats(int refillPages, int emptyWaits) {}
 
     public static ExternalPlanningIo current() {
         return CURRENT.get();
@@ -95,6 +104,16 @@ public final class ExternalPlanningIo {
         requestCount.add(metrics.requestCount());
     }
 
+    /** Adds raw byte and request totals from a finished sub-tally. */
+    public void add(long bytes, long requests) {
+        if (bytes > 0L) {
+            saturatingAdd(bytesRead, bytes);
+        }
+        if (requests > 0L) {
+            requestCount.add(requests);
+        }
+    }
+
     /** Received stream bytes while this holder is current. */
     public static void addStreamBytes(long bytes) {
         ExternalPlanningIo io = CURRENT.get();
@@ -139,6 +158,31 @@ public final class ExternalPlanningIo {
     }
 
     /**
+     * Internal — called only by {@code ExternalSliceQueue} when appending a continuation refill
+     * page beyond Page 1.
+     */
+    public void incRefillPages() {
+        refillPages.incrementAndGet();
+    }
+
+    /**
+     * Internal — called only by {@code ExternalSliceQueue} when a split claim waits on an empty
+     * continuation queue during refill.
+     */
+    public void incRefillEmptyWaits() {
+        refillEmptyWaits.incrementAndGet();
+    }
+
+    /**
+     * Internal — called only by {@code EsqlQueryProfile} at query completion. Takes the
+     * accumulated refill page and empty-wait totals and zeros the counters so repeat folds are
+     * idempotent. Saturates {@code int} counters at {@link Integer#MAX_VALUE}.
+     */
+    public RefillPagingStats snapshotAndResetRefillPagingStats() {
+        return new RefillPagingStats(saturatingInt(refillPages.getAndSet(0L)), saturatingInt(refillEmptyWaits.getAndSet(0L)));
+    }
+
+    /**
      * Internal — called only by {@code EsqlQueryProfile} at query completion. Takes the
      * accumulated refill scan totals and zeros the counters so repeat folds are idempotent.
      * Saturates {@code int} counters at {@link Integer#MAX_VALUE} and {@code long} byte totals
@@ -164,6 +208,21 @@ public final class ExternalPlanningIo {
             return 0;
         }
         return value >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) value;
+    }
+
+    /**
+     * Returns the per-query disk-cache counter collector for this planning tally.
+     */
+    public DiskCacheStatsCounters diskCacheStats() {
+        return diskCacheStats;
+    }
+
+    /**
+     * Takes the current per-query disk-cache snapshot and zeros the adders so a later fold does
+     * not double-count.
+     */
+    public DiskCacheStats snapshotAndResetDiskCacheStats() {
+        return diskCacheStats.snapshotAndReset();
     }
 
     public long bytesRead() {

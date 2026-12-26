@@ -12,7 +12,9 @@ import org.apache.parquet.format.converter.ParquetMetadataConverter;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.hadoop.metadata.FileMetaData;
+import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 import org.apache.parquet.internal.column.columnindex.ColumnIndex;
 import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.apache.parquet.internal.hadoop.metadata.IndexReference;
@@ -29,13 +31,16 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.datasource.parquet.CoalescedRangeReader.ByteRange;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetBloomProbe.ProbeResult;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetBloomProbe.SpeculativeLayout;
 import org.elasticsearch.xpack.esql.datasources.InlineCompletionDrain;
+import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapFootprint;
 import org.elasticsearch.xpack.esql.datasources.spi.QueryAdmission;
+import org.elasticsearch.xpack.esql.datasources.spi.RowGroupIo;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 
 import java.io.ByteArrayInputStream;
@@ -56,6 +61,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 
 /**
  * Holds pre-fetched metadata for a Parquet file's row groups: column indexes, offset indexes, and
@@ -144,6 +150,455 @@ final class PreloadedRowGroupMetadata implements Releasable {
 
     static PreloadedRowGroupMetadata empty() {
         return new PreloadedRowGroupMetadata(Map.of(), Map.of(), EMPTY_SCHEMA);
+    }
+
+    /**
+     * Maximum aggregate heap footprint allowed for a single deferred {@link OffsetIndex} preload
+     * batch. Larger requests fail open to whole-chunk extraction rather than retaining unbounded
+     * metadata buffers.
+     */
+    static final long MAX_DEFERRED_OFFSET_INDEX_PRELOAD_BYTES = 16L * 1024 * 1024;
+
+    /**
+     * Validates a footer {@link IndexReference} for an {@link OffsetIndex} before constructing a
+     * {@link ByteRange}, rejecting negative offsets, non-positive lengths, overflow, and ranges
+     * extending past {@code fileLength} (when positive).
+     */
+    static boolean isValidOffsetIndexReference(@Nullable IndexReference oiRef, long fileLength) {
+        if (oiRef == null) {
+            return false;
+        }
+        long offset = oiRef.getOffset();
+        int length = oiRef.getLength();
+        if (offset < 0 || length <= 0 || Long.MAX_VALUE - offset < length) {
+            return false;
+        }
+        return fileLength <= 0 || offset + length <= fileLength;
+    }
+
+    /**
+     * Validates a parsed {@link OffsetIndex} against its row group and column chunk bounds:
+     * non-empty page list, starts at row 0, strictly increasing {@code firstRowIndex} values
+     * below {@code rowGroupRowCount}, page 0 aligned with {@code col.getFirstDataPageOffset()},
+     * and positive non-overlapping page offsets/compressed sizes contained within the column
+     * chunk (and file length when positive) with the final page ending at the column chunk end.
+     */
+    static boolean isValidOffsetIndex(@Nullable OffsetIndex oi, ColumnChunkMetaData col, long rowGroupRowCount, long fileLength) {
+        if (oi == null || OptimizedParquetColumnIterator.isValidOffsetIndex(oi, rowGroupRowCount) == false) {
+            return false;
+        }
+        long chunkStart = col.getStartingPos();
+        long chunkSize = col.getTotalSize();
+        long chunkEnd = chunkSize > 0 ? chunkStart + chunkSize : -1L;
+        long firstDataPageOffset = col.getFirstDataPageOffset();
+        if (chunkStart < 0 || chunkSize <= 0 || chunkEnd < chunkStart || firstDataPageOffset <= 0) {
+            return false;
+        }
+        if (fileLength > 0 && chunkEnd > fileLength) {
+            return false;
+        }
+        if (oi.getOffset(0) != firstDataPageOffset) {
+            return false;
+        }
+        long prevEnd = firstDataPageOffset;
+        int pageCount = oi.getPageCount();
+        for (int p = 0; p < pageCount; p++) {
+            long offset = oi.getOffset(p);
+            long size = oi.getCompressedPageSize(p);
+            if (offset < 0 || size <= 0) {
+                return false;
+            }
+            long pageEnd = offset + size;
+            if (pageEnd < offset || offset < prevEnd || pageEnd > chunkEnd) {
+                return false;
+            }
+            prevEnd = pageEnd;
+        }
+        return prevEnd == chunkEnd;
+    }
+
+    /**
+     * Loads {@link OffsetIndex} entries for {@code visitedRowGroups} × {@code flatProjectedColumns}
+     * in one waste-bounded coalesced read for deferred page-filtered extraction. Returns
+     * {@code null} immediately (zero GETs) when no matching column advertises an offset index, when
+     * the merged preload exceeds admission bounds, or when a non-cancellation read failure occurs
+     * so callers fail open to whole-chunk prefetch. Invalid footer references and parsed indexes
+     * failing row-coverage, first-page alignment, or byte-bounds validation are dropped per column.
+     * The raw fetched buffers are released before this method returns; only the validated
+     * {@link OffsetIndex} objects are retained.
+     */
+    @Nullable
+    static PreloadedRowGroupMetadata preloadOffsetIndexes(
+        ParquetMetadata footer,
+        Set<Integer> visitedRowGroups,
+        Set<String> flatProjectedColumns,
+        @Nullable StorageObject storageObject,
+        CircuitBreaker breaker,
+        @Nullable ParquetIoWatermark ioWatermark,
+        @Nullable FooterByteCache footerBytes
+    ) {
+        return preloadOffsetIndexes(
+            footer,
+            visitedRowGroups,
+            flatProjectedColumns,
+            storageObject,
+            breaker,
+            ioWatermark,
+            footerBytes,
+            QueryAdmission.DEFAULT_ACQUIRE_TIMEOUT_MS
+        );
+    }
+
+    /**
+     * Same as {@link #preloadOffsetIndexes(ParquetMetadata, Set, Set, StorageObject, CircuitBreaker,
+     * ParquetIoWatermark, FooterByteCache)} with an explicit watermark admission timeout for tests.
+     *
+     * <p>Callers must not hold {@link ParquetIoWatermark} permits when calling this method:
+     * {@code ParquetColumnExtractor.materialize} runs it before dispatching column prefetches.
+     * When all merged ranges are served from heap-backed {@link FooterByteCache}, the watermark is
+     * skipped completely. Otherwise, contention on {@link ParquetIoWatermark#tryAdmit} waits on
+     * {@link ParquetIoWatermark#admitAsync} (bounded by {@code admitTimeoutMs}, cancelled promptly
+     * on {@link StorageRetryCancellation} or bound {@link RowGroupIo} cancellation, and refused
+     * immediately when {@link InlineCompletionDrain#draining()} is true) instead of dropping back
+     * to much larger whole-chunk reads.
+     */
+    @Nullable
+    static PreloadedRowGroupMetadata preloadOffsetIndexes(
+        ParquetMetadata footer,
+        Set<Integer> visitedRowGroups,
+        Set<String> flatProjectedColumns,
+        @Nullable StorageObject storageObject,
+        CircuitBreaker breaker,
+        @Nullable ParquetIoWatermark ioWatermark,
+        @Nullable FooterByteCache footerBytes,
+        long admitTimeoutMs
+    ) {
+        if (storageObject == null || visitedRowGroups.isEmpty() || flatProjectedColumns.isEmpty()) {
+            return null;
+        }
+        List<BlockMetaData> rowGroups = footer.getBlocks();
+        record CandidateRef(int rowGroupIdx, ColumnChunkMetaData col, IndexReference ref) {}
+        List<CandidateRef> candidates = new ArrayList<>();
+        for (int rgIdx : visitedRowGroups) {
+            if (rgIdx < 0 || rgIdx >= rowGroups.size()) {
+                continue;
+            }
+            for (ColumnChunkMetaData col : rowGroups.get(rgIdx).getColumns()) {
+                String path = col.getPath().toDotString();
+                if (flatProjectedColumns.contains(path) == false) {
+                    continue;
+                }
+                IndexReference oiRef = col.getOffsetIndexReference();
+                if (isValidOffsetIndexReference(oiRef, -1L)) {
+                    candidates.add(new CandidateRef(rgIdx, col, oiRef));
+                } else if (oiRef != null) {
+                    logger.debug(
+                        "Dropping invalid [OFFSET_INDEX] reference for [{}] in row group [{}]: offset={}, length={}",
+                        col.getPath(),
+                        rgIdx,
+                        oiRef.getOffset(),
+                        oiRef.getLength()
+                    );
+                }
+            }
+        }
+        if (candidates.isEmpty()) {
+            return null;
+        }
+        if (StorageRetryCancellation.isCancelled()) {
+            throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+        }
+        long fileLength = -1L;
+        try {
+            fileLength = storageObject.length();
+        } catch (IOException e) {
+            logger.debug("Unable to read length for OffsetIndex bounds check: {}", e.getMessage());
+        }
+        if (StorageRetryCancellation.isCancelled()) {
+            throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+        }
+        List<ByteRange> ranges = new ArrayList<>(candidates.size());
+        List<RangeMeta> rangeMetas = new ArrayList<>(candidates.size());
+        for (CandidateRef candidate : candidates) {
+            if (isValidOffsetIndexReference(candidate.ref(), fileLength)) {
+                addRange(
+                    ranges,
+                    rangeMetas,
+                    candidate.ref().getOffset(),
+                    candidate.ref().getLength(),
+                    candidate.rowGroupIdx(),
+                    candidate.col(),
+                    RangeKind.OFFSET_INDEX
+                );
+            } else {
+                logger.debug(
+                    "Dropping out-of-bounds [OFFSET_INDEX] reference for [{}] in row group [{}]: offset={}, length={}, fileLength={}",
+                    candidate.col().getPath(),
+                    candidate.rowGroupIdx(),
+                    candidate.ref().getOffset(),
+                    candidate.ref().getLength(),
+                    fileLength
+                );
+            }
+        }
+        if (ranges.isEmpty()) {
+            return null;
+        }
+        List<CoalescedRangeReader.MergedRange> merged = CoalescedRangeReader.mergeRanges(
+            ranges,
+            CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP,
+            true
+        );
+        long mergedBytes = 0L;
+        for (CoalescedRangeReader.MergedRange mr : merged) {
+            long bytes = HeapFootprint.byteArrayBytes(mr.length());
+            if (bytes < 0L || Long.MAX_VALUE - mergedBytes < bytes) {
+                return null;
+            }
+            mergedBytes += bytes;
+        }
+        long maxPreloadBytes = ioWatermark != null
+            ? Math.min(MAX_DEFERRED_OFFSET_INDEX_PRELOAD_BYTES, ioWatermark.limit())
+            : MAX_DEFERRED_OFFSET_INDEX_PRELOAD_BYTES;
+        if (mergedBytes > maxPreloadBytes) {
+            logger.debug(
+                "Deferred OffsetIndex preload size [{}] exceeds limit [{}], falling back to whole-chunk extraction",
+                mergedBytes,
+                maxPreloadBytes
+            );
+            return null;
+        }
+        ParquetIoWatermark.AdmitHold hold = null;
+        RowGroupIo lease = null;
+        if (ioWatermark != null && allCoveredByFooterCache(storageObject, merged, footerBytes) == false) {
+            hold = ioWatermark.tryAdmit(mergedBytes);
+            if (hold == null) {
+                lease = new RowGroupIo();
+                storageObject.bindRowGroup(lease);
+                try {
+                    hold = admitOffsetIndexHold(ioWatermark, mergedBytes, lease, admitTimeoutMs);
+                } catch (TaskCancelledException | CancellationException e) {
+                    dropHoldAndClearOwner(ioWatermark, null, lease);
+                    throw e;
+                } catch (ElasticsearchTimeoutException e) {
+                    boolean leaseCancelled = lease.isCancelled();
+                    dropHoldAndClearOwner(ioWatermark, null, lease);
+                    if (leaseCancelled || StorageRetryCancellation.isCancelled()) {
+                        throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+                    }
+                    if (InlineCompletionDrain.draining() || Thread.currentThread().isInterrupted()) {
+                        throw e;
+                    }
+                    logger.debug(
+                        "Deferred OffsetIndex preload [{}] bytes timed out waiting for IO watermark, falling back: {}",
+                        mergedBytes,
+                        e.getMessage()
+                    );
+                    return null;
+                } catch (Exception e) {
+                    boolean leaseCancelled = lease.isCancelled();
+                    dropHoldAndClearOwner(ioWatermark, null, lease);
+                    if (leaseCancelled || StorageRetryCancellation.isCancelled()) {
+                        throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+                    }
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw e;
+                    }
+                    logger.debug("Deferred OffsetIndex preload [{}] bytes failed IO watermark admission, falling back: {}", mergedBytes, e);
+                    return null;
+                }
+            }
+        }
+        CoalescedRangeReader.CoalescedRangeResult fetched;
+        try {
+            StartedCoalescedRead started = startCoalescedRead(
+                storageObject,
+                ranges,
+                breaker,
+                ioWatermark,
+                footerBytes,
+                /* boundWasteToUseful = */ true,
+                hold
+            );
+            fetched = awaitCoalescedCancellable(started, QueryAdmission.DEFAULT_ACQUIRE_TIMEOUT_MS);
+        } catch (TaskCancelledException | CancellationException e) {
+            dropHoldAndClearOwner(ioWatermark, hold, lease);
+            throw e;
+        } catch (Exception e) {
+            boolean leaseCancelled = lease != null && lease.isCancelled();
+            dropHoldAndClearOwner(ioWatermark, hold, lease);
+            if (leaseCancelled || StorageRetryCancellation.isCancelled()) {
+                throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                throw e;
+            }
+            if (e instanceof ElasticsearchTimeoutException && InlineCompletionDrain.draining()) {
+                throw e;
+            }
+            logger.debug("Deferred OffsetIndex preload failed, falling back to whole-chunk extraction: {}", e.getMessage());
+            return null;
+        }
+        Map<String, OffsetIndex> offsetIndexes = new HashMap<>();
+        try (Releasable ignored = fetched.release()) {
+            for (RangeMeta meta : rangeMetas) {
+                ByteBuffer buf = fetched.ranges().get(meta.range());
+                if (buf == null) {
+                    continue;
+                }
+                try {
+                    byte[] bytes = toByteArray(buf);
+                    org.apache.parquet.format.OffsetIndex thriftOI = Util.readOffsetIndex(new ByteArrayInputStream(bytes));
+                    if (thriftOI != null) {
+                        OffsetIndex oi = ParquetMetadataConverter.fromParquetOffsetIndex(thriftOI);
+                        long rgRowCount = rowGroups.get(meta.rowGroupIdx()).getRowCount();
+                        if (oi != null && isValidOffsetIndex(oi, meta.col(), rgRowCount, fileLength)) {
+                            offsetIndexes.put(key(meta.rowGroupIdx(), meta.col()), oi);
+                        } else if (oi != null) {
+                            logger.debug(
+                                "Dropping invalid [OFFSET_INDEX] for [{}] in row group [{}]",
+                                meta.col().getPath(),
+                                meta.rowGroupIdx()
+                            );
+                        }
+                    }
+                } catch (Exception e) {
+                    logger.debug(
+                        "Failed to parse [OFFSET_INDEX] for [{}] in row group [{}]: {}",
+                        meta.col().getPath(),
+                        meta.rowGroupIdx(),
+                        e.getMessage()
+                    );
+                }
+            }
+        } finally {
+            dropHoldAndClearOwner(ioWatermark, hold, lease);
+        }
+        if (offsetIndexes.isEmpty()) {
+            return null;
+        }
+        return new PreloadedRowGroupMetadata(Map.of(), offsetIndexes, footer.getFileMetaData().getSchema());
+    }
+
+    private static boolean allCoveredByFooterCache(
+        StorageObject storageObject,
+        List<CoalescedRangeReader.MergedRange> merged,
+        @Nullable FooterByteCache footerBytes
+    ) {
+        if (footerBytes == null || footerBytes.activeStore().isHeapBacked() == false) {
+            return false;
+        }
+        for (CoalescedRangeReader.MergedRange mr : merged) {
+            if (mr.length() <= 0L
+                || mr.length() > Integer.MAX_VALUE
+                || CoalescedRangeReader.isCoveredByFooterCache(storageObject, mr.offset(), (int) mr.length(), footerBytes) == false) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static ParquetIoWatermark.AdmitHold admitOffsetIndexHold(
+        ParquetIoWatermark ioWatermark,
+        long mergedBytes,
+        RowGroupIo lease,
+        long admitTimeoutMs
+    ) {
+        if (InlineCompletionDrain.draining()) {
+            throw new ElasticsearchTimeoutException("OffsetIndex watermark admission from a grant continuation; refusing to wait");
+        }
+        if (StorageRetryCancellation.isCancelled() || lease.isCancelled()) {
+            throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+        }
+        AtomicBoolean abandoned = new AtomicBoolean();
+        BooleanSupplier ambient = StorageRetryCancellation.current();
+        BooleanSupplier captured = ambient == null ? () -> false : ambient;
+        BooleanSupplier cancel = () -> abandoned.get() || captured.getAsBoolean() || lease.isCancelled();
+        CompletableFuture<ParquetIoWatermark.AdmitHold> future = new CompletableFuture<>();
+        ioWatermark.admitAsync(mergedBytes, lease, cancel, Runnable::run).addListener(ActionListener.wrap(granted -> {
+            if (abandoned.get()) {
+                dropHoldAndClearOwner(ioWatermark, granted, lease);
+                return;
+            }
+            if (future.complete(granted) == false) {
+                dropHoldAndClearOwner(ioWatermark, granted, lease);
+                return;
+            }
+            if (abandoned.get()) {
+                dropHoldAndClearOwner(ioWatermark, granted, lease);
+            }
+        }, future::completeExceptionally));
+        try {
+            long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(admitTimeoutMs);
+            while (true) {
+                if (StorageRetryCancellation.isCancelled() || lease.isCancelled()) {
+                    throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+                }
+                long remainingMs = remainingMs(deadlineNanos);
+                long waitMs = remainingMs <= 0L ? 0L : Math.min(50L, remainingMs);
+                try {
+                    return future.get(waitMs, TimeUnit.MILLISECONDS);
+                } catch (TimeoutException e) {
+                    if (remainingMs <= 0L) {
+                        throw new ElasticsearchTimeoutException(
+                            "timed out after [{}]ms waiting for OffsetIndex IO watermark admission of [{}] bytes",
+                            e,
+                            admitTimeoutMs,
+                            mergedBytes
+                        );
+                    }
+                } catch (CancellationException e) {
+                    throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+                } catch (ExecutionException e) {
+                    if (lease.isCancelled() || StorageRetryCancellation.isCancelled()) {
+                        throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+                    }
+                    Throwable cause = e.getCause() == null ? e : e.getCause();
+                    if (cause instanceof RuntimeException runtime) {
+                        throw runtime;
+                    }
+                    throw new ElasticsearchException("OffsetIndex IO watermark admission failed", cause);
+                }
+            }
+        } catch (Throwable t) {
+            abandoned.set(true);
+            FutureUtils.cancel(future);
+            ioWatermark.nodeByteBudget().wakeWaiters();
+            ParquetIoWatermark.AdmitHold late = peekCompletedHold(future);
+            dropHoldAndClearOwner(ioWatermark, late, lease);
+            throw t;
+        }
+    }
+
+    @Nullable
+    private static ParquetIoWatermark.AdmitHold peekCompletedHold(CompletableFuture<ParquetIoWatermark.AdmitHold> future) {
+        if (future.isDone() && future.isCompletedExceptionally() == false && future.isCancelled() == false) {
+            try {
+                return future.getNow(null);
+            } catch (CancellationException | CompletionException ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static void dropHoldAndClearOwner(
+        @Nullable ParquetIoWatermark ioWatermark,
+        @Nullable ParquetIoWatermark.AdmitHold hold,
+        @Nullable RowGroupIo lease
+    ) {
+        if (hold != null) {
+            hold.drop();
+        }
+        if (lease != null) {
+            lease.finish();
+            if (ioWatermark != null) {
+                ioWatermark.clearOwner(lease);
+            }
+        }
     }
 
     /**
@@ -1225,11 +1680,32 @@ final class PreloadedRowGroupMetadata implements Releasable {
         return schema;
     }
 
+    private ColumnPath resolveColumnPath(String columnPath) {
+        String[] resolved = ExpansionPlan.findColumn(schema, columnPath);
+        return resolved != null ? ColumnPath.get(resolved) : ColumnPath.fromDotString(columnPath);
+    }
+
     ColumnIndex getColumnIndex(int rowGroupOrdinal, String columnPath) {
+        ColumnIndex exact = columnIndexes.get(key(rowGroupOrdinal, ColumnPath.get(columnPath)));
+        if (exact != null || columnPath.indexOf('.') < 0 || schema.containsField(columnPath)) {
+            return exact;
+        }
+        return columnIndexes.get(key(rowGroupOrdinal, resolveColumnPath(columnPath)));
+    }
+
+    ColumnIndex getColumnIndex(int rowGroupOrdinal, ColumnPath columnPath) {
         return columnIndexes.get(key(rowGroupOrdinal, columnPath));
     }
 
     OffsetIndex getOffsetIndex(int rowGroupOrdinal, String columnPath) {
+        OffsetIndex exact = offsetIndexes.get(key(rowGroupOrdinal, ColumnPath.get(columnPath)));
+        if (exact != null || columnPath.indexOf('.') < 0 || schema.containsField(columnPath)) {
+            return exact;
+        }
+        return offsetIndexes.get(key(rowGroupOrdinal, resolveColumnPath(columnPath)));
+    }
+
+    OffsetIndex getOffsetIndex(int rowGroupOrdinal, ColumnPath columnPath) {
         return offsetIndexes.get(key(rowGroupOrdinal, columnPath));
     }
 
@@ -1257,12 +1733,21 @@ final class PreloadedRowGroupMetadata implements Releasable {
         return Collections.unmodifiableNavigableMap(preWarmedChunks);
     }
 
-    private static String key(int rowGroupOrdinal, String columnPath) {
-        return rowGroupOrdinal + ":" + columnPath;
+    static String key(int rowGroupOrdinal, ColumnPath path) {
+        String[] segments = path.toArray();
+        if (segments.length == 1) {
+            return rowGroupOrdinal + ":" + segments[0];
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append(rowGroupOrdinal).append('\0');
+        for (String segment : segments) {
+            sb.append(segment.length()).append(':').append(segment);
+        }
+        return sb.toString();
     }
 
     static String key(int rowGroupOrdinal, ColumnChunkMetaData column) {
-        return key(rowGroupOrdinal, column.getPath().toDotString());
+        return key(rowGroupOrdinal, column.getPath());
     }
 
     private static CoalescedRangeReader.CoalescedRangeResult awaitCoalescedRead(
@@ -1350,6 +1835,48 @@ final class PreloadedRowGroupMetadata implements Releasable {
     private static CoalescedRangeReader.CoalescedRangeResult awaitStartedCoalescedRead(StartedCoalescedRead started, long timeoutMs) {
         try {
             return awaitCoalesced(started.future(), timeoutMs);
+        } catch (Throwable t) {
+            abandonCoalescedRead(started);
+            throw t;
+        }
+    }
+
+    private static CoalescedRangeReader.CoalescedRangeResult awaitCoalescedCancellable(StartedCoalescedRead started, long timeoutMs) {
+        try {
+            if (InlineCompletionDrain.draining()) {
+                throw new ElasticsearchTimeoutException("awaitCoalesced from a grant continuation; the nested ticket is not done yet");
+            }
+            long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+            while (true) {
+                if (StorageRetryCancellation.isCancelled()) {
+                    throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+                }
+                long remainingMs = remainingMs(deadlineNanos);
+                long waitMs = remainingMs <= 0L ? 0L : Math.min(50L, remainingMs);
+                try {
+                    return started.future().get(waitMs, TimeUnit.MILLISECONDS);
+                } catch (TimeoutException e) {
+                    if (remainingMs <= 0L) {
+                        throw new ElasticsearchTimeoutException(
+                            "timed out after [{}]ms waiting for coalesced parquet metadata",
+                            e,
+                            timeoutMs
+                        );
+                    }
+                    // loop to re-check ambient cancellation and overall deadline
+                } catch (CancellationException e) {
+                    throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+                } catch (ExecutionException e) {
+                    Throwable cause = e.getCause() == null ? e : e.getCause();
+                    if (cause instanceof RuntimeException runtime) {
+                        throw runtime;
+                    }
+                    throw new ElasticsearchException("coalesced parquet metadata failed", cause);
+                }
+            }
         } catch (Throwable t) {
             abandonCoalescedRead(started);
             throw t;

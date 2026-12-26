@@ -39,6 +39,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Idelta;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Increase;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Irate;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Last;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.LastDocId;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.LastOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Latest;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.LegacyIrate;
@@ -101,6 +102,7 @@ import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.Fuse;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.FuseScoreEval;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Decision;
 import org.elasticsearch.xpack.esql.plan.logical.inference.InferencePlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
@@ -168,6 +170,9 @@ public class ApproximationSupportTests extends ESTestCase {
     private static final Set<Class<? extends LogicalPlan>> UNSUPPORTED_COMMANDS = Set.of(
         // HIGHLIGHT is not supported;
         Highlight.class,
+
+        // DECISION is not supported;
+        Decision.class,
 
         // PromQL plans are not supported yet.
         // They require chained stats commands.
@@ -277,6 +282,7 @@ public class ApproximationSupportTests extends ESTestCase {
         // - https://en.wikipedia.org/wiki/Extreme_value_theory
         // - https://en.wikipedia.org/wiki/Generalized_extreme_value_distribution
         FirstDocId.class,
+        LastDocId.class,
         First.class,
         Last.class,
         Earliest.class,

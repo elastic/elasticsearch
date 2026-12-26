@@ -45,6 +45,7 @@ import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinConfig;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
@@ -61,6 +62,7 @@ import org.elasticsearch.xpack.esql.plan.physical.LookupJoinExec;
 import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
 import org.elasticsearch.xpack.esql.plan.physical.MetricsInfoExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNByExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
 import org.elasticsearch.xpack.esql.plan.physical.TsInfoExec;
@@ -79,7 +81,7 @@ import java.util.List;
  */
 public class Mapper {
 
-    /* Used to add inner join semantics atop of left join operator. */
+    /* Identifies the match position when a downstream operator needs it. */
     public static final String JOIN_MARKER_PREFIX = Attribute.rawTemporaryName("_join_marker");
 
     /** Fresh synthetic INTEGER lookup-ordinal attribute, see {@link #JOIN_MARKER_PREFIX}. */
@@ -248,8 +250,13 @@ public class Mapper {
             throw new VerificationException("NESTED_ANY must run on the data nodes, so it cannot follow [{}]", unary.child().sourceText());
         }
 
-        // Into: two-phase WRITE (data nodes or coordinator) then MERGE_STATS (coordinator).
+        // Into: two-phase WRITE (data nodes, or coordinator when the rows are already there or come from a remote cluster) then
+        // MERGE_STATS (coordinator).
         if (unary instanceof Into into) {
+            if (mappedChild instanceof FragmentExec && Into.readsRemoteCluster(into.child())) {
+                // The fragment also runs on the remote cluster, where a write would index into that cluster.
+                mappedChild = new ExchangeExec(mappedChild.source(), mappedChild);
+            }
             PhysicalPlan write = mappedChild instanceof FragmentExec
                 ? addExchangeForFragment(into, mappedChild)
                 : MapperUtils.mapIntoWrite(into, mappedChild);
@@ -320,15 +327,23 @@ public class Mapper {
             PhysicalPlan right = mapInner(bp.right());
             // if the right is data we can use a hash join directly
             if (right instanceof LocalSourceExec localData) {
-                return new HashJoinExec(
+                boolean inlineStats = join instanceof InlineJoin;
+                List<Attribute> addedFields = join.rightOutputFields();
+                if (inlineStats) {
+                    // Let the INLINE STATS projection drop the match position and move grouping keys last in one pass.
+                    addedFields.addFirst(newJoinMarker(join.source()));
+                }
+                var hashJoin = new HashJoinExec(
                     join.source(),
                     left,
                     localData,
                     config.leftFields(),
                     config.rightFields(),
-                    join.rightOutputFields(),
+                    addedFields,
                     false
                 );
+                // On data nodes ProjectAwayColumns sets the fragment order.
+                return inlineStats ? new ProjectExec(join.source(), hashJoin, join.output()) : hashJoin;
             }
             if (right instanceof FragmentExec fragment) {
                 boolean isIndexModeLookup = isIndexModeLookup(fragment);

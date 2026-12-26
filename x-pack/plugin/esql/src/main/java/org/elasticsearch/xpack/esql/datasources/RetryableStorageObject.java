@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.ContextPreservingActionListener;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
@@ -17,6 +18,8 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
+import org.elasticsearch.xpack.esql.datasources.spi.DiskCacheStats;
+import org.elasticsearch.xpack.esql.datasources.spi.DiskCacheStatsCounters;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalException.Condition;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalObjectChangedException;
@@ -28,6 +31,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageObjectMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObjectMetricsCounters;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
@@ -39,6 +43,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 /**
  * Wraps a {@link StorageObject} with retry logic for transient storage failures.
@@ -74,6 +79,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
     private final RetryScheduler retryScheduler;
     @Nullable
     private final ThreadContext threadContext;
+    private final boolean stopOnThrottle;
     /** Set by {@link #close()}; first {@link #newStream} and resume must not issue another GET. */
     private volatile boolean aborted;
     /**
@@ -192,6 +198,16 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
         RetryScheduler retryScheduler,
         @Nullable ThreadContext threadContext
     ) {
+        this(delegate, retryPolicy, retryScheduler, threadContext, false);
+    }
+
+    RetryableStorageObject(
+        StorageObject delegate,
+        RetryPolicy retryPolicy,
+        RetryScheduler retryScheduler,
+        @Nullable ThreadContext threadContext,
+        boolean stopOnThrottle
+    ) {
         if (delegate == null) {
             throw new IllegalArgumentException("delegate cannot be null");
         }
@@ -205,6 +221,11 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
         this.retryPolicy = retryPolicy;
         this.retryScheduler = retryScheduler;
         this.threadContext = threadContext;
+        this.stopOnThrottle = stopOnThrottle;
+    }
+
+    RetryableStorageObject wrappingDelegate(UnaryOperator<StorageObject> wrapper, boolean stopOnThrottle) {
+        return new RetryableStorageObject(wrapper.apply(delegate), retryPolicy, retryScheduler, threadContext, stopOnThrottle);
     }
 
     @Override
@@ -220,7 +241,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
         // otherwise treat as a hard error. Local file reads surface plain IOExceptions and are intentionally NOT
         // typed: a local-disk read fault is a genuine hard error, not a transient transport drop. In production
         // the decompressor sits ABOVE this layer, so a resume re-opens the (length-bearing) compressed bytes.
-        return new ResumingInputStream(openWithRetry(this::openOrAbort, "newStream"), 0, READ_TO_END);
+        return new ResumingInputStream(this::openOrAbort, "newStream", 0, READ_TO_END);
     }
 
     @Override
@@ -229,7 +250,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
         // re-opens the remaining byte range and resumes — byte-exact, governed by the same RetryPolicy.
         // This is the path text segments and parquet row-groups/footers read through, so closing the
         // mid-read gap here makes every format resilient without per-format code.
-        return new ResumingInputStream(openWithRetry(() -> openOrAbort(position, length), "newStream(range)"), position, length);
+        return new ResumingInputStream(() -> openOrAbort(position, length), "newStream(range)", position, length);
     }
 
     @Override
@@ -265,7 +286,8 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
             "length",
             delegate.path(),
             retryCounters::addRetryProfileOnly,
-            RetryPolicy.RetryTelemetry.NONE
+            RetryPolicy.RetryTelemetry.NONE,
+            stopOnThrottle
         );
     }
 
@@ -276,7 +298,8 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
             "lengthForFooterCacheKey",
             delegate.path(),
             retryCounters::addRetryProfileOnly,
-            RetryPolicy.RetryTelemetry.NONE
+            RetryPolicy.RetryTelemetry.NONE,
+            stopOnThrottle
         );
     }
 
@@ -289,7 +312,8 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
             "lastModified",
             delegate.path(),
             retryCounters::addRetryProfileOnly,
-            RetryPolicy.RetryTelemetry.NONE
+            RetryPolicy.RetryTelemetry.NONE,
+            stopOnThrottle
         );
     }
 
@@ -302,7 +326,8 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
             "exists",
             delegate.path(),
             retryCounters::addRetryProfileOnly,
-            RetryPolicy.RetryTelemetry.NONE
+            RetryPolicy.RetryTelemetry.NONE,
+            stopOnThrottle
         );
     }
 
@@ -333,7 +358,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
         try {
             return StorageRetryCancellation.callWithCancellation(
                 () -> aborted || (previous != null && previous.getAsBoolean()),
-                () -> retryPolicy.execute(open, operationName, delegate.path(), retryCounters::addRetry, storageTelemetry)
+                () -> retryPolicy.execute(open, operationName, delegate.path(), retryCounters::addRetry, storageTelemetry, stopOnThrottle)
             );
         } catch (TaskCancelledException tce) {
             if (aborted) {
@@ -375,7 +400,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
         return retryPolicy.execute(() -> {
             target.position(savedPosition);
             return delegate.readBytes(position, target);
-        }, "readBytes", delegate.path(), retryCounters::addRetry, storageTelemetry);
+        }, "readBytes", delegate.path(), retryCounters::addRetry, storageTelemetry, stopOnThrottle);
     }
 
     @Override
@@ -408,8 +433,13 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
         AtomicBoolean cancelled = new AtomicBoolean();
         AtomicReference<InflightSlot> inflight = new AtomicReference<>(InflightSlot.NONE);
         Supplier<ThreadContext.StoredContext> issuingContext = threadContext == null ? null : threadContext.newRestorableContext(false);
+        var speculation = StorageRetryCancellation.currentSpeculation();
+        SubscribableListener<Void> done = speculation == null ? null : new SubscribableListener<>();
+        ActionListener<DirectReadBuffer> scoped = speculation == null
+            ? listener
+            : speculation.preserve(ActionListener.runBefore(listener, () -> done.onResponse(null)));
         OnceListener callerListener = new OnceListener(
-            issuingContext == null ? listener : new ContextPreservingActionListener<>(issuingContext, listener)
+            issuingContext == null ? scoped : new ContextPreservingActionListener<>(issuingContext, scoped)
         );
         readBytesAsyncWithRetry(
             position,
@@ -425,10 +455,15 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
             cancelled,
             issuingContext
         );
-        return () -> {
-            cancelled.set(true);
-            inflight.get().handle().close();
+        Releasable cancel = () -> {
+            if (cancelled.compareAndSet(false, true)) {
+                inflight.get().handle().close();
+            }
         };
+        if (done != null && done.isDone() == false) {
+            done.addListener(ActionListener.releasing(StorageRetryCancellation.registerCancel(cancel)));
+        }
+        return cancel;
     }
 
     /**
@@ -469,7 +504,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
         AtomicBoolean cancelled,
         @Nullable Supplier<ThreadContext.StoredContext> issuingContext
     ) {
-        if (cancelled.get()) {
+        if (cancelled.get() || (StorageRetryCancellation.isSpeculativeRead() && StorageRetryCancellation.isCancelled())) {
             listener.onFailure(new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE));
             return;
         }
@@ -510,6 +545,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
         AtomicBoolean cancelled,
         @Nullable Supplier<ThreadContext.StoredContext> issuingContext
     ) {
+        var speculation = StorageRetryCancellation.currentSpeculation();
         ActionListener<DirectReadBuffer> retryingListener = new ActionListener<>() {
             @Override
             public void onResponse(DirectReadBuffer result) {
@@ -525,7 +561,14 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
 
             @Override
             public void onFailure(Exception e) {
-                if (cancelled.get()) {
+                if (speculation != null && e instanceof StorageRetryCancellation.DeferredRetryException deferred) {
+                    if (cancelled.get() == false && speculation.cancelled() == false) {
+                        speculation.retryAfter(deferred.delayMillis(), retryScheduler, retryPolicy::nanoTime);
+                    }
+                    listener.onFailure(deferred.failure());
+                    return;
+                }
+                if (cancelled.get() || (speculation != null && speculation.cancelled())) {
                     listener.onFailure(e);
                     return;
                 }
@@ -550,10 +593,15 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
                 // One shared decision point (classify, budget, backoff) for every driver. The delegate has
                 // already released its DirectReadBuffer on the failure path, so a retry simply allocates a
                 // fresh one via the factory on the next attempt — nothing to release here.
-                RetryPolicy.RetryDecision decision = retryPolicy.decide(e, attempt, startNanos);
+                RetryPolicy.RetryDecision decision = retryPolicy.decide(e, attempt, startNanos, stopOnThrottle);
                 if (decision.retry() == false) {
                     // Terminal give-up on the async path: mirror the sync driver's telemetry.
                     recordTerminalFailure(e, accumulatedBackoffMillis);
+                    listener.onFailure(e);
+                    return;
+                }
+                if (speculation != null) {
+                    speculation.retryAfter(decision.delayMillis(), retryScheduler, retryPolicy::nanoTime);
                     listener.onFailure(e);
                     return;
                 }
@@ -573,27 +621,24 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
                 // graceful query drain is ever added — a stranded listener would then stall shutdown.
                 // Fresh storage attempt: reset the admission deadline so this hop gets a full permit wait.
                 try {
-                    retryScheduler.schedule(
-                        () -> runUnder(
-                            issuingContext,
-                            () -> readBytesAsyncWithRetry(
-                                position,
-                                length,
-                                factory,
-                                executor,
-                                listener,
-                                attempt + 1,
-                                startNanos,
-                                accumulatedBackoffMillis + decision.delayMillis(),
-                                0L,
-                                inflight,
-                                cancelled,
-                                issuingContext
-                            )
-                        ),
-                        decision.delayMillis(),
-                        executor
+                    Runnable retry = () -> runUnder(
+                        issuingContext,
+                        () -> readBytesAsyncWithRetry(
+                            position,
+                            length,
+                            factory,
+                            executor,
+                            listener,
+                            attempt + 1,
+                            startNanos,
+                            accumulatedBackoffMillis + decision.delayMillis(),
+                            0L,
+                            inflight,
+                            cancelled,
+                            issuingContext
+                        )
                     );
+                    retryScheduler.schedule(retry, decision.delayMillis(), executor);
                 } catch (Exception rejected) {
                     if (listener.isTerminal()) {
                         throw rejected;
@@ -747,6 +792,16 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
     }
 
     @Override
+    public DiskCacheStats diskCacheStats() {
+        return delegate.diskCacheStats();
+    }
+
+    @Override
+    public boolean attachDiskCacheStats(DiskCacheStatsCounters target) {
+        return delegate.attachDiskCacheStats(target);
+    }
+
+    @Override
     public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {
         // Requests/bytes are counted on the delegate; retries on this decorator's own counter. Attach
         // the sink to both so each event is published once (mirrors how metrics() merges the two).
@@ -777,10 +832,12 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
         // currentStream()) from the operator/cancel thread, so close must see the live stream, not a stale ref.
         private volatile InputStream current;
         /** Set by {@link #close()} before the inner close; {@link #reopenOrThrow} must not {@code newStream}. */
-        private volatile boolean aborted;
+        private final AtomicBoolean aborted = new AtomicBoolean();
+        @Nullable
+        private final Releasable unregisterAbort;
 
         private boolean isAborted() {
-            return aborted || RetryableStorageObject.this.aborted;
+            return aborted.get() || RetryableStorageObject.this.aborted;
         }
 
         private long delivered = 0;
@@ -810,13 +867,33 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
          */
         private boolean belowProgressFloor;
 
-        ResumingInputStream(InputStream initial, long position, long length) {
-            this.current = initial;
+        ResumingInputStream(RetryPolicy.IOSupplier<InputStream> open, String operation, long position, long length) throws IOException {
             this.position = position;
             this.length = length;
-            this.pinnedGeneration = delegate.contentGeneration();
-            this.pinnedKnownLength = delegate.knownLength();
-            this.windowStartNanos = retryPolicy.nanoTime();
+            unregisterAbort = StorageRetryCancellation.isSpeculativeRead()
+                ? StorageRetryCancellation.registerCancel(this::abortSpeculation)
+                : null;
+            boolean opened = false;
+            try {
+                adoptStream(openWithRetry(open, operation));
+                this.pinnedGeneration = delegate.contentGeneration();
+                this.pinnedKnownLength = delegate.knownLength();
+                this.windowStartNanos = retryPolicy.nanoTime();
+                opened = true;
+            } finally {
+                if (opened == false) {
+                    close();
+                }
+            }
+        }
+
+        private void abortSpeculation() {
+            // Drop the active GET (including a blocked open) before closing the stream and returning its permit.
+            try (Closeable ignored = this::closeCurrent) {
+                RetryableStorageObject.this.close();
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
         }
 
         // Consecutive re-opens since the last byte of progress, and when that "stuck" episode began.
@@ -952,7 +1029,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
             }
             // One shared decision: classify, apply the per-episode budget (failuresSinceProgress, which resets on
             // byte progress), feed adaptive backoff on a throttle, and check the episode time budget.
-            RetryPolicy.RetryDecision decision = retryPolicy.decide(e, failuresSinceProgress, episodeStartNanos);
+            RetryPolicy.RetryDecision decision = retryPolicy.decide(e, failuresSinceProgress, episodeStartNanos, stopOnThrottle);
             if (decision.retry() == false) {
                 throw rethrow(e);
             }
@@ -963,7 +1040,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
             // producer cancel scope already on this thread. No join, no pool interrupt.
             BooleanSupplier previous = StorageRetryCancellation.current();
             try {
-                StorageRetryCancellation.runWithCancellation(() -> aborted || (previous != null && previous.getAsBoolean()), () -> {
+                StorageRetryCancellation.runWithCancellation(() -> aborted.get() || (previous != null && previous.getAsBoolean()), () -> {
                     try {
                         StorageRetryCancellation.sleepWithCancellationChecks(decision.delayMillis());
                     } catch (InterruptedException ie) {
@@ -979,11 +1056,11 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
                         // Open-ended (to-EOF) mode: re-open [resumeFrom, end] as an open-ended range; the
                         // underlying stream's EOF marks completion. If the fault landed exactly at EOF, the
                         // provider answers the past-the-end open-ended read with an empty stream.
-                        adoptResume(openResumeAdmitted(resumeFrom, READ_TO_END, "newStream(resume-open)"));
+                        adoptStream(openResumeAdmitted(resumeFrom, READ_TO_END, "newStream(resume-open)"));
                     } else {
                         long remaining = length - delivered;
                         // If everything was delivered, an empty stream is EOF.
-                        adoptResume(
+                        adoptStream(
                             remaining > 0 ? openResumeAdmitted(resumeFrom, remaining, "newStream(resume)") : InputStream.nullInputStream()
                         );
                     }
@@ -1000,7 +1077,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
                     ensureGenerationConsistent();
                 });
             } catch (TaskCancelledException tce) {
-                if (aborted) {
+                if (aborted.get()) {
                     throw new IOException("read aborted", tce);
                 }
                 throw tce;
@@ -1032,7 +1109,8 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
                     operationName,
                     delegate.path(),
                     retryCounters::addRetry,
-                    storageTelemetry
+                    storageTelemetry,
+                    stopOnThrottle
                 );
             } catch (UncheckedIOException uio) {
                 if (uio.getCause() instanceof IOException io) {
@@ -1089,12 +1167,15 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
             }
         }
 
-        private void adoptResume(InputStream opened) throws IOException {
-            current = opened;
-            if (isAborted()) {
-                current.close();
-                throw new IOException("read aborted");
+        private void adoptStream(InputStream opened) throws IOException {
+            synchronized (this) {
+                if (isAborted() == false) {
+                    current = opened;
+                    return;
+                }
             }
+            opened.close();
+            throw new IOException("read aborted");
         }
 
         private void throwIfAborted(Exception cause) throws IOException {
@@ -1170,8 +1251,26 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
 
         @Override
         public void close() throws IOException {
-            aborted = true;
-            current.close();
+            try {
+                closeCurrent();
+            } finally {
+                if (unregisterAbort != null) {
+                    unregisterAbort.close();
+                }
+            }
+        }
+
+        private void closeCurrent() throws IOException {
+            final InputStream stream;
+            synchronized (this) {
+                if (aborted.compareAndSet(false, true) == false) {
+                    return;
+                }
+                stream = current;
+            }
+            if (stream != null) {
+                stream.close();
+            }
         }
 
         private void closeQuietly(InputStream in) {

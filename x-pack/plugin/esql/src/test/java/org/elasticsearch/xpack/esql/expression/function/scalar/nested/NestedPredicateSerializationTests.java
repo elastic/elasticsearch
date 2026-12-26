@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.expression.AbstractExpressionSerializationTests;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
@@ -122,6 +123,16 @@ public class NestedPredicateSerializationTests extends AbstractExpressionSeriali
         assertThat(field.positionIncrementGap(), is(50));
     }
 
+    /**
+     * A multi-field of a child whose type differs across indices is no column the predicate reads, so it is sent like the same
+     * multi-field of an ordinary column.
+     */
+    public void testRoundTripsAPredicateOverAChildWithAConflictingMultiField() throws IOException {
+        SerializationTestUtils.assertSerialization(
+            analyzedPredicate("FROM ne_raw | EVAL hit = NESTED_ANY(items.sku == \"x\") | KEEP hit | LIMIT 10")
+        );
+    }
+
     public void testRoundTripsAPredicateOverTheCollection() throws IOException {
         SerializationTestUtils.assertSerialization(analyzedPredicate("FROM ne | EVAL hit = NESTED_ANY(items, true) | LIMIT 10"));
     }
@@ -129,7 +140,8 @@ public class NestedPredicateSerializationTests extends AbstractExpressionSeriali
     public static NestedPredicate analyzedPredicate(String query) {
         assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         List<NestedPredicate> found = new ArrayList<>();
-        nestedAnalyzer(NestedPredicate.FULL_TEXT).query(query).forEachExpressionDown(NestedPredicate.class, found::add);
+        nestedAnalyzer(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE).query(query)
+            .forEachExpressionDown(NestedPredicate.class, found::add);
         return found.getFirst();
     }
 

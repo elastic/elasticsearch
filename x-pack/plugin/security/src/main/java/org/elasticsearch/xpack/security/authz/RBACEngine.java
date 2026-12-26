@@ -24,12 +24,12 @@ import org.elasticsearch.action.bulk.TransportBulkAction;
 import org.elasticsearch.action.delete.TransportDeleteAction;
 import org.elasticsearch.action.get.TransportMultiGetAction;
 import org.elasticsearch.action.index.TransportIndexAction;
-import org.elasticsearch.action.search.RenewPointInTimeRequest;
 import org.elasticsearch.action.search.SearchScrollRequest;
 import org.elasticsearch.action.search.SearchTransportService;
 import org.elasticsearch.action.search.TransportClearScrollAction;
 import org.elasticsearch.action.search.TransportClosePointInTimeAction;
 import org.elasticsearch.action.search.TransportMultiSearchAction;
+import org.elasticsearch.action.search.TransportRenewPointInTimeAction;
 import org.elasticsearch.action.search.TransportSearchScrollAction;
 import org.elasticsearch.action.support.IndexComponentSelector;
 import org.elasticsearch.action.support.SubscribableListener;
@@ -151,7 +151,8 @@ public class RBACEngine implements AuthorizationEngine {
         TransportClearScrollAction.NAME,
         "indices:data/read/sql/close_cursor",
         SearchTransportService.CLEAR_SCROLL_CONTEXTS_ACTION_NAME,
-        SearchTransportService.MARK_CONTEXT_RELOCATING_ACTION_NAME
+        SearchTransportService.MARK_CONTEXT_RELOCATING_ACTION_NAME,
+        SearchTransportService.RENEW_CONTEXTS_ACTION_NAME
     );
 
     private final Settings settings;
@@ -308,6 +309,7 @@ public class RBACEngine implements AuthorizationEngine {
             case "indices:data/read/sql/translate":
             case "indices:data/read/esql":
             case "indices:data/read/esql/stream":
+            case "indices:data/read/esql/stream/internal_query":
             case "indices:data/read/esql/compute":
                 if (request instanceof BulkShardRequest) {
                     return false;
@@ -405,6 +407,12 @@ public class RBACEngine implements AuthorizationEngine {
             } else if (isStreamRelatedAction(action)) {
                 // The request carries a stream id and no indices. The caller needs the privilege for the action on some index, as for the
                 // other ES|QL actions; that it owns the stream is checked by the transport action.
+                return SubscribableListener.newSucceeded(
+                    role.checkIndicesAction(action) ? IndexAuthorizationResult.ALLOW_NO_INDICES : IndexAuthorizationResult.DENIED
+                );
+            } else if (action.equals(TransportRenewPointInTimeAction.TYPE.name())) {
+                // The id holds concrete indices, which a user whose privileges come through an alias can't name. So the caller needs the
+                // privilege on some index. Without any, no one can keep the readers of another user open.
                 return SubscribableListener.newSucceeded(
                     role.checkIndicesAction(action) ? IndexAuthorizationResult.ALLOW_NO_INDICES : IndexAuthorizationResult.DENIED
                 );
@@ -513,9 +521,6 @@ public class RBACEngine implements AuthorizationEngine {
         // TODO this may need to change. See https://github.com/elastic/elasticsearch/issues/105598
         if (transportRequest instanceof IndicesRequest.SingleIndexNoWildcards single) {
             return single.allowsRemoteIndices();
-        } else if (transportRequest instanceof RenewPointInTimeRequest) {
-            // like a search on the point in time
-            return true;
         } else {
             return transportRequest instanceof IndicesRequest.Replaceable replaceable && replaceable.allowsRemoteIndices();
         }

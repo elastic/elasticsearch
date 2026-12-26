@@ -36,7 +36,6 @@ import org.gradle.jvm.toolchain.JavaToolchainService;
 import org.gradle.jvm.toolchain.JvmVendorSpec;
 import org.gradle.language.base.plugins.LifecycleBasePlugin;
 
-import java.io.File;
 import java.util.Map;
 
 import javax.inject.Inject;
@@ -88,7 +87,7 @@ public class ElasticsearchJavaPlugin implements Plugin<Project> {
         JavaVersion gradleJavaVersion = buildParams.getGradleJavaVersion();
         project.getTasks().withType(Jar.class).configureEach(jarTask -> {
             // we put all our distributable files under distributions
-            jarTask.getDestinationDirectory().set(new File(project.getBuildDir(), "distributions"));
+            jarTask.getDestinationDirectory().set(project.getLayout().getBuildDirectory().dir("distributions"));
             // fixup the jar manifest
             // Explicitly using an Action interface as java lambdas
             // are not supported by Gradle up-to-date checks

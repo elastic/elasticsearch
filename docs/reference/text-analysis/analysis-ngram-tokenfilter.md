@@ -24,7 +24,7 @@ The `ngram` filter is similar to the [`edge_ngram` token filter](/reference/text
 
 ## Example [analysis-ngram-tokenfilter-analyze-ex]
 
-The following [analyze API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-analyze) request uses the `ngram` filter to convert `Quick fox` to 1-character and 2-character n-grams:
+The following [analyze API]({{es-apis}}operation/operation-indices-analyze) request uses the `ngram` filter to convert `Quick fox` to 1-character and 2-character n-grams:
 
 ```console
 GET _analyze
@@ -44,7 +44,7 @@ The filter produces the following tokens:
 
 ## Add to an analyzer [analysis-ngram-tokenfilter-analyzer-ex]
 
-The following [create index API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-create) request uses the `ngram` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
+The following [create index API]({{es-apis}}operation/operation-indices-create) request uses the `ngram` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
 
 ```console
 PUT ngram_example

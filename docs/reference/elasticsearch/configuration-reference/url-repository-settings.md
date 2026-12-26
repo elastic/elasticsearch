@@ -8,7 +8,7 @@ applies_to:
 
 # Read-only URL repository settings [repository-url-settings]
 
-You can use a URL repository to give a cluster read-only access to snapshot data exposed at a URL. You specify settings for the `url` repository type when creating or updating a repository via the [Create or update a snapshot repository](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-create-repository) API.
+You can use a URL repository to give a cluster read-only access to snapshot data exposed at a URL. You specify settings for the `url` repository type when creating or updating a repository via the [Create or update a snapshot repository]({{es-apis}}operation/operation-snapshot-create-repository) API.
 
 For setup and examples, refer to [Read-only URL repository](docs-content://deploy-manage/tools/snapshot-and-restore/read-only-url-repository.md).
 

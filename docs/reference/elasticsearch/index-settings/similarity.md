@@ -330,7 +330,7 @@ Type name: `scripted`
 
 By default, Elasticsearch will use whatever similarity is configured as `default`.
 
-You can change the default similarity for all fields in an index when it is [created](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-create):
+You can change the default similarity for all fields in an index when it is [created]({{es-apis}}operation/operation-indices-create):
 
 ```console
 PUT /index
@@ -347,7 +347,7 @@ PUT /index
 }
 ```
 
-If you want to change the default similarity after creating the index you must [close](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-open) your index, send the following request and [open](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-open) it again afterwards:
+If you want to change the default similarity after creating the index you must [close]({{es-apis}}operation/operation-indices-open) your index, send the following request and [open]({{es-apis}}operation/operation-indices-open) it again afterwards:
 
 ```console
 POST /index/_close

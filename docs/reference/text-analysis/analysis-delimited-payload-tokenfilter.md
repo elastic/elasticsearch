@@ -32,14 +32,14 @@ A payload is user-defined binary data associated with a token position and store
 * Set the [`term_vector`](/reference/elasticsearch/mapping-reference/term-vector.md) mapping parameter to `with_positions_payloads` or `with_positions_offsets_payloads` for any field storing payloads.
 * Use an index analyzer that includes the `delimited_payload` filter
 
-You can view stored payloads using the [term vectors API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-termvectors).
+You can view stored payloads using the [term vectors API]({{es-apis}}operation/operation-termvectors).
 
 ::::
 
 
 ## Example [analysis-delimited-payload-tokenfilter-analyze-ex]
 
-The following [analyze API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-analyze) request uses the `delimited_payload` filter with the default `|` delimiter to split `the|0 brown|10 fox|5 is|0 quick|10` into tokens and payloads.
+The following [analyze API]({{es-apis}}operation/operation-indices-analyze) request uses the `delimited_payload` filter with the default `|` delimiter to split `the|0 brown|10 fox|5 is|0 quick|10` into tokens and payloads.
 
 ```console
 GET _analyze
@@ -61,7 +61,7 @@ Note that the analyze API does not return stored payloads. For an example that i
 
 ## Add to an analyzer [analysis-delimited-payload-tokenfilter-analyzer-ex]
 
-The following [create index API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-create) request uses the `delimited-payload` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
+The following [create index API]({{es-apis}}operation/operation-indices-create) request uses the `delimited-payload` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md).
 
 ```console
 PUT delimited_payload
@@ -103,7 +103,7 @@ PUT delimited_payload
 
 To customize the `delimited_payload` filter, duplicate it to create the basis for a new custom token filter. You can modify the filter using its configurable parameters.
 
-For example, the following [create index API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-create) request uses a custom `delimited_payload` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md). The custom `delimited_payload` filter uses the `+` delimiter to separate tokens from payloads. Payloads are encoded as integers.
+For example, the following [create index API]({{es-apis}}operation/operation-indices-create) request uses a custom `delimited_payload` filter to configure a new [custom analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md). The custom `delimited_payload` filter uses the `+` delimiter to separate tokens from payloads. Payloads are encoded as integers.
 
 ```console
 PUT delimited_payload_example
@@ -131,7 +131,7 @@ PUT delimited_payload_example
 
 ## Return stored payloads [analysis-delimited-payload-tokenfilter-return-stored-payloads]
 
-Use the [create index API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-create) to create an index that:
+Use the [create index API]({{es-apis}}operation/operation-indices-create) to create an index that:
 
 * Includes a field that stores term vectors with payloads.
 * Uses a [custom index analyzer](docs-content://manage-data/data-store/text-analysis/create-custom-analyzer.md) with the `delimited_payload` filter.
@@ -171,7 +171,7 @@ POST text_payloads/_doc/1
 ```
 % TEST[continued]
 
-Use the [term vectors API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-termvectors) to return the document’s tokens and base64-encoded payloads.
+Use the [term vectors API]({{es-apis}}operation/operation-termvectors) to return the document’s tokens and base64-encoded payloads.
 
 ```console
 GET text_payloads/_termvectors/1

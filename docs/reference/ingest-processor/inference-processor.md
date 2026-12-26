@@ -512,7 +512,7 @@ Regression configuration for inference.
 * `roberta`: Use for RoBERTa-style and BART-style models
 * {applies_to}`stack: preview` {applies_to}`serverless: preview` `xlm_roberta`: Use for XLMRoBERTa-style models
 * {applies_to}`stack: preview` {applies_to}`serverless: preview` `bert_ja`: Use for BERT-style models trained for the Japanese language.
-Refer to [Properties of `tokenizaton`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ml-put-trained-model) to review the properties of the `tokenization` object.
+Refer to [Properties of `tokenizaton`]({{es-apis}}operation/operation-ml-put-trained-model) to review the properties of the `tokenization` object.
 ::::
 
 ## Zero shot classification configuration options [inference-processor-zero-shot-opt]
@@ -677,7 +677,7 @@ In this case, {{feat-imp}} is exposed in the `my_field.foo.feature_importance` f
 
 ### {{infer-cap}} processor examples [inference-processor-examples]
 
-The following example uses an [{{infer}} endpoint](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-inference) in an {{infer}} processor named `query_helper_pipeline` to perform a chat completion task. The processor generates an {{es}} query from natural language input using a prompt designed for a completion task type. Refer to [this list](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-inference-put) for the {{infer}} service you use and check the corresponding examples of setting up an endpoint with the chat completion task type.
+The following example uses an [{{infer}} endpoint]({{es-apis}}group/endpoint-inference) in an {{infer}} processor named `query_helper_pipeline` to perform a chat completion task. The processor generates an {{es}} query from natural language input using a prompt designed for a completion task type. Refer to [this list]({{es-apis}}operation/operation-inference-put) for the {{infer}} service you use and check the corresponding examples of setting up an endpoint with the chat completion task type.
 
 ```console
 PUT _ingest/pipeline/query_helper_pipeline
@@ -708,7 +708,7 @@ PUT _ingest/pipeline/query_helper_pipeline
 % TEST[skip: An inference endpoint is required.]
 
 1. The `prompt` field contains the prompt used for the completion task, created with [Painless](docs-content://explore-analyze/scripting/modules-scripting-painless.md). `+ ctx.content` appends the natural language input to the prompt.
-2. The ID of the pre-configured {{infer}} endpoint, which utilizes the [`openai` service](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-inference-put) with the `completion` task type.
+2. The ID of the pre-configured {{infer}} endpoint, which utilizes the [`openai` service]({{es-apis}}operation/operation-inference-put) with the `completion` task type.
 
 
 The following API request will simulate running a document through the ingest pipeline created previously:

@@ -135,7 +135,7 @@ If you currently use multiple data paths in a [highly available cluster](docs-co
     }
     ```
 
-    You can use the [cat allocation API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cat-allocation) to track progress of this data migration. If some shards do not migrate then the [cluster allocation explain API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cluster-allocation-explain) will help you to determine why.
+    You can use the [cat allocation API]({{es-apis}}operation/operation-cat-allocation) to track progress of this data migration. If some shards do not migrate then the [cluster allocation explain API]({{es-apis}}operation/operation-cluster-allocation-explain) will help you to determine why.
 
 3. Follow the steps in the [rolling restart process](docs-content://deploy-manage/maintenance/start-stop-services/full-cluster-restart-rolling-restart-procedures.md#restart-cluster-rolling) up to and including shutting the target node down.
 4. Ensure your cluster health is `yellow` or `green`, so that there is a copy of every shard assigned to at least one of the other nodes in your cluster.

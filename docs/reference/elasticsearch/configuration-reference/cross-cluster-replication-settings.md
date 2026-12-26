@@ -8,7 +8,7 @@ applies_to:
 
 # Cross-cluster replication settings [ccr-settings]
 
-These {{ccr}} settings can be dynamically updated on a live cluster with the [cluster update settings API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cluster-put-settings).
+These {{ccr}} settings can be dynamically updated on a live cluster with the [cluster update settings API]({{es-apis}}operation/operation-cluster-put-settings).
 
 
 ## Remote recovery settings [ccr-recovery-settings]

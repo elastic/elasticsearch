@@ -18,14 +18,14 @@ By default, {{es}} uses *adaptive replica selection* to route search requests. T
 * How long the eligible node took to run previous searches
 * Queue size of the eligible node’s `search` [threadpool](/reference/elasticsearch/configuration-reference/thread-pool-settings.md)
 
-Adaptive replica selection is designed to decrease search latency. However, you can disable adaptive replica selection by setting `cluster.routing.use_adaptive_replica_selection` to `false` using the [cluster settings API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cluster-put-settings). If disabled, {{es}} routes search requests using a round-robin method, which may result in slower searches.
+Adaptive replica selection is designed to decrease search latency. However, you can disable adaptive replica selection by setting `cluster.routing.use_adaptive_replica_selection` to `false` using the [cluster settings API]({{es-apis}}operation/operation-cluster-put-settings). If disabled, {{es}} routes search requests using a round-robin method, which may result in slower searches.
 
 
 ## Set a preference [shard-and-node-preference]
 
 By default, adaptive replica selection chooses from all eligible nodes and shards. However, you may only want data from a local node or want to route searches to a specific node based on its hardware. Or you may want to send repeated searches to the same shard to take advantage of caching.
 
-To limit the set of nodes and shards eligible for a search request, use the search API’s [`preference`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search) query parameter.
+To limit the set of nodes and shards eligible for a search request, use the search API’s [`preference`]({{es-apis}}operation/operation-search) query parameter.
 
 For example, the following request searches `my-index-000001` with a `preference` of `_local`. This restricts the search to shards on the local node. If the local node contains no shard copies of the index’s data, the request uses adaptive replica selection to another eligible node as a fallback.
 
@@ -139,5 +139,5 @@ GET /my-index-000001/_search?max_concurrent_shard_requests=3
 ```
 % TEST[setup:my_index]
 
-You can also use the `action.search.shard_count.limit` cluster setting to set a search shard limit and reject requests that hit too many shards. You can configure `action.search.shard_count.limit` using the [cluster settings API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cluster-put-settings).
+You can also use the `action.search.shard_count.limit` cluster setting to set a search shard limit and reject requests that hit too many shards. You can configure `action.search.shard_count.limit` using the [cluster settings API]({{es-apis}}operation/operation-cluster-put-settings).
 

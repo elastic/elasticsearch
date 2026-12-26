@@ -46,7 +46,7 @@ To create a new Sandfly Security content crawler:
 
 #### Use the API [es-connectors-sandfly-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Sandfly Security content crawler.
+You can use the {{es}} [Create connector API]({{es-apis}}group/endpoint-connector) to create a new self-managed Sandfly Security content crawler.
 
 For example:
 
@@ -104,7 +104,7 @@ Note the `encoded` return values from the response:
 :::::
 
 
-Refer to the [{{es}} API documentation](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) for details of all available Connector APIs.
+Refer to the [{{es}} API documentation]({{es-apis}}group/endpoint-connector) for details of all available Connector APIs.
 
 
 ### Usage [es-connectors-sandfly-client-usage]

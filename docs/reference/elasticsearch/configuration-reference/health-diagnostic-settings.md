@@ -10,7 +10,7 @@ applies_to:
 # Health diagnostic settings in {{es}} [health-diagnostic-settings]
 
 
-The following are the *expert-level* settings available for configuring an internal diagnostics service. The output of this service is currently exposed through the Health API [Health API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-health-report). It is not recommended to change any of these from their default values.
+The following are the *expert-level* settings available for configuring an internal diagnostics service. The output of this service is currently exposed through the Health API [Health API]({{es-apis}}operation/operation-health-report). It is not recommended to change any of these from their default values.
 
 ## Cluster level settings [_cluster_level_settings_2]
 

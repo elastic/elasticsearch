@@ -10,7 +10,7 @@ mapped_pages:
 # Alias field type [field-alias]
 
 
-An `alias` mapping defines an alternate name for a field in the index. The alias can be used in place of the target field in [search](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-search) requests, and selected other APIs like [field capabilities](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-field-caps).
+An `alias` mapping defines an alternate name for a field in the index. The alias can be used in place of the target field in [search]({{es-apis}}group/endpoint-search) requests, and selected other APIs like [field capabilities]({{es-apis}}operation/operation-field-caps).
 
 ```console
 PUT trips
@@ -85,7 +85,7 @@ GET /_search
 ```
 % TEST[continued]
 
-Currently only the search and field capabilities APIs will accept and resolve field aliases. Other APIs that accept field names, such as [term vectors](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-termvectors), cannot be used with field aliases.
+Currently only the search and field capabilities APIs will accept and resolve field aliases. Other APIs that accept field names, such as [term vectors]({{es-apis}}operation/operation-termvectors), cannot be used with field aliases.
 
 Finally, some queries, such as `terms`, `geo_shape`, and `more_like_this`, allow for fetching query information from an indexed document. Because field aliases aren’t supported when fetching documents, the part of the query that specifies the lookup path cannot refer to a field by its alias.
 

@@ -32,7 +32,7 @@ This group contains queries which do not fit into the other groups:
 :   A query that promotes selected documents over others matching a given query.
 
 [`rule` query](/reference/query-languages/query-dsl/query-dsl-rule-query.md)
-:   A query that supports applying query-based contextual rules, defined using the [Query Rules API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-query_rules), to a given query.
+:   A query that supports applying query-based contextual rules, defined using the [Query Rules API]({{es-apis}}group/endpoint-query_rules), to a given query.
 
 
 

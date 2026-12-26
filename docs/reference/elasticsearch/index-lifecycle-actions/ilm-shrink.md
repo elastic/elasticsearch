@@ -7,7 +7,7 @@ mapped_pages:
 
 Phases allowed: hot, warm.
 
-[Blocks writes](/reference/elasticsearch/index-settings/index-block.md#index-blocks-write) on a source index and shrinks it into a new index with fewer primary shards. The name of the resulting index is `shrink-<random-uuid>-<original-index-name>`. This action corresponds to the [shrink API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-shrink).
+[Blocks writes](/reference/elasticsearch/index-settings/index-block.md#index-blocks-write) on a source index and shrinks it into a new index with fewer primary shards. The name of the resulting index is `shrink-<random-uuid>-<original-index-name>`. This action corresponds to the [shrink API]({{es-apis}}operation/operation-indices-shrink).
 
 After the `shrink` action, any aliases that pointed to the source index point to the new shrunken index. If {{ilm-init}} performs the `shrink` action on a backing index for a data stream, the shrunken index replaces the source index in the stream. You cannot perform the `shrink` action on a write index.
 
@@ -16,7 +16,7 @@ To use the `shrink` action in the `hot` phase, the `rollover` action **must** be
 The shrink action will unset the index’s `index.routing.allocation.total_shards_per_node` setting, meaning that there will be no limit. This is to ensure that all shards of the index can be copied to a single node. This setting change will persist on the index even after the step completes.
 
 ::::{important}
-If the shrink action is used on a [follower index](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ccr-follow), policy execution waits until the leader index rolls over (or is [otherwise marked complete](docs-content://manage-data/lifecycle/index-lifecycle-management/skip-rollover.md)), then converts the follower index into a regular index with the [unfollow](/reference/elasticsearch/index-lifecycle-actions/ilm-unfollow.md) action before performing the shrink operation.
+If the shrink action is used on a [follower index]({{es-apis}}operation/operation-ccr-follow), policy execution waits until the leader index rolls over (or is [otherwise marked complete](docs-content://manage-data/lifecycle/index-lifecycle-management/skip-rollover.md)), then converts the follower index into a regular index with the [unfollow](/reference/elasticsearch/index-lifecycle-actions/ilm-unfollow.md) action before performing the shrink operation.
 ::::
 
 

@@ -39,7 +39,7 @@ An entire cluster may be set to read-only with the following setting:
 :   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Identical to `cluster.blocks.read_only` but allows to delete indices to free up resources. Defaults to `false`.
 
 ::::{warning}
-Don’t rely on this setting to prevent changes to your cluster. Any user with access to the [cluster-update-settings](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cluster-put-settings) API can make the cluster read-write again.
+Don’t rely on this setting to prevent changes to your cluster. Any user with access to the [cluster-update-settings]({{es-apis}}operation/operation-cluster-put-settings) API can make the cluster read-write again.
 ::::
 
 
@@ -56,7 +56,7 @@ We do not recommend increasing these limits beyond the defaults. Clusters with m
 ::::
 
 
-If an operation, such as creating a new index, restoring a snapshot of an index, or opening a closed index would lead to the number of shards in the cluster going over this limit, the operation will fail with an error indicating the shard limit. To resolve this, either scale out your cluster by adding nodes, or [delete some indices](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-delete) to bring the number of shards below the limit.
+If an operation, such as creating a new index, restoring a snapshot of an index, or opening a closed index would lead to the number of shards in the cluster going over this limit, the operation will fail with an error indicating the shard limit. To resolve this, either scale out your cluster by adding nodes, or [delete some indices]({{es-apis}}operation/operation-indices-delete) to bring the number of shards below the limit.
 
 If a cluster is already over the limit, perhaps due to changes in node membership or setting changes, all operations that create or open indices will fail.
 
@@ -112,7 +112,7 @@ PUT /_cluster/settings
 ```
 
 ::::{important}
-User-defined cluster metadata is not intended to store sensitive or confidential information. Any information stored in user-defined cluster metadata will be viewable by anyone with access to the [Cluster Get Settings](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cluster-get-settings) API, and is recorded in the {{es}} logs.
+User-defined cluster metadata is not intended to store sensitive or confidential information. Any information stored in user-defined cluster metadata will be viewable by anyone with access to the [Cluster Get Settings]({{es-apis}}operation/operation-cluster-get-settings) API, and is recorded in the {{es}} logs.
 ::::
 
 
@@ -126,7 +126,7 @@ The cluster state maintains index tombstones to explicitly denote indices that h
 
 If {{es}} encounters index data that is absent from the current cluster state, those indices are considered to be dangling. For example, this can happen if you delete more than `cluster.indices.tombstones.size` indices while an {{es}} node is offline.
 
-You can use the [Dangling indices API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-indices) to manage this situation.
+You can use the [Dangling indices API]({{es-apis}}group/endpoint-indices) to manage this situation.
 
 
 ## Logger [cluster-logger]

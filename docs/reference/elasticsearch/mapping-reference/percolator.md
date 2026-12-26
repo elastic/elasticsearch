@@ -47,7 +47,7 @@ PUT my-index-000001/_doc/match_value
 ```
 
 ::::{important}
-Fields referred to in a percolator query must **already** exist in the mapping associated with the index used for percolation. In order to make sure these fields exist, add or update a mapping via the [create index](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-create) or [update mapping](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-put-mapping) APIs.
+Fields referred to in a percolator query must **already** exist in the mapping associated with the index used for percolation. In order to make sure these fields exist, add or update a mapping via the [create index]({{es-apis}}operation/operation-indices-create) or [update mapping]({{es-apis}}operation/operation-indices-put-mapping) APIs.
 
 ::::
 
@@ -57,7 +57,7 @@ Fields referred to in a percolator query must **already** exist in the mapping a
 
 Reindexing percolator queries is sometimes required to benefit from improvements made to the `percolator` field type in new releases.
 
-Reindexing percolator queries can be reindexed by using the [reindex api](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-reindex). Lets take a look at the following index with a percolator field type:
+Reindexing percolator queries can be reindexed by using the [reindex api]({{es-apis}}operation/operation-reindex). Lets take a look at the following index with a percolator field type:
 
 ```console
 PUT index

@@ -40,7 +40,7 @@ To create a new Zoom content crawler:
 
 #### Use the API [es-connectors-zoom-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Zoom content crawler.
+You can use the {{es}} [Create connector API]({{es-apis}}group/endpoint-connector) to create a new self-managed Zoom content crawler.
 
 For example:
 
@@ -98,14 +98,14 @@ To create an API key for the content crawler:
 :::::
 
 
-Refer to the [{{es}} API documentation](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) for details of all available Connector APIs.
+Refer to the [{{es}} API documentation]({{es-apis}}group/endpoint-connector) for details of all available Connector APIs.
 
 
 ### Usage [es-connectors-zoom-client-connector-usage]
 
 To use this content crawler in the UI, select the **Zoom** tile when creating a new content crawler on the **{{content-crawlers-app}}** page (**Content connectors** in earlier versions).
 
-If you’re already familiar with how content crawlers work, you can also use the [Connector APIs](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector).
+If you’re already familiar with how content crawlers work, you can also use the [Connector APIs]({{es-apis}}group/endpoint-connector).
 
 For additional operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
 

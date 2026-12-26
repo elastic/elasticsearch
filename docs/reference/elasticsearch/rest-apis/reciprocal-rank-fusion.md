@@ -30,14 +30,14 @@ return score
 ## Reciprocal rank fusion API [rrf-api]
 
 ::::{admonition} New API reference
-For the most up-to-date API details, refer to [Search APIs](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-search).
+For the most up-to-date API details, refer to [Search APIs]({{es-apis}}group/endpoint-search).
 
 ::::
 
 
-You can use RRF as part of a [search](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search) to combine and rank documents using separate sets of top documents (result sets) from a combination of [child retrievers](/reference/elasticsearch/rest-apis/retrievers.md) using an [RRF retriever](/reference/elasticsearch/rest-apis/retrievers/rrf-retriever.md). A minimum of **two** child retrievers is required for ranking.
+You can use RRF as part of a [search]({{es-apis}}operation/operation-search) to combine and rank documents using separate sets of top documents (result sets) from a combination of [child retrievers](/reference/elasticsearch/rest-apis/retrievers.md) using an [RRF retriever](/reference/elasticsearch/rest-apis/retrievers/rrf-retriever.md). A minimum of **two** child retrievers is required for ranking.
 
-An RRF retriever is an optional object defined as part of a search request’s [retriever parameter](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search#request-body-retriever). The RRF retriever object contains the following parameters:
+An RRF retriever is an optional object defined as part of a search request’s [retriever parameter]({{es-apis}}operation/operation-search#req-retriever). The RRF retriever object contains the following parameters:
 
 `retrievers`
 :   (Required, array of retriever objects)
@@ -54,7 +54,7 @@ An RRF retriever is an optional object defined as part of a search request’s [
 `rank_window_size`
 :   (Optional, integer)
 
-    This value determines the size of the individual result sets per query. A higher value will improve result relevance at the cost of performance. The final ranked result set is pruned down to the search request’s [size](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search#search-size-param). `rank_window_size` must be greater than or equal to `size` and greater than or equal to `1`. Defaults to the `size` parameter.
+    This value determines the size of the individual result sets per query. A higher value will improve result relevance at the cost of performance. The final ranked result set is pruned down to the search request’s [size]({{es-apis}}operation/operation-search#query-size). `rank_window_size` must be greater than or equal to `size` and greater than or equal to `1`. Defaults to the `size` parameter.
 
 
 An example request using RRF:
@@ -106,7 +106,7 @@ Note that if `k` from a knn search is larger than `rank_window_size`, the result
 The `rrf` retriever supports:
 
 * [aggregations](/reference/aggregations/index.md)
-* [from](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search#search-from-param)
+* [from]({{es-apis}}operation/operation-search#query-from)
 * [suggesters](/reference/elasticsearch/rest-apis/search-suggesters.md)
 * [highlighting](/reference/elasticsearch/rest-apis/highlighting.md)
 * [collapse](/reference/elasticsearch/rest-apis/collapse-search-results.md)
@@ -114,14 +114,14 @@ The `rrf` retriever supports:
 
 The `rrf` retriever does not currently support:
 
-* [scroll](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search#search-api-scroll-query-param)
-* [sort](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search#search-sort-param)
+* [scroll]({{es-apis}}operation/operation-search#query-scroll)
+* [sort]({{es-apis}}operation/operation-search#query-sort)
 * [rescore](/reference/elasticsearch/rest-apis/rescore-search-results.md#rescore)
 
 Using unsupported features as part of a search with an `rrf` retriever results in an exception.
 
 ::::{important}
-It is best to avoid providing a [point in time](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search#search-api-pit) as part of the request, as RRF creates one internally that is shared by all sub-retrievers to ensure consistent results.
+It is best to avoid providing a [point in time]({{es-apis}}operation/operation-search#req-pit) as part of the request, as RRF creates one internally that is shared by all sub-retrievers to ensure consistent results.
 ::::
 
 

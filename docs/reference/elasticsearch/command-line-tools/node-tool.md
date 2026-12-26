@@ -68,7 +68,7 @@ The tool provides a summary of the data to be deleted and asks for confirmation 
 
 ### Removing persistent cluster settings [_removing_persistent_cluster_settings]
 
-There may be situations where a node contains persistent cluster settings that prevent the cluster from forming. Since the cluster cannot form, it is not possible to remove these settings using the [Cluster update settings](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cluster-put-settings) API.
+There may be situations where a node contains persistent cluster settings that prevent the cluster from forming. Since the cluster cannot form, it is not possible to remove these settings using the [Cluster update settings]({{es-apis}}operation/operation-cluster-put-settings) API.
 
 The `elasticsearch-node remove-settings` tool allows you to forcefully remove those persistent settings from the on-disk cluster state. The tool takes a list of settings as parameters that should be removed, and also supports wildcard patterns.
 
@@ -82,7 +82,7 @@ The intended use is:
 
 ### Removing index settings [_removing_index_settings]
 
-There may be situations where an index contains index settings that prevent the cluster from forming. Since the cluster cannot form, it is not possible to remove these settings using the [Update index settings](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-put-settings) API.
+There may be situations where an index contains index settings that prevent the cluster from forming. Since the cluster cannot form, it is not possible to remove these settings using the [Update index settings]({{es-apis}}operation/operation-indices-put-settings) API.
 
 The `elasticsearch-node remove-index-settings` tool allows you to forcefully remove those index settings from the on-disk cluster state. The tool takes a list of index settings as parameters that should be removed, and also supports wildcard patterns.
 
@@ -182,7 +182,7 @@ However, if a node’s cluster has permanently failed then it may be desirable t
 
 For example, after unsafe cluster bootstrapping you will need to detach all the other surviving nodes from their old cluster so they can join the new, unsafely-bootstrapped cluster.
 
-Unsafe cluster bootstrapping is only possible if there is at least one surviving master-eligible node. If there are no remaining master-eligible nodes then the cluster metadata is completely lost. However, the individual data nodes also contain a copy of the index metadata corresponding with their shards. This sometimes allows a new cluster to import these shards as [dangling indices](/reference/elasticsearch/configuration-reference/local-gateway.md#dangling-indices). You can sometimes recover some indices after the loss of all main-eligible nodes in a cluster by creating a new cluster and then using the `elasticsearch-node detach-cluster` command to move any surviving nodes into this new cluster. Once the new cluster is fully formed, use the [Dangling indices API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-indices) to list, import or delete any dangling indices.
+Unsafe cluster bootstrapping is only possible if there is at least one surviving master-eligible node. If there are no remaining master-eligible nodes then the cluster metadata is completely lost. However, the individual data nodes also contain a copy of the index metadata corresponding with their shards. This sometimes allows a new cluster to import these shards as [dangling indices](/reference/elasticsearch/configuration-reference/local-gateway.md#dangling-indices). You can sometimes recover some indices after the loss of all main-eligible nodes in a cluster by creating a new cluster and then using the `elasticsearch-node detach-cluster` command to move any surviving nodes into this new cluster. Once the new cluster is fully formed, use the [Dangling indices API]({{es-apis}}group/endpoint-indices) to list, import or delete any dangling indices.
 
 There is a risk of data loss when importing a dangling index because data nodes may not have the most recent copy of the index metadata and do not have any information about [which shard copies are in-sync](docs-content://deploy-manage/distributed-architecture/reading-and-writing-documents.md). This means that a stale shard copy may be selected to be the primary, and some of the shards may be incompatible with the imported mapping.
 
@@ -199,7 +199,7 @@ The sequence of operations for using this tool are as follows:
 4. On each data node, run the `elasticsearch-node detach-cluster` tool as shown below. Verify that the tool reported `Node was successfully detached from the cluster`.
 5. If necessary, configure each data node to [discover the new cluster](docs-content://deploy-manage/distributed-architecture/discovery-cluster-formation/discovery-hosts-providers.md).
 6. Start each data node and verify that it has joined the new cluster.
-7. Wait for all recoveries to have completed, and investigate the data in the cluster to discover if any was lost during this process. Use the [Dangling indices API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-indices) to list, import or delete any dangling indices.
+7. Wait for all recoveries to have completed, and investigate the data in the cluster to discover if any was lost during this process. Use the [Dangling indices API]({{es-apis}}group/endpoint-indices) to list, import or delete any dangling indices.
 
 The message `Node was successfully detached from the cluster` does not mean that there has been no data loss, it just means that tool was able to complete its job.
 
@@ -275,7 +275,7 @@ Node successfully repurposed to no-master and no-data.
 
 ### Removing persistent cluster settings [_removing_persistent_cluster_settings_2]
 
-If your nodes contain persistent cluster settings that prevent the cluster from forming, i.e., can’t be removed using the [Cluster update settings](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cluster-put-settings) API, you can run the following commands to remove one or more cluster settings.
+If your nodes contain persistent cluster settings that prevent the cluster from forming, i.e., can’t be removed using the [Cluster update settings]({{es-apis}}operation/operation-cluster-put-settings) API, you can run the following commands to remove one or more cluster settings.
 
 ```txt
 node$ ./bin/elasticsearch-node remove-settings xpack.monitoring.exporters.my_exporter.host

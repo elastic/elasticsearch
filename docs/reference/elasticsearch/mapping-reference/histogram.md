@@ -69,7 +69,7 @@ To save space, zero-count buckets are not stored in the histogram doc values. As
 
 ## Examples [histogram-ex]
 
-The following [create index](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-create) API request creates a new index with two field mappings:
+The following [create index]({{es-apis}}operation/operation-indices-create) API request creates a new index with two field mappings:
 
 * `my_histogram`, a `histogram` field used to store percentile data
 * `my_text`, a `keyword` field used to store a title for the histogram
@@ -90,7 +90,7 @@ PUT my-index-000001
 }
 ```
 
-The following [index](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-create) API requests store pre-aggregated for two histograms: `histogram_1` and `histogram_2`.
+The following [index]({{es-apis}}operation/operation-create) API requests store pre-aggregated for two histograms: `histogram_1` and `histogram_2`.
 
 ```console
 PUT my-index-000001/_doc/1

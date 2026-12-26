@@ -146,7 +146,7 @@ For example, with `"dynamic": false`, a field `f` that is first read with `LOAD`
 
 The same applies to the keys of an object that you map afterwards as a field whose type takes an object as its value, such as `geo_point`, a range type, or `histogram`. With `"dynamic": false`, a document holding `{"location": {"lat": 1.5, "lon": 2.5}}` returns `1.5` and `2.5` for `location.lat` and `location.lon` while `location` is unmapped. After you map `location` as `geo_point`, {{esql}} no longer loads `location.lat` and `location.lon` from `_source`. They are `null`, also for the documents that were indexed before the mapping, even though `_source` still contains them.
 
-The value is not lost. It remains in `_source`, and the [get API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-get) still returns it. To make the older documents readable through the mapped field, rewrite them, for example with the [update by query API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-update-by-query) or by [reindexing](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-reindex) into an index with the new mapping.
+The value is not lost. It remains in `_source`, and the [get API]({{es-apis}}operation/operation-get) still returns it. To make the older documents readable through the mapped field, rewrite them, for example with the [update by query API]({{es-apis}}operation/operation-update-by-query) or by [reindexing]({{es-apis}}operation/operation-reindex) into an index with the new mapping.
 
 ### Other restrictions [esql-unmapped-fields-other-restrictions]
 

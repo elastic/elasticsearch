@@ -12,7 +12,7 @@ To give you insight into what deprecated features you’re using, {{es}}:
 
 * Returns a `Warn` HTTP header whenever you submit a request that uses deprecated functionality.
 * [Logs deprecation warnings](docs-content://deploy-manage/monitor/logging-configuration/update-elasticsearch-logging-levels.md#deprecation-logging) when deprecated functionality is used.
-* [Provides a deprecation info API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-migration-deprecations) that scans a cluster’s configuration and mappings for deprecated functionality.
+* [Provides a deprecation info API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-migration-deprecations) that scans a cluster’s configuration and mappings for deprecated functionality.
 
 % ## Next version [elasticsearch-nextversion-deprecations]
 <%

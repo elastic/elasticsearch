@@ -1,0 +1,6 @@
+area: Snapshot/Restore
+issues:
+ - 171035
+pr: 171654
+summary: Prevent truncated reads when a larger blob replaces an Azure snapshot repository blob during a full read
+type: bug

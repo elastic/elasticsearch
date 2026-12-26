@@ -160,7 +160,7 @@ public class AzureBlobContainerRetriesTests extends AbstractBlobContainerRetries
 
     public void testReadBlobWithRetries() throws Exception {
         final int maxRetries = randomIntBetween(1, 5);
-        final CountDown countDownHead = new CountDown(maxRetries);
+        final AtomicInteger headCalls = new AtomicInteger();
         final CountDown countDownGet = new CountDown(maxRetries);
         final byte[] bytes = randomBlobContent();
         final BlobContainer blobContainer = createBlobContainer(maxRetries);
@@ -168,14 +168,7 @@ public class AzureBlobContainerRetriesTests extends AbstractBlobContainerRetries
             try {
                 Streams.readFully(exchange.getRequestBody());
                 if ("HEAD".equals(exchange.getRequestMethod())) {
-                    if (countDownHead.countDown()) {
-                        exchange.getResponseHeaders().add("Content-Type", "application/octet-stream");
-                        exchange.getResponseHeaders().add("x-ms-blob-content-length", String.valueOf(bytes.length));
-                        exchange.getResponseHeaders().add("Content-Length", String.valueOf(bytes.length));
-                        exchange.getResponseHeaders().add("x-ms-blob-type", "blockblob");
-                        exchange.sendResponseHeaders(RestStatus.OK.getStatus(), -1);
-                        return;
-                    }
+                    headCalls.incrementAndGet();
                 } else if ("GET".equals(exchange.getRequestMethod())) {
                     if (countDownGet.countDown()) {
                         final int rangeStart = getRangeStart(exchange);
@@ -201,7 +194,7 @@ public class AzureBlobContainerRetriesTests extends AbstractBlobContainerRetries
 
         try (InputStream inputStream = blobContainer.readBlob(randomRetryingPurpose(), "read_blob_max_retries")) {
             assertArrayEquals(bytes, BytesReference.toBytes(Streams.readFully(inputStream)));
-            assertThat(countDownHead.isCountedDown(), is(true));
+            assertThat(headCalls.get(), equalTo(0));
             assertThat(countDownGet.isCountedDown(), is(true));
         }
     }
@@ -253,7 +246,8 @@ public class AzureBlobContainerRetriesTests extends AbstractBlobContainerRetries
     private void sendResponse(String eTag, byte[] blobContents, HttpExchange exchange, boolean partial) throws IOException {
         final var ranges = getRanges(exchange);
         final int start = Math.toIntExact(ranges.start());
-        final int end = partial ? randomIntBetween(start, Math.toIntExact(ranges.end())) : Math.toIntExact(ranges.end());
+        final int lastByte = Math.toIntExact(Math.min(ranges.end(), blobContents.length - 1));
+        final int end = partial ? randomIntBetween(start, lastByte) : lastByte;
         final var contents = Arrays.copyOfRange(blobContents, start, end + 1);
 
         logger.info("---> responding to: {} -> {} (sending chunk of size {})", ranges.start(), ranges.end(), contents.length);
@@ -679,7 +673,7 @@ public class AzureBlobContainerRetriesTests extends AbstractBlobContainerRetries
             assertArrayEquals(bytes, BytesReference.toBytes(Streams.readFully(inputStream)));
 
             // It does round robin, first tries on the primary, then on the secondary
-            assertThat(failedHeadCalls.get(), equalTo(1));
+            assertThat(failedHeadCalls.get(), equalTo(0));
             assertThat(failedGetCalls.get(), equalTo(1));
         }
     }
@@ -697,11 +691,8 @@ public class AzureBlobContainerRetriesTests extends AbstractBlobContainerRetries
                 } else if ("GET".equals(exchange.getRequestMethod())) {
                     final int rangeStart = getRangeStart(exchange);
                     assertThat(rangeStart, lessThan(blobContents.length));
-                    final OptionalInt rangeEnd = getRangeEnd(exchange);
-                    assertTrue(rangeEnd.isPresent());
-                    assertThat(rangeEnd.getAsInt(), greaterThanOrEqualTo(rangeStart));
-                    final int requestedLength = (rangeEnd.getAsInt() - rangeStart) + 1;
-                    assertThat(requestedLength, lessThanOrEqualTo(blobContents.length - rangeStart));
+                    assertTrue(getRangeEnd(exchange).isEmpty());
+                    final int requestedLength = blobContents.length - rangeStart;
                     assertThat(requestedLength, greaterThan(incompleteLength));
                     addSuccessfulDownloadHeaders(exchange, blobContents, requestedLength);
                     exchange.sendResponseHeaders(RestStatus.OK.getStatus(), requestedLength);

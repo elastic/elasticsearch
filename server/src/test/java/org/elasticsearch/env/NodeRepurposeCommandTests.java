@@ -23,6 +23,7 @@ import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.CheckedRunnable;
+import org.elasticsearch.gateway.MetadataStateFormat;
 import org.elasticsearch.gateway.PersistedClusterStateService;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexVersion;
@@ -132,9 +133,13 @@ public class NodeRepurposeCommandTests extends ESTestCase {
         int shardCount = randomIntBetween(1, 10);
         boolean verbose = randomBoolean();
         boolean hasClusterState = randomBoolean();
-        createIndexDataFiles(dataMasterSettings, shardCount, hasClusterState);
+        createIndexDataFiles(dataMasterSettings, shardCount, hasClusterState, true);
 
-        String messageText = NodeRepurposeCommand.noMasterMessage(1, environment.dataDirs().length * shardCount, 0);
+        String messageText = NodeRepurposeCommand.noMasterMessage(
+            1,
+            environment.dataDirs().length * shardCount,
+            environment.dataDirs().length
+        );
 
         Matcher<String> outputMatcher = allOf(
             containsString(messageText),
@@ -143,21 +148,19 @@ public class NodeRepurposeCommandTests extends ESTestCase {
         );
 
         verifyUnchangedOnAbort(noDataNoMasterSettings, outputMatcher, verbose);
-
-        // verify test setup
-        expectThrows(IllegalStateException.class, () -> new NodeEnvironment(noDataNoMasterSettings, environment).close());
+        assertIndexData(environment.dataDirs().length * shardCount, true);
 
         verifySuccess(noDataNoMasterSettings, outputMatcher, verbose);
 
-        // verify cleaned.
-        new NodeEnvironment(noDataNoMasterSettings, environment).close();
+        // verify that both the shard data and the index metadata were removed
+        assertIndexData(0, false);
     }
 
     public void testCleanupShardData() throws Exception {
         int shardCount = randomIntBetween(1, 10);
         boolean verbose = randomBoolean();
         boolean hasClusterState = randomBoolean();
-        createIndexDataFiles(dataMasterSettings, shardCount, hasClusterState);
+        createIndexDataFiles(dataMasterSettings, shardCount, hasClusterState, true);
 
         Matcher<String> matcher = allOf(
             containsString(NodeRepurposeCommand.shardMessage(environment.dataDirs().length * shardCount, 1)),
@@ -167,14 +170,68 @@ public class NodeRepurposeCommandTests extends ESTestCase {
         );
 
         verifyUnchangedOnAbort(noDataMasterSettings, matcher, verbose);
-
-        // verify test setup
-        expectThrows(IllegalStateException.class, () -> new NodeEnvironment(noDataMasterSettings, environment).close());
+        assertIndexData(environment.dataDirs().length * shardCount, true);
 
         verifySuccess(noDataMasterSettings, matcher, verbose);
 
-        // verify clean.
-        new NodeEnvironment(noDataMasterSettings, environment).close();
+        // verify that the shard data was removed, but the index metadata and the cluster metadata were left alone
+        assertIndexData(0, true);
+        assertClusterMetadataRetained(hasClusterState);
+    }
+
+    /**
+     * Assert on the contents of the index's folders on disk.
+     *
+     * @param expectedShardDirs the exact number of shard data directories expected, across all data paths
+     * @param expectIndexMetadata whether the {@link MetadataStateFormat#STATE_DIR_NAME} index metadata directories are expected to exist in
+     *                            every data path, or to be absent from all of them
+     */
+    private void assertIndexData(int expectedShardDirs, boolean expectIndexMetadata) throws IOException {
+        int shardDirs = 0;
+        try (NodeEnvironment env = new NodeEnvironment(dataMasterSettings, environment)) {
+            for (Path indexPath : env.indexPaths(INDEX)) {
+                if (Files.isDirectory(indexPath) == false) {
+                    continue;
+                }
+                try (Stream<Path> children = Files.list(indexPath)) {
+                    for (Path child : children.toList()) {
+                        // shard data directories are named after the shard number; ignore anything else (e.g. the extra files that the
+                        // mock filesystem randomly adds)
+                        if (child.getFileName().toString().chars().allMatch(Character::isDigit)) {
+                            assertTrue(child + " should be a shard directory", Files.isDirectory(child));
+                            shardDirs += 1;
+                        }
+                    }
+                }
+                assertEquals(
+                    "index metadata in " + indexPath,
+                    expectIndexMetadata,
+                    Files.exists(indexPath.resolve(MetadataStateFormat.STATE_DIR_NAME))
+                );
+            }
+        }
+        assertEquals("number of shard directories", expectedShardDirs, shardDirs);
+    }
+
+    /**
+     * Assert that the node's cluster metadata, which the command must never remove, can still be loaded and (if it was written) still
+     * describes the index.
+     */
+    private void assertClusterMetadataRetained(boolean expectIndexInClusterState) throws IOException {
+        try (NodeEnvironment env = new NodeEnvironment(dataMasterSettings, environment)) {
+            final var nodeMetadata = PersistedClusterStateService.nodeMetadata(env.nodeDataPaths());
+            assertNotNull("node metadata must be retained", nodeMetadata);
+            final var onDiskState = new PersistedClusterStateService(
+                env.nodeDataPaths(),
+                nodeMetadata.nodeId(),
+                xContentRegistry(),
+                new ClusterSettings(dataMasterSettings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS),
+                () -> 0L,
+                ESTestCase::randomBoolean
+            ).loadBestOnDiskState();
+            assertFalse("cluster metadata must be retained", onDiskState.empty());
+            assertEquals(expectIndexInClusterState, onDiskState.metadata.getProject().hasIndex(INDEX.getName()));
+        }
     }
 
     static void verifySuccess(Settings settings, Matcher<String> outputMatcher, boolean verbose) throws Exception {
@@ -225,6 +282,11 @@ public class NodeRepurposeCommandTests extends ESTestCase {
     }
 
     private void createIndexDataFiles(Settings settings, int shardCount, boolean writeClusterState) throws IOException {
+        createIndexDataFiles(settings, shardCount, writeClusterState, false);
+    }
+
+    private void createIndexDataFiles(Settings settings, int shardCount, boolean writeClusterState, boolean writeIndexMetadata)
+        throws IOException {
         int shardDataDirNumber = randomInt(10);
         Environment environment = TestEnvironment.newEnvironment(settings);
         try (NodeEnvironment env = new NodeEnvironment(settings, environment)) {
@@ -257,6 +319,10 @@ public class NodeRepurposeCommandTests extends ESTestCase {
                 }
             }
             for (Path path : env.indexPaths(INDEX)) {
+                if (writeIndexMetadata) {
+                    final Path stateDir = Files.createDirectories(path.resolve(MetadataStateFormat.STATE_DIR_NAME));
+                    Files.writeString(stateDir.resolve("state-0.st"), "dummy index metadata");
+                }
                 for (int i = 0; i < shardCount; ++i) {
                     Files.createDirectories(path.resolve(Integer.toString(shardDataDirNumber)));
                     shardDataDirNumber += randomIntBetween(1, 10);

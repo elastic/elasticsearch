@@ -1,0 +1,5 @@
+area: Cluster Coordination
+issues: []
+pr: 171339
+summary: Drop startup checks for stray data
+type: enhancement

@@ -47,7 +47,7 @@ bin/elasticsearch-node ...
 
 ### Changing the role of a node [node-tool-repurpose]
 
-There may be situations where you want to repurpose a node without following the [proper repurposing processes](docs-content://deploy-manage/distributed-architecture/clusters-nodes-shards/node-roles.md#change-node-role). The `elasticsearch-node repurpose` tool allows you to delete any excess on-disk data and start a node after repurposing it.
+There may be situations where you want to repurpose a node without following the [proper repurposing processes](docs-content://deploy-manage/distributed-architecture/clusters-nodes-shards/node-roles.md#change-node-role). The `elasticsearch-node repurpose` tool allows you to delete any excess on-disk data after repurposing it.
 
 The intended use is:
 

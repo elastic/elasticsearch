@@ -19,6 +19,7 @@ import org.elasticsearch.action.admin.indices.alias.Alias;
 import org.elasticsearch.action.admin.indices.create.CreateIndexClusterStateUpdateRequest;
 import org.elasticsearch.action.admin.indices.shrink.ResizeType;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.action.support.master.AcknowledgedResponse;
 import org.elasticsearch.action.support.master.ShardsAcknowledgedResponse;
 import org.elasticsearch.action.support.replication.ClusterStateCreationUtils;
 import org.elasticsearch.cluster.ClusterName;
@@ -28,6 +29,7 @@ import org.elasticsearch.cluster.EmptyClusterInfoService;
 import org.elasticsearch.cluster.TestShardRoutingRoleStrategies;
 import org.elasticsearch.cluster.block.ClusterBlockException;
 import org.elasticsearch.cluster.block.ClusterBlocks;
+import org.elasticsearch.cluster.coordination.FailedToCommitClusterStateException;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
@@ -38,6 +40,7 @@ import org.elasticsearch.cluster.routing.RoutingTable;
 import org.elasticsearch.cluster.routing.allocation.AllocationService;
 import org.elasticsearch.cluster.routing.allocation.DataTier;
 import org.elasticsearch.cluster.routing.allocation.ExistingShardsAllocator;
+import org.elasticsearch.cluster.routing.allocation.allocator.AllocationActionMultiListener;
 import org.elasticsearch.cluster.routing.allocation.allocator.BalancedShardsAllocator;
 import org.elasticsearch.cluster.routing.allocation.decider.AllocationDeciders;
 import org.elasticsearch.cluster.routing.allocation.decider.MaxRetryAllocationDecider;
@@ -49,6 +52,7 @@ import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.settings.IndexScopedSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
@@ -2623,6 +2627,42 @@ public class MetadataCreateIndexServiceTests extends ESTestCase {
         });
 
         assertThat("user-installed template must pass registryInstalledTemplate=false", captured[0], is(false));
+    }
+
+    public void testAckTimeoutBeforePublicationFailure() throws Exception {
+        final var reroute = new AllocationActionMultiListener<AcknowledgedResponse>(new ThreadContext(Settings.EMPTY));
+        final var future = new PlainActionFuture<AcknowledgedResponse>();
+        final var task = new MetadataCreateIndexService.CreateIndexClusterStateUpdateTask(
+            request,
+            TimeValue.ZERO,
+            ActionListener.assertOnce(future)
+        );
+        final var acks = task.getAckListener(reroute);
+
+        reroute.reroute().onResponse(null);
+        acks.onAckTimeout();
+        assertSame(AcknowledgedResponse.FALSE, future.result());
+
+        // The master can still fail to apply the committed state.
+        task.onFailure(new FailedToCommitClusterStateException("failed after commit"));
+    }
+
+    public void testPublicationFailureBeforeDelayedAckResponse() {
+        final var reroute = new AllocationActionMultiListener<AcknowledgedResponse>(new ThreadContext(Settings.EMPTY));
+        final var future = new PlainActionFuture<AcknowledgedResponse>();
+        final var task = new MetadataCreateIndexService.CreateIndexClusterStateUpdateTask(
+            request,
+            TimeValue.MINUS_ONE,
+            ActionListener.assertOnce(future)
+        );
+        final var failure = new FailedToCommitClusterStateException("failed after commit");
+
+        // The master's failed ack arrives first, but the response waits for the reroute.
+        task.getAckListener(reroute).onAckFailure(failure);
+        assertFalse(future.isDone());
+        task.onFailure(failure);
+        assertSame(failure, expectThrows(ExecutionException.class, future::result).getCause());
+        reroute.reroute().onResponse(null);
     }
 
     public void testBatchedIndexCreationAndReroute() {

@@ -21,7 +21,6 @@ public interface EsqlStreamSubscription {
 
     /**
      * Stops the stream because the listener needs no more pages. The query is cancelled.
-     * After this call, the stream makes no more calls to the listener.
      */
     void cancel();
 

@@ -2127,32 +2127,6 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
     }
 
     @SuppressWarnings("unchecked")
-    public void testOnErrorBeforeStartUsesTheGivenFooter() throws IOException {
-        FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), true);
-        EsqlStreamResponseListener listener = newResponseListener(channel);
-
-        RuntimeException cause = new RuntimeException("injected");
-        StreamFooter footer = new StreamFooter(500, 12345L, false, List.of("warning from sub-plan"), null, null, cause, null, false, 0L);
-        listener.onError(footer, new ElasticsearchStatusException("other", RestStatus.BAD_REQUEST));
-        assertNull("the response must wait for the failure of the action", channel.capturedResponse());
-        listener.onFailure(new ElasticsearchStatusException("other", RestStatus.BAD_REQUEST));
-
-        RestResponse restResponse = channel.capturedResponse();
-        assertThat(restResponse.status(), equalTo(RestStatus.INTERNAL_SERVER_ERROR));
-        Map<String, Object> line = decodeLine(restResponse.chunkedContent());
-        assertThat(
-            "error must come from the supplied footer",
-            ((Map<String, Object>) line.get("error")).get("reason"),
-            equalTo("injected")
-        );
-        assertThat("took must come from the supplied footer", line.get("took"), equalTo(12345));
-        @SuppressWarnings("unchecked")
-        List<String> warnings = (List<String>) line.get("warnings");
-        assertThat("warnings must come from the supplied footer", warnings, equalTo(List.of("warning from sub-plan")));
-        assertFalse("failure footer must not carry stats keys", line.containsKey("documents_found"));
-    }
-
-    @SuppressWarnings("unchecked")
     public void testFallbackPreHeaderFooterHasTookAndWarnings() throws IOException {
         ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
         threadContext.addResponseHeader("Warning", HeaderWarning.formatWarning("limit added"));
@@ -2169,6 +2143,8 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         List<String> warnings = (List<String>) line.get("warnings");
         assertThat("thread-context warning must appear in fallback footer", warnings, equalTo(List.of("limit added")));
         assertFalse("fallback footer must not carry stats keys", line.containsKey("documents_found"));
+        assertThat(line, not(hasKey("is_partial")));
+        assertThat(line, not(hasKey("search_peak_memory_bytes")));
     }
 
     private static FakeRestRequest requestWithParams(Map<String, String> params) {

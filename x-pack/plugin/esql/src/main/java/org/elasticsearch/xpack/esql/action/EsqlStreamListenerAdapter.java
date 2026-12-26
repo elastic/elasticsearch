@@ -26,7 +26,6 @@ import java.util.Objects;
 public final class EsqlStreamListenerAdapter implements EsqlStreamListener {
 
     private final EsqlStreamResponseListener delegate;
-    private volatile boolean started;
     private volatile EsqlStreamSubscription subscription;
     private volatile List<DataType> dataTypes;
     private volatile ZoneId zoneId;
@@ -40,7 +39,6 @@ public final class EsqlStreamListenerAdapter implements EsqlStreamListener {
         this.subscription = subscription;
         dataTypes = header.columns().stream().map(ColumnInfoImpl::type).toList();
         zoneId = header.zoneId();
-        started = true;
         delegate.onStarted(new EsqlStreamResponseListener.Header(header.columns()), new EsqlStreamResponseListener.Stream() {
             @Override
             public void request(long n) {
@@ -75,9 +73,7 @@ public final class EsqlStreamListenerAdapter implements EsqlStreamListener {
 
     @Override
     public void onError(@Nullable StreamFooter footer, Exception e) {
-        if (started) {
-            delegate.onFailure(toFooter(footer), e);
-        }
+        delegate.onFailure(toFooter(footer), e);
     }
 
     private static EsqlStreamResponseListener.Footer toFooter(@Nullable StreamFooter footer) {

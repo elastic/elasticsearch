@@ -79,7 +79,9 @@ public class DateExtract extends EsqlConfigurationFunction implements AnyNullIsN
                 file = "date",
                 tag = "docsDateExtractBusinessHours",
                 description = "Find all events that occurred outside of business hours (before 9 AM or after 5PM), on any given date:"
-            ) }
+            ),
+            @Example(file = "date", tag = "docsDateExtractByHour", description = "Count events by hour of the day:"),
+            @Example(file = "date", tag = "docsDateExtractHiresByYear", description = "Count hires per year:") }
     )
     public DateExtract(
         Source source,

@@ -59,7 +59,7 @@ public class AshProjectionMatrixTests extends ESTestCase {
 
         assertEquals(originalDim, restored.originalDim());
         assertEquals(nDims, restored.nDims());
-        assertArrayEquals(wT, restored.wT(), 0f);
+        assertArrayEquals(original.wT(), restored.wT(), 0f);
     }
 
     public void testProjectQueryApproximatesFloatProjection() {
@@ -104,9 +104,7 @@ public class AshProjectionMatrixTests extends ESTestCase {
             pm.write(out);
         }
 
-        // dims, kind, id, training sample size, retained energy, then W^T
-        long expectedSize = Integer.BYTES * 2L + Byte.BYTES + Long.BYTES * 2L + Integer.BYTES + Float.BYTES + (long) originalDim * nDims
-            * Float.BYTES;
+        long expectedSize = headerSize() + (long) nDims * (originalDim + Float.BYTES);
         assertEquals(expectedSize, pm.byteSize());
         assertEquals(pm.byteSize(), dataOut.size());
     }
@@ -127,7 +125,7 @@ public class AshProjectionMatrixTests extends ESTestCase {
         assertThat(restored.retainedEnergy(), equalTo(retainedEnergy));
         assertEquals(originalDim, restored.originalDim());
         assertEquals(nDims, restored.nDims());
-        assertArrayEquals(wT, restored.wT(), 0f);
+        assertArrayEquals(original.wT(), restored.wT(), 0f);
     }
 
     public void testLearnedFromAtLeast() {
@@ -175,14 +173,64 @@ public class AshProjectionMatrixTests extends ESTestCase {
         assertEquals(0, restored.nDims());
     }
 
-    public void testReadQueryProjectionQuantizesRowsAsTheyAreRead() throws IOException {
+    public void testLearnedRowsAreTheSameForDocumentsAndQueries() throws IOException {
+        float[] wt = { 127f, 0.49f, 1.04f, -2.9f, -63.5f, 0.7f, 1.2f, -1.6f, 0f, 0f, 0f, 0f };
+        float[] rounded = { 127f, 0f, 1f, -3f, -63.5f, 0.5f, 1f, -1.5f, 0f, 0f, 0f, 0f };
+        AshProjectionMatrix learned = matrix(wt, 4, 3);
+        assertArrayEquals(rounded, learned.wT(), 0f);
+        AshProjectionMatrix restored = writeAndRead(learned);
+        assertArrayEquals(rounded, restored.wT(), 0f);
+        assertArrayEquals(bytes(learned), bytes(restored));
+
+        // A basis vector scaled to 127 makes query quantization exact, so each query isolates a column of W^T.
+        AshQueryProjection projection = AshProjectionMatrix.readQueryProjection(serialize(learned));
+        assertEquals(learned.id(), projection.id());
+        for (int col = 0; col < 4; col++) {
+            float[] query = new float[4];
+            query[col] = 127f;
+            assertArrayEquals(ESVectorUtil.matrixVectorMultiply(rounded, 3, 4, query), projection.projectQuery(query), 0f);
+        }
+    }
+
+    public void testLearnedMatrixRetainsOnlyInt8RowsAndScales() {
+        int originalDim = 3072;
+        int nDims = 768;
+        AshProjectionMatrix learned = matrix(new float[originalDim * nDims], originalDim, nDims);
+        long payload = (long) nDims * (originalDim + Float.BYTES);
+        assertThat(learned.ramBytesUsed(), greaterThan(payload));
+        assertThat(learned.ramBytesUsed(), lessThan(payload + 1024));
+        assertEquals(headerSize() + payload, learned.byteSize());
+    }
+
+    public void testRejectsInvalidInt8Projection() throws IOException {
+        byte[] valid = bytes(matrix(new float[8], 4, 2));
+        for (float scale : new float[] { -1f, Float.NaN, Float.POSITIVE_INFINITY }) {
+            byte[] corrupt = valid.clone();
+            ByteBuffer.wrap(corrupt).order(ByteOrder.LITTLE_ENDIAN).putFloat(headerSize() + 8, scale);
+            expectThrows(CorruptIndexException.class, () -> AshProjectionMatrix.read(input(corrupt)));
+            expectThrows(CorruptIndexException.class, () -> AshProjectionMatrix.readQueryProjection(input(corrupt)));
+        }
+        ByteBuffer.wrap(valid).order(ByteOrder.LITTLE_ENDIAN).putInt(Integer.MAX_VALUE);
+        expectThrows(CorruptIndexException.class, () -> AshProjectionMatrix.readQueryProjection(input(valid)));
+    }
+
+    public void testReadLegacyQueryProjectionQuantizesRowsAsTheyAreRead() throws IOException {
         int originalDim = randomIntBetween(4, 100);
         int nDims = randomIntBetween(2, originalDim);
-        AshProjectionMatrix pm = matrix(AshUtils.randomGaussians(random(), originalDim * nDims), originalDim, nDims);
+        float[] wt = AshUtils.randomGaussians(random(), originalDim * nDims);
+        UUID id = UUID.randomUUID();
+        // Reproduce the old on-disk layout independently of the new writer.
+        ByteBuffer legacy = ByteBuffer.allocate(headerSize() + wt.length * Float.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        legacy.putInt(originalDim).putInt(nDims).put((byte) 1).putLong(id.getMostSignificantBits()).putLong(id.getLeastSignificantBits());
+        legacy.putInt(1000).putFloat(0.5f).asFloatBuffer().put(wt);
+        AshProjectionMatrix pm = AshProjectionMatrix.read(input(legacy.array()));
+        assertEquals(id, pm.id());
+        assertArrayEquals(wt, pm.wT(), 0f);
+        assertFalse(AshProjectionMatrix.readHeader(input(legacy.array())).learnedFromAtLeast(1000));
 
         // the reader never holds more than a row of the float W^T, which this input checks, and reads all of W^T through it
         AtomicLong floatsRead = new AtomicLong();
-        IndexInput rowByRow = new FilterIndexInput("row by row", serialize(pm)) {
+        IndexInput rowByRow = new FilterIndexInput("row by row", input(legacy.array())) {
             @Override
             public void readFloats(float[] dst, int offset, int len) throws IOException {
                 assertThat("read at most a row of W^T at a time", len, lessThanOrEqualTo(originalDim));
@@ -283,10 +331,9 @@ public class AshProjectionMatrixTests extends ESTestCase {
         int originalDim = randomIntBetween(4, 50);
         int nDims = randomIntBetween(2, originalDim);
         byte[] bytes = bytes(matrix(AshUtils.randomGaussians(random(), originalDim * nDims), originalDim, nDims));
-        // the kind follows the two dimensions: learned is 1, seeded is 2, and every other byte, including 0 for the stored
-        // but unlearned matrices of older snapshot builds, is unknown
+        // The kind follows the two dimensions: legacy float rows, a seed, or learned int8 rows.
         for (int kind = Byte.MIN_VALUE; kind <= Byte.MAX_VALUE; kind++) {
-            if (kind != 1 && kind != 2) {
+            if (kind != 1 && kind != 2 && kind != 3) {
                 bytes[2 * Integer.BYTES] = (byte) kind;
                 expectThrows(CorruptIndexException.class, () -> AshProjectionMatrix.readHeader(input(bytes)));
             }

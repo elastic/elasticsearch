@@ -244,14 +244,10 @@ public final class AsymmetricHashingQuantizer {
      * </ul>
      *
      * @param w      the projection matrix W in row-major order, shape (originalDim, nDims)
+     * @param wT     the encoder's expanded rows, shared across all postings lists of the field
      * @param matrix the projection matrix as stored with the segment, with W^T, shape (nDims, originalDim)
      */
-    record TrainedProjection(float[] w, AshProjectionMatrix matrix) {
-
-        /** The transposed projection matrix W^T in row-major order, shape (nDims, originalDim). */
-        float[] wT() {
-            return matrix.wT();
-        }
+    record TrainedProjection(float[] w, float[] wT, AshProjectionMatrix matrix) {
 
         /** Whether W may be inherited or warm-started at merge. */
         boolean learned() {
@@ -259,15 +255,16 @@ public final class AsymmetricHashingQuantizer {
         }
     }
 
-    /** A newly learned projection, with a new id. */
-    private static TrainedProjection newProjection(float[] wT, int originalDim, int nDims, int trainingSampleSize, float retainedEnergy) {
-        return withW(AshProjectionMatrix.of(wT, originalDim, nDims, UUID.randomUUID(), trainingSampleSize, retainedEnergy));
+    /** Round W in place so the encoder and the query share the same coefficients, including for a sum of flush samples. */
+    private AshProjectionMatrix newProjection(float[] wT, int originalDim, int nDims, int trainingSampleSize, float[] secondMoment) {
+        var rows = AshProjectionMatrix.QuantizedRows.quantize(wT, originalDim, nDims);
+        rows.expandInto(wT, originalDim);
+        // Rounding changes the energy slightly. Check future segments against the W that actually encoded the vectors.
+        float retained = retainedFraction(secondMoment, wT, originalDim, nDims);
+        return rows.asMatrix(originalDim, UUID.randomUUID(), trainingSampleSize, retained);
     }
 
-    /**
-     * The fraction of the energy of the second-moment matrix {@code secondMoment} that the subspace spanned by the
-     * orthonormal rows of {@code basisT} retains, see {@link AshProjectionMatrix#retainedEnergy}; 0 if it has none.
-     */
+    /** The fraction of the sample's energy retained by the rounded projection, or zero if the sample has none. */
     private float retainedFraction(float[] secondMoment, float[] basisT, int originalDim, int nDims) {
         double trace = AshUtils.trace(secondMoment, originalDim);
         return trace <= 0 ? 0f : (float) (AshUtils.retainedEnergy(secondMoment, basisT, originalDim, nDims, executor) / trace);
@@ -278,16 +275,16 @@ public final class AsymmetricHashingQuantizer {
      * share, see {@link AshProjectionMatrix#seeded}. Nothing is learned into it, so it is never inherited at merge.
      */
     TrainedProjection seededProjection(int originalDim, int nDims) {
-        return withW(AshProjectionMatrix.seeded(originalDim, nDims, seed, executor));
+        return unchangedProjection(AshProjectionMatrix.seeded(originalDim, nDims, seed, executor));
     }
 
-    private static TrainedProjection withW(AshProjectionMatrix matrix) {
-        return new TrainedProjection(ESVectorUtil.transposeMatrix(matrix.wT(), matrix.nDims(), matrix.originalDim()), matrix);
+    private static TrainedProjection withW(AshProjectionMatrix matrix, float[] wT) {
+        return new TrainedProjection(ESVectorUtil.transposeMatrix(wT, matrix.nDims(), matrix.originalDim()), wT, matrix);
     }
 
     /** An existing projection, unchanged, keeping its id and training sample size. */
     static TrainedProjection unchangedProjection(AshProjectionMatrix matrix) {
-        return withW(matrix);
+        return withW(matrix, matrix.wT());
     }
 
     /**
@@ -549,9 +546,10 @@ public final class AsymmetricHashingQuantizer {
         int originalDim
     ) throws IOException {
         int nDims = nDims(originalDim);
-        LearnedSubspace subspace = dominantSubspace(sample.secondMoment(), originalDim, nDims);
-        float[] wT = rotated(subspace.basisT(), vectors, count, centroids, originalDim, nDims);
-        return newProjection(wT, originalDim, nDims, sample.size(), subspace.retainedEnergy());
+        float[] basisT = dominantSubspace(sample.secondMoment(), originalDim, nDims);
+        float[] wT = rotated(basisT, vectors, count, centroids, originalDim, nDims);
+        var matrix = newProjection(wT, originalDim, nDims, sample.size(), sample.secondMoment());
+        return withW(matrix, wT);
     }
 
     /**
@@ -568,24 +566,17 @@ public final class AsymmetricHashingQuantizer {
         }
         int nDims = nDims(originalDim);
         try (Releasable ignored = reserve(secondMomentLearningBytes(originalDim, nDims), "ash_learn_shared")) {
-            LearnedSubspace subspace = dominantSubspace(secondMoment, originalDim, nDims);
-            float[] wT = randomlyRotated(subspace.basisT(), originalDim, nDims);
-            return newProjection(wT, originalDim, nDims, sampleSize, subspace.retainedEnergy()).matrix();
+            float[] basisT = dominantSubspace(secondMoment, originalDim, nDims);
+            float[] wT = randomlyRotated(basisT, originalDim, nDims);
+            return newProjection(wT, originalDim, nDims, sampleSize, secondMoment);
         }
     }
 
-    /**
-     * The orthonormal basis of the dominant {@code nDims}-dimensional subspace of a second-moment matrix, shape
-     * {@code (nDims, originalDim)}, and the fraction of the matrix's energy it retains.
-     */
-    private record LearnedSubspace(float[] basisT, float retainedEnergy) {}
-
-    private LearnedSubspace dominantSubspace(float[] secondMoment, int originalDim, int nDims) {
+    /** The orthonormal basis of the dominant subspace, shape {@code (nDims, originalDim)}, before rotation and rounding. */
+    private float[] dominantSubspace(float[] secondMoment, int originalDim, int nDims) {
         // Only the span of the top nDims eigenvectors matters, so we iterate to a subspace rather than
         // resolving eigenvectors, and then rotate it to spread the variance over the projected coordinates.
-        float[] pT = AshUtils.dominantSubspace(secondMoment, originalDim, nDims, seed, executor);
-        // before rotating, which does not change it
-        return new LearnedSubspace(pT, retainedFraction(secondMoment, pT, originalDim, nDims));
+        return AshUtils.dominantSubspace(secondMoment, originalDim, nDims, seed, executor);
     }
 
     /**
@@ -689,7 +680,8 @@ public final class AsymmetricHashingQuantizer {
             return unchangedProjection(candidate);
         }
         try (sample) {
-            double retained = retainedFraction(sample.sample().secondMoment(), candidate.wT(), originalDim, nDims(originalDim));
+            float[] wT = candidate.wT();
+            double retained = retainedFraction(sample.sample().secondMoment(), wT, originalDim, nDims(originalDim));
             boolean fits = retained >= (1 - retainedEnergyTolerance) * candidate.retainedEnergy();
             logger.debug(
                 "ASH reuse check: candidate [{}] retains [{}] of what it retained when learned, [{}]",
@@ -697,7 +689,7 @@ public final class AsymmetricHashingQuantizer {
                 retained / candidate.retainedEnergy(),
                 fits ? "reused" : "replaced"
             );
-            return fits ? unchangedProjection(candidate) : learnedFrom(sample.sample(), vectors, count, centroids, originalDim);
+            return fits ? withW(candidate, wT) : learnedFrom(sample.sample(), vectors, count, centroids, originalDim);
         }
     }
 
@@ -798,7 +790,7 @@ public final class AsymmetricHashingQuantizer {
                 sample.secondMoment(),
                 originalDim,
                 nDims(originalDim),
-                inherited.wT().clone(),
+                inherited.copyForRefinement(),
                 refineIterations,
                 executor
             );
@@ -820,9 +812,9 @@ public final class AsymmetricHashingQuantizer {
         int originalDim
     ) throws IOException {
         int nDims = nDims(originalDim);
-        float retainedEnergy = retainedFraction(refinement.secondMoment(), refinement.refinedT(), originalDim, nDims);
         float[] wT = rotated(refinement.refinedT(), vectors, count, centroids, originalDim, nDims);
-        return newProjection(wT, originalDim, nDims, refinement.sampleSize(), retainedEnergy);
+        var matrix = newProjection(wT, originalDim, nDims, refinement.sampleSize(), refinement.secondMoment());
+        return withW(matrix, wT);
     }
 
     /**

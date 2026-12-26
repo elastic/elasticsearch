@@ -486,7 +486,10 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             42L,
             executor()
         );
-        assertTrue(learnedQuantizer.train(ord -> vectors[ord], nVectors, dim, centroidGetter).learned());
+        var trained = learnedQuantizer.train(ord -> vectors[ord], nVectors, dim, centroidGetter);
+        assertTrue(trained.learned());
+        assertArrayEquals(trained.matrix().wT(), trained.wT(), 0f);
+        assertArrayEquals(ESVectorUtil.transposeMatrix(trained.wT(), trained.matrix().nDims(), dim), trained.w(), 0f);
 
         // Method.LEARNED with too few vectors falls back to random and reports not-learned.
         assertFalse(learnedQuantizer.train(ord -> vectors[ord], 1, dim, centroidGetter).learned());
@@ -515,7 +518,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         assertEquals(rank, nDims);
         assertTrue(trained.learned());
         assertEquals(dim * nDims, trained.wT().length);
-        assertOrthonormalRows(trained.wT(), nDims, dim, 1e-3f);
+        assertRoundedOrthonormalRows(trained.wT(), nDims, dim);
         for (int i = 0; i < dim; i++) {
             for (int j = 0; j < nDims; j++) {
                 assertEquals(trained.wT()[j * dim + i], trained.w()[i * nDims + j], 0f);
@@ -589,16 +592,16 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             inheritedSampleSize,
             0f
         );
-        float[] inherited = inheritedMatrix.wT();
-        float[] inheritedCopy = inherited.clone();
+        float[] inheritedCopy = inheritedMatrix.wT().clone();
 
         var refined = quantizer.trainWarmStart(ord -> vectors[ord], vectors.length, dim, centroidGetter, inheritedMatrix, 2);
 
-        assertArrayEquals("the inherited matrix is owned by the caller and must not be modified", inheritedCopy, inherited, 0f);
+        assertArrayEquals("the inherited matrix must not be modified", inheritedCopy, inheritedMatrix.wT(), 0f);
         assertTrue(refined.learned());
+        assertArrayEquals(refined.matrix().wT(), refined.wT(), 0f);
         assertNotEquals("a refined matrix is a new matrix", inheritedMatrix.id(), refined.matrix().id());
         assertEquals("refit to the merged sample", mergedSampleSize, refined.matrix().trainingSampleSize());
-        assertOrthonormalRows(refined.wT(), rank, dim, 1e-3f);
+        assertRoundedOrthonormalRows(refined.wT(), rank, dim);
         assertThat(capturedEnergy(planted, rank, refined.wT(), rank, dim), greaterThan(rank * 0.99f));
     }
 
@@ -626,7 +629,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             int nDims = quantizer.nDims(dim);
             assertTrue(trained.learned());
             assertEquals(dim * nDims, trained.wT().length);
-            assertOrthonormalRows(trained.wT(), nDims, dim, 1e-3f);
+            assertRoundedOrthonormalRows(trained.wT(), nDims, dim);
             for (int i = 0; i < dim; i++) {
                 for (int j = 0; j < nDims; j++) {
                     assertEquals(trained.wT()[j * dim + i], trained.w()[i * nDims + j], 0f);
@@ -778,12 +781,17 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             axes[i][i] = 1f;
         }
         var threeAxes = quantizer.train(ord -> axes[ord % 3], 300, dim, ord -> zero);
-        assertOrthonormalRows(threeAxes.wT(), nDims, dim, 1e-3f);
-        assertThat(capturedEnergy(identityRows(3, dim), 3, threeAxes.wT(), nDims, dim), greaterThan(3 - 1e-3f));
+        assertRoundedOrthonormalRows(threeAxes.wT(), nDims, dim);
+        // Measure the span independently of the small changes to row norms introduced by int8 rounding.
+        float[] basis = threeAxes.wT().clone();
+        AshUtils.orthonormalizeRows(basis, dim, nDims, executor());
+        assertThat(capturedEnergy(identityRows(3, dim), 3, basis, nDims, dim), greaterThan(3 - 1e-3f));
 
         var oneAxis = quantizer.train(ord -> axes[0], 300, dim, ord -> zero);
-        assertOrthonormalRows(oneAxis.wT(), nDims, dim, 1e-3f);
-        assertThat(capturedEnergy(identityRows(1, dim), 1, oneAxis.wT(), nDims, dim), greaterThan(1 - 1e-3f));
+        assertRoundedOrthonormalRows(oneAxis.wT(), nDims, dim);
+        basis = oneAxis.wT().clone();
+        AshUtils.orthonormalizeRows(basis, dim, nDims, executor());
+        assertThat(capturedEnergy(identityRows(1, dim), 1, basis, nDims, dim), greaterThan(1 - 1e-3f));
     }
 
     public void testWarmStartRotatesTheRefinedBasis() throws IOException {
@@ -816,7 +824,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
 
         assertTrue(warm.learned());
         assertNotEquals(cold.matrix().id(), warm.matrix().id());
-        assertOrthonormalRows(warm.wT(), nDims, dim, 1e-3f);
+        assertRoundedOrthonormalRows(warm.wT(), nDims, dim);
         double coldRatio = coordinateVarianceRatio(cold.wT(), nDims, dim, vectors);
         double warmRatio = coordinateVarianceRatio(warm.wT(), nDims, dim, vectors);
         assertThat("cold-trained variance ratio", coldRatio, lessThan(100.0));
@@ -959,11 +967,28 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             }
         }
         expected /= vectors.length;
-        assertThat((double) trained.matrix().retainedEnergy(), closeTo(expected, 1e-3));
+        assertArrayEquals(trained.matrix().wT(), trained.wT(), 0f);
+        assertThat((double) trained.matrix().retainedEnergy(), closeTo(expected, 1e-5));
         assertThat(
             quantizer.sampledRetainedEnergy(ord -> vectors[ord], vectors.length, ord -> centroid, dim, trained.w(), nDims),
-            closeTo(expected, 1e-3)
+            closeTo(expected, 1e-5)
         );
+    }
+
+    /** A projection learned from accumulated flushes must record the energy of the rows a later merge will read. */
+    public void testSharedProjectionRecordsRoundedEnergy() throws IOException {
+        int dim = 32;
+        int count = 10 * dim;
+        AsymmetricHashingQuantizer quantizer = reuseTestQuantizer();
+        int nDims = quantizer.nDims(dim);
+        float[] centroid = new float[dim];
+        float[][] vectors = VectorTestUtils.plantedVectors(random(), dim, 4, count, VectorTestUtils.plantedSubspace(random(), dim, 4));
+        var sample = quantizer.buildSecondMoment(ord -> vectors[ord], count, ord -> centroid, dim, count);
+        var shared = quantizer.learnedFromSecondMoment(sample.secondMoment(), sample.size(), dim);
+        var encoder = AsymmetricHashingQuantizer.unchangedProjection(shared);
+        assertArrayEquals(shared.wT(), encoder.wT(), 0f);
+        double measured = quantizer.sampledRetainedEnergy(ord -> vectors[ord], count, ord -> centroid, dim, encoder.w(), nDims);
+        assertThat((double) shared.retainedEnergy(), closeTo(measured, 1e-5));
     }
 
     /**
@@ -1177,7 +1202,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         );
 
         assertTrue(refined.learned());
-        assertOrthonormalRows(refined.wT(), dim, dim, 1e-3f);
+        assertRoundedOrthonormalRows(refined.wT(), dim, dim);
         assertFalse("Procrustes iterations were ignored", Arrays.equals(randomRotation.wT(), refined.wT()));
     }
 
@@ -1598,6 +1623,23 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             captured += ESVectorUtil.dotProduct(coordinates, coordinates);
         }
         return captured;
+    }
+
+    /** Each coefficient can move by half its row's quantization step. Bound the resulting error in each dot product. */
+    private static void assertRoundedOrthonormalRows(float[] rows, int count, int length) {
+        double[] errors = new double[count];
+        for (int i = 0; i < count; i++) {
+            float max = 0;
+            for (int j = 0; j < length; j++) {
+                max = Math.max(max, Math.abs(rows[i * length + j]));
+            }
+            errors[i] = Math.sqrt(length) * max / (2 * Byte.MAX_VALUE);
+            for (int j = 0; j <= i; j++) {
+                float dot = ESVectorUtil.dotProduct(rows, i * length, rows, j * length, length);
+                double tolerance = 1e-3 + errors[i] + errors[j] + errors[i] * errors[j];
+                assertEquals("rows " + i + " and " + j, i == j ? 1.0 : 0.0, dot, tolerance);
+            }
+        }
     }
 
     private static void assertOrthonormalRows(float[] rows, int count, int length, float tolerance) {

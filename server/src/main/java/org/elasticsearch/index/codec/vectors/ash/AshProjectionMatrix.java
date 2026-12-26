@@ -33,15 +33,22 @@ import java.util.UUID;
  * <pre>
  *   [int] originalDim (number of rows in W)
  *   [int] nDims (number of columns in W, i.e. projected dimensions)
- *   [byte] kind: 1 if learned, 2 if seeded, see {@link Kind}
+ *   [byte] kind: 1 for legacy floats, 2 for a seed, 3 for learned int8 rows, see {@link Kind}
  *   [long, long] id
  *   [int] trainingSampleSize
  *   [float] retainedEnergy
- *   if learned:
+ *   if legacy:
  *     [float[originalDim * nDims]] WT matrix in row-major order (little-endian)
  *   if seeded:
  *     [long] seed
+ *   if learned:
+ *     [byte[originalDim * nDims]] signed int8 rows of WT
+ *     [float[nDims]] scale per row
  * </pre>
+ * <p>
+ * A newly learned W is rounded once after rotation. The encoder expands the stored int8 rows and scales, and
+ * the query projection reads them directly. The rounded rows are only approximately orthonormal. The registry
+ * keeps the compact matrix, not the expanded scratch space used for encoding.
  * <p>
  * The id identifies the content of W: a newly trained matrix gets a new random (version 4) UUID, and a matrix that is reused as-is,
  * for instance by a merge from one of its input segments, keeps its id. Two segments with the same id therefore have the
@@ -63,12 +70,92 @@ public final class AshProjectionMatrix implements Accountable {
     private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(AshProjectionMatrix.class) + RamUsageEstimator
         .shallowSizeOfInstance(UUID.class);
 
+    /** One signed byte per coefficient and one scale per output dimension. */
+    record QuantizedRows(byte[] values, float[] scales) implements Accountable {
+        private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(QuantizedRows.class);
+
+        static QuantizedRows quantize(float[] wT, int originalDim, int nDims) {
+            byte[] values = new byte[wT.length];
+            float[] scales = new float[nDims];
+            for (int row = 0; row < nDims; row++) {
+                int offset = row * originalDim;
+                scales[row] = AshUtils.quantizeInt8(wT, offset, originalDim, values, offset);
+            }
+            return new QuantizedRows(values, scales);
+        }
+
+        float[] expand(int originalDim) {
+            float[] result = new float[values.length];
+            expandInto(result, originalDim);
+            return result;
+        }
+
+        void expandInto(float[] result, int originalDim) {
+            for (int row = 0; row < scales.length; row++) {
+                int offset = row * originalDim;
+                for (int i = 0; i < originalDim; i++) {
+                    result[offset + i] = values[offset + i] * scales[row];
+                }
+            }
+        }
+
+        AshProjectionMatrix asMatrix(int originalDim, UUID id, int trainingSampleSize, float retainedEnergy) {
+            assert values.length == originalDim * scales.length;
+            return new AshProjectionMatrix(
+                null,
+                this,
+                originalDim,
+                scales.length,
+                Kind.LEARNED,
+                id,
+                trainingSampleSize,
+                retainedEnergy,
+                0L
+            );
+        }
+
+        void write(IndexOutput out) throws IOException {
+            out.writeBytes(values, values.length);
+            for (float scale : scales) {
+                out.writeInt(Float.floatToIntBits(scale));
+            }
+        }
+
+        static QuantizedRows read(IndexInput in, Header header) throws IOException {
+            int nDims = header.nDims();
+            long length = (long) nDims * header.originalDim();
+            if (nDims < 0
+                || header.originalDim() < 0
+                || length > Integer.MAX_VALUE
+                || length + (long) nDims * Float.BYTES > in.length() - in.getFilePointer()) {
+                throw new CorruptIndexException("invalid ASH int8 projection dimensions [" + header.originalDim() + ", " + nDims + "]", in);
+            }
+            byte[] values = new byte[(int) length];
+            in.readBytes(values, 0, values.length);
+            float[] scales = new float[nDims];
+            in.readFloats(scales, 0, nDims);
+            for (float scale : scales) {
+                if (Float.isFinite(scale) == false || scale < 0) {
+                    throw new CorruptIndexException("invalid ASH projection row scale [" + scale + "]", in);
+                }
+            }
+            return new QuantizedRows(values, scales);
+        }
+
+        @Override
+        public long ramBytesUsed() {
+            return BASE_RAM_BYTES_USED + RamUsageEstimator.sizeOf(values) + RamUsageEstimator.sizeOf(scales);
+        }
+    }
+
     /** How W was made, which decides what is stored of it and whether a merge may inherit it. */
     public enum Kind {
-        /** Learned from data, via PCA and a rotation, and stored as its W^T. A merge may inherit or warm-start from it. */
-        LEARNED((byte) 1),
+        /** Older segments encoded documents with unrounded floats. Do not reuse a rounded W under the old id. */
+        LEGACY_FLOAT((byte) 1),
         /** A random orthonormal projection generated from a seed, which is all that is stored. A merge never inherits it. */
-        SEEDED((byte) 2);
+        SEEDED((byte) 2),
+        /** Learned from data, rounded to int8 and eligible for inheritance or warm starts. */
+        LEARNED((byte) 3);
 
         private final byte id;
 
@@ -86,7 +173,9 @@ public final class AshProjectionMatrix implements Accountable {
         }
     }
 
+    // Only seeded and legacy matrices carry floats. A learned W can be shared for the shard's lifetime.
     private final float[] wT;
+    private final QuantizedRows rows;
     private final int originalDim;
     private final int nDims;
     private final Kind kind;
@@ -98,6 +187,7 @@ public final class AshProjectionMatrix implements Accountable {
 
     private AshProjectionMatrix(
         float[] wT,
+        QuantizedRows rows,
         int originalDim,
         int nDims,
         Kind kind,
@@ -106,7 +196,9 @@ public final class AshProjectionMatrix implements Accountable {
         float retainedEnergy,
         long seed
     ) {
-        if (wT.length != originalDim * nDims) {
+        assert (kind == Kind.LEARNED) == (rows != null);
+        assert (wT == null) == (rows != null);
+        if (wT != null && wT.length != originalDim * nDims) {
             throw new IllegalArgumentException("wT.length " + wT.length + " != originalDim * nDims " + (originalDim * nDims));
         }
         if (trainingSampleSize < 0) {
@@ -116,6 +208,7 @@ public final class AshProjectionMatrix implements Accountable {
             throw new IllegalArgumentException("retainedEnergy must be finite and not negative, got " + retainedEnergy);
         }
         this.wT = wT;
+        this.rows = rows;
         this.originalDim = originalDim;
         this.nDims = nDims;
         this.kind = Objects.requireNonNull(kind);
@@ -126,7 +219,7 @@ public final class AshProjectionMatrix implements Accountable {
     }
 
     /**
-     * Returns a {@link Kind#LEARNED} projection matrix, stored as its W^T.
+     * Rounds a newly learned W^T to the same int8 representation used for projecting queries.
      *
      * @param wT          the transposed projection matrix in row-major order, length originalDim*nDims
      * @param originalDim number of rows (original vector dimensionality)
@@ -136,7 +229,10 @@ public final class AshProjectionMatrix implements Accountable {
      * @param retainedEnergy the fraction of the training sample's energy that W's subspace retains, 0 if none
      */
     public static AshProjectionMatrix of(float[] wT, int originalDim, int nDims, UUID id, int trainingSampleSize, float retainedEnergy) {
-        return new AshProjectionMatrix(wT, originalDim, nDims, Kind.LEARNED, id, trainingSampleSize, retainedEnergy, 0L);
+        if (wT.length != originalDim * nDims) {
+            throw new IllegalArgumentException("wT.length " + wT.length + " != originalDim * nDims " + (originalDim * nDims));
+        }
+        return QuantizedRows.quantize(wT, originalDim, nDims).asMatrix(originalDim, id, trainingSampleSize, retainedEnergy);
     }
 
     /**
@@ -147,6 +243,7 @@ public final class AshProjectionMatrix implements Accountable {
     public static AshProjectionMatrix seeded(int originalDim, int nDims, long seed, TaskExecutor executor) {
         return new AshProjectionMatrix(
             SeededProjections.wT(originalDim, nDims, seed, executor),
+            null,
             originalDim,
             nDims,
             Kind.SEEDED,
@@ -185,7 +282,7 @@ public final class AshProjectionMatrix implements Accountable {
     /** Counts W^T, which a seeded matrix shares with the other matrices of its shape and seed. */
     @Override
     public long ramBytesUsed() {
-        return BASE_RAM_BYTES_USED + RamUsageEstimator.sizeOf(wT);
+        return BASE_RAM_BYTES_USED + (rows == null ? RamUsageEstimator.sizeOf(wT) : rows.ramBytesUsed());
     }
 
     /** Returns the identity of W's content. */
@@ -209,12 +306,17 @@ public final class AshProjectionMatrix implements Accountable {
 
     /**
      * Returns the transposed projection matrix W^T in row-major order, shape (nDims, originalDim). It may be shared with
-     * other matrices, so it must not be modified.
+     * other matrices, so it must not be modified. A learned matrix is expanded once per encoder, never per vector.
      *
      * @return the transposed projection matrix
      */
     public float[] wT() {
-        return wT;
+        return rows == null ? wT : rows.expand(originalDim);
+    }
+
+    /** Refinement mutates its starting basis. An expanded int8 matrix already gives it a private copy. */
+    float[] copyForRefinement() {
+        return rows == null ? wT.clone() : rows.expand(originalDim);
     }
 
     /**
@@ -246,7 +348,8 @@ public final class AshProjectionMatrix implements Accountable {
         out.writeInt(trainingSampleSize);
         out.writeInt(Float.floatToIntBits(retainedEnergy));
         switch (kind) {
-            case LEARNED -> {
+            case LEARNED -> rows.write(out);
+            case LEGACY_FLOAT -> {
                 ByteBuffer buffer = ByteBuffer.allocate(wT.length * Float.BYTES).order(ByteOrder.LITTLE_ENDIAN);
                 buffer.asFloatBuffer().put(wT);
                 out.writeBytes(buffer.array(), buffer.capacity());
@@ -256,7 +359,7 @@ public final class AshProjectionMatrix implements Accountable {
     }
 
     /**
-     * Reads a projection matrix from the given input, with its float W^T, as writers and merges need.
+     * Reads a projection matrix for a writer or merge, keeping learned rows in their compact form.
      *
      * @param in the index input to read from
      * @return the deserialized projection matrix
@@ -265,10 +368,31 @@ public final class AshProjectionMatrix implements Accountable {
     public static AshProjectionMatrix read(IndexInput in) throws IOException {
         Header header = readHeader(in);
         return switch (header.kind()) {
-            case LEARNED -> {
+            case LEARNED -> new AshProjectionMatrix(
+                null,
+                QuantizedRows.read(in, header),
+                header.originalDim(),
+                header.nDims(),
+                header.kind(),
+                header.id(),
+                header.trainingSampleSize(),
+                header.retainedEnergy(),
+                0L
+            );
+            case LEGACY_FLOAT -> {
                 float[] wT = new float[header.originalDim() * header.nDims()];
                 in.readFloats(wT, 0, wT.length);
-                yield of(wT, header.originalDim(), header.nDims(), header.id(), header.trainingSampleSize(), header.retainedEnergy());
+                yield new AshProjectionMatrix(
+                    wT,
+                    null,
+                    header.originalDim(),
+                    header.nDims(),
+                    header.kind(),
+                    header.id(),
+                    header.trainingSampleSize(),
+                    header.retainedEnergy(),
+                    0L
+                );
             }
             case SEEDED -> seeded(header.originalDim(), header.nDims(), readSeed(in, header), null);
         };
@@ -286,7 +410,11 @@ public final class AshProjectionMatrix implements Accountable {
         Header header = readHeader(in);
         int originalDim = header.originalDim();
         return switch (header.kind()) {
-            case LEARNED -> AshQueryProjection.quantize(
+            case LEARNED -> {
+                QuantizedRows rows = QuantizedRows.read(in, header);
+                yield new AshQueryProjection(header.id(), originalDim, header.nDims(), rows.values(), rows.scales());
+            }
+            case LEGACY_FLOAT -> AshQueryProjection.quantize(
                 header.id(),
                 originalDim,
                 header.nDims(),
@@ -306,7 +434,7 @@ public final class AshProjectionMatrix implements Accountable {
             return originalDim == expectedOriginalDim && nDims == expectedNDims;
         }
 
-        /** Returns whether W was learned, rather than seeded, from at least {@code sampleSize} vectors. */
+        /** Returns whether W can be reused and was learned from at least {@code sampleSize} vectors. */
         public boolean learnedFromAtLeast(int sampleSize) {
             return kind == Kind.LEARNED && trainingSampleSize >= sampleSize;
         }
@@ -351,7 +479,8 @@ public final class AshProjectionMatrix implements Accountable {
     public long byteSize() {
         long header = Integer.BYTES * 2L + Byte.BYTES + Long.BYTES * 2L + Integer.BYTES + Float.BYTES;
         return header + switch (kind) {
-            case LEARNED -> (long) originalDim * nDims * Float.BYTES;
+            case LEARNED -> (long) originalDim * nDims + (long) nDims * Float.BYTES;
+            case LEGACY_FLOAT -> (long) originalDim * nDims * Float.BYTES;
             case SEEDED -> Long.BYTES;
         };
     }

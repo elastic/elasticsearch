@@ -24,17 +24,17 @@ import java.util.Objects;
 
 /**
  * Physical counterpart of {@link org.elasticsearch.xpack.esql.plan.logical.SampledTimeSeriesAggregate}: a
- * {@link TimeSeriesAggregateExec}, whose input is sampled by sampling whole time series, with the probability and the seed
- * of the {@link SampledAggregateExec} after it.
+ * {@link TimeSeriesAggregateExec}, whose input is sampled by sampling whole time series, and their points with the
+ * {@code sampleProbability}.
  */
-public class SampledTimeSeriesAggregateExec extends TimeSeriesAggregateExec {
+public class SampledTimeSeriesAggregateExec extends TimeSeriesAggregateExec implements IsSampled {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         PhysicalPlan.class,
         "SampledTimeSeriesAggregateExec",
         SampledTimeSeriesAggregateExec::new
     );
 
-    // The probability and seed aren't used yet (always 1.0 and 0).
+    // The seed isn't used yet (always 0).
     private final Expression sampleProbability;
     private final long seed;
 
@@ -139,6 +139,22 @@ public class SampledTimeSeriesAggregateExec extends TimeSeriesAggregateExec {
     }
 
     @Override
+    public SampledTimeSeriesAggregateExec withIntermediateAttributes(List<Attribute> newIntermediateAttributes) {
+        return new SampledTimeSeriesAggregateExec(
+            source(),
+            child(),
+            groupings(),
+            aggregates(),
+            getMode(),
+            newIntermediateAttributes,
+            estimatedRowSize(),
+            timeBucket(),
+            sampleProbability,
+            seed
+        );
+    }
+
+    @Override
     protected AggregateExec withEstimatedSize(int estimatedRowSize) {
         return new SampledTimeSeriesAggregateExec(
             source(),
@@ -157,6 +173,7 @@ public class SampledTimeSeriesAggregateExec extends TimeSeriesAggregateExec {
     /**
      * Returns this aggregate without sampling its input.
      */
+    @Override
     public TimeSeriesAggregateExec withoutSampling() {
         return new TimeSeriesAggregateExec(
             source(),
@@ -170,10 +187,12 @@ public class SampledTimeSeriesAggregateExec extends TimeSeriesAggregateExec {
         );
     }
 
+    @Override
     public Expression sampleProbability() {
         return sampleProbability;
     }
 
+    @Override
     public long seed() {
         return seed;
     }

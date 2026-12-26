@@ -292,7 +292,7 @@ public class ApproximationPlan {
             }
         }
 
-        // Logical plans that have STATS somewhere in their children.
+        // Logical plans that have STATS (or the time-series aggregate before it) somewhere in their children.
         Set<LogicalPlan> plansThatEncounteredStats = new HashSet<>();
 
         // In a time-series query, the sampled time-series aggregate, for the first STATS after it.
@@ -304,33 +304,34 @@ public class ApproximationPlan {
                 return plan;
             }
             boolean encounteredStats = plan.children().stream().anyMatch(plansThatEncounteredStats::contains);
-            if (encounteredStats == false) {
-                if (plan instanceof TimeSeriesAggregate timeSeriesAggregate) {
-                    // Replace TimeSeriesAggregate by SampledTimeSeriesAggregate. It doesn't sample anything
-                    // yet (a probability of 1.0, and an unused seed): the aggregate after it samples whole
-                    // time series.
-                    assert sampledTimeSeriesAggregate.get() == null;
-                    sampledTimeSeriesAggregate.set(
-                        SampledTimeSeriesAggregate.of(timeSeriesAggregate, Literal.fromDouble(Source.EMPTY, 1.0), 0L)
-                    );
-                    return sampledTimeSeriesAggregate.get();
-                } else if (plan instanceof Aggregate aggregate) {
-                    // The first STATS function should be replaced by a STATS with buckets
-                    // (for computing confidence intervals), whose input rows are sampled with a probability.
-                    plan = sampleCorrectedAggregateAndBuckets(aggregate, sampledTimeSeriesAggregate.get());
-                    sampledTimeSeriesAggregate.set(null);
-                    plansThatEncounteredStats.add(plan);
-                    return plan;
-                } else {
-                    // Commands before the first STATS function should be left unchanged.
-                    return plan;
-                }
-            } else {
+            if (plan instanceof TimeSeriesAggregate timeSeriesAggregate) {
+                // Replace TimeSeriesAggregate by SampledTimeSeriesAggregate, which samples the points of the
+                // time series with a probability (its seed is unused). The aggregate after it samples whole
+                // time series, and has the buckets and the filter on the sample size.
+                assert encounteredStats == false && sampledTimeSeriesAggregate.get() == null;
+                plan = sampleCorrectedAggregateAndBuckets(timeSeriesAggregate, null);
+                sampledTimeSeriesAggregate.set(plan.collect(SampledTimeSeriesAggregate.class).getFirst());
+                plansThatEncounteredStats.add(plan);
+                return plan;
+            } else if (plan instanceof Aggregate aggregate) {
+                // The STATS function should be replaced by a STATS with buckets (for computing confidence
+                // intervals), whose input rows are sampled with a probability. Only a time-series aggregate
+                // can be before it, because chained STATS aren't supported.
+                assert encounteredStats == (sampledTimeSeriesAggregate.get() != null);
+                plan = sampleCorrectedAggregateAndBuckets(aggregate, sampledTimeSeriesAggregate.get());
+                sampledTimeSeriesAggregate.set(null);
+                plansThatEncounteredStats.add(plan);
+                return plan;
+            } else if (encounteredStats) {
                 // After the STATS command, any processing of fields that have buckets, should
                 // also process the buckets, so that confidence intervals for the dependent fields
-                // can be computed.
+                // can be computed. Between the time-series aggregate and the STATS function, there are
+                // no buckets yet, but divisions use the not rounded values of the time-series aggregate.
                 plan = planIncludingBuckets(plan);
                 plansThatEncounteredStats.add(plan);
+                return plan;
+            } else {
+                // Commands before the first STATS function should be left unchanged.
                 return plan;
             }
         });
@@ -377,14 +378,15 @@ public class ApproximationPlan {
      *          | DROP sampleSize
      *      }
      * </pre>
+     * A time-series aggregate is replaced by a {@link SampledTimeSeriesAggregate}, without buckets and without
+     * filter: the aggregate after it has those.
      */
     private LogicalPlan sampleCorrectedAggregateAndBuckets(
         Aggregate aggregate,
         @Nullable SampledTimeSeriesAggregate sampledTimeSeriesAggregate
     ) {
-        // Without a time-series aggregate before it, the input rows are sampled with a new probability.
-        // With one, that aggregate samples whole time series, so its output rows, which are the input
-        // rows of the aggregate, are sampled with the same probability.
+        // The input rows are sampled with this probability. With a time-series aggregate before it, they're
+        // whole time series, sampled below the time-series aggregate.
         Expression sampleProbability = newSampleProbability();
         // The seed is unused for non-time-series sampling
         long seed = sampledTimeSeriesAggregate == null ? 0L : Randomness.get().nextLong();
@@ -409,6 +411,8 @@ public class ApproximationPlan {
         List<NamedExpression> originalAggregates = new ArrayList<>();
         List<Attribute> projections = new ArrayList<>();
 
+        boolean addBuckets = aggregate instanceof TimeSeriesAggregate == false;
+
         for (NamedExpression aggOrKey : aggregate.aggregates()) {
             if ((aggOrKey instanceof Alias alias && alias.child() instanceof AggregateFunction) == false) {
                 // This is a grouping key, not an aggregate function.
@@ -428,17 +432,25 @@ public class ApproximationPlan {
             if (aggFn instanceof Count count) {
                 aggFn = new CountApproximate(count.source(), count.field(), count.filter(), count.window());
                 needsRounding = true;
-            } else if (aggFn instanceof Sum sum && sum.dataType().isWholeNumber()) {
-                Alias doubleField = new Alias(
-                    Source.EMPTY,
-                    Attribute.rawTemporaryName(agg.name(), "todouble"),
-                    new ToDouble(Source.EMPTY, sum.field()),
-                    null,
-                    true
-                );
-                preEvals.add(doubleField);
-                aggFn = new Sum(sum.source(), doubleField.toAttribute(), sum.filter(), sum.window(), sum.summationMode());
-                needsRounding = true;
+            } else if (aggFn instanceof Sum sum) {
+                // The field can be a COUNT or an integer SUM of the time-series aggregate before this aggregate. Its not
+                // rounded value is summed then, so that the rounding errors of the time series don't add up.
+                Attribute doubleField = sum.field() instanceof NamedExpression field ? notRoundedExpressions.get(field.id()) : null;
+                needsRounding = sum.dataType().isWholeNumber();
+                if (needsRounding && doubleField == null) {
+                    Alias toDouble = new Alias(
+                        Source.EMPTY,
+                        Attribute.rawTemporaryName(agg.name(), "todouble"),
+                        new ToDouble(Source.EMPTY, sum.field()),
+                        null,
+                        true
+                    );
+                    preEvals.add(toDouble);
+                    doubleField = toDouble.toAttribute();
+                }
+                if (doubleField != null) {
+                    aggFn = new Sum(sum.source(), doubleField, sum.filter(), sum.window(), sum.summationMode());
+                }
             } else {
                 needsRounding = false;
             }
@@ -450,10 +462,12 @@ public class ApproximationPlan {
                 postEvals.add(agg.replaceChild(new ToLong(Source.EMPTY, notRoundedAgg.toAttribute())));
                 agg = notRoundedAgg;
                 projections.add(notRoundedAgg.toAttribute());
+            } else {
+                agg = agg.replaceChild(aggFn);
             }
             originalAggregates.add(agg);
 
-            if (confidenceLevel != null && ApproximationVerifier.SUPPORTED_SINGLE_VALUED_AGGS.contains(aggFn.getClass())) {
+            if (addBuckets && confidenceLevel != null && ApproximationVerifier.SUPPORTED_SINGLE_VALUED_AGGS.contains(aggFn.getClass())) {
                 // For the supported single-valued aggregations, add buckets with sampled
                 // values, that will be used to compute a confidence interval.
                 // For multivalued aggregations, confidence intervals do not make sense.
@@ -535,7 +549,8 @@ public class ApproximationPlan {
         aggregates.addAll(bucketAggregates);
 
         Alias sampleSize = null;
-        if (aggregate.groupings().isEmpty() == false) {
+        boolean filterSmallSampleSizes = aggregate instanceof TimeSeriesAggregate == false;
+        if (filterSmallSampleSizes && aggregate.groupings().isEmpty() == false) {
             // Add the sample size per grouping to filter out groups with too few sampled rows.
             sampleSize = new Alias(
                 Source.EMPTY,
@@ -550,20 +565,15 @@ public class ApproximationPlan {
 
         // Add the bucket ID, do the aggregations (including the buckets),
         // and filter out rows with too few sampled values.
-        LogicalPlan plan = new Eval(Source.EMPTY, aggregate.child(), List.of(bucketIdField));
+        LogicalPlan plan = addBuckets ? new Eval(Source.EMPTY, aggregate.child(), List.of(bucketIdField)) : aggregate.child();
         if (preEvals.isEmpty() == false) {
             plan = new Eval(Source.EMPTY, plan, preEvals);
         }
 
-        plan = new SampledAggregate(
-            aggregate.source(),
-            plan,
-            aggregate.groupings(),
-            aggregates,
-            originalAggregates,
-            sampleProbability,
-            seed
-        );
+        Aggregate aggregateAndBuckets = aggregate.with(plan, aggregate.groupings(), aggregates);
+        plan = aggregateAndBuckets instanceof TimeSeriesAggregate timeSeriesAggregate
+            ? SampledTimeSeriesAggregate.of(timeSeriesAggregate, sampleProbability, seed)
+            : SampledAggregate.of(aggregateAndBuckets, originalAggregates, sampleProbability, seed);
 
         if (sampleSize != null) {
             // The sampleSize is sampled-corrected, so we have to multiply by the sample

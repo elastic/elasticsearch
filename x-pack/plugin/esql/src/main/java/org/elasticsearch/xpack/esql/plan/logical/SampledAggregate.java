@@ -58,6 +58,27 @@ public class SampledAggregate extends Aggregate {
         this.seed = seed;
     }
 
+    /**
+     * Returns the given aggregate, with its input rows sampled. The {@code originalAggregates} are those of its
+     * aggregates that the exact aggregate has too.
+     */
+    public static SampledAggregate of(
+        Aggregate aggregate,
+        List<? extends NamedExpression> originalAggregates,
+        Expression sampleProbability,
+        long seed
+    ) {
+        return new SampledAggregate(
+            aggregate.source(),
+            aggregate.child(),
+            aggregate.groupings(),
+            aggregate.aggregates(),
+            originalAggregates,
+            sampleProbability,
+            seed
+        );
+    }
+
     public SampledAggregate(StreamInput in) throws IOException {
         super(in);
         this.originalAggregates = in.readNamedWriteableCollectionAsList(NamedExpression.class);

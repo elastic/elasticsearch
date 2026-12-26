@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.approximate.Confi
 import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.SampledAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.SampledTimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
@@ -58,7 +59,7 @@ public class SampleProbabilityTests extends ApproximationTestCase {
         assertThat(confidenceIntervals, greaterThan(0));
         double probability = randomDoubleBetween(1e-6, 1.0, true);
 
-        plan = SampleProbability.substitute(plan, probability);
+        plan = SampleProbability.substitute(plan, sampleProbability(plan), probability, false);
 
         assertThat(count(plan, SampleProbability.PlaceHolder.class), equalTo(0));
         assertThat(plan, hasPlan(SampledAggregate.class, withProbability(probability), withAggs(Sum.class)));
@@ -76,7 +77,7 @@ public class SampleProbabilityTests extends ApproximationTestCase {
         assertThat(confidenceIntervals, greaterThan(0));
         assertThat(bucketColumns(plan), not(empty()));
 
-        plan = SampleProbability.substitute(plan, 1.0);
+        plan = SampleProbability.substitute(plan, sampleProbability(plan), 1.0, false);
 
         assertThat(count(plan, SampleProbability.PlaceHolder.class), equalTo(0));
         assertThat(plan, not(hasPlan(SampledAggregate.class)));
@@ -95,16 +96,78 @@ public class SampleProbabilityTests extends ApproximationTestCase {
         LogicalPlan plan = approximationPlan("TS k8s | STATS SUM(RATE(network.total_bytes_in))");
         assertThat(plan, hasPlan(SampledTimeSeriesAggregate.class));
 
-        plan = SampleProbability.substitute(plan, 1.0);
+        plan = substituteTimeSeries(plan, 1.0, 1.0);
 
         assertThat(count(plan, SampleProbability.PlaceHolder.class), equalTo(0));
+        assertThat(plan, not(hasPlan(SampledAggregate.class)));
         assertThat(plan, not(hasPlan(SampledTimeSeriesAggregate.class)));
         assertThat(plan, hasPlan(TimeSeriesAggregate.class));
         assertThat(count(plan, ConfidenceInterval.class), equalTo(0));
     }
 
     /**
-     * Each fork branch gets its own probability, and only the given branch is substituted. A branch without sampling
+     * Sampling only points, the aggregate becomes exact, but the sampled time-series aggregate still samples points,
+     * so the confidence intervals are kept.
+     */
+    public void testSubstituteSamplingOnlyPoints() {
+        assumeTrue("needs approximation of time series", EsqlCapabilities.Cap.APPROXIMATION_TIME_SERIES.isEnabled());
+        LogicalPlan plan = approximationPlan("TS k8s | STATS SUM(RATE(network.total_bytes_in))");
+        int confidenceIntervals = count(plan, ConfidenceInterval.class);
+        assertThat(confidenceIntervals, greaterThan(0));
+        double timeSeriesProbability = randomDoubleBetween(1e-6, 1.0, false);
+
+        plan = substituteTimeSeries(plan, 1.0, timeSeriesProbability);
+
+        assertThat(count(plan, SampleProbability.PlaceHolder.class), equalTo(0));
+        assertThat(plan, not(hasPlan(SampledAggregate.class)));
+        assertThat(plan, hasPlan(Aggregate.class));
+        assertThat(plan, hasPlan(SampledTimeSeriesAggregate.class, withTimeSeriesProbability(timeSeriesProbability)));
+        assertThat(count(plan, ConfidenceInterval.class), equalTo(confidenceIntervals));
+    }
+
+    /**
+     * Sampling only time series, the sampled aggregate samples them, and the time-series aggregate becomes a regular one.
+     */
+    public void testSubstituteSamplingOnlyTimeSeries() {
+        assumeTrue("needs approximation of time series", EsqlCapabilities.Cap.APPROXIMATION_TIME_SERIES.isEnabled());
+        LogicalPlan plan = approximationPlan("TS k8s | STATS SUM(RATE(network.total_bytes_in))");
+        double probability = randomDoubleBetween(1e-6, 1.0, false);
+
+        plan = substituteTimeSeries(plan, probability, 1.0);
+
+        assertThat(count(plan, SampleProbability.PlaceHolder.class), equalTo(0));
+        assertThat(plan, hasPlan(SampledAggregate.class, withProbability(probability)));
+        assertThat(plan, not(hasPlan(SampledTimeSeriesAggregate.class)));
+        assertThat(plan, hasPlan(TimeSeriesAggregate.class));
+        assertThat(count(plan, ConfidenceInterval.class), greaterThan(0));
+    }
+
+    /**
+     * Substitutes the sample probability and the time-series sample probability of a time-series approximation
+     * plan, in random order.
+     */
+    private static LogicalPlan substituteTimeSeries(LogicalPlan plan, double probability, double timeSeriesProbability) {
+        Expression probabilityPlaceHolder = sampleProbability(plan);
+        Expression timeSeriesProbabilityPlaceHolder = timeSeriesProbability(plan);
+        if (randomBoolean()) {
+            plan = SampleProbability.substitute(plan, probabilityPlaceHolder, probability, false);
+            return SampleProbability.substitute(plan, timeSeriesProbabilityPlaceHolder, timeSeriesProbability, false);
+        } else {
+            plan = SampleProbability.substitute(plan, timeSeriesProbabilityPlaceHolder, timeSeriesProbability, false);
+            return SampleProbability.substitute(plan, probabilityPlaceHolder, probability, false);
+        }
+    }
+
+    private static Expression sampleProbability(LogicalPlan plan) {
+        return plan.collect(SampledAggregate.class).getFirst().sampleProbability();
+    }
+
+    private static Expression timeSeriesProbability(LogicalPlan plan) {
+        return plan.collect(SampledTimeSeriesAggregate.class).getFirst().sampleProbability();
+    }
+
+    /**
+     * Each fork branch gets its own probability, and only the given placeholder is substituted. A branch without sampling
      * becomes exact, and a branch with sampling stays approximate.
      */
     public void testSubstituteInForkBranch() {
@@ -113,19 +176,52 @@ public class SampleProbabilityTests extends ApproximationTestCase {
             "FROM test | FORK (WHERE emp_no > 42 | STATS SUM(emp_no)) (WHERE emp_no <= 42 | STATS STD_DEV(emp_no))"
         );
         double probability = randomDoubleBetween(1e-6, 1.0, true);
+        List<LogicalPlan> placeHolderBranches = plan.collect(MergePlan.class).getFirst().children();
 
-        plan = SampleProbability.substituteInForkBranch(plan, 1.0, 0);
+        plan = SampleProbability.substitute(plan, sampleProbability(placeHolderBranches.get(0)), 1.0, true);
 
         assertThat(plan, hasPlan(Aggregate.class, withAggs(Sum.class)));
         assertThat(plan, not(hasPlan(SampledAggregate.class, withAggs(Sum.class))));
         assertThat(plan, hasPlan(SampledAggregate.class, withAggs(StdDev.class)));
         assertThat(count(plan, SampleProbability.PlaceHolder.class), greaterThan(0));
 
-        plan = SampleProbability.substituteInForkBranch(plan, probability, 1);
+        plan = SampleProbability.substitute(plan, sampleProbability(placeHolderBranches.get(1)), probability, true);
 
         assertThat(count(plan, SampleProbability.PlaceHolder.class), equalTo(0));
         assertThat(plan, hasPlan(Aggregate.class, withAggs(Sum.class)));
         assertThat(plan, hasPlan(SampledAggregate.class, withProbability(probability), withAggs(StdDev.class)));
+    }
+
+    /**
+     * In a time-series query, each fork branch gets its own time-series sample probability too. A branch where
+     * that's 1.0 doesn't sample points, and a branch with a sample probability of 1.0 doesn't sample time series.
+     */
+    public void testSubstituteInForkBranch_timeSeries() {
+        assumeTrue("needs approximation of time series", EsqlCapabilities.Cap.APPROXIMATION_TIME_SERIES.isEnabled());
+        assumeTrue("needs approximation fork", EsqlCapabilities.Cap.APPROXIMATION_FORK.isEnabled());
+        LogicalPlan plan = approximationPlan(
+            "TS k8s | FORK (STATS SUM(SUM_OVER_TIME(network.cost))) (STATS AVG(AVG_OVER_TIME(network.cost)))"
+        );
+        double timeSeriesProbability = randomDoubleBetween(1e-6, 0.5, true);
+        double probability = randomDoubleBetween(1e-6, 0.5, true);
+
+        List<LogicalPlan> placeHolderBranches = plan.collect(MergePlan.class).getFirst().children();
+
+        plan = SampleProbability.substitute(plan, timeSeriesProbability(placeHolderBranches.get(0)), timeSeriesProbability, true);
+        plan = SampleProbability.substitute(plan, sampleProbability(placeHolderBranches.get(0)), 1.0, true);
+        plan = SampleProbability.substitute(plan, timeSeriesProbability(placeHolderBranches.get(1)), 1.0, true);
+        plan = SampleProbability.substitute(plan, sampleProbability(placeHolderBranches.get(1)), probability, true);
+
+        assertThat(count(plan, SampleProbability.PlaceHolder.class), equalTo(0));
+        List<LogicalPlan> branches = plan.collect(MergePlan.class).getFirst().children();
+        // Only the points of the time series of the first branch are sampled.
+        assertThat(branches.get(0), hasPlan(SampledTimeSeriesAggregate.class, withTimeSeriesProbability(timeSeriesProbability)));
+        assertThat(branches.get(0), not(hasPlan(SampledAggregate.class)));
+        assertThat(branches.get(0), hasPlan(Aggregate.class, withAggs(Sum.class)));
+        // Only the time series of the second branch are sampled.
+        assertThat(branches.get(1), not(hasPlan(SampledTimeSeriesAggregate.class)));
+        assertThat(branches.get(1), hasPlan(TimeSeriesAggregate.class));
+        assertThat(branches.get(1), hasPlan(SampledAggregate.class, withProbability(probability)));
     }
 
     private static LogicalPlan approximationPlan(String query) {

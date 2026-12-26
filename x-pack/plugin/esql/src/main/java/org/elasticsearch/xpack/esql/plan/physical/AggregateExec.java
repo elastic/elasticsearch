@@ -120,6 +120,10 @@ public class AggregateExec extends UnaryExec implements EstimatesRowSize {
         return new AggregateExec(source(), child(), groupings, aggregates, newMode, intermediateAttributes, estimatedRowSize);
     }
 
+    public AggregateExec withIntermediateAttributes(List<Attribute> newIntermediateAttributes) {
+        return new AggregateExec(source(), child(), groupings, aggregates, mode, newIntermediateAttributes, estimatedRowSize);
+    }
+
     /**
      * Estimate of the number of bytes that'll be loaded per position before
      * the stream of pages is consumed.

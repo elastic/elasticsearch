@@ -39,6 +39,17 @@ public class ApproximationGoldenTests extends GoldenTestCase {
         Stage.LOCAL_PHYSICAL_OPTIMIZATION
     );
 
+    /**
+     * Fixed sample probability of the sampled aggregates. Normally it would be determined
+     * from subplan execution, but those are not supported in the golden tests.
+     */
+    private static final double SAMPLE_PROBABILITY = 0.0123456789;
+
+    /**
+     * Fixed sample probability of the sampled time-series aggregates, with which the points of the time series are sampled.
+     */
+    private static final double TIME_SERIES_SAMPLE_PROBABILITY = 0.0987654321;
+
     protected List<String> filteredWarnings() {
         List<String> warnings = new ArrayList<>(super.filteredWarnings());
         warnings.add("approximation not supported");
@@ -61,31 +72,31 @@ public class ApproximationGoldenTests extends GoldenTestCase {
     }
 
     public void testPushdown() {
-        runGoldenTest("""
+        builder("""
             SET approximation=true;
             FROM many_numbers
               | WHERE sv > 100
               | STATS COUNT()
-            """, STAGES);
+            """).stages(STAGES).sampleProbability(SAMPLE_PROBABILITY).run();
     }
 
     public void testSimpleApproximation() {
-        runGoldenTest("""
+        builder("""
             SET approximation={"rows": 10000};
             FROM many_numbers
               | STATS SUM(sv), MEDIAN(sv)
-            """, STAGES);
+            """).stages(STAGES).sampleProbability(SAMPLE_PROBABILITY).run();
     }
 
     public void testCommandsBeforeAndAfterStats() {
-        runGoldenTest("""
+        builder("""
             SET approximation={};
             FROM many_numbers
               | MV_EXPAND mv
               | EVAL plus_one = mv+1
               | STATS avg=AVG(plus_one)
               | EVAL avg_squared = avg*avg
-            """, STAGES);
+            """).stages(STAGES).sampleProbability(SAMPLE_PROBABILITY).run();
     }
 
     /**
@@ -98,23 +109,23 @@ public class ApproximationGoldenTests extends GoldenTestCase {
             FROM many_numbers
               | EVAL l = sv::long
               | STATS AVG(l)
-            """).stages(STAGES).since(ESQL_SUM_LONG_AS_DOUBLE).run();
+            """).stages(STAGES).since(ESQL_SUM_LONG_AS_DOUBLE).sampleProbability(SAMPLE_PROBABILITY).run();
     }
 
     public void testGroupedStats() {
-        runGoldenTest("""
+        builder("""
             SET approximation={"rows": 99999};
             FROM many_numbers
               | STATS COUNT(mv) BY mv
-            """, STAGES);
+            """).stages(STAGES).sampleProbability(SAMPLE_PROBABILITY).run();
     }
 
     public void testNoConfidenceInterval() {
-        runGoldenTest("""
+        builder("""
             SET approximation={"rows": 10000, "confidence_level": null};
             FROM many_numbers
               | STATS SUM(mv), COUNT(mv)
-            """, STAGES);
+            """).stages(STAGES).sampleProbability(SAMPLE_PROBABILITY).run();
     }
 
     public void testLookupJoin() {
@@ -126,17 +137,17 @@ public class ApproximationGoldenTests extends GoldenTestCase {
               | LOOKUP JOIN languages_lookup ON language_code
               | EVAL length = LENGTH(language_name)
               | STATS MEDIAN(length)
-            """).stages(STAGES).expectationChangesAt(ESQL_APPROXIMATION_LOOKUP_JOIN).run();
+            """).stages(STAGES).expectationChangesAt(ESQL_APPROXIMATION_LOOKUP_JOIN).sampleProbability(SAMPLE_PROBABILITY).run();
     }
 
     public void testFork() {
         assumeTrue("needs approximation fork", EsqlCapabilities.Cap.APPROXIMATION_FORK.isEnabled());
-        runGoldenTest("""
+        builder("""
             SET approximation=true;
             FROM many_numbers
               | FORK (WHERE sv <= 100 | STATS count = COUNT())
                      (WHERE sv >= 100 | STATS count = COUNT(), sum = SUM(sv))
-            """, STAGES);
+            """).stages(STAGES).sampleProbability(SAMPLE_PROBABILITY).run();
     }
 
     public void testTimeSeries() {
@@ -145,7 +156,11 @@ public class ApproximationGoldenTests extends GoldenTestCase {
             SET approximation={"rows": 10000};
             TS many_series
               | STATS s = SUM(RATE(requests)), a = AVG(LAST_OVER_TIME(value)) BY group, TBUCKET(1 hour)
-            """).stages(STAGES).since(ESQL_APPROXIMATION_TIME_SERIES).run();
+            """).stages(STAGES)
+            .since(ESQL_APPROXIMATION_TIME_SERIES)
+            .sampleProbability(SAMPLE_PROBABILITY)
+            .timeseriesSampleProbability(1.0)
+            .run();
     }
 
     /**
@@ -158,19 +173,94 @@ public class ApproximationGoldenTests extends GoldenTestCase {
             SET approximation={"rows": 10000};
             TS many_series
               | STATS s = SUM(RATE(requests)), a = AVG(LAST_OVER_TIME(value)) BY group, TBUCKET(1 hour)
-            """).stages(STAGES).since(ESQL_APPROXIMATION_TIME_SERIES).singleConcreteIndex().run();
+            """).stages(STAGES)
+            .since(ESQL_APPROXIMATION_TIME_SERIES)
+            .singleConcreteIndex()
+            .sampleProbability(SAMPLE_PROBABILITY)
+            .timeseriesSampleProbability(1.0)
+            .run();
+    }
+
+    /**
+     * Like {@link #testTimeSeries}, with the points of the sampled time series sampled too. The data nodes sample them
+     * with {@code SAMPLE} at the source, and correct the intermediate state of the time-series aggregate for that. The
+     * aggregate after it only corrects for the sampling of time series.
+     */
+    public void testTimeSeriesSamplesPoints() {
+        assumeTrue("needs approximation of time series", EsqlCapabilities.Cap.APPROXIMATION_TIME_SERIES.isEnabled());
+        builder("""
+            SET approximation={"rows": 10000};
+            TS many_series
+              | STATS c = SUM(COUNT_OVER_TIME(value)) BY group
+            """).stages(STAGES)
+            .since(ESQL_APPROXIMATION_TIME_SERIES)
+            .sampleProbability(SAMPLE_PROBABILITY)
+            .timeseriesSampleProbability(TIME_SERIES_SAMPLE_PROBABILITY)
+            .run();
+    }
+
+    /**
+     * Like {@link #testTimeSeriesSamplesPoints}, with a sample probability of 1.0: all time series are kept, without a
+     * filter on them, and only their points are sampled.
+     */
+    public void testTimeSeriesSamplesOnlyPoints() {
+        assumeTrue("needs approximation of time series", EsqlCapabilities.Cap.APPROXIMATION_TIME_SERIES.isEnabled());
+        builder("""
+            SET approximation={"rows": 10000};
+            TS many_series
+              | STATS c = SUM(COUNT_OVER_TIME(value)) BY group
+            """).stages(STAGES)
+            .since(ESQL_APPROXIMATION_TIME_SERIES)
+            .sampleProbability(1.0)
+            .timeseriesSampleProbability(TIME_SERIES_SAMPLE_PROBABILITY)
+            .run();
+    }
+
+    /**
+     * The COUNT and the integer SUM of AVG_OVER_TIME are computed in double precision in the time-series aggregate, so
+     * that they can be corrected for sampling the points of the time series without rounding. The division of
+     * AVG_OVER_TIME uses those not rounded values.
+     */
+    public void testTimeSeriesAvgOverTimeOfInteger() {
+        assumeTrue("needs approximation of time series", EsqlCapabilities.Cap.APPROXIMATION_TIME_SERIES.isEnabled());
+        builder("""
+            SET approximation={"rows": 10000};
+            TS k8s
+              | STATS a = AVG(AVG_OVER_TIME(network.eth0.tx)) BY cluster
+            """).stages(STAGES)
+            .since(ESQL_APPROXIMATION_TIME_SERIES)
+            .sampleProbability(SAMPLE_PROBABILITY)
+            .timeseriesSampleProbability(TIME_SERIES_SAMPLE_PROBABILITY)
+            .run();
+    }
+
+    /**
+     * The AVG after the time-series aggregate sums the COUNT_OVER_TIME of the time series. Like a SUM of them, it reads
+     * their not rounded values, so that the rounding errors of the time series don't add up.
+     */
+    public void testTimeSeriesAvgOfCountOverTime() {
+        assumeTrue("needs approximation of time series", EsqlCapabilities.Cap.APPROXIMATION_TIME_SERIES.isEnabled());
+        builder("""
+            SET approximation={"rows": 10000};
+            TS many_series
+              | STATS a = AVG(COUNT_OVER_TIME(value)) BY group
+            """).stages(STAGES)
+            .since(ESQL_APPROXIMATION_TIME_SERIES)
+            .sampleProbability(SAMPLE_PROBABILITY)
+            .timeseriesSampleProbability(TIME_SERIES_SAMPLE_PROBABILITY)
+            .run();
     }
 
     // Regression for local-stage pruning of _fork sort key — see PruneConstantSortKeysFromOrderBy.
     public void testForkWithStatsInJustOneBranch() {
         assumeTrue("needs approximation fork", EsqlCapabilities.Cap.APPROXIMATION_FORK.isEnabled());
-        runGoldenTest("""
+        builder("""
             SET approximation={"rows":10000};
             FROM many_numbers
               | FORK (STATS count = COUNT())
                      (KEEP sv)
               | SORT _fork, sv
               | LIMIT 5
-            """, STAGES);
+            """).stages(STAGES).sampleProbability(SAMPLE_PROBABILITY).run();
     }
 }

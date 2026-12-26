@@ -7,10 +7,9 @@
 
 package org.elasticsearch.xpack.esql.approximation;
 
-import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.IntBlock;
-import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -50,7 +49,7 @@ public final class ForkApproximation implements ApproximationDriver {
         branches = new ArrayList<>();
         for (LogicalPlan child : mergePlans.getFirst().children()) {
             ApproximationVerifier.QueryProperties branchProperties = queryProperties.forkBranchProperties().get(branches.size());
-            branches.add(branchProperties != null ? new Approximation(child, branchProperties, settings) : null);
+            branches.add(branchProperties != null ? new Approximation(child, branchProperties, settings, true) : null);
         }
         sourceCountDone = false;
     }
@@ -66,10 +65,14 @@ public final class ForkApproximation implements ApproximationDriver {
 
     @Override
     public UnaryOperator<LogicalPlan> processResult(Result result) {
-        if (sourceCountDone == false) {
-            return processSourceCount(result);
-        } else {
-            return processCount(result);
+        try {
+            if (sourceCountDone == false) {
+                return processSourceCount(result);
+            } else {
+                return processCount(result);
+            }
+        } finally {
+            Releasables.close(result.pages());
         }
     }
 
@@ -87,12 +90,13 @@ public final class ForkApproximation implements ApproximationDriver {
      */
     private UnaryOperator<LogicalPlan> processSourceCount(Result result) {
         sourceCountDone = true;
-        long rowCount = Approximation.rowCount(result);
+        assert result.pages().size() == 1;
+        Page page = result.pages().getFirst();
         UnaryOperator<LogicalPlan> substitution = UnaryOperator.identity();
         for (int branchIndex = 0; branchIndex < branches.size(); branchIndex++) {
             Approximation branch = branches.get(branchIndex);
             if (branch != null) {
-                Double sampleProbability = branch.processResult(rowCount);
+                Double sampleProbability = branch.processResult(page, 0);
                 if (sampleProbability != null) {
                     substitution = andThenSubstitute(substitution, sampleProbability, branchIndex);
                 }
@@ -101,8 +105,8 @@ public final class ForkApproximation implements ApproximationDriver {
         return substitution;
     }
 
-    private static UnaryOperator<LogicalPlan> andThenSubstitute(UnaryOperator<LogicalPlan> first, double sampleProbability, int branch) {
-        return plan -> SampleProbability.substituteInForkBranch(first.apply(plan), sampleProbability, branch);
+    private UnaryOperator<LogicalPlan> andThenSubstitute(UnaryOperator<LogicalPlan> first, double sampleProbability, int branch) {
+        return plan -> branches.get(branch).substitute(first.apply(plan), sampleProbability);
     }
 
     /**
@@ -138,17 +142,11 @@ public final class ForkApproximation implements ApproximationDriver {
         for (Page page : result.pages()) {
             for (int position = 0; position < page.getPositionCount(); position++) {
                 int branchIndex = ((IntBlock) page.getBlock(1)).getInt(position);
-                long rowCount = switch (page.getBlock(0)) {
-                    case DoubleBlock doubleBlock -> Math.round(doubleBlock.getDouble(position));
-                    case LongBlock longBlock -> longBlock.getLong(position);
-                    default -> throw new IllegalStateException("Unexpected block type: " + page.getBlock(0));
-                };
-                Double sampleProbability = branches.get(branchIndex).processCount(rowCount);
+                Double sampleProbability = branches.get(branchIndex).processResult(page, position);
                 if (sampleProbability != null) {
                     substitution = andThenSubstitute(substitution, sampleProbability, branchIndex);
                 }
             }
-            page.close();
         }
         return substitution;
     }

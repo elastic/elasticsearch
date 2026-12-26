@@ -163,7 +163,15 @@ public class StreamMetrics {
         1_073_741_824L
     );
 
+    /** Expired streams the reaper removed. */
+    public static final String REAPER_DELETED_TOTAL = "es.esql.stream.reaper.deleted.total";
+
+    /** Expired streams the reaper could not remove or read. A stream that keeps failing counts on every run. */
+    public static final String REAPER_FAILURES_TOTAL = "es.esql.stream.reaper.failures.total";
+
     private final LongCounter requestsCounter;
+    private final LongCounter reaperDeletedCounter;
+    private final LongCounter reaperFailuresCounter;
     private final LongHistogram timeToFirstRowHistogram;
     private final LongHistogram responseDurationHistogram;
     private final LongHistogram rowsSentHistogram;
@@ -173,6 +181,16 @@ public class StreamMetrics {
         requestsCounter = meterRegistry.registerLongCounter(
             REQUESTS_TOTAL,
             "ES|QL streaming responses, by store mode, how the response ended and which limits the request set",
+            "unit"
+        );
+        reaperDeletedCounter = meterRegistry.registerLongCounter(
+            REAPER_DELETED_TOTAL,
+            "Expired stored ES|QL streams removed from the stream system index",
+            "unit"
+        );
+        reaperFailuresCounter = meterRegistry.registerLongCounter(
+            REAPER_FAILURES_TOTAL,
+            "Expired stored ES|QL streams that could not be removed from the stream system index",
             "unit"
         );
         timeToFirstRowHistogram = meterRegistry.registerLongHistogram(
@@ -239,6 +257,20 @@ public class StreamMetrics {
             bytesSentHistogram.record(bytesSent, terminationAttributes);
         } catch (Exception e) {
             logger.debug("failed to record streaming response metrics", e);
+        }
+    }
+
+    /** Records a run of the reaper. As in {@link #recordResponse}, a failure to record does not fail it. */
+    public void recordReaped(long deleted, long failed) {
+        try {
+            if (deleted > 0) {
+                reaperDeletedCounter.incrementBy(deleted);
+            }
+            if (failed > 0) {
+                reaperFailuresCounter.incrementBy(failed);
+            }
+        } catch (Exception e) {
+            logger.debug("failed to record stream reaper metrics", e);
         }
     }
 }

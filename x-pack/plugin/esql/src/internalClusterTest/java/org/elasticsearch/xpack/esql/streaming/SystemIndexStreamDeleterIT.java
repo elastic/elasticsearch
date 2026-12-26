@@ -11,18 +11,15 @@ import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.ResourceNotFoundException;
-import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.DocWriteResponse;
-import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.bulk.BulkResponse;
-import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.bulk.TransportBulkAction;
 import org.elasticsearch.action.delete.DeleteRequest;
 import org.elasticsearch.action.delete.DeleteResponse;
@@ -34,29 +31,12 @@ import org.elasticsearch.action.update.UpdateResponse;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.FilterClient;
 import org.elasticsearch.cluster.metadata.ProjectId;
-import org.elasticsearch.cluster.service.ClusterService;
-import org.elasticsearch.common.UUIDs;
-import org.elasticsearch.common.breaker.CircuitBreaker;
-import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
-import org.elasticsearch.compute.data.Page;
-import org.elasticsearch.compute.test.TestBlockFactory;
-import org.elasticsearch.core.Releasable;
-import org.elasticsearch.core.Releasables;
-import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.index.shard.ShardId;
-import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.rest.RestStatus;
-import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.transport.RemoteTransportException;
-import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
-import org.elasticsearch.xpack.esql.action.AbstractEsqlIntegTestCase;
-import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
-import org.junit.After;
-import org.junit.Before;
-import org.junit.BeforeClass;
 
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -65,8 +45,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 
@@ -89,33 +67,7 @@ import static org.hamcrest.Matchers.sameInstance;
  * {@link SystemIndexStreamDeleter} against the real stream system index: the requests it sends, what they do to the documents of a
  * stream, and what it makes of the answers.
  */
-public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
-
-    /** The node the deleter runs on, which the stream ids name too. */
-    private String nodeName;
-    private String nodeId;
-
-    @BeforeClass
-    public static void requireBatchIndexing() {
-        assumeTrue("the writer of a stream requires batch indexing", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
-    }
-
-    /** The test cluster switches batch indexing off at random, and the writer needs it. */
-    @Before
-    public void enableBatchIndexing() {
-        updateClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), true));
-    }
-
-    @After
-    public void resetBatchIndexing() {
-        updateClusterSettings(Settings.builder().putNull(BatchIndexingEnabled.BATCH_INDEXING.getKey()));
-    }
-
-    @Before
-    public void chooseNode() {
-        nodeName = randomFrom(internalCluster().getNodeNames());
-        nodeId = internalCluster().getInstance(ClusterService.class, nodeName).localNode().getId();
-    }
+public class SystemIndexStreamDeleterIT extends AbstractStoredStreamIntegTestCase {
 
     /** A delete by id, alone and in a bulk, works on what the writer stored in the columnar index, which is not refreshed. */
     public void testDeleteByIdOnTheColumnarIndex() {
@@ -755,15 +707,6 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
         return safeAwait(l -> deleter.delete(metadata.streamId(), randomBoolean(), l));
     }
 
-    /** A completed stream with this many pages. */
-    private String completedStream(int pages) {
-        Writer writer = createStream(streamId(randomNonNegativeLong()));
-        for (int p = 0; p < pages; p++) {
-            writer.append(randomIntBetween(1, 10));
-        }
-        return writer.complete().id;
-    }
-
     /** The metadata of a stream that was never stored. */
     private StreamMetadata neverStored() {
         StreamId streamId = streamId(randomNonNegativeLong());
@@ -871,158 +814,5 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
 
     private static SystemIndexStreamDeleter streamDeleter(Client client, int deleteBatchSize, LongSupplier currentTimeMillis) {
         return new SystemIndexStreamDeleter(createSystemIndexClient(client, ProjectId.DEFAULT), deleteBatchSize, currentTimeMillis);
-    }
-
-    private static List<ColumnInfo> columns() {
-        return List.of(new ColumnInfoImpl("n", "long", null));
-    }
-
-    private static long farFuture() {
-        return System.currentTimeMillis() + TimeValue.timeValueHours(1).millis();
-    }
-
-    /** A stream id for a task on the node of the test. */
-    private StreamId streamId(long taskNumber) {
-        return new StreamId(new TaskId(nodeId, taskNumber), UUIDs.randomBase64UUID(random()));
-    }
-
-    /** A running stream without rows and without security headers. */
-    private Writer createStream(StreamId id) {
-        return new Writer(id);
-    }
-
-    /**
-     * Stores one stream through {@link SystemIndexStreamWriter}, as the stream POST does. Every method returns only once the bulks of
-     * the writer are acknowledged, so a test never races the writer.
-     */
-    private final class Writer {
-        final String id;
-        private final SystemIndexStreamWriter writer;
-        private final AtomicReference<Exception> failure = new AtomicReference<>();
-        private final AtomicInteger bulksInFlight = new AtomicInteger();
-        long rows = 0;
-        int pages = 0;
-
-        private Writer(StreamId streamId) {
-            writer = new SystemIndexStreamWriter(
-                countingBulks(storeClient()),
-                internalCluster().getInstance(EscfBulkService.class, nodeName),
-                internalCluster().getInstance(CircuitBreakerService.class, nodeName).getBreaker(CircuitBreaker.REQUEST),
-                TransportVersion.current(),
-                failure::set
-            );
-            id = writer.createStarted(streamId, Instant.ofEpochMilli(farFuture()), ZoneOffset.UTC, columns(), Map.of(), List.of());
-            awaitStored(() -> assertThat(metadata(id), notNullValue()));
-        }
-
-        /** {@code client}, counting the bulks sent through it that are not answered yet. */
-        private Client countingBulks(Client client) {
-            return new FilterClient(client) {
-                @Override
-                protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
-                    ActionType<Response> action,
-                    Request request,
-                    ActionListener<Response> listener
-                ) {
-                    if (TransportBulkAction.TYPE.equals(action)) {
-                        bulksInFlight.incrementAndGet();
-                        Releasable release = Releasables.releaseOnce(bulksInFlight::decrementAndGet);
-                        try {
-                            super.doExecute(action, request, ActionListener.runBefore(listener, release::close));
-                        } catch (Throwable t) {
-                            release.close();
-                            throw t;
-                        }
-                    } else {
-                        super.doExecute(action, request, listener);
-                    }
-                }
-            };
-        }
-
-        /** Stores the next page of the stream. */
-        Writer append(int pageRows) {
-            CountDownLatch capacity = new CountDownLatch(1);
-            writer.onCapacity(capacity::countDown);
-            safeAwait(capacity);
-            int seq = pages;
-            try (Page page = new Page(TestBlockFactory.getNonBreakingInstance().newConstantLongBlockWith(seq, pageRows))) {
-                writer.appendPage(rows, page);
-            }
-            rows += pageRows;
-            pages++;
-            awaitStored(() -> assertThat(pageExists(id, seq), is(true)));
-            return this;
-        }
-
-        Writer complete() {
-            writer.markComplete(false, 10);
-            return awaitStatus(StreamMetadata.Status.COMPLETE);
-        }
-
-        Writer fail(Exception e) {
-            writer.markFailed(10, e);
-            return awaitStatus(StreamMetadata.Status.FAILED);
-        }
-
-        Writer cancel() {
-            writer.markCanceled(10);
-            return awaitStatus(StreamMetadata.Status.CANCELED);
-        }
-
-        private Writer awaitStatus(StreamMetadata.Status status) {
-            // the writer is finished once the update with the final status is acknowledged: every copy has it and is refreshed
-            safeAwait((ActionListener<Void> l) -> writer.onFinished(l));
-            StreamMetadata stored = metadata(id);
-            assertThat(stored, notNullValue());
-            assertThat(stored.status(), equalTo(status));
-            return this;
-        }
-
-        /**
-         * Waits until {@code stored} passes and the writer has no bulk in flight: a get can see a write on the primary before the
-         * replica has it, so a write counts as stored only once its bulk is acknowledged. Fails if the writer failed.
-         */
-        private void awaitStored(Runnable stored) {
-            try {
-                assertBusy(() -> {
-                    if (failure.get() != null) {
-                        return;
-                    }
-                    try {
-                        stored.run();
-                    } catch (RuntimeException e) {
-                        throw new AssertionError("stream [" + id + "] cannot be read yet", e);
-                    }
-                    assertThat("bulks of stream [" + id + "] not acknowledged yet", bulksInFlight.get(), equalTo(0));
-                });
-            } catch (Exception e) {
-                // assertBusy throws its last AssertionError as is, so what lands here is an interrupt of the wait
-                throw new AssertionError("interrupted while waiting for stream [" + id + "]", e);
-            }
-            if (failure.get() != null) {
-                throw new AssertionError("the writer of stream [" + id + "] failed", failure.get());
-            }
-        }
-    }
-
-    /** The client of the writer and of the checks of a test, scoped as the stream POST scopes it. */
-    private Client storeClient() {
-        return createSystemIndexClient(client(nodeName), ProjectId.DEFAULT);
-    }
-
-    /** The stored metadata of a stream, or {@code null} if there is none or no index. */
-    private StreamMetadata metadata(String id) {
-        PlainActionFuture<StreamMetadata> future = new PlainActionFuture<>();
-        new SystemIndexStreamReader(storeClient()).getStreamMetadata(id, future);
-        try {
-            return future.actionGet(SAFE_AWAIT_TIMEOUT);
-        } catch (ResourceNotFoundException e) {
-            return null;
-        }
-    }
-
-    private boolean pageExists(String id, int seq) {
-        return storeClient().prepareGet(INDEX, pageId(id, seq)).setRouting(id).get().isExists();
     }
 }

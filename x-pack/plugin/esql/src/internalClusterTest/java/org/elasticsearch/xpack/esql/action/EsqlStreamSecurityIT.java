@@ -11,33 +11,60 @@ import org.apache.http.util.EntityUtils;
 import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.ResourceNotFoundException;
+import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionRequest;
+import org.elasticsearch.action.ActionResponse;
+import org.elasticsearch.action.ActionType;
+import org.elasticsearch.action.admin.indices.refresh.RefreshAction;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.EscfBulkService;
+import org.elasticsearch.action.bulk.TransportBulkAction;
+import org.elasticsearch.action.delete.TransportDeleteAction;
+import org.elasticsearch.action.get.TransportGetAction;
 import org.elasticsearch.action.index.IndexRequestBuilder;
+import org.elasticsearch.action.search.TransportSearchAction;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.WriteRequest;
+import org.elasticsearch.action.update.TransportUpdateAction;
+import org.elasticsearch.action.update.UpdateRequest;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.RequestOptions;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.client.internal.FilterClient;
 import org.elasticsearch.client.internal.OriginSettingClient;
+import org.elasticsearch.cluster.ClusterChangedEvent;
+import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.index.reindex.DeleteByQueryAction;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.reindex.ReindexPlugin;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.telemetry.InstrumentType;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.SecurityIntegTestCase;
 import org.elasticsearch.test.SecuritySettingsSource;
 import org.elasticsearch.test.SecuritySettingsSourceField;
 import org.elasticsearch.test.rest.ObjectPath;
+import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.core.XPackSettings;
 import org.elasticsearch.xpack.core.async.AsyncSearchSecurity;
@@ -59,14 +86,19 @@ import org.elasticsearch.xpack.core.security.authc.support.AuthenticationContext
 import org.elasticsearch.xpack.esql.datasources.datasource.TestEncryptionServicePlugin;
 import org.elasticsearch.xpack.esql.streaming.StreamId;
 import org.elasticsearch.xpack.esql.streaming.StreamMetadata;
+import org.elasticsearch.xpack.esql.streaming.StreamResultsMaintenanceService;
 import org.elasticsearch.xpack.esql.streaming.StreamSearchSecurity;
 import org.elasticsearch.xpack.esql.streaming.SystemIndexStreamReader;
+import org.elasticsearch.xpack.esql.streaming.SystemIndexStreamWriter;
+import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collection;
@@ -74,10 +106,13 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
+import static org.elasticsearch.xpack.core.ClientHelper.ASYNC_SEARCH_ORIGIN;
 import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
 import static org.elasticsearch.xpack.core.security.authc.support.UsernamePasswordToken.basicAuthHeaderValue;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
@@ -164,6 +199,8 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
         List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
         plugins.add(TestEncryptionServicePlugin.class);
         plugins.add(EsqlPluginWithEnterpriseOrTrialLicense.class);
+        // for the delete by query
+        plugins.add(ReindexPlugin.class);
         return plugins;
     }
 
@@ -484,7 +521,157 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
         }
     }
 
+    /**
+     * Every request of the reaper runs as the internal user of the ES|QL origin. The origins are checked because the system user, which a
+     * request without an origin has, may delete streams too. The client is that of the node: that of the test has the credentials of a
+     * superuser.
+     */
+    public void testExpiredStreamsAreRemovedAsTheInternalUser() throws Exception {
+        int docCount = indexDocs();
+        String expired = storeStream(Map.of("Authorization", basicAuthHeaderValue(USER_1, PASSWORD)));
+        String live = storeStream(Map.of("Authorization", basicAuthHeaderValue(USER_2, PASSWORD)));
+        storedHeaders(expired);
+        storedHeaders(live);
+        Client nodeClient = internalCluster().getInstance(Client.class);
+        Client storeClient = new OriginSettingClient(nodeClient, ESQL_ORIGIN);
+        String abandoned = storeExpiredStreamOfANodeThatLeft(storeClient);
+        // not a tombstone, so that the reaper has to write one
+        long justExpired = System.currentTimeMillis() - 1;
+        storeClient.update(new UpdateRequest(INDEX, expired).routing(expired).doc(Map.of(STREAM_EXPIRATION_TIME_FIELD, justExpired)))
+            .actionGet(SAFE_AWAIT_TIMEOUT);
+        assertThat("the metadata and at least one page", storedDocuments(storeClient, expired), greaterThan(1L));
+        assertThat("the metadata and one page", storedDocuments(storeClient, abandoned), equalTo(2L));
+
+        // the internal user of another origin may not even search the index
+        expectThrows(
+            ElasticsearchSecurityException.class,
+            () -> new OriginSettingClient(nodeClient, ASYNC_SEARCH_ORIGIN).prepareSearch(INDEX).get().decRef()
+        );
+        Map<String, Set<String>> originsOfActions = new ConcurrentHashMap<>();
+        Client recordingClient = new FilterClient(nodeClient) {
+            @Override
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                String origin = threadPool().getThreadContext().getTransient(ThreadContext.ACTION_ORIGIN_TRANSIENT_NAME);
+                originsOfActions.computeIfAbsent(action.name(), a -> ConcurrentHashMap.newKeySet()).add(String.valueOf(origin));
+                super.doExecute(action, request, listener);
+            }
+        };
+
+        // moves the monotonic clock, so that the test does not wait until the node has been gone long enough
+        AtomicLong shift = new AtomicLong();
+        TestThreadPool threadPool = new TestThreadPool(getTestName()) {
+            @Override
+            public long relativeTimeInMillis() {
+                return super.relativeTimeInMillis() + shift.get();
+            }
+        };
+        RecordingMeterRegistry registry = new RecordingMeterRegistry();
+        // the service only runs there, and the cluster can have a master node without data
+        ClusterState state = clusterService().state();
+        String primaryNodeId = state.routingTable(ProjectId.DEFAULT).index(INDEX).shard(0).primaryShard().currentNodeId();
+        StreamResultsMaintenanceService service = new StreamResultsMaintenanceService(
+            internalCluster().getInstance(ClusterService.class, state.nodes().get(primaryNodeId).getName()),
+            primaryNodeId,
+            Settings.builder().put(StreamResultsMaintenanceService.STREAM_RESULTS_CLEANUP_INTERVAL_SETTING.getKey(), "1s").build(),
+            threadPool,
+            recordingClient,
+            new StreamMetrics(registry)
+        );
+        try {
+            service.start();
+            service.clusterChanged(new ClusterChangedEvent(getTestName(), state, ClusterState.EMPTY_STATE));
+            assertBusy(() -> {
+                // the wait has passed for every run
+                shift.addAndGet(TimeValue.timeValueMinutes(5).millis());
+                assertThat(counted(registry, StreamMetrics.REAPER_DELETED_TOTAL), equalTo(2L));
+            });
+        } finally {
+            service.close();
+            terminate(threadPool);
+        }
+
+        assertThat(storedDocuments(storeClient, expired), equalTo(0L));
+        assertThat(storedDocuments(storeClient, abandoned), equalTo(0L));
+        Set<String> esql = Set.of(ESQL_ORIGIN);
+        assertThat(
+            originsOfActions,
+            equalTo(
+                Map.of(
+                    RefreshAction.NAME,
+                    esql,
+                    TransportSearchAction.NAME,
+                    esql,
+                    TransportGetAction.TYPE.name(),
+                    esql,
+                    TransportUpdateAction.NAME,
+                    esql,
+                    TransportBulkAction.NAME,
+                    esql,
+                    DeleteByQueryAction.NAME,
+                    esql,
+                    TransportDeleteAction.NAME,
+                    esql
+                )
+            )
+        );
+        assertThat("no step was denied", counted(registry, StreamMetrics.REAPER_FAILURES_TOTAL), equalTo(0L));
+        assertReadsEveryRow(getStream(USER_2, live), live, docCount);
+    }
+
     // helpers
+
+    /** An expired running stream with one page, whose node is not in the cluster. */
+    private String storeExpiredStreamOfANodeThatLeft(Client storeClient) throws Exception {
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        SystemIndexStreamWriter writer = new SystemIndexStreamWriter(
+            storeClient,
+            internalCluster().getInstance(EscfBulkService.class),
+            internalCluster().getInstance(CircuitBreakerService.class).getBreaker(CircuitBreaker.REQUEST),
+            TransportVersion.current(),
+            failure::set
+        );
+        StreamId id = new StreamId(new TaskId(UUIDs.randomBase64UUID(random()), randomNonNegativeLong()), UUIDs.randomBase64UUID(random()));
+        String streamId = writer.createStarted(
+            id,
+            Instant.EPOCH,
+            ZoneOffset.UTC,
+            List.of(new ColumnInfoImpl("n", "long", null)),
+            Map.of(),
+            List.of()
+        );
+        try (Page page = new Page(TestBlockFactory.getNonBreakingInstance().newConstantLongBlockWith(1, 3))) {
+            writer.appendPage(0, page);
+        }
+        assertBusy(() -> {
+            assertNull(failure.get());
+            assertThat(storedDocuments(storeClient, streamId), equalTo(2L));
+        });
+        return streamId;
+    }
+
+    /** The documents of a stream, metadata and pages, as a search sees them after a refresh. */
+    private static long storedDocuments(Client storeClient, String streamId) {
+        storeClient.admin().indices().prepareRefresh(INDEX).get();
+        var response = storeClient.prepareSearch(INDEX)
+            .setRouting(streamId)
+            .setQuery(QueryBuilders.termQuery(STREAM_ID_FIELD, streamId))
+            .setSize(0)
+            .setTrackTotalHits(true)
+            .get();
+        try {
+            return response.getHits().getTotalHits().value();
+        } finally {
+            response.decRef();
+        }
+    }
+
+    private static long counted(RecordingMeterRegistry registry, String counter) {
+        return registry.getRecorder().getMeasurements(InstrumentType.LONG_COUNTER, counter).stream().mapToLong(Measurement::getLong).sum();
+    }
 
     private static void assertRejected(String user, Map<String, String> headers, int status, String method, String path, String body)
         throws IOException {

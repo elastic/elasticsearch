@@ -36,6 +36,7 @@ import org.elasticsearch.cluster.routing.Murmur3HashFunction;
 import org.elasticsearch.cluster.routing.RoutingTable;
 import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.cluster.routing.TestShardRouting;
+import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
@@ -74,6 +75,9 @@ import java.time.ZonedDateTime;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -91,6 +95,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -315,7 +320,7 @@ public class WatcherServiceTests extends ESTestCase {
             void stopExecutor() {}
         };
 
-        service.pauseExecution("pausing");
+        service.pauseExecution("pausing", 1);
         assertThat(triggerService.count(), is(0L));
         verify(triggerEngine).pauseExecution();
     }
@@ -673,5 +678,145 @@ public class WatcherServiceTests extends ESTestCase {
     @SuppressWarnings("unchecked")
     private static <T> ActionListener<T> anyActionListener() {
         return any(ActionListener.class);
+    }
+
+    /**
+     * Pause lands while {@code loadWatches()} is blocked in the initial search. The reload for version 100 has already
+     * passed its first version check, so only the post-load check can stop it from applying watches after version 200
+     * was published by {@link WatcherService#pauseExecution}.
+     */
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    public void testPauseDuringInFlightWatchLoading() throws Exception {
+        reset(client);
+        when(client.settings()).thenReturn(Settings.EMPTY);
+        ThreadPool threadPool = mock(ThreadPool.class);
+        when(client.threadPool()).thenReturn(threadPool);
+        when(threadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
+
+        final TriggerService triggerService = mock(TriggerService.class);
+        final TriggeredWatchStore triggeredWatchStore = mock(TriggeredWatchStore.class);
+        final ExecutionService executionService = mock(ExecutionService.class);
+        final WatchParser parser = mock(WatchParser.class);
+        final Watch watch = createScheduleWatch("watch-1");
+        when(parser.parse(any(), eq(true), any(), eq(XContentType.JSON), anyLong(), anyLong())).thenReturn(watch);
+
+        final ExecutorService lifecycleExecutor = newLifecycleExecutor();
+        final CountDownLatch searchStarted = new CountDownLatch(1);
+        final CountDownLatch releaseSearch = new CountDownLatch(1);
+        final CountDownLatch lifecycleIdle = new CountDownLatch(1);
+        try {
+            final IndexMetadata indexMetadata = IndexMetadata.builder(Watch.INDEX)
+                .settings(indexSettings(IndexVersion.current(), 1, 0).put(IndexMetadata.INDEX_FORMAT_SETTING.getKey(), 6))
+                .build();
+            final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
+            final ClusterState stateV100 = watchesClusterState(indexMetadata, 100L, true);
+            final ClusterState stateV200 = watchesClusterState(indexMetadata, 200L, true);
+
+            doAnswer(invocation -> {
+                final ActionListener<SearchResponse> listener = invocation.getArgument(2);
+                searchStarted.countDown();
+                try {
+                    if (releaseSearch.await(30, TimeUnit.SECONDS) == false) {
+                        listener.onFailure(new ElasticsearchTimeoutException("timed out waiting to release watch search"));
+                        return null;
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    listener.onFailure(e);
+                    return null;
+                }
+                SearchHit hit = new SearchHit(1, "watch-1");
+                hit.shard(new SearchShardTarget("node", shardId, "n/a"));
+                hit.sourceRef(new BytesArray("{}"));
+                SearchHits hits = new SearchHits(new SearchHit[] { hit }, new TotalHits(1, TotalHits.Relation.EQUAL_TO), 1.0f);
+                ActionListener.respondAndRelease(listener, SearchResponseUtils.response(hits).scrollId("scrollId").build());
+                hits.decRef();
+                return null;
+            }).when(client).execute(eq(TransportSearchAction.TYPE), any(SearchRequest.class), anyActionListener());
+            stubWatchScrollResponses();
+
+            final WatcherService service = new WatcherService(
+                Settings.EMPTY,
+                triggerService,
+                triggeredWatchStore,
+                executionService,
+                parser,
+                client,
+                lifecycleExecutor
+            ) {
+                @Override
+                void refreshWatches(IndexMetadata metadata) {}
+            };
+
+            service.reload(stateV100, "reload", e -> {});
+            assertTrue("watch loading did not reach the search request", searchStarted.await(30, TimeUnit.SECONDS));
+
+            // Ignore reload()'s synchronous pause/queue-clear; the assertions below cover only the lifecycle task.
+            reset(triggerService, executionService);
+            service.pauseExecution("shard departed", 200L);
+            verify(triggerService, never()).pauseExecution();
+            verify(executionService, never()).pause(any());
+
+            releaseSearch.countDown();
+            lifecycleExecutor.execute(lifecycleIdle::countDown);
+            assertTrue("lifecycle executor did not process the queued pause", lifecycleIdle.await(30, TimeUnit.SECONDS));
+
+            verify(triggerService, never()).start(any());
+            verify(triggerService).pauseExecution();
+            verify(executionService).pause(any());
+            verify(executionService, never()).unPause();
+        } finally {
+            releaseSearch.countDown();
+            ThreadPool.terminate(lifecycleExecutor, 10L, TimeUnit.SECONDS);
+        }
+    }
+
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    private void stubWatchScrollResponses() {
+        doAnswer(invocation -> {
+            ActionListener<SearchResponse> listener = invocation.getArgument(2);
+            ActionListener.respondAndRelease(
+                listener,
+                SearchResponseUtils.emptyWithTotalHits("scrollId", 1, 1, 0, 10, List.of(), SearchResponse.Clusters.EMPTY)
+            );
+            return null;
+        }).when(client).execute(eq(TransportSearchScrollAction.TYPE), any(SearchScrollRequest.class), anyActionListener());
+
+        doAnswer(invocation -> {
+            ActionListener<ClearScrollResponse> listener = invocation.getArgument(2);
+            listener.onResponse(new ClearScrollResponse(true, 1));
+            return null;
+        }).when(client).execute(eq(TransportClearScrollAction.TYPE), any(ClearScrollRequest.class), anyActionListener());
+    }
+
+    private static ExecutorService newLifecycleExecutor() {
+        return EsExecutors.newFixed(
+            "watcher-lifecycle",
+            1,
+            1000,
+            EsExecutors.daemonThreadFactory(Settings.EMPTY, "watcher-lifecycle"),
+            new ThreadContext(Settings.EMPTY),
+            EsExecutors.TaskTrackingConfig.DO_NOT_TRACK
+        );
+    }
+
+    /** @param localPrimary when true the only copy is on this node ({@code node}); otherwise it is on {@code node_2} */
+    private ClusterState watchesClusterState(IndexMetadata indexMetadata, long version, boolean localPrimary) {
+        final Index watchIndex = indexMetadata.getIndex();
+        final ShardId shardId = new ShardId(watchIndex, 0);
+        final String primaryNode = localPrimary ? "node" : "node_2";
+        final IndexRoutingTable.Builder routing = IndexRoutingTable.builder(watchIndex)
+            .addShard(TestShardRouting.newShardRouting(shardId, primaryNode, true, ShardRoutingState.STARTED));
+        return ClusterState.builder(new ClusterName("_name"))
+            .version(version)
+            .nodes(
+                new DiscoveryNodes.Builder().masterNodeId("node")
+                    .localNodeId("node")
+                    .add(newNode())
+                    .add(DiscoveryNodeUtils.builder("node_2").build())
+            )
+            .putRoutingTable(projectId, RoutingTable.builder().add(routing).build())
+            .putProjectMetadata(ProjectMetadata.builder(projectId).put(indexMetadata, false))
+            .build();
     }
 }

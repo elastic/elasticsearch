@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
@@ -47,6 +48,8 @@ import org.elasticsearch.xpack.esql.optimizer.TestPlannerOptimizer;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.CompoundOutputEvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
+import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
+import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.IpLocationExec;
@@ -54,6 +57,12 @@ import org.elasticsearch.xpack.esql.plan.physical.LookupJoinExec;
 import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.RegexExtractExec;
+import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
+import org.elasticsearch.xpack.esql.planner.PlannerSettings;
+import org.elasticsearch.xpack.esql.planner.PlannerUtils;
+import org.elasticsearch.xpack.esql.plugin.ComputeService;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
 import org.junit.Before;
@@ -72,6 +81,7 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.startsWith;
 
 /**
@@ -777,6 +787,99 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
             return false;
         }));
         assertNotNull("Should find EvalExec with pushed LENGTH for 'fieldLength'", evalExec);
+    }
+
+    // ---- Vector similarity below the cut ----
+
+    public void testSimilarityAfterASortReadsTheLoader() {
+        PhysicalPlan plan = afterCutPlanner().plan("""
+            FROM test_all
+            | SORT integer DESC
+            | LIMIT 10
+            | EVAL score = V_DOT_PRODUCT(dense_vector, [1.0, 2.0, 3.0])
+            | KEEP score
+            """);
+
+        assertThat(findPushedFields(plan, "dense_vector", BlockLoaderFunctionConfig.Function.V_DOT_PRODUCT), hasSize(1));
+        assertThat(findExtracted(plan, "dense_vector"), is(empty()));
+        assertNoSimilarityEvaluator(plan);
+    }
+
+    /** The node reduce driver scores the rows its {@code TopN} keeps, in the loader, and the data drivers do not score. */
+    public void testSimilarityInTheNodeReduceReadsTheLoader() {
+        Configuration configuration = afterCutConfiguration();
+        PhysicalPlan distributed = afterCutPlanner().distributedPlan("""
+            FROM test_all
+            | SORT integer DESC
+            | LIMIT 10
+            | EVAL score = V_DOT_PRODUCT(dense_vector, [1.0, 2.0, 3.0])
+            | KEEP score
+            """);
+        ExchangeExec exchange = EsqlTestUtils.singleValue(distributed.collect(ExchangeExec.class));
+        var sink = new ExchangeSinkExec(exchange.source(), exchange.output(), false, exchange.child());
+        var reduction = ComputeService.reductionPlan(
+            PlannerSettings.DEFAULTS,
+            new EsqlFlags(false),
+            configuration,
+            configuration.newFoldContext(),
+            sink,
+            true,
+            true,
+            null
+        );
+
+        reduction.dataNodePlan().forEachExpressionDown(DotProduct.class, e -> fail("a data driver scores the rows"));
+        PhysicalPlan reducePlan = PlannerUtils.pushToFieldLoading(
+            PlannerSettings.DEFAULTS,
+            new EsqlFlags(false),
+            configuration,
+            configuration.newFoldContext(),
+            reduction.nodeReducePlan(),
+            0,
+            EsqlTestUtils.TEST_SEARCH_STATS
+        );
+        assertThat(
+            "the vector is not counted once the loader scores",
+            reducePlan.collect(TopNExec.class).getFirst().estimatedRowSize(),
+            lessThan(reduction.nodeReducePlan().collect(TopNExec.class).getFirst().estimatedRowSize())
+        );
+
+        assertThat(findPushedFields(reducePlan, "dense_vector", BlockLoaderFunctionConfig.Function.V_DOT_PRODUCT), hasSize(1));
+        assertThat(findExtracted(reducePlan, "dense_vector"), is(empty()));
+        assertNoSimilarityEvaluator(reducePlan);
+    }
+
+    public void testSimilarityInAFilterAfterALimitReadsTheLoader() {
+        PhysicalPlan plan = afterCutPlanner().plan("""
+            FROM test_all
+            | SORT integer DESC
+            | LIMIT 10
+            | WHERE V_DOT_PRODUCT(dense_vector, [1.0, 2.0, 3.0]) > 0
+            | KEEP integer
+            """);
+
+        assertThat(findPushedFields(plan, "dense_vector", BlockLoaderFunctionConfig.Function.V_DOT_PRODUCT), hasSize(1));
+        assertThat(findExtracted(plan, "dense_vector"), is(empty()));
+        assertNoSimilarityEvaluator(plan);
+    }
+
+    private static Configuration afterCutConfiguration() {
+        return EsqlTestUtils.configuration(
+            new QueryPragmas(Settings.builder().put(QueryPragmas.EVALUATE_ON_DATA_NODES.getKey(), true).build())
+        );
+    }
+
+    private TestPlannerOptimizer afterCutPlanner() {
+        Configuration onDataNodes = afterCutConfiguration();
+        Analyzer analyzer = EsqlTestUtils.analyzer()
+            .configuration(onDataNodes)
+            .addIndex("test_all", "mapping-all-types.json")
+            .buildAnalyzer();
+        return new TestPlannerOptimizer(onDataNodes, analyzer);
+    }
+
+    private static void assertNoSimilarityEvaluator(PhysicalPlan plan) {
+        plan.forEachExpressionDown(DotProduct.class, e -> fail("the similarity is evaluated instead of being read by the loader"));
     }
 
     // ---- NESTED_ANY test ----

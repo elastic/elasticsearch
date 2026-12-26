@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171586
+summary: Evaluate vector similarity below the cut
+type: enhancement

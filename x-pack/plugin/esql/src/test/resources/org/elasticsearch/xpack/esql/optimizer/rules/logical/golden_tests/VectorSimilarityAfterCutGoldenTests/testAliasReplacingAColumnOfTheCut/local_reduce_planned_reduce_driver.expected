@@ -1,0 +1,5 @@
+ExchangeSinkExec[[dense_vector{f}#0, long{f}#1],false]
+\_ProjectExec[[dense_vector{f}#0, long{f}#1]]
+  \_FieldExtractExec[[dense_vector{f}#0]<[],[],[]>,_doc{f}#2]
+    \_TopNExec[[Order[long{f}#1,DESC,FIRST]],100[INTEGER],4124]
+      \_ExchangeSourceExec[[_doc{f}#2, long{f}#1],false]

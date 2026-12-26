@@ -1,0 +1,7 @@
+ExchangeSinkExec[[long{f}#0, s{r}#1],false]
+\_ProjectExec[[long{f}#0, s{r}#1]]
+  \_FieldExtractExec[[long{f}#0]<[],[],[]>,_doc{f}#2]
+    \_EvalExec[[COSINESIMILARITY(dense_vector{f}#3,[0.78354394, 0.089722395, 0.88437265][DENSE_VECTOR]) AS s#1]]
+      \_FieldExtractExec[[dense_vector{f}#3]<[],[],[]>,_doc{f}#2]
+        \_LimitExec[100[INTEGER],20]
+          \_ExchangeSourceExec[[_doc{f}#2],false]

@@ -1,0 +1,5 @@
+ExchangeSinkExec[[dense_vector{f}#0, keyword{f}#1, long{f}#2],false]
+\_ProjectExec[[dense_vector{f}#0, keyword{f}#1, long{f}#2]]
+  \_FieldExtractExec[[dense_vector{f}#0]<[],[],[]>,_doc{f}#3]
+    \_TopNByExec[[Order[long{f}#2,DESC,FIRST]],2[INTEGER],[keyword{f}#1],4174]
+      \_ExchangeSourceExec[[_doc{f}#3, long{f}#2, keyword{f}#1],false]

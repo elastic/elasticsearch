@@ -1232,18 +1232,69 @@ public class DenseVectorFieldTypeTests extends FieldTypeTestCase {
             false
         );
         MappedFieldType.FieldExtractPreference preference = MappedFieldType.FieldExtractPreference.NONE;
-        assertTrue(
-            ft.supportsBlockLoaderConfig(
-                new BlockLoaderFunctionConfig.JustFunction(BlockLoaderFunctionConfig.Function.V_COSINE),
-                preference
-            )
-        );
+        assertTrue(ft.supportsBlockLoaderConfig(cosineConfig(), preference));
         assertFalse(
             ft.supportsBlockLoaderConfig(
                 new BlockLoaderFunctionConfig.JustFunction(BlockLoaderFunctionConfig.Function.IS_NOT_NULL),
                 preference
             )
         );
+    }
+
+    /** A field of bytes can only compare a query vector of bytes, a field of floats compares any. */
+    public void testLoaderConfigSupportDependsOnTheElementType() {
+        MappedFieldType.FieldExtractPreference preference = MappedFieldType.FieldExtractPreference.NONE;
+        DenseVectorFieldMapper.VectorSimilarityFunctionConfig withBytes = cosineConfig(new byte[] { 1, 2, 3 });
+        DenseVectorFieldMapper.VectorSimilarityFunctionConfig withoutBytes = cosineConfig(null);
+        for (var elementType : List.of(BYTE, BIT)) {
+            DenseVectorFieldType ft = indexedField(elementType);
+            assertTrue(ft.supportsBlockLoaderConfig(withBytes, preference));
+            assertFalse(ft.supportsBlockLoaderConfig(withoutBytes, preference));
+        }
+        for (var elementType : List.of(FLOAT, BFLOAT16)) {
+            DenseVectorFieldType ft = indexedField(elementType);
+            assertTrue(ft.supportsBlockLoaderConfig(withBytes, preference));
+            assertTrue(ft.supportsBlockLoaderConfig(withoutBytes, preference));
+        }
+    }
+
+    private static DenseVectorFieldType indexedField(DenseVectorFieldMapper.ElementType elementType) {
+        return new DenseVectorFieldType(
+            "f",
+            IndexVersion.current(),
+            elementType,
+            elementType == BIT ? 24 : 3,
+            true,
+            VectorSimilarity.COSINE,
+            new DenseVectorFieldMapper.FlatIndexOptions(false),
+            Collections.emptyMap(),
+            false
+        );
+    }
+
+    /** A similarity config for a loader. The stub stands in for the similarity functions of ES|QL, which are not on this classpath. */
+    private static DenseVectorFieldMapper.VectorSimilarityFunctionConfig cosineConfig() {
+        return cosineConfig(null);
+    }
+
+    private static DenseVectorFieldMapper.VectorSimilarityFunctionConfig cosineConfig(byte[] vectorAsBytes) {
+        DenseVectorFieldMapper.SimilarityFunction cosine = new DenseVectorFieldMapper.SimilarityFunction() {
+            @Override
+            public float calculateSimilarity(float[] leftVector, float[] rightVector) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public float calculateSimilarity(byte[] leftVector, byte[] rightVector) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public BlockLoaderFunctionConfig.Function function() {
+                return BlockLoaderFunctionConfig.Function.V_COSINE;
+            }
+        };
+        return new DenseVectorFieldMapper.VectorSimilarityFunctionConfig(cosine, new float[] { 1, 2, 3 }, vectorAsBytes);
     }
 
     private static float[] testQueryVector(int dims) {

@@ -1,0 +1,6 @@
+ExchangeSinkExec[[long{f}#0, s{r}#1],false]
+\_ProjectExec[[long{f}#0, s{r}#1]]
+  \_EvalExec[[integer{f}#2 * 2[INTEGER] AS k#3, COSINESIMILARITY(dense_vector{f}#4,[0.78354394, 0.089722395, 0.88437265][DENSE_VECTOR]) + k{r}#3 AS s#1]]
+    \_FieldExtractExec[[integer{f}#2, dense_vector{f}#4]<[],[],[]>,_doc{f}#5]
+      \_TopNExec[[Order[long{f}#0,DESC,FIRST]],100[INTEGER],4140]
+        \_ExchangeSourceExec[[_doc{f}#5, long{f}#0],false]

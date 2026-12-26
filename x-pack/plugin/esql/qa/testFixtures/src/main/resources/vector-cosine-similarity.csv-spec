@@ -29,6 +29,45 @@ gray        | 0.8164966106414795
 // end::vector-cosine-similarity-result[] 
 ;
 
+similarityAfterACut
+required_capability: vector_similarity_functions_pushdown
+
+from colors
+| sort id asc
+| limit 20
+| eval similarity = round(v_cosine(rgb_vector, [0, 255, 255]), 3)
+| sort similarity desc, color asc
+| limit 5
+| keep color, similarity
+;
+
+color:text | similarity:double
+cyan       | 1.0
+teal       | 1.0
+turquoise  | 0.978
+khaki      | 0.725
+green      | 0.707
+;
+
+similarityReadingAnotherColumnAfterACut
+required_capability: vector_similarity_functions_pushdown
+
+from colors
+| sort id asc
+| limit 20
+| eval bonus = id * 0.01
+| eval score = round(v_cosine(rgb_vector, [0, 255, 255]) + bonus, 3)
+| where score > 1.1
+| sort score desc, color asc
+| keep color, score
+;
+
+color:text | score:double
+cyan       | 1.18
+teal       | 1.17
+turquoise  | 1.168
+;
+
 similarityAsPartOfExpression
 required_capability: vector_similarity_functions_pushdown
 

@@ -3744,7 +3744,12 @@ public class ComputeService {
                 .planReduceDriverLimitBy(contextFactory, originalPlan)
                 .orElseGet(() -> runNodeLevelReduction ? placePlanBetweenExchanges.apply(limitBy.plan()) : passThroughReduction);
             case PlannerUtils.LimitByReduction limitBy when runNodeLevelReduction -> placePlanBetweenExchanges.apply(limitBy.plan());
-            // Not a TopN/TopNBy/LimitBy - must be an agg or a limit
+            case PlannerUtils.LimitReduction limit when reduceNodeLateMaterialization -> LateMaterializationPlanner.planReduceDriverLimit(
+                contextFactory,
+                originalPlan
+            ).orElseGet(() -> runNodeLevelReduction ? placePlanBetweenExchanges.apply(limit.plan()) : passThroughReduction);
+            case PlannerUtils.LimitReduction limit when runNodeLevelReduction -> placePlanBetweenExchanges.apply(limit.plan());
+            // Not a TopN/TopNBy/LimitBy/Limit - must be an agg
             case PlannerUtils.ReducedPlan rp when runNodeLevelReduction -> placePlanBetweenExchanges.apply(rp.plan());
             default -> passThroughReduction;
         };

@@ -1,0 +1,7 @@
+FROM all_types
+| SORT long DESC
+| LIMIT 100
+| EVAL s = CASE(long >= 0, V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265]), 0.0)
+| SORT s DESC, long
+| LIMIT 10
+| KEEP long, s

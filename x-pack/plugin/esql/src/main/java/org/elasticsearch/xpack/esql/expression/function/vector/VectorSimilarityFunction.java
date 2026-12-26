@@ -30,6 +30,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression;
+import org.elasticsearch.xpack.esql.expression.function.blockloader.EvaluatedOnDataNodes;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
 
 import java.io.IOException;
@@ -50,6 +51,7 @@ public abstract class VectorSimilarityFunction extends BinaryScalarFunction
         EvaluatorMapper,
         VectorFunction,
         BlockLoaderExpression,
+        EvaluatedOnDataNodes,
         AnyNullIsNull {
 
     protected VectorSimilarityFunction(Source source, Expression left, Expression right) {
@@ -229,33 +231,29 @@ public abstract class VectorSimilarityFunction extends BinaryScalarFunction
             return null;
         }
 
+        // a vector of one dimension is a single value, not a list
+        if (literal.value() instanceof List<?> == false) {
+            return null;
+        }
         List<?> vectorList = (List<?>) literal.value();
-        DenseVectorFieldMapper.ElementType elementType = null;
-        var fieldType = stats.fieldType(field.fieldName());
-        if (fieldType instanceof DenseVectorFieldMapper.DenseVectorFieldType) {
-            elementType = ((DenseVectorFieldMapper.DenseVectorFieldType) fieldType).getElementType();
+        float[] floatVector = new float[vectorList.size()];
+        byte[] byteVector = new byte[vectorList.size()];
+        boolean bytesOnly = true;
+        for (int i = 0; i < vectorList.size(); i++) {
+            Number value = (Number) vectorList.get(i);
+            floatVector[i] = value.floatValue();
+            byteVector[i] = value.byteValue();
+            // the evaluator keeps a fraction, and a byte field would truncate it
+            bytesOnly &= value.doubleValue() == byteVector[i];
         }
-        if (elementType == null
-            || elementType == DenseVectorFieldMapper.ElementType.FLOAT
-            || elementType == DenseVectorFieldMapper.ElementType.BFLOAT16) {
-            float[] floatVector = new float[vectorList.size()];
-            for (int i = 0; i < vectorList.size(); i++) {
-                floatVector[i] = ((Number) vectorList.get(i)).floatValue();
-            }
-            return new PushedBlockLoaderExpression(
-                field,
-                new DenseVectorFieldMapper.VectorSimilarityFunctionConfig(getSimilarityFunction(), floatVector)
-            );
-        } else {
-            byte[] byteVector = new byte[vectorList.size()];
-            for (int i = 0; i < vectorList.size(); i++) {
-                byteVector[i] = ((Number) vectorList.get(i)).byteValue();
-            }
-            return new PushedBlockLoaderExpression(
-                field,
-                new DenseVectorFieldMapper.VectorSimilarityFunctionConfig(getSimilarityFunction(), byteVector)
-            );
-        }
+        return new PushedBlockLoaderExpression(
+            field,
+            new DenseVectorFieldMapper.VectorSimilarityFunctionConfig(
+                getEvaluatorSimilarityFunction(),
+                floatVector,
+                bytesOnly ? byteVector : null
+            )
+        );
     }
 
     interface VectorValueProvider extends Releasable {

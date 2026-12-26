@@ -57,6 +57,7 @@ import org.elasticsearch.xpack.core.watcher.watch.Watch;
 import org.elasticsearch.xpack.core.watcher.watch.WatchStatus;
 import org.elasticsearch.xpack.watcher.condition.InternalAlwaysCondition;
 import org.elasticsearch.xpack.watcher.execution.ExecutionService;
+import org.elasticsearch.xpack.watcher.execution.TriggeredWatch;
 import org.elasticsearch.xpack.watcher.execution.TriggeredWatchStore;
 import org.elasticsearch.xpack.watcher.input.none.ExecutableNoneInput;
 import org.elasticsearch.xpack.watcher.trigger.ScheduleTriggerEngineMock;
@@ -72,9 +73,12 @@ import org.mockito.ArgumentCaptor;
 import java.time.Clock;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.List;
+import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -92,6 +96,7 @@ import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -680,6 +685,38 @@ public class WatcherServiceTests extends ESTestCase {
         return any(ActionListener.class);
     }
 
+    public void testNormalStartupExecutesTriggeredWatches() throws Exception {
+        final ScheduleTriggerEngineMock engine = newEngineMock();
+        final TriggerService triggerService = new TriggerService(Set.of(engine));
+        final TriggeredWatchStore triggeredWatchStore = mock(TriggeredWatchStore.class);
+        final ExecutionService executionService = mock(ExecutionService.class);
+        final WatchParser parser = mock(WatchParser.class);
+        final Watch watch = createScheduleWatch("test-watch");
+        when(parser.parse(any(), eq(true), any(), eq(XContentType.JSON), anyLong(), anyLong())).thenReturn(watch);
+
+        final TriggeredWatch triggeredWatch = mock(TriggeredWatch.class);
+        when(triggeredWatchStore.findTriggeredWatches(any(), any())).thenReturn(List.of(triggeredWatch));
+
+        final WatcherService service = new WatcherService(
+            Settings.EMPTY,
+            triggerService,
+            triggeredWatchStore,
+            executionService,
+            parser,
+            client,
+            EsExecutors.DIRECT_EXECUTOR_SERVICE
+        ) {
+            @Override
+            void stopExecutor() {}
+        };
+
+        final ClusterState state = ClusterState.builder(new ClusterName("_name")).version(1).build();
+        service.start(state, () -> {}, e -> {});
+
+        // Verify that triggered watches were executed
+        verify(executionService).executeTriggeredWatches(eq(List.of(triggeredWatch)));
+    }
+
     /**
      * Pause lands while {@code loadWatches()} is blocked in the initial search. The reload for version 100 has already
      * passed its first version check, so only the post-load check can stop it from applying watches after version 200
@@ -771,6 +808,283 @@ public class WatcherServiceTests extends ESTestCase {
         }
     }
 
+    /**
+     * Test 2: Triggered-watch recovery after interrupted startup.
+     * Uses QueuedExecutorService to control lifecycle task ordering deterministically.
+     * Reproduces the race where startup is invalidated and triggered watches must be recovered via reload().
+     */
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    public void testTriggeredWatchRecoveryAfterInterruptedStartup() throws Exception {
+        reset(client);
+        when(client.settings()).thenReturn(Settings.EMPTY);
+        ThreadPool threadPool = mock(ThreadPool.class);
+        when(client.threadPool()).thenReturn(threadPool);
+        when(threadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
+
+        final TriggerService triggerService = mock(TriggerService.class);
+        final TriggeredWatchStore triggeredWatchStore = mock(TriggeredWatchStore.class);
+        final ExecutionService executionService = mock(ExecutionService.class);
+        final WatchParser parser = mock(WatchParser.class);
+
+        final Queue<Runnable> pendingLifecycleTasks = new ArrayDeque<>();
+
+        final IndexMetadata indexMetadata = IndexMetadata.builder(Watch.INDEX)
+            .settings(indexSettings(IndexVersion.current(), 1, 0).put(IndexMetadata.INDEX_FORMAT_SETTING.getKey(), 6))
+            .build();
+        final ClusterState stateV100 = watchesClusterState(indexMetadata, 100L, true);
+        final ClusterState stateV200 = watchesClusterState(indexMetadata, 200L, true);
+
+        // Mock empty search response
+        doAnswer(invocation -> {
+            ActionListener<SearchResponse> listener = invocation.getArgument(2);
+            ActionListener.respondAndRelease(
+                listener,
+                SearchResponseUtils.emptyWithTotalHits("scrollId", 1, 1, 0, 10, List.of(), SearchResponse.Clusters.EMPTY)
+            );
+            return null;
+        }).when(client).execute(eq(TransportSearchAction.TYPE), any(SearchRequest.class), anyActionListener());
+
+        doAnswer(invocation -> {
+            ActionListener<SearchResponse> listener = invocation.getArgument(2);
+            ActionListener.respondAndRelease(
+                listener,
+                SearchResponseUtils.emptyWithTotalHits("scrollId", 1, 1, 0, 10, List.of(), SearchResponse.Clusters.EMPTY)
+            );
+            return null;
+        }).when(client).execute(eq(TransportSearchScrollAction.TYPE), any(SearchScrollRequest.class), anyActionListener());
+
+        doAnswer(invocation -> {
+            ActionListener<ClearScrollResponse> listener = invocation.getArgument(2);
+            listener.onResponse(new ClearScrollResponse(true, 1));
+            return null;
+        }).when(client).execute(eq(TransportClearScrollAction.TYPE), any(ClearScrollRequest.class), anyActionListener());
+
+        // Mock triggered watches
+        final TriggeredWatch triggeredWatch = mock(TriggeredWatch.class);
+        when(triggeredWatchStore.findTriggeredWatches(any(), any())).thenReturn(List.of(triggeredWatch));
+
+        final WatcherService service = new WatcherService(
+            Settings.EMPTY,
+            triggerService,
+            triggeredWatchStore,
+            executionService,
+            parser,
+            client,
+            new QueuedExecutorService(pendingLifecycleTasks)
+        ) {
+            @Override
+            void refreshWatches(IndexMetadata metadata) {}
+        };
+
+        // Start with version 100 - queues a reload task
+        service.start(stateV100, () -> {}, e -> {});
+        assertThat(pendingLifecycleTasks, hasSize(1));
+
+        // Pause with version 200 - queues a pause task, sets version to 200
+        service.pauseExecution("shard departed", 200);
+        assertThat(pendingLifecycleTasks, hasSize(2));
+
+        // Execute the reload task (fails version guard since version is now 200)
+        pendingLifecycleTasks.remove().run();
+        verify(triggerService, never()).start(any());
+
+        // Execute the pause task (sets version to 200 and re-arms triggeredWatchesPending)
+        pendingLifecycleTasks.remove().run();
+
+        // Now reload with version 200 - should load triggered watches due to pending flag
+        service.reload(stateV200, "reload after pause", e -> {});
+        assertThat(pendingLifecycleTasks, hasSize(1));
+
+        // Execute the reload task
+        pendingLifecycleTasks.remove().run();
+
+        // Verify triggered watches were loaded and executed
+        verify(triggeredWatchStore, atLeastOnce()).findTriggeredWatches(any(), any());
+        verify(triggerService, atLeastOnce()).start(any());
+        verify(executionService).executeTriggeredWatches(eq(List.of(triggeredWatch)));
+    }
+
+    /**
+     * Test 3: Startup invalidated before the initial version guard.
+     * Tests the specific bug where triggeredWatchesPending was set after the early return.
+     */
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    public void testStartupInvalidatedBeforeInitialVersionGuard() throws Exception {
+        reset(client);
+        when(client.settings()).thenReturn(Settings.EMPTY);
+        ThreadPool threadPool = mock(ThreadPool.class);
+        when(client.threadPool()).thenReturn(threadPool);
+        when(threadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
+
+        final TriggerService triggerService = mock(TriggerService.class);
+        final TriggeredWatchStore triggeredWatchStore = mock(TriggeredWatchStore.class);
+        final ExecutionService executionService = mock(ExecutionService.class);
+        final WatchParser parser = mock(WatchParser.class);
+
+        final Queue<Runnable> pendingLifecycleTasks = new ArrayDeque<>();
+
+        final IndexMetadata indexMetadata = IndexMetadata.builder(Watch.INDEX)
+            .settings(indexSettings(IndexVersion.current(), 1, 0).put(IndexMetadata.INDEX_FORMAT_SETTING.getKey(), 6))
+            .build();
+        final ClusterState stateV100 = watchesClusterState(indexMetadata, 100L, true);
+        final ClusterState stateV200 = watchesClusterState(indexMetadata, 200L, true);
+
+        // Mock empty search response
+        doAnswer(invocation -> {
+            ActionListener<SearchResponse> listener = invocation.getArgument(2);
+            ActionListener.respondAndRelease(
+                listener,
+                SearchResponseUtils.emptyWithTotalHits("scrollId", 1, 1, 0, 10, List.of(), SearchResponse.Clusters.EMPTY)
+            );
+            return null;
+        }).when(client).execute(eq(TransportSearchAction.TYPE), any(SearchRequest.class), anyActionListener());
+
+        doAnswer(invocation -> {
+            ActionListener<SearchResponse> listener = invocation.getArgument(2);
+            ActionListener.respondAndRelease(
+                listener,
+                SearchResponseUtils.emptyWithTotalHits("scrollId", 1, 1, 0, 10, List.of(), SearchResponse.Clusters.EMPTY)
+            );
+            return null;
+        }).when(client).execute(eq(TransportSearchScrollAction.TYPE), any(SearchScrollRequest.class), anyActionListener());
+
+        doAnswer(invocation -> {
+            ActionListener<ClearScrollResponse> listener = invocation.getArgument(2);
+            listener.onResponse(new ClearScrollResponse(true, 1));
+            return null;
+        }).when(client).execute(eq(TransportClearScrollAction.TYPE), any(ClearScrollRequest.class), anyActionListener());
+
+        // Mock triggered watches
+        final TriggeredWatch triggeredWatch = mock(TriggeredWatch.class);
+        when(triggeredWatchStore.findTriggeredWatches(any(), any())).thenReturn(List.of(triggeredWatch));
+
+        final WatcherService service = new WatcherService(
+            Settings.EMPTY,
+            triggerService,
+            triggeredWatchStore,
+            executionService,
+            parser,
+            client,
+            new QueuedExecutorService(pendingLifecycleTasks)
+        ) {
+            @Override
+            void refreshWatches(IndexMetadata metadata) {}
+        };
+
+        // Start version 100 - queues the task
+        service.start(stateV100, () -> {}, e -> {});
+        assertThat(pendingLifecycleTasks, hasSize(1));
+
+        // Pause with version 200 - publishes invalidating version before start task runs
+        service.pauseExecution("shard departed", 200);
+        assertThat(pendingLifecycleTasks, hasSize(2));
+
+        // Execute the pause task first - sets version to 200 and re-arms triggeredWatchesPending
+        pendingLifecycleTasks.remove().run();
+
+        // Execute the start task - should exit through initial version guard
+        pendingLifecycleTasks.remove().run();
+
+        // Verify the obsolete start did not call triggerService.start()
+        verify(triggerService, never()).start(any());
+
+        // Now reload with version 200 - should recover triggered watches due to pending flag
+        service.reload(stateV200, "reload after pause", e -> {});
+        assertThat(pendingLifecycleTasks, hasSize(1));
+
+        // Execute the reload task
+        pendingLifecycleTasks.remove().run();
+
+        // Verify triggered watches were recovered exactly once
+        verify(triggeredWatchStore, atLeastOnce()).findTriggeredWatches(any(), any());
+        verify(triggerService, atLeastOnce()).start(any());
+        verify(executionService).executeTriggeredWatches(eq(List.of(triggeredWatch)));
+    }
+
+    /**
+     * Test 4: Obsolete pause cannot override newer reload.
+     */
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    public void testObsoletePauseDoesNotOverrideNewerReload() throws Exception {
+        reset(client);
+        when(client.settings()).thenReturn(Settings.EMPTY);
+        ThreadPool threadPool = mock(ThreadPool.class);
+        when(client.threadPool()).thenReturn(threadPool);
+        when(threadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
+
+        final TriggerService triggerService = mock(TriggerService.class);
+        final TriggeredWatchStore triggeredWatchStore = mock(TriggeredWatchStore.class);
+        final ExecutionService executionService = mock(ExecutionService.class);
+        final WatchParser parser = mock(WatchParser.class);
+
+        final Queue<Runnable> pendingLifecycleTasks = new ArrayDeque<>();
+        final WatcherService service = new WatcherService(
+            Settings.EMPTY,
+            triggerService,
+            triggeredWatchStore,
+            executionService,
+            parser,
+            client,
+            new QueuedExecutorService(pendingLifecycleTasks)
+        ) {
+            @Override
+            void refreshWatches(IndexMetadata metadata) {}
+        };
+
+        final IndexMetadata indexMetadata = IndexMetadata.builder(Watch.INDEX)
+            .settings(indexSettings(IndexVersion.current(), 1, 0).put(IndexMetadata.INDEX_FORMAT_SETTING.getKey(), 6))
+            .build();
+        final ClusterState stateV200 = watchesClusterState(indexMetadata, 200L, true);
+
+        // Mock empty search response
+        doAnswer(invocation -> {
+            ActionListener<SearchResponse> listener = invocation.getArgument(2);
+            ActionListener.respondAndRelease(
+                listener,
+                SearchResponseUtils.emptyWithTotalHits("scrollId", 1, 1, 0, 10, List.of(), SearchResponse.Clusters.EMPTY)
+            );
+            return null;
+        }).when(client).execute(eq(TransportSearchAction.TYPE), any(SearchRequest.class), anyActionListener());
+
+        doAnswer(invocation -> {
+            ActionListener<SearchResponse> listener = invocation.getArgument(2);
+            ActionListener.respondAndRelease(
+                listener,
+                SearchResponseUtils.emptyWithTotalHits("scrollId", 1, 1, 0, 10, List.of(), SearchResponse.Clusters.EMPTY)
+            );
+            return null;
+        }).when(client).execute(eq(TransportSearchScrollAction.TYPE), any(SearchScrollRequest.class), anyActionListener());
+
+        doAnswer(invocation -> {
+            ActionListener<ClearScrollResponse> listener = invocation.getArgument(2);
+            listener.onResponse(new ClearScrollResponse(true, 1));
+            return null;
+        }).when(client).execute(eq(TransportClearScrollAction.TYPE), any(ClearScrollRequest.class), anyActionListener());
+
+        // Complete a successful reload with version 200
+        service.start(stateV200, () -> {}, e -> {});
+        assertThat(pendingLifecycleTasks, hasSize(1));
+
+        // Execute the reload task (succeeds with version 200)
+        pendingLifecycleTasks.remove().run();
+        verify(triggerService, atLeastOnce()).start(any());
+
+        // Reset mocks to clear interaction history
+        reset(triggerService, executionService);
+
+        // Now try to pause with an older version (100)
+        // The queued pause task should check the version and skip pausing
+        service.pauseExecution("old pause", 100);
+        assertThat(pendingLifecycleTasks, hasSize(1));
+
+        // Execute the pause task (should skip since version 200 > 100)
+        pendingLifecycleTasks.remove().run();
+
+        // Verify that the obsolete pause performed no destructive action
+        verify(triggerService, never()).pauseExecution();
+        verify(executionService, never()).pause(any());
+    }
+
     @SuppressWarnings({ "unchecked", "rawtypes" })
     private void stubWatchScrollResponses() {
         doAnswer(invocation -> {
@@ -818,5 +1132,41 @@ public class WatcherServiceTests extends ESTestCase {
             .putRoutingTable(projectId, RoutingTable.builder().add(routing).build())
             .putProjectMetadata(ProjectMetadata.builder(projectId).put(indexMetadata, false))
             .build();
+    }
+
+    private static final class QueuedExecutorService extends AbstractExecutorService {
+        private final Queue<Runnable> tasks;
+
+        private QueuedExecutorService(Queue<Runnable> tasks) {
+            this.tasks = tasks;
+        }
+
+        @Override
+        public void execute(Runnable command) {
+            tasks.add(command);
+        }
+
+        @Override
+        public void shutdown() {}
+
+        @Override
+        public List<Runnable> shutdownNow() {
+            return List.of();
+        }
+
+        @Override
+        public boolean isShutdown() {
+            return false;
+        }
+
+        @Override
+        public boolean isTerminated() {
+            return false;
+        }
+
+        @Override
+        public boolean awaitTermination(long timeout, TimeUnit unit) {
+            return false;
+        }
     }
 }

@@ -139,6 +139,72 @@ public class ThreadContextTests extends ESTestCase {
         }
     }
 
+    public void testStashContextPreservesLocalHeaders() {
+        final Set<String> localHeaders = Set.copyOf(randomList(1, 3, () -> "local-" + randomAlphaOfLength(8)));
+        final String otherHeader = "other-" + randomAlphaOfLength(8);
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY, localHeaders);
+        for (String header : localHeaders) {
+            threadContext.putHeader(header, "bar");
+        }
+        threadContext.putHeader(otherHeader, "baz");
+
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            assertLocalHeaders(threadContext, localHeaders, "bar");
+            assertNull(threadContext.getHeader(otherHeader));
+        }
+        try (ThreadContext.StoredContext ignored = threadContext.stashWithOrigin(randomAlphaOfLength(5))) {
+            assertLocalHeaders(threadContext, localHeaders, "bar");
+        }
+        try (
+            ThreadContext.StoredContext ignored = threadContext.stashContextPreservingRequestHeaders(
+                ThreadContext.HeadersFor.LOCAL_CLUSTER,
+                otherHeader
+            )
+        ) {
+            assertLocalHeaders(threadContext, localHeaders, "bar");
+            assertEquals("baz", threadContext.getHeader(otherHeader));
+        }
+        try (
+            ThreadContext.StoredContext ignored = threadContext.stashContextPreservingRequestHeaders(
+                ThreadContext.HeadersFor.REMOTE_CLUSTER
+            )
+        ) {
+            assertLocalHeaders(threadContext, localHeaders, null);
+        }
+        try (
+            ThreadContext.StoredContext ignored = threadContext.stashContextPreservingRequestHeaders(
+                ThreadContext.HeadersFor.REMOTE_CLUSTER,
+                otherHeader
+            )
+        ) {
+            assertLocalHeaders(threadContext, localHeaders, null);
+            assertEquals("baz", threadContext.getHeader(otherHeader));
+        }
+        try (ThreadContext.StoredContext ignored = threadContext.newEmptyContext()) {
+            assertLocalHeaders(threadContext, localHeaders, null);
+        }
+        try (ThreadContext.StoredContext ignored = threadContext.newEmptySystemContext()) {
+            assertLocalHeaders(threadContext, localHeaders, null);
+        }
+        assertLocalHeaders(threadContext, localHeaders, "bar");
+        assertEquals("baz", threadContext.getHeader(otherHeader));
+
+        for (String header : HEADERS_TO_COPY) {
+            threadContext.putHeader(header, "qux");
+        }
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            for (String header : HEADERS_TO_COPY) {
+                assertEquals("qux", threadContext.getHeader(header));
+            }
+        }
+    }
+
+    private static void assertLocalHeaders(ThreadContext threadContext, Set<String> localHeaders, String expectedValue) {
+        for (String header : localHeaders) {
+            assertEquals(expectedValue, threadContext.getHeader(header));
+        }
+    }
+
     public void testNewContextWithClearedTransients() {
         ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
         threadContext.putTransient("foo", "bar");

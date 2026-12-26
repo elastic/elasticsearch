@@ -9,6 +9,7 @@
 
 package org.elasticsearch.search.internal;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.IndicesRequest;
 import org.elasticsearch.action.OriginalIndices;
@@ -23,11 +24,9 @@ import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
-import org.elasticsearch.common.hash.MessageDigests;
-import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.io.stream.BufferedStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
-import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
@@ -55,6 +54,10 @@ import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.transport.AbstractTransportRequest;
 
 import java.io.IOException;
+import java.io.OutputStream;
+import java.security.DigestOutputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.Map;
 
 import static java.util.Collections.emptyMap;
@@ -117,18 +120,6 @@ public class ShardSearchRequest extends AbstractTransportRequest implements Indi
         "shard_search_request_reshard_shard_count_summary"
     );
     public static final TransportVersion SHARD_RESULTS_SKIP_SHARD_SEARCH_REQUEST = TransportVersion.fromName(
-        "shard_results_skip_shard_search_request"
-    );
-
-    /**
-     * Feature flag controlling whether the coordinator omits the {@link ShardSearchRequest} from
-     * shard-level results ({@link org.elasticsearch.search.query.QuerySearchResult},
-     * {@link org.elasticsearch.search.dfs.DfsSearchResult},
-     * {@link org.elasticsearch.search.rank.feature.RankFeatureResult}).
-     * Enabled by default in snapshot builds; requires
-     * {@code -Des.shard_results_skip_shard_search_request_feature_flag_enabled=true} in release builds.
-     */
-    public static final FeatureFlag SHARD_RESULTS_SKIP_SHARD_SEARCH_REQUEST_FEATURE_FLAG = new FeatureFlag(
         "shard_results_skip_shard_search_request"
     );
 
@@ -561,8 +552,6 @@ public class ShardSearchRequest extends AbstractTransportRequest implements Indi
         return enableShardResultsSkipRequest;
     }
 
-    private static final ThreadLocal<BytesStreamOutput> scratch = ThreadLocal.withInitial(BytesStreamOutput::new);
-
     /**
      * Returns a non-null value if this request should execute using a specific point-in-time reader;
      * otherwise, using the most up to date point-in-time reader.
@@ -586,19 +575,39 @@ public class ShardSearchRequest extends AbstractTransportRequest implements Indi
         return waitForCheckpointsTimeout;
     }
 
+    /** The size of the buffer that {@link #cacheKey} hashes the request through. */
+    private static final int CACHE_KEY_BUFFER_BYTES = 1024;
+
     /**
-     * Returns the cache key for this shard search request, based on its content
+     * Returns the cache key for this shard search request, based on its content. The content is hashed as it is written, through a
+     * small buffer, so the request is never held in memory as a whole. A request can be large, such as one that carries the values of
+     * terms lookups once for every clause.
      */
     public BytesReference cacheKey(CheckedBiConsumer<ShardSearchRequest, StreamOutput, IOException> differentiator) throws IOException {
-        BytesStreamOutput out = scratch.get();
-        try {
+        MessageDigest digest = newSha256Digest();
+        try (
+            StreamOutput out = new BufferedStreamOutput(
+                new DigestOutputStream(OutputStream.nullOutputStream(), digest),
+                new BytesRef(new byte[CACHE_KEY_BUFFER_BYTES])
+            )
+        ) {
             this.innerWriteTo(out, true);
             if (differentiator != null) {
                 differentiator.accept(this, out);
             }
-            return new BytesArray(MessageDigests.digest(out.bytes(), MessageDigests.sha256()));
-        } finally {
-            out.reset();
+        }
+        return new BytesArray(digest.digest());
+    }
+
+    /**
+     * Returns a new SHA-256 digest. The thread local one of {@code MessageDigests.sha256()} is reset each time it is taken, which
+     * anything that the request writes could do while the request is being hashed.
+     */
+    private static MessageDigest newSha256Digest() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("unexpected exception creating MessageDigest instance for [SHA-256]", e);
         }
     }
 

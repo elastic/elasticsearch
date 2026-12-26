@@ -36,6 +36,21 @@ groups:
           self: ga
           serverless: unavailable
 
+      - setting: esql.query.fetch_phase.enabled
+        id: esql-query-fetch-phase-enabled
+        description: |
+          Sets whether {{esql}} can load columns in a separate fetch phase. With a fetch phase, a query that uses [`SORT`](/reference/query-languages/esql/commands/sort.md) and [`LIMIT`](/reference/query-languages/esql/commands/limit.md) first finds the rows to return, and then loads their remaining columns. Without it, each data node loads all the columns of its own top rows, including rows that the final result leaves out. When `true`, {{esql}} uses the fetch phase only where it is likely to make a query faster, for example when a query returns `_source` from several shards. When `false`, no query uses it. The results are the same in both cases. A change applies to queries that start after it. This is a dynamic cluster setting.
+        datatype: boolean
+        type: dynamic
+        default: true
+        applies_to:
+          stack: ga 9.7
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
       - setting: esql.query.max_branch_count
         id: esql-query-max-branch-count
         description: |

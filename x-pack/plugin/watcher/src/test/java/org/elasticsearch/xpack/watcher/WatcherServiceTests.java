@@ -74,6 +74,8 @@ import java.time.Clock;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Queue;
@@ -83,6 +85,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.aMapWithSize;
@@ -1083,6 +1086,188 @@ public class WatcherServiceTests extends ESTestCase {
         // Verify that the obsolete pause performed no destructive action
         verify(triggerService, never()).pauseExecution();
         verify(executionService, never()).pause(any());
+    }
+
+    /**
+     * The pause version is published while {@code reloadInner} is already past its post-load check and blocked inside
+     * {@code triggerService.start}. The queued pause then drains the triggered-watch submissions, so the pending flag
+     * must be re-armed for the next reload to recover them.
+     */
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    public void testTriggeredWatchesRecoveredAfterPauseDuringTriggeredExecution() throws Exception {
+        reset(client);
+        when(client.settings()).thenReturn(Settings.EMPTY);
+        ThreadPool threadPool = mock(ThreadPool.class);
+        when(client.threadPool()).thenReturn(threadPool);
+        when(threadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
+
+        final TriggerService triggerService = mock(TriggerService.class);
+        final TriggeredWatchStore triggeredWatchStore = mock(TriggeredWatchStore.class);
+        final ExecutionService executionService = mock(ExecutionService.class);
+        final WatchParser parser = mock(WatchParser.class);
+        final TriggeredWatch triggeredWatch = mock(TriggeredWatch.class);
+        when(triggeredWatchStore.findTriggeredWatches(any(), any())).thenReturn(List.of(triggeredWatch));
+
+        final ExecutorService lifecycleExecutor = newLifecycleExecutor();
+        final CountDownLatch triggerStartEntered = new CountDownLatch(1);
+        final CountDownLatch releaseTriggerStart = new CountDownLatch(1);
+        final CountDownLatch pauseDrained = new CountDownLatch(1);
+        final CountDownLatch pauseTaskDone = new CountDownLatch(1);
+        final List<TriggeredWatch> inFlightSubmissions = Collections.synchronizedList(new ArrayList<>());
+        final AtomicInteger staleSubmissions = new AtomicInteger();
+        try {
+            final IndexMetadata indexMetadata = IndexMetadata.builder(Watch.INDEX)
+                .settings(indexSettings(IndexVersion.current(), 1, 0).put(IndexMetadata.INDEX_FORMAT_SETTING.getKey(), 6))
+                .build();
+            final ClusterState stateV100 = watchesClusterState(indexMetadata, 100L, true);
+            final ClusterState stateV200 = watchesClusterState(indexMetadata, 200L, true);
+            final ClusterState stateV300 = watchesClusterState(indexMetadata, 300L, true);
+
+            stubEmptyWatchSearchResponse();
+            stubWatchScrollResponses();
+
+            doAnswer(invocation -> {
+                triggerStartEntered.countDown();
+                try {
+                    if (releaseTriggerStart.await(30, TimeUnit.SECONDS) == false) {
+                        throw new ElasticsearchTimeoutException("timed out waiting to release triggerService.start");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
+                return null;
+            }).when(triggerService).start(any());
+
+            doAnswer(invocation -> {
+                Collection<TriggeredWatch> watches = invocation.getArgument(0);
+                inFlightSubmissions.addAll(watches);
+                staleSubmissions.addAndGet(watches.size());
+                return null;
+            }).when(executionService).executeTriggeredWatches(any());
+            doAnswer(invocation -> {
+                inFlightSubmissions.clear();
+                pauseDrained.countDown();
+                return 0;
+            }).when(executionService).pause(any());
+
+            final WatcherService service = new WatcherService(
+                Settings.EMPTY,
+                triggerService,
+                triggeredWatchStore,
+                executionService,
+                parser,
+                client,
+                lifecycleExecutor
+            ) {
+                @Override
+                void refreshWatches(IndexMetadata metadata) {}
+            };
+
+            service.start(stateV100, () -> {}, e -> {});
+            assertTrue("reload did not reach triggerService.start", triggerStartEntered.await(30, TimeUnit.SECONDS));
+
+            service.pauseExecution("shard departed", 200L);
+            releaseTriggerStart.countDown();
+            assertTrue("queued pause did not drain triggered watches", pauseDrained.await(30, TimeUnit.SECONDS));
+            lifecycleExecutor.execute(pauseTaskDone::countDown);
+            assertTrue("lifecycle executor did not finish the pause task", pauseTaskDone.await(30, TimeUnit.SECONDS));
+
+            assertThat(staleSubmissions.get(), is(1));
+            assertThat(inFlightSubmissions, hasSize(0));
+
+            reset(executionService);
+            final List<TriggeredWatch> recoveredSubmissions = Collections.synchronizedList(new ArrayList<>());
+            final CountDownLatch reloadDone = new CountDownLatch(1);
+            doAnswer(invocation -> {
+                Collection<TriggeredWatch> watches = invocation.getArgument(0);
+                recoveredSubmissions.addAll(watches);
+                return null;
+            }).when(executionService).executeTriggeredWatches(any());
+
+            service.reload(stateV300, "shard returned", e -> {});
+            lifecycleExecutor.execute(reloadDone::countDown);
+            assertTrue("lifecycle executor did not finish the recovery reload", reloadDone.await(30, TimeUnit.SECONDS));
+
+            assertThat(recoveredSubmissions, hasSize(1));
+            assertThat(recoveredSubmissions.get(0), is(triggeredWatch));
+            verify(executionService).executeTriggeredWatches(eq(List.of(triggeredWatch)));
+        } finally {
+            releaseTriggerStart.countDown();
+            ThreadPool.terminate(lifecycleExecutor, 10L, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * An obsolete pause must not re-arm {@code triggeredWatchesPending}: the newer start already loaded and cleared the
+     * pending requirement, so the following reload must not execute the same triggered watches again.
+     */
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    public void testObsoletePauseDoesNotRearmTriggeredWatchesPending() throws Exception {
+        reset(client);
+        when(client.settings()).thenReturn(Settings.EMPTY);
+        ThreadPool threadPool = mock(ThreadPool.class);
+        when(client.threadPool()).thenReturn(threadPool);
+        when(threadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
+
+        final TriggerService triggerService = mock(TriggerService.class);
+        final TriggeredWatchStore triggeredWatchStore = mock(TriggeredWatchStore.class);
+        final ExecutionService executionService = mock(ExecutionService.class);
+        final WatchParser parser = mock(WatchParser.class);
+        final TriggeredWatch triggeredWatch = mock(TriggeredWatch.class);
+        when(triggeredWatchStore.findTriggeredWatches(any(), any())).thenReturn(List.of(triggeredWatch));
+
+        final Queue<Runnable> pendingLifecycleTasks = new ArrayDeque<>();
+        final WatcherService service = new WatcherService(
+            Settings.EMPTY,
+            triggerService,
+            triggeredWatchStore,
+            executionService,
+            parser,
+            client,
+            new QueuedExecutorService(pendingLifecycleTasks)
+        ) {
+            @Override
+            void refreshWatches(IndexMetadata metadata) {}
+        };
+
+        final IndexMetadata indexMetadata = IndexMetadata.builder(Watch.INDEX)
+            .settings(indexSettings(IndexVersion.current(), 1, 0).put(IndexMetadata.INDEX_FORMAT_SETTING.getKey(), 6))
+            .build();
+        final ClusterState stateV200 = watchesClusterState(indexMetadata, 200L, true);
+        final ClusterState stateV300 = watchesClusterState(indexMetadata, 300L, true);
+
+        stubEmptyWatchSearchResponse();
+        stubWatchScrollResponses();
+
+        service.start(stateV200, () -> {}, e -> {});
+        assertThat(pendingLifecycleTasks, hasSize(1));
+        pendingLifecycleTasks.remove().run();
+        verify(executionService).executeTriggeredWatches(eq(List.of(triggeredWatch)));
+
+        reset(executionService);
+        service.pauseExecution("obsolete pause", 100L);
+        assertThat(pendingLifecycleTasks, hasSize(1));
+        pendingLifecycleTasks.remove().run();
+
+        service.reload(stateV300, "newer reload", e -> {});
+        assertThat(pendingLifecycleTasks, hasSize(1));
+        pendingLifecycleTasks.remove().run();
+
+        verify(executionService, never()).pause(any());
+        verify(executionService, never()).executeTriggeredWatches(any());
+    }
+
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    private void stubEmptyWatchSearchResponse() {
+        doAnswer(invocation -> {
+            ActionListener<SearchResponse> listener = invocation.getArgument(2);
+            ActionListener.respondAndRelease(
+                listener,
+                SearchResponseUtils.emptyWithTotalHits("scrollId", 1, 1, 0, 10, List.of(), SearchResponse.Clusters.EMPTY)
+            );
+            return null;
+        }).when(client).execute(eq(TransportSearchAction.TYPE), any(SearchRequest.class), anyActionListener());
     }
 
     @SuppressWarnings({ "unchecked", "rawtypes" })

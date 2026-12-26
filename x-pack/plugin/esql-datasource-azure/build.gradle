@@ -59,8 +59,8 @@ dependencies {
     exclude group: 'com.google.crypto.tink', module: 'tink' // optional dep we don't rely on
   }
   implementation 'com.github.stephenc.jcip:jcip-annotations:1.0-1'
-  implementation 'net.minidev:accessors-smart:2.5.2'
-  implementation 'net.minidev:json-smart:2.5.2'
+  implementation 'net.minidev:accessors-smart:2.6.1'
+  implementation 'net.minidev:json-smart:2.6.1'
   implementation "io.projectreactor.netty:reactor-netty-core:${versions.azureReactorNetty}"
   implementation "io.projectreactor.netty:reactor-netty-http:${versions.azureReactorNetty}"
   implementation "io.projectreactor:reactor-core:3.8.7"

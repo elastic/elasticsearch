@@ -1,7 +1,7 @@
 {
   "license.get": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-license-get",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-license-get",
       "description": "Get license information"
     },
     "stability": "stable",

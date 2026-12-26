@@ -1,7 +1,7 @@
 {
   "cat.nodes": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cat-nodes",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-cat-nodes",
       "description": "Get node information"
     },
     "stability": "stable",

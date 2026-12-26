@@ -506,6 +506,7 @@ public final class DataSourceModule implements Closeable {
                     clusterSettings
                 );
                 if (createdDiskCache != null) {
+                    createdDiskCache.attachMetrics(this.externalSourceMetrics);
                     logger.info(
                         "ES|QL disk byte cache enabled at [{}] (max_size=[{}], effective_max=[{}], range_reads=[{}], admission=[{}])",
                         diskCacheDir,

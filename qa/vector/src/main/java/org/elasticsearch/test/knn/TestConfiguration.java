@@ -333,7 +333,7 @@ public record TestConfiguration(
             new ParameterHelp(
                 "exact_quantized",
                 "array[boolean]",
-                "Search: when exact is true, score against the codec's quantized representation " + "instead of raw full-precision vectors."
+                "Search: when exact is true, score quantized vectors. Requires quantize_bits and is not supported for IVF."
             ),
             new ParameterHelp(
                 "search_params",
@@ -988,9 +988,6 @@ public record TestConfiguration(
             if (autoCalibrationProfile != IvfAutoCalibrationProfile.DISABLED && indexType != KnnIndexTester.IndexType.IVF) {
                 throw new IllegalArgumentException("auto_calibrate is only supported when index_type is ivf");
             }
-            if (exactQuantized.contains(Boolean.TRUE) && quantizeBits == null && indexType != KnnIndexTester.IndexType.IVF) {
-                throw new IllegalArgumentException("exact_quantized requires a quantized index; set quantize_bits or use index_type: ivf");
-            }
             if (numDeletedDocs < 0) {
                 throw new IllegalArgumentException("num_deleted_docs must be >= 0, but got: " + numDeletedDocs);
             }
@@ -1014,6 +1011,7 @@ public record TestConfiguration(
 
             List<SearchParameters> searchRuns = new ArrayList<>();
             if (searchParams == null || searchParams.isEmpty()) {
+                validateExactQuantized(exactQuantized.contains(Boolean.TRUE));
                 searchRuns.addAll(allCombinations());
             } else {
                 // Using the search_param format.
@@ -1035,7 +1033,9 @@ public record TestConfiguration(
                 );
 
                 for (var so : searchParams) {
-                    searchRuns.add(so.buildWithDefaults(baseSearchParams));
+                    var searchRun = so.buildWithDefaults(baseSearchParams);
+                    validateExactQuantized(searchRun.exactQuantized());
+                    searchRuns.add(searchRun);
                 }
             }
 
@@ -1079,6 +1079,21 @@ public record TestConfiguration(
                 maxProjectedDims,
                 quantizationType
             );
+        }
+
+        private void validateExactQuantized(boolean enabled) {
+            if (enabled == false) {
+                return;
+            }
+            // IVF stores quantized codes in posting lists, so the codec's flat vector scorer reads raw vectors.
+            if (indexType == KnnIndexTester.IndexType.IVF) {
+                throw new IllegalArgumentException(
+                    "exact_quantized is not supported for index_type: ivf because exact search scores raw vectors"
+                );
+            }
+            if (quantizeBits == null) {
+                throw new IllegalArgumentException("exact_quantized requires a quantized index with quantize_bits set");
+            }
         }
 
         @Override

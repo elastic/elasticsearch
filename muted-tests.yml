@@ -434,3 +434,8 @@ tests:
   - :modules:reindex-management:internalClusterTest
   method: testGetTaskFollowsRelocation
   issue: https://github.com/elastic/elasticsearch/issues/171681
+- class: org.elasticsearch.xpack.ilm.actions.RolloverActionIT
+  tasks:
+  - :x-pack:plugin:ilm:javaRestTest
+  method: testILMRolloverOnManuallyRolledIndex
+  issue: https://github.com/elastic/elasticsearch/issues/171684

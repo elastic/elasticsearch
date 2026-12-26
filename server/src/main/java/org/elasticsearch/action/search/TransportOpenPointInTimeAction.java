@@ -27,12 +27,15 @@ import org.elasticsearch.action.support.HandledTransportAction;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
+import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.util.concurrent.AtomicArray;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.TimeValue;
@@ -63,12 +66,14 @@ import org.elasticsearch.transport.TransportService;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.Executor;
 import java.util.function.BiFunction;
 import java.util.stream.Collectors;
@@ -410,6 +415,7 @@ public class TransportOpenPointInTimeAction extends HandledTransportAction<OpenP
             assert searchRequest.getMaxConcurrentShardRequests() == pitRequest.maxConcurrentShardRequests()
                 : searchRequest.getMaxConcurrentShardRequests() + " != " + pitRequest.maxConcurrentShardRequests();
             TransportVersion minTransportVersion = clusterState.getMinTransportVersion();
+            final Map<String, RemoteNames> remoteNames = remoteNames(pitRequest, shardIterators);
             new AbstractSearchAsyncAction<>(
                 "open_pit",
                 logger,
@@ -452,7 +458,7 @@ public class TransportOpenPointInTimeAction extends HandledTransportAction<OpenP
                         OPEN_SHARD_READER_CONTEXT_NAME,
                         new ShardOpenReaderRequest(
                             shardIt.shardId(),
-                            shardIt.getOriginalIndices(),
+                            namesToOpen(shardIt, remoteNames),
                             pitRequest.keepAlive(),
                             shardIt.getSplitShardCountSummary()
                         ),
@@ -552,6 +558,88 @@ public class TransportOpenPointInTimeAction extends HandledTransportAction<OpenP
                 });
             }
         }
+    }
+
+    /**
+     * The names a request opens the shards of one remote cluster with. Each of them is authorized there, since the cluster listed
+     * its shards for them.
+     *
+     * @param requested  every name in the request
+     * @param notAnIndex the ones that aren't the index of a listed shard, so the aliases and data streams
+     */
+    record RemoteNames(Set<String> requested, String[] notAnIndex) {}
+
+    /**
+     * The names of {@code request} on each remote cluster, by its alias. A cluster is missing if the names could stand for something
+     * the user can't read, or for more than the listed shards. Its shards then open under the name of their index.
+     */
+    static Map<String, RemoteNames> remoteNames(OpenPointInTimeRequest request, List<SearchShardIterator> shards) {
+        if (request.indicesOptions().ignoreUnavailable()) {
+            // a cluster leaves out a name the user may not read, and a request that names it again is denied
+            return Map.of();
+        }
+        final Map<String, Set<String>> requested = new HashMap<>();
+        for (String expression : request.indices()) {
+            final var qualified = RemoteClusterAware.splitIndexName(expression);
+            if (qualified.clusterAlias() == null) {
+                continue;
+            }
+            if (isPlainName(qualified.clusterAlias()) == false) {
+                // it can stand for any cluster
+                return Map.of();
+            }
+            requested.computeIfAbsent(qualified.clusterAlias(), cluster -> new HashSet<>()).add(qualified.indexExpression());
+        }
+        requested.values().removeIf(names -> names.stream().allMatch(TransportOpenPointInTimeAction::isPlainName) == false);
+        if (requested.isEmpty()) {
+            return Map.of();
+        }
+        final Map<String, Set<String>> notAnIndex = new HashMap<>();
+        requested.forEach((cluster, names) -> notAnIndex.put(cluster, new TreeSet<>(names)));
+        for (SearchShardIterator shard : shards) {
+            final Set<String> names = shard.getClusterAlias() == null ? null : notAnIndex.get(shard.getClusterAlias());
+            if (names != null) {
+                names.remove(shard.shardId().getIndexName());
+            }
+        }
+        final Map<String, RemoteNames> remoteNames = new HashMap<>();
+        for (Map.Entry<String, Set<String>> names : requested.entrySet()) {
+            final String[] others = notAnIndex.get(names.getKey()).toArray(String[]::new);
+            remoteNames.put(names.getKey(), new RemoteNames(names.getValue(), others));
+        }
+        return remoteNames;
+    }
+
+    /**
+     * Whether {@code name} is only a name, without a wildcard, an exclusion, date math or a selector.
+     */
+    private static boolean isPlainName(String name) {
+        return Regex.isSimpleMatchPattern(name) == false
+            && Metadata.ALL.equals(name) == false
+            && name.startsWith("-") == false
+            && name.startsWith("<") == false
+            && name.contains(IndexNameExpressionResolver.SelectorResolver.SELECTOR_SEPARATOR) == false;
+    }
+
+    /**
+     * The names to open the reader of {@code shard} under. A shard of a remote cluster comes with the name of its index, unless an
+     * alias with a filter leads to it: the cluster doesn't report an alias without one. A user whose privileges come through such an
+     * alias can't name the index, so the aliases and data streams of the request stand for it.
+     * <p>
+     * That is safe here, because opening a reader returns no document. A search names the index, since the names it uses decide its
+     * document and field level security.
+     */
+    static OriginalIndices namesToOpen(SearchShardIterator shard, Map<String, RemoteNames> remoteNames) {
+        final OriginalIndices original = shard.getOriginalIndices();
+        final RemoteNames names = shard.getClusterAlias() == null ? null : remoteNames.get(shard.getClusterAlias());
+        final String index = shard.shardId().getIndexName();
+        if (names == null
+            || names.requested().contains(index)
+            || names.notAnIndex().length == 0
+            || Arrays.equals(original.indices(), new String[] { index }) == false) {
+            return original;
+        }
+        return new OriginalIndices(names.notAnIndex(), original.indicesOptions());
     }
 
     private static final class ShardOpenReaderRequest extends AbstractTransportRequest implements IndicesRequest {

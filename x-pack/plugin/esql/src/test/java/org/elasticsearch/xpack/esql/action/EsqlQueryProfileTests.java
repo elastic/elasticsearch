@@ -19,9 +19,11 @@ import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
+import org.elasticsearch.xpack.esql.datasources.spi.DiskCacheStats;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 
 import java.io.IOException;
+import java.util.Map;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
@@ -479,6 +481,133 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
         String json = toJson(profile);
         assertThat(json, containsString("\"bytes_planned\":" + Long.MAX_VALUE));
         assertThat(json, containsString("\"planning_bytes_read\":" + Long.MAX_VALUE));
+    }
+
+    public void testDiskCacheStatsNotSentToOlderNodesAndPreservesFutureKeys() throws IOException {
+        Map<String, Object> cache = Map.of(
+            "metadata",
+            Map.of("hits", 4L, "bytes_from_cache", 2048L, "misses", 1L, "bytes_from_source", 512L, "future_key", 7L)
+        );
+        EsqlQueryProfile profile = new EsqlQueryProfile(
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            0,
+            0,
+            0,
+            0L,
+            UnmappedResolution.DEFAULT,
+            0,
+            0L,
+            0L,
+            0L,
+            0L,
+            0L,
+            0L,
+            0,
+            0L,
+            0L,
+            null,
+            0,
+            0,
+            cache
+        );
+        TransportVersion older = TransportVersionUtils.randomVersionNotSupporting(EsqlQueryProfile.ESQL_EXTERNAL_DISK_CACHE_PROFILE);
+        EsqlQueryProfile oldCopy = copyInstance(profile, older);
+        assertEquals(Map.of(), oldCopy.cache());
+        assertThat(toJson(oldCopy), not(containsString("\"cache\"")));
+
+        TransportVersion newer = TransportVersionUtils.randomVersionSupporting(EsqlQueryProfile.ESQL_EXTERNAL_DISK_CACHE_PROFILE);
+        EsqlQueryProfile newCopy = copyInstance(profile, newer);
+        assertEquals(cache, newCopy.cache());
+        String json = toJson(newCopy);
+        assertThat(json, containsString("\"cache\":{"));
+        assertThat(json, containsString("\"future_key\":7"));
+    }
+
+    public void testFoldPlanningIoFoldsDiskCacheStatsWithoutDoubleCounting() throws IOException {
+        ExternalPlanningReservation reservation = new ExternalPlanningReservation(NoopCircuitBreaker.INSTANCE);
+        EsqlQueryProfile profile = new EsqlQueryProfile();
+        reservation.planningIo().diskCacheStats().recordMetadataMiss();
+        reservation.planningIo().diskCacheStats().recordMetadataBytesFromSource(512L);
+        reservation.planningIo().diskCacheStats().recordMetadataWrite(512L);
+
+        profile.foldResolutionIo(reservation);
+        profile.foldPlanningIo(reservation);
+        profile.foldCompletionExternalStats(reservation);
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> metadata = (Map<String, Object>) profile.cache().get(DiskCacheStats.SECTION_METADATA);
+        assertEquals(1L, metadata.get(DiskCacheStats.MISSES));
+        assertEquals(512L, metadata.get(DiskCacheStats.BYTES_FROM_SOURCE));
+        assertEquals(1L, metadata.get(DiskCacheStats.WRITES));
+        assertEquals(512L, metadata.get(DiskCacheStats.BYTES_WRITTEN));
+        assertThat(toJson(profile), containsString("\"cache\":{"));
+    }
+
+    public void testWireAndLocalCacheMergeAddsKnownCountersAndPreservesUnknownKeys() throws IOException {
+        Map<String, Object> wireCache = Map.of(
+            DiskCacheStats.SECTION_METADATA,
+            Map.of(DiskCacheStats.HITS, 4L, DiskCacheStats.BYTES_FROM_CACHE, 2048L, "future_key", 7L)
+        );
+        EsqlQueryProfile remote = new EsqlQueryProfile(
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            0,
+            0,
+            0,
+            0L,
+            UnmappedResolution.DEFAULT,
+            0,
+            0L,
+            0L,
+            0L,
+            0L,
+            0L,
+            0L,
+            0,
+            0L,
+            0L,
+            null,
+            0,
+            0,
+            wireCache
+        );
+        TransportVersion newer = TransportVersionUtils.randomVersionSupporting(EsqlQueryProfile.ESQL_EXTERNAL_DISK_CACHE_PROFILE);
+        // Deserialize from wire, fold local counters, then re-serialize and render XContent.
+        EsqlQueryProfile profile = copyInstance(remote, newer);
+        ExternalPlanningReservation reservation = new ExternalPlanningReservation(NoopCircuitBreaker.INSTANCE);
+        reservation.planningIo().diskCacheStats().recordMetadataHit(512L);
+        reservation.planningIo().diskCacheStats().recordMetadataMiss();
+        reservation.planningIo().diskCacheStats().recordMetadataBytesFromSource(256L);
+        profile.foldPlanningIo(reservation);
+
+        EsqlQueryProfile roundTripped = copyInstance(profile, newer);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> metadata = (Map<String, Object>) roundTripped.cache().get(DiskCacheStats.SECTION_METADATA);
+        assertEquals(5L, metadata.get(DiskCacheStats.HITS));
+        assertEquals(2560L, metadata.get(DiskCacheStats.BYTES_FROM_CACHE));
+        assertEquals(1L, metadata.get(DiskCacheStats.MISSES));
+        assertEquals(256L, metadata.get(DiskCacheStats.BYTES_FROM_SOURCE));
+        assertEquals(7L, metadata.get("future_key"));
+        String json = toJson(roundTripped);
+        assertThat(json, containsString("\"hits\":5"));
+        assertThat(json, containsString("\"future_key\":7"));
     }
 
     private static String toJson(EsqlQueryProfile profile) throws IOException {

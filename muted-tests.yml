@@ -429,3 +429,8 @@ tests:
   - :integTest
   method: selects launcher when minimum runtime differs from current jvm
   issue: https://github.com/elastic/elasticsearch/issues/171665
+- class: org.elasticsearch.reindex.management.GetTaskRelocationIT
+  tasks:
+  - :modules:reindex-management:internalClusterTest
+  method: testGetTaskFollowsRelocation
+  issue: https://github.com/elastic/elasticsearch/issues/171681

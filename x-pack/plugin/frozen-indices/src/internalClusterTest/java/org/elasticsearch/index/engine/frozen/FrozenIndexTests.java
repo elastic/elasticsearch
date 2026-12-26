@@ -443,7 +443,8 @@ public class FrozenIndexTests extends ESSingleNodeTestCase {
                         -1,
                         null,
                         contextId,
-                        null
+                        null,
+                        true
                     )
                 ).canMatch()
             );
@@ -463,7 +464,8 @@ public class FrozenIndexTests extends ESSingleNodeTestCase {
                         -1,
                         null,
                         contextId,
-                        null
+                        null,
+                        true
                     )
                 ).canMatch()
             );
@@ -483,7 +485,8 @@ public class FrozenIndexTests extends ESSingleNodeTestCase {
                         -1,
                         null,
                         withoutCommitId,
-                        null
+                        null,
+                        true
                     )
                 ).canMatch()
             );

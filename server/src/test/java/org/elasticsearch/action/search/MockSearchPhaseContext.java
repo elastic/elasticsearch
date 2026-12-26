@@ -18,8 +18,10 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.util.concurrent.AtomicArray;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.search.SearchPhaseResult;
 import org.elasticsearch.search.SearchShardTarget;
+import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.transport.Transport;
 import org.junit.Assert;
@@ -28,6 +30,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -55,13 +58,13 @@ public final class MockSearchPhaseContext extends AbstractSearchAsyncAction<Sear
             new NamedWriteableRegistry(List.of()),
             mock(SearchTransportService.class),
             (clusterAlias, nodeId) -> null,
-            null,
-            null,
+            Map.of("uuid", AliasFilter.EMPTY),
+            Map.of(),
             Runnable::run,
-            new SearchRequest(),
+            new SearchRequest().allowPartialSearchResults(true),
             ActionListener.noop(),
-            List.of(),
-            null,
+            createShardIterators(numShards),
+            new TransportSearchAction.SearchTimeProvider(0, 0, () -> 0),
             ClusterState.EMPTY_STATE,
             new SearchTask(0, "n/a", "n/a", () -> "test", null, Collections.emptyMap()),
             new ArraySearchPhaseResults<>(numShards),
@@ -70,6 +73,14 @@ public final class MockSearchPhaseContext extends AbstractSearchAsyncAction<Sear
         );
         this.numShards = numShards;
         numSuccess = new AtomicInteger(numShards);
+    }
+
+    private static List<SearchShardIterator> createShardIterators(int numShards) {
+        List<SearchShardIterator> shardIterators = new ArrayList<>();
+        for (int i = 0; i < numShards; i++) {
+            shardIterators.add(new SearchShardIterator(null, new ShardId("index", "uuid", i), Collections.emptyList(), null));
+        }
+        return shardIterators;
     }
 
     public void assertNoFailure() {

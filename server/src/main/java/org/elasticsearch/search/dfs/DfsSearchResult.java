@@ -58,7 +58,7 @@ public final class DfsSearchResult extends SearchPhaseResult {
         fieldStatistics = readFieldStats(in);
 
         maxDoc = in.readVInt();
-        setShardSearchRequest(in.readOptionalWriteable(ShardSearchRequest::new));
+        readShardSearchRequest(in);
 
         if (in.getTransportVersion().onOrAfter(TransportVersions.V_8_4_0)) {
             if (in.getTransportVersion().onOrAfter(TransportVersions.V_8_7_0)) {
@@ -151,7 +151,7 @@ public final class DfsSearchResult extends SearchPhaseResult {
         writeTermStats(out, termStatistics);
         writeFieldStats(out, fieldStatistics);
         out.writeVInt(maxDoc);
-        out.writeOptionalWriteable(getShardSearchRequest());
+        writeShardSearchRequest(out);
 
         if (out.getTransportVersion().onOrAfter(TransportVersions.V_8_4_0)) {
             if (out.getTransportVersion().onOrAfter(TransportVersions.V_8_7_0)) {

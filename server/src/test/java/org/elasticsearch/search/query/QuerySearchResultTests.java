@@ -16,6 +16,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.OriginalIndicesTests;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.common.UUIDs;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.lucene.search.TopDocsAndMaxScore;
 import org.elasticsearch.common.settings.Settings;
@@ -34,12 +35,14 @@ import org.elasticsearch.search.rank.TestRankBuilder;
 import org.elasticsearch.search.rank.TestRankShardResult;
 import org.elasticsearch.search.suggest.SuggestTests;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 
 import java.util.ArrayList;
 import java.util.List;
 
 import static java.util.Collections.emptyList;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.nullValue;
 
 public class QuerySearchResultTests extends ESTestCase {
@@ -141,5 +144,80 @@ public class QuerySearchResultTests extends ESTestCase {
             TransportVersion.current()
         );
         assertEquals(querySearchResult.isNull(), deserialized.isNull());
+    }
+
+    public void testShardSearchRequestOmittedFromResultWhenSkipFlagEnabled() throws Exception {
+        ShardId shardId = new ShardId("index", "uuid", 0);
+        SearchRequest searchRequest = new SearchRequest().allowPartialSearchResults(true);
+        TopDocs topDocs = new TopDocs(new TotalHits(0, TotalHits.Relation.EQUAL_TO), new ScoreDoc[0]);
+
+        // enableShardResultsSkipRequest=true: the request must NOT be stored in the result and therefore not serialized
+        ShardSearchRequest skipRequest = new ShardSearchRequest(
+            OriginalIndicesTests.randomOriginalIndices(),
+            searchRequest,
+            shardId,
+            0,
+            1,
+            AliasFilter.EMPTY,
+            1.0f,
+            randomNonNegativeLong(),
+            null,
+            null,
+            null,
+            true
+        );
+        QuerySearchResult resultWithSkip = minimalResult(shardId, skipRequest, topDocs);
+
+        // enableShardResultsSkipRequest=false (old data node or old coordinator): SSR must be stored and serialized
+        ShardSearchRequest noSkipRequest = new ShardSearchRequest(
+            OriginalIndicesTests.randomOriginalIndices(),
+            searchRequest,
+            shardId,
+            0,
+            1,
+            AliasFilter.EMPTY,
+            1.0f,
+            randomNonNegativeLong(),
+            null,
+            null,
+            null,
+            false
+        );
+        QuerySearchResult resultWithoutSkip = minimalResult(shardId, noSkipRequest, topDocs);
+
+        try {
+            BytesStreamOutput outWithSkip = new BytesStreamOutput();
+            resultWithSkip.writeTo(outWithSkip);
+
+            BytesStreamOutput outWithoutSkip = new BytesStreamOutput();
+            resultWithoutSkip.writeTo(outWithoutSkip);
+
+            // Without the SSR the result is smaller at the current transport version.
+            assertThat(outWithSkip.size(), lessThan(outWithoutSkip.size()));
+
+            // The SSR is also absent at a pre-feature transport version: the flag gates whether the SSR
+            // is stored in the result at all, not how the result itself is serialized.
+            BytesStreamOutput outWithSkipOldVersion = new BytesStreamOutput();
+            outWithSkipOldVersion.setTransportVersion(
+                TransportVersionUtils.randomVersionNotSupporting(random(), ShardSearchRequest.SHARD_RESULTS_SKIP_SHARD_SEARCH_REQUEST)
+            );
+            resultWithSkip.writeTo(outWithSkipOldVersion);
+            assertThat(outWithSkipOldVersion.size(), lessThan(outWithoutSkip.size()));
+        } finally {
+            resultWithSkip.decRef();
+            resultWithoutSkip.decRef();
+        }
+    }
+
+    private static QuerySearchResult minimalResult(ShardId shardId, ShardSearchRequest shardSearchRequest, TopDocs topDocs) {
+        QuerySearchResult result = new QuerySearchResult(
+            new ShardSearchContextId(UUIDs.base64UUID(), randomLong()),
+            new SearchShardTarget("node", shardId, null),
+            shardSearchRequest
+        );
+        result.topDocs(new TopDocsAndMaxScore(topDocs, Float.NaN), new DocValueFormat[0]);
+        result.size(0);
+        result.from(0);
+        return result;
     }
 }

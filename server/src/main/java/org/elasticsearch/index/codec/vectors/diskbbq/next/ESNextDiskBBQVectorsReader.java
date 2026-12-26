@@ -29,7 +29,6 @@ import org.elasticsearch.index.codec.vectors.cluster.KMeansFloatVectorValues;
 import org.elasticsearch.index.codec.vectors.diskbbq.CalibrationAwareReader;
 import org.elasticsearch.index.codec.vectors.diskbbq.CentroidIndexFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.CentroidIterator;
-import org.elasticsearch.index.codec.vectors.diskbbq.DocIdsWriter;
 import org.elasticsearch.index.codec.vectors.diskbbq.FlatCentroidIndex;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader.QueryTarget;
@@ -41,10 +40,8 @@ import org.elasticsearch.index.codec.vectors.diskbbq.QuantEncoding;
 import org.elasticsearch.index.codec.vectors.diskbbq.SegmentCalibrationParameters;
 import org.elasticsearch.index.codec.vectors.diskbbq.SlicedBlockRange;
 import org.elasticsearch.index.codec.vectors.diskbbq.VectorPreconditioner;
-import org.elasticsearch.search.vectors.BulkKnnCollector;
 import org.elasticsearch.search.vectors.ESAcceptDocs;
 import org.elasticsearch.search.vectors.QueryTransformCache;
-import org.elasticsearch.simdvec.BulkMask;
 import org.elasticsearch.simdvec.ES940OSQVectorsScorer;
 import org.elasticsearch.simdvec.ESVectorUtil;
 import org.elasticsearch.simdvec.ScoringQuery;
@@ -654,50 +651,20 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
         }
 
         @Override
-        protected int docsToBulkScoreMask(int[] docIds, Bits acceptDocs, int bulkSize) {
-            assert bulkSize <= Integer.SIZE
-                : "bulk size "
-                    + bulkSize
-                    + " exceeds the mask width; split the block into Integer.SIZE-sized parts and call scoreBulkMasked once per part";
-            int mask = 0;
-            for (int i = 0; i < bulkSize; i++) {
-                if (docIds[i] == -1 || (acceptDocs != null && acceptDocs.get(docIds[i]) == false)) {
-                    docIds[i] = -1;
-                } else {
-                    mask = BulkMask.select(mask, i);
-                }
-            }
-            return mask;
-        }
-
-        @Override
-        protected void readDocIds(int count) {
-            for (int j = 0; j < count; j++) {
-                int docId = vectorValues.ordToDoc(docBase++);
-                if (docId >= startDocId && docId < endDocId) {
-                    docIdsScratch[j] = docId;
-                } else {
-                    docIdsScratch[j] = -1;
-                }
-            }
+        protected int readDocsToScore(int count) {
+            return readSlicedDocsToScore(count, vectorValues, startDocId, endDocId);
         }
     }
 
-    private static class MemorySegmentPostingsVisitor implements PostingVisitor {
+    private static class MemorySegmentPostingsVisitor extends BulkPostingVisitor {
         final long quantizedByteLength;
-        final IndexInput indexInput;
         final FieldEntry entry;
         final FieldInfo fieldInfo;
-        final Bits acceptDocs;
         private final ES940OSQVectorsScorer osqVectorsScorer;
-        final float[] scores = new float[BULK_SIZE];
         final float[] correctionsLower = new float[BULK_SIZE];
         final float[] correctionsUpper = new float[BULK_SIZE];
         final int[] correctionsSum = new int[BULK_SIZE];
         final float[] correctionsAdd = new float[BULK_SIZE];
-        final int[] docIdsScratch = new int[BULK_SIZE];
-        byte docEncoding;
-        int docBase = 0;
 
         int vectors;
         float centroidToParentSqDist;
@@ -705,7 +672,6 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
         long slicePos;
 
         private final QueryQuantizer queryQuantizer;
-        final DocIdsWriter idsWriter = new DocIdsWriter();
         final VectorSimilarityFunction similarityFunction;
         final long quantizedVectorByteSize;
 
@@ -717,12 +683,11 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
             FieldInfo fieldInfo,
             Bits acceptDocs
         ) throws IOException {
+            super(indexInput, acceptDocs, BULK_SIZE);
             this.queryQuantizer = queryQuantizer;
-            this.indexInput = indexInput;
             this.similarityFunction = fieldInfo.getVectorSimilarityFunction();
             this.entry = entry;
             this.fieldInfo = fieldInfo;
-            this.acceptDocs = acceptDocs;
             quantizedVectorByteSize = quantEncoding.getDocPackedLength(fieldInfo.getVectorDimension());
             quantizedByteLength = quantizedVectorByteSize + (Float.BYTES * 3) + Integer.BYTES;
             osqVectorsScorer = ESVectorUtil.getES940OSQVectorsScorer(
@@ -803,57 +768,6 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
             return maxScore;
         }
 
-        protected int docsToBulkScoreMask(int[] docIds, Bits acceptDocs, int bulkSize) {
-            assert bulkSize <= Integer.SIZE
-                : "bulk size "
-                    + bulkSize
-                    + " exceeds the mask width; split the block into Integer.SIZE-sized parts and call scoreBulkMasked once per part";
-            if (acceptDocs == null) {
-                return BulkMask.all(bulkSize);
-            }
-            int mask = 0;
-            for (int i = 0; i < bulkSize; i++) {
-                if (docIds[i] == -1 || acceptDocs.get(docIds[i]) == false) {
-                    docIds[i] = -1;
-                } else {
-                    mask = BulkMask.select(mask, i);
-                }
-            }
-            return mask;
-        }
-
-        protected void collectBulk(KnnCollector knnCollector, float[] scores, int bulkSize, int mask, int docsToBulkScore, float maxScore) {
-            if (knnCollector instanceof BulkKnnCollector bulkCollector) {
-                if (docsToBulkScore == bulkSize) {
-                    bulkCollector.bulkCollect(docIdsScratch, scores, bulkSize, maxScore);
-                    return;
-                }
-                int i = 0;
-                for (int m = mask; m != 0; m = BulkMask.deselectFirst(m), i++) {
-                    int offset = BulkMask.first(m);
-                    docIdsScratch[i] = docIdsScratch[offset];
-                    scores[i] = scores[offset];
-                }
-                bulkCollector.bulkCollect(docIdsScratch, scores, docsToBulkScore, maxScore);
-                return;
-            }
-            for (int i = 0; i < bulkSize; i++) {
-                final int doc = docIdsScratch[i];
-                if (doc != -1) {
-                    knnCollector.collect(doc, scores[i]);
-                }
-            }
-        }
-
-        protected void readDocIds(int count) throws IOException {
-            idsWriter.readInts(indexInput, count, docEncoding, docIdsScratch);
-            // reconstitute from the deltas
-            for (int j = 0; j < count; j++) {
-                docBase += docIdsScratch[j];
-                docIdsScratch[j] = docBase;
-            }
-        }
-
         @Override
         public int visit(KnnCollector knnCollector) throws IOException {
             indexInput.seek(slicePos);
@@ -864,8 +778,7 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
             // read Docs
             for (; i < limit; i += BULK_SIZE) {
                 // read the doc ids
-                readDocIds(BULK_SIZE);
-                final int mask = docsToBulkScoreMask(docIdsScratch, acceptDocs, BULK_SIZE);
+                final int mask = readDocsToScore(BULK_SIZE);
                 final int docsToBulkScore = Integer.bitCount(mask);
                 if (docsToBulkScore == 0) {
                     indexInput.skipBytes(quantizedByteLength * BULK_SIZE);
@@ -901,15 +814,14 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
                     );
                 }
                 if (knnCollector.minCompetitiveSimilarity() < maxScore) {
-                    collectBulk(knnCollector, scores, BULK_SIZE, mask, docsToBulkScore, maxScore);
+                    collectBulk(knnCollector, BULK_SIZE, mask, docsToBulkScore, maxScore);
                 }
                 scoredDocs += docsToBulkScore;
             }
             // bulk process tail
             if (i < vectors) {
                 int tailSize = vectors - i;
-                readDocIds(tailSize);
-                final int mask = docsToBulkScoreMask(docIdsScratch, acceptDocs, tailSize);
+                final int mask = readDocsToScore(tailSize);
                 final int docsToBulkScore = Integer.bitCount(mask);
                 if (docsToBulkScore == 0) {
                     indexInput.skipBytes(quantizedByteLength * tailSize);
@@ -945,7 +857,7 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
                         );
                     }
                     if (knnCollector.minCompetitiveSimilarity() < maxScore) {
-                        collectBulk(knnCollector, scores, tailSize, mask, docsToBulkScore, maxScore);
+                        collectBulk(knnCollector, tailSize, mask, docsToBulkScore, maxScore);
                     }
                     scoredDocs += docsToBulkScore;
                 }

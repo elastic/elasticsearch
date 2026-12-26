@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 public class PendingReplicationActions implements Consumer<ReplicationGroup>, Releasable {
 
@@ -30,6 +31,7 @@ public class PendingReplicationActions implements Consumer<ReplicationGroup>, Re
     private final ShardId shardId;
     private final ThreadPool threadPool;
     private volatile long replicationGroupVersion = -1;
+    private volatile boolean primaryClosed;
 
     public PendingReplicationActions(ShardId shardId, ThreadPool threadPool) {
         this.shardId = shardId;
@@ -40,22 +42,27 @@ public class PendingReplicationActions implements Consumer<ReplicationGroup>, Re
         Set<RetryableAction<?>> ongoingActionsOnNode = onGoingReplicationActions.get(allocationId);
         if (ongoingActionsOnNode != null) {
             ongoingActionsOnNode.add(replicationAction);
-            if (onGoingReplicationActions.containsKey(allocationId) == false) {
-                replicationAction.cancel(
-                    new IndexShardClosedException(
-                        shardId,
-                        "Replica unavailable - replica could have left ReplicationGroup or IndexShard might have closed"
-                    )
-                );
+            if (primaryClosed || onGoingReplicationActions.containsKey(allocationId) == false) {
+                replicationAction.cancel(cancellationFailure());
             }
         } else {
-            replicationAction.cancel(
-                new IndexShardClosedException(
-                    shardId,
-                    "Replica unavailable - replica could have left ReplicationGroup or IndexShard might have closed"
-                )
-            );
+            replicationAction.cancel(cancellationFailure());
         }
+    }
+
+    /**
+     * Returns the failure for a replica request that can no longer be served, which is a
+     * {@link ReplicationCancelledByPrimaryCloseException} once the primary has closed, and otherwise an {@link IndexShardClosedException}
+     * because the replica left the replication group or the shard closed.
+     */
+    private Exception cancellationFailure() {
+        if (primaryClosed) {
+            return new ReplicationCancelledByPrimaryCloseException(shardId);
+        }
+        return new IndexShardClosedException(
+            shardId,
+            "Replica unavailable - replica could have left ReplicationGroup or IndexShard might have closed"
+        );
     }
 
     public void removeReplicationAction(String allocationId, RetryableAction<?> action) {
@@ -84,6 +91,9 @@ public class PendingReplicationActions implements Consumer<ReplicationGroup>, Re
 
     // Visible for testing
     synchronized void acceptNewTrackedAllocationIds(Set<String> trackedAllocationIds) {
+        if (primaryClosed) {
+            return;
+        }
         for (String targetAllocationId : trackedAllocationIds) {
             onGoingReplicationActions.computeIfAbsent(targetAllocationId, k -> ConcurrentCollections.newConcurrentSet());
         }
@@ -94,21 +104,31 @@ public class PendingReplicationActions implements Consumer<ReplicationGroup>, Re
             }
         }
 
-        cancelActions(toCancel, "Replica left ReplicationGroup");
+        cancelActions(toCancel, () -> new IndexShardClosedException(shardId, "Replica left ReplicationGroup"));
     }
 
     @Override
     public synchronized void close() {
+        primaryClosed = true;
         final List<RetryableAction<?>> toCancel = onGoingReplicationActions.values().stream().flatMap(Collection::stream).toList();
         onGoingReplicationActions.clear();
 
-        cancelActions(toCancel, "Primary closed.");
+        cancelActions(toCancel, () -> new ReplicationCancelledByPrimaryCloseException(shardId));
     }
 
-    private void cancelActions(List<RetryableAction<?>> toCancel, String message) {
+    private void cancelActions(List<RetryableAction<?>> toCancel, Supplier<Exception> cancellation) {
         if (toCancel.isEmpty() == false) {
-            threadPool.executor(ThreadPool.Names.GENERIC)
-                .execute(() -> toCancel.forEach(action -> action.cancel(new IndexShardClosedException(shardId, message))));
+            threadPool.executor(ThreadPool.Names.GENERIC).execute(() -> toCancel.forEach(action -> action.cancel(cancellation.get())));
+        }
+    }
+
+    /**
+     * Fails a replica request that's cancelled because the primary shard closed, so {@code ReplicationOperation} can retry on the primary
+     * instead of failing the replica.
+     */
+    static final class ReplicationCancelledByPrimaryCloseException extends Exception {
+        ReplicationCancelledByPrimaryCloseException(ShardId shardId) {
+            super("Replication cancelled because the primary closed [" + shardId + "]");
         }
     }
 }

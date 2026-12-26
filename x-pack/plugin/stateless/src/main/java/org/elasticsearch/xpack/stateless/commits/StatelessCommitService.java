@@ -2635,6 +2635,19 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                     + " state="
                     + state;
 
+            // NOCOMMIT: temporary logging to confirm root cause of latest testWithTightDataNodeRecoveryThrottling failure
+            if (logger.isDebugEnabled()) {
+                logger.debug(
+                    "{} sending new commit notification for {} to captured search shards {}, currently assigned search shards {}",
+                    shardId,
+                    lastCompoundCommit.primaryTermAndGeneration(),
+                    shardRoutingTable.assignedUnpromotableShards().stream().map(ShardRouting::shortSummary).toList(),
+                    shardRoutingFinder.apply(shardId)
+                        .map(table -> table.assignedUnpromotableShards().stream().map(ShardRouting::shortSummary).toList())
+                        .orElse(List.of())
+                );
+            }
+
             final long sentAt = threadPool.relativeTimeInMillis();
             lastNewCommitNotificationSentTimestamp = sentAt;
             statelessCommitNotificationPublisher.sendNewCommitNotification(

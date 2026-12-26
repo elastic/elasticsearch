@@ -85,10 +85,20 @@ public class APMAgentSettingsTests extends ESTestCase {
         verify(apmTelemetryProvider.getTracer()).setRecordExceptionStacks(true);
     }
 
-    public void testTracingSampleRateIsNotDynamicallyUpdatable() {
+    public void testTracingSettingsAreDynamicallyUpdatable() {
         assertTrue(OtelSdkSettings.TELEMETRY_TRACING_MAX_DEPTH.isDynamic());
         assertTrue(OtelSdkSettings.TELEMETRY_TRACING_RECORD_EXCEPTION_STACKS.isDynamic());
-        assertFalse(OtelSdkSettings.TELEMETRY_TRACING_SAMPLE_RATE.isDynamic());
+        assertTrue(OtelSdkSettings.TELEMETRY_TRACING_SAMPLE_RATE.isDynamic());
+        assertTrue(OtelSdkSettings.TELEMETRY_TRACING_SAMPLE_RATE.isOperatorOnly());
+    }
+
+    public void testUpdateAndResetTracingSampleRate() {
+        String key = OtelSdkSettings.TELEMETRY_TRACING_SAMPLE_RATE.getKey();
+        Settings initial = Settings.builder().put(key, 0.25).build();
+        ClusterSettings clusterSettings = triggerUpdateConsumer(initial, Settings.builder().put(key, 1.0).build());
+        verify(apmTelemetryProvider.getTracer()).setSampleRate(1.0);
+        clusterSettings.applySettings(Settings.EMPTY);
+        verify(apmTelemetryProvider.getTracer()).setSampleRate(0.25);
     }
 
     public void testUpdateInstrumentTimingPropagatesToMeterRegistry() {
@@ -98,7 +108,7 @@ public class APMAgentSettingsTests extends ESTestCase {
         verify(apmTelemetryProvider.getMeterService().getMeterRegistry()).setInstrumentTimingEnabled(true);
     }
 
-    private void triggerUpdateConsumer(Settings initial, Settings update) {
+    private ClusterSettings triggerUpdateConsumer(Settings initial, Settings update) {
         ClusterService clusterService = mock();
         ClusterSettings clusterSettings = new ClusterSettings(
             initial,
@@ -109,6 +119,7 @@ public class APMAgentSettingsTests extends ESTestCase {
                 TELEMETRY_TRACING_NAMES_EXCLUDE_SETTING,
                 TELEMETRY_TRACING_SANITIZE_FIELD_NAMES,
                 OtelSdkSettings.TELEMETRY_TRACING_MAX_DEPTH,
+                OtelSdkSettings.TELEMETRY_TRACING_SAMPLE_RATE,
                 OtelSdkSettings.TELEMETRY_TRACING_MAX_SPANS,
                 OtelSdkSettings.TELEMETRY_TRACING_RECORD_EXCEPTION_STACKS,
                 OtelSdkSettings.TELEMETRY_METRICS_INSTRUMENT_TIMING_ENABLED,
@@ -118,6 +129,7 @@ public class APMAgentSettingsTests extends ESTestCase {
         when(clusterService.getClusterSettings()).thenReturn(clusterSettings);
         apmAgentSettings.addClusterSettingsListeners(clusterService, apmTelemetryProvider);
         clusterSettings.applySettings(update);
+        return clusterSettings;
     }
 
     public void testLeftoverAgentSettingsAreAcceptedAndDeprecated() {

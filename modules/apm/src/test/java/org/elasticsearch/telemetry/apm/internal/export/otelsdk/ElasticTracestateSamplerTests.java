@@ -28,6 +28,22 @@ public class ElasticTracestateSamplerTests extends ESTestCase {
 
     private final ElasticTracestateSampler sampler = new ElasticTracestateSampler(0.001);
 
+    /** Updating the policy also changes the sampling probability advertised on newly started traces. */
+    public void testUpdatedLocalRootProbability() {
+        sampler.setSampleRate(0.125);
+        // A trace ID below the sampling threshold makes the fractional rate deterministic.
+        var sampled = sampler.shouldSample(
+            Context.root(),
+            "00000000000000000000000000000001",
+            "root",
+            SpanKind.SERVER,
+            Attributes.empty(),
+            List.of()
+        );
+        sampler.setSampleRate(1.0);
+        assertThat(sampled.getUpdatedTraceState(TraceState.getDefault()).get("ot"), equalTo("p:3"));
+    }
+
     public void testElasticSampleRateTranslatedToOt() {
         assertThat(sample(TraceState.builder().put("es", "s:0.125").build()).get("ot"), equalTo("p:3"));
         assertThat(sample(TraceState.builder().put("es", "s:0.125;k:v").build()).get("ot"), equalTo("p:3"));

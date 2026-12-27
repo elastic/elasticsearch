@@ -25,6 +25,8 @@ import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.search.aggregations.AggregationBuilders;
 import org.elasticsearch.search.aggregations.InternalAggregations;
 import org.elasticsearch.search.aggregations.metrics.Cardinality;
@@ -62,14 +64,20 @@ public class ExtractedFieldsDetectorFactory {
     }
 
     public void createFromSource(DataFrameAnalyticsConfig config, ActionListener<ExtractedFieldsDetector> listener) {
-        create(config.getSource().getIndex(), config, listener);
+        create(config.getSource().getIndex(), config, config.getSource().getParsedQuery(), listener);
     }
 
     public void createFromDest(DataFrameAnalyticsConfig config, ActionListener<ExtractedFieldsDetector> listener) {
-        create(new String[] { config.getDest().getIndex() }, config, listener);
+        // Reindexing has already applied the source query to the destination rows.
+        create(new String[] { config.getDest().getIndex() }, config, QueryBuilders.matchAllQuery(), listener);
     }
 
-    private void create(String[] index, DataFrameAnalyticsConfig config, ActionListener<ExtractedFieldsDetector> listener) {
+    private void create(
+        String[] index,
+        DataFrameAnalyticsConfig config,
+        QueryBuilder query,
+        ActionListener<ExtractedFieldsDetector> listener
+    ) {
         AtomicInteger docValueFieldsLimitHolder = new AtomicInteger();
         AtomicReference<FieldCapabilitiesResponse> fieldCapsResponseHolder = new AtomicReference<>();
 
@@ -88,7 +96,7 @@ public class ExtractedFieldsDetectorFactory {
         ActionListener<FieldCapabilitiesResponse> fieldCapabilitiesHandler = ActionListener.wrap(fieldCapabilitiesResponse -> {
             LOGGER.debug(() -> format("[%s] Field capabilities response: %s", config.getId(), fieldCapabilitiesResponse));
             fieldCapsResponseHolder.set(fieldCapabilitiesResponse);
-            getCardinalitiesForFieldsWithConstraints(index, config, fieldCapabilitiesResponse, fieldCardinalitiesHandler);
+            getCardinalitiesForFieldsWithConstraints(index, config, query, fieldCapabilitiesResponse, fieldCardinalitiesHandler);
         }, listener::onFailure);
 
         // Step 2. Get field capabilities necessary to build the information of how to extract fields
@@ -104,6 +112,7 @@ public class ExtractedFieldsDetectorFactory {
     private void getCardinalitiesForFieldsWithConstraints(
         String[] index,
         DataFrameAnalyticsConfig config,
+        QueryBuilder query,
         FieldCapabilitiesResponse fieldCapabilitiesResponse,
         ActionListener<Map<String, Long>> listener
     ) {
@@ -114,7 +123,7 @@ public class ExtractedFieldsDetectorFactory {
         }
 
         SearchSourceBuilder searchSourceBuilder = new SearchSourceBuilder().size(0)
-            .query(config.getSource().getParsedQuery())
+            .query(query)
             .runtimeMappings(config.getSource().getRuntimeMappings());
         for (FieldCardinalityConstraint constraint : fieldCardinalityConstraints) {
             Map<String, FieldCapabilities> fieldCapsPerType = fieldCapabilitiesResponse.getField(constraint.getField());

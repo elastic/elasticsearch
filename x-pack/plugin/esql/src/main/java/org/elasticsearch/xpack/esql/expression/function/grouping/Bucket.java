@@ -109,6 +109,8 @@ public class Bucket extends GroupingFunction.EvaluatableGroupingFunction
     public static final FunctionDefinition DEFINITION = FunctionDefinition.def(Bucket.class)
         .quinaryConfigWithOptions(Bucket::new)
         .capabilities("histogram_types")
+        // Skip empty-bucket insertion for a NULL-typed field instead of failing with a 500.
+        .capabilities("include_empty_buckets_null_field")
         .name("bucket", "bin");
     public static final TransportVersion ESQL_BUCKET_OFFSET = TransportVersion.fromName("esql_bucket_offset");
     public static final TransportVersion ESQL_SUPPORT_EXPLICIT_BUCKET_ROUNDING_CONFIGURATION = TransportVersion.fromName(

@@ -1,0 +1,5 @@
+FROM employees
+| EVAL x = null
+| STATS c = COUNT(*)
+  BY month = BUCKET(hire_date, 20, "1985-01-01T00:00:00Z", "1986-01-01T00:00:00Z", {"include_empty_buckets": true}),
+     b = BUCKET(x, 10, 0, 100, {"include_empty_buckets": true})

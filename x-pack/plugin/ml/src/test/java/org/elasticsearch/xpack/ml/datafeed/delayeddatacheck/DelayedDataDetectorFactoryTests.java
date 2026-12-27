@@ -6,14 +6,29 @@
  */
 package org.elasticsearch.xpack.ml.datafeed.delayeddatacheck;
 
+import org.elasticsearch.ElasticsearchSecurityException;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionRequest;
+import org.elasticsearch.action.ActionResponse;
+import org.elasticsearch.action.ActionType;
+import org.elasticsearch.action.search.SearchRequest;
+import org.elasticsearch.action.search.SearchResponse;
+import org.elasticsearch.action.search.TransportSearchAction;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.SearchModule;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.client.NoOpClient;
+import org.elasticsearch.threadpool.TestThreadPool;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
+import org.elasticsearch.xpack.core.action.util.QueryPage;
+import org.elasticsearch.xpack.core.ml.action.GetBucketsAction;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
 import org.elasticsearch.xpack.core.ml.datafeed.DelayedDataCheckConfig;
 import org.elasticsearch.xpack.core.ml.job.config.AnalysisConfig;
@@ -21,12 +36,21 @@ import org.elasticsearch.xpack.core.ml.job.config.DataDescription;
 import org.elasticsearch.xpack.core.ml.job.config.Detector;
 import org.elasticsearch.xpack.core.ml.job.config.Job;
 import org.elasticsearch.xpack.core.ml.job.messages.Messages;
+import org.elasticsearch.xpack.core.ml.job.results.Bucket;
+import org.elasticsearch.xpack.core.security.authc.AuthenticationField;
+import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataDetectorFactory.BucketWithMissingData;
 import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlBucketEventCounter;
 
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
+import static org.elasticsearch.xpack.core.ClientHelper.ML_ORIGIN;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.mockito.Mockito.mock;
@@ -114,6 +138,76 @@ public class DelayedDataDetectorFactoryTests extends ESTestCase {
         );
         SearchBucketEventCounter counter = (SearchBucketEventCounter) detector.getBucketEventCounter();
         assertThat(counter.getIndicesOptions().resolveCrossProjectIndexExpression(), equalTo(false));
+    }
+
+    public void testAuthorizedDatafeedShouldPreserveStoredContextForDelayedDataSearch() {
+        assertThat(detectMissingData(listener -> listener.onResponse(mock(SearchResponse.class))), empty());
+    }
+
+    public void testDeniedDelayedDataSearchShouldPropagateFailure() {
+        var denied = new ElasticsearchSecurityException("source search denied", RestStatus.FORBIDDEN);
+        assertSame(
+            denied,
+            expectThrows(ElasticsearchSecurityException.class, () -> detectMissingData(listener -> listener.onFailure(denied)))
+        );
+    }
+
+    private List<BucketWithMissingData> detectMissingData(Consumer<ActionListener<SearchResponse>> respondToSearch) {
+        TimeValue bucketSpan = TimeValue.timeValueMinutes(1);
+        Job job = createJob(bucketSpan);
+        String sourceIndex = "remote:logs";
+        String storedContext = "stored-datafeed-authentication";
+        DatafeedConfig datafeed = new DatafeedConfig.Builder("datafeed", job.getId()).setIndices(List.of(sourceIndex))
+            .setHeaders(Map.of(AuthenticationField.AUTHENTICATION_KEY, storedContext))
+            .build();
+        long latestFinalizedBucket = TimeValue.timeValueHours(1).millis();
+        Bucket bucket = new Bucket(job.getId(), new Date(latestFinalizedBucket - bucketSpan.millis()), bucketSpan.seconds());
+
+        AtomicInteger sourceSearches = new AtomicInteger();
+        ThreadPool threadPool = new TestThreadPool(getTestName());
+        try {
+            Client client = new NoOpClient(threadPool) {
+                @Override
+                @SuppressWarnings("unchecked")
+                protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                    ActionType<Response> action,
+                    Request request,
+                    ActionListener<Response> listener
+                ) {
+                    ThreadContext context = threadPool().getThreadContext();
+                    String authentication = context.getHeader(AuthenticationField.AUTHENTICATION_KEY);
+                    String origin = context.getTransient(ThreadContext.ACTION_ORIGIN_TRANSIENT_NAME);
+                    if (action == GetBucketsAction.INSTANCE) {
+                        assertNull(authentication);
+                        assertThat(origin, equalTo(ML_ORIGIN));
+                        listener.onResponse(
+                            (Response) new GetBucketsAction.Response(new QueryPage<>(List.of(bucket), 1, Bucket.RESULTS_FIELD))
+                        );
+                    } else if (action == TransportSearchAction.TYPE) {
+                        sourceSearches.incrementAndGet();
+                        assertThat(((SearchRequest) request).indices(), equalTo(new String[] { sourceIndex }));
+                        assertThat(
+                            "stored datafeed context for source search with origin [" + origin + "]",
+                            authentication,
+                            equalTo(storedContext)
+                        );
+                        assertNull(origin);
+                        respondToSearch.accept((ActionListener<SearchResponse>) listener);
+                    } else {
+                        throw new AssertionError("unexpected action [" + action.name() + "]");
+                    }
+                }
+            };
+            var detector = DelayedDataDetectorFactory.buildDetector(job, datafeed, client, xContentRegistry());
+            try {
+                return detector.detectMissingData(latestFinalizedBucket);
+            } finally {
+                assertEquals(1, sourceSearches.get());
+                assertNull(threadPool.getThreadContext().getHeader(AuthenticationField.AUTHENTICATION_KEY));
+            }
+        } finally {
+            ThreadPool.terminate(threadPool, 10, TimeUnit.SECONDS);
+        }
     }
 
     private Job createJob(TimeValue bucketSpan) {

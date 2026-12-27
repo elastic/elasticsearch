@@ -1,0 +1,6 @@
+area: Aggregations
+issues: []
+pr: 171105
+summary: "Aggs: fail nested empty-bucket histograms with a 429 instead of running\
+  \ out of memory"
+type: bug

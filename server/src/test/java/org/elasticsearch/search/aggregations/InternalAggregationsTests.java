@@ -18,6 +18,7 @@ import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.index.query.TermQueryBuilder;
 import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.SearchModule;
@@ -485,6 +486,76 @@ public class InternalAggregationsTests extends ESTestCase {
             // The list of aggregations and the aggregation.
             assertThat(aggregations.estimateHeapBytes(), equalTo(serialized + 2 * InternalAggregations.OBJECT_OVERHEAD_BYTES));
         }
+    }
+
+    public void testEstimateHeapBytesUpToLimitIsWhole() {
+        InternalAggregations aggregations = randomBoolean()
+            ? stringTerms(between(1, 1000), randomBoolean())
+            : histogram(between(1, 1000), randomBoolean());
+        long whole = aggregations.estimateHeapBytes();
+        assertThat(
+            aggregations.estimateHeapBytesUpTo(randomLongBetween(whole, Long.MAX_VALUE)),
+            equalTo(new InternalAggregations.HeapEstimate(whole, false))
+        );
+    }
+
+    /**
+     * Every object counts for at least {@link InternalAggregations#OBJECT_OVERHEAD_BYTES}, so an estimate below twice the limit has
+     * visited fewer than {@code 2 * limit / OBJECT_OVERHEAD_BYTES} objects.
+     */
+    public void testEstimateHeapBytesStopsOverLimit() {
+        InternalAggregations aggregations = randomBoolean() ? stringTerms(5000, randomBoolean()) : histogram(5000, randomBoolean());
+        long whole = aggregations.estimateHeapBytes();
+        long limit = randomLongBetween(1000, whole / 4);
+        InternalAggregations.HeapEstimate estimate = aggregations.estimateHeapBytesUpTo(limit);
+        assertTrue(estimate.stopped());
+        assertThat(estimate.bytes(), both(greaterThan(limit)).and(lessThan(2 * limit)));
+    }
+
+    /**
+     * The limit is checked at each aggregation and list of sub-aggregations. The bytes that the last of them writes can take the estimate
+     * over the limit, and then it is the whole estimate.
+     */
+    public void testEstimateHeapBytesOverLimitIsWholeUnlessStopped() {
+        InternalAggregations aggregations = InternalAggregations.from(new Max("max", 1, DocValueFormat.RAW, null));
+        long whole = aggregations.estimateHeapBytes();
+        assertThat(aggregations.estimateHeapBytesUpTo(whole - 1), equalTo(new InternalAggregations.HeapEstimate(whole, false)));
+        // The list of aggregations and the aggregation, before it is written.
+        long beforeLastObject = 2 * InternalAggregations.OBJECT_OVERHEAD_BYTES;
+        InternalAggregations.HeapEstimate stopped = aggregations.estimateHeapBytesUpTo(beforeLastObject);
+        assertTrue(stopped.stopped());
+        assertThat(stopped.bytes(), both(greaterThan(beforeLastObject)).and(lessThan(whole)));
+    }
+
+    /**
+     * Six nested histograms of empty buckets, where the buckets of one histogram share their sub-aggregations: about a thousand objects
+     * that stand for about 160 billion buckets. An estimate that didn't stop would count every one of them and take minutes.
+     */
+    public void testEstimateHeapBytesStopsOverLimitOnSharedBuckets() {
+        int[] keys = { 100, 200, 1, 400, 100, 200 };
+        InternalAggregations aggregations = InternalAggregations.EMPTY;
+        for (int level = keys.length - 1; level >= 0; level--) {
+            List<InternalHistogram.Bucket> buckets = new ArrayList<>(keys[level]);
+            for (int key = 0; key < keys[level]; key++) {
+                buckets.add(new InternalHistogram.Bucket(key, 0, DocValueFormat.RAW, aggregations));
+            }
+            aggregations = InternalAggregations.from(
+                new InternalHistogram(
+                    "l" + level,
+                    buckets,
+                    BucketOrder.key(true),
+                    0,
+                    new InternalHistogram.EmptyBucketInfo(1, 0, 0, keys[level] - 1, InternalAggregations.EMPTY),
+                    DocValueFormat.RAW,
+                    false,
+                    null
+                )
+            );
+        }
+        long limit = randomLongBetween(1000, ByteSizeValue.ofMb(64).getBytes());
+        InternalAggregations.HeapEstimate estimate = aggregations.estimateHeapBytesUpTo(limit);
+        assertTrue(estimate.stopped());
+        assertThat(estimate.bytes(), both(greaterThan(limit)).and(lessThan(2 * limit)));
     }
 
     private void writeToAndReadFrom(InternalAggregations aggregations, TransportVersion version, int iteration) throws IOException {

@@ -398,7 +398,12 @@ public class QueryPhaseResultConsumer extends ArraySearchPhaseResults<SearchPhas
             // Replace the estimate with the heap of the reduced result, which the response holds until it is released.
             // That heap can be well above the charge held so far, so a growing charge is checked and this search fails
             // if it goes over the limit, not the next one.
-            long finalSize = reducePhase.aggregations().estimateHeapBytes() - breakerSize;
+            long limit = sizeAlwaysRejected(breakerSize);
+            InternalAggregations.HeapEstimate reducedSize = reducePhase.aggregations().estimateHeapBytesUpTo(limit);
+            if (reducedSize.stopped()) {
+                throw rejectPartlySized(reducedSize.bytes(), limit);
+            }
+            long finalSize = reducedSize.bytes() - breakerSize;
             if (finalSize > 0) {
                 addEstimateAndMaybeBreak(finalSize);
             } else {
@@ -597,6 +602,37 @@ public class QueryPhaseResultConsumer extends ArraySearchPhaseResults<SearchPhas
         circuitBreaker.addWithoutBreaking(size);
         circuitBreakerBytes += size;
         maxAggsCurrentBufferSize = Math.max(maxAggsCurrentBufferSize, circuitBreakerBytes);
+    }
+
+    /**
+     * The size above which the breaker rejects the reduced aggregations whatever else it holds, so that a larger result need not be
+     * sized any further, or {@link Long#MAX_VALUE} if there is no such size. {@code held} is the charge that the result replaces.
+     */
+    private long sizeAlwaysRejected(long held) {
+        long limit = circuitBreaker.getLimit();
+        // A breaker without a limit rejects nothing, and one with an overhead below 1 accepts more than its limit.
+        // A result that takes less than the held charge is not checked.
+        return limit > 0 && circuitBreaker.getOverhead() >= 1 ? Math.max(limit, held) : Long.MAX_VALUE;
+    }
+
+    /**
+     * Trips the breaker for reduced aggregations whose sizing stopped at {@code limit}, after {@code counted} bytes. The breaker is not
+     * asked to decide again, since it would accept them, charged {@code counted} bytes only, if its limit was raised meanwhile.
+     */
+    private CircuitBreakingException rejectPartlySized(long counted, long limit) {
+        String note = " (sizing the reduced aggregations stopped at [" + limit + "] bytes, so they take more than reported)";
+        try {
+            circuitBreaker.circuitBreak("<reduce_aggs>", counted);
+        } catch (CircuitBreakingException e) {
+            return new CircuitBreakingException(e.getMessage() + note, e.getBytesWanted(), e.getByteLimit(), e.getDurability());
+        }
+        // not every breaker throws when it is tripped
+        return new CircuitBreakingException(
+            "[" + circuitBreaker.getName() + "] Data too large, data for [<reduce_aggs>] would be [" + counted + "]" + note,
+            counted,
+            limit,
+            circuitBreaker.getDurability()
+        );
     }
 
     private synchronized long addEstimateAndMaybeBreak(long estimatedSize) {

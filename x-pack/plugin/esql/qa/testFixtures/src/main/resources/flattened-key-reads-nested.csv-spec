@@ -1,0 +1,113 @@
+// Children of a map-like column (flattened) next to nested fields. [nested_flattened] has a flattened [attrs] and a nested [items]
+// with [sku], [qty] and a flattened [attrs] of its own: order 1 has items a (host h-a, zone east) and b (host h-b), order 2 has
+// none, order 3 has item c (host h-c, zone west).
+
+// A key of a map under the nested path that the query names is a column of the expansion
+keyOfAnExpandedMapIsAColumn
+required_capability: nested_expand
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+
+FROM nested_flattened
+| NESTED_EXPAND items
+| KEEP id, items.sku, items.attrs.host
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword | items.attrs.host:keyword
+1          | a                 | h-a
+1          | b                 | h-b
+2          | null              | null
+3          | c                 | h-c
+;
+
+// After a RENAME the name is no column, and is read from the map of each expanded row
+childOfARenamedExpandedMap
+required_capability: nested_expand
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+
+FROM nested_flattened
+| NESTED_EXPAND items
+| RENAME items.attrs AS a
+| EVAL h = a.host, z = a.zone
+| KEEP id, items.sku, h, z
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword | h:keyword | z:keyword
+1          | a                 | h-a       | east
+1          | b                 | h-b       | null
+2          | null              | null      | null
+3          | c                 | h-c       | west
+;
+
+// The map of the parent is repeated on each expanded row, and the map of the row is read next to it
+childOfAnExpandedMapNextToTheMapOfTheParent
+required_capability: nested_expand
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+
+FROM nested_flattened
+| NESTED_EXPAND items
+| RENAME items.attrs AS a, attrs AS p
+| WHERE a.host LIKE "h-*"
+| EVAL parent = p.host, child = a.host
+| KEEP id, items.sku, parent, child
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword | parent:keyword | child:keyword
+1          | a                 | p1             | h-a
+1          | b                 | p1             | h-b
+3          | c                 | null           | h-c
+;
+
+groupByAChildOfAnExpandedMap
+required_capability: nested_expand
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+
+FROM nested_flattened
+| NESTED_EXPAND items
+| RENAME items.attrs AS a
+| STATS q = SUM(items.qty) BY a.zone
+| SORT a.zone
+;
+
+q:long | a.zone:keyword
+1      | east
+5      | west
+2      | null
+;
+
+fullTextOnAChildOfAnExpandedMap
+required_capability: nested_expand
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+
+FROM nested_flattened
+| NESTED_EXPAND items
+| RENAME items.attrs AS a
+| WHERE MATCH(a.host, "h-c")
+| KEEP id, items.sku
+;
+
+id:keyword | items.sku:keyword
+3          | c
+;
+
+// Inside NESTED_ANY a key of a map under the nested path is a field of the nested documents
+nestedAnyOnAKeyOfANestedMap
+required_capability: fn_nested_any
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+
+FROM nested_flattened
+| WHERE NESTED_ANY(items.attrs.host == "h-b")
+| KEEP id
+;
+
+id:keyword
+1
+;

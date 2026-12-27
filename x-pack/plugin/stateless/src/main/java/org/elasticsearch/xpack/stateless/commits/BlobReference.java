@@ -7,13 +7,13 @@
 
 package org.elasticsearch.xpack.stateless.commits;
 
-import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
+import org.elasticsearch.xpack.stateless.utils.ReleasableSet;
 
 import java.util.Collection;
 import java.util.Comparator;
@@ -21,8 +21,6 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BinaryOperator;
 import java.util.function.Consumer;
 
 import static org.elasticsearch.core.Strings.format;
@@ -64,13 +62,12 @@ final class BlobReference extends AbstractRefCounted {
      *     </li>
      *     <li>{@link #removeAllLocalCommitsRefs()} can be called concurrently when the index is deleted,
      *     therefore we should take into account that multiple threads can compete to mark this BCC as locally deleted.</li>
-     *     <li> When localCommitsRef is empty, using getAndUpdate (since AtomicReference uses == for equality checks)
-     *     set the reference to null.When the Thread is able to successfully do the CAS operation from Set.of() -> null we decRef
-     *     this instance and the referenced instances.
+     *     <li> When localCommitsRef is empty, it is released. The thread that successfully releases it
+     *     (see {@link ReleasableSet#releaseIfEmpty()}) decRefs this instance and the referenced instances.
      *     </li>
      * </ol>
      */
-    private final AtomicReference<Set<PrimaryTermAndGeneration>> localCommitsRef;
+    private final ReleasableSet<PrimaryTermAndGeneration> localCommitsRef;
     /**
      * Set of search node-ids using the commit. The lifecycle of entries is like this:
      * 1. Initially created at instantiation on recovery or commit created - with an empty set.
@@ -78,10 +75,10 @@ final class BlobReference extends AbstractRefCounted {
      *    and when an indexing shard relocates. Only these actions add to the set of node ids.
      * 3. Remove from set of nodes when receiving commit notification response.
      * 4. Remove from set of nodes when a new cluster state indicates a search shard is no longer allocated.
-     * 5. When nodes is empty, using getAndUpdate to atomically set the reference to null.
+     * 5. When nodes is empty, the set is atomically released.
      *    When successful this dec-refs the BlobReference's external reader ref-count.
      */
-    private final AtomicReference<Set<String>> searchNodesRef;
+    private final ReleasableSet<String> searchNodesRef;
 
     /**
      * Set to track the generational files that are stored in this blob and are opened locally by Lucene.
@@ -95,7 +92,7 @@ final class BlobReference extends AbstractRefCounted {
      * Reference that tracks the generational files that are not deleted yet
      * <ol>
      *     <li>Initially created with all the {@link #trackedGenerationalFiles} that represent
-     *     the generational files must be tracked in this blob or {@code null} (the terminal state)
+     *     the generational files must be tracked in this blob or already released
      *     when the blob does not contain any generational files.
      *     </li>
      *     <li> When a generational file included in this BCC is locally deleted by Lucene;
@@ -104,13 +101,12 @@ final class BlobReference extends AbstractRefCounted {
      *     <li>{@link #removeAllGenerationalFilesRefs()} can be called concurrently when the index is deleted,
      *     therefore we should take into account that multiple threads can compete to mark
      *     generational files as locally deleted.</li>
-     *     <li> When generationalFilesRef is empty, using getAndUpdate (since AtomicReference uses == for equality checks)
-     *     set the reference to null.When the Thread is able to successfully do the CAS operation from Set.of() -> null we decRef
-     *     this instance and the referenced instances.
+     *     <li> When generationalFilesRef is empty, it is released. The thread that successfully releases it
+     *     (see {@link ReleasableSet#releaseIfEmpty()}) decRefs this instance.
      *     </li>
      * </ol>
      */
-    private final AtomicReference<Set<String>> generationalFilesRef;
+    private final ReleasableSet<String> generationalFilesRef;
 
     BlobReference(
         ShardId shardId,
@@ -128,9 +124,9 @@ final class BlobReference extends AbstractRefCounted {
         this.ownedFiles = Set.copyOf(ownedFiles);
         this.references = references;
         this.includedCommitGenerations = Set.copyOf(includedCommitGenerations);
-        this.localCommitsRef = new AtomicReference<>(Set.copyOf(includedCommitGenerations));
+        this.localCommitsRef = new ReleasableSet<>(includedCommitGenerations);
         this.trackedGenerationalFiles = Set.copyOf(trackedGenerationalFiles);
-        searchNodesRef = new AtomicReference<>(searchNodes);
+        searchNodesRef = new ReleasableSet<>(searchNodes);
         // we both decRef closedLocalReaders, closedExternalReaders and removeGenerationalFileRef,
         // hence the extra incRefs (in addition to the 1 ref given by AbstractRefCounted constructor)
         this.incRef();
@@ -139,10 +135,10 @@ final class BlobReference extends AbstractRefCounted {
             logger.trace(
                 () -> format("%s blob reference for %s is tracking generational files %s", shardId, blob, trackedGenerationalFiles)
             );
-            this.generationalFilesRef = new AtomicReference<>(this.trackedGenerationalFiles);
+            this.generationalFilesRef = new ReleasableSet<>(this.trackedGenerationalFiles);
             this.incRef();
         } else {
-            this.generationalFilesRef = new AtomicReference<>(null);
+            this.generationalFilesRef = ReleasableSet.released();
         }
         // incRef dependencies only once since we're only tracking dependencies for Lucene local deletions
         references.forEach(AbstractRefCounted::incRef);
@@ -199,20 +195,10 @@ final class BlobReference extends AbstractRefCounted {
     }
 
     private void removeGenerationalFileRefsAndMaybeDecRef(Set<String> deletedGenerationalFileNames) {
-        var remainingGenerationalFileRefs = generationalFilesRef.accumulateAndGet(deletedGenerationalFileNames, (existing, update) -> {
-            if (existing == null) {
-                // null is the terminal state
-                return null;
-            }
-            return Sets.difference(existing, deletedGenerationalFileNames);
-        });
-        if (remainingGenerationalFileRefs != null && remainingGenerationalFileRefs.isEmpty()) {
-            var previousGenerationalFileRefs = generationalFilesRef.getAndUpdate(existing -> null);
-            assert previousGenerationalFileRefs == null || previousGenerationalFileRefs.isEmpty();
-            if (previousGenerationalFileRefs != null) {
-                logger.trace(() -> format("%s all containing generational files deleted for %s", shardId, blob));
-                decRef();
-            }
+        generationalFilesRef.removeAll(deletedGenerationalFileNames);
+        if (generationalFilesRef.releaseIfEmpty()) {
+            logger.trace(() -> format("%s all containing generational files deleted for %s", shardId, blob));
+            decRef();
         }
     }
 
@@ -225,31 +211,21 @@ final class BlobReference extends AbstractRefCounted {
     }
 
     private void removeLocalCommitRefsAndMaybeMarkAsLocallyDeleted(Set<PrimaryTermAndGeneration> deletedCommits) {
-        var remainingLocalCommits = localCommitsRef.accumulateAndGet(deletedCommits, (existing, update) -> {
-            if (existing == null) {
-                // null is the terminal state
-                return null;
-            }
-            return Sets.difference(existing, deletedCommits);
-        });
-
-        if (remainingLocalCommits != null && remainingLocalCommits.isEmpty()) {
-            var previousUsedLocalCommits = localCommitsRef.getAndUpdate(existing -> null);
-            if (previousUsedLocalCommits != null && previousUsedLocalCommits.isEmpty()) {
-                assert references != null : references;
-                logger.trace(
-                    () -> format(
-                        "%s locally deleted %s, also releases %s",
-                        shardId,
-                        blob,
-                        references.stream().sorted(BY_PRIMARY_TERM_AND_BLOB_NAME).map(BlobReference::blob).toList()
-                    )
-                );
-                references.forEach(AbstractRefCounted::decRef);
-                decRef();
-                // We set references to null, in order to allow any closed referenced BlobReferences to be garbage collected.
-                references = null;
-            }
+        localCommitsRef.removeAll(deletedCommits);
+        if (localCommitsRef.releaseIfEmpty()) {
+            assert references != null : references;
+            logger.trace(
+                () -> format(
+                    "%s locally deleted %s, also releases %s",
+                    shardId,
+                    blob,
+                    references.stream().sorted(BY_PRIMARY_TERM_AND_BLOB_NAME).map(BlobReference::blob).toList()
+                )
+            );
+            references.forEach(AbstractRefCounted::decRef);
+            decRef();
+            // We set references to null, in order to allow any closed referenced BlobReferences to be garbage collected.
+            references = null;
         }
     }
 
@@ -270,20 +246,10 @@ final class BlobReference extends AbstractRefCounted {
             // commit uses files from a prior BCC reference, and no search nodes are available
             // (e.g., when all replicas are down due to a transient issue)
             && notificationGenerationBCCDependencies.contains(getPrimaryTermAndGeneration()) == false) {
-            final Set<String> previousSearchNodes = searchNodesRef.getAndUpdate(existing -> {
-                if (existing == null) {
-                    // a concurrent thread already updated it to null. that's ok. assume the other thread handles it
-                    return null;
-                } else if (existing.isEmpty()) {
-                    // This thread successfully updates it to null and must close the external readers afterwards
-                    return null;
-                } else {
-                    // Some other thread updates the set to something else, that's ok. do nothing in this case
-                    return existing;
-                }
-            });
-            if (previousSearchNodes != null && previousSearchNodes.isEmpty()) {
-                assert searchNodesRef.get() == null;
+            // If a concurrent thread already released the set, it handles the close. If some other thread added search nodes in the
+            // meantime, nothing is released and that's ok.
+            if (searchNodesRef.releaseIfEmpty()) {
+                assert searchNodesRef.isReleased();
                 logger.trace(() -> format("[%s] closing external readers [%s]", shardId, blob));
                 decRef();
             }
@@ -291,7 +257,7 @@ final class BlobReference extends AbstractRefCounted {
     }
 
     public boolean isExternalReadersClosed() {
-        return searchNodesRef.get() == null;
+        return searchNodesRef.isReleased();
     }
 
     /**
@@ -303,7 +269,7 @@ final class BlobReference extends AbstractRefCounted {
      */
     @Nullable
     public Set<String> addSearchNodes(Set<String> searchNodes) {
-        return updateSearchNodes(searchNodes, Sets::union);
+        return searchNodesRef.addAll(searchNodes);
     }
 
     /**
@@ -314,7 +280,7 @@ final class BlobReference extends AbstractRefCounted {
         long bccNotificationGeneration,
         Set<PrimaryTermAndGeneration> notificationGenerationDependencies
     ) {
-        Set<String> remainingSearchNodes = updateSearchNodes(searchNodes, Sets::difference);
+        Set<String> remainingSearchNodes = searchNodesRef.removeAll(searchNodes);
         closedExternalReadersIfNoSearchNodesRemain(remainingSearchNodes, bccNotificationGeneration, notificationGenerationDependencies);
     }
 
@@ -326,22 +292,8 @@ final class BlobReference extends AbstractRefCounted {
         long bccNotificationGeneration,
         Set<PrimaryTermAndGeneration> notificationGenerationBCCDependencies
     ) {
-        Set<String> remainingSearchNodes = updateSearchNodes(searchNodes, Sets::intersection);
+        Set<String> remainingSearchNodes = searchNodesRef.retainAll(searchNodes);
         closedExternalReadersIfNoSearchNodesRemain(remainingSearchNodes, bccNotificationGeneration, notificationGenerationBCCDependencies);
-    }
-
-    /**
-     * Applies the updateFunc to (existing, searchNodes), updating the tracked list of search nodes using this blob.
-     * @return the updated search node set reading from this blob/commit.
-     */
-    @Nullable
-    private Set<String> updateSearchNodes(Set<String> searchNodes, BinaryOperator<Set<String>> updateFunc) {
-        return searchNodesRef.accumulateAndGet(searchNodes, (existing, update) -> {
-            if (existing == null) {
-                return null; // null is the final state that can no longer change
-            }
-            return updateFunc.apply(existing, update);
-        });
     }
 
     @Override

@@ -1,7 +1,7 @@
 {
   "ilm.stop": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ilm-stop",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-ilm-stop",
       "description": "Stop the ILM plugin"
     },
     "stability": "stable",

@@ -112,7 +112,11 @@ public class IcuTokenizerFactory extends AbstractTokenizerFactory {
     // read a single RBBi rule file, without its comments
     private static String readRuleFile(String filename, Environment env) throws IOException {
         final Path path = env.configDir().resolve(filename);
-        return Files.readAllLines(path).stream().filter((v) -> v.startsWith("#") == false).collect(Collectors.joining("\n"));
+        final List<String> lines = Files.readAllLines(path);
+        for (String line : lines) {
+            Analysis.validateResourceContent(line, RULE_FILES, path);
+        }
+        return lines.stream().filter((v) -> v.startsWith("#") == false).collect(Collectors.joining("\n"));
     }
 
     @Override

@@ -1,7 +1,7 @@
 {
   "rollup.stop_job": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-rollup-stop-job",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-rollup-stop-job",
       "description": "Stop rollup jobs"
     },
     "stability": "experimental",

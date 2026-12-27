@@ -51,6 +51,11 @@ final class SortedSeparatorsSkip implements PlainSkipKind {
     private SortedSeparatorsSkip() {}
 
     @Override
+    public boolean serves(PlainSkipQuery query) {
+        return true;
+    }
+
+    @Override
     public byte id() {
         return ID;
     }
@@ -63,5 +68,10 @@ final class SortedSeparatorsSkip implements PlainSkipKind {
     @Override
     public Reader newReader(StringColumnMetadata.Plain.Skipper skipper, long numValues, IndexInput skipIndex) throws IOException {
         return new SortedSeparatorsReader(skipper, numValues, skipIndex);
+    }
+
+    @Override
+    public long regionLength(int entryCount, long payloadLength) {
+        return HEADER_BYTES + (long) ENTRY_BYTES * entryCount + payloadLength;
     }
 }

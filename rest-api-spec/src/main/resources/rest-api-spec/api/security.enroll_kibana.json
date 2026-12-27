@@ -1,7 +1,7 @@
 {
   "security.enroll_kibana": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-enroll-kibana",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-enroll-kibana",
       "description": "Enroll Kibana"
     },
     "stability": "stable",

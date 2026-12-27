@@ -45,16 +45,16 @@ public class EscfNumbersTests extends ESTestCase {
     /** A number as a long or as raw double bits, or {@code null} where reading it fails. */
     private interface Reader {
         @Nullable
-        Long escf(EscfColumn column, int row);
+        Long escf(EscfColumnCursor cursor);
 
         long xContent(XContentParser parser) throws IOException;
     }
 
     private static final Reader LONG = new Reader() {
         @Override
-        public Long escf(EscfColumn column, int row) {
+        public Long escf(EscfColumnCursor cursor) {
             try {
-                return EscfNumbers.longValue(column, row, Unsupported::new);
+                return EscfNumbers.longValue(cursor, Unsupported::new);
             } catch (Unsupported e) {
                 return null;
             }
@@ -68,9 +68,9 @@ public class EscfNumbersTests extends ESTestCase {
 
     private static final Reader DOUBLE = new Reader() {
         @Override
-        public Long escf(EscfColumn column, int row) {
+        public Long escf(EscfColumnCursor cursor) {
             try {
-                return Double.doubleToLongBits(EscfNumbers.doubleValue(column, row, Unsupported::new));
+                return Double.doubleToLongBits(EscfNumbers.doubleValue(cursor, Unsupported::new));
             } catch (Unsupported e) {
                 return null;
             }
@@ -92,23 +92,30 @@ public class EscfNumbersTests extends ESTestCase {
 
     public void testLongValueTruncatesFractions() throws IOException {
         try (EscfBatch batch = encode(List.of("{\"f\":2.9}", "{\"f\":-0.5}", "{\"f\":5000000000}"))) {
-            final EscfColumn column = column(batch);
-            assertThat(EscfNumbers.longValue(column, 0, Unsupported::new), equalTo(2L));
-            assertThat(EscfNumbers.longValue(column, 1, Unsupported::new), equalTo(0L));
-            assertThat(EscfNumbers.longValue(column, 2, Unsupported::new), equalTo(5_000_000_000L));
+            final EscfColumnCursor cursor = column(batch).cursor();
+            assertTrue(cursor.next());
+            assertThat(EscfNumbers.longValue(cursor, Unsupported::new), equalTo(2L));
+            assertTrue(cursor.next());
+            assertThat(EscfNumbers.longValue(cursor, Unsupported::new), equalTo(0L));
+            assertTrue(cursor.next());
+            assertThat(EscfNumbers.longValue(cursor, Unsupported::new), equalTo(5_000_000_000L));
         }
     }
 
     public void testLongValueOutOfRange() throws IOException {
         try (EscfBatch batch = encode(List.of("{\"f\":1}", "{\"f\":1e30}"))) {
-            Unsupported e = expectThrows(Unsupported.class, () -> EscfNumbers.longValue(column(batch), 1, Unsupported::new));
+            final EscfColumnCursor cursor = column(batch).cursor();
+            assertTrue(cursor.advanceTo(1));
+            Unsupported e = expectThrows(Unsupported.class, () -> EscfNumbers.longValue(cursor, Unsupported::new));
             assertThat(e.getMessage(), equalTo("value [1.0E30] in document [1] is out of range for a long"));
         }
     }
 
     public void testNotANumber() throws IOException {
         try (EscfBatch batch = encode(List.of("{\"f\":1}", "{\"f\":\"1\"}"))) {
-            Unsupported e = expectThrows(Unsupported.class, () -> EscfNumbers.doubleValue(column(batch), 1, Unsupported::new));
+            final EscfColumnCursor cursor = column(batch).cursor();
+            assertTrue(cursor.advanceTo(1));
+            Unsupported e = expectThrows(Unsupported.class, () -> EscfNumbers.doubleValue(cursor, Unsupported::new));
             assertThat(e.getMessage(), equalTo("value in document [1] is [STRING], not a number"));
         }
     }
@@ -135,15 +142,17 @@ public class EscfNumbersTests extends ESTestCase {
                 }
             }
             try (EscfBatch batch = EscfEncoder.encode(sources, type)) {
-                final EscfColumn column = column(batch);
+                final EscfColumnCursor cursor = column(batch).cursor();
                 for (int row = 0; row < sources.size(); row++) {
+                    assertTrue(cursor.next());
+                    if (row == 0 || row == 1) {
+                        assertThat(LONG.escf(cursor), equalTo(0L));
+                    }
                     for (Reader reader : List.of(LONG, DOUBLE)) {
                         final Long expected = xContent(reader, type, sources.get(row));
-                        assertThat(type + " row " + row, reader.escf(column, row), equalTo(expected));
+                        assertThat(type + " row " + row, reader.escf(cursor), equalTo(expected));
                     }
                 }
-                assertThat(LONG.escf(column, 0), equalTo(0L));
-                assertThat(LONG.escf(column, 1), equalTo(0L));
             }
         }
     }
@@ -161,19 +170,21 @@ public class EscfNumbersTests extends ESTestCase {
                 if (column == null) {
                     continue;
                 }
+                final EscfColumnCursor cursor = column.cursor();
                 for (int row = 0; row < sources.size(); row++) {
+                    assertTrue(cursor.next());
                     final Long expected = xContent(reader, XContentType.JSON, new BytesArray(sources.get(row)));
-                    if (column.isPresent(row) == false) {
+                    if (cursor.isPresent() == false) {
                         assertThat(sources.get(row), equalTo("{}"));
                         continue;
                     }
                     if (sources.get(row).equals("{\"" + FIELD + "\":" + BEYOND_LONG + "}")) {
                         // x-content reads it as a double, but ESCF only has its text. Failing makes the batch fall back to the row path,
                         // which is safe.
-                        assertThat(sources + " row " + row, reader.escf(column, row), nullValue());
+                        assertThat(sources + " row " + row, reader.escf(cursor), nullValue());
                         continue;
                     }
-                    assertThat(sources + " row " + row, reader.escf(column, row), equalTo(expected));
+                    assertThat(sources + " row " + row, reader.escf(cursor), equalTo(expected));
                 }
             }
         }

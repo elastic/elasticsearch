@@ -38,10 +38,20 @@ interface PlainSkipKind {
 
     Reader newReader(StringColumnMetadata.Plain.Skipper skipper, long numValues, IndexInput skipIndex) throws IOException;
 
+    /**
+     * The bytes a region of {@code entryCount} entries and {@code payloadLength} payload bytes takes in the skip-index
+     * file. Column metadata records only those two, so each kind accounts for its own header and directory.
+     */
+    long regionLength(int entryCount, long payloadLength);
+
+    /** Whether a region of this kind can rule entries out for {@code query}. */
+    boolean serves(PlainSkipQuery query);
+
     /** The kind that wrote a region with this id. */
     static PlainSkipKind forId(byte id) {
         return switch (id) {
             case SortedSeparatorsSkip.ID -> SortedSeparatorsSkip.INSTANCE;
+            case ChunkRangeSkip.ID -> ChunkRangeSkip.INSTANCE;
             case BloomSkip.ID -> BloomSkip.INSTANCE;
             case BloomSkip.ESCAPES_ID -> BloomSkip.ESCAPES;
             default -> throw new IllegalArgumentException("unknown plain skip kind [" + id + "]");
@@ -63,16 +73,21 @@ interface PlainSkipKind {
         void add(long address, int doc, int chunk, BytesRef value, boolean repeat) throws IOException;
 
         /**
-         * Takes a slot whose value equals the one before it, which the writer holds. It is {@link #add} with that value
-         * and {@code repeat} true, without the caller reading the value. The slot before it must hold a value, not a null.
+         * Takes a slot whose value equals the one before it. It is {@link #add} with {@code previous}, that value as the
+         * caller already holds it, and {@code repeat} true. The slot before it must hold a value, not a null.
          */
-        void addRepeat(long address, int doc, int chunk) throws IOException;
+        void addRepeat(long address, int doc, int chunk, BytesRef previous) throws IOException;
 
         /** Whether the values taken so far are in ascending order. */
         boolean ascending();
 
-        /** Appends the region to {@code skipIndex} and returns where it went, or null if there is no region. */
-        StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex) throws IOException;
+        /**
+         * Appends the region to {@code skipIndex} and returns where it went, or null if there is no region.
+         *
+         * @param searchBisects whether a search can bisect the column, so that its order serves it; the caller knows once
+         *                      every slot has arrived. A kind that records a region either way ignores it.
+         */
+        StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex, boolean searchBisects) throws IOException;
     }
 
     /** Reads a region. An instance follows one query and is not shared. */

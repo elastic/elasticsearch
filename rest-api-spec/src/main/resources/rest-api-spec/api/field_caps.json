@@ -1,7 +1,7 @@
 {
   "field_caps": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-field-caps",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-field-caps",
       "description": "Get the field capabilities"
     },
     "stability": "stable",

@@ -103,6 +103,15 @@ public class EsqlUsageReportingPluginTests extends ESTestCase {
 
     /** A unit test has no SSL service of x-pack-core to resolve the profile from, and the no-op publisher does not need one. */
     private static class TestPlugin extends EsqlUsageReportingPlugin {
+        /**
+         * No store by default: the real factory looks at the feature flag of the store plugin, which is on in snapshot builds and off in
+         * release builds, and these tests must not depend on the build. {@link StoreLocalSinkFactoryTests} covers the real one.
+         */
+        @Override
+        LocalSinkFactory localSinkFactory() {
+            return LocalSinkFactory.NONE;
+        }
+
         @Override
         SslProfile sslProfile() {
             return null;
@@ -554,9 +563,10 @@ public class EsqlUsageReportingPluginTests extends ESTestCase {
     }
 
     /**
-     * A plugin with a local usage store, which does not exist yet: a real {@link LocalSinkFactory} (not a mock) whose publisher only
-     * records that it was closed, because the real store publisher needs the action of Core/Infra. It counts how often the rule
-     * asked for the store, which must be never when the Usage API is chosen, the plugin is disabled or the node is stateless.
+     * A plugin with a local usage store: a real {@link LocalSinkFactory} (not a mock) whose publisher only records that it was
+     * closed, because the real store publisher needs a node with the store plugin ({@code StoreSinkClusterIT} covers that).
+     * It counts how often the rule asked for the store, which must be never when the Usage API is chosen, the plugin is disabled or
+     * the node is stateless.
      */
     private static class StorePlugin extends TestPlugin {
         final boolean storeAvailable;
@@ -722,15 +732,25 @@ public class EsqlUsageReportingPluginTests extends ESTestCase {
         }
     }
 
-    /** The default factory says there is no store: this change alone never turns an on-prem node into a reporting one. */
-    public void testTheDefaultFactoryHasNoStore() throws Exception {
+    /** The real factory with the flag of the store off: there is no store, so the rule logs no-sink and nothing is built. */
+    public void testWithoutAStoreTheRuleLogsNoSink() throws Exception {
         try (MockLog mockLog = MockLog.capture(EsqlUsageReportingPlugin.class)) {
             mockLog.addExpectation(new MockLog.SeenEventExpectation("no sink", LOGGER, Level.WARN, "usage-reporting no-sink:*"));
-            EsqlUsageReportingPlugin plugin = new TestPlugin();
+            EsqlUsageReportingPlugin plugin = new TestPlugin() {
+                @Override
+                LocalSinkFactory localSinkFactory() {
+                    return new StoreLocalSinkFactory(() -> false);
+                }
+            };
             assertThat(createComponents(plugin, noUsageApi().build()), empty());
             assertThat(plugin.accumulator(), sameInstance(NoopUsageAccumulator.INSTANCE));
             mockLog.assertAllExpectationsMatched();
         }
+    }
+
+    /** The production default is the real store factory: only the tests replace it, so that they do not depend on the build flavour. */
+    public void testTheDefaultFactoryIsTheStoreFactory() {
+        assertThat(new EsqlUsageReportingPlugin().localSinkFactory(), instanceOf(StoreLocalSinkFactory.class));
     }
 
     /**

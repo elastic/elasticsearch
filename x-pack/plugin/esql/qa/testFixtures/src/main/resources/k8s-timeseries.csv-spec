@@ -1683,6 +1683,47 @@ tx:integer | pod:keyword
 967        | two
 ;
 
+// The last of two groupings of the same name wins
+tsDuplicateGroupingNamesLastIsDimension
+skip_flattened_rewrite: field_extract_shadowing_warning
+required_capability: ts_command_v0
+required_capability: fix_aggs_multiple_input_fields
+required_capability: fix_ts_stats_duplicate_grouping_names
+
+TS k8s
+| WHERE cluster IS NOT NULL AND cluster != "" AND network.eth0.tx IS NOT NULL
+| STATS tx = LATEST(network.eth0.tx) BY pod = TO_UPPER(pod), pod
+| SORT pod
+;
+
+warning:Line 3:41: Field 'pod' shadowed by field at line 3:62
+
+tx:integer | pod:keyword
+1380       | one
+1241       | three
+967        | two
+;
+
+tsDuplicateGroupingNamesLastIsExpression
+skip_flattened_rewrite: field_extract_shadowing_warning
+required_capability: ts_command_v0
+required_capability: fix_aggs_multiple_input_fields
+required_capability: fix_ts_stats_duplicate_grouping_names
+
+TS k8s
+| WHERE cluster IS NOT NULL AND cluster != "" AND network.eth0.tx IS NOT NULL
+| STATS tx = LATEST(network.eth0.tx) BY pod, pod = TO_UPPER(pod)
+| SORT pod
+;
+
+warning:Line 3:41: Field 'pod' shadowed by field at line 3:46
+
+tx:integer | pod:keyword
+1380       | ONE
+1241       | THREE
+967        | TWO
+;
+
 // EARLIEST and LATEST must match FIRST and LAST sorted by @timestamp
 tsEarliestAndLatestMatchFirstAndLast
 required_capability: ts_command_v0

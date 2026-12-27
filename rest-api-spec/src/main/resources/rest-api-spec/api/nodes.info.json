@@ -1,7 +1,7 @@
 {
   "nodes.info": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-nodes-info",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-nodes-info",
       "description": "Get node information"
     },
     "stability": "stable",

@@ -20,12 +20,11 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * {@link TimeSeriesAggregate}, whose input is sampled by sampling whole time series with the
- * {@code sampleProbability} (see {@code TSID_HASH}).
- * The value of each sampled time series stays exact.
+ * {@link TimeSeriesAggregate}, whose input is sampled by sampling whole time series with the probability and the seed of
+ * the {@link SampledAggregate} after it (see {@code TSID_HASH}), which aggregates the time series, and corrects its
+ * results for this sampling. The value of each sampled time series stays exact.
  * <p>
- * It's used to approximate a time-series query ({@code TS ... | STATS ...}). The {@link SampledAggregate} after it, which
- * aggregates the time series, corrects its results for this sampling.
+ * It's used to approximate a time-series query ({@code TS ... | STATS ...}).
  */
 public class SampledTimeSeriesAggregate extends TimeSeriesAggregate {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
@@ -34,6 +33,7 @@ public class SampledTimeSeriesAggregate extends TimeSeriesAggregate {
         SampledTimeSeriesAggregate::new
     );
 
+    // The probability and seed aren't used yet (always 1.0 and 0).
     private final Expression sampleProbability;
     private final long seed;
 

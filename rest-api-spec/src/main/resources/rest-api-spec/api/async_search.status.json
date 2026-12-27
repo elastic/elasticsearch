@@ -1,7 +1,7 @@
 {
   "async_search.status": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-async-search-submit",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-async-search-submit",
       "description": "Get the async search status"
     },
     "stability": "stable",

@@ -1068,6 +1068,20 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
      * still releases the first-page breaker reservation and leaves every node's request breaker at zero.
      */
     public void testFirstPageReservationReleasedOnCancelBeforeInitialHandoff() throws Exception {
+        runFirstPageReservationReleasedOnCancelBeforeInitialHandoff(false);
+    }
+
+    /**
+     * Deterministic regression for #171379: an {@code openExchange} request arriving after the test's
+     * gate release must pass through immediately (never stranding in {@code deferredOpens}), so the
+     * cancelled query still fails promptly with {@link TaskCancelledException} while page-2 {@code LIST}
+     * stays parked.
+     */
+    public void testFirstPageReservationReleasedOnCancelWithLateExchangeOpen() throws Exception {
+        runFirstPageReservationReleasedOnCancelBeforeInitialHandoff(true);
+    }
+
+    private void runFirstPageReservationReleasedOnCancelBeforeInitialHandoff(boolean forceLateOpen) throws Exception {
         String dataset = registerCsvDataset("page1_breaker_cancel", FILES, ROWS_PER_FILE, 3);
         String coordinator = coordinatorNode();
         awaitRequestBreakerZero(coordinator);
@@ -1077,21 +1091,86 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
         CountingStorageProvider.holdOnResume();
 
         CountDownLatch anyOpenSeen = new CountDownLatch(1);
+        AtomicBoolean firstOpenTaken = new AtomicBoolean();
+        AtomicBoolean lateOpenHeld = new AtomicBoolean();
+        CountDownLatch lateOpenIntercepted = forceLateOpen ? new CountDownLatch(1) : null;
+        CountDownLatch lateOpenDelivered = forceLateOpen ? new CountDownLatch(1) : null;
+        AtomicReference<Runnable> heldLateOpen = new AtomicReference<>();
+        AtomicBoolean lateOpenPassThrough = new AtomicBoolean();
         List<Runnable> deferredOpens = new ArrayList<>();
+        boolean[] opensReleased = { false };
+
+        Runnable releaseDeferredOpens = () -> {
+            List<Runnable> toRun;
+            synchronized (deferredOpens) {
+                opensReleased[0] = true;
+                if (deferredOpens.isEmpty()) {
+                    return;
+                }
+                toRun = new ArrayList<>(deferredOpens);
+                deferredOpens.clear();
+            }
+            for (Runnable open : toRun) {
+                open.run();
+            }
+        };
+        Runnable releaseLateOpen = () -> {
+            Runnable late = heldLateOpen.getAndSet(null);
+            if (late != null) {
+                late.run();
+            }
+        };
+
         for (String node : internalCluster().getNodeNames()) {
             if (node.equals(coordinator)) {
                 continue;
             }
             MockTransportService workerTransport = MockTransportService.getInstance(node);
             workerTransport.addRequestHandlingBehavior(ExchangeService.OPEN_EXCHANGE_ACTION_NAME, (handler, request, channel, task) -> {
-                synchronized (deferredOpens) {
-                    deferredOpens.add(
-                        () -> workerTransport.getThreadPool()
-                            .executor(ThreadPool.Names.SEARCH)
-                            .execute(() -> dispatchSafely(handler, request, channel, task))
-                    );
+                boolean isDelayedOpen = firstOpenTaken.compareAndSet(false, true) == false
+                    && forceLateOpen
+                    && lateOpenHeld.compareAndSet(false, true);
+                Runnable dispatch = () -> workerTransport.getThreadPool().executor(ThreadPool.Names.SEARCH).execute(() -> {
+                    try {
+                        dispatchSafely(handler, request, channel, task);
+                    } finally {
+                        if (isDelayedOpen) {
+                            lateOpenDelivered.countDown();
+                        }
+                    }
+                });
+                Runnable enterGate = () -> {
+                    boolean passThrough;
+                    synchronized (deferredOpens) {
+                        passThrough = opensReleased[0];
+                        if (passThrough == false) {
+                            deferredOpens.add(dispatch);
+                        }
+                    }
+                    anyOpenSeen.countDown();
+                    if (isDelayedOpen) {
+                        lateOpenPassThrough.set(passThrough);
+                    }
+                    if (passThrough) {
+                        dispatch.run();
+                    }
+                };
+                if (isDelayedOpen) {
+                    // Capture under the gate lock only while unreleased; if already released, bypass capture outside the lock.
+                    boolean captured;
+                    synchronized (deferredOpens) {
+                        captured = opensReleased[0] == false;
+                        if (captured) {
+                            heldLateOpen.set(enterGate);
+                        }
+                    }
+                    lateOpenIntercepted.countDown();
+                    if (captured == false) {
+                        enterGate.run();
+                    }
+                } else {
+                    enterGate.run();
                 }
-                anyOpenSeen.countDown();
             });
         }
 
@@ -1101,6 +1180,9 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
         CleanupQueryFuture future = executeTrackedQuery(coordinator, request);
         try {
             assertTrue("worker open must arrive", anyOpenSeen.await(30, TimeUnit.SECONDS));
+            if (forceLateOpen) {
+                assertTrue("late openExchange must be intercepted before cancel", lateOpenIntercepted.await(30, TimeUnit.SECONDS));
+            }
             long heldBeforeCancel = requestBreakerUsed(coordinator);
             assertThat(
                 "coordinator request breaker must hold page-1 reservation before initial handoff",
@@ -1118,11 +1200,9 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
                 )
             );
 
-            synchronized (deferredOpens) {
-                for (Runnable open : deferredOpens) {
-                    open.run();
-                }
-                deferredOpens.clear();
+            releaseDeferredOpens.run();
+            if (forceLateOpen) {
+                releaseLateOpen.run();
             }
             Exception failure = expectThrows(Exception.class, () -> {
                 try (var ignored = future.awaitResponse(30, TimeUnit.SECONDS)) {
@@ -1130,21 +1210,27 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
                 }
             });
             assertThat(
-                "cancelled query must fail with TaskCancelledException, not timeout",
+                "cancelled query must fail with TaskCancelledException, not timeout; got "
+                    + failure.getClass().getName()
+                    + ": "
+                    + ExceptionsHelper.stackTrace(failure),
                 ExceptionsHelper.unwrap(failure, TaskCancelledException.class),
                 notNullValue()
             );
-        } finally {
-            synchronized (deferredOpens) {
-                for (Runnable open : deferredOpens) {
-                    open.run();
+            if (forceLateOpen) {
+                assertTrue("late openExchange must be delivered after release", lateOpenDelivered.await(30, TimeUnit.SECONDS));
+                assertTrue("late openExchange must pass through released gate", lateOpenPassThrough.get());
+                synchronized (deferredOpens) {
+                    assertTrue("deferredOpens must remain empty after release", deferredOpens.isEmpty());
                 }
-                deferredOpens.clear();
             }
+        } finally {
+            releaseDeferredOpens.run();
+            releaseLateOpen.run();
             if (CountingStorageProvider.resumeRelease() != null) {
                 CountingStorageProvider.resumeRelease().countDown();
             }
-            settleCancelled(future, anyOpenSeen, CountingStorageProvider.resumeRelease());
+            settleCancelled(future, anyOpenSeen, lateOpenIntercepted, CountingStorageProvider.resumeRelease());
         }
 
         for (String node : internalCluster().getNodeNames()) {

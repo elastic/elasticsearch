@@ -1,7 +1,7 @@
 {
   "security.saml_complete_logout": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-saml-complete-logout",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-saml-complete-logout",
       "description": "Logout of SAML completely"
     },
     "stability": "stable",

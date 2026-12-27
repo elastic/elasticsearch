@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.metering.usagestore.rest;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xcontent.ConstructingObjectParser;
 import org.elasticsearch.xcontent.ObjectParser.ValueType;
 import org.elasticsearch.xcontent.ParseField;
@@ -32,6 +33,7 @@ import static java.time.temporal.ChronoField.YEAR;
 import static org.elasticsearch.common.xcontent.XContentParserUtils.ensureExpectedToken;
 import static org.elasticsearch.common.xcontent.XContentParserUtils.parseList;
 import static org.elasticsearch.xcontent.ConstructingObjectParser.constructorArg;
+import static org.elasticsearch.xcontent.ConstructingObjectParser.optionalConstructorArg;
 
 /**
  * Parses usage records in the Usage API format ({@code POST /api/v1/usage}).
@@ -77,7 +79,7 @@ final class UsageRecordsParser {
         }
     }
 
-    private record Usage(String type, long quantity) {}
+    private record Usage(String type, @Nullable String subType, long quantity) {}
 
     private record ParsedRecord(String id, Instant usageTimestamp, Usage usage) {}
 
@@ -86,7 +88,7 @@ final class UsageRecordsParser {
 
     private static final ConstructingObjectParser<Usage, Void> USAGE_PARSER = new ConstructingObjectParser<>(
         "usage",
-        args -> new Usage((String) args[0], (long) args[1])
+        args -> new Usage((String) args[0], (String) args[1], (long) args[2])
     );
 
     // Nothing of the source is stored: the store stamps the cluster's own UUID as instance group id.
@@ -99,6 +101,12 @@ final class UsageRecordsParser {
 
     static {
         USAGE_PARSER.declareField(constructorArg(), UsageRecordsParser::nonEmptyString, new ParseField("type"), ValueType.STRING);
+        USAGE_PARSER.declareField(
+            optionalConstructorArg(),
+            UsageRecordsParser::nonEmptyString,
+            new ParseField("sub_type"),
+            ValueType.STRING
+        );
         USAGE_PARSER.declareField(constructorArg(), UsageRecordsParser::quantity, new ParseField("quantity"), ValueType.LONG);
         USAGE_PARSER.declareField((usage, ignored) -> {}, UsageRecordsParser::stringMap, METADATA, ValueType.OBJECT);
 
@@ -124,10 +132,11 @@ final class UsageRecordsParser {
     @FunctionalInterface
     interface RecordValidator<T> {
         /**
+         * @param subType the usage sub-type, or {@code null} if absent
          * @return record of type {@code T}
          * @throws IllegalArgumentException if record is invalid
          */
-        T validate(int index, String id, Instant usageTimestamp, String usageType, long quantity);
+        T validate(int index, String id, Instant usageTimestamp, String usageType, @Nullable String subType, long quantity);
     }
 
     static <T> List<T> parse(XContentParser parser, RecordValidator<T> validator) throws IOException {
@@ -146,7 +155,7 @@ final class UsageRecordsParser {
         // the object parser would skip anything else and take the next object
         ensureExpectedToken(XContentParser.Token.START_OBJECT, parser.currentToken(), parser);
         ParsedRecord parsed = RECORD_PARSER.parse(parser, null);
-        return validator.validate(index, parsed.id, parsed.usageTimestamp, parsed.usage.type, parsed.usage.quantity);
+        return validator.validate(index, parsed.id, parsed.usageTimestamp, parsed.usage.type, parsed.usage.subType, parsed.usage.quantity);
     }
 
     private static String nonEmptyString(XContentParser parser) throws IOException {

@@ -78,7 +78,7 @@ public class EqlPageConverterTests extends ESTestCase {
     private static final List<Attribute> SEQUENCE_SYNTHETICS = List.of(
         new ReferenceAttribute(EMPTY, "_sequence", LONG),
         new ReferenceAttribute(EMPTY, "_sequence_stage", INTEGER),
-        new ReferenceAttribute(EMPTY, "join_keys", KEYWORD)
+        new ReferenceAttribute(EMPTY, "_join_keys", KEYWORD)
     );
 
     public void testEventModeTypedColumns() {
@@ -592,7 +592,7 @@ public class EqlPageConverterTests extends ESTestCase {
     }
 
     public void testEmptyJoinKeysRenderNull() {
-        // A sequence whose join-keys list is empty (no BY keys) renders the join_keys synthetic as null, not "".
+        // A sequence whose join-keys list is empty (no BY keys) renders the _join_keys synthetic as null, not "".
         List<Attribute> schema = concat(SEQUENCE_SYNTHETICS, fieldAttribute("process.name", KEYWORD));
         Sequence s0 = new Sequence(List.of(), List.of(fieldEvent("p0")));
 
@@ -633,7 +633,7 @@ public class EqlPageConverterTests extends ESTestCase {
 
     public void testUnexpectedSyntheticNameThrows() {
         // A ReferenceAttribute whose name is not one of the three synthetics is a defensive tripwire in valueFor:
-        // the resolver only ever emits _sequence/_sequence_stage/join_keys, so any other synthetic name is a bug.
+        // the resolver only ever emits _sequence/_sequence_stage/_join_keys, so any other synthetic name is a bug.
         List<Attribute> schema = List.of(new ReferenceAttribute(EMPTY, "_bogus_synthetic", LONG));
         EqlSearchResponse response = sequenceResponse(List.of(new Sequence(List.of("k"), List.of(fieldEvent("p0")))));
         try {
@@ -648,7 +648,7 @@ public class EqlPageConverterTests extends ESTestCase {
     }
 
     public void testCompositeJoinKeysRenderAsMultivalue() {
-        // A sequence with more than one BY field carries several join keys; they render as one multivalue join_keys
+        // A sequence with more than one BY field carries several join keys; they render as one multivalue _join_keys
         // entry, not a single concatenated string. Only single-key sequences were exercised before.
         List<Attribute> schema = concat(SEQUENCE_SYNTHETICS, fieldAttribute("process.name", KEYWORD));
         Sequence s0 = new Sequence(List.of("host-a", "user-b"), List.of(fieldEvent("p0")));

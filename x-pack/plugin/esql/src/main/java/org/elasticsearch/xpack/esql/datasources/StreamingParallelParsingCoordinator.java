@@ -1428,28 +1428,28 @@ public final class StreamingParallelParsingCoordinator {
         /**
          * Does the once-per-file work that needs the file's leading bytes, before any chunk is dispatched.
          * <p>
-         * The file's schema is inferred and bound onto the reader so chunks 1..N parse against one answer
-         * rather than re-inferring per chunk (or, for CSV, reading a data row as a header). This runs whether
-         * or not the planner resolved a schema: where it did, the reader merges the two and the bound schema
-         * wins on type, so the inference cannot retype a column — it only contributes columns the projection
-         * does not name, which some readers need in order to decode the ones it does.
+         * When the planner already pinned a non-empty {@link #readSchema}, chunks 1..N decode directly against
+         * that schema and do not need per-file {@link FormatReader#metadata(StorageObject)} inference — semantically
+         * equivalent to {@link ParallelParsingCoordinator}. Only header-bearing files still capture their header
+         * column names from chunk 0 so later chunks can align columns by name.
          * <p>
-         * A header-bearing file bound against a pinned schema additionally has to tell later chunks what its
-         * columns are called, since only chunk 0 can see the header.
+         * When {@link #readSchema} is {@code null} or empty, the file's schema is inferred from chunk 0 and bound
+         * onto {@link #reader} so chunks 1..N parse against one answer rather than re-inferring per chunk.
          */
         private void prepareFromFirstChunk(byte[] buffer, int length) throws IOException {
-            // Capture before binding: the header names must come from the reader as the planner configured it,
-            // not from one already swapped for a schema inferred from this chunk.
-            if (readSchema != null && readSchema.isEmpty() == false && reader.readsHeaderLine()) {
-                captureFileHeaderColumns(buffer, length);
+            if (readSchema != null && readSchema.isEmpty() == false) {
+                if (reader.readsHeaderLine()) {
+                    captureFileHeaderColumns(buffer, length);
+                }
+                return;
             }
             bindInferredSchema(buffer, length);
         }
 
         /**
          * Infers the schema from the first chunk and swaps {@link #reader} for the schema-bound variant
-         * returned by {@link FormatReader#withSchema(List)}, so parser threads skip per-chunk inference.
-         * Same approach as ClickHouse / DuckDB / Spark.
+         * returned by {@link FormatReader#withSchema(List)}, so parser threads skip per-chunk inference when
+         * {@link #readSchema} is {@code null} or empty.
          */
         private void bindInferredSchema(byte[] buffer, int length) throws IOException {
             ByteArrayStorageObject firstChunkObj = chunkStorageObject(0, buffer, 0, length);

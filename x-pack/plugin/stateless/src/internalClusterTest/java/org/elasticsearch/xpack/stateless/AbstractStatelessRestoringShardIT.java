@@ -163,6 +163,26 @@ public abstract class AbstractStatelessRestoringShardIT extends AbstractStateles
         }
     }
 
+    /**
+     * Restores {@link #RESTORED_INDEX}, which must exist, over itself from the snapshot, as the stateless recovery API restores over an
+     * open index, with the repository blocked so that the restore stays in flight, and runs {@code body} then, passing it the restore
+     * UUID. The restore is let finish before this returns, and the index is green again.
+     */
+    protected void whileRestoringOverExistingIndex(boolean reportShardRestoring, CheckedConsumer<String, Exception> body) throws Exception {
+        final String restoreUuid = AbstractSnapshotIntegTestCase.blockAndStartRestore(
+            REPO,
+            SNAPSHOT,
+            RESTORED_INDEX,
+            reportShardRestoring,
+            /* restoreOverExisting = */ true
+        );
+        try {
+            body.accept(restoreUuid);
+        } finally {
+            finishRestore();
+        }
+    }
+
     protected static void assertShardRestoringException(Throwable e, String restoreUuid) {
         assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.FORBIDDEN));
         final var restoring = ExceptionsHelper.unwrapCausesAndSuppressed(e, t -> t instanceof ShardRestoringException);

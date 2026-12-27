@@ -1,7 +1,7 @@
 {
   "cat.nodeattrs": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cat-nodeattrs",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-cat-nodeattrs",
       "description": "Get node attribute information"
     },
     "stability": "stable",

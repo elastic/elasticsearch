@@ -19,7 +19,6 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
@@ -353,7 +352,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         );
         assertError(
             "FROM ne | WHERE id IN (FROM ds | KEEP id) | NESTED_EXPAND items.sku",
-            equalTo("1:59: NESTED_EXPAND requires a mapped nested field, not [items.sku]")
+            equalTo("1:59: Unknown column [items.sku], did you mean [items]?")
         );
         assertError(
             "FROM ne | WHERE id IN (FROM ds | KEEP id) | NESTED_EXPAND items | NESTED_EXPAND items",
@@ -378,11 +377,11 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         )) {
             List<EsRelation> indices = analyze(query).collect(EsRelation.class);
             assertThat(query, indices, hasSize(1));
-            assertThat(query, names(indices.getFirst().output()), not(hasItem(startsWith(NestedScopeField.PREFIX))));
+            assertThat(query, names(indices.getFirst().output()), not(hasItem(startsWith("$$"))));
         }
     }
 
-    /** The list is a column, so unlike an index's nested field it can be renamed, and its elements go by the new name. */
+    /** The list is a column, so it can be renamed like an index's nested collection, and its elements go by the new name. */
     public void testRenamedList() {
         LogicalPlan plan = analyze("FROM ds | RENAME items AS i | NESTED_EXPAND i | KEEP id, i.sku, i.dims.w");
         DatasetNestedExpand expand = expand(plan);

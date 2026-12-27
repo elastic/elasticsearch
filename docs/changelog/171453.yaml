@@ -1,0 +1,5 @@
+area: Distributed
+issues: []
+pr: 171453
+summary: Release a hit's compressed source once uncompressed
+type: bug

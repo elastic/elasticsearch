@@ -1,7 +1,7 @@
 {
   "tasks.get": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-tasks",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/group/endpoint-tasks",
       "description": "Get task information"
     },
     "stability": "experimental",

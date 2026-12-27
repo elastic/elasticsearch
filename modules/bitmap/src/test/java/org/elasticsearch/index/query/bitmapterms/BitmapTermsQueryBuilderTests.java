@@ -140,8 +140,12 @@ public class BitmapTermsQueryBuilderTests extends AbstractQueryTestCase<BitmapTe
         String value = queryBuilder.lookup() == null ? queryBuilder.value() : lookupDocument == LookupDocument.BITMAP ? lookupBitmap : null;
         if (queryBuilder.fieldName().equals(UNMAPPED_FIELD_NAME) || value == null) {
             assertThat(query, instanceOf(MatchNoDocsQuery.class));
+            return;
+        }
+        IntBitmap values = IntBitmap.deserialize(Base64.getDecoder().decode(value));
+        if (values.isEmpty()) {
+            assertThat(query, instanceOf(MatchNoDocsQuery.class));
         } else {
-            IntBitmap values = IntBitmap.deserialize(Base64.getDecoder().decode(value));
             assertThat(query, equalTo(new BitmapBKDQuery(expectedFieldName(queryBuilder.fieldName()), values)));
         }
     }

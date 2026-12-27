@@ -2,6 +2,7 @@
 
 describeRoles
 required_capability: describe_command
+skip_columnar: describe reports dimension and metric roles only for time_series indices
 
 // tag::describeRoles[]
 FROM k8s
@@ -45,6 +46,7 @@ network.total_cost      | counter             | usd
 
 describeRolesSummary
 required_capability: describe_command
+skip_columnar: describe reports dimension and metric roles only for time_series indices
 
 // tag::describeRolesSummary[]
 FROM k8s
@@ -438,4 +440,20 @@ fields:long | role:keyword | metric_type:keyword
 2           | other        | null
 1           | text         | null
 1           | time         | null
+;
+
+describeImplicitTimeSeriesGrouping
+required_capability: describe_command
+required_capability: metrics_group_by_all
+required_capability: describe_approximation_columns
+
+TS k8s
+| STATS avg = AVG_OVER_TIME(network.cost)
+| DESCRIBE
+| KEEP name, type, origin
+;
+
+name:keyword | type:keyword | origin:keyword
+avg          | double       | computed
+_timeseries  | keyword      | computed
 ;

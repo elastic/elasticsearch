@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.esql.action;
 import org.apache.lucene.util.Constants;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.client.internal.Client;
-import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.transport.Transport;
@@ -42,7 +41,6 @@ import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
-import static org.hamcrest.Matchers.notNullValue;
 
 public class CrossClusterQueryUnavailableRemotesIT extends AbstractCrossClusterTestCase {
 
@@ -427,7 +425,8 @@ public class CrossClusterQueryUnavailableRemotesIT extends AbstractCrossClusterT
             assertNotNull("footer must be set after the stream completes", footer);
             assertThat(footer.status(), equalTo(200));
             assertThat("is_partial must be true because the remote was skipped", footer.isPartial(), is(true));
-            assertThat("clusters payload must be non-null for a partial CCS stream", footer.clusters(), notNullValue());
+            assertTrue("a partial CCS stream must report _clusters", footer.executionInfo().hasMetadataToReport());
+            assertThat(footer.executionInfo().getCluster(REMOTE_CLUSTER_1).getStatus(), equalTo(Status.SKIPPED));
 
         } finally {
             clearSkipUnavailable(numClusters);

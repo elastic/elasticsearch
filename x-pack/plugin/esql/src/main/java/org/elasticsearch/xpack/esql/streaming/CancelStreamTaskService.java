@@ -41,13 +41,11 @@ import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
  * after the task has ended: the stored status may still be {@code RUNNING} for a moment after this service answers, and stays so if that
  * write fails.
  * <p>
- * TODO: wait for the writer to finish and mark the stream status. It is deferred until deleting a stream from storage is wired, which
- *  needs it: {@link SystemIndexStreamDeleter} refuses to delete a stream that is still {@code RUNNING}.
+ * This service does not wait for the writer. {@link DeleteStreamResultsService} does, before it deletes the stream.
  * <p>
- * TODO: the caller is not checked yet. As in the async delete, only a user with the {@code cancel_task} privilege or the owner of the
- *  stream may cancel it. The owner is the user who sent the POST: it is read from the origin headers of the stream task, or from the stored
- *  metadata when no stream task is running here. Any other caller must get a {@link org.elasticsearch.ResourceNotFoundException}, whether
- *  or not the stream exists. Until then this service must not be reachable from a REST or transport action.
+ * The caller is not checked here: {@link DeleteStreamResultsService} checks that the caller may delete the stream before it cancels
+ * the stream task, as {@code DeleteAsyncResultsService} does for async results. Until another action checks it too, this service must
+ * not be reachable from a REST or transport action other than through that service.
  */
 public class CancelStreamTaskService {
 
@@ -88,13 +86,16 @@ public class CancelStreamTaskService {
      * cancelled.
      */
     public void cancel(StreamId streamId, ActionListener<Boolean> listener) {
-        final String id = streamId.encoded();
-        final ProjectId requestProject = projectResolver.supportsMultipleProjects() ? projectResolver.getProjectId() : null;
-        final EsqlStreamQueryRequestTask task = findStreamTask(streamId, requestProject);
+        final EsqlStreamQueryRequestTask task = findStreamTask(streamId);
         if (task == null) {
             listener.onResponse(false);
             return;
         }
+        cancel(task, listener);
+    }
+
+    void cancel(EsqlStreamQueryRequestTask task, ActionListener<Boolean> listener) {
+        final String id = task.streamId().encoded();
         SubscribableListener.<Boolean>newForked(
             isRunning -> reader.getStreamMetadata(
                 id,
@@ -138,7 +139,8 @@ public class CancelStreamTaskService {
     }
 
     @Nullable
-    private EsqlStreamQueryRequestTask findStreamTask(StreamId streamId, @Nullable ProjectId requestProject) {
+    EsqlStreamQueryRequestTask findStreamTask(StreamId streamId) {
+        final ProjectId requestProject = projectResolver.supportsMultipleProjects() ? projectResolver.getProjectId() : null;
         Task task = taskManager.getTask(streamId.taskId().getId());
         if (task instanceof EsqlStreamQueryRequestTask streamTask && streamTask.streamId().equals(streamId)) {
             // The task manager is node-wide: a stream task of another project is not found. As in the tasks API, a task that has no

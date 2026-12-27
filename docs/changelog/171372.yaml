@@ -1,0 +1,5 @@
+area: Search
+issues: []
+pr: 171372
+summary: Parse `search_after` for ip fields as a literal address
+type: bug

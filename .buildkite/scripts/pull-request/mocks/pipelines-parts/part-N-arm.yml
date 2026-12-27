@@ -1,0 +1,5 @@
+config:
+  allow-labels: "test-arm"
+steps:
+  - label: part-$PART-arm
+    command: .ci/scripts/run-gradle.sh checkPart$PART

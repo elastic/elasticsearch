@@ -41,6 +41,7 @@ synthetic_source_keep defaults:
 
 ---
 total_fields.ignore_dynamic_beyond_limit defaults:
+  # The mode is explicit, because logs data streams can default to logsdb_columnar, which ignores the setting.
   - do:
       indices.put_index_template:
         name: template-foo
@@ -48,6 +49,9 @@ total_fields.ignore_dynamic_beyond_limit defaults:
           index_patterns: ["logs-foo-*"]
           data_stream: {}
           priority: 1000
+          template:
+            settings:
+              index.mode: logsdb
 
   - do:
       indices.create_data_stream:

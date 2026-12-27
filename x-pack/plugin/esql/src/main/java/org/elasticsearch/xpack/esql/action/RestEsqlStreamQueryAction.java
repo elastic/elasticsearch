@@ -25,7 +25,6 @@ import org.elasticsearch.rest.ServerlessScope;
 import org.elasticsearch.rest.action.RestCancellableNodeClient;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentType;
-import org.elasticsearch.xpack.esql.telemetry.DirectClient;
 import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 
 import java.io.IOException;
@@ -62,7 +61,10 @@ import static org.elasticsearch.xpack.esql.formatter.TextFormat.URL_PARAM_HEADER
  * {@code max_rows} must be a whole JSON number. {@code max_bytes} is either a whole JSON number, which is a count of bytes,
  * or a size string with a unit such as {@code "1mb"}. With {@code store} set to {@code none} the query runs only for as long
  * as the response is open: a disconnect cancels it, and so does a response that ends at a limit. With the other modes a
- * response that ends at a limit does not cancel the query, which goes on to store the remaining pages.</p>
+ * response that ends at a limit does not cancel the query, which goes on to store the remaining pages. With {@code all} a
+ * disconnect does not cancel it either, so the client can read the rest of the result by its {@code stream_id}. With
+ * {@code overflow} a disconnect before the response ends cancels the query, because the rows sent before it are not stored.
+ * In both modes a disconnect cancels the query if the client never got the {@code stream_id} or if storing failed.</p>
  */
 @ServerlessScope(Scope.PUBLIC)
 public class RestEsqlStreamQueryAction extends BaseRestHandler {
@@ -212,12 +214,16 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
 
     private TimeValue resolveKeepAlive(@Nullable TimeValue requested) {
         TimeValue resolved = requested != null ? requested : defaultKeepAlive;
-        if (maxKeepAlive.millis() >= 0 && resolved.millis() > maxKeepAlive.millis()) {
+        checkMaxKeepAlive(resolved, maxKeepAlive);
+        return resolved;
+    }
+
+    public static void checkMaxKeepAlive(TimeValue keepAlive, TimeValue maxKeepAlive) {
+        if (maxKeepAlive.millis() >= 0 && keepAlive.millis() > maxKeepAlive.millis()) {
             throw new IllegalArgumentException(
-                "Keep alive for request (" + resolved + ") is too large. It must be less than or equal to (" + maxKeepAlive + ")."
+                "Keep alive for request (" + keepAlive + ") is too large. It must be less than or equal to (" + maxKeepAlive + ")."
             );
         }
-        return resolved;
     }
 
     static RestChannelConsumer streamingChannelConsumer(
@@ -239,7 +245,6 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
         validateFormat(request.param(URL_PARAM_FORMAT), request.header("Accept"));
         request.param(URL_PARAM_HEADER);
 
-        esqlRequest.setDirectClient(DirectClient.of(request));
         final Boolean partialResults = request.paramAsBoolean("allow_partial_results", null);
         if (partialResults != null) {
             esqlRequest.allowPartialResults(partialResults);
@@ -264,11 +269,15 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
                 request.paramAsBoolean(EsqlQueryResponse.DROP_NULL_COLUMNS_OPTION, false),
                 options.store() == StreamOptions.Store.NONE
             );
-            new RestCancellableNodeClient(client, request.getHttpChannel()).execute(
-                EsqlStreamQueryAction.INSTANCE,
-                streamRequest,
-                restListener
-            );
+            if (options.store() == StreamOptions.Store.NONE) {
+                new RestCancellableNodeClient(client, request.getHttpChannel()).execute(
+                    EsqlStreamQueryAction.INSTANCE,
+                    streamRequest,
+                    restListener
+                );
+            } else {
+                client.execute(EsqlStreamQueryAction.INSTANCE, streamRequest, restListener);
+            }
         };
     }
 

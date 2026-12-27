@@ -89,7 +89,9 @@ public final class ColumnarDocValuesFormatSelector {
     }
 
     /**
-     * The layout new segments of an index are written in. An index created before {@link IndexVersions#COLUMNAR_MEMBERSHIP_FILTER},
+     * The layout new segments of an index are written in. An index created before
+     * {@link IndexVersions#COLUMNAR_PLAIN_SKIP_LIST}, {@link IndexVersions#COLUMNAR_PLAIN_CHUNK_RANGE_SKIP},
+     * {@link IndexVersions#COLUMNAR_MEMBERSHIP_FILTER},
      * {@link IndexVersions#COLUMNAR_NO_NULL_SLOTS}, {@link IndexVersions#COLUMNAR_VALUES_LENGTH}, or
      * {@link IndexVersions#COLUMNAR_PLAIN_SKIP_INDEX}, keeps the layout its nodes could all read when it was created, so a node that
      * does not know the newer one never receives it. Every segment of an index is written in the one layout, so a merge never takes
@@ -99,6 +101,12 @@ public final class ColumnarDocValuesFormatSelector {
      * written in {@link FormatVersion#VERSION_NO_NULL_SLOTS} or later has mappers that drop every null.
      */
     static FormatVersion writeVersion(final IndexVersion indexVersionCreated) {
+        if (indexVersionCreated.onOrAfter(IndexVersions.COLUMNAR_PLAIN_SKIP_LIST)) {
+            return FormatVersion.VERSION_PLAIN_SKIP_LIST;
+        }
+        if (indexVersionCreated.onOrAfter(IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP)) {
+            return FormatVersion.VERSION_PLAIN_CHUNK_RANGES;
+        }
         if (indexVersionCreated.onOrAfter(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER)) {
             return FormatVersion.VERSION_MEMBERSHIP_FILTER;
         }

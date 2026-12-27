@@ -60,12 +60,10 @@ import org.elasticsearch.compute.operator.FilterOperator;
 import org.elasticsearch.compute.operator.LocalSourceOperator;
 import org.elasticsearch.compute.operator.MvExpandOperator;
 import org.elasticsearch.compute.operator.Operator;
-import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.compute.operator.ProjectOperator;
 import org.elasticsearch.compute.operator.RowInTableLookupOperator;
 import org.elasticsearch.compute.operator.ScoreOperator;
 import org.elasticsearch.compute.operator.SourceOperator;
-import org.elasticsearch.compute.operator.StreamingPageOperator;
 import org.elasticsearch.compute.operator.exchange.ExchangeSource;
 import org.elasticsearch.compute.operator.lookup.LookupQueryOperator;
 import org.elasticsearch.compute.operator.topn.DocVectorEncoder;
@@ -241,6 +239,8 @@ import org.elasticsearch.xpack.esql.plugin.EsqlSearchExecutionContext;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.Versioned;
+import org.elasticsearch.xpack.esql.streaming.PageStreamPublisher;
+import org.elasticsearch.xpack.esql.streaming.StreamingPageOperator;
 import org.elasticsearch.xpack.spatial.SpatialPlugin;
 import org.hamcrest.Matcher;
 import org.junit.After;
@@ -2153,6 +2153,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             PlannerSettings.PARALLEL_OPERATOR_MAX_WORKERS.getDefault(Settings.EMPTY),
             PlannerSettings.IN_SUBQUERY_HASH_JOIN_THRESHOLD.getDefault(Settings.EMPTY),
             PlannerSettings.DEFAULTS.minCompetitiveTimestampOptimizationEnabled(),
+            PlannerSettings.DEFAULTS.minCompetitiveGlobalMergeEnabled(),
             PlannerSettings.DEFAULTS.minCompetitiveGlobalMergeBatchPages(),
             PlannerSettings.DEFAULTS.minCompetitiveGlobalMergeMaxPendingKeys(),
             PlannerSettings.DEFAULTS.aggregationPartitioningCountThreshold(),
@@ -4059,6 +4060,112 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             planSingleDriverOperator(testPlanner, ascTopN(uriParts, id, 10), TopNOperator.TopNOperatorFactory.class).minCompetitive(),
             notNullValue()
         );
+    }
+
+    /**
+     * Guardrail: CSV (non-DynamicThresholdAware) sources with a Hive partition leading sort key
+     * must keep {@link SharedMinCompetitive} wired so format-agnostic partition pruning and
+     * NULLS-FIRST early stop remain active. The dynamic kill switch disables only
+     * {@code SharedGlobalTopK} merging.
+     */
+    public void testCsvHivePartitionKeepsMinCompetitiveAndKillSwitchGatesGlobalMerge() throws IOException {
+        LocalExecutionPlanner testPlanner = externalTestPlanner();
+        Attribute year = longField("year");
+        Attribute ts = longField("ts");
+        List<ExternalSplit> csvSplits = List.of(
+            FileSplit.withReadSchema(
+                "file",
+                StoragePath.of("s3://bucket/year=2023/a.csv"),
+                0,
+                100,
+                ".csv",
+                Map.of(),
+                Map.of("year", 2023L),
+                null,
+                ExternalSchema.fieldsOf(List.of(year, ts))
+            ),
+            FileSplit.withReadSchema(
+                "file",
+                StoragePath.of("s3://bucket/year=2025/b.csv"),
+                0,
+                100,
+                ".csv",
+                Map.of(),
+                Map.of("year", 2025L),
+                null,
+                ExternalSchema.fieldsOf(List.of(year, ts))
+            )
+        );
+        ExternalSourceExec csvSource = new ExternalSourceExec(
+            Source.EMPTY,
+            "s3://bucket/year=*/*.csv",
+            "file",
+            List.of(year, ts),
+            Map.of(),
+            Map.of(),
+            null,
+            10
+        ).withSplits(csvSplits);
+        TopNExec descYearTopN = new TopNExec(
+            Source.EMPTY,
+            csvSource,
+            List.of(new Order(Source.EMPTY, year, Order.OrderDirection.DESC, Order.NullsPosition.LAST)),
+            new Literal(Source.EMPTY, 10, DataType.INTEGER),
+            64
+        );
+
+        // Default (kill switch ON): both SharedMinCompetitive and SharedGlobalTopK are wired.
+        TopNOperator.TopNOperatorFactory enabledFactory = findOperatorFactory(
+            testPlanner.plan(
+                "test",
+                FoldContext.small(),
+                PlannerSettings.DEFAULTS,
+                descYearTopN,
+                EmptyIndexedByShardId.instance(),
+                false
+            ).driverFactories.get(0).driverSupplier().physicalOperation().intermediateOperatorFactories,
+            TopNOperator.TopNOperatorFactory.class
+        );
+        assertThat(enabledFactory.minCompetitive(), notNullValue());
+        assertThat(enabledFactory.globalTopKMerge(), notNullValue());
+
+        // Kill switch OFF: SharedMinCompetitive stays wired for Hive partition pruning, global merge is null.
+        PlannerSettings disabledGlobalMerge = PlannerSettings.DEFAULTS.minCompetitiveGlobalMergeEnabled(false);
+        TopNOperator.TopNOperatorFactory disabledFactory = findOperatorFactory(
+            testPlanner.plan(
+                "test",
+                FoldContext.small(),
+                disabledGlobalMerge,
+                descYearTopN,
+                EmptyIndexedByShardId.instance(),
+                false
+            ).driverFactories.get(0).driverSupplier().physicalOperation().intermediateOperatorFactories,
+            TopNOperator.TopNOperatorFactory.class
+        );
+        assertThat(disabledFactory.minCompetitive(), notNullValue());
+        assertThat(disabledFactory.globalTopKMerge(), nullValue());
+
+        // Non-partition CSV data column also keeps SharedMinCompetitive wired; kill switch gates global merge.
+        TopNExec descTsTopN = new TopNExec(
+            Source.EMPTY,
+            csvSource,
+            List.of(new Order(Source.EMPTY, ts, Order.OrderDirection.DESC, Order.NullsPosition.LAST)),
+            new Literal(Source.EMPTY, 10, DataType.INTEGER),
+            64
+        );
+        TopNOperator.TopNOperatorFactory dataEnabled = findOperatorFactory(
+            testPlanner.plan(
+                "test",
+                FoldContext.small(),
+                PlannerSettings.DEFAULTS,
+                descTsTopN,
+                EmptyIndexedByShardId.instance(),
+                false
+            ).driverFactories.get(0).driverSupplier().physicalOperation().intermediateOperatorFactories,
+            TopNOperator.TopNOperatorFactory.class
+        );
+        assertThat(dataEnabled.minCompetitive(), notNullValue());
+        assertThat(dataEnabled.globalTopKMerge(), notNullValue());
     }
 
     public void testExternalTopNPreFilterSkipsUnsupportedShapes() throws IOException {

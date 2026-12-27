@@ -50,6 +50,7 @@ public class HyphenationCompoundWordTokenFilterFactory extends AbstractCompoundW
         final String hyphenationPatternsHash;
         try {
             byte[] hyphenationPatterns = Files.readAllBytes(hyphenationPatternsFile);
+            Analysis.validateResourceContent(hyphenationPatterns, "hyphenation_patterns_path", hyphenationPatternsFile);
             hyphenationPatternsHash = MessageDigests.toHexString(MessageDigests.sha256().digest(hyphenationPatterns));
             hyphenationTree = HyphenationCompoundWordTokenFilter.getHyphenationTree(
                 new InputSource(new ByteArrayInputStream(hyphenationPatterns))

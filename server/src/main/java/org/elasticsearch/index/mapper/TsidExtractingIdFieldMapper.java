@@ -25,17 +25,18 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.hash.MurmurHash3;
 import org.elasticsearch.common.hash.MurmurHash3.Hash128;
 import org.elasticsearch.common.util.ByteUtils;
-import org.elasticsearch.escf.EscfLongColumn;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.sourcebatch.CompactedColumns;
 import org.elasticsearch.sourcebatch.LuceneColumn;
 import org.elasticsearch.sourcebatch.MappedColumns;
+import org.elasticsearch.sourcebatch.RowWindowSlicer;
+import org.elasticsearch.sourcebatch.Slicer;
 
 import java.util.List;
 import java.util.Locale;
-import java.util.Objects;
 import java.util.Set;
 
 import static org.elasticsearch.escf.EscfColumn.windowValidity;
@@ -342,16 +343,16 @@ public class TsidExtractingIdFieldMapper extends IdFieldMapper {
         final String indexName = context.indexSettings().getIndexMetadata().getIndex().getName();
         final BytesRef[] derivedUids = new BytesRef[docCount];
 
-        final EscfLongColumn timestamps = context.timestamps();
+        final EscfColumnCursor timestamps = context.timestamps().cursor();
         for (int d = 0; d < docCount; d++) {
             final BytesRef tsid = tsids[d];
             assert tsid != null : "_tsid must not be null for doc [" + d + "]";
-            if (timestamps.isPresent(d) == false) {
+            if (timestamps.next() == false || timestamps.isPresent() == false) {
                 throw new IllegalArgumentException(
                     "data stream timestamp field [" + DataStreamTimestampFieldMapper.DEFAULT_PATH + "] is missing"
                 );
             }
-            final long timestamp = timestamps.longValueAt(d);
+            final long timestamp = timestamps.longValue();
 
             final BytesRef routingBytes = routings != null ? routings[d] : null;
             if (routingBytes == null) {
@@ -411,7 +412,7 @@ public class TsidExtractingIdFieldMapper extends IdFieldMapper {
      * handled by the companion {@code binaryDvOnlyColumn}. In the row-oriented fallback path, this column
      * emits a full {@link SyntheticIdField} (which covers both binary DV and the empty-token inverted index).
      */
-    private static final class SyntheticIdTokenStreamColumn extends TokenStreamColumn implements LuceneColumn {
+    static final class SyntheticIdTokenStreamColumn extends TokenStreamColumn implements LuceneColumn {
 
         private final BytesRef[] uids;
         private final int from;
@@ -437,9 +438,18 @@ public class TsidExtractingIdFieldMapper extends IdFieldMapper {
         }
 
         @Override
-        public LuceneColumn slice(int from, int count) {
-            Objects.checkFromIndexSize(from, count, this.count);
-            return new SyntheticIdTokenStreamColumn(uids, this.from + from, count, windowValidity(filter, from, count));
+        public Slicer<SyntheticIdTokenStreamColumn> slicer() {
+            return new RowWindowSlicer<>(count) {
+                @Override
+                protected SyntheticIdTokenStreamColumn doSlice(int sliceFrom, int sliceCount) {
+                    return new SyntheticIdTokenStreamColumn(
+                        uids,
+                        from + sliceFrom,
+                        sliceCount,
+                        windowValidity(filter, sliceFrom, sliceCount)
+                    );
+                }
+            };
         }
 
         @Override

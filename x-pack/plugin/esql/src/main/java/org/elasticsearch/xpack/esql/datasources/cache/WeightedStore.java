@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources.cache;
 
 import org.elasticsearch.common.cache.Cache;
 import org.elasticsearch.common.cache.CacheBuilder;
+import org.elasticsearch.common.cache.RemovalListener;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 
@@ -57,9 +58,22 @@ final class WeightedStore<K, V> {
      *                      changes, and a clock on top of that bounds how long a derived record is reused
      */
     static <K, V> WeightedStore<K, V> of(String name, long budgetBytes, ToLongFunction<V> weigher, @Nullable TimeValue expireAfterWrite) {
+        return of(name, budgetBytes, weigher, expireAfterWrite, null);
+    }
+
+    static <K, V> WeightedStore<K, V> of(
+        String name,
+        long budgetBytes,
+        ToLongFunction<V> weigher,
+        @Nullable TimeValue expireAfterWrite,
+        @Nullable RemovalListener<K, V> removalListener
+    ) {
         CacheBuilder<K, V> builder = CacheBuilder.<K, V>builder().setMaximumWeight(budgetBytes).weigher((k, v) -> weigher.applyAsLong(v));
         if (expireAfterWrite != null) {
             builder.setExpireAfterWrite(expireAfterWrite);
+        }
+        if (removalListener != null) {
+            builder.removalListener(removalListener);
         }
         return new WeightedStore<>(name, builder.build(), weigher, budgetBytes);
     }

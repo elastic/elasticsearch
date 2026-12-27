@@ -1,0 +1,211 @@
+---
+setup:
+  - do:
+      cluster.health:
+        wait_for_events: languid
+
+---
+teardown:
+  - do:
+      cluster.delete_component_template:
+        name: logs-rum.replay.otel@custom
+        ignore: 404
+  - do:
+      cluster.delete_component_template:
+        name: logs-otel@custom
+        ignore: 404
+  - do:
+      cluster.delete_component_template:
+        name: logs@custom
+        ignore: 404
+
+---
+"RUM replay uses columnar session sorting and data stream retention":
+  - do:
+      indices.create_data_stream:
+        name: logs-rum.replay.otel-default
+  - do:
+      indices.get_data_stream:
+        name: logs-rum.replay.otel-default
+  - match: { data_streams.0.template: "logs-rum.replay.otel@template" }
+  - match: { data_streams.0.lifecycle.data_retention: 7d }
+  - match: { data_streams.0.prefer_ilm: false }
+  - match: { data_streams.0.next_generation_managed_by: "Data stream lifecycle" }
+  - match: { data_streams.0.indices.0.managed_by: "Data stream lifecycle" }
+  - set: { data_streams.0.indices.0.index_name: backing_index }
+  - do:
+      indices.get_settings:
+        index: $backing_index
+  - match: { .$backing_index.settings.index.mode: logsdb_columnar }
+  - match: { .$backing_index.settings.index.sort.field: ["resource.attributes.service.name", "attributes.session.id", "@timestamp"] }
+  - match: { .$backing_index.settings.index.sort.order: ["asc", "asc", "desc"] }
+  - match: { .$backing_index.settings.index.lifecycle.prefer_ilm: "false" }
+  # Columnar mappings list leaf fields by their full dotted path.
+  - do:
+      indices.get_mapping:
+        index: $backing_index
+  - match: { .$backing_index.mappings.dynamic: "true" }
+  # Filter fields rely on the index sort and doc values, so none of them is indexed.
+  - match: { .$backing_index.mappings.properties.event_name.type: keyword }
+  - is_false: .$backing_index.mappings.properties.event_name.index
+  - match: { .$backing_index.mappings.properties.attributes\.session\.id.type: keyword }
+  - is_false: .$backing_index.mappings.properties.attributes\.session\.id.index
+  - match: { .$backing_index.mappings.properties.resource\.attributes\.service\.name.type: keyword }
+  - is_false: .$backing_index.mappings.properties.resource\.attributes\.service\.name.index
+  - match: { .$backing_index.mappings.properties.resource\.attributes\.telemetry\.sdk\.language.type: keyword }
+  - is_false: .$backing_index.mappings.properties.resource\.attributes\.telemetry\.sdk\.language.index
+  - match: { .$backing_index.mappings.properties.body\.text.type: text }
+  - match: { .$backing_index.mappings.properties.body\.text.index: false }
+
+  - do:
+      index:
+        index: logs-rum.replay.otel-default
+        op_type: create
+        refresh: true
+        body:
+          "@timestamp": "2026-01-01T00:00:00Z"
+          event_name: elastic.replay.event
+          resource:
+            attributes:
+              service.name: app
+              telemetry.sdk.language: webjs
+          attributes:
+            session.id: session-1
+            browser.tab.id: tab-1
+            elastic.replay.segment.id: segment-1
+            elastic.replay.sequence: 0
+            elastic.replay.event.type: 2
+            elastic.replay.chunk.index: 0
+            elastic.replay.chunk.count: 1
+            elastic.replay.packed: false
+          body:
+            text: '{"type":2,"timestamp":1767225600000,"data":{"text":"replay • payload"}}'
+  - do:
+      cluster.health:
+        wait_for_events: languid
+  - do:
+      field_caps:
+        index: logs-rum.replay.otel-default
+        fields: ["attributes.browser.tab.id", "attributes.elastic.replay.*"]
+  - match: { fields.attributes\.browser\.tab\.id.keyword.type: keyword }
+  - match: { fields.attributes\.elastic\.replay\.segment\.id.keyword.type: keyword }
+  - match: { fields.attributes\.elastic\.replay\.sequence.long.type: long }
+  - match: { fields.attributes\.elastic\.replay\.event\.type.long.type: long }
+  - match: { fields.attributes\.elastic\.replay\.chunk\.index.long.type: long }
+  - match: { fields.attributes\.elastic\.replay\.chunk\.count.long.type: long }
+  - match: { fields.attributes\.elastic\.replay\.packed.boolean.type: boolean }
+  - do:
+      search:
+        index: logs-rum.replay.otel-default
+        body:
+          _source: false
+          fields: ["message", "attributes.elastic.replay.sequence"]
+          query:
+            bool:
+              filter:
+                - term: { "resource.attributes.service.name": app }
+                - term: { "attributes.session.id": session-1 }
+                - term: { "event_name": elastic.replay.event }
+                - term: { "telemetry.sdk.language": webjs }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0.fields.message.0: '{"type":2,"timestamp":1767225600000,"data":{"text":"replay • payload"}}' }
+  - match: { hits.hits.0.fields.attributes\.elastic\.replay\.sequence: [0] }
+
+  - do:
+      indices.rollover:
+        alias: logs-rum.replay.otel-default
+  - is_true: rolled_over
+  - set: { new_index: rolled_over_index }
+  - do:
+      indices.get_settings:
+        index: $rolled_over_index
+  - match: { .$rolled_over_index.settings.index.mode: logsdb_columnar }
+  - match: { .$rolled_over_index.settings.index.lifecycle.prefer_ilm: "false" }
+
+---
+"RUM replay custom component overrides the defaults and applies only to replay":
+  - do:
+      cluster.put_component_template:
+        name: logs-rum.replay.otel@custom
+        body:
+          template:
+            settings:
+              index.sort.field: ["@timestamp"]
+              index.sort.order: ["desc"]
+            lifecycle:
+              data_retention: 30d
+            mappings:
+              properties:
+                replay_marker:
+                  type: keyword
+                body:
+                  properties:
+                    text:
+                      type: match_only_text
+  - do:
+      indices.simulate_index_template:
+        name: logs-rum.replay.otel-production
+  - match: { template.settings.index.mode: logsdb_columnar }
+  - match: { template.settings.index.sort.field: ["@timestamp"] }
+  - match: { template.settings.index.sort.order: ["desc"] }
+  - match: { template.lifecycle.data_retention: 30d }
+  - match: { template.mappings.properties.replay_marker.type: keyword }
+  - do:
+      indices.create_data_stream:
+        name: logs-rum.replay.otel-custom
+  - do:
+      indices.get_data_stream:
+        name: logs-rum.replay.otel-custom
+  - set: { data_streams.0.indices.0.index_name: custom_backing_index }
+  - do:
+      indices.get_mapping:
+        index: $custom_backing_index
+  - match: { .$custom_backing_index.mappings.properties.body\.text.type: match_only_text }
+  - is_false: .$custom_backing_index.mappings.properties.body\.text.index
+  - do:
+      indices.simulate_index_template:
+        name: logs-browser.otel-production
+  - match: { template.settings.index.mode: logsdb }
+  - match: { template.settings.index.sort.field: ["resource.attributes.service.name", "attributes.session.id", "@timestamp"] }
+  - is_false: template.settings.index.lifecycle.prefer_ilm
+  - is_false: template.mappings.properties.replay_marker
+  - do:
+      indices.simulate_index_template:
+        name: logs-generic.otel-production
+  - match: { template.settings.index.mode: logsdb }
+  - match: { template.settings.index.sort.field: ["resource.attributes.host.name", "@timestamp"] }
+  - is_false: template.mappings.properties.replay_marker
+
+---
+"Custom components for all logs don't apply to RUM replay":
+  # Stored source is valid for logsdb but not for columnar modes. If replay used these
+  # components, these updates would be rejected.
+  - do:
+      cluster.put_component_template:
+        name: logs@custom
+        body:
+          template:
+            settings:
+              index.mapping.source.mode: stored
+  - do:
+      cluster.put_component_template:
+        name: logs-otel@custom
+        body:
+          template:
+            settings:
+              index.mapping.source.mode: stored
+            mappings:
+              properties:
+                logs_otel_marker:
+                  type: keyword
+  - do:
+      indices.simulate_index_template:
+        name: logs-rum.replay.otel-production
+  - match: { template.settings.index.mode: logsdb_columnar }
+  - is_false: template.settings.index.mapping.source.mode
+  - is_false: template.mappings.properties.logs_otel_marker
+  - do:
+      indices.simulate_index_template:
+        name: logs-browser.otel-production
+  - match: { template.settings.index.mapping.source.mode: stored }
+  - match: { template.mappings.properties.logs_otel_marker.type: keyword }

@@ -57,6 +57,13 @@ public sealed interface ServiceAccountInfo extends Writeable, ToXContent {
      */
     TransportVersion USER_MANAGED_SERVICE_ACCOUNT_FULL_NAME = TransportVersion.fromName("user_managed_service_account_full_name");
 
+    /**
+     * Gates the optional color of a user-managed account, written after the initials both in this wire form and in
+     * that of the request that writes an account. As with the full name and initials, a node before this version is
+     * sent the account without it.
+     */
+    TransportVersion USER_MANAGED_SERVICE_ACCOUNT_COLOR = TransportVersion.fromName("user_managed_service_account_color");
+
     String principal();
 
     ServiceAccountType type();
@@ -80,8 +87,8 @@ public sealed interface ServiceAccountInfo extends Writeable, ToXContent {
     /**
      * An account created through the API, whose privileges are the named roles resolved when it authenticates. The
      * roles are reported as the caller gave them. The description is free text that means nothing to Elasticsearch,
-     * carried for the caller's benefit, and is {@code null} when the account has none. The full name and the initials are
-     * likewise optional and carried for the caller; each is {@code null} when the account has none.
+     * carried for the caller's benefit, and is {@code null} when the account has none. The full name, the initials and
+     * the color are likewise optional and carried for the caller; each is {@code null} when the account has none.
      * <p>
      * The two authors record who created the account and who last replaced it, and the two timestamps when. Each is
      * {@code null} when unknown: the updating author and its timestamp until the account is first replaced, and the
@@ -97,6 +104,7 @@ public sealed interface ServiceAccountInfo extends Writeable, ToXContent {
         @Nullable String description,
         @Nullable String fullName,
         @Nullable String initials,
+        @Nullable String color,
         @Nullable ServiceAccountAuthor createdBy,
         @Nullable Instant createdAt,
         @Nullable ServiceAccountAuthor updatedBy,
@@ -111,10 +119,11 @@ public sealed interface ServiceAccountInfo extends Writeable, ToXContent {
         }
 
         /**
-         * An account with no full name, initials or attribution, as one written before any of them existed reads back.
+         * An account with no full name, initials, color or attribution, as one written before any of them existed
+         * reads back.
          */
         public UserManaged(String principal, List<String> roles, boolean enabled, @Nullable String description) {
-            this(principal, roles, enabled, description, null, null, null, null, null, null);
+            this(principal, roles, enabled, description, null, null, null, null, null, null, null);
         }
 
         /**
@@ -127,12 +136,13 @@ public sealed interface ServiceAccountInfo extends Writeable, ToXContent {
             @Nullable String description,
             @Nullable String fullName,
             @Nullable String initials,
+            @Nullable String color,
             @Nullable ServiceAccountAuthor createdBy,
             @Nullable Instant createdAt,
             @Nullable ServiceAccountAuthor updatedBy,
             @Nullable Instant updatedAt
         ) {
-            this(principal, roles, enabled, description, fullName, initials, createdBy, createdAt, updatedBy, updatedAt, null, null);
+            this(principal, roles, enabled, description, fullName, initials, color, createdBy, createdAt, updatedBy, updatedAt, null, null);
         }
 
         /**
@@ -147,6 +157,7 @@ public sealed interface ServiceAccountInfo extends Writeable, ToXContent {
                 description,
                 fullName,
                 initials,
+                color,
                 createdBy,
                 createdAt,
                 updatedBy,
@@ -191,6 +202,7 @@ public sealed interface ServiceAccountInfo extends Writeable, ToXContent {
         final boolean hasFullName = in.getTransportVersion().supports(USER_MANAGED_SERVICE_ACCOUNT_FULL_NAME);
         final String fullName = hasFullName ? in.readOptionalString() : null;
         final String initials = hasFullName ? in.readOptionalString() : null;
+        final String color = in.getTransportVersion().supports(USER_MANAGED_SERVICE_ACCOUNT_COLOR) ? in.readOptionalString() : null;
         return new UserManaged(
             principal,
             roles,
@@ -198,6 +210,7 @@ public sealed interface ServiceAccountInfo extends Writeable, ToXContent {
             description,
             fullName,
             initials,
+            color,
             createdBy,
             createdAt,
             updatedBy,
@@ -244,6 +257,9 @@ public sealed interface ServiceAccountInfo extends Writeable, ToXContent {
                     out.writeOptionalString(userManaged.fullName());
                     out.writeOptionalString(userManaged.initials());
                 }
+                if (out.getTransportVersion().supports(USER_MANAGED_SERVICE_ACCOUNT_COLOR)) {
+                    out.writeOptionalString(userManaged.color());
+                }
             }
         }
     }
@@ -281,6 +297,9 @@ public sealed interface ServiceAccountInfo extends Writeable, ToXContent {
                 }
                 if (userManaged.initials() != null) {
                     builder.field("initials", userManaged.initials());
+                }
+                if (userManaged.color() != null) {
+                    builder.field("color", userManaged.color());
                 }
                 if (userManaged.createdBy() != null) {
                     builder.field("created_by", userManaged.createdBy());

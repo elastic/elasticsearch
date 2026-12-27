@@ -13,9 +13,11 @@ import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.search.SearchModule;
 import org.elasticsearch.test.AbstractWireSerializingTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.ConfigurationTestUtils;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.SerializationTestUtils;
@@ -48,6 +50,8 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.unboundLogicalOptimizer
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils.indexResolutions;
 import static org.elasticsearch.xpack.esql.plan.QuerySettings.UNMAPPED_FIELDS;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.nullValue;
 
 public class ClusterRequestTests extends AbstractWireSerializingTestCase<ClusterComputeRequest> {
 
@@ -172,6 +176,27 @@ public class ClusterRequestTests extends AbstractWireSerializingTestCase<Cluster
             }
             default -> throw new AssertionError("invalid value");
         };
+    }
+
+    /**
+     * A remote cluster reads the readers of the query's snapshot that the request names, or the executions of the query
+     * read different versions of its shards. A cluster older than the snapshot can't read them, so the request must not
+     * reach it as if it read the latest version of each shard.
+     */
+    public void testSnapshotNeverReachesAnOlderCluster() throws IOException {
+        TransportVersion older = TransportVersionUtils.getPreviousVersion(DataNodeRequest.ESQL_QUERY_SNAPSHOT);
+        ClusterComputeRequest withoutSnapshot = withSnapshot(createTestInstance(), null);
+        assertThat(copyInstance(withoutSnapshot, older).snapshot(), nullValue());
+
+        ClusterComputeRequest withSnapshot = withSnapshot(withoutSnapshot, SnapshotReadersTests.randomReaders());
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> copyInstance(withSnapshot, older));
+        assertThat(e.getMessage(), containsString("to read a snapshot"));
+    }
+
+    private static ClusterComputeRequest withSnapshot(ClusterComputeRequest in, @Nullable SnapshotReaders snapshot) {
+        var request = new ClusterComputeRequest(in.clusterAlias(), in.sessionId(), in.configuration(), in.remoteClusterPlan(), snapshot);
+        request.setParentTask(in.getParentTask());
+        return request;
     }
 
     private static String randomQuery() {

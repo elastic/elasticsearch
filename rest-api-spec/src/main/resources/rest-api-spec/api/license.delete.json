@@ -1,7 +1,7 @@
 {
   "license.delete": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-license-delete",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-license-delete",
       "description": "Delete the license"
     },
     "stability": "stable",

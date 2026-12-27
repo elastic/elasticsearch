@@ -1,7 +1,7 @@
 {
   "indices.recovery": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-recovery",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-recovery",
       "description": "Get index recovery information"
     },
     "stability": "stable",

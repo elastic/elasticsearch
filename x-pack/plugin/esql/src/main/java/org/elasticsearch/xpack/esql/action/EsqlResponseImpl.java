@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
 import org.elasticsearch.xpack.core.esql.action.EsqlClusterInfo;
 import org.elasticsearch.xpack.core.esql.action.EsqlResponse;
@@ -51,7 +52,10 @@ public class EsqlResponseImpl implements EsqlResponse {
 
     @Override
     public List<EsqlClusterInfo> clusters() {
-        EsqlExecutionInfo info = queryResponse.getExecutionInfo();
+        return clusters(queryResponse.getExecutionInfo());
+    }
+
+    static List<EsqlClusterInfo> clusters(@Nullable EsqlExecutionInfo info) {
         if (info == null || info.hasMetadataToReport() == false) {
             return List.of();
         }

@@ -27,6 +27,7 @@ import org.elasticsearch.search.sort.FieldSortBuilder;
 import org.elasticsearch.search.sort.GeoDistanceSortBuilder;
 import org.elasticsearch.search.sort.ScoreSortBuilder;
 import org.elasticsearch.search.sort.ScriptSortBuilder;
+import org.elasticsearch.search.sort.SortBuilder;
 import org.elasticsearch.search.vectors.KnnSearchBuilder;
 import org.elasticsearch.search.vectors.KnnVectorQueryBuilder;
 import org.elasticsearch.test.ESTestCase;
@@ -88,6 +89,24 @@ public class SearchRequestAttributesExtractorTests extends ESTestCase {
                 new ScriptSortBuilder(new Script("id"), randomFrom(ScriptSortBuilder.ScriptSortType.values()))
             )
         );
+    }
+
+    public void testPrimarySortIsDeclared() {
+        for (SortBuilder<?> sort : List.of(
+            new FieldSortBuilder("@timestamp"),
+            new FieldSortBuilder("event.ingested"),
+            new FieldSortBuilder("_doc"),
+            new FieldSortBuilder(randomAlphaOfLengthBetween(3, 10)),
+            new ScoreSortBuilder(),
+            new GeoDistanceSortBuilder(randomAlphaOfLengthBetween(3, 10), 1d, 1d),
+            new ScriptSortBuilder(new Script("id"), randomFrom(ScriptSortBuilder.ScriptSortType.values()))
+        )) {
+            Map<String, Object> attributes = Map.of(
+                SearchRequestAttributesExtractor.SORT_ATTRIBUTE,
+                SearchRequestAttributesExtractor.extractPrimarySort(sort)
+            );
+            assertSame(attributes, SearchRequestAttributesExtractor.SEARCH_ATTRIBUTES.check(attributes));
+        }
     }
 
     public void testQueryTypeIntrospection() {

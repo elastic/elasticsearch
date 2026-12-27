@@ -1,7 +1,7 @@
 {
   "security.clear_cached_roles": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-clear-cached-roles",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-clear-cached-roles",
       "description": "Clear the roles cache"
     },
     "stability": "stable",

@@ -1,7 +1,7 @@
 {
   "enrich.get_policy": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-enrich-get-policy",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-enrich-get-policy",
       "description": "Get an enrich policy"
     },
     "stability": "stable",

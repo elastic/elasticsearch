@@ -115,8 +115,11 @@ import org.elasticsearch.index.get.GetStats;
 import org.elasticsearch.index.get.ShardGetService;
 import org.elasticsearch.index.mapper.BatchMappingContext;
 import org.elasticsearch.index.mapper.BatchMappingShardContext;
+import org.elasticsearch.index.mapper.BytesSource;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.DocumentMapper;
+import org.elasticsearch.index.mapper.DocumentParsingException;
+import org.elasticsearch.index.mapper.DocumentSource;
 import org.elasticsearch.index.mapper.DynamicMappingUpdate;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MapperMetrics;
@@ -172,6 +175,8 @@ import org.elasticsearch.search.suggest.completion.CompletionStats;
 import org.elasticsearch.snapshots.Snapshot;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.Transports;
+import org.elasticsearch.xcontent.XContentLocation;
+import org.elasticsearch.xcontent.XContentType;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -1118,6 +1123,28 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
         return index(engine, operation);
     }
 
+    /**
+     * Rejects a source whose first bytes do not show any content type, such as YAML without a leading {@code ---}. The content
+     * type is not stored, so reading the document back detects it from these bytes and would fail. Only the primary checks, so
+     * that a replica never fails an operation that its primary accepted.
+     */
+    public static void ensureSourceContentTypeIsDetectable(DocumentSource source) {
+        // a batch row is not stored as is: it is written out with a builder, which always writes a detectable header
+        if (source instanceof BytesSource bytesSource) {
+            // guesses the type on purpose: readers of _source and of the translog guess it with this same method
+            @SuppressWarnings("deprecation")
+            XContentType detected = XContentHelper.xContentType(bytesSource.originalBytes());
+            if (detected == null) {
+                throw new DocumentParsingException(
+                    XContentLocation.UNKNOWN,
+                    "Failed to parse document: its content type ["
+                        + bytesSource.xContentType().canonical().mediaTypeWithoutParameters()
+                        + "] cannot be detected from its first bytes, so it could not be read back"
+                );
+            }
+        }
+    }
+
     private static final VarHandle FIELD_INFOS;
 
     static {
@@ -1164,6 +1191,10 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
             documentMapper = DocumentMapper.createEmpty(mapperService);
         }
         ParsedDocument doc = documentMapper.parse(source);
+        if (origin == Engine.Operation.Origin.PRIMARY) {
+            // after parsing, so that a document that does not parse at all gets the parse error
+            ensureSourceContentTypeIsDetectable(source.source());
+        }
         if (noMappings) {
             // If we are indexing but there is no mapping we create one. This is to ensure that whenever at least a document is indexed
             // some mappings do exist. It covers for the case of indexing an empty doc (`{}`).

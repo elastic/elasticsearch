@@ -27,6 +27,8 @@ import org.elasticsearch.index.mapper.ShardBatchMapper;
 import org.elasticsearch.index.mapper.ShardBatchMapper.BatchMapperResolution;
 import org.elasticsearch.plugins.internal.DocumentParsingProvider;
 import org.elasticsearch.sourcebatch.MappedColumns;
+import org.elasticsearch.sourcebatch.Slicer;
+import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.transport.BytesRefRecycler;
 
 import java.io.IOException;
@@ -117,9 +119,10 @@ public final class ColumnIndexer {
                 throw new IllegalStateException("resolveMappers refused request at offset [" + request.offset() + "]");
             }
             int size = request.size();
+            Slicer<SourceBatch> chunks = request.batch().slicer();
             for (int chunkStart = 0; chunkStart < size; chunkStart += ShardBatchIndexer.BATCH_CHUNK_SIZE) {
-                int chunkEnd = Math.min(chunkStart + ShardBatchIndexer.BATCH_CHUNK_SIZE, size);
-                docs += indexChunk(writer, stamper, request, chunkStart, chunkEnd, resolution);
+                int chunkSize = Math.min(ShardBatchIndexer.BATCH_CHUNK_SIZE, size - chunkStart);
+                docs += indexChunk(writer, stamper, request, chunks.slice(chunkSize), chunkStart, resolution);
             }
         }
         return docs;
@@ -129,17 +132,17 @@ public final class ColumnIndexer {
         IndexWriter writer,
         SeqNoStamper stamper,
         RequestBatch request,
+        SourceBatch chunk,
         int chunkStart,
-        int chunkEnd,
         BatchMapperResolution resolution
     ) throws IOException {
+        int n = chunk.docCount();
         try (
             EngineBatch engineBatch = ShardBatchMapper.mapColumnBatch(
                 request.items(),
-                request.batch(),
+                chunk,
                 ctx,
                 chunkStart,
-                chunkEnd,
                 resolution,
                 Engine.Operation.Origin.PRIMARY,
                 recycler,
@@ -148,11 +151,16 @@ public final class ColumnIndexer {
         ) {
             if (engineBatch == null) {
                 throw new IllegalStateException(
-                    "mapColumnBatch fell back on request at offset [" + request.offset() + "] chunk [" + chunkStart + ", " + chunkEnd + ")"
+                    "mapColumnBatch fell back on request at offset ["
+                        + request.offset()
+                        + "] chunk ["
+                        + chunkStart
+                        + ", "
+                        + (chunkStart + n)
+                        + ")"
                 );
             }
-            int n = chunkEnd - chunkStart;
-            MappedColumns slice = engineBatch.columns().slice(0, n);
+            MappedColumns slice = engineBatch.columns().slicer().slice(n);
             slice.fillPrimaryTerm(stamper.primaryTerm());
             for (int i = 0; i < n; i++) {
                 slice.setSeqNo(i, stamper.nextSeqNo());
@@ -181,13 +189,13 @@ public final class ColumnIndexer {
         BatchMapperResolution resolution,
         Recycler<BytesRef> recycler
     ) {
+        int chunkSize = Math.min(ShardBatchIndexer.BATCH_CHUNK_SIZE, request.size());
         try (
             EngineBatch engineBatch = ShardBatchMapper.mapColumnBatch(
                 request.items(),
-                request.batch(),
+                request.batch().slicer().slice(chunkSize),
                 ctx,
                 0,
-                Math.min(ShardBatchIndexer.BATCH_CHUNK_SIZE, request.size()),
                 resolution,
                 Engine.Operation.Origin.PRIMARY,
                 recycler,

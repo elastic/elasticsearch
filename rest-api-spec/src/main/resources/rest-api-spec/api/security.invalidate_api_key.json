@@ -1,7 +1,7 @@
 {
   "security.invalidate_api_key": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-invalidate-api-key",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-invalidate-api-key",
       "description": "Invalidate API keys"
     },
     "stability": "stable",

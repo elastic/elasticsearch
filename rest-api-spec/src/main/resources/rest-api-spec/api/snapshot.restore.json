@@ -1,7 +1,7 @@
 {
   "snapshot.restore": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-restore",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-snapshot-restore",
       "description": "Restore a snapshot"
     },
     "stability": "stable",

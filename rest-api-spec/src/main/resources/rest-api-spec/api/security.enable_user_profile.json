@@ -1,7 +1,7 @@
 {
   "security.enable_user_profile": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-enable-user-profile",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-enable-user-profile",
       "description": "Enable a user profile"
     },
     "stability": "stable",

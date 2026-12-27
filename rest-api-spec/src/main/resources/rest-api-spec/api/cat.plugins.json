@@ -1,7 +1,7 @@
 {
   "cat.plugins": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cat-plugins",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-cat-plugins",
       "description": "Get plugin information"
     },
     "stability": "stable",

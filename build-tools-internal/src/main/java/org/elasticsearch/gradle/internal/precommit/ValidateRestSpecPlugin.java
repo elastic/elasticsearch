@@ -14,8 +14,6 @@ import org.gradle.api.Plugin;
 import org.gradle.api.Project;
 import org.gradle.api.provider.Provider;
 
-import java.io.File;
-
 public class ValidateRestSpecPlugin implements Plugin<Project> {
     private static final String DOUBLE_STAR = "**"; // checkstyle thinks these are javadocs :(
 
@@ -32,7 +30,7 @@ public class ValidateRestSpecPlugin implements Plugin<Project> {
                 task.setJsonSchema(
                     project.getLayout().getSettingsDirectory().file("rest-api-spec/src/main/resources/schema.json").getAsFile()
                 );
-                task.setReport(new File(project.getBuildDir(), "reports/validateJson.txt"));
+                task.setReport(project.getLayout().getBuildDirectory().file("reports/validateJson.txt").get().getAsFile());
             });
 
         Provider<ValidateJsonNoKeywordsTask> validateNoKeywordsTask = project.getTasks()
@@ -42,7 +40,7 @@ public class ValidateRestSpecPlugin implements Plugin<Project> {
                     filter.exclude(DOUBLE_STAR + "/_common.json");
                 }));
                 task.setJsonKeywords(project.getLayout().getSettingsDirectory().file("rest-api-spec/keywords.json").getAsFile());
-                task.setReport(new File(project.getBuildDir(), "reports/validateKeywords.txt"));
+                task.setReport(project.getLayout().getBuildDirectory().file("reports/validateKeywords.txt").get().getAsFile());
                 // There's no point running this task if the schema validation fails
                 task.mustRunAfter(validateRestSpecTask);
             });

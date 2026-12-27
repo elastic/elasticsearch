@@ -1,7 +1,7 @@
 {
   "put_script": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-put-script",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-put-script",
       "description": "Create or update a script or search template"
     },
     "stability": "stable",

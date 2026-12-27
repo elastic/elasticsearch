@@ -640,6 +640,7 @@ public class Constants {
         "indices:data/read/esql/stream",
         new FeatureFlag("esql_stream_results_stored").isEnabled() ? "indices:data/read/esql/stream/delete" : null,
         new FeatureFlag("esql_stream_results_stored").isEnabled() ? "indices:data/read/esql/stream/get" : null,
+        "indices:data/read/esql/stream/internal_query",
         new FeatureFlag("esql_stream_results_stored").isEnabled() ? "indices:data/read/esql/stream/pages" : null,
         "indices:data/read/esql/tsid_prefix_histograms",
         "indices:data/read/explain",

@@ -1,0 +1,16 @@
+---
+version: ${xpack.oteldata.template.version}
+_meta:
+  description: Explicit mappings for the fields OpenTelemetry client sessions are sorted by
+  managed: true
+template:
+  mappings:
+    properties:
+      # Dotted keys are deliberate: they merge into the passthrough objects defined by the shared OTel mappings
+      # instead of replacing them, so these two fields stay scoped to the client datasets.
+      resource.attributes.service.name:
+        type: keyword
+        ignore_above: 1024
+      attributes.session.id:
+        type: keyword
+        ignore_above: 1024

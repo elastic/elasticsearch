@@ -541,7 +541,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         projection.addAll(added);
         LogicalPlan buildPlan = new Project(cmd.source(), buildInput.plan(), projection);
 
-        return new HashJoin(cmd.source(), probeInput.plan(), buildPlan, probeInput.fields(), buildInput.fields(), added, joinKind());
+        return new HashJoin(source(), probeInput.plan(), buildPlan, probeInput.fields(), buildInput.fields(), added, joinKind());
     }
 
     /** The columns the join adds from the build side: its value and the labels a group_x modifier copies over. */

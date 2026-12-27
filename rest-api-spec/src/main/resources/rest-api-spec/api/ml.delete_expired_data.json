@@ -1,7 +1,7 @@
 {
   "ml.delete_expired_data": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ml-delete-expired-data",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-ml-delete-expired-data",
       "description": "Delete expired ML data"
     },
     "stability": "stable",

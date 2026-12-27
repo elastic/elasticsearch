@@ -10,12 +10,17 @@ package org.elasticsearch.xpack.esql.datasource.orc;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.FeatureFlag;
+import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.operator.ProfileSchema;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourcePlugin;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReaderFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReaderStatus;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatSpec;
+import org.elasticsearch.xpack.esql.datasources.spi.NodeByteBudget;
 
 import java.util.List;
 import java.util.Map;
@@ -62,7 +67,22 @@ public class OrcDataSourcePlugin extends Plugin implements DataSourcePlugin {
         if (enabled() == false) {
             return Map.of();
         }
-        return Map.of("orc", (s, blockFactory) -> new OrcFormatReader(s, blockFactory));
+        return Map.of("orc", new FormatReaderFactory() {
+            @Override
+            public FormatReader create(Settings s, BlockFactory blockFactory) {
+                return new OrcFormatReader(s, blockFactory);
+            }
+
+            @Override
+            public FormatReader create(
+                Settings s,
+                BlockFactory blockFactory,
+                @Nullable NodeByteBudget nodeByteBudget,
+                @Nullable ExternalByteCache externalByteCache
+            ) {
+                return new OrcFormatReader(s, blockFactory, externalByteCache);
+            }
+        });
     }
 
     @Override

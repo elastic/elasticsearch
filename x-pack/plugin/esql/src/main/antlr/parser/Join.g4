@@ -8,8 +8,8 @@ parser grammar Join;
 
 // `LEFT JOIN` is short for `LEFT OUTER JOIN`, and a bare `JOIN` for `INNER JOIN`.
 joinCommand
-    : type=(JOIN_LOOKUP | DEV_JOIN_RIGHT) JOIN lookupJoinTarget joinCondition
-    | type=DEV_JOIN_LEFT DEV_JOIN_OUTER? JOIN subqueryJoinTarget joinCondition
+    : type=JOIN_LOOKUP JOIN lookupJoinTarget joinCondition
+    | type=(DEV_JOIN_LEFT | DEV_JOIN_RIGHT) DEV_JOIN_OUTER? JOIN subqueryJoinTarget joinCondition
     | type=DEV_JOIN_INNER JOIN subqueryJoinTarget joinCondition
     | type=DEV_JOIN_BARE subqueryJoinTarget joinCondition
     ;

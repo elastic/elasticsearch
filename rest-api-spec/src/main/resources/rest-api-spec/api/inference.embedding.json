@@ -1,7 +1,7 @@
 {
   "inference.embedding": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-inference-embedding",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-inference-embedding",
       "description": "Perform embedding inference on the service"
     },
     "stability": "experimental",

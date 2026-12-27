@@ -76,7 +76,7 @@ public abstract class ElasticsearchTestBasePlugin implements Plugin<Project> {
         maybeConfigure(project.getTasks(), "test", Test.class, task -> task.include("**/*Tests.class"));
 
         // none of this stuff is applicable to the `:buildSrc` project tests
-        File heapdumpDir = new File(project.getBuildDir(), "heapdump");
+        File heapdumpDir = project.getLayout().getBuildDirectory().dir("heapdump").get().getAsFile();
         final boolean isCi = buildParams.get().getCi();
 
         project.getTasks().withType(Test.class).configureEach(test -> {
@@ -120,7 +120,9 @@ public abstract class ElasticsearchTestBasePlugin implements Plugin<Project> {
             test.getJvmArgumentProviders().add(nonInputProperties);
             test.getExtensions().add("nonInputProperties", nonInputProperties);
 
-            test.setWorkingDir(project.file(project.getBuildDir() + "/testrun/" + test.getName().replace("#", "_")));
+            test.setWorkingDir(
+                project.getLayout().getBuildDirectory().dir("testrun/" + test.getName().replace("#", "_")).get().getAsFile()
+            );
             test.setMaxParallelForks(Integer.parseInt(System.getProperty("tests.jvms", buildParams.get().getDefaultParallel().toString())));
 
             test.exclude("**/*$*.class");

@@ -306,12 +306,13 @@ public class ApproximationPlan {
             boolean encounteredStats = plan.children().stream().anyMatch(plansThatEncounteredStats::contains);
             if (encounteredStats == false) {
                 if (plan instanceof TimeSeriesAggregate timeSeriesAggregate) {
-                    // Replace TimeSeriesAggregate by SampledTimeSeriesAggregate, which samples
-                    // full time series with a probability.
-                    // The seed is picked here, so that all nodes sample the same time series.
-                    long seed = Randomness.get().nextLong();
+                    // Replace TimeSeriesAggregate by SampledTimeSeriesAggregate. It doesn't sample anything
+                    // yet (a probability of 1.0, and an unused seed): the aggregate after it samples whole
+                    // time series.
                     assert sampledTimeSeriesAggregate.get() == null;
-                    sampledTimeSeriesAggregate.set(SampledTimeSeriesAggregate.of(timeSeriesAggregate, newSampleProbability(), seed));
+                    sampledTimeSeriesAggregate.set(
+                        SampledTimeSeriesAggregate.of(timeSeriesAggregate, Literal.fromDouble(Source.EMPTY, 1.0), 0L)
+                    );
                     return sampledTimeSeriesAggregate.get();
                 } else if (plan instanceof Aggregate aggregate) {
                     // The first STATS function should be replaced by a STATS with buckets
@@ -384,9 +385,9 @@ public class ApproximationPlan {
         // Without a time-series aggregate before it, the input rows are sampled with a new probability.
         // With one, that aggregate samples whole time series, so its output rows, which are the input
         // rows of the aggregate, are sampled with the same probability.
-        Expression sampleProbability = sampledTimeSeriesAggregate == null
-            ? newSampleProbability()
-            : sampledTimeSeriesAggregate.sampleProbability();
+        Expression sampleProbability = newSampleProbability();
+        // The seed is unused for non-time-series sampling
+        long seed = sampledTimeSeriesAggregate == null ? 0L : Randomness.get().nextLong();
 
         Expression bucketIds = bucketId(sampledTimeSeriesAggregate);
         for (int trialId = 1; trialId < TRIAL_COUNT; trialId++) {
@@ -554,7 +555,15 @@ public class ApproximationPlan {
             plan = new Eval(Source.EMPTY, plan, preEvals);
         }
 
-        plan = new SampledAggregate(aggregate.source(), plan, aggregate.groupings(), aggregates, originalAggregates, sampleProbability);
+        plan = new SampledAggregate(
+            aggregate.source(),
+            plan,
+            aggregate.groupings(),
+            aggregates,
+            originalAggregates,
+            sampleProbability,
+            seed
+        );
 
         if (sampleSize != null) {
             // The sampleSize is sampled-corrected, so we have to multiply by the sample

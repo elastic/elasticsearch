@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.apache.logging.log4j.Level;
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
@@ -17,6 +18,7 @@ import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.compute.operator.FailureCollector;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.transport.RemoteTransportException;
@@ -24,6 +26,8 @@ import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
+import org.elasticsearch.xpack.esql.execution.PlanExecutor;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -167,6 +171,27 @@ public class EsqlFailureBoundsTests extends ESTestCase {
         assertThat(bounded.getCause().getMessage(), equalTo("[runtime_exception] b"));
         assertNull(bounded.getCause().getCause());
         assertThat(bounded.getSuppressed(), arrayWithSize(0));
+    }
+
+    /**
+     * A rebuilt cancellation is still a cancellation, and a rebuilt failure keeps its metadata, so the outcome of the query is
+     * still known.
+     */
+    public void testARebuiltFailureKeepsCancellationAndMetadata() {
+        TaskCancelledException a = new TaskCancelledException("cancelled");
+        ElasticsearchStatusException b = QueryCpuCap.exceeded(1, 2);
+        a.addSuppressed(b);
+        b.addSuppressed(a);
+
+        Exception bounded = EsqlFailureBounds.bound(a, QUERY);
+
+        assertReferencesNone(bounded, a, b);
+        assertThat(bounded, instanceOf(TaskCancelledException.class));
+        assertThat(bounded.getSuppressed(), arrayWithSize(1));
+        ElasticsearchException cap = (ElasticsearchException) bounded.getSuppressed()[0];
+        assertThat(cap.getMetadata(QueryCpuCap.METADATA_KEY), equalTo(List.of("true")));
+        assertTrue(QueryCpuCap.isExceeded(bounded));
+        assertThat(PlanExecutor.outcomeOf(bounded), equalTo(QueryMetricsListener.Outcome.CANCELLED));
     }
 
     /**

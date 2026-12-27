@@ -15,8 +15,14 @@ public final class MembershipFilterRegion {
 
     /** The bytes of the Bloom filters of the column, or zero for a column that has none. */
     public static long bytes(StringColumnMetadata metadata) {
-        if (metadata instanceof StringColumnMetadata.Plain plain && plain.skipper() != null && plain.skipper().kind() == BloomSkip.ID) {
-            return plain.skipper().regionLength();
+        if (metadata instanceof StringColumnMetadata.Plain plain) {
+            long bytes = 0L;
+            for (StringColumnMetadata.Plain.Skipper skipper : plain.skippers()) {
+                if (skipper.kind() == BloomSkip.ID) {
+                    bytes += skipper.regionLength();
+                }
+            }
+            return bytes;
         }
         if (metadata instanceof StringColumnMetadata.Dictionary dictionary && dictionary.escapeFilters() != null) {
             return dictionary.escapeFilters().regionLength();

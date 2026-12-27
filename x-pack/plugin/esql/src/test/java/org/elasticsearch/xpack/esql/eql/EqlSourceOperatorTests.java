@@ -15,6 +15,7 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
+import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
@@ -75,11 +76,15 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 import java.util.regex.MatchResult;
 import java.util.regex.Pattern;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import static org.elasticsearch.test.MapMatcher.assertMap;
+import static org.elasticsearch.test.MapMatcher.matchesMap;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.fieldAttribute;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DATE_NANOS;
 import static org.elasticsearch.xpack.esql.core.type.DataType.INTEGER;
@@ -89,6 +94,8 @@ import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
@@ -114,7 +121,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
     private static final List<Attribute> SEQUENCE_SYNTHETICS = List.of(
         new ReferenceAttribute(Source.EMPTY, "_sequence", LONG),
         new ReferenceAttribute(Source.EMPTY, "_sequence_stage", INTEGER),
-        new ReferenceAttribute(Source.EMPTY, "join_keys", KEYWORD)
+        new ReferenceAttribute(Source.EMPTY, "_join_keys", KEYWORD)
     );
 
     private ThreadPool threadPool;
@@ -153,14 +160,21 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
 
     @Override
     protected Matcher<String> expectedToStringOfSimple() {
-        // EqlSourceOperator does not override toString, so it is the default identity string.
-        return containsString("EqlSourceOperator@");
+        return expectedDescriptionOfSimple();
     }
 
     @Override
     protected void assertStatus(Map<String, Object> map, List<Page> input, List<Page> output) {
-        // EqlSourceOperator reports no Operator.Status.
-        assertThat(map, nullValue());
+        assertMap(
+            map,
+            matchesMap().entry("mode", "event")
+                .entry("indices", List.of("logs"))
+                .entry("size", 1000)
+                .entry("field_caps_reused", false)
+                .entry("process_nanos", 0)
+                .entry("pages_emitted", 0)
+                .entry("rows_emitted", 0)
+        );
     }
 
     /**
@@ -214,6 +228,203 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
         }
     }
 
+    public void testDescriptionKeepsThePatternOnceTheSearchRewritesItsIndices() {
+        CapturingEqlClient client = new CapturingEqlClient(threadPool);
+        DriverContext driverContext = driverContext();
+        EqlSearchRequest request = eqlRequest(1000);
+        EqlSearchResponse response = eventResponse(List.of(fieldEvent("a")));
+        EqlSourceOperator.Factory factory = new EqlSourceOperator.Factory(
+            client,
+            request,
+            Set.of(LOCAL),
+            EqlRelation.Mode.EVENT,
+            keywordSchema(),
+            MAX_PAGE_ROWS,
+            MAX_PAGE_BYTES,
+            Source.EMPTY,
+            false,
+            true,
+            executionInfo(LOCAL)
+        );
+        SourceOperator operator = factory.get(driverContext);
+        try {
+            assertBlocked(operator);
+            request.indices("logs-000001", "logs-000002");
+            assertThat(factory.describe(), equalTo("EqlSourceOperator[mode=EVENT, indices=logs]"));
+            assertThat(operator.toString(), equalTo("EqlSourceOperator[mode=EVENT, indices=logs]"));
+            assertThat(((EqlSourceOperatorStatus) operator.status()).indices(), equalTo(List.of("logs")));
+            operator.close();
+            client.capturedListener.onResponse(response);
+        } finally {
+            operator.close();
+            response.decRef();
+        }
+    }
+
+    public void testStatusReportsTheEqlSearchAndTheRowsEmitted() {
+        CapturingEqlClient client = new CapturingEqlClient(threadPool);
+        DriverContext driverContext = driverContext();
+        List<Event> events = IntStream.range(0, 1000).mapToObj(i -> fieldEvent("p" + i)).toList();
+        Hits hits = new Hits(events, null, new TotalHits(events.size(), TotalHits.Relation.EQUAL_TO));
+        EqlSearchResponse response = new EqlSearchResponse(hits, 7L, false, List.of());
+        SourceOperator operator = operator(client, driverContext, eqlRequest(1000), EqlRelation.Mode.EVENT, keywordSchema());
+        Page page = null;
+        try {
+            assertBlocked(operator);
+            client.capturedListener.onResponse(response);
+            page = operator.getOutput();
+            EqlSourceOperatorStatus status = (EqlSourceOperatorStatus) operator.status();
+            assertThat(status.search(), equalTo(new EqlSourceOperatorStatus.Search(1000, 7, false, 0)));
+            assertThat(status.processNanos(), greaterThan(0L));
+            assertThat(status.pagesEmitted(), equalTo(1));
+            assertThat(status.rowsEmitted(), equalTo(1000L));
+        } finally {
+            if (page != null) {
+                page.releaseBlocks();
+            }
+            operator.close();
+            response.decRef();
+        }
+    }
+
+    public void testStatusCountsEveryPage() {
+        CapturingEqlClient client = new CapturingEqlClient(threadPool);
+        DriverContext driverContext = driverContext();
+        EqlSearchResponse response = eventResponse(List.of(fieldEvent("a"), fieldEvent("b"), fieldEvent("c")));
+        SourceOperator operator = operator(
+            client,
+            driverContext,
+            eqlRequest(1000),
+            EqlRelation.Mode.EVENT,
+            keywordSchema(),
+            2,
+            true,
+            executionInfo(LOCAL)
+        );
+        List<Page> pages = new ArrayList<>();
+        try {
+            assertBlocked(operator);
+            client.capturedListener.onResponse(response);
+
+            pages.add(operator.getOutput());
+            EqlSourceOperatorStatus status = (EqlSourceOperatorStatus) operator.status();
+            assertThat(status.search().matches(), equalTo(3L));
+            assertThat(status.pagesEmitted(), equalTo(1));
+            assertThat(status.rowsEmitted(), equalTo(2L));
+            long firstPageNanos = status.processNanos();
+
+            pages.add(operator.getOutput());
+            status = (EqlSourceOperatorStatus) operator.status();
+            assertThat(status.pagesEmitted(), equalTo(2));
+            assertThat(status.rowsEmitted(), equalTo(3L));
+            assertThat(status.processNanos(), greaterThanOrEqualTo(firstPageNanos));
+
+            assertThat(operator.getOutput(), nullValue());
+            assertThat(((EqlSourceOperatorStatus) operator.status()).pagesEmitted(), equalTo(2));
+        } finally {
+            pages.forEach(Page::releaseBlocks);
+            operator.close();
+            response.decRef();
+        }
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testStatusCountsSequencesAndSamplesAsMatches() {
+        CapturingEqlClient client = new CapturingEqlClient(threadPool);
+        DriverContext driverContext = driverContext();
+        EqlRelation.Mode mode = randomFrom(EqlRelation.Mode.SEQUENCE, EqlRelation.Mode.SAMPLE);
+        List<Attribute> schema = concat(SEQUENCE_SYNTHETICS, fieldAttribute("process.name", KEYWORD));
+        EqlSearchResponse response = sequenceResponse(
+            List.of(new Sequence(List.of("host-a"), List.of(fieldEvent("p0"), fieldEvent("p1"))))
+        );
+        SourceOperator operator = operator(client, driverContext, eqlRequest(1000), mode, schema);
+        Page page = null;
+        try {
+            assertBlocked(operator);
+            client.capturedListener.onResponse(response);
+            page = operator.getOutput();
+            EqlSourceOperatorStatus status = (EqlSourceOperatorStatus) operator.status();
+            assertThat(status.mode(), equalTo(mode == EqlRelation.Mode.SEQUENCE ? "sequence" : "sample"));
+            assertThat(status.search().matches(), equalTo(1L));
+            assertThat(status.rowsEmitted(), equalTo(2L));
+        } finally {
+            if (page != null) {
+                page.releaseBlocks();
+            }
+            operator.close();
+            response.decRef();
+        }
+    }
+
+    public void testStatusCountsNoMatchesForAResponseWithoutHits() {
+        CapturingEqlClient client = new CapturingEqlClient(threadPool);
+        DriverContext driverContext = driverContext();
+        EqlRelation.Mode mode = randomFrom(EqlRelation.Mode.values());
+        List<Attribute> schema = mode == EqlRelation.Mode.EVENT
+            ? keywordSchema()
+            : concat(SEQUENCE_SYNTHETICS, fieldAttribute("process.name", KEYWORD));
+        EqlSearchResponse response = new EqlSearchResponse(Hits.EMPTY, 1L, false, List.of());
+        SourceOperator operator = operator(client, driverContext, eqlRequest(1000), mode, schema);
+        Page page = null;
+        try {
+            assertBlocked(operator);
+            client.capturedListener.onResponse(response);
+            page = operator.getOutput();
+            EqlSourceOperatorStatus status = (EqlSourceOperatorStatus) operator.status();
+            assertThat(status.search().matches(), equalTo(0L));
+            assertThat(status.rowsEmitted(), equalTo(0L));
+        } finally {
+            if (page != null) {
+                page.releaseBlocks();
+            }
+            operator.close();
+            response.decRef();
+        }
+    }
+
+    public void testStatusReportsATimeoutAndTheShardFailures() {
+        CapturingEqlClient client = new CapturingEqlClient(threadPool);
+        DriverContext driverContext = driverContext();
+        Hits hits = new Hits(List.of(fieldEvent("a")), null, new TotalHits(1, TotalHits.Relation.EQUAL_TO));
+        EqlSearchResponse response = new EqlSearchResponse(
+            hits,
+            3L,
+            true,
+            List.of(new ShardSearchFailure(new IllegalStateException("one")), new ShardSearchFailure(new IllegalStateException("two")))
+        );
+        SourceOperator operator = operator(client, driverContext, eqlRequest(1000), EqlRelation.Mode.EVENT, keywordSchema());
+        Page page = null;
+        try {
+            assertBlocked(operator);
+            client.capturedListener.onResponse(response);
+            page = operator.getOutput();
+            assertThat(((EqlSourceOperatorStatus) operator.status()).search(), equalTo(new EqlSourceOperatorStatus.Search(1, 3, true, 2)));
+        } finally {
+            if (page != null) {
+                page.releaseBlocks();
+            }
+            operator.close();
+            response.decRef();
+        }
+    }
+
+    public void testStatusReportsWhetherTheFieldCapsOfEsqlAreReused() {
+        CapturingEqlClient client = new CapturingEqlClient(threadPool);
+        EqlSearchRequest request = eqlRequest(1000).preResolvedFieldCaps(FieldCapabilitiesResponse.empty());
+        try (SourceOperator operator = operator(client, driverContext(), request, EqlRelation.Mode.EVENT, keywordSchema())) {
+            assertTrue(((EqlSourceOperatorStatus) operator.status()).fieldCapsReused());
+        }
+    }
+
+    public void testStatusReportsFieldCapsTheEngineIgnoresForRuntimeMappingsAsNotReused() {
+        CapturingEqlClient client = new CapturingEqlClient(threadPool);
+        EqlSearchRequest request = eqlRequest(1000).preResolvedFieldCaps(FieldCapabilitiesResponse.empty())
+            .runtimeMappings(Map.of("day", Map.of("type", "keyword")));
+        try (SourceOperator operator = operator(client, driverContext(), request, EqlRelation.Mode.EVENT, keywordSchema())) {
+            assertFalse(((EqlSourceOperatorStatus) operator.status()).fieldCapsReused());
+        }
+    }
+
     /** Happy path, event mode: the prepared response flows through to a Page whose typed columns match the converter. */
     public void testEventModeProducesTypedPage() {
         CapturingEqlClient client = new CapturingEqlClient(threadPool);
@@ -263,7 +474,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
 
     /**
      * Happy path, sequence mode: the response unnests to one row per event with the {@code _sequence}/
-     * {@code _sequence_stage}/{@code join_keys} synthetics, and a missing event yields a null field row while keeping
+     * {@code _sequence_stage}/{@code _join_keys} synthetics, and a missing event yields a null field row while keeping
      * its synthetics.
      */
     public void testSequenceModeProducesSyntheticsAndMissingNulls() {
@@ -360,12 +571,18 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
         try {
             assertBlocked(operator); // issue the request, capture the listener
             operator.close();        // driver drains-and-closes before the response arrives
+            AtomicReference<EqlSourceOperatorStatus> finalStatus = new AtomicReference<>();
+            driverContext.finish();
+            driverContext.waitForAsyncActions(ActionListener.running(() -> finalStatus.set((EqlSourceOperatorStatus) operator.status())));
 
             client.capturedListener.onResponse(response);
             response.decRef();
             assertFalse("the closed operator must not keep the response", response.hasReferences());
 
             assertThat(operator.getOutput(), equalTo(null));
+            assertTrue(operator.finalStatusAfterAsyncActions());
+            assertThat(finalStatus.get().search(), equalTo(new EqlSourceOperatorStatus.Search(3, 1, false, 0)));
+            assertThat(finalStatus.get().rowsEmitted(), equalTo(0L));
         } finally {
             operator.close();
             if (response.hasReferences()) {
@@ -471,8 +688,13 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             response.decRef();
             first = operator.getOutput();
             assertTrue(first.getBlock(0).isNull(0));
+            long firstPageNanos = ((EqlSourceOperatorStatus) operator.status()).processNanos();
             RuntimeException e = expectThrows(RuntimeException.class, operator::getOutput);
             assertThat(e.getMessage(), containsString("EQL command cannot convert"));
+            EqlSourceOperatorStatus status = (EqlSourceOperatorStatus) operator.status();
+            assertThat(status.pagesEmitted(), equalTo(1));
+            assertThat(status.processNanos(), greaterThanOrEqualTo(firstPageNanos));
+            assertThat(status.failure(), equalTo(e.getMessage()));
             assertTrue(response.hasReferences());
             operator.close();
             assertFalse("close() must release the response after a failed page", response.hasReferences());
@@ -645,6 +867,9 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             assertNotBlocked(operator);
             RuntimeException e = expectThrows(RuntimeException.class, operator::getOutput);
             assertThat(e, sameInstance(failure));
+            EqlSourceOperatorStatus status = (EqlSourceOperatorStatus) operator.status();
+            assertThat(status.search(), nullValue());
+            assertThat(status.failure(), equalTo("eql boom"));
         } finally {
             operator.close();
         }
@@ -794,6 +1019,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             assertBlocked(operator);
             client.capturedListener.onFailure(delivered);
             e = expectThrows(VerificationException.class, operator::getOutput);
+            assertThat(((EqlSourceOperatorStatus) operator.status()).failure(), equalTo(e.getMessage()));
         } finally {
             operator.close();
         }
@@ -830,6 +1056,11 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             assertFalse("unconverted rows must keep the operator unfinished", operator.isFinished());
             RuntimeException e = expectThrows(RuntimeException.class, operator::getOutput);
             assertThat(e.getMessage(), containsString("unexpected EQL metadata column"));
+            EqlSourceOperatorStatus status = (EqlSourceOperatorStatus) operator.status();
+            assertThat(status.search().matches(), equalTo(1L));
+            assertThat(status.pagesEmitted(), equalTo(0));
+            assertThat(status.rowsEmitted(), equalTo(0L));
+            assertThat(status.failure(), containsString("unexpected EQL metadata column"));
         } finally {
             operator.close();
             response.decRef();
@@ -1723,6 +1954,8 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
         DriverContext driverContext = driverContext();
         SourceOperator operator = operator(client, driverContext, null, EqlRelation.Mode.EVENT, keywordSchema(), executionInfo(LOCAL));
         try {
+            assertThat(operator.toString(), equalTo("EqlSourceOperator[mode=EVENT, indices=]"));
+            assertThat(operator.status(), equalTo(new EqlSourceOperatorStatus("event", List.of(), 0, false, null, 0, 0, 0, null)));
             assertNotBlocked(operator);
             assertThat(operator.getOutput(), nullValue());
             assertTrue(operator.isFinished());
@@ -1857,6 +2090,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             client.capturedListener.onFailure(new NoSuchRemoteClusterException("remote1"));
             assertThat(operator.getOutput(), nullValue());
             assertTrue(operator.isFinished());
+            assertThat(((EqlSourceOperatorStatus) operator.status()).failure(), nullValue());
         } finally {
             operator.close();
         }
@@ -2011,6 +2245,7 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
             RuntimeException e = expectThrows(RuntimeException.class, operator::getOutput);
             assertThat(e, sameInstance(unavailable));
             assertThat(e.getSuppressed(), arrayContaining((Throwable) removed));
+            assertThat(((EqlSourceOperatorStatus) operator.status()).failure(), equalTo(unavailable.getMessage()));
         } finally {
             operator.close();
         }

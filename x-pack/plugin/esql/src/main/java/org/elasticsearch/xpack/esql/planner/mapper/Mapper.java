@@ -250,8 +250,13 @@ public class Mapper {
             throw new VerificationException("NESTED_ANY must run on the data nodes, so it cannot follow [{}]", unary.child().sourceText());
         }
 
-        // Into: two-phase WRITE (data nodes or coordinator) then MERGE_STATS (coordinator).
+        // Into: two-phase WRITE (data nodes, or coordinator when the rows are already there or come from a remote cluster) then
+        // MERGE_STATS (coordinator).
         if (unary instanceof Into into) {
+            if (mappedChild instanceof FragmentExec && Into.readsRemoteCluster(into.child())) {
+                // The fragment also runs on the remote cluster, where a write would index into that cluster.
+                mappedChild = new ExchangeExec(mappedChild.source(), mappedChild);
+            }
             PhysicalPlan write = mappedChild instanceof FragmentExec
                 ? addExchangeForFragment(into, mappedChild)
                 : MapperUtils.mapIntoWrite(into, mappedChild);

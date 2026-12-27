@@ -6,6 +6,7 @@
  */
 package org.elasticsearch.xpack.esql.plan.logical;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -26,6 +27,8 @@ import java.util.stream.Collectors;
  * <li> sampled with the {@code sampleProbability} for fast execution; or
  * <li> replaced by an exact aggregate if the {@code originalAggregates} can be pushed down to Lucene.
  * </ul>
+ * In a time-series query, its input rows are time series, which are sampled whole with the {@code seed}, so that all
+ * nodes sample the same time series.
  */
 public class SampledAggregate extends Aggregate {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
@@ -34,8 +37,11 @@ public class SampledAggregate extends Aggregate {
         SampledAggregate::new
     );
 
+    private static final TransportVersion ESQL_APPROXIMATION_TIME_SERIES_2 = TransportVersion.fromName("esql_approximation_time_series_2");
+
     private final List<? extends NamedExpression> originalAggregates;
     private final Expression sampleProbability;
+    private final long seed;
 
     public SampledAggregate(
         Source source,
@@ -43,17 +49,20 @@ public class SampledAggregate extends Aggregate {
         List<Expression> groupings,
         List<? extends NamedExpression> aggregates,
         List<? extends NamedExpression> originalAggregates,
-        Expression sampleProbability
+        Expression sampleProbability,
+        long seed
     ) {
         super(source, child, groupings, aggregates);
         this.originalAggregates = originalAggregates;
         this.sampleProbability = sampleProbability;
+        this.seed = seed;
     }
 
     public SampledAggregate(StreamInput in) throws IOException {
         super(in);
         this.originalAggregates = in.readNamedWriteableCollectionAsList(NamedExpression.class);
         this.sampleProbability = in.readNamedWriteable(Expression.class);
+        this.seed = in.getTransportVersion().supports(ESQL_APPROXIMATION_TIME_SERIES_2) ? in.readLong() : 0L;
     }
 
     @Override
@@ -61,6 +70,9 @@ public class SampledAggregate extends Aggregate {
         super.writeTo(out);
         out.writeNamedWriteableCollection(originalAggregates);
         out.writeNamedWriteable(sampleProbability);
+        if (out.getTransportVersion().supports(ESQL_APPROXIMATION_TIME_SERIES_2)) {
+            out.writeLong(seed);
+        }
     }
 
     @Override
@@ -70,19 +82,19 @@ public class SampledAggregate extends Aggregate {
 
     @Override
     protected NodeInfo<SampledAggregate> info() {
-        return NodeInfo.create(this, SampledAggregate::new, child(), groupings, aggregates, originalAggregates, sampleProbability);
+        return NodeInfo.create(this, SampledAggregate::new, child(), groupings, aggregates, originalAggregates, sampleProbability, seed);
     }
 
     @Override
     public SampledAggregate replaceChild(LogicalPlan newChild) {
-        return new SampledAggregate(source(), newChild, groupings, aggregates, originalAggregates, sampleProbability);
+        return new SampledAggregate(source(), newChild, groupings, aggregates, originalAggregates, sampleProbability, seed);
     }
 
     @Override
     public SampledAggregate with(LogicalPlan child, List<Expression> newGroupings, List<? extends NamedExpression> newAggregates) {
         Set<Object> ids = originalAggregates.stream().map(NamedExpression::id).collect(Collectors.toSet());
         List<? extends NamedExpression> newOriginalAggregates = newAggregates.stream().filter(agg -> ids.contains(agg.id())).toList();
-        return new SampledAggregate(source(), child, newGroupings, newAggregates, newOriginalAggregates, sampleProbability);
+        return new SampledAggregate(source(), child, newGroupings, newAggregates, newOriginalAggregates, sampleProbability, seed);
     }
 
     public List<? extends NamedExpression> originalAggregates() {
@@ -93,9 +105,13 @@ public class SampledAggregate extends Aggregate {
         return sampleProbability;
     }
 
+    public long seed() {
+        return seed;
+    }
+
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), originalAggregates, sampleProbability);
+        return Objects.hash(super.hashCode(), originalAggregates, sampleProbability, seed);
     }
 
     @Override
@@ -109,6 +125,7 @@ public class SampledAggregate extends Aggregate {
         SampledAggregate other = (SampledAggregate) obj;
         return super.equals(other)
             && Objects.equals(originalAggregates, other.originalAggregates)
-            && Objects.equals(sampleProbability, other.sampleProbability);
+            && Objects.equals(sampleProbability, other.sampleProbability)
+            && seed == other.seed;
     }
 }

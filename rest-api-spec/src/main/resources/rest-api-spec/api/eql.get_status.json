@@ -1,7 +1,7 @@
 {
   "eql.get_status": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-eql-get-status",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-eql-get-status",
       "description": "Get the async EQL status"
     },
     "stability": "stable",

@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.transform.transforms;
 
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.health.HealthStatus;
+import org.elasticsearch.snapshots.ShardRestoringException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.core.indexing.IndexerState;
 import org.elasticsearch.xpack.core.transform.transforms.TransformHealth;
@@ -123,6 +124,67 @@ public class TransformHealthCheckerTests extends ESTestCase {
         assertThat("Start up failures should always be yellow regardless of count", health.getStatus(), equalTo(HealthStatus.YELLOW));
 
         context.resetStartUpFailureCount();
+        assertThat(TransformHealthChecker.checkTransform(task), equalTo(TransformHealth.GREEN));
+    }
+
+    /**
+     * A transform that is waiting for a restore says so, and is yellow however many runs it has waited for: the wait is not a fault of
+     * the transform. The run that succeeds once the restore is over resets the failure counter, which ends the wait.
+     */
+    public void testWaitingForRestore() {
+        var task = mock(TransformTask.class);
+        var context = createTestContext();
+        var now = getNow();
+
+        withIdStateAndContext(task, randomAlphaOfLength(10), context);
+        assertThat(TransformHealthChecker.checkTransform(task), equalTo(TransformHealth.GREEN));
+
+        var restoring = new ShardRestoringException("source-index", randomUUID());
+        context.incrementAndGetRestoreWaitCount(restoring);
+
+        var health = TransformHealthChecker.checkTransform(task);
+        assertThat(health.getStatus(), equalTo(HealthStatus.YELLOW));
+        assertEquals(1, health.getIssues().size());
+        assertThat(health.getIssues().get(0).getType(), equalTo("transform_waiting_for_restore"));
+        assertThat(health.getIssues().get(0).getIssue(), equalTo("Transform is waiting for a restore from backup to finish"));
+        assertThat(health.getIssues().get(0).getDetails(), equalTo(restoring.getMessage()));
+        assertThat(health.getIssues().get(0).getCount(), equalTo(1));
+        assertThat(health.getIssues().get(0).getFirstOccurrence(), greaterThanOrEqualTo(now));
+
+        IntStream.range(0, 10).forEach(i -> context.incrementAndGetRestoreWaitCount(restoring));
+        health = TransformHealthChecker.checkTransform(task);
+        assertThat("Waiting for a restore should always be yellow regardless of count", health.getStatus(), equalTo(HealthStatus.YELLOW));
+        assertThat(health.getIssues().get(0).getCount(), equalTo(11));
+
+        context.resetReasonAndFailureCounter();
+        assertThat(TransformHealthChecker.checkTransform(task), equalTo(TransformHealth.GREEN));
+    }
+
+    /**
+     * Waiting for a restore does not hide failures that were counted before it started: both issues are reported, and the status stays
+     * as bad as those failures made it.
+     */
+    public void testWaitingForRestoreKeepsEarlierFailures() {
+        var task = mock(TransformTask.class);
+        var context = createTestContext();
+        withIdStateAndContext(task, randomAlphaOfLength(10), context);
+
+        for (int i = 0; i <= TransformHealthChecker.RED_STATUS_FAILURE_COUNT_BOUNDARY; ++i) {
+            context.incrementAndGetFailureCount(new ElasticsearchException("internal error"));
+        }
+        assertThat(TransformHealthChecker.checkTransform(task).getStatus(), equalTo(HealthStatus.RED));
+
+        context.incrementAndGetRestoreWaitCount(new ShardRestoringException("source-index", randomUUID()));
+
+        var health = TransformHealthChecker.checkTransform(task);
+        assertThat(health.getStatus(), equalTo(HealthStatus.RED));
+        assertEquals(2, health.getIssues().size());
+        assertThat(health.getIssues().get(0).getType(), equalTo("transform_indexer_failed"));
+        assertThat(health.getIssues().get(0).getCount(), equalTo(TransformHealthChecker.RED_STATUS_FAILURE_COUNT_BOUNDARY + 1));
+        assertThat(health.getIssues().get(1).getType(), equalTo("transform_waiting_for_restore"));
+        assertThat(health.getIssues().get(1).getCount(), equalTo(1));
+
+        context.resetReasonAndFailureCounter();
         assertThat(TransformHealthChecker.checkTransform(task), equalTo(TransformHealth.GREEN));
     }
 

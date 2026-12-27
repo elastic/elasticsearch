@@ -1,7 +1,7 @@
 {
   "snapshot.get": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-get",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-snapshot-get",
       "description": "Get snapshot information"
     },
     "stability": "stable",

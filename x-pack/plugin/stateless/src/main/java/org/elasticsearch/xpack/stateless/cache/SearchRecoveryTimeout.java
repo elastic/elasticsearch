@@ -10,7 +10,7 @@ package org.elasticsearch.xpack.stateless.cache;
 import org.elasticsearch.core.TimeValue;
 
 /// Search shard recovery warming for the internal replicated-files path: [#timeout()] drives the recovery wait in
-/// [SharedBlobCacheWarmingService#searchRecoveryWarmingListener]; [TimeValue#ZERO] means do not await warming.
+/// [SearchRecoveryWarmingWaitService#registerRecoveryWait]; [TimeValue#ZERO] means do not await warming.
 /// Use [#awaitWarming()] to branch.
 ///
 /// [#timeoutContext]: the situation the plan was computed for. It decides whether the plan is [#extendable()] and, together with the
@@ -165,7 +165,7 @@ public record SearchRecoveryTimeout(TimeValue timeout, TimeoutContext timeoutCon
         return timeoutContext.equalShare;
     }
 
-    /// When `true`, recovery should use [SharedBlobCacheWarmingService#searchRecoveryWarmingListener]
+    /// When `true`, recovery should use [SearchRecoveryWarmingWaitService#registerRecoveryWait]
     /// with [#timeout()] (which is then > 0).
     public boolean awaitWarming() {
         return timeout.millis() > 0;

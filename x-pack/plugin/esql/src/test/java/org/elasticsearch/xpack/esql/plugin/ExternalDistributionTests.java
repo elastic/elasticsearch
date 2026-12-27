@@ -657,6 +657,67 @@ public class ExternalDistributionTests extends ESTestCase {
             "mixed version TopN stays eager",
             ComputeService.multiNodePagedReducer(topN, pagedAdaptive, multi, local, null, TransportVersion.minimumCompatible())
         );
+
+        QueryPragmas pagedAdaptiveAffinity = pagedReducers(ComputeService.ADAPTIVE_AFFINITY_DISTRIBUTION);
+        assertTrue(
+            "adaptive_affinity STATS is eligible for multi-node paged reducer",
+            ComputeService.multiNodePagedReducer(
+                stats,
+                pagedAdaptiveAffinity,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
+            )
+        );
+        assertTrue(
+            "adaptive_affinity LIMIT BY is eligible for multi-node paged reducer",
+            ComputeService.multiNodePagedReducer(
+                limitBy,
+                pagedAdaptiveAffinity,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
+            )
+        );
+        assertTrue(
+            "adaptive_affinity TopN is eligible with ranked-pull support",
+            ComputeService.multiNodePagedReducer(
+                topN,
+                pagedAdaptiveAffinity,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER_RANKED_PULL
+            )
+        );
+        assertFalse(
+            "adaptive_affinity TopN requires ranked-pull support",
+            ComputeService.multiNodePagedReducer(
+                topN,
+                pagedAdaptiveAffinity,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
+            )
+        );
+        assertTrue(
+            "adaptive_affinity requestPagedListing delegates to multiNodePagedReducer",
+            ComputeService.requestPagedListing(
+                stats,
+                pagedAdaptiveAffinity,
+                multi,
+                local,
+                null,
+                DynamicSplitSourceRef.ESQL_EXTERNAL_SPLIT_BROKER
+            )
+        );
+        assertFalse(
+            "adaptive_affinity stays eager below ESQL_EXTERNAL_SPLIT_BROKER",
+            ComputeService.multiNodePagedReducer(stats, pagedAdaptiveAffinity, multi, local, null, TransportVersion.minimumCompatible())
+        );
     }
 
     public void testShouldAwaitExternalWorkerSkipsNonEligiblePagedPlans() {

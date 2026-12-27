@@ -1,7 +1,7 @@
 {
   "eql.search": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-eql-search",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-eql-search",
       "description": "Get EQL search results"
     },
     "stability": "stable",

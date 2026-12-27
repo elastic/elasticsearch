@@ -1,7 +1,7 @@
 {
   "inference.put_amazonsagemaker": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-inference-put-amazonsagemaker",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-inference-put-amazonsagemaker",
       "description": "Create an Amazon SageMaker inference endpoint"
     },
     "stability": "stable",

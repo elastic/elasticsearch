@@ -18,7 +18,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 
 /**
  * Compresses a {@link GenericFileList} into a compact representation. Builds a
@@ -61,12 +60,17 @@ final class FileListCompactor {
         }
         String normalizedBase = normalizeBase(basePath);
         PartitionMetadata pm = raw.partitionMetadata();
-        FileList groupedCandidate = pm != null && pm.isEmpty() == false ? tryDirectoryGrouped(normalizedBase, raw) : null;
+        ListingVersions versions = ListingVersions.from(raw.files());
+        if (versions != null && versions.matches(raw.files()) == false) {
+            logger.debug("discarding compact version column for pattern [{}]: mismatch against raw versions", raw.originalPattern());
+            return raw;
+        }
+        FileList groupedCandidate = pm != null && pm.isEmpty() == false ? tryDirectoryGrouped(normalizedBase, raw, versions) : null;
         // A grouped candidate already shared one row per directory. The dictionary list must carry those
         // rows too, so a dictionary win still reports rowCount as the directory count. Overflow (null
         // candidate) keeps the unshared metadata.
         PartitionMetadata dictionaryMetadata = groupedCandidate == null ? pm : groupedCandidate.partitionMetadata();
-        FileList dictCandidate = tryDictionary(normalizedBase, raw, dictionaryMetadata);
+        FileList dictCandidate = tryDictionary(normalizedBase, raw, dictionaryMetadata, versions);
         // Collect the listed keys once so both candidates verify against one array instead of walking the raw
         // entries again per candidate. These are stored strings; the reconstruction cost sits on the candidate
         // side. Skipped when neither encoding was built, since then there is nothing to verify.
@@ -134,8 +138,7 @@ final class FileListCompactor {
             }
             if (expected.equals(actual) == false
                 || candidate.size(i) != raw.size(i)
-                || candidate.lastModifiedMillis(i) != raw.lastModifiedMillis(i)
-                || Objects.equals(candidate.version(i), raw.version(i)) == false) {
+                || candidate.lastModifiedMillis(i) != raw.lastModifiedMillis(i)) {
                 logger.debug(
                     "discarding {} for pattern [{}]: listed file [{}] reconstructs as [{}]",
                     candidate.getClass().getSimpleName(),
@@ -169,7 +172,7 @@ final class FileListCompactor {
      * since none of them is re-derived. Returns {@code null} when the directory count overflows the group
      * index.
      */
-    private static FileList tryDirectoryGrouped(String normalizedBase, GenericFileList raw) {
+    private static FileList tryDirectoryGrouped(String normalizedBase, GenericFileList raw, @Nullable ListingVersions versions) {
         List<StorageEntry> files = raw.files();
         int count = files.size();
 
@@ -178,8 +181,6 @@ final class FileListCompactor {
         short[] fileGroups = new short[count];
         long[] sizes = new long[count];
         long[] mtimes = new long[count];
-        String[] versions = new String[count];
-        boolean anyVersion = false;
         String[] leafNames = new String[count];
         String sharedExt = null;
         boolean extChecked = false;
@@ -188,8 +189,6 @@ final class FileListCompactor {
             StorageEntry entry = files.get(f);
             sizes[f] = entry.length();
             mtimes[f] = entry.lastModified().toEpochMilli();
-            versions[f] = entry.version();
-            anyVersion |= entry.version() != null;
 
             String relative = relativize(normalizedBase, entry.path().toString());
             int lastSlash = relative.lastIndexOf('/');
@@ -253,7 +252,7 @@ final class FileListCompactor {
             uniformMtimes ? null : mtimes,
             uniformMtimes ? gMtimes : null,
             leafNames,
-            anyVersion ? versions : null,
+            versions,
             sharedExt,
             raw.originalPattern(),
             pm,
@@ -267,13 +266,16 @@ final class FileListCompactor {
     // Dictionary-encoded encoding
     // ------------------------------------------------------------------
 
-    private static FileList tryDictionary(String normalizedBase, GenericFileList raw, @Nullable PartitionMetadata partitionMetadata) {
+    private static FileList tryDictionary(
+        String normalizedBase,
+        GenericFileList raw,
+        @Nullable PartitionMetadata partitionMetadata,
+        @Nullable ListingVersions versions
+    ) {
         List<StorageEntry> files = raw.files();
         int count = files.size();
         long[] sizes = new long[count];
         long[] mtimes = new long[count];
-        String[] versions = new String[count];
-        boolean anyVersion = false;
 
         Map<String, Short> tokenMap = new HashMap<>();
         List<String> tokenList = new ArrayList<>();
@@ -285,8 +287,6 @@ final class FileListCompactor {
             StorageEntry entry = files.get(f);
             sizes[f] = entry.length();
             mtimes[f] = entry.lastModified().toEpochMilli();
-            versions[f] = entry.version();
-            anyVersion |= entry.version() != null;
 
             String relative = relativize(normalizedBase, entry.path().toString());
 
@@ -377,7 +377,7 @@ final class FileListCompactor {
             starts,
             sizes,
             mtimes,
-            anyVersion ? versions : null,
+            versions,
             sharedExt,
             raw.originalPattern(),
             partitionMetadata,

@@ -38,7 +38,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -107,7 +106,7 @@ public class LateMaterializeLastValues extends PhysicalOptimizerRules.Parameteri
                             ((Attribute) late.sort()).id(),
                             id -> new PerSort(aggregate.source(), doc, (Attribute) late.sort())
                         );
-                        perSort.rename(state, (FieldAttribute) late.field());
+                        perSort.add(state, (FieldAttribute) late.field());
                     } else {
                         newIntermediates.addAll(state);
                     }
@@ -133,32 +132,22 @@ public class LateMaterializeLastValues extends PhysicalOptimizerRules.Parameteri
             newIntermediates,
             aggregate.estimatedRowSize()
         );
-        // The extraction reads the first document column of its input, so each sort extracts, renames, and drops its
-        // own state and extracted fields before the next sort runs, avoiding duplicate field attributes across sorts.
-        int remaining = bySort.size();
+        Set<String> usedNames = HashSet.newHashSet(newIntermediates.size());
+        for (Attribute attr : newIntermediates) {
+            usedNames.add(attr.name());
+        }
+        List<Alias> renames = new ArrayList<>();
         for (PerSort perSort : bySort.values()) {
+            List<Attribute> fieldsToExtract = perSort.bindExtractions(usedNames, renames);
             plan = new FieldExtractExec(
                 aggregate.source(),
                 plan,
-                List.copyOf(perSort.fields),
+                fieldsToExtract,
+                perSort.doc(),
                 context.configuration().pragmas().fieldExtractPreference()
             );
-            plan = new EvalExec(aggregate.source(), plan, perSort.renames);
-            if (--remaining > 0) {
-                Set<NameId> toDrop = HashSet.newHashSet(perSort.state.size() + perSort.fields.size());
-                for (Attribute a : perSort.state) {
-                    toDrop.add(a.id());
-                }
-                for (FieldAttribute f : perSort.fields) {
-                    toDrop.add(f.id());
-                }
-                plan = new ProjectExec(
-                    aggregate.source(),
-                    plan,
-                    plan.output().stream().filter(a -> toDrop.contains(a.id()) == false).toList()
-                );
-            }
         }
+        plan = new EvalExec(aggregate.source(), plan, renames);
         return new ProjectExec(aggregate.source(), plan, oldIntermediates);
     }
 
@@ -166,27 +155,69 @@ public class LateMaterializeLastValues extends PhysicalOptimizerRules.Parameteri
      * The {@link LastDocId} of one sort, its intermediate state, and the fields read for its documents.
      */
     private static final class PerSort {
+        private final Attribute sort;
         private final Alias lastDocId;
         /** observed, timestamps present, timestamps and the document. */
         private final List<Attribute> state;
-        private final Set<FieldAttribute> fields = new LinkedHashSet<>();
-        private final List<Alias> renames = new ArrayList<>();
+        private final List<LateLast> lasts = new ArrayList<>();
+
+        private record LateLast(List<Attribute> lastState, FieldAttribute field) {}
 
         PerSort(Source source, Attribute doc, Attribute sort) {
+            this.sort = sort;
             this.lastDocId = new Alias(source, "$$last_doc$" + sort.name(), new LastDocId(source, doc, sort));
             this.state = Expressions.asAttributes(AggregateMapper.mapGrouping(List.of(lastDocId)));
         }
 
+        Attribute doc() {
+            return state.get(3);
+        }
+
+        void add(List<Attribute> lastState, FieldAttribute field) {
+            lasts.add(new LateLast(lastState, field));
+        }
+
         /**
-         * Renames this sort's state to the state of a {@code LAST(field, sort)}: observed, timestamps present, timestamps,
-         * then the field in place of the values.
+         * Returns the attributes to extract for this sort and appends aliases mapping this sort's state and extracted
+         * fields back to each {@code LAST(field, sort)}'s intermediate state. Uses a fresh synthetic
+         * {@link FieldAttribute} when {@code field.name()} is already present in the plan output so extractions across
+         * sorts can stack without duplicate output attributes.
          */
-        void rename(List<Attribute> lastState, FieldAttribute field) {
-            fields.add(field);
-            for (int i = 0; i < 3; i++) {
-                renames.add(alias(lastState.get(i), state.get(i)));
+        List<Attribute> bindExtractions(Set<String> usedNames, List<Alias> renames) {
+            Map<NameId, FieldAttribute> extractedByField = new LinkedHashMap<>();
+            for (LateLast lateLast : lasts) {
+                FieldAttribute field = lateLast.field();
+                FieldAttribute extracted = extractedByField.computeIfAbsent(field.id(), id -> {
+                    if (usedNames.add(field.name())) {
+                        return field;
+                    }
+                    String baseName = "$$" + field.name() + "$" + sort.name() + "$" + sort.id();
+                    String name = baseName;
+                    for (int suffix = 1; usedNames.add(name) == false; suffix++) {
+                        name = baseName + "$" + suffix;
+                    }
+                    // Legacy PotentiallyUnmappedKeywordEsField from older coordinators stores the full dotted path
+                    // in field.getName() while also carrying parentName; omit parentName so fieldName() isn't doubled.
+                    String parentName = field.field().getName().equals(field.fieldName().string()) ? null : field.parentName();
+                    FieldAttribute fresh = new FieldAttribute(
+                        field.source(),
+                        parentName,
+                        field.qualifier(),
+                        name,
+                        field.field(),
+                        field.nullable(),
+                        null,
+                        true
+                    );
+                    assert fresh.fieldName().equals(field.fieldName());
+                    return fresh;
+                });
+                for (int i = 0; i < 3; i++) {
+                    renames.add(alias(lateLast.lastState().get(i), state.get(i)));
+                }
+                renames.add(alias(lateLast.lastState().get(3), extracted));
             }
-            renames.add(alias(lastState.get(3), field));
+            return List.copyOf(extractedByField.values());
         }
 
         private static Alias alias(Attribute target, Attribute value) {

@@ -22,7 +22,9 @@ import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Operator;
+import org.elasticsearch.compute.operator.topn.SharedGlobalTopK;
 import org.elasticsearch.compute.operator.topn.SharedMinCompetitive;
 import org.elasticsearch.compute.operator.topn.TopNEncoder;
 import org.elasticsearch.compute.operator.topn.TopNOperator;
@@ -47,7 +49,9 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
@@ -255,6 +259,91 @@ public class TopNBenchmark {
     @OperationsPerInvocation(1024 * BLOCK_LENGTH)
     public void run() {
         run(data, topCount, sortedInput);
+    }
+
+    @State(Scope.Benchmark)
+    public static class SharedGlobalTopKParams {
+        @Param({ "1", "16", "55" })
+        public int threads;
+
+        @Param({ "random", "monotonic" })
+        public String pattern;
+    }
+
+    /** Tracks cross-driver {@link SharedGlobalTopK} contention across random and monotonic DESC streams. */
+    @Benchmark
+    public void runSharedGlobalTopK(SharedGlobalTopKParams params) {
+        runSharedGlobalTopK(params.threads, params.pattern, 64);
+    }
+
+    static void runSharedGlobalTopK(int threads, String pattern, int pagesPerThread) {
+        int limit = 100;
+        List<ElementType> elementTypes = List.of(ElementType.LONG);
+        List<TopNEncoder> encoders = List.of(TopNEncoder.DEFAULT_SORTABLE);
+        List<TopNOperator.SortOrder> sortOrders = List.of(new TopNOperator.SortOrder(0, false, false));
+        SharedMinCompetitive.Supplier minCompetitive = new SharedMinCompetitive.Supplier(
+            blockFactory.breaker(),
+            List.of(new SharedMinCompetitive.KeyConfig(ElementType.LONG, TopNEncoder.DEFAULT_SORTABLE, false, false))
+        );
+        SharedGlobalTopK.Supplier globalTopK = new SharedGlobalTopK.Supplier(blockFactory.breaker(), limit, minCompetitive);
+        TopNOperator.GlobalTopKMergeConfig mergeConfig = new TopNOperator.GlobalTopKMergeConfig(globalTopK, 1, 20_000);
+        TopNOperator.TopNOperatorFactory factory = new TopNOperator.TopNOperatorFactory(
+            limit,
+            elementTypes,
+            encoders,
+            sortOrders,
+            8 * 1024,
+            Long.MAX_VALUE,
+            TopNOperator.InputOrdering.NOT_SORTED,
+            minCompetitive,
+            mergeConfig,
+            null
+        );
+        boolean monotonic = "monotonic".equals(pattern);
+        CountDownLatch start = new CountDownLatch(1);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        List<Thread> workers = new ArrayList<>(threads);
+        try (SharedGlobalTopK ignored = globalTopK.get(); SharedMinCompetitive ignoredMc = minCompetitive.get()) {
+            for (int t = 0; t < threads; t++) {
+                final int threadId = t;
+                Thread worker = new Thread(() -> {
+                    DriverContext ctx = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, blockFactory, null);
+                    try (TopNOperator op = factory.get(ctx)) {
+                        start.await();
+                        Random rng = new Random(threadId * 31L + 7L);
+                        for (int p = 0; p < pagesPerThread; p++) {
+                            var builder = blockFactory.newLongBlockBuilder(BLOCK_LENGTH);
+                            long base = ((long) p * threads + threadId) * BLOCK_LENGTH;
+                            for (int i = 0; i < BLOCK_LENGTH; i++) {
+                                builder.appendLong(monotonic ? base + i : rng.nextLong(0, Long.MAX_VALUE));
+                            }
+                            op.addInput(new Page(builder.build()));
+                        }
+                        op.finish();
+                        Page out;
+                        while ((out = op.getOutput()) != null) {
+                            out.releaseBlocks();
+                        }
+                    } catch (Throwable e) {
+                        failure.compareAndSet(null, e);
+                    }
+                }, "topn-bench-" + t);
+                worker.start();
+                workers.add(worker);
+            }
+            start.countDown();
+            for (Thread worker : workers) {
+                try {
+                    worker.join();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(e);
+                }
+            }
+        }
+        if (failure.get() != null) {
+            throw new RuntimeException(failure.get());
+        }
     }
 
     private static void run(String data, int topCount, boolean sortedInput) {

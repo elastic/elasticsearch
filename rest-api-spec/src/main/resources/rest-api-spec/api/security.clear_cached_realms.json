@@ -1,7 +1,7 @@
 {
   "security.clear_cached_realms": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-clear-cached-realms",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-clear-cached-realms",
       "description": "Clear the user cache"
     },
     "stability": "stable",

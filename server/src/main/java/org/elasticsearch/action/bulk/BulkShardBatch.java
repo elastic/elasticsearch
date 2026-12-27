@@ -16,6 +16,8 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.sourcebatch.SourceBatch;
+import org.elasticsearch.sourcebatch.SourceRow;
+import org.elasticsearch.sourcebatch.SourceRowCursor;
 import org.elasticsearch.sourcebatch.SourceRowXContentParser;
 
 import java.io.IOException;
@@ -26,6 +28,9 @@ public class BulkShardBatch implements Writeable {
     private final SourceBatch batch;
     // Built on first use by the sequential path and shared by every row of the batch.
     private SourceRowXContentParser.SchemaNode schemaTree;
+    // Walked along by row(int) and replaced when it is asked for an earlier row.
+    private SourceRowCursor rows;
+    private int lastRow;
 
     public BulkShardBatch(SourceBatch batch) {
         if (batch == null) {
@@ -52,6 +57,21 @@ public class BulkShardBatch implements Writeable {
             schemaTree = SourceRowXContentParser.buildSchemaTree(batch.schema());
         }
         return schemaTree;
+    }
+
+    /**
+     * Returns row {@code rowIndex} for the sequential path. Ascending calls share one walk over the batch, and a call for an earlier
+     * row, such as the retry of an item after its mapping update looked ahead, starts a new walk from the first row. The row is only
+     * valid until the next call. Not thread-safe: the items of a request are executed one after the other.
+     */
+    // TODO: hand row cursors through the sequential path instead, so that a backwards read can't restart the walk unnoticed
+    SourceRow row(int rowIndex) {
+        if (rows == null || rowIndex < lastRow) {
+            rows = batch.rowCursor();
+        }
+        final SourceRow row = rows.advanceTo(rowIndex);
+        lastRow = rowIndex;
+        return row;
     }
 
     @Override

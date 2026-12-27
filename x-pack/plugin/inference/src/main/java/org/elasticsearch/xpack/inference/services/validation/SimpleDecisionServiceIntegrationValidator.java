@@ -15,6 +15,7 @@ import org.elasticsearch.inference.DecisionRequest;
 import org.elasticsearch.inference.InferenceService;
 import org.elasticsearch.inference.InferenceServiceResults;
 import org.elasticsearch.inference.InferenceString;
+import org.elasticsearch.inference.InferenceStringGroup;
 import org.elasticsearch.inference.Model;
 import org.elasticsearch.inference.validation.ServiceIntegrationValidator;
 
@@ -52,6 +53,6 @@ public class SimpleDecisionServiceIntegrationValidator implements ServiceIntegra
                 )
             )
         );
-        return new DecisionRequest(TEST_INPUT, taskSettings);
+        return new DecisionRequest(new InferenceStringGroup(TEST_INPUT), taskSettings);
     }
 }

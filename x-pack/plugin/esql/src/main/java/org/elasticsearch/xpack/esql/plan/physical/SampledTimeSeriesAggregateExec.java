@@ -24,7 +24,8 @@ import java.util.Objects;
 
 /**
  * Physical counterpart of {@link org.elasticsearch.xpack.esql.plan.logical.SampledTimeSeriesAggregate}: a
- * {@link TimeSeriesAggregateExec}, whose input is sampled by sampling whole time series.
+ * {@link TimeSeriesAggregateExec}, whose input is sampled by sampling whole time series, with the probability and the seed
+ * of the {@link SampledAggregateExec} after it.
  */
 public class SampledTimeSeriesAggregateExec extends TimeSeriesAggregateExec {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
@@ -33,6 +34,7 @@ public class SampledTimeSeriesAggregateExec extends TimeSeriesAggregateExec {
         SampledTimeSeriesAggregateExec::new
     );
 
+    // The probability and seed aren't used yet (always 1.0 and 0).
     private final Expression sampleProbability;
     private final long seed;
 

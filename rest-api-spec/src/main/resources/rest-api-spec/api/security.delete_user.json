@@ -1,7 +1,7 @@
 {
   "security.delete_user": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-delete-user",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-delete-user",
       "description": "Delete users"
     },
     "stability": "stable",

@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.metering.usagestore.rest;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.rest.BaseRestHandler;
 import org.elasticsearch.rest.RestRequest;
 import org.elasticsearch.rest.RestResponse;
@@ -75,7 +76,14 @@ public class RestStoreUsageAction extends BaseRestHandler {
     record RecordValidator(Instant now) implements UsageRecordsParser.RecordValidator<StoreUsageAction.UsageRecord> {
 
         @Override
-        public StoreUsageAction.UsageRecord validate(int index, String id, Instant usageTimestamp, String usageType, long quantity) {
+        public StoreUsageAction.UsageRecord validate(
+            int index,
+            String id,
+            Instant usageTimestamp,
+            String usageType,
+            @Nullable String subType,
+            long quantity
+        ) {
             if (usageTimestamp.isBefore(now.minus(MAX_AGE)) || usageTimestamp.isAfter(now.plus(MAX_AHEAD))) {
                 throw invalid(
                     index,
@@ -89,10 +97,14 @@ public class RestStoreUsageAction extends BaseRestHandler {
             if (StoreUsageAction.UsageRecord.isAscii(usageType, true) == false) {
                 throw invalid(index, "usage.type", "type must be printable ASCII");
             }
+            if (subType != null && StoreUsageAction.UsageRecord.isAscii(subType, true) == false) {
+                throw invalid(index, "usage.sub_type", "sub_type must be printable ASCII");
+            }
             StoreUsageAction.UsageRecord record = new StoreUsageAction.UsageRecord(
-                usageType,
                 namespacedId(usageType, id),
                 usageTimestamp,
+                usageType,
+                subType,
                 quantity
             );
             StoreUsageAction.UsageRecord.Violation violation = record.violation();
@@ -101,6 +113,7 @@ public class RestStoreUsageAction extends BaseRestHandler {
                     case EMPTY_ID -> invalid(index, "id", violation.description());
                     case ID_TOO_LONG -> invalid(index, "id", violation.description() + " including its type prefix");
                     case TYPE_TOO_LONG -> invalid(index, "usage.type", violation.description());
+                    case EMPTY_SUB_TYPE, SUB_TYPE_TOO_LONG -> invalid(index, "usage.sub_type", violation.description());
                 };
             }
             return record;

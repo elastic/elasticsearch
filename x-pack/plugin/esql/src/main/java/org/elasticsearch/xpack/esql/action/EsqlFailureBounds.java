@@ -17,6 +17,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.tasks.TaskCancelledException;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -77,9 +78,10 @@ public final class EsqlFailureBounds {
     /**
      * Returns {@code failure} unchanged unless its exception graph loops or weighs more than
      * {@link #MAX_RENDERED_WEIGHT} to render. Otherwise returns a rebuilt failure that references none of the original
-     * exceptions: it has the same message, stack trace and status as {@code failure} (a {@link CircuitBreakingException}
-     * stays one), keeps up to {@link #MAX_CAUSE_CHAIN} links of its cause chain, rebuilt the same way, and carries up to
-     * {@link #MAX_ADDITIONAL_FAILURES} further distinct failures from the graph, rebuilt the same way, as suppressed.
+     * exceptions: it has the same message, stack trace, status and metadata as {@code failure} (a
+     * {@link CircuitBreakingException} or {@link TaskCancelledException} stays one), keeps up to {@link #MAX_CAUSE_CHAIN}
+     * links of its cause chain, rebuilt the same way, and carries up to {@link #MAX_ADDITIONAL_FAILURES} further distinct
+     * failures from the graph, rebuilt the same way, as suppressed.
      */
     public static Exception bound(Exception failure, String query) {
         Map<Throwable, RenderCost> memo = new IdentityHashMap<>();
@@ -211,8 +213,18 @@ public final class EsqlFailureBounds {
             if (cause != null) {
                 copy.initCause(cause);
             }
+        } else if (original instanceof TaskCancelledException) {
+            copy = new TaskCancelledException(original.getMessage());
+            if (cause != null) {
+                copy.initCause(cause);
+            }
         } else {
             copy = new BoundedFailureException(original, cause);
+        }
+        if (original instanceof ElasticsearchException e && copy instanceof ElasticsearchException c) {
+            for (String key : e.getMetadataKeys()) {
+                c.addMetadata(key, e.getMetadata(key));
+            }
         }
         copy.setStackTrace(original.getStackTrace());
         return copy;

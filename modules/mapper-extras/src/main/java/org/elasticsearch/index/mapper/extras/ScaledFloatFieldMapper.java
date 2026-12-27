@@ -32,11 +32,11 @@ import org.elasticsearch.common.xcontent.support.XContentMapValues;
 import org.elasticsearch.escf.ColumnarOffsetsBuilder;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfColumnBuilder;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.EscfColumnData;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.LuceneBinaryColumn;
 import org.elasticsearch.escf.LuceneLongColumn;
-import org.elasticsearch.escf.PresentDocIterator;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersions;
@@ -937,16 +937,15 @@ public class ScaledFloatFieldMapper extends FieldMapper {
     // A field that has more than one JSON value type in one batch, for example 0, 0.25 and "0.5", is a UNION column.
     private EscfColumnData scaledFromUnion(EscfColumn source, Recycler<BytesRef> recycler) {
         try (EscfColumnBuilder builder = newLongColumn(recycler)) {
-            final PresentDocIterator docs = source.presentDocs();
-            for (int doc = docs.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = docs.nextDoc()) {
-                final byte type = source.getTypeByte(doc);
+            final EscfColumnCursor cursor = source.cursor();
+            final BytesRef scratch = new BytesRef();
+            while (cursor.nextPresent()) {
+                final int doc = cursor.row();
+                final byte type = cursor.typeByte();
                 switch (type) {
-                    case SourceValueType.LONG -> builder.setLong(doc, encodeFinite((double) source.getLongValue(doc)));
-                    case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> builder.setLong(
-                        doc,
-                        encodeFinite(source.getDoubleValue(doc))
-                    );
-                    case SourceValueType.STRING -> setFromString(builder, doc, source.getBinaryValue(doc), false);
+                    case SourceValueType.LONG -> builder.setLong(doc, encodeFinite((double) cursor.longValue()));
+                    case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> builder.setLong(doc, encodeFinite(cursor.doubleValue()));
+                    case SourceValueType.STRING -> setFromString(builder, doc, cursor.binaryValue(scratch), false);
                     // Nulls, booleans and arrays in a UNION column stay on the row path.
                     default -> throw new UnsupportedOperationException(
                         Strings.format(

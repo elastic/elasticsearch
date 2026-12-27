@@ -23,8 +23,13 @@ public class RestTestDataSourceConnectionActionTests extends ESTestCase {
         RestTestDataSourceConnectionAction action = new RestTestDataSourceConnectionAction(Set.of());
         if (RestTestDataSourceConnectionAction.ESQL_DATA_SOURCE_TEST_CONNECTION_FEATURE_FLAG.isEnabled()) {
             assertThat(action.supportedCapabilities(), hasItem(EsqlDataSourcesCapabilities.DATA_SOURCE_TEST_CONNECTION));
+            assertThat(action.supportedCapabilities(), hasItem(EsqlDataSourcesCapabilities.DATA_SOURCE_TEST_CONNECTION_SUCCESS_OR_ERROR));
         } else {
             assertThat(action.supportedCapabilities(), not(hasItem(EsqlDataSourcesCapabilities.DATA_SOURCE_TEST_CONNECTION)));
+            assertThat(
+                action.supportedCapabilities(),
+                not(hasItem(EsqlDataSourcesCapabilities.DATA_SOURCE_TEST_CONNECTION_SUCCESS_OR_ERROR))
+            );
         }
     }
 

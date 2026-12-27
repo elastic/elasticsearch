@@ -62,8 +62,10 @@ import org.elasticsearch.common.Randomness;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.lucene.uid.Versions;
 import org.elasticsearch.common.settings.IndexScopedSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -89,6 +91,7 @@ import org.elasticsearch.index.IndexModule;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.VersionType;
 import org.elasticsearch.index.codec.CodecService;
 import org.elasticsearch.index.engine.CommitStats;
 import org.elasticsearch.index.engine.DocIdSeqNoAndSource;
@@ -110,6 +113,7 @@ import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.fielddata.IndexFieldDataCache;
 import org.elasticsearch.index.fielddata.IndexFieldDataService;
 import org.elasticsearch.index.flush.FlushStats;
+import org.elasticsearch.index.mapper.BytesSource;
 import org.elasticsearch.index.mapper.DocumentParsingException;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.index.mapper.LuceneDocument;
@@ -148,6 +152,7 @@ import org.elasticsearch.indices.recovery.RecoveryState;
 import org.elasticsearch.indices.recovery.RecoveryTarget;
 import org.elasticsearch.plugins.internal.XContentMeteringParserDecorator;
 import org.elasticsearch.repositories.IndexId;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.snapshots.Snapshot;
 import org.elasticsearch.snapshots.SnapshotId;
 import org.elasticsearch.telemetry.InstrumentType;
@@ -7139,6 +7144,107 @@ public class IndexShardTests extends IndexShardTestCase {
                 consumer,
                 listener
             )
+        );
+    }
+
+    /**
+     * Sources that parse as their declared content type, but whose first bytes do not show any type.
+     */
+    private static final List<Tuple<XContentType, String>> UNDETECTABLE_SOURCES = List.of(
+        // YAML without the leading marker, not detected at all
+        Tuple.tuple(XContentType.YAML, "a: 1\nb: [x, y]\n"),
+        // JSON that starts with a comment, not detected at all
+        Tuple.tuple(XContentType.JSON, "/* comment */ {\"a\": 1}"),
+        Tuple.tuple(XContentType.JSON, "// comment\n{\"a\": 1}")
+    );
+
+    public void testEnsureSourceContentTypeIsDetectable() throws IOException {
+        for (Tuple<XContentType, String> source : UNDETECTABLE_SOURCES) {
+            DocumentParsingException e = expectThrows(
+                DocumentParsingException.class,
+                () -> IndexShard.ensureSourceContentTypeIsDetectable(new BytesSource(new BytesArray(source.v2()), source.v1(), true))
+            );
+            assertThat(e.getMessage(), containsString("[" + source.v1().mediaTypeWithoutParameters() + "] cannot be detected"));
+            assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
+        }
+        for (XContentType contentType : XContentType.values()) {
+            BytesReference bytes = BytesReference.bytes(
+                XContentFactory.contentBuilder(contentType).startObject().field("a", 1).endObject()
+            );
+            IndexShard.ensureSourceContentTypeIsDetectable(new BytesSource(bytes, contentType, true));
+        }
+        IndexShard.ensureSourceContentTypeIsDetectable(new BytesSource(new BytesArray("---\na: 1\n"), XContentType.YAML, true));
+        // YAML that is also valid JSON is detected as JSON and read back as JSON
+        IndexShard.ensureSourceContentTypeIsDetectable(new BytesSource(new BytesArray("{\"a\": 1}"), XContentType.YAML, true));
+        IndexShard.ensureSourceContentTypeIsDetectable(new BytesSource(new BytesArray("  \n {\"a\": 1}"), XContentType.JSON, true));
+    }
+
+    public void testPrimaryRejectsSourceWithUndetectableContentType() throws IOException {
+        IndexShard primary = newStartedShard(true);
+        for (Tuple<XContentType, String> source : UNDETECTABLE_SOURCES) {
+            Engine.IndexResult result = indexDoc(primary, "1", source.v2(), source.v1(), null);
+            assertThat(source.v2(), result.getResultType(), equalTo(Engine.Result.Type.FAILURE));
+            assertThat(result.getFailure(), instanceOf(DocumentParsingException.class));
+        }
+        // a source that does not parse at all gets the parse error, not the content type one
+        Engine.IndexResult malformed = indexDoc(primary, "1", "a: [x, y\n", XContentType.YAML, null);
+        assertThat(malformed.getResultType(), equalTo(Engine.Result.Type.FAILURE));
+        assertThat(malformed.getFailure(), instanceOf(DocumentParsingException.class));
+        assertThat(malformed.getFailure().getMessage(), not(containsString("cannot be detected")));
+        assertThat(indexDoc(primary, "1", "---\na: 1\n", XContentType.YAML, null).getResultType(), equalTo(Engine.Result.Type.SUCCESS));
+        assertDocs(primary, "1");
+        closeShards(primary);
+    }
+
+    /**
+     * A replica applies what its primary accepted, also an operation that an older primary accepted before the check existed.
+     * Failing it there would fail the replica.
+     */
+    public void testReplicaAcceptsSourceWithUndetectableContentType() throws IOException {
+        IndexShard replica = newStartedShard(false);
+        // a replica does not apply dynamic mapping updates, it gets them from the master
+        updateMappings(replica, IndexMetadata.builder(replica.indexSettings().getIndexMetadata()).putMapping("""
+            {"properties": {"a": {"type": "long"}, "b": {"type": "keyword"}}}""").build());
+        for (int i = 0; i < UNDETECTABLE_SOURCES.size(); i++) {
+            Tuple<XContentType, String> source = UNDETECTABLE_SOURCES.get(i);
+            Engine.IndexResult result = indexDoc(replica, Integer.toString(i), source.v2(), source.v1(), null);
+            assertThat(source.v2(), result.getResultType(), equalTo(Engine.Result.Type.SUCCESS));
+        }
+        closeShards(replica);
+    }
+
+    /**
+     * Simulated writes call {@link IndexShard#prepareIndex} as the primary, so they also see the rejection. Other origins apply
+     * operations that a primary already accepted and do not check.
+     */
+    public void testPrepareIndexChecksSourceContentTypeOnlyOnPrimary() throws IOException {
+        IndexShard shard = newStartedShard(true);
+        Tuple<XContentType, String> source = randomFrom(UNDETECTABLE_SOURCES);
+        SourceToParse sourceToParse = new SourceToParse("1", new BytesArray(source.v2()), source.v1());
+        for (Engine.Operation.Origin origin : Engine.Operation.Origin.values()) {
+            if (origin == Engine.Operation.Origin.PRIMARY) {
+                expectThrows(DocumentParsingException.class, () -> prepareIndexWithOrigin(shard, sourceToParse, origin));
+            } else {
+                assertNotNull(prepareIndexWithOrigin(shard, sourceToParse, origin));
+            }
+        }
+        closeShards(shard);
+    }
+
+    private static Engine.Index prepareIndexWithOrigin(IndexShard shard, SourceToParse source, Engine.Operation.Origin origin) {
+        return IndexShard.prepareIndex(
+            shard.mapperService(),
+            source,
+            origin == Engine.Operation.Origin.PRIMARY ? SequenceNumbers.UNASSIGNED_SEQ_NO : 0,
+            1,
+            Versions.MATCH_ANY,
+            origin == Engine.Operation.Origin.PRIMARY ? VersionType.INTERNAL : null,
+            origin,
+            IndexRequest.UNSET_AUTO_GENERATED_TIMESTAMP,
+            false,
+            SequenceNumbers.UNASSIGNED_SEQ_NO,
+            0,
+            System.nanoTime()
         );
     }
 }

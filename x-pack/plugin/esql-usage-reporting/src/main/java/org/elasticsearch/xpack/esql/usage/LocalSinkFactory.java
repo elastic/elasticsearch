@@ -11,15 +11,11 @@ import org.elasticsearch.plugins.Plugin.PluginServices;
 
 /**
  * The seam for the on-prem usage store of Core/Infra: the sink rule asks it whether a store exists and, only if the local store is
- * chosen, for the publisher that writes to it. The default says there is none, so that the real implementation can arrive with its
- * own change without touching the rule.
- * <p>
- * How the plugin will learn that a store exists is not settled (the action is registered by another plugin whose classes this one
- * cannot see); see the decisions of the sink rule branch.
+ * chosen, for the publisher that writes to it. The real one is {@link StoreLocalSinkFactory}; {@link #NONE} says there is none, for tests.
  */
 interface LocalSinkFactory {
 
-    /** The default: no local store. */
+    /** No local store: for tests, the plugin uses {@link StoreLocalSinkFactory}. */
     LocalSinkFactory NONE = new LocalSinkFactory() {
         @Override
         public boolean isAvailable(PluginServices services) {

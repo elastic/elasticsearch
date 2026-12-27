@@ -1,7 +1,7 @@
 {
   "security.update_user_profile_data": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-update-user-profile-data",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-update-user-profile-data",
       "description": "Update user profile data"
     },
     "stability": "stable",

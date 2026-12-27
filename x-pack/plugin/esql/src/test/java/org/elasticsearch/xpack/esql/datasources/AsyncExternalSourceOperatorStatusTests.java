@@ -408,4 +408,88 @@ public class AsyncExternalSourceOperatorStatusTests extends AbstractWireSerializ
         assertThat(copy.formatReader(), equalTo(new CsvReaderStatus("tsv", 42L, 3L, true)));
         assertThat(copy.partial(), equalTo(true));
     }
+
+    public void testReadFromBwcVersionPriorToDiskCacheStats() throws IOException {
+        Map<String, Object> cache = Map.of("data", Map.of("hits", 3L, "bytes_from_cache", 4096L));
+        AsyncExternalSourceOperator.Status original = new AsyncExternalSourceOperator.Status(
+            1,
+            2,
+            3L,
+            0L,
+            4L,
+            null,
+            5L,
+            6,
+            7,
+            8,
+            9L,
+            ExternalReadCounters.NOOP,
+            new NdJsonReaderStatus(7L, 0L),
+            Map.of(),
+            true,
+            11L,
+            2L,
+            cache
+        );
+        TransportVersion preCache = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("esql_external_disk_cache_profile"));
+        AsyncExternalSourceOperator.Status copy = copyInstance(original, preCache);
+        assertThat(copy.requestCount(), equalTo(11L));
+        assertThat(copy.retryCount(), equalTo(2L));
+        assertThat(copy.cache(), equalTo(Map.of()));
+    }
+
+    public void testDiskCacheStatsMapRoundTripPreservesFutureKeysAndXContent() throws IOException {
+        Map<String, Object> cache = Map.of(
+            "data",
+            Map.of("hits", 2L, "bytes_from_cache", 2048L, "misses", 1L, "bytes_from_source", 1024L, "future_key", 99L)
+        );
+        AsyncExternalSourceOperator.Status original = new AsyncExternalSourceOperator.Status(
+            1,
+            2,
+            3L,
+            0L,
+            4L,
+            null,
+            5L,
+            6,
+            7,
+            8,
+            9L,
+            ExternalReadCounters.NOOP,
+            new NdJsonReaderStatus(7L, 0L),
+            Map.of(),
+            false,
+            1L,
+            0L,
+            cache
+        );
+        TransportVersion current = TransportVersion.fromName("esql_external_disk_cache_profile");
+        AsyncExternalSourceOperator.Status copy = copyInstance(original, current);
+        assertThat(copy.cache(), equalTo(cache));
+        String json = Strings.toString(copy);
+        assertTrue(json.contains("\"cache\":{"));
+        assertTrue(json.contains("\"future_key\":99"));
+
+        AsyncExternalSourceOperator.Status empty = new AsyncExternalSourceOperator.Status(
+            1,
+            2,
+            3L,
+            0L,
+            4L,
+            null,
+            5L,
+            6,
+            7,
+            8,
+            9L,
+            ExternalReadCounters.NOOP,
+            new NdJsonReaderStatus(7L, 0L),
+            Map.of(),
+            false,
+            1L,
+            0L,
+            Map.of()
+        );
+        assertFalse(Strings.toString(empty).contains("\"cache\""));
+    }
 }

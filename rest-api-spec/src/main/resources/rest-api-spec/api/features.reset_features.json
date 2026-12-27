@@ -1,7 +1,7 @@
 {
   "features.reset_features": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-features-reset-features",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-features-reset-features",
       "description": "Reset the features"
     },
     "stability": "experimental",

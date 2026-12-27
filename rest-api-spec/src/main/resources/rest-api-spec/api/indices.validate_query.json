@@ -1,7 +1,7 @@
 {
   "indices.validate_query": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-validate-query",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-validate-query",
       "description": "Validate a query"
     },
     "stability": "stable",

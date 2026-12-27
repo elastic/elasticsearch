@@ -73,12 +73,43 @@ public class EqlSourceOperator extends SourceOperator {
         Source source,
         boolean warnOnDefaultSize,
         boolean accumulateShardCounts,
-        EsqlExecutionInfo executionInfo
+        EsqlExecutionInfo executionInfo,
+        String description
     ) implements SourceOperatorFactory {
+        // The description is taken at planning time: security rewrites the request's indices in place once the search runs
+        // (IndicesRequest.Replaceable), while _tasks and the profile keep reading the description.
+        public Factory(
+            Client client,
+            @Nullable EqlSearchRequest request,
+            Set<String> searchedClusters,
+            EqlRelation.Mode mode,
+            List<Attribute> schema,
+            int maxPageRows,
+            long maxPageBytes,
+            Source source,
+            boolean warnOnDefaultSize,
+            boolean accumulateShardCounts,
+            EsqlExecutionInfo executionInfo
+        ) {
+            this(
+                client,
+                request,
+                searchedClusters,
+                mode,
+                schema,
+                maxPageRows,
+                maxPageBytes,
+                source,
+                warnOnDefaultSize,
+                accumulateShardCounts,
+                executionInfo,
+                EqlSourceOperator.describe(mode, request)
+            );
+        }
+
         @Override
         public String describe() {
-            String indices = request == null ? "" : String.join(",", request.indices());
-            return "EqlSourceOperator[mode=" + mode + ", indices=" + indices + "]";
+            return description;
         }
 
         @Override
@@ -95,7 +126,8 @@ public class EqlSourceOperator extends SourceOperator {
                 source,
                 warnOnDefaultSize,
                 accumulateShardCounts,
-                executionInfo
+                executionInfo,
+                description
             );
         }
     }
@@ -119,6 +151,16 @@ public class EqlSourceOperator extends SourceOperator {
     private final boolean warnOnDefaultSize;
     private final boolean accumulateShardCounts;
     private final EsqlExecutionInfo executionInfo;
+    private final String description;
+    private final List<String> indices;
+    private final int size;
+    private final boolean fieldCapsReused;
+
+    private volatile EqlSourceOperatorStatus.Search search;
+    private volatile long processNanos;
+    private volatile int pagesEmitted;
+    private volatile long rowsEmitted;
+    private volatile String failureMessage;
 
     private boolean requested;
     private boolean finished;
@@ -144,7 +186,8 @@ public class EqlSourceOperator extends SourceOperator {
         Source source,
         boolean warnOnDefaultSize,
         boolean accumulateShardCounts,
-        EsqlExecutionInfo executionInfo
+        EsqlExecutionInfo executionInfo,
+        String description
     ) {
         this.driverContext = driverContext;
         this.client = client;
@@ -158,6 +201,10 @@ public class EqlSourceOperator extends SourceOperator {
         this.warnOnDefaultSize = warnOnDefaultSize;
         this.accumulateShardCounts = accumulateShardCounts;
         this.executionInfo = executionInfo;
+        this.description = description;
+        this.indices = request == null ? List.of() : List.of(request.indices());
+        this.size = request == null ? 0 : request.size();
+        this.fieldCapsReused = request != null && request.reusesPreResolvedFieldCaps();
     }
 
     private void ensureRequested() {
@@ -176,6 +223,12 @@ public class EqlSourceOperator extends SourceOperator {
         // (NodeClient.doExecute forwards those to onFailure), so the async action is always released below.
         client.execute(EqlSearchAction.INSTANCE, request, ActionListener.wrap(eqlResponse -> {
             try {
+                search = new EqlSourceOperatorStatus.Search(
+                    matches(eqlResponse),
+                    eqlResponse.took(),
+                    eqlResponse.isTimeout(),
+                    eqlResponse.shardFailures().size()
+                );
                 // isPartial() only flags a still-running async response; a completed one reports lost shards in shardFailures().
                 recordPartialResults(eqlResponse);
                 recordClusterResults(eqlResponse);
@@ -199,6 +252,7 @@ public class EqlSourceOperator extends SourceOperator {
                 }
             } catch (Exception e) {
                 failure = e;
+                failureMessage = message(e);
             } finally {
                 driverContext.removeAsyncAction();
                 blocked.onResponse(null);
@@ -207,10 +261,12 @@ public class EqlSourceOperator extends SourceOperator {
             try {
                 if (skipUnavailableClusters(e) == false) {
                     failure = located(e);
+                    failureMessage = message(failure);
                 }
             } catch (Exception skipFailure) {
                 e.addSuppressed(skipFailure);
                 failure = e;
+                failureMessage = message(e);
             } finally {
                 driverContext.removeAsyncAction();
                 blocked.onResponse(null);
@@ -242,7 +298,18 @@ public class EqlSourceOperator extends SourceOperator {
             releaseResponse();
             return null;
         }
-        Page page = pageConverter.nextPage(driverContext.blockFactory(), maxPageRows, maxPageBytes);
+        long start = System.nanoTime();
+        Page page;
+        try {
+            page = pageConverter.nextPage(driverContext.blockFactory(), maxPageRows, maxPageBytes);
+        } catch (Exception e) {
+            failureMessage = message(e);
+            throw e;
+        } finally {
+            processNanos += System.nanoTime() - start;
+        }
+        pagesEmitted++;
+        rowsEmitted += page.getPositionCount();
         if (pageConverter.remainingRows() == 0) {
             finished = true;
             releaseResponse();
@@ -256,6 +323,15 @@ public class EqlSourceOperator extends SourceOperator {
             response.decRef();
             response = null;
         }
+    }
+
+    private static String message(Exception e) {
+        return Objects.requireNonNullElse(e.getMessage(), e.getClass().getSimpleName());
+    }
+
+    private long matches(EqlSearchResponse response) {
+        List<?> found = mode == EqlRelation.Mode.EVENT ? response.hits().events() : response.hits().sequences();
+        return found == null ? 0 : found.size();
     }
 
     private Exception located(Exception e) {
@@ -566,6 +642,36 @@ public class EqlSourceOperator extends SourceOperator {
     @Override
     public void finish() {
         finished = true;
+    }
+
+    @Override
+    public String toString() {
+        return description;
+    }
+
+    @Override
+    public EqlSourceOperatorStatus status() {
+        return new EqlSourceOperatorStatus(
+            EqlSourceOperatorStatus.modeName(mode),
+            indices,
+            size,
+            fieldCapsReused,
+            search,
+            processNanos,
+            pagesEmitted,
+            rowsEmitted,
+            failureMessage
+        );
+    }
+
+    private static String describe(EqlRelation.Mode mode, @Nullable EqlSearchRequest request) {
+        String indices = request == null ? "" : String.join(",", request.indices());
+        return "EqlSourceOperator[mode=" + mode + ", indices=" + indices + "]";
+    }
+
+    @Override
+    public boolean finalStatusAfterAsyncActions() {
+        return true;
     }
 
     @Override

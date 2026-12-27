@@ -1,7 +1,7 @@
 {
   "monitoring.bulk": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch",
+      "url": "https://www.elastic.co/docs/api/elasticsearch",
       "description": "Send monitoring data"
     },
     "stability": "stable",

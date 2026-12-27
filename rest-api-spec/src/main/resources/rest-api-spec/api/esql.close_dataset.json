@@ -1,7 +1,7 @@
 {
   "esql.close_dataset": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-esql-dataset-close",
+      "url": "https://www.elastic.co/docs/reference/query-languages/esql/esql-data-federation-manage-datasets-api#close-or-open-a-dataset",
       "description": "Close one or more ES|QL datasets so that queries stop reading them (for example for cost control)."
     },
     "stability": "experimental",

@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.analytics.mapper;
 
 import org.elasticsearch.escf.EscfColumn;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.EscfLongArrayIterator;
 import org.elasticsearch.escf.EscfNumbers;
 import org.elasticsearch.exponentialhistogram.ExponentialHistogram;
@@ -23,6 +24,7 @@ import org.elasticsearch.xcontent.XContentParser;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumMap;
@@ -468,6 +470,9 @@ public class ExponentialHistogramParser {
     ) {
         assert columns.length == relativePaths.length : columns.length + " columns vs " + relativePaths.length + " paths";
         final EnumMap<SubField, EscfColumn> columnsBySubField = new EnumMap<>(SubField.class);
+        // One cursor per column, each moved from one of its present rows to the next; the bucket columns are read by their own
+        // iterators, so their cursors only tell whether a document has the histogram.
+        final EnumMap<SubField, EscfColumnCursor> cursorsBySubField = new EnumMap<>(SubField.class);
         for (int k = 0; k < relativePaths.length; k++) {
             final SubField subField = SUB_FIELDS_BY_PATH.get(relativePaths[k]);
             if (subField == null) {
@@ -476,19 +481,20 @@ public class ExponentialHistogramParser {
             if (columnsBySubField.put(subField, columns[k]) != null) {
                 throw onUnsupported.apply("column group has duplicate [" + subField.key() + "] key");
             }
+            cursorsBySubField.put(subField, columns[k].cursor());
         }
         if (columns.length == 0) {
             return;
         }
-        final EscfColumn scale = columnsBySubField.get(SubField.SCALE);
-        final EscfColumn sum = columnsBySubField.get(SubField.SUM);
-        final EscfColumn min = columnsBySubField.get(SubField.MIN);
-        final EscfColumn max = columnsBySubField.get(SubField.MAX);
-        final EscfColumn zeroObject = columnsBySubField.get(SubField.ZERO);
-        final EscfColumn positiveObject = columnsBySubField.get(SubField.POSITIVE);
-        final EscfColumn negativeObject = columnsBySubField.get(SubField.NEGATIVE);
-        final EscfColumn zeroCount = columnsBySubField.get(SubField.ZERO_COUNT);
-        final EscfColumn zeroThreshold = columnsBySubField.get(SubField.ZERO_THRESHOLD);
+        final EscfColumnCursor scale = cursorsBySubField.get(SubField.SCALE);
+        final EscfColumnCursor sum = cursorsBySubField.get(SubField.SUM);
+        final EscfColumnCursor min = cursorsBySubField.get(SubField.MIN);
+        final EscfColumnCursor max = cursorsBySubField.get(SubField.MAX);
+        final EscfColumnCursor zeroObject = cursorsBySubField.get(SubField.ZERO);
+        final EscfColumnCursor positiveObject = cursorsBySubField.get(SubField.POSITIVE);
+        final EscfColumnCursor negativeObject = cursorsBySubField.get(SubField.NEGATIVE);
+        final EscfColumnCursor zeroCount = cursorsBySubField.get(SubField.ZERO_COUNT);
+        final EscfColumnCursor zeroThreshold = cursorsBySubField.get(SubField.ZERO_THRESHOLD);
         final ColumnBuckets positive = new ColumnBuckets(
             mappedFieldName,
             SubField.POSITIVE_INDICES.key(),
@@ -515,28 +521,26 @@ public class ExponentialHistogramParser {
         final Function<String, RuntimeException> positiveObjectErrors = keyedErrorHandler(SubField.POSITIVE.key(), onUnsupported);
         final Function<String, RuntimeException> negativeObjectErrors = keyedErrorHandler(SubField.NEGATIVE.key(), onUnsupported);
         final int docCount = columns[0].docCount();
-        for (int row = 0; row < docCount; row++) {
-            if (isPresentInAny(columns, row) == false) {
-                continue;
-            }
-            if (scale == null || scale.isPresent(row) == false) {
+        final Collection<EscfColumnCursor> cursors = cursorsBySubField.values();
+        for (int row = nextPresentRow(cursors, -1, docCount); row < docCount; row = nextPresentRow(cursors, row, docCount)) {
+            if (scale == null || scale.row() != row) {
                 throw onUnsupported.apply(missingScaleMessage(mappedFieldName));
             }
-            final long scaleValue = EscfNumbers.longValue(scale, row, scaleErrors);
+            final long scaleValue = EscfNumbers.longValue(scale, scaleErrors);
             if (scaleValue > ExponentialHistogram.MAX_SCALE || scaleValue < ExponentialHistogram.MIN_SCALE) {
                 throw onUnsupported.apply(scaleOutOfRangeMessage(mappedFieldName, scaleValue));
             }
             ensureEmptyObjectIfPresent(zeroObject, row, zeroObjectErrors);
             ensureEmptyObjectIfPresent(positiveObject, row, positiveObjectErrors);
             ensureEmptyObjectIfPresent(negativeObject, row, negativeObjectErrors);
-            final double threshold = zeroThreshold != null && zeroThreshold.isPresent(row)
-                ? EscfNumbers.doubleValue(zeroThreshold, row, zeroThresholdErrors)
+            final double threshold = zeroThreshold != null && zeroThreshold.row() == row
+                ? EscfNumbers.doubleValue(zeroThreshold, zeroThresholdErrors)
                 : ParsedZeroBucket.DEFAULT.threshold();
             if (threshold < 0.0 || Double.isFinite(threshold) == false) {
                 throw onUnsupported.apply(invalidZeroThresholdMessage(mappedFieldName, threshold));
             }
-            final long zeroCountValue = zeroCount != null && zeroCount.isPresent(row)
-                ? EscfNumbers.longValue(zeroCount, row, zeroCountErrors)
+            final long zeroCountValue = zeroCount != null && zeroCount.row() == row
+                ? EscfNumbers.longValue(zeroCount, zeroCountErrors)
                 : ParsedZeroBucket.DEFAULT.count();
             if (zeroCountValue < 0) {
                 throw onUnsupported.apply(negativeZeroCountMessage(mappedFieldName, zeroCountValue));
@@ -557,26 +561,39 @@ public class ExponentialHistogramParser {
         }
     }
 
-    private static boolean isPresentInAny(EscfColumn[] columns, int row) {
-        for (EscfColumn column : columns) {
-            if (column.isPresent(row)) {
-                return true;
+    /**
+     * Moves the cursors that are on {@code row} to their next present row, and returns the lowest row any cursor is on: the next
+     * row that has a value in some column, or {@code docCount} once every cursor is past the end. Cursors only ever stop on present
+     * rows, so a cursor on the returned row has a value there and the others do not.
+     */
+    private static int nextPresentRow(Collection<EscfColumnCursor> cursors, int row, int docCount) {
+        int next = docCount;
+        for (EscfColumnCursor cursor : cursors) {
+            if (cursor.row() == row) {
+                cursor.nextPresent();
             }
+            next = Math.min(next, cursor.row());
         }
-        return false;
+        return next;
     }
 
     /**
      * A leaf at a sub-object's own key, which the encoder only produces for an empty object or a value that is no object at all.
      * {@link #parse} reads an empty sub-object as an absent one and rejects anything else that is not an object.
      */
-    private static void ensureEmptyObjectIfPresent(EscfColumn column, int row, Function<String, ? extends RuntimeException> onUnsupported) {
-        if (column == null || column.isPresent(row) == false) {
+    private static void ensureEmptyObjectIfPresent(
+        EscfColumnCursor cursor,
+        int row,
+        Function<String, ? extends RuntimeException> onUnsupported
+    ) {
+        if (cursor == null || cursor.row() != row) {
             return;
         }
-        final byte type = column.getTypeByte(row);
-        if (type != SourceValueType.KEY_VALUE || column.getKeyValue(row).next()) {
-            throw onUnsupported.apply("value in document [" + row + "] is [" + SourceValueType.name(type) + "], not an empty object");
+        final byte type = cursor.typeByte();
+        if (type != SourceValueType.KEY_VALUE || cursor.keyValue().next()) {
+            throw onUnsupported.apply(
+                "value in document [" + cursor.row() + "] is [" + SourceValueType.name(type) + "], not an empty object"
+            );
         }
     }
 
@@ -589,12 +606,16 @@ public class ExponentialHistogramParser {
     }
 
     /** The columnar counterpart of {@link #parseDoubleAllowingInfinity}, or {@code null} where the document has no value. */
-    private static Double doubleAllowingInfinity(EscfColumn column, int row, Function<String, ? extends RuntimeException> onUnsupported) {
-        if (column == null || column.isPresent(row) == false) {
+    private static Double doubleAllowingInfinity(
+        EscfColumnCursor cursor,
+        int row,
+        Function<String, ? extends RuntimeException> onUnsupported
+    ) {
+        if (cursor == null || cursor.row() != row) {
             return null;
         }
-        if (column.getTypeByte(row) == SourceValueType.STRING) {
-            final String text = column.getStringValue(row).string();
+        if (cursor.typeByte() == SourceValueType.STRING) {
+            final String text = cursor.stringValue().string();
             if (text.equals("Infinity")) {
                 return Double.POSITIVE_INFINITY;
             }
@@ -602,7 +623,7 @@ public class ExponentialHistogramParser {
                 return Double.NEGATIVE_INFINITY;
             }
         }
-        return EscfNumbers.doubleValue(column, row, onUnsupported);
+        return EscfNumbers.doubleValue(cursor, onUnsupported);
     }
 
     /**

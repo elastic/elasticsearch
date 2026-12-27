@@ -1,7 +1,7 @@
 {
   "indices.cancel_migrate_reindex": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-cancel-migrate-reindex",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-cancel-migrate-reindex",
       "description": "Cancel a migration reindex operation"
     },
     "stability": "stable",

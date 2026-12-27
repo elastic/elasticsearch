@@ -1,7 +1,7 @@
 {
   "inference.put_contextualai": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-inference-put-contextualai",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-inference-put-contextualai",
       "description": "Create an Contextual AI inference endpoint"
     },
     "stability": "stable",

@@ -471,11 +471,11 @@ public class ApproximationTests extends ApproximationTestCase {
         subplan = approximation.firstSubPlan();
         assertThat(subplan, nullValue());
 
-        // The main plan should sample time series in the time-series aggregate with probability 10^5 / 10^8, instead
-        // of 10^5 / 10^9 when counting all source rows. The aggregate after it has the same probability, and corrects
-        // for the sampling of time series.
+        // The main plan should sample time series with probability 10^5 / 10^8, instead of 10^5 / 10^9 when counting
+        // all source rows. The aggregate after the time-series aggregate has that probability, and corrects for the
+        // sampling of time series.
         assertThat(mainPlan, not(hasPlan(TimeSeriesAggregate.class)));
-        assertThat(mainPlan, hasPlan(SampledTimeSeriesAggregate.class, withTimeSeriesProbability(1e-3)));
+        assertThat(mainPlan, hasPlan(SampledTimeSeriesAggregate.class, withTimeSeriesProbability(1.0)));
         assertThat(mainPlan, hasPlan(SampledAggregate.class, withProbability(1e-3), withAggs(Sum.class)));
     }
 
@@ -518,11 +518,11 @@ public class ApproximationTests extends ApproximationTestCase {
         subplan = approximation.firstSubPlan();
         assertThat(subplan, nullValue());
 
-        // The main plan should sample time series in the time-series aggregate with probability 10^5 / 10^9. The aggregate
-        // after it has the same probability, and corrects for the sampling of time series.
+        // The main plan should sample time series with probability 10^5 / 10^9. The aggregate after the time-series
+        // aggregate has that probability, and corrects for the sampling of time series.
         assertThat(mainPlan, hasPlan(Filter.class));
         assertThat(mainPlan, not(hasPlan(TimeSeriesAggregate.class)));
-        assertThat(mainPlan, hasPlan(SampledTimeSeriesAggregate.class, withTimeSeriesProbability(1e-4)));
+        assertThat(mainPlan, hasPlan(SampledTimeSeriesAggregate.class, withTimeSeriesProbability(1.0)));
         assertThat(mainPlan, hasPlan(SampledAggregate.class, withProbability(1e-4), withAggs(Sum.class)));
     }
 }

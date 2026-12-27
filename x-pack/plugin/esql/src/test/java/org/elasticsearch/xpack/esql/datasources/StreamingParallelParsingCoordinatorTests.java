@@ -5033,12 +5033,13 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * A planner-bound read keeps the header names and the schema chunk 0 infers for the rest of the read, and a declared
-     * read is not capped by the file's width, so both stay charged to the breaker until the read closes.
+     * A planner-bound headered read skips per-file schema binding but still keeps the header names chunk 0 captures
+     * for the rest of the read, so those header-name bytes stay charged to the breaker until the read closes.
      */
     public void testPlannerBoundReadChargesTheSchemaChunkZeroKeepsUntilClose() throws Exception {
         int columns = 2_000;
-        long retained = WideHeaderLineFormatReader.retainedBytes(columns);
+        long headerOnly = WideHeaderLineFormatReader.headerNameBytes(columns);
+        long withBoundSchema = headerOnly + columns * HeapEstimates.columnBytes(WideHeaderLineFormatReader.name(0).length());
         byte[] bytes = "a\nb\nc\nd\ne\nf\n".repeat(20).getBytes(StandardCharsets.UTF_8);
         CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(16));
         ExecutorService executor = Executors.newFixedThreadPool(4);
@@ -5055,7 +5056,9 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
                     Page page = it.next();
                     lines += page.getPositionCount();
                     page.releaseBlocks();
-                    assertThat(breaker.getUsed(), Matchers.greaterThanOrEqualTo(retained));
+                    long used = breaker.getUsed();
+                    assertThat(used, Matchers.greaterThanOrEqualTo(headerOnly));
+                    assertThat(used, Matchers.lessThan(withBoundSchema));
                 }
             }
             assertEquals(120, lines);
@@ -5067,9 +5070,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
     /**
      * A schema too wide to keep under the breaker fails the read as a 429 and leaves nothing charged. The limit is
-     * below what capturing chunk 0's header names alone charges, so the trip happens in the capture, and the 429 the
-     * read fails with must be that one. Binding the schema charges more than the capture, so a swallowed capture trip
-     * would still fail the read with a 429, but for the bind's charge rather than the header names'.
+     * below what capturing chunk 0's header names charges, so the trip happens in the capture and reports that size.
      */
     public void testPlannerBoundReadTripsOnTheSchemaChunkZeroKeeps() throws Exception {
         int columns = 2_000;
@@ -5091,6 +5092,52 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         } finally {
             executor.shutdownNow();
         }
+    }
+
+    /**
+     * Non-empty {@code readSchema} skips per-file {@code metadata()} inference completely; {@code null} and empty
+     * {@code readSchema} still invoke {@code metadata()} once on chunk 0.
+     */
+    public void testReadSchemaPinningControlsMetadataCalls() throws Exception {
+        byte[] bytes = "a\nb\nc\n".repeat(20).getBytes(StandardCharsets.UTF_8);
+        List<DatasetField> pinned = List.of(datasetColumn("line", DataType.KEYWORD, true));
+        assertEquals(0, countMetadataCallsForReadSchema(bytes, pinned));
+        assertEquals(1, countMetadataCallsForReadSchema(bytes, null));
+        assertEquals(1, countMetadataCallsForReadSchema(bytes, List.of()));
+    }
+
+    private static int countMetadataCallsForReadSchema(byte[] bytes, @Nullable List<DatasetField> readSchema) throws Exception {
+        LineFormatReader counting = new LineFormatReader(64);
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        try (
+            CloseableIterator<Page> it = StreamingParallelParsingCoordinator.parallelRead(
+                counting,
+                new ByteArrayInputStream(bytes),
+                null,
+                List.of("line"),
+                50,
+                2,
+                executor,
+                ErrorPolicy.STRICT,
+                readSchema,
+                0L,
+                SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+                null,
+                -1L,
+                StripeColumnScope.PROJECTED,
+                FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
+                StreamingParallelParsingCoordinator.WarningSinks.NONE,
+                StreamingSegmentatorAdmission.unbounded(),
+                NoopCircuitBreaker.INSTANCE,
+                ExternalReadCounters.NOOP,
+                null
+            )
+        ) {
+            assertEquals(60, collectLines(it).size());
+        } finally {
+            executor.shutdownNow();
+        }
+        return counting.metadataCalls.get();
     }
 
     private static CloseableIterator<Page> parallelReadBoundWithBreaker(
@@ -6467,15 +6514,6 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             long bytes = 0;
             for (int c = 0; c < columns; c++) {
                 bytes += HeapEstimates.stringBytes(name(c));
-            }
-            return bytes;
-        }
-
-        /** What the coordinator charges for keeping the header names and the bound schema. */
-        static long retainedBytes(int columns) {
-            long bytes = 0;
-            for (int c = 0; c < columns; c++) {
-                bytes += HeapEstimates.stringBytes(name(c)) + HeapEstimates.columnBytes(name(c).length());
             }
             return bytes;
         }

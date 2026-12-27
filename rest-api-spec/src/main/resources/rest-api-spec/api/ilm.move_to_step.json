@@ -1,7 +1,7 @@
 {
   "ilm.move_to_step": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ilm-move-to-step",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-ilm-move-to-step",
       "description": "Move to a lifecycle step"
     },
     "stability": "stable",

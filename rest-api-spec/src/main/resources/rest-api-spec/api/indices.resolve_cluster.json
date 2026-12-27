@@ -1,7 +1,7 @@
 {
   "indices.resolve_cluster": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-resolve-cluster",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-resolve-cluster",
       "description": "Resolve the cluster"
     },
     "stability": "stable",

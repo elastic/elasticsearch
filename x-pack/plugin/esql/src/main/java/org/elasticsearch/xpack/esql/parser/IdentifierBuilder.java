@@ -77,8 +77,27 @@ abstract class IdentifierBuilder extends AbstractBuilder {
         if (ctx.UNQUOTED_SOURCE() != null) {
             return ctx.UNQUOTED_SOURCE().getText();
         } else {
-            return unquote(ctx.QUOTED_STRING().getText());
+            return unquoteName(ctx, ctx.QUOTED_STRING().getText());
         }
+    }
+
+    /**
+     * Unquotes a quoted index or policy name. Triple-quoted strings may span several lines, which is meaningful for string
+     * values but never for a name, so a raw line break in one is rejected here rather than failing obscurely later.
+     */
+    protected String unquoteName(ParserRuleContext ctx, String quoted) {
+        if (quoted.startsWith("\"\"\"") && (quoted.indexOf('\n') >= 0 || quoted.indexOf('\r') >= 0)) {
+            throw new ParsingException(source(ctx), "Names must not contain line breaks, found [{}]", abbreviate(quoted));
+        }
+        return unquote(quoted);
+    }
+
+    private static final int MAX_QUOTED_NAME_IN_ERROR = 30;
+
+    /** Shortens a possibly huge multi-line literal so it can be echoed in an error message. */
+    private static String abbreviate(String quoted) {
+        String escaped = quoted.replace("\r", "\\r").replace("\n", "\\n");
+        return escaped.length() <= MAX_QUOTED_NAME_IN_ERROR ? escaped : escaped.substring(0, MAX_QUOTED_NAME_IN_ERROR) + "...";
     }
 
     @Override
@@ -88,7 +107,7 @@ abstract class IdentifierBuilder extends AbstractBuilder {
         } else if (ctx.UNQUOTED_IDENTIFIER() != null) {
             return ctx.UNQUOTED_IDENTIFIER().getText();
         } else {
-            return unquote(ctx.QUOTED_STRING().getText());
+            return unquoteName(ctx, ctx.QUOTED_STRING().getText());
         }
     }
 

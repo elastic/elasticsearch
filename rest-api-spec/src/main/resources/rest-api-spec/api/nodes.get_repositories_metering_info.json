@@ -1,7 +1,7 @@
 {
   "nodes.get_repositories_metering_info": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-nodes-get-repositories-metering-info",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-nodes-get-repositories-metering-info",
       "description": "Get cluster repositories metering"
     },
     "stability": "experimental",

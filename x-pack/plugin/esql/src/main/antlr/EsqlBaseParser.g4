@@ -81,6 +81,7 @@ processingCommand
     | mmrCommand
     | highlightCommand
     | denseVectorCommand
+    | decisionCommand
     | describeCommand
     | fillNullCommand
     // in development
@@ -367,6 +368,10 @@ forkSubQueryProcessingCommand
 
 rerankCommand
     : RERANK (targetField=qualifiedName ASSIGN)? queryText=constant ON rerankFields=fields commandNamedParameters
+    ;
+
+decisionCommand
+    : DECISION decisions=fields ON inputFields=fields commandNamedParameters
     ;
 
 completionCommand

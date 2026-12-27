@@ -1,0 +1,17 @@
+steps:
+  - label: "{{matrix.BWC_VERSION}} / {{matrix.PART}}"
+    command: v$$BWC_VERSION#bwcTestPart{{matrix.PART}}
+    matrix:
+      setup:
+        BWC_VERSION: $BWC_LIST
+        PART: $BWC_PARTS
+  - label: fwc
+    matrix:
+      setup:
+        FWC_VERSION: $FWC_LIST
+  - label: "{{matrix.GRADLE_TASK}}"
+    matrix:
+      setup:
+        GRADLE_TASK:
+          - $CHECK_PART_TASKS
+          - checkRestCompat

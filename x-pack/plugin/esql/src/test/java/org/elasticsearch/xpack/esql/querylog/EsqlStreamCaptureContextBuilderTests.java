@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.esql.querylog;
 
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
-import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
@@ -19,6 +18,7 @@ import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.session.Result;
+import org.elasticsearch.xpack.esql.streaming.PageStreamPublisher;
 import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 
 import java.util.List;

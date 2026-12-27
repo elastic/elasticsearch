@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.analysis.rules;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -19,6 +20,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
+import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -86,6 +88,39 @@ public final class CollectionColumnBoundary extends Rule<LogicalPlan, LogicalPla
      */
     public static boolean isMappedParent(Expression expression) {
         return expression instanceof FieldAttribute field && field.isCollection();
+    }
+
+    /**
+     * Whether {@code NESTED_EXPAND} and {@code NESTED_ANY} find a collection by this column: a collection column, or the mapped parent
+     * of an index read without the nested type, such as a LOOKUP JOIN index, whose documents the commands then refuse to read.
+     */
+    public static boolean namesACollection(Expression expression) {
+        return isCollectionColumn(expression) || isMappedParent(expression);
+    }
+
+    /**
+     * The column of {@code output} called {@code name}, or {@code null}. A later column of the name replaces an earlier one, and a
+     * synthetic column is none.
+     */
+    @Nullable
+    public static Attribute column(List<Attribute> output, String name) {
+        Attribute column = null;
+        for (Attribute attribute : output) {
+            if (attribute.synthetic() == false && attribute.name().equals(name)) {
+                column = attribute;
+            }
+        }
+        return column;
+    }
+
+    /**
+     * Whether {@code plan} reads an index that maps a nested collection, also where a node does not know the nested type and the
+     * parent is an unsupported column, see {@link #isMappedParent}.
+     */
+    public static boolean mapsACollection(LogicalPlan plan) {
+        return plan.anyMatch(
+            p -> p instanceof EsRelation relation && relation.output().stream().anyMatch(CollectionColumnBoundary::isMappedParent)
+        );
     }
 
     /**

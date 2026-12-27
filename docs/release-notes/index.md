@@ -22,6 +22,71 @@ For Elastic's statement on post-quantum cryptography readiness and PQC support a
 % ### Fixes [elasticsearch-next-fixes]
 % *
 
+## 9.5.9 [elasticsearch-9.5.9-release-notes]
+
+### Features and enhancements [elasticsearch-9.5.9-features-enhancements]
+
+ES|QL:
+* Upgrade parquet-hadoop-bundle to 1.18.2 [#169700](https://github.com/elastic/elasticsearch/pull/169700)
+
+SQL:
+* Upgrade JLine to 3.30.17 in the CLI [#167318](https://github.com/elastic/elasticsearch/pull/167318)
+
+
+### Fixes [elasticsearch-9.5.9-fixes]
+
+Authentication:
+* Release native memory of `Inflater` and `Deflater` promptly in SAML redirect handling [#169909](https://github.com/elastic/elasticsearch/pull/169909)
+
+Codec:
+* Memory-map the doc values skip files [#168029](https://github.com/elastic/elasticsearch/pull/168029)
+
+Columnar:
+* Fix(fielddata): size array order scratch by retained values [#168849](https://github.com/elastic/elasticsearch/pull/168849)
+
+Distributed:
+* Do not render source maps in generation errors [#168852](https://github.com/elastic/elasticsearch/pull/168852)
+
+ES|QL:
+* Fix LOOKUP JOIN on keyword keys without terms [#165789](https://github.com/elastic/elasticsearch/pull/165789) (issue: [#152545](https://github.com/elastic/elasticsearch/issues/152545))
+* Fix dateline-crossing BBOX in ST_SIMPLIFY, ST_BUFFER and other spatial functions [#168928](https://github.com/elastic/elasticsearch/pull/168928)
+* Reject a non-positive `esql.values_loading_jumbo_size` [#169071](https://github.com/elastic/elasticsearch/pull/169071) (issues: [#169019](https://github.com/elastic/elasticsearch/issues/169019), [#169020](https://github.com/elastic/elasticsearch/issues/169020))
+
+Engine:
+* Release resources if engine construction fails [#168802](https://github.com/elastic/elasticsearch/pull/168802) (issue: [#164538](https://github.com/elastic/elasticsearch/issues/164538))
+
+Inference:
+* [Inference API] Accept explicit null optional fields in OpenAI chat completion chunks [#161184](https://github.com/elastic/elasticsearch/pull/161184)
+* [Inference API] Stop sending hardcoded `"n": 1` in chat completion requests [#170850](https://github.com/elastic/elasticsearch/pull/170850)
+
+Infra/Core:
+* Return read-only view from System.getProperties() [#166961](https://github.com/elastic/elasticsearch/pull/166961)
+
+Infra/Logging:
+* Stop deprecation indexing from hanging node close [#164880](https://github.com/elastic/elasticsearch/pull/164880)
+
+Machine Learning:
+* Fix out of bounds write in CQuantileSketch::reduceWithSuppliedCosts [#3330](https://github.com/elastic/ml-cpp/pull/3330)
+* Keep writing anomaly detection result input fields that are under `event.*` [#170540](https://github.com/elastic/elasticsearch/pull/170540) (issue: [#170539](https://github.com/elastic/elasticsearch/issues/170539))
+
+Mapping:
+* Fix intervals prefix on `index_prefixes` fields: count chars, not bytes, expand prefixes longer than `max_chars` up to the max clause count instead of 128, and match prefixes shorter than `min_chars` correctly [#169503](https://github.com/elastic/elasticsearch/pull/169503) (issues: [#169376](https://github.com/elastic/elasticsearch/issues/169376), [#169498](https://github.com/elastic/elasticsearch/issues/169498))
+
+Search:
+* Fix knn filters on nested vectors that returned no hits or the wrong hits [#162962](https://github.com/elastic/elasticsearch/pull/162962) (issue: [#162694](https://github.com/elastic/elasticsearch/issues/162694))
+
+Searchable Snapshots:
+* Fix dropped searchable snapshot cache evictions [#169322](https://github.com/elastic/elasticsearch/pull/169322) (issue: [#164203](https://github.com/elastic/elasticsearch/issues/164203))
+* Fix duplicated/dropped buffers in Azure uploads [#159805](https://github.com/elastic/elasticsearch/pull/159805)
+
+Security:
+* Audit X-Forwarded-For when audit is enabled at runtime [#169505](https://github.com/elastic/elasticsearch/pull/169505) (issue: [#168473](https://github.com/elastic/elasticsearch/issues/168473))
+* Create the cluster state encryption key only once every node can persist it [#167657](https://github.com/elastic/elasticsearch/pull/167657)
+* Report dynamic audit setting in security usage [#169506](https://github.com/elastic/elasticsearch/pull/169506)
+* [Encryption] Remove nodes that cannot persist the encryption key [#168548](https://github.com/elastic/elasticsearch/pull/168548)
+
+
+
 ## 9.5.8 [elasticsearch-9.5.8-release-notes]
 
 ### Features and enhancements [elasticsearch-9.5.8-features-enhancements]

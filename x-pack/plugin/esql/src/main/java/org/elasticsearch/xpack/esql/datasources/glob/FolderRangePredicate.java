@@ -36,7 +36,7 @@ public interface FolderRangePredicate {
     String identity();
 
     /**
-     * Path keys the predicate actually uses ({@code year}/{@code month}/{@code day}/{@code hour}). Seeds the
+     * Path keys the predicate actually uses ({@code year}/{@code month}/{@code day}/{@code hour}/{@code minute}). Seeds the
      * walk's pending set so a globstar one-sided query does not withdraw at the first unhinted level.
      */
     List<String> bindKeys();

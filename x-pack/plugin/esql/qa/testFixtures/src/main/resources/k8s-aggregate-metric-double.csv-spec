@@ -223,6 +223,7 @@ TS k8s, k8s_unmapped, k8s-downsampled | WHERE network.eth0.tx > 512.0 and pod ==
 ImplicitCastingWithBinaryOperatorCountFrom
 required_capability: ts_command_v0
 required_capability: aggregate_metric_double_binary_operators
+skip_columnar: the dataset sets dynamic:false, which strict columnar ignores, so its unmapped fields become mapped
 FROM k8s, k8s_unmapped, k8s-downsampled | STATS count = count(network.eth0.tx) WHERE network.eth0.tx > 512.0 BY cluster, pod | sort cluster, pod
 ;
 

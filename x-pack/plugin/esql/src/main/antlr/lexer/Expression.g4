@@ -76,7 +76,7 @@ fragment UNQUOTED_ID_BODY
 
 QUOTED_STRING
     : '"' (ESCAPE_SEQUENCE | UNESCAPED_CHARS)* '"'
-    | '"""' (~[\r\n])*? '"""' '"'? '"'?
+    | '"""' .*? '"""' '"'? '"'?
     ;
 
 INTEGER_LITERAL

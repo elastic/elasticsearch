@@ -1,7 +1,7 @@
 {
   "indices.stats": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-stats",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-stats",
       "description": "Get index statistics"
     },
     "stability": "stable",

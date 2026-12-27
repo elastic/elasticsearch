@@ -1,7 +1,7 @@
 {
   "cat.thread_pool": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cat-thread-pool",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-cat-thread-pool",
       "description": "Get thread pool statistics"
     },
     "stability": "stable",

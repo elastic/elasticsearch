@@ -1,7 +1,7 @@
 {
   "esql.delete_data_source": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-esql-data-source-delete",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-esql-delete-data-source",
       "description": "Delete one or more ES|QL data sources. Fails with 409 if any dataset references them."
     },
     "stability": "experimental",

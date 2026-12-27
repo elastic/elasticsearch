@@ -1,7 +1,7 @@
 {
   "inference.put_cohere": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-inference-put-cohere",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-inference-put-cohere",
       "description": "Create a Cohere inference endpoint"
     },
     "stability": "stable",

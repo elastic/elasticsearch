@@ -165,8 +165,11 @@ public class MapperService extends AbstractIndexComponent implements Closeable {
         "index.mapping.total_fields.ignore_dynamic_beyond_limit",
         settings -> {
             IndexMode mode = IndexSettings.MODE.get(settings);
-            boolean isLogsDBLikeIndexMode = mode == IndexMode.LOGSDB || mode == IndexMode.LOGSDB_COLUMNAR;
             final IndexVersion indexVersionCreated = IndexMetadata.SETTING_INDEX_VERSION_CREATED.get(settings);
+            if (isIgnoreDynamicBeyondLimitIgnored(mode, indexVersionCreated)) {
+                return Boolean.FALSE.toString();
+            }
+            boolean isLogsDBLikeIndexMode = mode == IndexMode.LOGSDB || mode == IndexMode.LOGSDB_COLUMNAR;
             boolean isNewIndexVersion = indexVersionCreated.between(
                 IndexVersions.LOGSDB_DEFAULT_IGNORE_DYNAMIC_BEYOND_LIMIT_BACKPORT,
                 IndexVersions.UPGRADE_TO_LUCENE_10_0_0
@@ -177,6 +180,15 @@ public class MapperService extends AbstractIndexComponent implements Closeable {
         Property.IndexScope,
         Property.ServerlessPublic
     );
+
+    /**
+     * Whether {@code index.mapping.total_fields.ignore_dynamic_beyond_limit} must be ignored: strict columnar modes can't keep the
+     * dropped fields in {@code _source}. Older indices keep honoring it.
+     */
+    public static boolean isIgnoreDynamicBeyondLimitIgnored(IndexMode mode, IndexVersion indexVersionCreated) {
+        return mode.isStrictColumnar() && indexVersionCreated.onOrAfter(IndexVersions.COLUMNAR_IGNORES_DYNAMIC_BEYOND_LIMIT);
+    }
+
     /**
      * Whether a bulk request that needs several dynamic mapping updates sends the updates of consecutive documents together
      * instead of one update per document.

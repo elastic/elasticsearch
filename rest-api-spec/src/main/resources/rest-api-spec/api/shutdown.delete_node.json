@@ -1,7 +1,7 @@
 {
   "shutdown.delete_node": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-shutdown-delete-node",
+      "url": null,
       "description": "Cancel node shutdown preparations"
     },
     "stability": "stable",

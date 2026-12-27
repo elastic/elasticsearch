@@ -84,6 +84,29 @@ public abstract class DelegatingStorageProvider implements StorageProvider {
     }
 
     @Override
+    public boolean supportsKeyRangeListing() {
+        return delegate().supportsKeyRangeListing();
+    }
+
+    /**
+     * Forwarded, because {@link StorageProvider}'s default returns {@code null} and silently
+     * disables key-range listing for delegates that implement it.
+     */
+    @Override
+    @Nullable
+    public ListingPage listObjectsRangePage(
+        StoragePath dir,
+        String namePrefix,
+        boolean recursive,
+        String startAfter,
+        @Nullable String endInclusive,
+        int maxKeys,
+        @Nullable String token
+    ) throws IOException {
+        return delegate().listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
+    }
+
+    @Override
     public StorageChildren listChildren(StoragePath prefix, int limit) throws IOException {
         return delegate().listChildren(prefix, limit);
     }

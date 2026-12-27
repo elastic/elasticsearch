@@ -1,7 +1,7 @@
 {
   "inference.decision": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-inference-decision",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-inference-decision",
       "description": "Perform decision inference on the service"
     },
     "stability": "experimental",

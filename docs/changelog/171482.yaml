@@ -1,0 +1,6 @@
+area: Search
+issues:
+ - 171464
+pr: 171482
+summary: Skip multiterm breaker charge for prefix and range queries matching few terms
+type: bug

@@ -134,8 +134,8 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
     }
 
     /// Withholds the completion signal of search recovery warming so that the timeout side of the race in
-    /// [#searchRecoveryWarmingListener] wins deterministically, without having to slow warming down. Warming itself still runs
-    /// for real; only the notification that it finished is deferred until [#releaseSearchWarmingCompletion()].
+    /// [SearchRecoveryWarmingWaitService#registerRecoveryWait] wins deterministically, without having to slow warming down. Warming
+    /// itself still runs for real; only the notification that it finished is deferred until [#releaseSearchWarmingCompletion()].
     public void holdSearchWarmingCompletion() {
         assertTrue(searchWarmingCompletionGate.compareAndSet(null, new SubscribableListener<>()));
     }
@@ -244,12 +244,13 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
                 () -> {},
                 SubscribableListener.newSucceeded(Map.of()),
                 recoveryCancelled::get,
-                searchRecoveryWarmingListener(
+                recoveryWaitService.registerRecoveryWait(
                     new SearchRecoveryTimeout(TimeValue.timeValueMinutes(1), TimeoutContext.RESHARD_SPLIT_TARGET),
                     clusterStateSupplier,
                     indexShard,
                     directory,
                     totalBytesToWarm(endTargetsToWarm),
+                    ActionListener.noop(),
                     () -> recoveryCancelled.set(true),
                     ActionListener.runBefore(fullWarmingListener, () -> shardOpenReadyListener.onResponse(null))
                 )

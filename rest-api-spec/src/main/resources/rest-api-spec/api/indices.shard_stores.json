@@ -1,7 +1,7 @@
 {
   "indices.shard_stores": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-shard-stores",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-shard-stores",
       "description": "Get index shard stores"
     },
     "stability": "stable",

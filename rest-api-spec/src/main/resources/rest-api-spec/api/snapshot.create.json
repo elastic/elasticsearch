@@ -1,7 +1,7 @@
 {
   "snapshot.create": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-create",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-snapshot-create",
       "description": "Create a snapshot"
     },
     "stability": "stable",

@@ -74,6 +74,13 @@ public final class IndexResolution {
         this.failures = failures;
     }
 
+    /**
+     * This resolution with the names under which the query may read its indices.
+     */
+    public IndexResolution withGrantedNames(GrantedNames grantedNames) {
+        return isValid() ? new IndexResolution(index.withGrantedNames(grantedNames), null, resolvedIndices, failures) : this;
+    }
+
     public boolean matches(String indexName) {
         return isValid() && this.index.name().equals(indexName);
     }

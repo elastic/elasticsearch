@@ -1,7 +1,7 @@
 {
   "indices.add_block": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-add-block",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-add-block",
       "description": "Add an index block"
     },
     "stability": "stable",

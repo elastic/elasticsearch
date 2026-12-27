@@ -1,7 +1,7 @@
 {
   "searchable_snapshots.cache_stats": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-searchable-snapshots-cache-stats",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-searchable-snapshots-cache-stats",
       "description": "Get cache statistics"
     },
     "stability": "experimental",

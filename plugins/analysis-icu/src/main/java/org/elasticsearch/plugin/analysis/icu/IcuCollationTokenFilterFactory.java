@@ -25,6 +25,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
 
 /**
  * An ICU based collation token filter. There are two ways to configure collation:
@@ -53,7 +54,10 @@ public class IcuCollationTokenFilterFactory extends AbstractTokenFilterFactory {
         if (rules != null) {
             Exception failureToResolve = null;
             try {
-                rules = Streams.copyToString(Files.newBufferedReader(environment.configDir().resolve(rules), StandardCharsets.UTF_8));
+                Path rulesFile = environment.configDir().resolve(rules);
+                String fileRules = Streams.copyToString(Files.newBufferedReader(rulesFile, StandardCharsets.UTF_8));
+                Analysis.validateResourceContent(fileRules, "rules", rulesFile);
+                rules = fileRules;
             } catch (IOException | SecurityException | InvalidPathException e) {
                 failureToResolve = e;
             }

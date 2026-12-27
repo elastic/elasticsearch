@@ -12,10 +12,13 @@ import software.amazon.awssdk.regions.Region;
 
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.ValidationException;
+import org.elasticsearch.core.Nullable;
 
 import java.net.URI;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Predicate;
 
@@ -67,8 +70,13 @@ final class S3EndpointCheck {
     /** PrivateLink tails, {@code .<service>.<region>.vpce.<suffix>}; the customer's endpoint id precedes one. */
     private static final Set<String> S3_VPCE_TAILS;
     private static final Set<String> STS_VPCE_TAILS;
+    /** Region named by each regional S3 host and by each S3 PrivateLink tail. The global host names none, so is absent. */
+    private static final Map<String, String> S3_HOST_REGIONS;
+    private static final Map<String, String> S3_VPCE_TAIL_REGIONS;
 
     static {
+        Map<String, String> s3HostRegions = new HashMap<>();
+        Map<String, String> s3TailRegions = new HashMap<>();
         Set<String> s3Hosts = new HashSet<>();
         Set<String> stsHosts = new HashSet<>();
         Set<String> s3Tails = new HashSet<>();
@@ -85,6 +93,7 @@ final class S3EndpointCheck {
             suffix = suffix.toLowerCase(Locale.ROOT);
             for (String label : S3_SERVICE_LABELS) {
                 s3Hosts.add(label + "." + id + "." + suffix);
+                s3HostRegions.put(label + "." + id + "." + suffix, id);
             }
             for (String label : STS_SERVICE_LABELS) {
                 stsHosts.add(label + "." + id + "." + suffix);
@@ -92,7 +101,9 @@ final class S3EndpointCheck {
             // The historical spelling, generated for every region; some names resolve to nothing, but each is
             // built from SDK metadata rather than from the configured value.
             s3Hosts.add(S3_SERVICE + "-" + id + "." + suffix);
+            s3HostRegions.put(S3_SERVICE + "-" + id + "." + suffix, id);
             s3Tails.add("." + S3_SERVICE + "." + id + ".vpce." + suffix);
+            s3TailRegions.put("." + S3_SERVICE + "." + id + ".vpce." + suffix, id);
             stsTails.add("." + STS_SERVICE + "." + id + ".vpce." + suffix);
         }
         // The global endpoints name no region but pin the host: with an endpoint set, cross-region redirects are
@@ -105,10 +116,45 @@ final class S3EndpointCheck {
         S3_ENDPOINT_HOSTS = Set.copyOf(s3Hosts);
         STS_ENDPOINT_HOSTS = Set.copyOf(stsHosts);
         S3_VPCE_TAILS = Set.copyOf(s3Tails);
+        S3_HOST_REGIONS = Map.copyOf(s3HostRegions);
+        S3_VPCE_TAIL_REGIONS = Map.copyOf(s3TailRegions);
         STS_VPCE_TAILS = Set.copyOf(stsTails);
     }
 
     private S3EndpointCheck() {}
+
+    /**
+     * Whether {@code host} is an AWS S3 endpoint: a regional or global S3 host, or an S3 PrivateLink host. Anything else (an
+     * S3-compatible store, an EC2 or load balancer name, a look-alike) is not, whatever its domain.
+     */
+    static boolean isAwsS3Host(@Nullable String host) {
+        return host != null && host.isEmpty() == false && isPermittedHost(host, S3_SERVICE);
+    }
+
+    /**
+     * The AWS region named by an AWS S3 endpoint host, or {@code null} for a host that is not one and for the global
+     * {@code s3.amazonaws.com}, which names none.
+     */
+    @Nullable
+    static String awsS3Region(@Nullable String host) {
+        if (isAwsS3Host(host) == false) {
+            return null;
+        }
+        String normalized = host.toLowerCase(Locale.ROOT);
+        if (normalized.endsWith(".")) {
+            normalized = normalized.substring(0, normalized.length() - 1);
+        }
+        String region = S3_HOST_REGIONS.get(normalized);
+        if (region != null) {
+            return region;
+        }
+        for (var tail : S3_VPCE_TAIL_REGIONS.entrySet()) {
+            if (normalized.endsWith(tail.getKey())) {
+                return tail.getValue();
+            }
+        }
+        return null;
+    }
 
     /** Adds one error per refused value. A blank value is valid: the SDK then resolves from the region. */
     static void validate(S3Configuration config, Predicate<String> allowedByOperator, ValidationException errors) {

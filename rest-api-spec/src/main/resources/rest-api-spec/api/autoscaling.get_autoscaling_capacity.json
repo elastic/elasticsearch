@@ -1,7 +1,7 @@
 {
   "autoscaling.get_autoscaling_capacity": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-autoscaling-get-autoscaling-capacity",
+      "url": "https://www.elastic.co/docs/deploy-manage/autoscaling",
       "description": "Get the autoscaling capacity"
     },
     "stability": "stable",

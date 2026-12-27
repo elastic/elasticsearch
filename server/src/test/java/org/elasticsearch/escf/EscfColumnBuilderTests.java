@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
+import static org.elasticsearch.sourcebatch.SliceTestUtils.slice;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 
@@ -472,7 +473,7 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertTrue(sparseColumn.hasPresentDoc());
         // a window that does not contain the present document
         if (presentDoc > 0) {
-            assertFalse(sparseColumn.sliceInternal(0, presentDoc).hasPresentDoc());
+            assertFalse(slice(sparseColumn, 0, presentDoc).hasPresentDoc());
         }
 
         assertFalse(EscfColumn.from(builder().finish(0)).hasPresentDoc());
@@ -490,7 +491,7 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertNull("after from(), dense column still has null validity", col.validity);
 
         // Slice a dense column: the window must also be null.
-        EscfColumn slice = col.sliceInternal(1, 2);
+        EscfColumn slice = slice(col, 1, 3);
         assertNull("slicing a dense column produces a null validity", slice.validity);
 
         // Round-trip through codec; the validity stays null.

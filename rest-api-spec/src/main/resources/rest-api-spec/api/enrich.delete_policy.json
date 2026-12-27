@@ -1,7 +1,7 @@
 {
   "enrich.delete_policy": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-enrich-delete-policy",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-enrich-delete-policy",
       "description": "Delete an enrich policy"
     },
     "stability": "stable",

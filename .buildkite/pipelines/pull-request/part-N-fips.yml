@@ -1,0 +1,17 @@
+# Template of one pipeline per check part, part-1 to part-<parts> of .ci/test-parts/check.json, with $PART the
+# part number. See .buildkite/scripts/pull-request/pipeline.ts.
+config:
+  allow-labels:
+    - test-fips
+steps:
+  - label: part-$PART-fips
+    command: .ci/scripts/run-gradle.sh -Dignore.tests.seed -Dtests.fips.enabled=true -Dtests.fips.mode=140-2 checkPart$PART
+    timeout_in_minutes: 300
+    agents:
+      provider: gcp
+      image: family/elasticsearch-ubuntu-2404
+      machineType: ${GCP_SPOT_32_MACHINE_TYPE?}
+      diskType: ${GCP_SPOT_32_DISK_TYPE?}
+      buildDirectory: /dev/shm/bk
+      preemptible: true
+      spotZones: "${GCP_SPOT_32_ZONES?}"

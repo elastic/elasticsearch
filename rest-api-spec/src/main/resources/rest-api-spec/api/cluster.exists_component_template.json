@@ -1,7 +1,7 @@
 {
   "cluster.exists_component_template": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cluster-put-component-template",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-cluster-put-component-template",
       "description": "Check component templates"
     },
     "stability": "stable",

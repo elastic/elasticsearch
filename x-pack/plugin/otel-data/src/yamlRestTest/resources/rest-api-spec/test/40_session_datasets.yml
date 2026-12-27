@@ -636,3 +636,75 @@ setup:
   - match: { template.settings.index.sort.field: ["resource.attributes.service.name"] }
   - is_false: template.mappings.properties.client_log_marker
   - is_false: template.mappings.properties.client_trace_marker
+
+---
+"client session mappings apply only to client datasets":
+  - do:
+      indices.simulate_index_template:
+        name: logs-browser.otel-production
+  - match: { template.mappings.properties.resource.properties.attributes.properties.service\.name.type: keyword }
+  - match: { template.mappings.properties.resource.properties.attributes.properties.service\.name.ignore_above: 1024 }
+  - match: { template.mappings.properties.attributes.properties.session\.id.type: keyword }
+  - match: { template.mappings.properties.attributes.properties.session\.id.ignore_above: 1024 }
+  - do:
+      indices.simulate_index_template:
+        name: traces-android.otel-production
+  - match: { template.mappings.properties.resource.properties.attributes.properties.service\.name.type: keyword }
+  - match: { template.mappings.properties.resource.properties.attributes.properties.service\.name.ignore_above: 1024 }
+  - match: { template.mappings.properties.attributes.properties.session\.id.type: keyword }
+  - match: { template.mappings.properties.attributes.properties.session\.id.ignore_above: 1024 }
+  # The shared templates must keep mapping these fields dynamically
+  - do:
+      indices.simulate_index_template:
+        name: logs-generic.otel-production
+  - is_false: template.mappings.properties.resource.properties.attributes.properties.service\.name
+  - is_false: template.mappings.properties.attributes.properties.session\.id
+  - do:
+      indices.simulate_index_template:
+        name: traces-generic.otel-production
+  - is_false: template.mappings.properties.resource.properties.attributes.properties.service\.name
+  - is_false: template.mappings.properties.attributes.properties.session\.id
+  - do:
+      indices.simulate_index_template:
+        name: metrics-generic.otel-default
+  - is_false: template.mappings.properties.resource.properties.attributes.properties.service\.name
+  - do:
+      indices.simulate_index_template:
+        name: metrics-service_summary.1m.otel-default
+  - is_false: template.mappings.properties.resource.properties.attributes.properties.service\.name
+
+---
+"OTel client logs can switch to time series through their custom component":
+  - do:
+      cluster.put_component_template:
+        name: logs-client.otel@custom
+        body:
+          template:
+            settings:
+              index.mode: time_series
+              index.routing_path: ["resource.attributes.*"]
+              index.sort.field: ["_tsid", "@timestamp"]
+              index.sort.order: ["asc", "desc"]
+  - do:
+      indices.simulate_index_template:
+        name: logs-browser.otel-production
+  - match: { template.settings.index.mode: time_series }
+  - match: { template.settings.index.sort.field: ["_tsid", "@timestamp"] }
+  - match: { template.settings.index.sort.order: ["asc", "desc"] }
+  - do:
+      indices.create_data_stream:
+        name: logs-browser.otel-timeseries
+  - do:
+      indices.get_data_stream:
+        name: logs-browser.otel-timeseries
+  - set: { data_streams.0.indices.0.index_name: backing_index }
+  - do:
+      indices.get_settings:
+        index: $backing_index
+  - match: { .$backing_index.settings.index.mode: time_series }
+  # The other logs datasets are not affected
+  - do:
+      indices.simulate_index_template:
+        name: logs-generic.otel-production
+  - match: { template.settings.index.mode: logsdb }
+  - match: { template.settings.index.sort.field: ["resource.attributes.host.name", "@timestamp"] }

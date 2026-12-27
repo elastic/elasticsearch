@@ -40,8 +40,10 @@ public interface StorageProviderFactory {
 
     /**
      * Tests whether the storage backend described by {@code config} is reachable. The default implementation
-     * throws {@link TestConnectionNotSupportedException}; storage backends that support a lightweight probe (e.g. a
-     * bucket HEAD or a service-account ping) should override this.
+     * does nothing (the type has no probe, so the test succeeds); storage backends that support a lightweight
+     * probe (e.g. a caller-identity call or a service-account ping) should override this. Configurations the
+     * probe cannot meaningfully verify (anonymous access, credentials scoped narrower than the probe) must return
+     * normally rather than throw.
      *
      * <p>Called from {@code DataSourceModule.testConnection} on a GENERIC thread — blocking I/O is allowed.
      *
@@ -50,9 +52,7 @@ public interface StorageProviderFactory {
      * @throws IOException if the probe fails due to a network or I/O error
      * @throws RuntimeException if the probe fails due to authentication or permission errors
      */
-    default void testConnection(Map<String, Object> config) throws IOException {
-        throw new TestConnectionNotSupportedException("data source type does not support connection testing");
-    }
+    default void testConnection(Map<String, Object> config) throws IOException {}
 
     /**
      * Per-query overload that takes a configuration map.
@@ -217,7 +217,7 @@ public interface StorageProviderFactory {
 
     /**
      * Returns a factory that delegates all methods to {@code base} but overrides
-     * {@link #testConnection(Map)} to call {@code probe} instead of throwing {@link TestConnectionNotSupportedException}.
+     * {@link #testConnection(Map)} to call {@code probe}.
      */
     static StorageProviderFactory withTestConnection(StorageProviderFactory base, TestProbe probe) {
         return new StorageProviderFactory() {

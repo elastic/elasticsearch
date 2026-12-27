@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.hamcrest.Matchers.contains;
@@ -36,14 +37,15 @@ public class NestedEsFieldTests extends ESTestCase {
     }
 
     private static NestedEsField nested(Map<String, EsField> nestedFields) {
-        return new NestedEsField(parent(Map.of()), nestedFields);
+        return new NestedEsField(parent(Map.of()), nestedFields, Set.of());
     }
 
     /** As a schema field, the fields under the parent of nested objects are those of one nested object, and not its properties. */
     public void testTheChildrenAreTheNestedFields() {
         NestedEsField field = new NestedEsField(
             parent(Map.of("stray", value("stray", DataType.LONG))),
-            Map.of("qty", value("qty", DataType.LONG))
+            Map.of("qty", value("qty", DataType.LONG)),
+            Set.of()
         );
         assertThat(field.children().keySet(), contains("qty"));
         assertThat(field.getProperties().keySet(), contains("stray"));
@@ -100,7 +102,7 @@ public class NestedEsFieldTests extends ESTestCase {
     public void testOnlyAFieldOfTheNestedTypeIsTheParentOfNestedObjects() {
         for (DataType type : List.of(DataType.OBJECT, DataType.UNSUPPORTED, DataType.KEYWORD)) {
             EsField field = new EsField("items", type, Map.of(), false, EsField.TimeSeriesFieldType.NONE);
-            expectThrows(AssertionError.class, () -> new NestedEsField(field, Map.of("qty", value("qty", DataType.LONG))));
+            expectThrows(AssertionError.class, () -> new NestedEsField(field, Map.of("qty", value("qty", DataType.LONG)), Set.of()));
         }
     }
 
@@ -134,7 +136,7 @@ public class NestedEsFieldTests extends ESTestCase {
     /** It is written as a plain {@link EsField}, so the bytes are those of the field without the nested fields. */
     public void testIsWrittenAsEsField() throws IOException {
         EsField plain = parent(Map.of());
-        assertEquals(wireBytes(plain), wireBytes(new NestedEsField(plain, Map.of("qty", value("qty", DataType.LONG)))));
+        assertEquals(wireBytes(plain), wireBytes(new NestedEsField(plain, Map.of("qty", value("qty", DataType.LONG)), Set.of())));
     }
 
     private static BytesReference wireBytes(EsField field) throws IOException {

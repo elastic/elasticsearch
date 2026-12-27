@@ -206,7 +206,6 @@ public class IntoColumnarBatchPathTests extends AbstractShardBatchMapperResolveT
                         batch,
                         new ShardContext(mapperService, serviceSettings),
                         0,
-                        rows,
                         resolution,
                         Engine.Operation.Origin.PRIMARY,
                         BytesRefRecycler.NON_RECYCLING_INSTANCE,

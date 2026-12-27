@@ -1,7 +1,7 @@
 {
   "ml.delete_forecast": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ml-delete-forecast",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-ml-delete-forecast",
       "description": "Delete forecasts from a job"
     },
     "stability": "stable",

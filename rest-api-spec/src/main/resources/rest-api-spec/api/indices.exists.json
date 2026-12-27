@@ -1,7 +1,7 @@
 {
   "indices.exists": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-exists",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-exists",
       "description": "Check indices"
     },
     "stability": "stable",

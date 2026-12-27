@@ -245,7 +245,7 @@ public class PartitionSpecTests extends ESTestCase {
         );
         assertThat(e.getMessage(), containsString("unknown transform"));
         assertThat(e.getMessage(), containsString("bucket"));
-        assertThat(e.getMessage(), containsString("identity, year, month, day, hour"));
+        assertThat(e.getMessage(), containsString("identity, year, month, day, hour, minute"));
     }
 
     public void testValidateRejectsNoneEvenWhenUnparseable() {
@@ -309,8 +309,19 @@ public class PartitionSpecTests extends ESTestCase {
     }
 
     public void testRejectUnknownTransform() {
-        assertReject("bucket(ts)", "bucket", "identity, year, month, day, hour");
-        assertReject("truncate(ts)", "truncate", "identity, year, month, day, hour");
+        assertReject("bucket(ts)", "bucket", "identity, year, month, day, hour, minute");
+        assertReject("truncate(ts)", "truncate", "identity, year, month, day, hour, minute");
+    }
+
+    public void testParseMinuteTransform() {
+        PartitionSpec spec = PartitionSpec.parse("year(ts), month(ts), day(ts), hour(ts), minute(ts)");
+        assertEquals(Transform.MINUTE, spec.fields().get(4).transform());
+        assertEquals("minute", spec.fields().get(4).key());
+        assertEquals(spec, PartitionSpec.parse(spec.toSpecString()));
+    }
+
+    public void testRejectMinuteWithoutColumn() {
+        assertReject("minute()", "missing a column", "minute(column)");
     }
 
     public void testRejectUnknownUnit() {
@@ -455,7 +466,7 @@ public class PartitionSpecTests extends ESTestCase {
 
     public void testRejectLagWithoutTemporalBind() {
         assertReject("lag(nope, 15m)", "nope", "no temporal bind");
-        assertReject("year(ts), lag(nope, 15m)", "nope", "year/month/day/hour");
+        assertReject("year(ts), lag(nope, 15m)", "nope", "year/month/day/hour/minute");
     }
 
     public void testRejectNegativeAndUnparseableLag() {

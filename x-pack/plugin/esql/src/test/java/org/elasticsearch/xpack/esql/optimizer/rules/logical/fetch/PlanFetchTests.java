@@ -11,6 +11,7 @@ import org.apache.logging.log4j.Level;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.data.DocVector;
+import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexVersion;
@@ -632,27 +633,74 @@ public class PlanFetchTests extends ESTestCase {
     }
 
     /**
-     * With {@code AUTO}, a {@code FORK} stays eager: its cost is not modeled yet. The rule logs why at debug level.
+     * With {@code AUTO}, a {@code FORK} whose fetch loads {@code _source} gets the fetch phase, also over one shard. The
+     * data node cuts the rows of each branch, but only the coordinator drops the rows the cut after the merge doesn't keep.
      */
-    @TestLogging(value = "org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch.PlanFetch:DEBUG", reason = "asserts the DEBUG event")
-    public void testAutoKeepsAForkEager() {
+    public void testAutoFetchesAForkThatLoadsTheSourceOfOneShard() {
         assumeQuerySnapshot();
         String query = "FROM employees METADATA _source" + FORK_BRANCHES + " | SORT hire_date DESC | LIMIT 10 | KEEP first_name, _source";
+        FetchExec fetch = single(plan(employeesWithShards(1), query, AUTO, configuration(Settings.EMPTY)), FetchExec.class);
+        assertThat(names(fetch.fetchedAttributes()), containsInAnyOrder("first_name", "_source"));
+    }
+
+    /**
+     * With {@code AUTO}, a {@code FUSE} whose fetch loads a {@code text} field gets the fetch phase. The round trip is paid
+     * anyway, so the fetch loads the other columns too.
+     */
+    public void testAutoFetchesAFuseThatLoadsAText() {
+        assumeQuerySnapshot();
+        String query = "FROM books METADATA _id, _index, _score"
+            + " | FORK (WHERE year > 1900 | SORT year DESC | LIMIT 50) (WHERE year < 2000 | SORT year DESC | LIMIT 50)"
+            + " | FUSE | SORT _score DESC | LIMIT 10 | KEEP title, book_no, _score";
+        FetchExec fetch = single(plan(books(), query, AUTO, configuration(Settings.EMPTY)), FetchExec.class);
+        assertThat(namesAndTypes(fetch.fetchedAttributes()), containsInAnyOrder("title:TEXT", "book_no:KEYWORD"));
+    }
+
+    /**
+     * With {@code AUTO}, a {@code FORK} whose fetch loads neither {@code _source} nor a {@code text} field saves too little
+     * to pay for the round trip. The rule logs why at debug level.
+     */
+    @TestLogging(value = "org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch.PlanFetch:DEBUG", reason = "asserts the DEBUG event")
+    public void testAutoKeepsAForkWithoutSourceOrTextEager() {
+        assumeQuerySnapshot();
+        String query = "FROM employees" + FORK_BRANCHES + " | SORT hire_date DESC | LIMIT 10 | KEEP first_name, emp_no, hire_date";
         MockLog.assertThatLogger(
-            () -> assertEager(plan(employeesWithShards(3), query, AUTO, configuration(Settings.EMPTY))),
+            () -> assertEager(plan(query, AUTO)),
             PlanFetch.class,
             new MockLog.SeenEventExpectation(
-                "a fork",
+                "no large column",
                 PlanFetch.class.getCanonicalName(),
                 Level.DEBUG,
-                "fetch phase not planned: the cost of the fetch phase of a [FORK] is not modeled yet"
+                "fetch phase not planned: the fetch loads no [_source] or [text] field, so it saves too little to pay for its round trip"
             )
         );
-        assertThat(
-            "the plan can use the fetch phase",
-            plan(employeesWithShards(3), query, ALWAYS, configuration(Settings.EMPTY)).collect(FetchExec.class),
-            hasSize(1)
+        assertThat("the plan can use the fetch phase", plan(query, ALWAYS).collect(FetchExec.class), hasSize(1));
+    }
+
+    /**
+     * With {@code AUTO}, the branches of a {@code FORK} must keep at least twice the rows of the cut after the merge, so
+     * that the cut drops at least half of them. One row less keeps the plan eager.
+     */
+    @TestLogging(value = "org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch.PlanFetch:DEBUG", reason = "asserts the DEBUG event")
+    public void testAutoNeedsBranchesThatKeepTwiceTheRowsOfTheCut() {
+        assumeQuerySnapshot();
+        String query = "FROM employees METADATA _source"
+            + " | FORK (WHERE salary > 1000 | SORT hire_date DESC | LIMIT 10) (WHERE languages > 2 | SORT hire_date DESC | LIMIT %s)"
+            + " | SORT hire_date DESC | LIMIT 10 | KEEP _source";
+        String fewer = Strings.format(query, 9);
+        MockLog.assertThatLogger(
+            () -> assertEager(plan(fewer, AUTO)),
+            PlanFetch.class,
+            new MockLog.SeenEventExpectation(
+                "few branch rows",
+                PlanFetch.class.getCanonicalName(),
+                Level.DEBUG,
+                "fetch phase not planned: the branches of the [FORK] keep [19] rows, fewer than twice the [10] rows of the cut,"
+                    + " so the fetch saves too little to pay for its round trip"
+            )
         );
+        assertThat("the plan can use the fetch phase", plan(fewer, ALWAYS).collect(FetchExec.class), hasSize(1));
+        assertThat("twice is enough", plan(Strings.format(query, 10), AUTO).collect(FetchExec.class), hasSize(1));
     }
 
     /**
@@ -1342,16 +1390,13 @@ public class PlanFetchTests extends ESTestCase {
         assertThat(plan(query, ALWAYS, configuration, PlanFetch.SNAPSHOT_MINIMUM).collect(FetchExec.class), hasSize(1));
     }
 
-    /** A {@code FORK} that fetches takes the query's snapshot. The same {@code FORK} loading every column eagerly doesn't. */
+    /** A {@code FORK} that fetches takes the query's snapshot. The fetch after a plain {@code TopN} doesn't. */
     public void testAForkThatFetchesNeedsASnapshot() {
         assumeQuerySnapshot();
         String query = "FROM employees" + FORK_BRANCHES + " | SORT hire_date DESC | LIMIT 10 | KEEP first_name, emp_no, hire_date";
         LogicalPlan fetched = logicalPlan(query, ALWAYS);
         assertThat(fetched.collect(Fetch.class), hasSize(1));
         assertTrue(QuerySnapshots.needed(fetched, TransportVersion.current()));
-        LogicalPlan eager = logicalPlan(query, DISABLED);
-        assertThat(eager.collect(Fetch.class), empty());
-        assertFalse(QuerySnapshots.needed(eager, TransportVersion.current()));
         LogicalPlan topN = logicalPlan(BASIC, ALWAYS);
         assertThat(topN.collect(Fetch.class), hasSize(1));
         assertFalse("the fetch after a plain TopN keeps its own contexts", QuerySnapshots.needed(topN, TransportVersion.current()));

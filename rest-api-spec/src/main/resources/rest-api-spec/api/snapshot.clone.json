@@ -1,7 +1,7 @@
 {
   "snapshot.clone": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-clone",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-snapshot-clone",
       "description": "Clone a snapshot"
     },
     "stability": "stable",

@@ -27,7 +27,14 @@ public class SystemIndexStreamReader {
         this.client = client;
     }
 
+    /** The metadata of a stream and the version of the document it was read from, for a write that depends on that read. */
+    public record StoredStream(StreamMetadata metadata, long seqNo, long primaryTerm) {}
+
     public void getStreamMetadata(String streamId, ActionListener<StreamMetadata> listener) {
+        getStoredStream(streamId, listener.map(StoredStream::metadata));
+    }
+
+    public void getStoredStream(String streamId, ActionListener<StoredStream> listener) {
         client.prepareGet(INDEX, streamId).setRouting(streamId).execute(ActionListener.wrap(get -> {
             if (get.isExists() == false) {
                 throw new ResourceNotFoundException(streamId);
@@ -38,7 +45,7 @@ public class SystemIndexStreamReader {
                 // page, which is not a stream.
                 throw new ResourceNotFoundException(streamId);
             }
-            listener.onResponse(metadata);
+            listener.onResponse(new StoredStream(metadata, get.getSeqNo(), get.getPrimaryTerm()));
         }, e -> {
             if (ExceptionsHelper.unwrapCause(e) instanceof IndexNotFoundException) {
                 listener.onFailure(new ResourceNotFoundException(streamId));

@@ -1,7 +1,7 @@
 {
   "indices.split": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-split",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-split",
       "description": "Split an index"
     },
     "stability": "stable",

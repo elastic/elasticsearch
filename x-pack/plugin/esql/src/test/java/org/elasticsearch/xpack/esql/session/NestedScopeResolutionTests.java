@@ -195,6 +195,7 @@ public class NestedScopeResolutionTests extends ESTestCase {
             false,
             false,
             false,
+            false,
             null,
             (options, expressions, returnLocalAll) -> Map.of(),
             null,

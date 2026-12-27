@@ -22,8 +22,9 @@ import java.util.Map;
  *
  * The listener is started once analysis is complete and compute is about to start, delivering
  * the schema and pages to the REST layer before the transport action's own response arrives.
- * This keeps the transport task alive until the stream ends, so
- * {@link org.elasticsearch.rest.action.RestCancellableNodeClient} and task cancellation work correctly.
+ * This keeps the transport task alive until the stream ends, so task cancellation works correctly, as does
+ * {@link org.elasticsearch.rest.action.RestCancellableNodeClient}, which cancels the query on a disconnect with
+ * {@code store: none}. With the other modes see {@link RestEsqlStreamQueryAction}.
  */
 public class EsqlStreamQueryRequest extends EsqlQueryRequest {
 
@@ -56,8 +57,9 @@ public class EsqlStreamQueryRequest extends EsqlQueryRequest {
     }
 
     /**
-     * Whether the stream keeps no pages ({@code store} {@code none}), so the rows go to the client as they are produced and the
-     * stream's own {@code max_rows} and {@code max_bytes} are the only bounds on them.
+     * Whether the query runs without an implicit {@code LIMIT}, because the rows go to the client as they are produced.
+     * A REST stream with {@code store} {@code none} is then bounded by its {@code max_rows} and {@code max_bytes}.
+     * An internal stream is bounded only by the {@code LIMIT} of the query and by the demand and cancellation of its listener.
      */
     @Override
     public boolean unlimitedResults() {

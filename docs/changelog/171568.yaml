@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171568
+summary: Stream CSV schema inference in O(cols)
+type: bug

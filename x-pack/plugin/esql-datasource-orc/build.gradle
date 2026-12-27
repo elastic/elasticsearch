@@ -41,7 +41,9 @@ dependencies {
 
   implementation("org.apache.orc:orc-core:${versions.orc}") {
     exclude group: 'org.slf4j', module: 'slf4j-api'
-    // Compression libraries provided by esql-datasource-compression-libs parent plugin or server
+    // Compression libraries provided by esql-datasource-compression-libs parent plugin or server.
+    // zstd-jni is excluded because esql-datasource-compression-libs no longer ships it at runtime;
+    // OrcFormatReader selects aircompressor for ZSTD via orc.compression.zstd.impl=java.
     exclude group: 'io.airlift', module: 'aircompressor'
     exclude group: 'com.github.luben', module: 'zstd-jni'
     exclude group: 'org.xerial.snappy', module: 'snappy-java'
@@ -85,11 +87,12 @@ dependencies {
   testImplementation project(':test:framework')
   testImplementation(testArtifact(project(xpackModule('core'))))
   testImplementation project(xpackModule('esql:qa:testFixtures'))
-  // At runtime these are provided by esql-datasource-compression-libs parent plugin;
+  // At runtime aircompressor and snappy-java are provided by esql-datasource-compression-libs;
   // at test time we need them explicitly since there's no parent plugin classloader.
   // lz4-java is already on the test classpath via server → libs/lz4.
+  // zstd-jni is intentionally absent to match production (esql-datasource-compression-libs
+  // dropped zstd-jni from runtime in favor of PanamaZstd).
   testImplementation "io.airlift:aircompressor:${versions.aircompressor}"
-  testImplementation "com.github.luben:zstd-jni:${versions.zstdJni}"
   testImplementation "org.xerial.snappy:snappy-java:${versions.snappyJava}"
   // ORC's HadoopShimsCurrent references HdfsDataOutputStream$SyncFlag which triggers
   // NoClassDefFoundError if hadoop-hdfs-client is absent. A stub class in
@@ -98,7 +101,7 @@ dependencies {
   // HDFS-specific code path is never executed. This eliminates the 5.3 MB hadoop-hdfs-client jar.
 }
 
-// Compression libraries (aircompressor, zstd-jni, snappy-java) are provided by
+// Compression libraries (aircompressor, snappy-java) are provided by
 // esql-datasource-compression-libs parent plugin; lz4-java by the server (libs/lz4).
 
 tasks.named("javadoc").configure {

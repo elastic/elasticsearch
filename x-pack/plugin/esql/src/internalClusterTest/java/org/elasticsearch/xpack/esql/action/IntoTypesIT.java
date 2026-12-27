@@ -259,6 +259,9 @@ public class IntoTypesIT extends AbstractEsqlIntegTestCase {
                     );
                     writeColumns(destination, type.name());
                     writeColumns(destination, type.name());
+                    // There is a destination for each type and mode. All of them open at once, on every node that holds a copy,
+                    // can be more files than the test JVM may have open.
+                    assertAcked(indicesAdmin().prepareDelete(destination));
                 } catch (Exception | AssertionError e) {
                     problems.put(indexMode + " " + type.name(), ExceptionsHelper.stackTrace(e));
                 }
@@ -313,7 +316,10 @@ public class IntoTypesIT extends AbstractEsqlIntegTestCase {
                 continue;
             }
             try {
-                writeAndCheck(type, "types-" + indexMode + "-" + dynamic + "-" + type.name(), indexMode, dynamic);
+                String destination = "types-" + indexMode + "-" + dynamic + "-" + type.name();
+                writeAndCheck(type, destination, indexMode, dynamic);
+                // Like in testEveryTypeIsWrittenTwiceToADynamicDestination, the destinations are not all left open
+                assertAcked(indicesAdmin().prepareDelete(destination));
             } catch (Exception | AssertionError e) {
                 problems.put(type.name(), ExceptionsHelper.stackTrace(e));
             }

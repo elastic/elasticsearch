@@ -11,6 +11,7 @@ import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.datasources.cache.CountingInputStream;
 import org.elasticsearch.xpack.esql.datasources.spi.RecordSplitter;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -74,6 +75,25 @@ final class RecordBoundaryProbe {
      * a query cut at a wide stride should not be expected to see it.
      */
     static final long MAX_DRAIN_BYTES = 128 * 1024;
+
+    /**
+     * Initial probe window for {@link #advancingBoundaries} before doubling up to {@code maxRecordBytes}.
+     * Tied directly to {@link #MAX_DRAIN_BYTES} so the two cannot drift: 128 KiB is the largest window that
+     * {@link ProbeStream} still drains to keep the pooled connection reusable after a typical short record,
+     * while resolving large records (such as NDJSON lines) up to 128 KiB in a single request. Doubling from
+     * 128 KiB (128 KiB, 256 KiB, 512 KiB, 1 MiB) reaches the default 1 MiB record cap in at most four requests.
+     */
+    static final long INITIAL_ADVANCING_PROBE_WINDOW = MAX_DRAIN_BYTES;
+
+    /**
+     * Whether closing a probe stream should drain up to {@link #MAX_DRAIN_BYTES} to keep a pooled
+     * connection reusable. Local {@code file} backends have no connection pool, so draining would
+     * only read past the splitter's 8 KiB buffer for no benefit.
+     */
+    static boolean drainsForConnectionReuse(StorageObject storageObject) {
+        StoragePath path = storageObject.path();
+        return path != null && "file".equalsIgnoreCase(path.scheme()) == false;
+    }
 
     /**
      * The outcome of probing one offset: a record boundary to cut at, {@link #NONE} when none lies within its
@@ -239,7 +259,7 @@ final class RecordBoundaryProbe {
             // A query cancelled while this probe was scanning has no follow-up probe to hand the pooled
             // connection to, so there is nothing to buy by draining the rest of the window.
             throwIfCancelled(isCancelled, cancelledMessage);
-            if (probe.remaining() <= MAX_DRAIN_BYTES) {
+            if (drainsForConnectionReuse(storageObject) && probe.remaining() <= MAX_DRAIN_BYTES) {
                 probe.drain();
             }
         }
@@ -415,8 +435,11 @@ final class RecordBoundaryProbe {
      * is cut into far fewer pieces than its offsets asked for, and one whose record width divides the stride is
      * not cut at all. Resuming from the boundary gets the same bound out of the walk itself. A probe reads from
      * its offset to the boundary it finds, and the next offset is the first grid multiple at or after that
-     * boundary, so no two probes read the same byte however wide the windows are. That is what lets the window
-     * here be the record cap, the widest record any split could usefully start after anyway.
+     * boundary, so distinct offsets never read the same byte however wide the windows are. When one offset
+     * misses in {@link #INITIAL_ADVANCING_PROBE_WINDOW}, it retries from that same offset with doubled windows
+     * up to the record cap, so that offset rereads its prefix while ordinary rows finish in a single GET
+     * that still drains and keeps the pooled connection. That is what lets the ceiling here be the record cap,
+     * the widest record any split could usefully start after anyway.
      * <p>
      * Staying on the grid rather than advancing a full stride past each boundary is what keeps the segments as
      * small as the caller asked for. Records narrower than a stride resolve to the same offsets, and so the
@@ -458,18 +481,26 @@ final class RecordBoundaryProbe {
         boundaries.add(0L);
         long pos = strideBytes;
         while (pos < fileLength && fileLength - pos >= minSegment) {
-            long window = probeWindow(pos, fileLength, maxRecordBytes, maxRecordBytes);
-            Outcome outcome = probeAt(
-                splitter,
-                storageObject,
-                pos,
-                fileLength,
-                minSegment,
-                maxRecordBytes,
-                maxRecordBytes,
-                isCancelled,
-                cancelledMessage
-            );
+            long maxWindow = probeWindow(pos, fileLength, maxRecordBytes, maxRecordBytes);
+            long window = drainsForConnectionReuse(storageObject) ? Math.min(INITIAL_ADVANCING_PROBE_WINDOW, maxWindow) : maxWindow;
+            Outcome outcome;
+            while (true) {
+                outcome = probeAt(
+                    splitter,
+                    storageObject,
+                    pos,
+                    fileLength,
+                    minSegment,
+                    maxRecordBytes,
+                    window,
+                    isCancelled,
+                    cancelledMessage
+                );
+                if (outcome.kind() != Outcome.Kind.NONE || window >= maxWindow) {
+                    break;
+                }
+                window = Math.min(window * 2L, maxWindow);
+            }
             switch (outcome.kind()) {
                 case FOUND -> {
                     assert outcome.boundary() > boundaries.get(boundaries.size() - 1) : "record boundary must be strictly increasing";
@@ -481,7 +512,7 @@ final class RecordBoundaryProbe {
                 case TAIL_TOO_SHORT -> {
                     return boundaries;
                 }
-                case NONE -> pos = onGridAtOrAfter(pos + window, strideBytes);
+                case NONE -> pos = onGridAtOrAfter(pos + maxWindow, strideBytes);
             }
         }
         return boundaries;

@@ -11,9 +11,11 @@ package org.elasticsearch.index.query;
 
 import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.RemoteClusterClient;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.client.NoOpNodeClient;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -22,14 +24,18 @@ import org.junit.AfterClass;
 import org.junit.BeforeClass;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.stream.IntStream;
 
 public class QueryRewriteAsyncActionTests extends ESTestCase {
@@ -105,6 +111,107 @@ public class QueryRewriteAsyncActionTests extends ESTestCase {
         assertEquals(expectedError, listenerException.get().getMessage());
     }
 
+    /**
+     * At most {@link QueryRewriteContext#MAX_CONCURRENT_FETCHES} actions that fetch a document run at a time, alongside the other actions
+     * of the round, and another one starts once one of them completes.
+     */
+    public void testDocumentFetchesRunAFewAtATime() {
+        QueryRewriteContext ctx = new QueryRewriteContext(null, new NoOpNodeClient(threadPool), null);
+        int fetches = between(2, 3 * QueryRewriteContext.MAX_CONCURRENT_FETCHES);
+        List<ActionListener<Integer>> started = new ArrayList<>();
+        Set<Integer> fetched = new HashSet<>();
+        for (int i = 0; i < fetches; i++) {
+            ctx.registerUniqueAsyncAction(new TestDocumentFetch(i, started::add), fetched::add);
+        }
+        int otherActions = between(0, 5);
+        AtomicInteger otherActionsRun = new AtomicInteger();
+        for (int i = 0; i < otherActions; i++) {
+            ctx.registerUniqueAsyncAction(new TestQueryRewriteAsyncAction(i, otherActionsRun, false), result -> {});
+        }
+
+        PlainActionFuture<Void> round = new PlainActionFuture<>();
+        ctx.executeAsyncActions(round);
+        assertEquals("the other actions do not wait for the fetches", otherActions, otherActionsRun.get());
+        for (int completed = 0; completed < fetches; completed++) {
+            assertEquals(
+                "a fetch starts once one of those running has completed",
+                Math.min(fetches, completed + QueryRewriteContext.MAX_CONCURRENT_FETCHES),
+                started.size()
+            );
+            assertFalse(round.isDone());
+            started.get(completed).onResponse(completed);
+        }
+        assertTrue(round.isDone());
+        assertEquals(fetches, fetched.size());
+    }
+
+    /**
+     * Once a fetch has failed the round nothing would use the documents of the fetches still to run, so they do not run.
+     */
+    public void testDocumentFetchesStopOnceAFetchFails() {
+        QueryRewriteContext ctx = new QueryRewriteContext(null, new NoOpNodeClient(threadPool), null);
+        List<ActionListener<Integer>> started = new ArrayList<>();
+        for (int i = between(QueryRewriteContext.MAX_CONCURRENT_FETCHES + 1, 3 * QueryRewriteContext.MAX_CONCURRENT_FETCHES); i > 0; i--) {
+            ctx.registerUniqueAsyncAction(new TestDocumentFetch(i, started::add), result -> {});
+        }
+
+        PlainActionFuture<Void> round = new PlainActionFuture<>();
+        ctx.executeAsyncActions(round);
+        started.get(0).onFailure(new IllegalStateException(ACTION_ERROR));
+        assertEquals(ACTION_ERROR, expectThrows(IllegalStateException.class, round::actionGet).getMessage());
+        for (int i = 1; i < QueryRewriteContext.MAX_CONCURRENT_FETCHES; i++) {
+            started.get(i).onResponse(i);
+        }
+        assertEquals(QueryRewriteContext.MAX_CONCURRENT_FETCHES, started.size());
+    }
+
+    /**
+     * The fetches that are running when another action fails the round complete, and the fetches after them do not run.
+     */
+    public void testDocumentFetchesStopOnceAnotherActionFails() {
+        QueryRewriteContext ctx = new QueryRewriteContext(null, new NoOpNodeClient(threadPool), null);
+        List<ActionListener<Integer>> started = new ArrayList<>();
+        for (int i = between(QueryRewriteContext.MAX_CONCURRENT_FETCHES + 1, 3 * QueryRewriteContext.MAX_CONCURRENT_FETCHES); i > 0; i--) {
+            ctx.registerUniqueAsyncAction(new TestDocumentFetch(i, started::add), result -> {});
+        }
+        SetOnce<ActionListener<?>> otherAction = new SetOnce<>();
+        ctx.registerAsyncAction((client, listener) -> otherAction.set(listener));
+
+        PlainActionFuture<Void> round = new PlainActionFuture<>();
+        ctx.executeAsyncActions(round);
+        otherAction.get().onFailure(new IllegalStateException(ACTION_ERROR));
+        assertEquals(ACTION_ERROR, expectThrows(IllegalStateException.class, round::actionGet).getMessage());
+        for (int i = 0; i < QueryRewriteContext.MAX_CONCURRENT_FETCHES; i++) {
+            started.get(i).onResponse(i);
+        }
+        assertEquals(QueryRewriteContext.MAX_CONCURRENT_FETCHES, started.size());
+    }
+
+    /**
+     * A cancelled request has no use for its documents, so the fetches still to run when it is cancelled do not run.
+     */
+    public void testDocumentFetchesStopOnceCancelled() {
+        QueryRewriteContext ctx = new QueryRewriteContext(null, new NoOpNodeClient(threadPool), null);
+        AtomicBoolean cancelled = new AtomicBoolean();
+        ctx.setCancellationCheck(() -> {
+            if (cancelled.get()) {
+                throw new TaskCancelledException("cancelled");
+            }
+        });
+        List<ActionListener<Integer>> started = new ArrayList<>();
+        for (int i = between(QueryRewriteContext.MAX_CONCURRENT_FETCHES + 1, 3 * QueryRewriteContext.MAX_CONCURRENT_FETCHES); i > 0; i--) {
+            ctx.registerUniqueAsyncAction(new TestDocumentFetch(i, started::add), result -> {});
+        }
+
+        PlainActionFuture<Void> round = new PlainActionFuture<>();
+        ctx.executeAsyncActions(round);
+        cancelled.set(true);
+        assertFalse(round.isDone());
+        started.get(0).onResponse(0);
+        expectThrows(TaskCancelledException.class, round::actionGet);
+        assertEquals(QueryRewriteContext.MAX_CONCURRENT_FETCHES, started.size());
+    }
+
     private TestRewritable rewrite(TestRewritable testRewritable, ActionListener<Void> listener) throws IOException, InterruptedException {
         QueryRewriteContext ctx = new QueryRewriteContext(null, new NoOpNodeClient(threadPool), null);
         TestRewritable rewritten = Rewriteable.rewrite(testRewritable, ctx);
@@ -162,6 +269,40 @@ public class QueryRewriteAsyncActionTests extends ESTestCase {
         @Override
         public boolean doEquals(TestQueryRewriteAsyncAction other) {
             return Objects.equals(label, other.label);
+        }
+    }
+
+    /**
+     * An action that fetches a document, which hands its listener to the test instead of completing it.
+     */
+    private static final class TestDocumentFetch extends QueryRewriteAsyncAction<Integer, TestDocumentFetch> {
+
+        private final int label;
+        private final Consumer<ActionListener<Integer>> onExecute;
+
+        TestDocumentFetch(int label, Consumer<ActionListener<Integer>> onExecute) {
+            this.label = label;
+            this.onExecute = onExecute;
+        }
+
+        @Override
+        protected boolean fetchesDocument() {
+            return true;
+        }
+
+        @Override
+        protected void execute(Client client, ActionListener<Integer> listener) {
+            onExecute.accept(listener);
+        }
+
+        @Override
+        public int doHashCode() {
+            return label;
+        }
+
+        @Override
+        public boolean doEquals(TestDocumentFetch other) {
+            return label == other.label;
         }
     }
 

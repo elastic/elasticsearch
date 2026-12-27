@@ -46,6 +46,9 @@ final class TopNRow implements Accountable, Comparable<TopNRow>, Releasable {
     @Nullable
     RefCounted shardRefCounter;
 
+    /** Whether this row has already been passed to {@link SharedGlobalTopK#mergeKeys}. */
+    boolean contributed;
+
     TopNRow(CircuitBreaker breaker, int preAllocatedKeysSize, int preAllocatedValueSize) {
         breaker.addEstimateBytesAndMaybeBreak(SHALLOW_SIZE, "topn");
         this.breaker = breaker;
@@ -76,6 +79,7 @@ final class TopNRow implements Accountable, Comparable<TopNRow>, Releasable {
         keys.clear();
         values.clear();
         clearRefCounters();
+        contributed = false;
     }
 
     void clearRefCounters() {

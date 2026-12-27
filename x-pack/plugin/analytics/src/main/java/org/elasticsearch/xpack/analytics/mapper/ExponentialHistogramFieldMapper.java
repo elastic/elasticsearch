@@ -29,11 +29,11 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfColumnBuilder;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.EscfColumnData;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.LuceneBinaryColumn;
 import org.elasticsearch.escf.LuceneLongColumn;
-import org.elasticsearch.escf.PresentDocIterator;
 import org.elasticsearch.exponentialhistogram.CompressedExponentialHistogram;
 import org.elasticsearch.exponentialhistogram.ExponentialHistogram;
 import org.elasticsearch.exponentialhistogram.ExponentialHistogramUtils;
@@ -769,9 +769,9 @@ public class ExponentialHistogramFieldMapper extends FieldMapper {
      */
     @Override
     protected void doMapColumnBatch(BatchMappingContext ctx, EscfColumn column) {
-        final PresentDocIterator presentDocs = column.presentDocs();
-        for (int row = presentDocs.nextDoc(); row != DocIdSetIterator.NO_MORE_DOCS; row = presentDocs.nextDoc()) {
-            if (column.isNull(row) == false) {
+        final EscfColumnCursor cursor = column.cursor();
+        while (cursor.nextPresent()) {
+            if (cursor.isNull() == false) {
                 throw unsupported("at own path uses an unsupported value form for columnar batch indexing");
             }
         }

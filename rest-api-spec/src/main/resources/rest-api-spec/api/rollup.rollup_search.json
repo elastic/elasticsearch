@@ -1,7 +1,7 @@
 {
   "rollup.rollup_search": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-rollup-rollup-search",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-rollup-rollup-search",
       "description": "Search rolled-up data"
     },
     "stability": "experimental",

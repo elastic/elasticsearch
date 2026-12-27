@@ -1,7 +1,7 @@
 {
   "connector.sync_job_delete": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-connector-sync-job-delete",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-connector-sync-job-delete",
       "description": "Delete a connector sync job"
     },
     "stability": "beta",

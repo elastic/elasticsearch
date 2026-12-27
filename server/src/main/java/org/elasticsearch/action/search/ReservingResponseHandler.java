@@ -22,8 +22,8 @@ import java.util.concurrent.Executor;
 
 /**
  * Charges a response from another node from when it starts arriving until it is read, see {@link ShardResponseReservation}. A trip on
- * arrival reaches the listener as the {@link CircuitBreakingException} itself rather than wrapped in a transport exception, since it is
- * this node that has no room and not the other node that failed.
+ * arrival, or while the request is written, reaches the listener as the {@link CircuitBreakingException} itself rather than wrapped in a
+ * transport exception, since it is this node that has no room and not the other node that failed.
  */
 public class ReservingResponseHandler<Response extends TransportResponse> extends ActionListenerResponseHandler<Response> {
     /** The response's reservation, whose {@link ShardResponseReservation#reservedTotal()} is the size it arrived with once read. */
@@ -50,7 +50,7 @@ public class ReservingResponseHandler<Response extends TransportResponse> extend
 
     @Override
     public void handleException(TransportException e) {
-        if (reservation.reportTrip() == false) {
+        if (reservation.reportTrip(e) == false) {
             super.handleException(e);
         }
     }

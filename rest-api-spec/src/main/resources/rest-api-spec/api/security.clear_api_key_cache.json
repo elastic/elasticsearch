@@ -1,7 +1,7 @@
 {
   "security.clear_api_key_cache": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-clear-api-key-cache",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-clear-api-key-cache",
       "description": "Clear the API key cache"
     },
     "stability": "stable",

@@ -12,7 +12,7 @@ import org.apache.hc.client5.http.async.methods.SimpleRequestBuilder;
 import org.apache.hc.core5.http.ContentType;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.inference.DecisionQuestions;
-import org.elasticsearch.inference.InferenceString;
+import org.elasticsearch.inference.InferenceStringGroup;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.xpack.inference.common.InferencePreferences;
 import org.elasticsearch.xpack.inference.external.request.OutboundRequest;
@@ -27,13 +27,13 @@ import java.util.Objects;
 
 public class ElasticInferenceServiceDecisionRequest extends ElasticInferenceServiceRequest {
 
-    private final InferenceString input;
+    private final InferenceStringGroup input;
     private final DecisionQuestions questions;
     private final ElasticInferenceServiceDecisionModel model;
     private final TraceContextHandler traceContextHandler;
 
     public ElasticInferenceServiceDecisionRequest(
-        InferenceString input,
+        InferenceStringGroup input,
         DecisionQuestions questions,
         ElasticInferenceServiceDecisionModel model,
         TraceContext traceContext,

@@ -1,0 +1,5 @@
+area: Inference
+issues: []
+pr: 171318
+summary: Accept multi-part input for decision task
+type: enhancement

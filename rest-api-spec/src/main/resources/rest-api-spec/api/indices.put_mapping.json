@@ -1,7 +1,7 @@
 {
   "indices.put_mapping": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-put-mapping",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-put-mapping",
       "description": "Update field mappings"
     },
     "stability": "stable",

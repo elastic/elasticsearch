@@ -143,7 +143,7 @@ public class ExponentialHistogramEscfSchemaTests extends ESTestCase {
                 batch.column("payload").addKeyValue(payload.toBytes());
                 batch.commitRows(1);
                 try (EscfBatch built = batch.build(); XContentBuilder row = JsonXContent.contentBuilder()) {
-                    SourceRowToXContent.writeRow(built.row(0), built.schema(), row);
+                    SourceRowToXContent.writeRow(built.rowCursor().advanceTo(0), built.schema(), row);
                     Map<String, Object> written = XContentHelper.convertToMap(JsonXContent.jsonXContent, Strings.toString(row), false);
                     assertThat(value.toString(), written, equalTo(Map.of("columns", expected, "payload", expected)));
                 }

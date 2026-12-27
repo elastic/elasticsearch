@@ -40,6 +40,8 @@ public abstract class QueryCaptureContext {
     private final Task task;
     // Cached "isSystem" flag
     private Boolean isSystemSearch = null;
+    // Cached Kibana context
+    private Optional<KibanaExecutionContext> kibanaContext = null;
 
     protected QueryCaptureContext(Task task, String type, long tookInNanos, @Nullable Exception error) {
         this.type = type;
@@ -58,6 +60,14 @@ public abstract class QueryCaptureContext {
 
     public boolean isSuccess() {
         return error == null;
+    }
+
+    /**
+     * Why the query failed, or {@code null} if it did not.
+     */
+    @Nullable
+    public Exception getError() {
+        return error;
     }
 
     public boolean isTimedOut() {
@@ -93,6 +103,16 @@ public abstract class QueryCaptureContext {
 
     public String getOpaqueId() {
         return task.getHeader(Task.X_OPAQUE_ID_HTTP_HEADER);
+    }
+
+    /**
+     * Where in Kibana the query comes from, if Kibana set it in the opaque id.
+     */
+    public Optional<KibanaExecutionContext> getKibanaContext() {
+        if (kibanaContext == null) {
+            kibanaContext = KibanaExecutionContext.parse(getOpaqueId());
+        }
+        return kibanaContext;
     }
 
     public String getTraceId() {
@@ -139,17 +159,18 @@ public abstract class QueryCaptureContext {
     public abstract String[] getIndices();
 
     public boolean isSystemSearch(Predicate<String> systemChecker) {
-        if (systemChecker == null) {
-            return false;
+        if (isSystemSearch == null) {
+            isSystemSearch = isSystemSearch(getIndices(), systemChecker);
         }
-        if (isSystemSearch != null) {
-            return isSystemSearch;
-        }
-
-        final String[] indices = getIndices();
-        // Request that only asks for system indices is system search
-        isSystemSearch = indices != null && indices.length > 0 && Arrays.stream(indices).allMatch(systemChecker);
         return isSystemSearch;
+    }
+
+    /**
+     * Whether a query on {@code indices} is a system query: it only targets system indices. Query logs and query metrics leave these
+     * out.
+     */
+    public static boolean isSystemSearch(@Nullable String[] indices, @Nullable Predicate<String> systemChecker) {
+        return systemChecker != null && indices != null && indices.length > 0 && Arrays.stream(indices).allMatch(systemChecker);
     }
 
     public Collection<String> getRemoteClusterAliases(Map<String, String> clusters) {

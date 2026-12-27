@@ -9,16 +9,19 @@ package org.elasticsearch.xpack.esql.telemetry;
 
 import org.elasticsearch.action.search.SearchRequestAttributesExtractor;
 import org.elasticsearch.action.search.TimeRangeBucket;
-import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.telemetry.metric.LongCounter;
 import org.elasticsearch.telemetry.metric.LongHistogram;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
+import org.elasticsearch.telemetry.metric.MetricAttributeSchema;
+import org.elasticsearch.telemetry.metric.MetricAttributeSchema.Attribute;
 import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
 import org.elasticsearch.xpack.esql.action.RequestedTimeRange;
 
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -113,15 +116,15 @@ public class PlanTelemetryManager {
 
     /**
      * Duration in milliseconds of each successful ES|QL query: its {@code took}, as reported in the response and the query logs.
-     * Split by {@link #SOURCE_COMMAND} and {@link #TIME_RANGE_FILTER_FROM}, so latency can be analyzed by how old the data a query
-     * asks for is and by whether it is a metrics query. Failed and cancelled queries are left out, as their duration says little
+     * Split by {@link #QUERY_ATTRIBUTES}, so latency can be analyzed by how old the data a query asks for is and by whether it is a
+     * metrics query. Failed and cancelled queries are left out, as their duration says little
      * about query latency; they are counted by {@link #QUERY_TOTAL}, which must be read alongside this histogram: the slowest
      * queries are the most likely to time out or be cancelled, so the tail of a bucket with many of them is biased low.
      */
     public static final String QUERY_DURATION_HISTOGRAM = "es.esql.query.duration.histogram";
 
     /**
-     * Number of ES|QL queries, by {@link #SOURCE_COMMAND}, {@link #TIME_RANGE_FILTER_FROM} and {@link #OUTCOME}, so the share of
+     * Number of ES|QL queries, by {@link #QUERY_TOTAL_ATTRIBUTES}, so the share of
      * queries that failed or were cancelled can be read per bucket of {@link #QUERY_DURATION_HISTOGRAM}.
      */
     public static final String QUERY_TOTAL = "es.esql.query.total";
@@ -151,13 +154,13 @@ public class PlanTelemetryManager {
     );
 
     /**
-     * Attribute of {@link #QUERY_DURATION_HISTOGRAM} and {@link #QUERY_TOTAL}: what the query reads, the name of a
+     * Attribute of the query metrics: what the query reads, the name of a
      * {@link QuerySourceCommand}.
      */
     public static final String SOURCE_COMMAND = "es_esql_source_command";
 
     /**
-     * Attribute of {@link #QUERY_DURATION_HISTOGRAM} and {@link #QUERY_TOTAL}: the age of the lower bound of the {@code @timestamp}
+     * Attribute of the query metrics: the age of the lower bound of the {@code @timestamp}
      * range the query asks for when it started, bucketed by {@link TimeRangeBucket}. Absent if the range has no lower bound.
      * Shared with the search metrics, which bucket a Query DSL search's time range the same way, so one filter covers both.
      */
@@ -167,6 +170,26 @@ public class PlanTelemetryManager {
      * Attribute of {@link #QUERY_TOTAL}: how the query ended, the lowercase name of a {@link QueryMetricsListener.Outcome}.
      */
     public static final String OUTCOME = "es_esql_outcome";
+
+    /**
+     * The attributes of the query metrics: {@link #SOURCE_COMMAND} and {@link #TIME_RANGE_FILTER_FROM}. {@link #QUERY_TOTAL} adds
+     * {@link #OUTCOME}.
+     */
+    public static final MetricAttributeSchema QUERY_ATTRIBUTES = MetricAttributeSchema.of(
+        "esql_query",
+        Attribute.of(SOURCE_COMMAND, sourceCommandNames()),
+        Attribute.of(TIME_RANGE_FILTER_FROM, Arrays.stream(TimeRangeBucket.values()).map(TimeRangeBucket::label).toList())
+    );
+
+    /** The attributes of {@link #QUERY_TOTAL}. */
+    public static final MetricAttributeSchema QUERY_TOTAL_ATTRIBUTES = QUERY_ATTRIBUTES.with(
+        "esql_query_total",
+        Attribute.of(OUTCOME, QueryMetricsListener.Outcome.class)
+    );
+
+    private static List<String> sourceCommandNames() {
+        return Arrays.stream(QuerySourceCommand.values()).map(QuerySourceCommand::name).toList();
+    }
 
     public static final String FEATURE_NAME = "feature_name";
 
@@ -254,21 +277,28 @@ public class PlanTelemetryManager {
     }
 
     /**
-     * Records a query, once per query: counts it by its outcome, and records its duration if it succeeded.
+     * The {@link #QUERY_ATTRIBUTES} of a query.
      *
      * @param requestedTimeRange the {@code @timestamp} range the query asks for, with the now its age is relative to, or
      *                           {@code null} if unknown
      */
-    public void recordQuery(
-        PlanTelemetry metrics,
-        @Nullable RequestedTimeRange requestedTimeRange,
-        QueryMetricsListener.Outcome outcome,
-        TimeValue took
-    ) {
-        Map<String, Object> attributes = requestedTimeRange == null || requestedTimeRange.from() == null
-            ? Map.of(SOURCE_COMMAND, metrics.sourceCommand().name())
-            : Map.of(SOURCE_COMMAND, metrics.sourceCommand().name(), TIME_RANGE_FILTER_FROM, timeRangeFilterFrom(requestedTimeRange));
-        queryCounter.incrementBy(1, Maps.copyMapWithAddedEntry(attributes, OUTCOME, outcome.name().toLowerCase(Locale.ROOT)));
+    public static Map<String, Object> queryAttributes(QuerySourceCommand sourceCommand, @Nullable RequestedTimeRange requestedTimeRange) {
+        Map<String, Object> attributes = new HashMap<>();
+        attributes.put(SOURCE_COMMAND, sourceCommand.name());
+        if (requestedTimeRange != null && requestedTimeRange.from() != null) {
+            attributes.put(TIME_RANGE_FILTER_FROM, timeRangeFilterFrom(requestedTimeRange));
+        }
+        return attributes;
+    }
+
+    /**
+     * Records a query, once per query: counts it by its outcome, and records its duration if it succeeded.
+     */
+    public void recordQuery(Map<String, Object> attributes, QueryMetricsListener.Outcome outcome, TimeValue took) {
+        attributes = QUERY_ATTRIBUTES.check(attributes);
+        Map<String, Object> countAttributes = new HashMap<>(attributes);
+        countAttributes.put(OUTCOME, outcome.name().toLowerCase(Locale.ROOT));
+        queryCounter.incrementBy(1, QUERY_TOTAL_ATTRIBUTES.check(countAttributes));
         if (outcome == QueryMetricsListener.Outcome.SUCCESS) {
             queryDurationHistogram.record(took.millis(), attributes);
         }

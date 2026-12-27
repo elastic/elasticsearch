@@ -9,6 +9,7 @@
 
 package org.elasticsearch.gradle.internal.precommit;
 
+import org.elasticsearch.gradle.internal.ProjectDirectoriesService;
 import org.elasticsearch.gradle.internal.conventions.problems.ElasticsearchBuildProblems;
 import org.gradle.api.DefaultTask;
 import org.gradle.api.GradleException;
@@ -85,9 +86,9 @@ public abstract class SplitPackagesAuditTask extends DefaultTask {
         this.markerFile.set(projectLayout.getBuildDirectory().file("markers/" + this.getName() + ".marker"));
     }
 
-    @ServiceReference(ProjectBuildDirsService.NAME)
+    @ServiceReference(ProjectDirectoriesService.NAME)
     @Optional
-    public abstract Property<ProjectBuildDirsService> getProjectBuildDirsService();
+    public abstract Property<ProjectDirectoriesService> getProjectDirectoriesService();
 
     /**
      * Owning project paths of classpath entries contributed by project dependencies, keyed by classpath file. Only used
@@ -100,9 +101,9 @@ public abstract class SplitPackagesAuditTask extends DefaultTask {
     public void auditSplitPackages() {
         workerExecutor.noIsolation().submit(SplitPackagesAuditAction.class, params -> {
             params.getProjectPath().set(projectPath(getPath()));
-            ProjectBuildDirsService projectBuildDirsService = getProjectBuildDirsService().getOrNull();
-            if (projectBuildDirsService != null) {
-                params.getProjectBuildDirs().set(projectBuildDirsService.getProjectBuildDirs());
+            ProjectDirectoriesService projectDirectoriesService = getProjectDirectoriesService().getOrNull();
+            if (projectDirectoriesService != null) {
+                params.getProjectBuildDirs().set(projectDirectoriesService.getProjectBuildDirs());
             }
             params.getClasspathProjectOwners().set(getClasspathProjectOwners());
             params.getClasspath().from(classpath);

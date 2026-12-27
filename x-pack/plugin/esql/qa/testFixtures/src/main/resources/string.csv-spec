@@ -3792,3 +3792,17 @@ book_no:keyword | author_encoded:keyword | title_encoded:keyword
 1463            | J.%20R.%20R.%20Tolkien | Realms%20of%20Tolkien%3A%20Images%20of%20Middle-earth
 ;
 
+
+multilineTripleQuotedString
+required_capability: multiline_triple_quoted_strings
+
+ROW x = """line one
+line two
+line three"""
+| EVAL lines = MV_COUNT(SPLIT(x, "\n"))
+| KEEP lines
+;
+
+lines:integer
+3
+;

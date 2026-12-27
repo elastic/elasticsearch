@@ -1,7 +1,7 @@
 {
   "security.query_api_keys": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-query-api-keys",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-query-api-keys",
       "description": "Find API keys with a query"
     },
     "stability": "stable",

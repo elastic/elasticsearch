@@ -9,7 +9,7 @@ package org.elasticsearch.xpack.inference.services.elastic.request;
 
 import org.elasticsearch.inference.DecisionQuestion;
 import org.elasticsearch.inference.DecisionQuestions;
-import org.elasticsearch.inference.InferenceString;
+import org.elasticsearch.inference.InferenceStringGroup;
 import org.elasticsearch.xcontent.ToXContentObject;
 import org.elasticsearch.xcontent.XContentBuilder;
 
@@ -41,9 +41,20 @@ import java.util.Objects;
  *     }
  *   ]
  * }</pre>
+ * An input with several parts is sent as a {@code content} object holding the parts in order. A top-level array is never sent, as the
+ * Elastic Inference Service rejects it to keep it free for a batch of independent inputs:
+ * <pre>
+ * "input": {
+ *   "content": [
+ *     {"type": "text", "format": "text", "value": "Is this receipt for the order below?"},
+ *     {"type": "image", "format": "base64", "value": "data:image/png;base64,..."}
+ *   ]
+ * }</pre>
+ * An input with a single part is always sent as the bare content object shown first, whichever form the user gave it in.
+ * <br>
  * Questions are sent as an array to preserve their order, with the question name as a field of each question.
  */
-public record ElasticInferenceServiceDecisionRequestEntity(InferenceString input, DecisionQuestions questions, String modelId)
+public record ElasticInferenceServiceDecisionRequestEntity(InferenceStringGroup input, DecisionQuestions questions, String modelId)
     implements
         ToXContentObject {
 
@@ -69,7 +80,11 @@ public record ElasticInferenceServiceDecisionRequestEntity(InferenceString input
     public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
         builder.startObject();
         builder.field(MODEL_FIELD, modelId);
-        builder.field(INPUT_FIELD, input);
+        if (input.containsMultipleInferenceStrings()) {
+            builder.field(INPUT_FIELD, input);
+        } else {
+            builder.field(INPUT_FIELD, input.value());
+        }
         builder.startArray(QUESTIONS_FIELD);
         for (var question : questions.questions().entrySet()) {
             writeQuestion(builder, question.getKey(), question.getValue());

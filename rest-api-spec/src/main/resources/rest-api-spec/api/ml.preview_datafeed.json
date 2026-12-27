@@ -1,7 +1,7 @@
 {
   "ml.preview_datafeed": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ml-preview-datafeed",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-ml-preview-datafeed",
       "description": "Preview a datafeed"
     },
     "stability": "stable",

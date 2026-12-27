@@ -1,7 +1,7 @@
 {
   "connector.update_service_type": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-connector-update-service-type",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-connector-update-service-type",
       "description": "Update the connector service type"
     },
     "stability": "beta",

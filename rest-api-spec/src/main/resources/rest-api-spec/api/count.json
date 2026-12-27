@@ -1,7 +1,7 @@
 {
   "count": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-count",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-count",
       "description": "Count search results"
     },
     "stability": "stable",

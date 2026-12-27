@@ -17,13 +17,22 @@ import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.analysis.Tokenizer;
 import org.apache.lucene.analysis.core.KeywordTokenizer;
 import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.env.Environment;
+import org.elasticsearch.env.TestEnvironment;
 import org.elasticsearch.index.Index;
+import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.analysis.TokenFilterFactory;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.IndexSettingsModule;
 
 import java.io.IOException;
 import java.io.StringReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
 
 import static org.hamcrest.Matchers.equalTo;
 
@@ -222,6 +231,34 @@ public class SimpleIcuCollationTokenFilterTests extends ESTestCase {
 
         TokenFilterFactory filterFactory = analysis.tokenFilter.get("myCollator");
         assertCollation(filterFactory, "green", "bird", -1);
+    }
+
+    /**
+     * The collation rule parser quotes the rules around the point where parsing fails, so disallowed content must be refused
+     * before it reaches the parser rather than relying on where parsing happens to fail.
+     */
+    public void testRulesFileRejectsPemBlock() throws IOException {
+        Path home = createTempDir();
+        Path pem = home.resolve("config").resolve("node.pem");
+        Files.createDirectories(pem.getParent());
+        Files.write(
+            pem,
+            List.of("-----BEGIN PRIVATE KEY-----", "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7", "-----END PRIVATE KEY-----"),
+            StandardCharsets.UTF_8
+        );
+        Settings nodeSettings = Settings.builder().put(Environment.PATH_HOME_SETTING.getKey(), home).build();
+        Settings indexSettings = Settings.builder().put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current()).build();
+        IllegalArgumentException ex = expectThrows(
+            IllegalArgumentException.class,
+            () -> new IcuCollationTokenFilterFactory(
+                IndexSettingsModule.newIndexSettings("test", indexSettings),
+                TestEnvironment.newEnvironment(nodeSettings),
+                "collation",
+                Settings.builder().put("rules", "node.pem").build()
+            )
+        );
+        assertEquals("Refusing to read file rules: " + pem + " because it is not a valid analysis resource", ex.getMessage());
+        assertNull(ex.getCause());
     }
 
     private void assertCollatesToSame(TokenFilterFactory factory, String string1, String string2) throws IOException {

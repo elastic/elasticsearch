@@ -1,7 +1,7 @@
 {
   "esql.open_data_source": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-esql-data-source-open",
+      "url": "https://www.elastic.co/docs/reference/query-languages/esql/esql-data-federation-manage-data-sources#close-or-open-a-data-source",
       "description": "Open one or more closed ES|QL data sources so that queries can read their datasets again."
     },
     "stability": "experimental",

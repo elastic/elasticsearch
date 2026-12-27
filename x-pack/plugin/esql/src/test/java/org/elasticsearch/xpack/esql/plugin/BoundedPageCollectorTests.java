@@ -13,13 +13,12 @@ import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.planner.PlannerSettings;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.session.SubPlanResultLimit;
 import org.junit.After;
 
-import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
-import static org.hamcrest.Matchers.startsWith;
 
 public class BoundedPageCollectorTests extends ESTestCase {
     private final CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(100));
@@ -44,7 +43,7 @@ public class BoundedPageCollectorTests extends ESTestCase {
         Page first = page(between(1, 100));
         Page second = page(between(1, 100));
         long total = first.ramBytesUsedByBlocks() + second.ramBytesUsedByBlocks();
-        BoundedPageCollector collector = new BoundedPageCollector(ByteSizeValue.ofBytes(total));
+        BoundedPageCollector collector = new BoundedPageCollector(new SubPlanResultLimit(ByteSizeValue.ofBytes(total), Source.EMPTY));
         collector.accept(first);
         collector.accept(second);
         assertThat(collector.pages(), hasSize(2));
@@ -57,16 +56,24 @@ public class BoundedPageCollectorTests extends ESTestCase {
      */
     public void testCrossingLimitFailsAndKeepsPageForRelease() {
         Page first = page(between(1, 100));
-        BoundedPageCollector collector = new BoundedPageCollector(ByteSizeValue.ofBytes(first.ramBytesUsedByBlocks()));
+        var maxSize = ByteSizeValue.ofBytes(first.ramBytesUsedByBlocks());
+        var origin = new Source(2, 2, "INLINE STATS c = COUNT(*) BY foo").withViewName("counts");
+        BoundedPageCollector collector = new BoundedPageCollector(new SubPlanResultLimit(maxSize, origin));
         collector.accept(first);
         Page second = page(between(1, 100));
         IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> collector.accept(second));
-        assertThat(e.getMessage(), startsWith(BoundedPageCollector.TOO_LARGE_MESSAGE_PREFIX));
+        var total = ByteSizeValue.ofBytes(first.ramBytesUsedByBlocks() + second.ramBytesUsedByBlocks());
         assertThat(
             e.getMessage(),
-            containsString("[at least " + ByteSizeValue.ofBytes(first.ramBytesUsedByBlocks() + second.ramBytesUsedByBlocks()) + "]")
+            equalTo(
+                "line 2:3 (in view [counts]): The intermediate results for [INLINE STATS c = COUNT(*) BY foo] do not fit in memory. "
+                    + "They require at least ["
+                    + total
+                    + "], but [esql.intermediate_local_relation_max_size] limits them to ["
+                    + maxSize
+                    + "]."
+            )
         );
-        assertThat(e.getMessage(), containsString("[" + PlannerSettings.INTERMEDIATE_LOCAL_RELATION_MAX_SIZE.getKey() + "]"));
         assertThat(collector.pages(), hasSize(2));
         release(collector);
     }

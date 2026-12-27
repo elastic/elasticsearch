@@ -343,6 +343,7 @@ public class ReplaceSampledStatsByExactStatsTests extends ESTestCase {
             allAggregates,
             originalAggregates,
             new Literal(Source.EMPTY, 0.5, DataType.DOUBLE),
+            randomLong(),
             mode,
             allIntermediateAttrs,
             originalIntermediateAttrs,

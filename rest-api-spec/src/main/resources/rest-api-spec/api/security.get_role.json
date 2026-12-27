@@ -1,7 +1,7 @@
 {
   "security.get_role": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-get-role",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-get-role",
       "description": "Get roles"
     },
     "stability": "stable",

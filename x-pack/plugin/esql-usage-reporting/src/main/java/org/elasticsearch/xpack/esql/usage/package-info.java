@@ -6,7 +6,8 @@
  */
 
 /**
- * Reports ES|QL Data Federation usage to the Elastic Usage API on hosted deployments.
+ * Reports ES|QL Data Federation usage to the Elastic Usage API on hosted deployments, or to the usage store of the cluster on
+ * self-managed ones.
  * <p>
  * Two threads of control meet only in the {@link org.elasticsearch.xpack.esql.usage.UsageAccumulator}:
  * <pre>

@@ -1,7 +1,7 @@
 {
   "indices.resolve_index": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-resolve-index",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-resolve-index",
       "description": "Resolve indices"
     },
     "stability": "stable",

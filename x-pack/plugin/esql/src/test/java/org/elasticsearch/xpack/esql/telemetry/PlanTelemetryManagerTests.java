@@ -8,20 +8,21 @@
 package org.elasticsearch.xpack.esql.telemetry;
 
 import org.elasticsearch.action.search.TimeRangeBucket;
+import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
 import org.elasticsearch.xpack.esql.action.RequestedTimeRange;
-import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
-import org.elasticsearch.xpack.esql.plan.QuerySettings;
 
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.elasticsearch.xpack.core.esql.QueryMetricsListener.Outcome.CANCELLED;
 import static org.elasticsearch.xpack.core.esql.QueryMetricsListener.Outcome.FAILED;
@@ -42,10 +43,10 @@ public class PlanTelemetryManagerTests extends ESTestCase {
         RecordingMeterRegistry registry = new RecordingMeterRegistry();
         PlanTelemetryManager manager = new PlanTelemetryManager(registry);
 
-        manager.recordQuery(telemetry(QuerySourceCommand.TS), lastHours(1), SUCCESS, millis(42));
-        manager.recordQuery(telemetry(QuerySourceCommand.OTHER), null, SUCCESS, millis(3));
-        manager.recordQuery(telemetry(QuerySourceCommand.FROM), lastHours(48), CANCELLED, millis(7));
-        manager.recordQuery(telemetry(QuerySourceCommand.UNKNOWN), null, FAILED, millis(1));
+        record(manager, QuerySourceCommand.TS, lastHours(1), SUCCESS, millis(42));
+        record(manager, QuerySourceCommand.OTHER, null, SUCCESS, millis(3));
+        record(manager, QuerySourceCommand.FROM, lastHours(48), CANCELLED, millis(7));
+        record(manager, QuerySourceCommand.UNKNOWN, null, FAILED, millis(1));
 
         // Only successful queries have their duration recorded...
         List<Measurement> durations = registry.getRecorder().getMeasurements(InstrumentType.LONG_HISTOGRAM, QUERY_DURATION_HISTOGRAM);
@@ -60,6 +61,18 @@ public class PlanTelemetryManagerTests extends ESTestCase {
         assertMeasurement(counts.get(1), 1, Map.of(SOURCE_COMMAND, "OTHER", OUTCOME, "success"));
         assertMeasurement(counts.get(2), 1, Map.of(SOURCE_COMMAND, "FROM", TIME_RANGE_FILTER_FROM, "3_days", OUTCOME, "cancelled"));
         assertMeasurement(counts.get(3), 1, Map.of(SOURCE_COMMAND, "UNKNOWN", OUTCOME, "failed"));
+    }
+
+    /**
+     * Each attribute multiplies the series every node exports for each query metric. Changing these numbers changes the cost of the
+     * query metrics across the fleet.
+     */
+    public void testDeclaredAttributes() {
+        assertThat(PlanTelemetryManager.QUERY_ATTRIBUTES.names(), equalTo(Set.of(SOURCE_COMMAND, TIME_RANGE_FILTER_FROM)));
+        assertThat(
+            PlanTelemetryManager.QUERY_TOTAL_ATTRIBUTES.names(),
+            equalTo(Sets.addToCopy(PlanTelemetryManager.QUERY_ATTRIBUTES.names(), OUTCOME))
+        );
     }
 
     /**
@@ -86,9 +99,19 @@ public class PlanTelemetryManagerTests extends ESTestCase {
     private static void assertTimeRangeFilterFrom(@Nullable Instant from, @Nullable Instant to, @Nullable String expected) {
         RecordingMeterRegistry registry = new RecordingMeterRegistry();
         RequestedTimeRange range = new RequestedTimeRange(from, to, START);
-        new PlanTelemetryManager(registry).recordQuery(telemetry(QuerySourceCommand.FROM), range, SUCCESS, millis(1));
+        record(new PlanTelemetryManager(registry), QuerySourceCommand.FROM, range, SUCCESS, millis(1));
         Measurement count = registry.getRecorder().getMeasurements(InstrumentType.LONG_COUNTER, QUERY_TOTAL).getFirst();
         assertThat(range.toString(), count.attributes().get(TIME_RANGE_FILTER_FROM), equalTo(expected));
+    }
+
+    private static void record(
+        PlanTelemetryManager manager,
+        QuerySourceCommand sourceCommand,
+        @Nullable RequestedTimeRange range,
+        QueryMetricsListener.Outcome outcome,
+        TimeValue took
+    ) {
+        manager.recordQuery(PlanTelemetryManager.queryAttributes(sourceCommand, range), outcome, took);
     }
 
     private static void assertMeasurement(Measurement measurement, long value, Map<String, Object> attributes) {
@@ -102,11 +125,5 @@ public class PlanTelemetryManagerTests extends ESTestCase {
 
     private static TimeValue millis(long millis) {
         return TimeValue.timeValueMillis(millis);
-    }
-
-    private static PlanTelemetry telemetry(QuerySourceCommand sourceCommand) {
-        PlanTelemetry telemetry = new PlanTelemetry(new EsqlFunctionRegistry(), QuerySettings.applicableIn(true, false));
-        telemetry.sourceCommand(sourceCommand);
-        return telemetry;
     }
 }

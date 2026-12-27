@@ -1,0 +1,5 @@
+area: Search
+issues: []
+pr: 168592
+summary: Speed up bitmap_terms queries on long fields by decoding only the bitmap buckets a shard can match
+type: enhancement

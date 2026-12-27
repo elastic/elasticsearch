@@ -25,6 +25,7 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.index.mapper.MultiValuedBinaryDocValuesField;
 import org.elasticsearch.sourcebatch.CompactedColumns;
 import org.elasticsearch.sourcebatch.LuceneColumn;
+import org.elasticsearch.sourcebatch.Slicer;
 
 import java.util.List;
 
@@ -141,10 +142,15 @@ public final class LuceneLongColumn extends LongColumn implements LuceneColumn {
     }
 
     @Override
-    public LuceneLongColumn slice(int from, int count) {
-        EscfColumn sliced = data.sliceInternal(from, count);
-        Density density = (sliced instanceof EscfArrayColumn || sliced.validity != null) ? Density.SPARSE : Density.DENSE;
-        return new LuceneLongColumn(sliced, name(), fieldType(), density, numericKind(), windowValidity(filter, from, count));
+    public Slicer<LuceneLongColumn> slicer() {
+        return new ColumnSlicer<>(data) {
+            @Override
+            LuceneLongColumn wrap(int from, EscfColumn rows) {
+                Density density = (rows instanceof EscfArrayColumn || rows.validity != null) ? Density.SPARSE : Density.DENSE;
+                FixedBitSet rowsFilter = windowValidity(filter, from, rows.docCount);
+                return new LuceneLongColumn(rows, name(), fieldType(), density, numericKind(), rowsFilter);
+            }
+        };
     }
 
     @Override

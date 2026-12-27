@@ -1,7 +1,7 @@
 {
   "connector.sync_job_post": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-connector-sync-job-post",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-connector-sync-job-post",
       "description": "Create a connector sync job"
     },
     "stability": "beta",

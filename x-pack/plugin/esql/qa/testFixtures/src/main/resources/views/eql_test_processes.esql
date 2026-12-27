@@ -1,0 +1,2 @@
+EQL eql_test "process where true" WITH {"event_category_field": "category", "size": 10}
+| KEEP name, pid, @timestamp

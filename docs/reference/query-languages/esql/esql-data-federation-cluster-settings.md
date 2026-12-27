@@ -324,6 +324,42 @@ $$$esql-external-cache-footer-coalesce$$$
     - **Default:** `true`
     - **Valid values:** `true`, `false`
 
+$$$esql-external-cache-disk-enabled$$$
+
+`esql.external.cache.disk.enabled` {applies_to}`stack: preview 9.7+`
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Enables the node-local disk byte cache under `<data>/esql-cache` on the node's first data path. Requires a node restart and must be paired with a positive `esql.external.cache.disk.max_size`; setting this flag alone leaves the disk cache disabled.
+
+    - **Default:** `false`
+    - **Valid values:** `true`, `false`
+
+    When active, raw footer bytes are stored on disk instead of the JVM heap. The cache directory is ephemeral: existing slab files are wiped on startup and again on shutdown, so cached bytes don't persist across restarts. If the disk cache can't initialize, the node logs a warning and continues without it.
+
+$$$esql-external-cache-disk-max-size$$$
+
+`esql.external.cache.disk.max_size` {applies_to}`stack: preview 9.7+`
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Maximum disk budget for the node-local disk byte cache under `<data>/esql-cache`. Set both this setting (to a positive value) and `esql.external.cache.disk.enabled: true` to activate the cache.
+
+    - **Default:** `0b` (disabled even when `esql.external.cache.disk.enabled` is `true`)
+    - **Valid values:** `0b` to `16tb`
+
+    At startup, the effective budget is capped by usable space above the required free-space headroom: the larger of `max(1 GiB, 10% of volume total)` and, when disk allocation thresholds are enabled, the node's low disk watermark (`cluster.routing.allocation.disk.watermark.low`, respecting `cluster.routing.allocation.disk.watermark.low.max_headroom`). If the resulting effective budget is below `32 MiB`, the disk cache stays disabled and the node logs a warning. At runtime, active slab writes, new slab allocations, and second-chance relocations re-check free space against that headroom and are skipped when space is tight (queries continue reading from remote storage).
+
+$$$esql-external-cache-disk-range-reads-enabled$$$
+
+`esql.external.cache.disk.range_reads.enabled` {applies_to}`stack: preview 9.7+`
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Controls whether the node-local disk byte cache also stores immutable, versioned remote range reads alongside metadata and footers. Set to `false` to cache metadata and footers only.
+
+    - **Default:** `true`
+    - **Valid values:** `true`, `false`
+
+$$$esql-external-cache-disk-data-admission$$$
+
+`esql.external.cache.disk.data_admission` {applies_to}`stack: preview 9.7+`
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Admission policy for caching data range reads in the node-local disk byte cache.
+
+    - **Default:** `second_touch`
+    - **Valid values:** `second_touch` (admits a range after a second access via a rotating 256 KiB Bloom doorkeeper), `always` (case-insensitive)
+
 :::{note}
 :applies_to: stack: preview 9.6+
 The `esql.source.cache.*` keys are accepted as deprecated fallbacks and emit a deprecation warning. You can set them in `elasticsearch.yml`, but you can't update them through the cluster settings API. Use the `esql.external.cache.*` keys for new configuration.

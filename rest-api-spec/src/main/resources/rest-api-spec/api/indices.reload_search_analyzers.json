@@ -1,7 +1,7 @@
 {
   "indices.reload_search_analyzers": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-reload-search-analyzers",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-reload-search-analyzers",
       "description": "Reload search analyzers"
     },
     "stability": "stable",

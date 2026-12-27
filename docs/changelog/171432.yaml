@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171432
+summary: Add bounded-load soft-affinity split routing
+type: enhancement

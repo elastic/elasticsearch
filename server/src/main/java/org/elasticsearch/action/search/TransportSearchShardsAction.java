@@ -23,8 +23,10 @@ import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver.ResolvedExpression;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.logging.activity.QueryCaptureContext;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.index.Index;
+import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.query.Rewriteable;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.node.ResponseCollectorService;
@@ -171,18 +173,19 @@ public class TransportSearchShardsAction extends TransportAction<SearchShardsReq
         }
 
         // Set CCS minimize round-trips to null since search shards requests are guaranteed to only reference local indices
+        final QueryRewriteContext rewriteContext = searchService.getRewriteContext(
+            timeProvider::absoluteStartMillis,
+            clusterState.getMinTransportVersion(),
+            searchShardsRequest.clusterAlias(),
+            resolvedIndices,
+            null,
+            null
+        );
         Rewriteable.rewriteAndFetch(
             original,
-            searchService.getRewriteContext(
-                timeProvider::absoluteStartMillis,
-                clusterState.getMinTransportVersion(),
-                searchShardsRequest.clusterAlias(),
-                resolvedIndices,
-                null,
-                null
-            ),
+            rewriteContext,
             threadPool.executor(ThreadPool.Names.SEARCH_COORDINATION),
-            listener.delegateFailureAndWrap((delegate, searchRequest) -> {
+            rewriteContext.holdLookupsUntilCompleted(listener).delegateFailureAndWrap((delegate, searchRequest) -> {
                 Index[] concreteIndices = resolvedIndices.getConcreteLocalIndices();
                 TransportSearchAction.validateAndResolveSearchSliceRouting(
                     searchRequest,
@@ -221,10 +224,11 @@ public class TransportSearchShardsAction extends TransportAction<SearchShardsReq
                         )
                     );
                 } else {
-                    final Map<String, Object> searchRequestAttributes = SearchRequestAttributesExtractor.extractAttributes(
-                        searchRequest,
-                        concreteIndexNames
-                    );
+                    // system searches are not recorded, as in TransportSearchAction
+                    final Map<String, Object> searchRequestAttributes = QueryCaptureContext.isSystemSearch(
+                        searchRequest.indices(),
+                        indexNameExpressionResolver.getSystemNamePredicate()
+                    ) ? null : SearchRequestAttributesExtractor.extractAttributes(searchRequest, concreteIndexNames);
                     CanMatchPreFilterSearchPhase.execute(logger, searchTransportService, (clusterAlias, node) -> {
                         assert Objects.equals(clusterAlias, searchShardsRequest.clusterAlias());
                         return transportService.getConnection(project.cluster().nodes().get(node));

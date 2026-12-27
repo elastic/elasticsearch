@@ -971,6 +971,11 @@ final class CoalescedRangeReader {
         if (footerBytes == null || mr.length() <= 0L || mr.length() > Integer.MAX_VALUE) {
             return null;
         }
+        // Disk-backed ExternalByteCache serves range hits via CachingStorageObject with full CRC32C
+        // verification and a dedicated disk executor; never read whole footers here for range checks.
+        if (footerBytes.activeStore().isHeapBacked() == false) {
+            return null;
+        }
         final FooterByteCache.Key key;
         final long fileAbsOffset;
         try {
@@ -1005,6 +1010,9 @@ final class CoalescedRangeReader {
     }
 
     static boolean isCoveredByFooterCache(StorageObject s, long off, int len, @Nullable FooterByteCache cache) {
+        if (cache == null || len <= 0 || cache.activeStore().isHeapBacked() == false) {
+            return false;
+        }
         return lookupFooterCacheHit(s, new MergedRange(off, len, List.of()), cache) != null;
     }
 

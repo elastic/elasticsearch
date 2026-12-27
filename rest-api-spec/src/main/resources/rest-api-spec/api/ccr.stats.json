@@ -1,7 +1,7 @@
 {
   "ccr.stats": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ccr-stats",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-ccr-stats",
       "description": "Get cross-cluster replication stats"
     },
     "stability": "stable",

@@ -1,7 +1,7 @@
 {
   "delete_script": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-delete-script",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-delete-script",
       "description": "Delete a script or search template"
     },
     "stability": "stable",

@@ -55,6 +55,7 @@ import org.elasticsearch.common.settings.IndexScopedSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.core.Booleans;
 import org.elasticsearch.core.FixForMultiProject;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.PathUtils;
@@ -1472,6 +1473,7 @@ public class MetadataCreateIndexService {
             );
         }
 
+        trimIgnoreDynamicBeyondLimit(indexSettingsBuilder, request.settings());
         Settings indexSettings = indexSettingsBuilder.build();
         /*
          * We can not validate settings until we have applied templates, otherwise we do not know the actual settings
@@ -1482,6 +1484,36 @@ public class MetadataCreateIndexService {
         validateTranslogRetentionSettings(indexSettings);
         validateStoreTypeSetting(indexSettings);
         return indexSettings;
+    }
+
+    /**
+     * Removes {@code index.mapping.total_fields.ignore_dynamic_beyond_limit: true} from the settings of a strictly columnar index, see
+     * {@link MapperService#isIgnoreDynamicBeyondLimitIgnored}. Warns only if the request set it, because templates, including built-in
+     * ones like {@code logs@settings}, set it too and users can't act on those. Reads the creation version from the builder, because a
+     * resize target takes the one of its source index.
+     */
+    private static void trimIgnoreDynamicBeyondLimit(Settings.Builder indexSettingsBuilder, Settings requestSettings) {
+        String key = MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey();
+        String value = indexSettingsBuilder.get(key);
+        if (value == null || Booleans.parseBoolean(value) == false) {
+            return;
+        }
+        Settings resolvedSettings = indexSettingsBuilder.build();
+        IndexMode mode = IndexMode.fromIndexSettingsWithoutValidation(resolvedSettings);
+        IndexVersion createdVersion = IndexMetadata.SETTING_INDEX_VERSION_CREATED.get(resolvedSettings);
+        if (MapperService.isIgnoreDynamicBeyondLimitIgnored(mode, createdVersion) == false) {
+            return;
+        }
+        indexSettingsBuilder.remove(key);
+        if (requestSettings.getAsBoolean(key, false)) {
+            deprecationLogger.warn(
+                DeprecationCategory.SETTINGS,
+                "ignore_dynamic_beyond_limit_ignored_in_columnar",
+                "[{}: true] is ignored in columnar index modes, because fields beyond the limit can't be kept in _source. "
+                    + "Documents that exceed the limit are rejected instead.",
+                key
+            );
+        }
     }
 
     /**

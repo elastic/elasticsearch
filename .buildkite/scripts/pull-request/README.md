@@ -12,6 +12,12 @@ The generator handles the following:
   - Replacing `$LATER_BRANCHES` in pipelines with the development branches ahead of the pull
     request's target branch, read from `branches.json` on `main`. A pipeline using this placeholder is
     dropped entirely when nothing is ahead of the target branch, since an empty matrix dimension is invalid.
+  - Deriving CI part lists from `parts` in `.ci/test-parts/<suite>.json`, so a part-count change needs no pipeline edit:
+    - `$CHECK_PARTS`, `$BWC_PARTS` and `$BC_UPGRADE_PARTS` become the part numbers as an array of strings, for `PART`
+      matrices
+    - a `- $CHECK_PART_TASKS` list item becomes one `- checkPartN` item per part, among any other items of the list
+    - `part-N<variant>.yml` is a template, with `$PART` for the part number, of the pipelines `part-1<variant>` to
+      `part-<parts><variant>`, each named and triggered (`run elasticsearch-ci/part-3`) as its own pipeline
 
 [Bun](https://bun.sh/) is used to test and run the TypeScript. It's an alternative JavaScript runtime that natively handles TypeScript.
 

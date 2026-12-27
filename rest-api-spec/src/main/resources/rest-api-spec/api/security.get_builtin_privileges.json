@@ -1,7 +1,7 @@
 {
   "security.get_builtin_privileges": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-get-builtin-privileges",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-get-builtin-privileges",
       "description": "Get builtin privileges"
     },
     "stability": "stable",

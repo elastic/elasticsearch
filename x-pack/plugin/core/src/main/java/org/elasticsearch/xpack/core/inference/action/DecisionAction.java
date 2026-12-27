@@ -24,6 +24,8 @@ import java.util.Objects;
 import static org.elasticsearch.action.ValidateActions.addValidationError;
 import static org.elasticsearch.core.Strings.format;
 import static org.elasticsearch.inference.DecisionRequest.INPUT_FIELD;
+import static org.elasticsearch.inference.InferenceString.VALUE_FIELD;
+import static org.elasticsearch.inference.InferenceStringGroup.CONTENT_FIELD;
 
 public class DecisionAction extends ActionType<InferenceAction.Response> {
     public static final DecisionAction INSTANCE = new DecisionAction();
@@ -85,11 +87,29 @@ public class DecisionAction extends ActionType<InferenceAction.Response> {
 
         @Override
         public ActionRequestValidationException validate() {
-            // A non-null input with a supported data type is already enforced by the DecisionRequest constructor
-            if (decisionRequest.input().value().isBlank()) {
-                return addValidationError(format("Field [%s] cannot be empty", INPUT_FIELD), null);
-            }
+            return validateInputDoesNotContainEmptyParts();
+        }
 
+        @Nullable
+        private ActionRequestValidationException validateInputDoesNotContainEmptyParts() {
+            // A non-null, non-empty input with supported data types is already enforced by the DecisionRequest constructor
+            var parts = decisionRequest.input().inferenceStrings();
+            for (int i = 0; i < parts.size(); i++) {
+                if (parts.get(i).value().isBlank()) {
+                    return addValidationError(
+                        parts.size() == 1
+                            ? format("Field [%s] cannot be empty", INPUT_FIELD)
+                            : format(
+                                "Field [%s.%s] cannot contain an empty [%s], found one at index [%d]",
+                                INPUT_FIELD,
+                                CONTENT_FIELD,
+                                VALUE_FIELD,
+                                i
+                            ),
+                        null
+                    );
+                }
+            }
             return null;
         }
 

@@ -14,6 +14,7 @@ import org.elasticsearch.inference.DataType;
 import org.elasticsearch.inference.DecisionQuestion;
 import org.elasticsearch.inference.DecisionQuestions;
 import org.elasticsearch.inference.InferenceString;
+import org.elasticsearch.inference.InferenceStringGroup;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
@@ -46,7 +47,7 @@ public class ElasticInferenceServiceDecisionRequestEntityTests extends ESTestCas
         );
 
         var entity = new ElasticInferenceServiceDecisionRequestEntity(
-            InferenceString.ofText("I was charged twice for my order."),
+            new InferenceStringGroup("I was charged twice for my order."),
             new DecisionQuestions(questions),
             "my-model"
         );
@@ -77,7 +78,7 @@ public class ElasticInferenceServiceDecisionRequestEntityTests extends ESTestCas
         var format = randomFrom(DataFormat.BASE64, DataFormat.URL);
         var value = format == DataFormat.BASE64 ? TEST_DATA_URI : "https://example.com/image.png";
         var entity = new ElasticInferenceServiceDecisionRequestEntity(
-            new InferenceString(DataType.IMAGE, format, value),
+            new InferenceStringGroup(new InferenceString(DataType.IMAGE, format, value)),
             new DecisionQuestions(Map.of("visible_damage", new DecisionQuestion.Predicate("Is there visible damage?"))),
             "my-model"
         );
@@ -88,5 +89,32 @@ public class ElasticInferenceServiceDecisionRequestEntityTests extends ESTestCas
                 "input": {"type": "image", "format": "%s", "value": "%s"},
                 "questions": [{"type": "predicate", "name": "visible_damage", "instructions": "Is there visible damage?"}]
             }""", format, value))));
+    }
+
+    public void testToXContent_MultiPartInput_IsSentAsContentInOrder() throws IOException {
+        var entity = new ElasticInferenceServiceDecisionRequestEntity(
+            new InferenceStringGroup(
+                List.of(
+                    InferenceString.ofText("Is this receipt for the order below?"),
+                    new InferenceString(DataType.IMAGE, DataFormat.BASE64, TEST_DATA_URI),
+                    InferenceString.ofText("Order 1234")
+                )
+            ),
+            new DecisionQuestions(Map.of("matches", new DecisionQuestion.Predicate("Does the receipt match the order?"))),
+            "my-model"
+        );
+
+        assertThat(Strings.toString(entity), is(XContentHelper.stripWhitespace(Strings.format("""
+            {
+                "model": "my-model",
+                "input": {
+                    "content": [
+                        {"type": "text", "format": "text", "value": "Is this receipt for the order below?"},
+                        {"type": "image", "format": "base64", "value": "%s"},
+                        {"type": "text", "format": "text", "value": "Order 1234"}
+                    ]
+                },
+                "questions": [{"type": "predicate", "name": "matches", "instructions": "Does the receipt match the order?"}]
+            }""", TEST_DATA_URI))));
     }
 }

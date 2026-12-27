@@ -1,0 +1,5 @@
+area: Infra/Metrics
+issues: []
+pr: 171310
+summary: Record search and ES|QL query metrics from the query capture
+type: enhancement

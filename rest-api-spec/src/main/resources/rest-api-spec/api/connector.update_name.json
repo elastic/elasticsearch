@@ -1,7 +1,7 @@
 {
   "connector.update_name": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-connector-update-name",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-connector-update-name",
       "description": "Update the connector name and description"
     },
     "stability": "beta",

@@ -1,7 +1,7 @@
 {
   "esql.query": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/explore-analyze/query-filter/languages/esql-rest",
+      "url": "https://www.elastic.co/docs/reference/query-languages/esql/esql-rest",
       "description": "Run an ES|QL query"
     },
     "stability": "stable",

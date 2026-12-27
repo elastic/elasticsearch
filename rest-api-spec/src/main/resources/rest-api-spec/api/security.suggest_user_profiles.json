@@ -1,7 +1,7 @@
 {
   "security.suggest_user_profiles": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-suggest-user-profiles",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-suggest-user-profiles",
       "description": "Suggest a user profile"
     },
     "stability": "stable",

@@ -10,11 +10,9 @@ package org.elasticsearch.columnar.string;
 
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
-import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
-import org.apache.lucene.util.IOUtils;
 import org.elasticsearch.columnar.membership.Hash64;
 import org.elasticsearch.columnar.membership.MembershipFilterBuilder;
 
@@ -39,13 +37,9 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
     private final BytesRefBuilder previous = new BytesRefBuilder();
     private long[] hashes = new long[256];
     private int hashCount;
-    private IndexOutput directoryOutput;
-    private IndexOutput filtersOutput;
-    private String directoryName;
-    private String filtersName;
+    private final SlotSequence slots = new SlotSequence();
+    private StagedRegionFiles staged;
     private long filtersLength;
-    private long nextAddress;
-    private int ownerChunk = -1;
     private int started;
     private int written;
     private long pendingSlot;
@@ -67,16 +61,8 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
 
     @Override
     public void add(long address, int doc, int chunk, BytesRef value, boolean repeat) throws IOException {
-        if (address != nextAddress) {
-            throw new IllegalStateException("slot [" + address + "] arrived when [" + nextAddress + "] was expected");
-        }
-        if (chunk < ownerChunk) {
-            throw new IllegalStateException("slot [" + address + "] is owned by the chunk [" + chunk + "] after [" + ownerChunk + "]");
-        }
-        nextAddress++;
-        if (chunk != ownerChunk) {
+        if (slots.take(address, chunk)) {
             startEntry(address, doc);
-            ownerChunk = chunk;
         }
         if (repeat == false) {
             if (value == null) {
@@ -98,7 +84,7 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
     }
 
     @Override
-    public void addRepeat(long address, int doc, int chunk) throws IOException {
+    public void addRepeat(long address, int doc, int chunk, BytesRef previous) throws IOException {
         add(address, doc, chunk, null, true);
     }
 
@@ -108,24 +94,16 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
     }
 
     @Override
-    public StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex) throws IOException {
-        if (numValues != PlainSkipKind.UNKNOWN_VALUES && nextAddress != numValues) {
-            throw new IllegalStateException("took [" + nextAddress + "] slots for [" + numValues + "] expected");
-        }
+    public StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex, boolean searchBisects) throws IOException {
+        slots.requireAll(numValues);
         try {
             // The region of a plain column is of no use to a column of one chunk, or one that its bounds serve better.
             if (started == 0 || (escapes == false && (started < 2 || ascending()))) {
                 return null;
             }
             flush();
-            final IndexOutput directoryStaged = directoryOutput;
-            final IndexOutput filtersStaged = filtersOutput;
-            directoryOutput = null;
-            filtersOutput = null;
-            IOUtils.close(directoryStaged, filtersStaged);
             final long offset = skipIndex.getFilePointer();
-            append(directoryName, skipIndex);
-            append(filtersName, skipIndex);
+            staged.appendTo(skipIndex);
             return new StringColumnMetadata.Plain.Skipper(escapes ? BloomSkip.ESCAPES_ID : BloomSkip.ID, offset, written, filtersLength);
         } finally {
             close();
@@ -134,30 +112,10 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
 
     @Override
     public void close() throws IOException {
-        final IndexOutput directoryStaged = directoryOutput;
-        final IndexOutput filtersStaged = filtersOutput;
-        directoryOutput = null;
-        filtersOutput = null;
-        try {
-            IOUtils.close(directoryStaged, filtersStaged);
-        } finally {
-            // Both names outlive the outputs, so a failed copy still removes both files.
-            if (directoryName != null) {
-                IOUtils.deleteFilesIgnoringExceptions(directory, directoryName);
-            }
-            if (filtersName != null) {
-                IOUtils.deleteFilesIgnoringExceptions(directory, filtersName);
-            }
-            directoryName = null;
-            filtersName = null;
-        }
-    }
-
-    private void append(String staged, IndexOutput skipIndex) throws IOException {
-        try (IndexInput in = directory.openInput(staged, IOContext.READONCE)) {
-            skipIndex.copyBytes(in, in.length());
-        } finally {
-            IOUtils.deleteFilesIgnoringExceptions(directory, staged);
+        if (staged != null) {
+            final StagedRegionFiles closing = staged;
+            staged = null;
+            closing.close();
         }
     }
 
@@ -205,11 +163,14 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
      * cannot go first in the skip index without staging both.
      */
     private void flush() throws IOException {
-        if (directoryOutput == null) {
-            directoryOutput = directory.createTempOutput(dataName, "columnar-plain-membership-directory", context);
-            directoryName = directoryOutput.getName();
-            filtersOutput = directory.createTempOutput(dataName, "columnar-plain-membership-filters", context);
-            filtersName = filtersOutput.getName();
+        if (staged == null) {
+            staged = StagedRegionFiles.create(
+                directory,
+                context,
+                dataName,
+                "columnar-plain-membership-directory",
+                "columnar-plain-membership-filters"
+            );
         }
         Arrays.sort(hashes, 0, hashCount);
         int distinct = 0;
@@ -223,10 +184,10 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
         for (int i = 0; i < distinct; i++) {
             filter.add(hashes[i]);
         }
-        directoryOutput.writeLong(pendingSlot);
-        directoryOutput.writeInt(pendingDoc);
-        directoryOutput.writeLong(filtersLength);
-        filter.writeTo(filtersOutput);
+        staged.directory().writeLong(pendingSlot);
+        staged.directory().writeInt(pendingDoc);
+        staged.directory().writeLong(filtersLength);
+        filter.writeTo(staged.payload());
         filtersLength += filterBytes;
         written++;
     }

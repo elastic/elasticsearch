@@ -22,19 +22,17 @@ Non-pull request pipelines that include BWC version matrices must also be genera
 
 Pull request pipelines are generated dynamically at CI time based on numerous properties of the pull request. See [scripts/pull-request](scripts/pull-request) for details.
 
-#### BWC Version Matrices
+#### BWC Version Matrices and CI Parts
 
-For pipelines that include BWC version matrices, you will see one or more template files (e.g. [periodic.template.yml](pipelines/periodic.template.yml)) and a corresponding generated file (e.g. [periodic.yml](pipelines/periodic.yml)). The generated file is the one that is actually used by Buildkite.
+Pipelines that include BWC version matrices or lists of CI parts (see [.ci/test-parts](../.ci/test-parts/README.md)) hold placeholders such as `$BWC_LIST`, `$BWC_STEPS` and `$CHECK_PARTS`. Each has a script next to it (e.g. [periodic.yml.sh](pipelines/periodic.yml.sh) for [periodic.yml](pipelines/periodic.yml)) that is the pipeline's `pipeline_file` in Buildkite. It runs [scripts/pipelines/render.ts](scripts/pipelines/render.ts), which fills in the placeholders when the pipeline is uploaded and prints the result.
 
-These files are updated by running:
+`$BWC_STEPS` repeats the pipeline's `<name>.bwc-step.yml` once per version. The version lists come from `.ci/bwcVersions`, `.ci/snapshotBwcVersions` and `.ci/fwcVersions`, which are updated by running:
 
 ```bash
 ./gradlew updateCIBwcVersions
 ```
 
-This also runs automatically during release procedures.
-
-You should always make changes to the template files, and run the above command to update the generated files.
+This also runs automatically during release procedures. The part lists come from `.ci/test-parts`. Nothing generated is committed, so edit the pipeline files directly.
 
 ## Node / TypeScript
 

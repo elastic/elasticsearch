@@ -41,6 +41,8 @@ public final class PlainStringColumnReader extends StringColumnReader {
 
     private final StringColumnMetadata.Plain.Skipper skipper;
 
+    private final StringColumnMetadata.Plain.Skipper[] skippers;
+
     private final IndexInput skipIndex;
 
     private final long numValues;
@@ -51,6 +53,7 @@ public final class PlainStringColumnReader extends StringColumnReader {
         this.values = column.numDocsWithField() == 0 ? null : column.values().open(inputs);
         this.hasNullSlots = column.hasNullSlots();
         this.skipper = column.skipper();
+        this.skippers = column.skippers();
         this.skipIndex = skipIndex;
         this.numValues = column.values() == null ? 0 : column.values().numValues();
     }
@@ -83,9 +86,15 @@ public final class PlainStringColumnReader extends StringColumnReader {
         );
     }
 
-    /** The reader of the skip region, or null for a column that has none. */
-    private PlainSkipKind.Reader skipReader() throws IOException {
-        return skipper == null ? null : PlainSkipKind.forId(skipper.kind()).newReader(skipper, numValues, skipIndex);
+    /** The reader of the first skip region whose kind serves {@code query}, or null if there is none. */
+    private PlainSkipKind.Reader skipReader(PlainSkipQuery query) throws IOException {
+        for (StringColumnMetadata.Plain.Skipper region : skippers) {
+            final PlainSkipKind kind = PlainSkipKind.forId(region.kind());
+            if (kind.serves(query)) {
+                return kind.newReader(region, numValues, skipIndex);
+            }
+        }
+        return null;
     }
 
     /** Whether the skip region proves that no value matches, which spares a window over the column. */
@@ -241,7 +250,7 @@ public final class PlainStringColumnReader extends StringColumnReader {
         final BytesRef target = exact != null ? exact : prefix;
         final SlotWindow window = lengthWindow(target.length, exact != null ? target.length : Integer.MAX_VALUE);
         final PlainSkipQuery query = exact != null ? PlainSkipQuery.term(exact) : PlainSkipQuery.prefix(prefix);
-        final PlainSkipKind.Reader bounds = skipReader();
+        final PlainSkipKind.Reader bounds = skipReader(query);
         if (rulesOut(bounds, query)) {
             return DocIdSetIterator.empty();
         }
@@ -335,7 +344,8 @@ public final class PlainStringColumnReader extends StringColumnReader {
     @Override
     protected DocIdSetIterator unorderedRangeMatches(BytesRef lower, boolean includeLower, BytesRef upper, boolean includeUpper)
         throws IOException {
-        final ColumnIterator presence = presenceWithin(skipReader(), PlainSkipQuery.range(lower, includeLower, upper, includeUpper));
+        final PlainSkipQuery query = PlainSkipQuery.range(lower, includeLower, upper, includeUpper);
+        final ColumnIterator presence = presenceWithin(skipReader(query), query);
         final PlainRangePresence region = presence instanceof PlainRangePresence kept ? kept : null;
         final LastSeen lastSeen = new LastSeen();
         return TwoPhaseIterator.asDocIdSetIterator(new TwoPhaseIterator(presence) {
@@ -390,7 +400,7 @@ public final class PlainStringColumnReader extends StringColumnReader {
     @Override
     protected DocIdSetIterator unorderedAnyOfMatches(NavigableSet<BytesRef> terms, Set<BytesRef> membership) throws IOException {
         final PlainSkipQuery query = PlainSkipQuery.anyOf(terms);
-        final PlainSkipKind.Reader bounds = skipReader();
+        final PlainSkipKind.Reader bounds = skipReader(query);
         if (rulesOut(bounds, query)) {
             return DocIdSetIterator.empty();
         }

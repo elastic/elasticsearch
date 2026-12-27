@@ -1,7 +1,7 @@
 {
   "connector.sync_job_error": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-connector-sync-job-error",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-connector-sync-job-error",
       "description": "Set a connector sync job error"
     },
     "stability": "experimental",

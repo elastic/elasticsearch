@@ -1,7 +1,7 @@
 {
   "msearch_template": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-msearch-template",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-msearch-template",
       "description": "Run multiple templated searches"
     },
     "stability": "stable",

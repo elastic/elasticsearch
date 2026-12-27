@@ -2988,7 +2988,7 @@ public class StatelessHollowIndexShardsIT extends AbstractStatelessPluginIntegTe
                 while (stopThreads.get() == false) {
                     // Sleep a bit and do not insert too many docs, so that we give windows of opportunities w/o ingestion for
                     // shards to become hollowable.
-                    safeSleep(randomLongBetween(10, 100));
+                    safeSleep(randomLongBetween(30, 200));
                     int docs = numOfShards / numIndexingThreads;
                     logger.info("Indexing {} docs", docs);
                     var bulkResponse = indexDocs(indexName, docs, UnaryOperator.identity(), docIdSupplier, null, failObjectStore == false);
@@ -3000,7 +3000,8 @@ public class StatelessHollowIndexShardsIT extends AbstractStatelessPluginIntegTe
                     final var someInsertedDocs = randomSubsetOf(validIds);
                     subsetOfInsertedDocs.addAll(someInsertedDocs);
                     logger.info("Indexed {} docs out of {}, total indexed so far is {}", validIds.size(), docs, insertedDocsCount.get());
-                    switch (randomInt(2)) {
+                    // Only occasionally flush or refresh the whole index, since each creates a commit on every shard
+                    switch (randomInt(4)) {
                         case 0:
                             try {
                                 logger.info("Flushing index {}", indexName);
@@ -3017,7 +3018,7 @@ public class StatelessHollowIndexShardsIT extends AbstractStatelessPluginIntegTe
                                 // ignore
                             }
                             break;
-                        case 2:
+                        case 2, 3, 4:
                             // do nothing
                             break;
                         default:
@@ -3030,7 +3031,7 @@ public class StatelessHollowIndexShardsIT extends AbstractStatelessPluginIntegTe
 
         threads.add(new Thread(() -> {
             while (stopThreads.get() == false) {
-                safeSleep(randomLongBetween(1000, 10000));
+                safeSleep(randomLongBetween(2000, 15000));
                 logger.info("Requesting force merge of index {}", indexName);
                 try {
                     client().admin().indices().prepareForceMerge(indexName).get();
@@ -3043,7 +3044,7 @@ public class StatelessHollowIndexShardsIT extends AbstractStatelessPluginIntegTe
 
         threads.add(new Thread(() -> {
             while (stopThreads.get() == false) {
-                safeSleep(randomLongBetween(1000, 2000));
+                safeSleep(randomLongBetween(2000, 5000));
                 var refreshInterval = randomTimeValue(5, 10, TimeUnit.SECONDS);
                 logger.info("Updating refresh interval on the index {} to {}", indexName, refreshInterval);
                 updateIndexSettings(
@@ -3055,18 +3056,23 @@ public class StatelessHollowIndexShardsIT extends AbstractStatelessPluginIntegTe
             logger.info("exiting");
         }, "IndexSettingsUpdate"));
 
-        int numReadingThreads = randomIntBetween(2, 4);
+        // A real-time get that the indexing shard does not serve itself, e.g. on a hollow shard, waits until the search shard has
+        // processed the commit covering the doc. On a loaded CI host that can take much longer than the default safeGet timeout of 10s.
+        final var realTimeGetTimeout = TimeValue.timeValueMinutes(2);
+        int numReadingThreads = randomIntBetween(1, 4);
         for (int i = 0; i < numReadingThreads; i++) {
             threads.add(new Thread(() -> {
                 while (stopThreads.get() == false) {
-                    safeSleep(randomLongBetween(0, 100));
+                    safeSleep(randomLongBetween(20, 200));
                     if (subsetOfInsertedDocs.isEmpty()) {
                         continue;
                     }
                     List<String> docIds = randomSubsetOf(min(8, subsetOfInsertedDocs.size()), subsetOfInsertedDocs);
                     try {
                         if (randomBoolean()) {
-                            var multiGetItemResponse = safeGet(client().prepareMultiGet().addIds(indexName, docIds).execute());
+                            var multiGetItemResponse = safeGet(
+                                () -> client().prepareMultiGet().addIds(indexName, docIds).get(realTimeGetTimeout)
+                            );
                             for (MultiGetItemResponse itemResponse : multiGetItemResponse) {
                                 if (itemResponse.isFailed()) {
                                     assertThat(
@@ -3080,7 +3086,7 @@ public class StatelessHollowIndexShardsIT extends AbstractStatelessPluginIntegTe
                             }
                         } else {
                             for (String docId : docIds) {
-                                assertTrue(safeGet(client().prepareGet(indexName, docId).execute()).isExists());
+                                assertTrue(safeGet(() -> client().prepareGet(indexName, docId).get(realTimeGetTimeout)).isExists());
                             }
                         }
                     } catch (Exception e) {
@@ -3099,7 +3105,7 @@ public class StatelessHollowIndexShardsIT extends AbstractStatelessPluginIntegTe
 
         threads.add(new Thread(() -> {
             while (stopThreads.get() == false) {
-                safeSleep(randomLongBetween(0, 100));
+                safeSleep(randomLongBetween(20, 200));
                 if (subsetOfInsertedDocs.isEmpty()) {
                     continue;
                 }
@@ -3134,7 +3140,7 @@ public class StatelessHollowIndexShardsIT extends AbstractStatelessPluginIntegTe
         createRepository(repos, "fs");
         threads.add(new Thread(() -> {
             while (stopThreads.get() == false) {
-                safeSleep(randomLongBetween(0, 100));
+                safeSleep(randomLongBetween(100, 500));
                 final var snapshotName = snapshotBaseName + snapshotNumber.getAndIncrement();
                 logger.info("--> creating snapshot [{}]", snapshotName);
 

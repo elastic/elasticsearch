@@ -38,12 +38,13 @@ public class TransportStoreUsageActionTests extends ESTestCase {
      */
     public void testRecordsOutsideTheRestRulesPassThrough() throws Exception {
         List<StoreUsageAction.UsageRecord> records = new ArrayList<>();
-        records.add(new StoreUsageAction.UsageRecord("workflows", "negative", Instant.now(), -1));
-        records.add(new StoreUsageAction.UsageRecord("workflows", "ancient", Instant.EPOCH, 1));
-        records.add(new StoreUsageAction.UsageRecord("workflows", "far-ahead", Instant.parse("2999-01-01T00:00:00Z"), 1));
-        records.add(new StoreUsageAction.UsageRecord("", "empty-type", Instant.now(), 1));
+        records.add(new StoreUsageAction.UsageRecord("negative", Instant.now(), "workflows", null, -1));
+        records.add(new StoreUsageAction.UsageRecord("ancient", Instant.EPOCH, "workflows", null, 1));
+        records.add(new StoreUsageAction.UsageRecord("far-ahead", Instant.parse("2999-01-01T00:00:00Z"), "workflows", null, 1));
+        records.add(new StoreUsageAction.UsageRecord("empty-type", Instant.now(), "", null, 1));
+        records.add(new StoreUsageAction.UsageRecord("sub-typed", Instant.now(), "workflows", "managed", 1));
         for (int i = records.size(); i < 1001; i++) {
-            records.add(new StoreUsageAction.UsageRecord("workflows", "id-" + i, Instant.now(), i));
+            records.add(new StoreUsageAction.UsageRecord("id-" + i, Instant.now(), "workflows", null, i));
         }
         CapturingStore store = new CapturingStore();
         assertThat(execute(store, records), sameInstance(ActionResponse.Empty.INSTANCE));
@@ -56,17 +57,21 @@ public class TransportStoreUsageActionTests extends ESTestCase {
     public void testAViolationOfTheRulesTripsAnAssertion() {
         Map<StoreUsageAction.UsageRecord.Violation, StoreUsageAction.UsageRecord> violations = Map.of(
             StoreUsageAction.UsageRecord.Violation.EMPTY_ID,
-            new StoreUsageAction.UsageRecord("workflows", "", Instant.now(), 1),
+            new StoreUsageAction.UsageRecord("", Instant.now(), "workflows", null, 1),
             StoreUsageAction.UsageRecord.Violation.ID_TOO_LONG,
-            new StoreUsageAction.UsageRecord("workflows", "a".repeat(513), Instant.now(), 1),
+            new StoreUsageAction.UsageRecord("a".repeat(513), Instant.now(), "workflows", null, 1),
             StoreUsageAction.UsageRecord.Violation.TYPE_TOO_LONG,
-            new StoreUsageAction.UsageRecord("a".repeat(32767), "id-1", Instant.now(), 1)
+            new StoreUsageAction.UsageRecord("id-1", Instant.now(), "a".repeat(32767), null, 1),
+            StoreUsageAction.UsageRecord.Violation.EMPTY_SUB_TYPE,
+            new StoreUsageAction.UsageRecord("id-1", Instant.now(), "workflows", "", 1),
+            StoreUsageAction.UsageRecord.Violation.SUB_TYPE_TOO_LONG,
+            new StoreUsageAction.UsageRecord("id-1", Instant.now(), "workflows", "a".repeat(32767), 1)
         );
         assertThat(violations.keySet(), equalTo(Set.of(StoreUsageAction.UsageRecord.Violation.values())));
         violations.forEach((violation, invalid) -> {
             CapturingStore store = new CapturingStore();
             List<StoreUsageAction.UsageRecord> records = List.of(
-                new StoreUsageAction.UsageRecord("workflows", "valid", Instant.now(), 1),
+                new StoreUsageAction.UsageRecord("valid", Instant.now(), "workflows", null, 1),
                 invalid
             );
             AssertionError e = expectThrows(AssertionError.class, () -> execute(store, records));
@@ -77,17 +82,27 @@ public class TransportStoreUsageActionTests extends ESTestCase {
 
     /** Without assertions, records with a violation are dropped, logged in one WARN per batch. */
     public void testAViolationIsDroppedWithOneWarnPerBatch() {
-        StoreUsageAction.UsageRecord valid = new StoreUsageAction.UsageRecord("workflows", "valid", Instant.now(), 1);
-        StoreUsageAction.UsageRecord validAfterAViolation = new StoreUsageAction.UsageRecord("workflows", "valid-2", Instant.now(), 1);
+        StoreUsageAction.UsageRecord valid = new StoreUsageAction.UsageRecord("valid", Instant.now(), "workflows", null, 1);
+        StoreUsageAction.UsageRecord validAfterAViolation = new StoreUsageAction.UsageRecord(
+            "valid-2",
+            Instant.now(),
+            "workflows",
+            "managed",
+            1
+        );
         List<StoreUsageAction.UsageRecord> records = List.of(
             valid,
-            new StoreUsageAction.UsageRecord("workflows", "", Instant.now(), 1),
-            new StoreUsageAction.UsageRecord("workflows", "a".repeat(513), Instant.now(), 1),
+            new StoreUsageAction.UsageRecord("", Instant.now(), "workflows", null, 1),
+            new StoreUsageAction.UsageRecord("a".repeat(513), Instant.now(), "workflows", null, 1),
+            new StoreUsageAction.UsageRecord("id-1", Instant.now(), "workflows", "", 1),
+            new StoreUsageAction.UsageRecord("id-2", Instant.now(), "workflows", "a".repeat(32767), 1),
             validAfterAViolation,
-            new StoreUsageAction.UsageRecord("a".repeat(32767), "id-1", Instant.now(), 1)
+            new StoreUsageAction.UsageRecord("id-1", Instant.now(), "a".repeat(32767), null, 1)
         );
-        String droppedPerType = "{" + "a".repeat(50) + "...={TYPE_TOO_LONG=1}, workflows={EMPTY_ID=1, ID_TOO_LONG=1}}";
-        String expected = "dropped [3] of [5] usage records that cannot be indexed, counted per type and reason: " + droppedPerType;
+        String droppedPerType = "{"
+            + "a".repeat(50)
+            + "...={TYPE_TOO_LONG=1}, workflows={EMPTY_ID=1, ID_TOO_LONG=1, EMPTY_SUB_TYPE=1, SUB_TYPE_TOO_LONG=1}}";
+        String expected = "dropped [5] of [7] usage records that cannot be indexed, counted per type and reason: " + droppedPerType;
         try (MockLog mockLog = MockLog.capture(TransportStoreUsageAction.class)) {
             mockLog.addExpectation(new MockLog.LoggingExpectation() {
                 private final List<String> warnings = new ArrayList<>();
@@ -114,7 +129,7 @@ public class TransportStoreUsageActionTests extends ESTestCase {
         UsageRecordStore store = (records, listener) -> listener.onFailure(failure);
         ExecutionException e = expectThrows(
             ExecutionException.class,
-            () -> execute(store, List.of(new StoreUsageAction.UsageRecord("workflows", "id-1", Instant.now(), 1)))
+            () -> execute(store, List.of(new StoreUsageAction.UsageRecord("id-1", Instant.now(), "workflows", null, 1)))
         );
         assertThat(e.getCause(), sameInstance(failure));
     }

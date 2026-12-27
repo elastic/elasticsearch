@@ -3595,6 +3595,7 @@ addresses_text           | North America
 autocast two-legged long punk
 required_capability: optional_fields_v5
 required_capability: optional_fields_unmapped_load_auto_cast_two_legged_punks
+skip_columnar: the dataset sets dynamic:false, which strict columnar ignores, so its unmapped fields become mapped
 
 SET unmapped_fields="load"\;
 FROM k8s_unmapped, k8s_retyped METADATA _index
@@ -3649,6 +3650,7 @@ network.cost:long | x:double | y:double
 autocast two-legged double punk
 required_capability: optional_fields_v5
 required_capability: optional_fields_unmapped_load_auto_cast_two_legged_punks
+skip_columnar: the dataset sets dynamic:false, which strict columnar ignores, so its unmapped fields become mapped
 
 SET unmapped_fields="load"\;
 FROM k8s_unmapped, k8s METADATA _index
@@ -3702,6 +3704,7 @@ network.cost:double | x:double | y:double
 autocast two-legged punk in WHERE
 required_capability: optional_fields_v5
 required_capability: optional_fields_unmapped_load_auto_cast_two_legged_punks
+skip_columnar: the dataset sets dynamic:false, which strict columnar ignores, so its unmapped fields become mapped
 
 SET unmapped_fields="load"\;
 FROM k8s_unmapped, k8s_retyped METADATA _index
@@ -3747,6 +3750,7 @@ network.cost:long
 autocast two-legged punk in EVAL
 required_capability: optional_fields_v5
 required_capability: optional_fields_unmapped_load_auto_cast_two_legged_punks
+skip_columnar: the dataset sets dynamic:false, which strict columnar ignores, so its unmapped fields become mapped
 
 SET unmapped_fields="load"\;
 FROM k8s_unmapped, k8s_retyped METADATA _index
@@ -3792,6 +3796,7 @@ network.cost:long | x:long
 autocast two-legged punk in STATS
 required_capability: optional_fields_v5
 required_capability: optional_fields_unmapped_load_auto_cast_two_legged_punks
+skip_columnar: the dataset sets dynamic:false, which strict columnar ignores, so its unmapped fields become mapped
 
 SET unmapped_fields="load"\;
 FROM k8s_unmapped, k8s_retyped
@@ -3823,6 +3828,7 @@ avg_cost:double | max_cost:long | min_cost:long
 cast_grouped_punk_after_stats
 required_capability: optional_fields_unmapped_eval_after_stats_fix
 required_capability: optional_fields_v5
+skip_columnar: the dataset sets dynamic:false, which strict columnar ignores, so its unmapped fields become mapped
 
 SET unmapped_fields="load"\;
 FROM k8s_unmapped, k8s_retyped METADATA _index

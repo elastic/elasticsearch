@@ -1,7 +1,7 @@
 {
   "ilm.delete_lifecycle": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ilm-delete-lifecycle",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-ilm-delete-lifecycle",
       "description": "Delete a lifecycle policy"
     },
     "stability": "stable",

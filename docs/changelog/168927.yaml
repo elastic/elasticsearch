@@ -1,0 +1,5 @@
+area: Columnar
+issues: []
+pr: 168927
+summary: "Skip chunks of range and prefix queries on keyword fields without an index that sort after the primary index sort field, behind a feature flag"
+type: enhancement

@@ -1900,7 +1900,8 @@ public class MapperServiceTests extends MapperServiceTestCase {
             .put(INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey(), true)
             .build();
 
-        MapperService mapperService = createMapperService(settings, mapping(b -> {}));
+        IndexVersion oldVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IGNORES_DYNAMIC_BEYOND_LIMIT);
+        MapperService mapperService = createMapperService(oldVersion, settings, mapping(b -> {}));
         DocumentMapper mapper = mapperService.merge("_doc", mapping, MergeReason.MAPPING_AUTO_UPDATE);
         assertEquals(0, mapper.mappers().remainingFieldsUntilLimit(2));
         int mapped = 0;
@@ -1909,10 +1910,32 @@ public class MapperServiceTests extends MapperServiceTestCase {
         }
         assertEquals("only the fields within the limit must be mapped", 2, mapped);
 
-        MapperService explicitMapperService = createMapperService(settings, mapping(b -> {}));
+        MapperService explicitMapperService = createMapperService(oldVersion, settings, mapping(b -> {}));
         MapperParsingException e = expectThrows(
             MapperParsingException.class,
             () -> explicitMapperService.merge("_doc", mapping, MergeReason.MAPPING_UPDATE)
+        );
+        assertThat(e.getMessage(), containsString("Limit of total fields [2] has been exceeded"));
+    }
+
+    public void testAutoUpdateBeyondLimitIsRejectedInColumnarMode() throws IOException {
+        CompressedXContent mapping = new CompressedXContent("""
+            {
+              "properties": {
+                "field1": { "type": "keyword" },
+                "field2": { "type": "keyword" },
+                "field3": { "type": "keyword" }
+              }
+            }""");
+        Settings settings = Settings.builder()
+            .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
+            .put(MapperService.INDEX_MAPPING_TOTAL_FIELDS_LIMIT_SETTING.getKey(), 2)
+            .put(INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey(), true)
+            .build();
+        MapperService mapperService = createMapperService(settings, mapping(b -> {}));
+        MapperParsingException e = expectThrows(
+            MapperParsingException.class,
+            () -> mapperService.merge("_doc", mapping, MergeReason.MAPPING_AUTO_UPDATE)
         );
         assertThat(e.getMessage(), containsString("Limit of total fields [2] has been exceeded"));
     }

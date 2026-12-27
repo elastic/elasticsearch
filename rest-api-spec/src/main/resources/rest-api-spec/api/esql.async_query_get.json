@@ -1,7 +1,7 @@
 {
   "esql.async_query_get": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-esql-async-query-get",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-esql-async-query-get",
       "description": "Get async ES|QL query results"
     },
     "stability": "stable",

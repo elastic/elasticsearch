@@ -19,11 +19,12 @@ export const SHARED_PREREQUISITE_TYPES = new Set([
   "org.gradle.language.jvm.tasks.ProcessResources",
 ]);
 
-/** Median executed duration (ms) of one Gradle task path in the part jobs. */
+/** Median executed duration (ms) of one Gradle task path and type in the part jobs, and how many runs it is from. */
 export interface TaskRow {
   path: string;
   type: string;
   p50Ms: number;
+  runs: number;
 }
 
 /** Which of the jobs' tasks are the suite's own work. */
@@ -61,16 +62,30 @@ export const projectOf = (taskPath: string): string => {
 const VERSION_PREFIX = /:v\d+\.\d+\.\d+#/;
 
 /**
- * Duration (s) of each of a suite's tasks. A task path can come with more than one type (REST test tasks show up as
- * both `Test` and their own class over the window); it counts once, at its longest median.
+ * Rows of a task with fewer runs than this share of its busiest row are left out. PR branches not merged with main for
+ * a while still run old variants of a task, under a task type main no longer uses or for a BWC version main no longer
+ * tests, and a handful of such runs must not set the task's duration.
+ */
+export const MIN_RUN_SHARE = 0.25;
+
+/**
+ * Duration (s) of each of a suite's tasks. A task can come in more than one row: REST test tasks show up as both
+ * `Test` and their own class over the window, and BWC tasks once per version when folded. Of the rows with at least
+ * MIN_RUN_SHARE of the busiest row's runs, the task counts once, at the longest median.
  */
 export const taskSeconds = (rows: TaskRow[], selection: TaskSelection): Map<string, number> => {
+  const wanted = rows.flatMap((row) => {
+    const keep = selection.testsOnly ? TEST_TASK_TYPES.has(row.type) : !SHARED_PREREQUISITE_TYPES.has(row.type);
+    return keep ? [{ task: selection.foldVersions ? row.path.replace(VERSION_PREFIX, ":") : row.path, row }] : [];
+  });
+  const busiest = new Map<string, number>();
+  for (const { task, row } of wanted) {
+    busiest.set(task, Math.max(busiest.get(task) ?? 0, row.runs));
+  }
   const tasks = new Map<string, number>();
-  for (const row of rows) {
-    const wanted = selection.testsOnly ? TEST_TASK_TYPES.has(row.type) : !SHARED_PREREQUISITE_TYPES.has(row.type);
-    if (wanted) {
-      const path = selection.foldVersions ? row.path.replace(VERSION_PREFIX, ":") : row.path;
-      tasks.set(path, Math.max(tasks.get(path) ?? 0, row.p50Ms / 1000));
+  for (const { task, row } of wanted) {
+    if (row.runs >= MIN_RUN_SHARE * (busiest.get(task) ?? 0)) {
+      tasks.set(task, Math.max(tasks.get(task) ?? 0, row.p50Ms / 1000));
     }
   }
   return tasks;
@@ -128,6 +143,85 @@ export const plan = (work: Map<string, ProjectWork>, parts: number, workers: num
     }
   }
   return { projects, estimatedSeconds: total.map((_, part) => finish(part)) };
+};
+
+/** The part counts a suite may use: fewer parts save agents, more can only help while the slowest part has room. */
+export interface PartCountRule {
+  min: number;
+  max: number;
+}
+
+/** A slowest part this close to the best any count reaches is as good: more parts would not be worth their agents. */
+export const FLOOR_TOLERANCE_SECONDS = 60;
+
+/** A checked-in part count is replaced by a faster one only when the slowest part gets at least this much faster. */
+export const MIN_IMPROVEMENT_SECONDS = 120;
+
+export interface PartCountChoice {
+  parts: number;
+  /** The checked-in part count, if any. */
+  previousParts?: number;
+  /** The suite's longest single task: no part count makes the slowest part faster than this. */
+  floorSeconds: number;
+  /** The slowest part's estimate for every count tried. */
+  slowestSeconds: Map<number, number>;
+  /** Why this count, for the refresh's pull request. */
+  reason: string;
+}
+
+const minutes = (seconds: number): string => `${Math.round(seconds / 6) / 10} min`;
+
+/**
+ * Picks a suite's part count. Every part runs a job per variant (and per BWC version), so the target is the smallest
+ * count whose slowest part is within FLOOR_TOLERANCE_SECONDS of the best any allowed count reaches: the floor, the
+ * suite's longest task, whenever some count gets there. Against the checked-in count `current` this is damped so
+ * weekly noise doesn't flip the count back and forth: it changes only for a slowest part at least
+ * MIN_IMPROVEMENT_SECONDS faster, or for fewer parts whose slowest part is as good. `override` (export's --parts) wins.
+ */
+export const choosePartCount = (
+  work: Map<string, ProjectWork>,
+  workers: number,
+  rule: PartCountRule,
+  { current, override }: { current?: number; override?: number } = {}
+): PartCountChoice => {
+  const floorSeconds = Math.max(0, ...[...work.values()].map((w) => w.longest));
+  const slowestSeconds = new Map<number, number>();
+  const counts = new Set([...Array.from({ length: rule.max - rule.min + 1 }, (_, i) => rule.min + i), ...(current ? [current] : [])]);
+  for (const n of [...counts].sort((a, b) => a - b)) {
+    if (n >= 1 && n <= work.size) {
+      slowestSeconds.set(n, Math.max(...plan(work, n, workers).estimatedSeconds));
+    }
+  }
+  const choice = (parts: number, reason: string): PartCountChoice =>
+    override
+      ? { parts: override, previousParts: current, floorSeconds, slowestSeconds, reason: `--parts ${override}; the rule: ${reason}` }
+      : { parts, previousParts: current, floorSeconds, slowestSeconds, reason };
+  const allowed = [...slowestSeconds].filter(([n]) => n >= rule.min && n <= rule.max);
+  if (allowed.length === 0) {
+    throw new Error(`${work.size} projects cannot fill ${rule.min} parts`);
+  }
+  const best = Math.min(...allowed.map(([, s]) => s));
+  const [target, targetSeconds] = allowed.find(([, s]) => s <= best + FLOOR_TOLERANCE_SECONDS)!;
+  const fewest = target === rule.min ? `the suite's minimum (${rule.min})` : "the fewest";
+  const why = `${fewest} with the slowest part within a minute of the best (${minutes(targetSeconds)}; longest task ${minutes(floorSeconds)})`;
+  const targetReason = `${target} parts: ${why}`;
+  const currentSeconds = current === undefined ? undefined : slowestSeconds.get(current);
+  if (current === undefined || currentSeconds === undefined || current < rule.min || current > rule.max) {
+    return choice(target, targetReason);
+  }
+  if (target === current) {
+    return choice(current, `keeps ${current} parts: ${why}`);
+  }
+  if (targetSeconds <= currentSeconds - MIN_IMPROVEMENT_SECONDS) {
+    return choice(target, `${targetReason}, ${minutes(currentSeconds - targetSeconds)} faster than ${current} parts`);
+  }
+  if (target < current && targetSeconds <= currentSeconds + FLOOR_TOLERANCE_SECONDS) {
+    return choice(target, `${targetReason}, as fast as ${current} parts (${minutes(currentSeconds)}) with fewer jobs`);
+  }
+  return choice(
+    current,
+    `keeps ${current} parts (${minutes(currentSeconds)}): ${target} parts (${minutes(targetSeconds)}) are not at least 2 min faster`
+  );
 };
 
 export interface AssignmentInputs {

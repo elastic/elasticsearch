@@ -62,6 +62,10 @@ class TransformFailureHandler {
         boolean unattended = TransformEffectiveSettings.isUnattended(settingsConfig);
         int numFailureRetries = TransformEffectiveSettings.getNumFailureRetries(settingsConfig, context.getNumFailureRetries());
 
+        if (waitIfShardRestoring(exception, unwrappedException)) {
+            return;
+        }
+
         if (unwrappedException instanceof CircuitBreakingException e) {
             handleCircuitBreakingException(e, unattended);
         } else if (unwrappedException instanceof ScriptException e) {
@@ -70,9 +74,6 @@ class TransformFailureHandler {
             handleBulkIndexingException(e, unattended, numFailureRetries);
         } else if (unwrappedException instanceof ClusterBlockException e) {
             // gh#89802 always retry for a cluster block exception, because a cluster block should be temporary.
-            retry(e, e.getDetailedMessage(), unattended, numFailureRetries);
-        } else if (unwrappedException instanceof ShardRestoringException e) {
-            // A shard that is being restored from a snapshot is temporarily unavailable, like a cluster block, so handle it the same way.
             retry(e, e.getDetailedMessage(), unattended, numFailureRetries);
         } else if (unwrappedException instanceof SearchPhaseExecutionException e) {
             // The reason of a SearchPhaseExecutionException unfortunately contains a full stack trace.
@@ -85,6 +86,50 @@ class TransformFailureHandler {
         } else {
             retry(unwrappedException, ExceptionRootCauseFinder.getDetailedMessage(unwrappedException), unattended, numFailureRetries);
         }
+    }
+
+    /**
+     * Handle a shard of the source or destination index that is being restored from a snapshot, if that is what the failure is.
+     * <p>
+     * A restore finishes on its own and can take far longer than the configured retries allow for, so the transform waits for it: the
+     * run is retried on the next trigger and is not counted against the failure retries, whether or not the transform is unattended.
+     * A restore opens the index and sets no cluster block, so there is no block to wait on and
+     * {@link TransformContext#isWaitingForIndexToUnblock()} is not set; the wait is recorded on the context instead, which is where
+     * the transform's health reads it from. Any other failure means that a restore is no longer what holds the transform up, so it
+     * ends the wait. Failures that were counted before the wait started are left as they are: only a run that succeeds clears them.
+     * <p>
+     * The {@link ShardRestoringException} is rarely the failure itself. A search of a restoring source index is rejected before any
+     * shard is asked, so it is the cause of a {@link SearchPhaseExecutionException} that has no shard failures, which
+     * {@link ExceptionsHelper#findSearchExceptionRootCause} does not unwrap; a failed checkpoint wraps it in a
+     * {@link RuntimeException}; and a failed bulk request wraps it in a {@link BulkIndexingException}. So every cause is looked at.
+     *
+     * @param exception the exception caught
+     * @param unwrappedException the root cause that was found for it
+     * @return {@code true} if the failure is a restoring shard, which has then been handled in full; {@code false} if it is not, and
+     *         is still to be handled
+     */
+    private boolean waitIfShardRestoring(Exception exception, Throwable unwrappedException) {
+        final ShardRestoringException restoring = unwrappedException instanceof ShardRestoringException e
+            ? e
+            : (ShardRestoringException) org.elasticsearch.ExceptionsHelper.unwrap(exception, ShardRestoringException.class);
+        if (restoring == null) {
+            context.resetRestoreWait();
+            return false;
+        }
+
+        final int restoreWaitCount = context.incrementAndGetRestoreWaitCount(restoring);
+        // The schedule does not back off while waiting, so the same failure comes back on every trigger: report the first one, and
+        // then only every now and again.
+        if (restoreWaitCount == 1 || restoreWaitCount % LOG_FAILURE_EVERY == 0) {
+            String message = format(
+                "Transform is waiting for a restore from backup to finish: [%s]; Will automatically retry, attempts so far [%d]",
+                restoring.getMessage(),
+                restoreWaitCount
+            );
+            logger.info("[{}] {}", transformId, message);
+            auditor.info(transformId, message);
+        }
+        return true;
     }
 
     /**
@@ -175,15 +220,6 @@ class TransformFailureHandler {
     private void handleBulkIndexingException(BulkIndexingException bulkIndexingException, boolean unattended, int numFailureRetries) {
         if (bulkIndexingException.getCause() instanceof ClusterBlockException) {
             context.setIsWaitingForIndexToUnblock(true);
-            retryWithoutIncrementingFailureCount(
-                bulkIndexingException,
-                bulkIndexingException.getDetailedMessage(),
-                unattended,
-                numFailureRetries
-            );
-        } else if (bulkIndexingException.getCause() instanceof ShardRestoringException) {
-            // A restore opens the index and sets no cluster block, so there is no block to wait on: do not set the waiting flag.
-            // The restore is transient and can be long, so retry without counting it against the failure retries.
             retryWithoutIncrementingFailureCount(
                 bulkIndexingException,
                 bulkIndexingException.getDetailedMessage(),

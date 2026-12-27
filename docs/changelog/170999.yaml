@@ -1,0 +1,5 @@
+area: Cluster Coordination
+issues: []
+pr: 170999
+summary: Warn against unsafe-boostrap on master-ineligible data
+type: enhancement

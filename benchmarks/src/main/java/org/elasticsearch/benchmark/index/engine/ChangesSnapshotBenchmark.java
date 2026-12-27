@@ -11,6 +11,7 @@ package org.elasticsearch.benchmark.index.engine;
 
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.NumericDocValuesField;
+import org.apache.lucene.document.SortedSetDocValuesField;
 import org.apache.lucene.document.StoredField;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.index.DirectoryReader;
@@ -21,13 +22,18 @@ import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.MMapDirectory;
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.benchmark.index.mapper.MapperServiceFactory;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.codec.CodecService;
 import org.elasticsearch.index.engine.Engine;
+import org.elasticsearch.index.engine.EngineConfig;
 import org.elasticsearch.index.engine.LuceneChangesSnapshot;
+import org.elasticsearch.index.engine.LuceneSyntheticSourceChangesSnapshot;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.index.mapper.LuceneDocument;
 import org.elasticsearch.index.mapper.MapperService;
@@ -106,6 +112,29 @@ public class ChangesSnapshotBenchmark {
     public int sourceBytes;
 
     /** The number of unused sequence numbers left after every {@code gapEveryDocs} documents. */
+    /**
+     * Whether the source is rebuilt from doc values (as in logsdb and tsdb indices), and read by
+     * {@link LuceneSyntheticSourceChangesSnapshot}, instead of being stored.
+     */
+    @Param({ "false" })
+    public boolean syntheticSource;
+
+    /**
+     * The number of distinct values of the synthetic {@code value} field, or zero if every document
+     * has its own value. Logs repeat their values, and unique values make every doc values lookup
+     * decode a new block of the terms dictionary.
+     */
+    @Param({ "0" })
+    public int valueCardinality;
+
+    /**
+     * The codec that writes the index: {@code lucene_default}, or the Elasticsearch {@code default}
+     * or {@code best_compression}. Logsdb indices use {@code best_compression}, whose stored fields
+     * blocks hold many more documents.
+     */
+    @Param({ "lucene_default" })
+    public String codec;
+
     @Param({ "0" })
     public long gapSize;
 
@@ -119,11 +148,19 @@ public class ChangesSnapshotBenchmark {
 
     @Setup(Level.Trial)
     public void setUp() throws IOException {
-        Settings settings = Settings.builder().put(IndexSettings.SEQ_NO_INDEX_OPTIONS_SETTING.getKey(), seqNoIndexOptions).build();
-        mapperService = MapperServiceFactory.create(MAPPING, List.of(), settings);
+        Settings.Builder settingsBuilder = Settings.builder().put(IndexSettings.SEQ_NO_INDEX_OPTIONS_SETTING.getKey(), seqNoIndexOptions);
+        if (CodecService.LUCENE_DEFAULT_CODEC.equals(codec) == false) {
+            settingsBuilder.put(EngineConfig.INDEX_CODEC_SETTING.getKey(), codec);
+        }
+        if (syntheticSource) {
+            settingsBuilder.put(IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.getKey(), "synthetic")
+                .put(IndexSettings.RECOVERY_USE_SYNTHETIC_SOURCE_SETTING.getKey(), true);
+        }
+        mapperService = MapperServiceFactory.create(MAPPING, List.of(), settingsBuilder.build());
         directoryPath = Files.createTempDirectory("changes-snapshot-benchmark");
         directory = new MMapDirectory(directoryPath);
         IndexWriterConfig config = new IndexWriterConfig();
+        config.setCodec(new CodecService(mapperService, BigArrays.NON_RECYCLING_INSTANCE, null).codec(codec));
         int docsPerSegment = numDocs / NUM_SEGMENTS;
         config.setMaxBufferedDocs(docsPerSegment);
         config.setRAMBufferSizeMB(1024);
@@ -131,6 +168,10 @@ public class ChangesSnapshotBenchmark {
             config.setIndexSort(new Sort(new SortField("host", SortField.Type.LONG)));
         }
         Random random = new Random(42);
+        byte[][] valuePool = new byte[valueCardinality][];
+        for (int i = 0; i < valuePool.length; i++) {
+            valuePool[i] = randomSource(random);
+        }
         SeqNoFieldMapper.SequenceIDFields seqID = SeqNoFieldMapper.SequenceIDFields.emptySeqID(seqNoIndexOptions);
         try (IndexWriter writer = new IndexWriter(directory, config)) {
             for (int doc = 0; doc < numDocs; doc++) {
@@ -141,7 +182,13 @@ public class ChangesSnapshotBenchmark {
                 document.add(new NumericDocValuesField("host", random.nextInt(NUM_HOSTS)));
                 seqID.set(seqNo, 1);
                 seqID.addFields(document);
-                document.add(new StoredField(SourceFieldMapper.NAME, randomSource(random)));
+                if (syntheticSource) {
+                    byte[] source = valuePool.length == 0 ? randomSource(random) : valuePool[random.nextInt(valuePool.length)];
+                    document.add(new SortedSetDocValuesField("value", new BytesRef(source, 10, sourceBytes)));
+                    document.add(new NumericDocValuesField(SourceFieldMapper.RECOVERY_SOURCE_SIZE_NAME, source.length));
+                } else {
+                    document.add(new StoredField(SourceFieldMapper.NAME, randomSource(random)));
+                }
                 writer.addDocument(document);
             }
             writer.forceMerge(1);
@@ -177,6 +224,35 @@ public class ChangesSnapshotBenchmark {
         return doc + (doc / gapEveryDocs) * gapSize;
     }
 
+    private Translog.Snapshot newSnapshot(Engine.Searcher searcher, long fromSeqNo, long toSeqNo) throws IOException {
+        if (syntheticSource) {
+            return new LuceneSyntheticSourceChangesSnapshot(
+                mapperService,
+                searcher,
+                searchBatchSize,
+                RecoverySettings.DEFAULT_CHUNK_SIZE.getBytes(),
+                fromSeqNo,
+                toSeqNo,
+                false,
+                false,
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes(),
+                NoopCircuitBreaker.INSTANCE
+            );
+        }
+        return new LuceneChangesSnapshot(
+            mapperService,
+            searcher,
+            searchBatchSize,
+            fromSeqNo,
+            toSeqNo,
+            false,
+            true,
+            false,
+            RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes(),
+            NoopCircuitBreaker.INSTANCE
+        );
+    }
+
     @Benchmark
     public void replay(Blackhole blackhole) throws IOException {
         Engine.Searcher searcher = new Engine.Searcher(
@@ -189,20 +265,7 @@ public class ChangesSnapshotBenchmark {
         );
         long fromSeqNo = seqNoOfDoc(numDocs - replayedOps);
         long toSeqNo = seqNoOfDoc(numDocs - 1);
-        try (
-            var snapshot = new LuceneChangesSnapshot(
-                mapperService,
-                searcher,
-                searchBatchSize,
-                fromSeqNo,
-                toSeqNo,
-                false,
-                true,
-                false,
-                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes(),
-                NoopCircuitBreaker.INSTANCE
-            )
-        ) {
+        try (var snapshot = newSnapshot(searcher, fromSeqNo, toSeqNo)) {
             Translog.Operation op;
             while ((op = snapshot.next()) != null) {
                 blackhole.consume(op);

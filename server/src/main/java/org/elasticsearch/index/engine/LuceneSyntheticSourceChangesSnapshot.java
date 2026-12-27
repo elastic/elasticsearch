@@ -15,6 +15,7 @@ import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SortedDocValues;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.codec.CodecService;
 import org.elasticsearch.index.fieldvisitor.LeafStoredFieldLoader;
@@ -45,17 +46,31 @@ import java.util.Set;
  * loaded into memory during batch retrieval.
  */
 public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChangesSnapshot {
+    // a record, its slot in the array and in the queue of pending documents
+    private static final long ESTIMATED_RECORD_BYTES = 96;
+
     private final long maxMemorySizeInBytes;
+    private final ReadAheadBudget readAheadBudget;
     private final StoredFieldLoader storedFieldLoader;
+    private final StoredFieldLoader preloadFieldLoader;
     private final SourceLoader sourceLoader;
 
     private final boolean routingDocValues;
     private int skippedOperations;
     private long lastSeenSeqNo;
 
-    private record SearchRecord(int index, int docID, boolean isTombstone, long seqNo, long primaryTerm, long version, long size) {
+    private record SearchRecord(
+        int index,
+        int docID,
+        boolean isTombstone,
+        long seqNo,
+        long primaryTerm,
+        long version,
+        long size,
+        PreloadedStoredFields preloadedFields
+    ) {
         SearchRecord withIndex(int newIndex) {
-            return new SearchRecord(newIndex, docID, isTombstone, seqNo, primaryTerm, version, size);
+            return new SearchRecord(newIndex, docID, isTombstone, seqNo, primaryTerm, version, size, preloadedFields);
         }
 
         boolean hasRecoverySourceSize() {
@@ -74,7 +89,9 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
         long fromSeqNo,
         long toSeqNo,
         boolean requiredFullRange,
-        boolean accessStats
+        boolean accessStats,
+        long maxPreloadedSourceBytes,
+        CircuitBreaker breaker
     ) throws IOException {
         super(mapperService, engineSearcher, searchBatchSize, fromSeqNo, toSeqNo, requiredFullRange, accessStats);
         // a MapperService#updateMapping(...) of empty index may not have been invoked and then mappingLookup is empty
@@ -84,15 +101,28 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
             : "either an empty index or synthetic/columnar_stored source must be enabled for proper functionality.";
         // ensure we can buffer at least one document
         this.maxMemorySizeInBytes = maxMemorySizeInBytes > 0 ? maxMemorySizeInBytes : 1;
+        this.readAheadBudget = new ReadAheadBudget(maxPreloadedSourceBytes, breaker);
         this.sourceLoader = mapperService.mappingLookup().newSourceLoader(null, SourceFieldMetrics.NOOP, null);
         Set<String> storedFields = sourceLoader.requiredStoredFields();
         String defaultCodec = EngineConfig.INDEX_CODEC_SETTING.get(mapperService.getIndexSettings().getSettings());
         // zstd best compression stores upto 2048 docs in a block, so it is likely that in this case docs are co-located in same block:
         boolean forceSequentialReader = CodecService.BEST_COMPRESSION_CODEC.equals(defaultCodec);
         this.storedFieldLoader = StoredFieldLoader.create(false, storedFields, forceSequentialReader);
+        // the window is read in increasing doc ID order, which suits the sequential reader
+        this.preloadFieldLoader = StoredFieldLoader.create(false, storedFields, true);
         RoutingFieldMapper routingMapper = (RoutingFieldMapper) mapperService.mappingLookup().getMapper(RoutingFieldMapper.NAME);
         this.routingDocValues = routingMapper != null && routingMapper.docValues();
         this.lastSeenSeqNo = fromSeqNo - 1;
+    }
+
+    @Override
+    public void close() throws IOException {
+        try {
+            pendingDocs.clear();
+            readAheadBudget.release();
+        } finally {
+            super.close();
+        }
     }
 
     @Override
@@ -120,16 +150,26 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
     }
 
     private void loadNextBatch() throws IOException {
+        // a window can hold zero retained operations, so keep looping until real ops are found
+        while (operationQueue.isEmpty()) {
+            if (pendingDocs.isEmpty()) {
+                readAheadBudget.releaseReadAhead();
+                SeqNoBatchCollector.SeqNoBatch window = nextWindow();
+                if (window.size() == 0) {
+                    return;
+                }
+                pendingDocs.addAll(Arrays.asList(transformWindowToRecords(window)));
+            }
+            loadNextGroup();
+        }
+    }
+
+    // a group of documents never spans two windows, so the stored fields that were read ahead
+    // for a window are released as soon as the window is done
+    private void loadNextGroup() throws IOException {
         List<SearchRecord> documentsToLoad = new ArrayList<>();
         long accumulatedSize = 0;
-        while (accumulatedSize < maxMemorySizeInBytes) {
-            if (pendingDocs.isEmpty()) {
-                SeqNoBatchCollector.SeqNoBatch batch = nextBatch();
-                if (batch.size() == 0) {
-                    break;
-                }
-                pendingDocs.addAll(Arrays.asList(transformBatchToRecords(batch)));
-            }
+        while (accumulatedSize < maxMemorySizeInBytes && pendingDocs.isEmpty() == false) {
             SearchRecord document = pendingDocs.pollFirst();
             documentsToLoad.add(document.withIndex(documentsToLoad.size()));
             accumulatedSize += document.size();
@@ -144,17 +184,24 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
         }
     }
 
-    private SearchRecord[] transformBatchToRecords(SeqNoBatchCollector.SeqNoBatch batch) throws IOException {
-        int[] positionsInDocOrder = batch.positionsInDocOrder();
-        SearchRecord[] documentRecords = new SearchRecord[batch.size()];
+    // Reads the doc values of every document of the window in doc ID order. Documents are
+    // scattered when the index sort is unrelated to the sequence numbers, so the stored fields are
+    // read in the same pass, up to a fixed budget, to amortize decompression of store field blocks
+    private SearchRecord[] transformWindowToRecords(SeqNoBatchCollector.SeqNoBatch window) throws IOException {
+        readAheadBudget.reserveWindow(window.size() * ESTIMATED_RECORD_BYTES);
+        int[] positionsInDocOrder = window.positionsInDocOrder();
+        SearchRecord[] documentRecords = new SearchRecord[window.size()];
+        boolean preloadStoredFields = readAheadBudget.isEnabled() && window.hasConsecutiveDocs() == false;
         CombinedDocValues combinedDocValues = null;
+        LeafStoredFieldLoader leafFieldLoader = null;
         int docBase = -1;
         int maxDoc = 0;
         int readerIndex = 0;
-        LeafReaderContext leafReaderContext;
+        LeafReaderContext leafReaderContext = null;
 
-        for (int position : positionsInDocOrder) {
-            int docID = batch.doc(position);
+        for (int i = 0; i < positionsInDocOrder.length; i++) {
+            int position = positionsInDocOrder[i];
+            int docID = window.doc(position);
             if (docID >= docBase + maxDoc) {
                 do {
                     leafReaderContext = leaves().get(readerIndex++);
@@ -162,18 +209,32 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
                     maxDoc = leafReaderContext.reader().maxDoc();
                 } while (docID >= docBase + maxDoc);
                 combinedDocValues = new CombinedDocValues(leafReaderContext.reader());
+                leafFieldLoader = null;
             }
             int segmentDocID = docID - docBase;
             var primaryTerm = combinedDocValues.docPrimaryTerm(segmentDocID);
             assert primaryTerm > 0 : "nested child document must be excluded";
+            PreloadedStoredFields preloaded = null;
+            if (preloadStoredFields) {
+                if (leafFieldLoader == null) {
+                    leafFieldLoader = preloadFieldLoader.getLoader(leafReaderContext, null);
+                }
+                leafFieldLoader.advanceTo(segmentDocID);
+                preloaded = PreloadedStoredFields.copyOf(leafFieldLoader);
+                if (readAheadBudget.tryReserve(preloaded.estimatedBytes()) == false) {
+                    preloaded = null;
+                    preloadStoredFields = false;
+                }
+            }
             documentRecords[position] = new SearchRecord(
                 position,
                 docID,
                 combinedDocValues.isTombstone(segmentDocID),
-                batch.seqNo(position),
+                window.seqNo(position),
                 primaryTerm,
                 combinedDocValues.docVersion(segmentDocID),
-                combinedDocValues.recoverySourceSize(segmentDocID)
+                combinedDocValues.recoverySourceSize(segmentDocID),
+                preloaded
             );
         }
         return documentRecords;
@@ -188,6 +249,7 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
         int readerIndex = 0;
         LeafReaderContext leafReaderContext = null;
         LeafStoredFieldLoader leafFieldLoader = null;
+        int[] leafDocIds = null;
         SourceLoader.Leaf leafSourceLoader = null;
         SortedDocValues leafRoutingDocValues = null;
         BinaryDocValues leafIdDocValues = null;
@@ -220,12 +282,13 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
                     nextDocIds.add(segmentDocID);
                 }
 
-                // This computed doc ids arrays us used by stored field loader as a heuristic to determine whether to use a sequential
+                // This computed doc ids arrays is used by stored field loader as a heuristic to determine whether to use a sequential
                 // stored field reader (which bulk loads stored fields and avoids decompressing the same blocks multiple times). For
                 // source loader, it is also used as a heuristic for bulk reading doc values (E.g. SingletonDocValuesLoader).
-                int[] nextDocIdArray = nextDocIds.toArray();
-                leafFieldLoader = storedFieldLoader.getLoader(leafReaderContext, nextDocIdArray);
-                leafSourceLoader = sourceLoader.leaf(leafReaderContext, nextDocIdArray);
+                leafDocIds = nextDocIds.toArray();
+                // created if the stored fields for this document have not been preloaded
+                leafFieldLoader = null;
+                leafSourceLoader = sourceLoader.leaf(leafReaderContext, leafDocIds);
                 if (routingDocValues) {
                     leafRoutingDocValues = leafReaderContext.reader().getSortedDocValues(RoutingFieldMapper.NAME);
                 }
@@ -235,10 +298,17 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
                 setNextSyntheticFieldsReader(leafReaderContext);
             }
             int segmentDocID = docRecord.docID() - docBase;
-            leafFieldLoader.advanceTo(segmentDocID);
+            LeafStoredFieldLoader fieldLoader = docRecord.preloadedFields();
+            if (fieldLoader == null) {
+                if (leafFieldLoader == null) {
+                    leafFieldLoader = storedFieldLoader.getLoader(leafReaderContext, leafDocIds);
+                }
+                leafFieldLoader.advanceTo(segmentDocID);
+                fieldLoader = leafFieldLoader;
+            }
             operations[docRecord.index()] = createOperation(
                 docRecord,
-                leafFieldLoader,
+                fieldLoader,
                 leafSourceLoader,
                 leafRoutingDocValues,
                 leafIdDocValues,

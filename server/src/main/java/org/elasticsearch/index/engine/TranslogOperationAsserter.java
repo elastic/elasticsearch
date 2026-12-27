@@ -140,7 +140,9 @@ public abstract class TranslogOperationAsserter {
                 op.seqNo(),
                 op.seqNo(),
                 true,
-                false
+                false,
+                0,
+                NoopCircuitBreaker.INSTANCE
             );
         } else {
             return new LuceneChangesSnapshot(

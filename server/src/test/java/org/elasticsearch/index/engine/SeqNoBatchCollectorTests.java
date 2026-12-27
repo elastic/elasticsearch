@@ -93,14 +93,13 @@ public class SeqNoBatchCollectorTests extends ESTestCase {
         }
     }
 
-    public void testSliceAndDocOrder() {
+    public void testDocOrder() {
         SeqNoBatch batch = new SeqNoBatch(new int[] { 7, 3, 5, 4 }, new long[] { 10, 11, 12, 13 }, 4);
-        SeqNoBatch slice = batch.slice(1, 3);
-        assertEquals(3, slice.size());
-        assertEquals(3, slice.doc(0));
-        assertEquals(13, slice.seqNo(2));
-        assertArrayEquals(new int[] { 0, 2, 1 }, slice.positionsInDocOrder());
-        assertFalse(slice.hasConsecutiveDocs());
+        assertEquals(4, batch.size());
+        assertEquals(3, batch.doc(1));
+        assertEquals(13, batch.seqNo(3));
+        assertArrayEquals(new int[] { 1, 3, 2, 0 }, batch.positionsInDocOrder());
+        assertFalse(batch.hasConsecutiveDocs());
         assertTrue(new SeqNoBatch(new int[] { 4, 5, 6 }, new long[] { 1, 2, 3 }, 3).hasConsecutiveDocs());
     }
 }

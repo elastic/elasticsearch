@@ -14,8 +14,6 @@ import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.breaker.CircuitBreaker;
-import org.elasticsearch.common.breaker.CircuitBreakingException;
-import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.IOUtils;
@@ -202,50 +200,5 @@ public class LuceneChangesSnapshotPreloadTests extends EngineTestCase {
             assertFalse("the documents must be scattered, so that the read-ahead is used", snapshot.useSequentialStoredFieldsReader());
         }
         assertThat("limit [" + maxPreloadedSourceBytes + "]", expectedSeqNo, equalTo((long) NUM_DOCS));
-    }
-
-    /** Counts the bytes like a breaker does, and trips above its limit. */
-    private static class CountingBreaker extends NoopCircuitBreaker {
-        private final long limit;
-        double overhead = 1.0;
-        long parentLimit = Long.MAX_VALUE;
-        long used;
-        long peakUsed;
-        int trips;
-
-        CountingBreaker(long limit) {
-            super("counting");
-            this.limit = limit;
-        }
-
-        @Override
-        public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
-            if ((used + bytes) * overhead > limit || used + bytes > parentLimit) {
-                trips++;
-                throw new CircuitBreakingException("too much", bytes, limit, Durability.TRANSIENT);
-            }
-            addWithoutBreaking(bytes);
-        }
-
-        @Override
-        public void addWithoutBreaking(long bytes) {
-            used += bytes;
-            peakUsed = Math.max(peakUsed, used);
-        }
-
-        @Override
-        public long getUsed() {
-            return used;
-        }
-
-        @Override
-        public long getLimit() {
-            return limit;
-        }
-
-        @Override
-        public double getOverhead() {
-            return overhead;
-        }
     }
 }

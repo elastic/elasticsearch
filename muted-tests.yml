@@ -444,3 +444,8 @@ tests:
   - :test:external-modules:test-esql-heap-attack:javaRestTest
   method: testLookupExplosionManyFields
   issue: https://github.com/elastic/elasticsearch/issues/171695
+- class: org.elasticsearch.xpack.ilm.CCRIndexLifecycleIT
+  tasks:
+  - :x-pack:plugin:ilm:javaRestTest
+  method: testCcrAndIlmWithRollover {targetCluster=FOLLOWER}
+  issue: https://github.com/elastic/elasticsearch/issues/171697

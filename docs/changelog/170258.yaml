@@ -1,0 +1,5 @@
+area: Search
+issues: []
+pr: 170258
+summary: "[slice] don't skip remote clusters that reject a missing slice"
+type: bug

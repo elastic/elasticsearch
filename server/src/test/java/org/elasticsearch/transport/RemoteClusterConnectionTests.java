@@ -19,6 +19,7 @@ import org.elasticsearch.action.admin.cluster.state.RemoteClusterStateRequest;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchShardsRequest;
 import org.elasticsearch.action.search.SearchShardsResponse;
+import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.action.search.TransportSearchAction;
 import org.elasticsearch.action.search.TransportSearchShardsAction;
 import org.elasticsearch.action.support.PlainActionFuture;
@@ -135,6 +136,8 @@ public class RemoteClusterConnectionTests extends ESTestCase {
                 (request, channel, task) -> {
                     if ("index_not_found".equals(request.preference())) {
                         channel.sendResponse(new IndexNotFoundException("index"));
+                    } else if ("slice_missing".equals(request.preference())) {
+                        channel.sendResponse(new SearchSliceMissingException("search shards request"));
                     } else {
                         channel.sendResponse(new SearchShardsResponse(List.of(), 0, knownNodes, Collections.emptyMap()));
                     }
@@ -147,6 +150,10 @@ public class RemoteClusterConnectionTests extends ESTestCase {
                 (request, channel, task) -> {
                     if ("index_not_found".equals(request.preference())) {
                         channel.sendResponse(new IndexNotFoundException("index"));
+                        return;
+                    }
+                    if ("slice_missing".equals(request.preference())) {
+                        channel.sendResponse(new SearchSliceMissingException("search request"));
                         return;
                     }
                     SearchHits searchHits;

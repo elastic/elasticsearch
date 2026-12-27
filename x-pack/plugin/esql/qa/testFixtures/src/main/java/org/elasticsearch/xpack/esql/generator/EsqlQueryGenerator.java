@@ -628,7 +628,12 @@ public class EsqlQueryGenerator {
     }
 
     public static String randomName(List<Column> cols, Set<String> allowedTypes) {
-        List<String> items = cols.stream().filter(x -> allowedTypes.contains(x.type())).map(Column::name).collect(Collectors.toList());
+        // The <no-fields> placeholder has the null type, but a query cannot reference it.
+        List<String> items = CommandGenerator.withoutNoFieldsColumn(cols)
+            .stream()
+            .filter(x -> allowedTypes.contains(x.type()))
+            .map(Column::name)
+            .collect(Collectors.toList());
         if (items.size() == 0) {
             return null;
         }

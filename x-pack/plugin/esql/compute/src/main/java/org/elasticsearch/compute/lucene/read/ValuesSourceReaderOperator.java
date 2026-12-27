@@ -251,13 +251,22 @@ public class ValuesSourceReaderOperator extends AbstractPageMappingToIteratorOpe
     /**
      * Singleton to load constant {@code null}s.
      */
-    public static final LoaderAndConverter LOAD_CONSTANT_NULLS = new LoaderAndConverter(ConstantNull.INSTANCE, null);
+    public static final LoaderAndConverter LOAD_CONSTANT_NULLS = new LoaderAndConverter(ConstantNull.INSTANCE, null, null);
 
     /**
      * Loads directly from the {@code loader}.
      */
     public static LoaderAndConverter load(BlockLoader loader) {
-        return new LoaderAndConverter(loader, null);
+        return new LoaderAndConverter(loader, null, null);
+    }
+
+    /**
+     * Loads directly from the {@code loader}. Two fields that load from the same shard with equal, non-{@code null}
+     * {@code identity} objects load the same column the same way, so the operator may read that column once and hand the block
+     * to both fields. An {@code identity} must capture everything the loader depends on.
+     */
+    public static LoaderAndConverter load(BlockLoader loader, @Nullable Object identity) {
+        return new LoaderAndConverter(loader, null, identity);
     }
 
     /**
@@ -265,7 +274,7 @@ public class ValuesSourceReaderOperator extends AbstractPageMappingToIteratorOpe
      *
      */
     public static LoaderAndConverter loadAndConvert(BlockLoader loader, ConverterFactory converter) {
-        return new LoaderAndConverter(loader, converter);
+        return new LoaderAndConverter(loader, converter, null);
     }
 
     public record ShardContext(
@@ -516,6 +525,31 @@ public class ValuesSourceReaderOperator extends AbstractPageMappingToIteratorOpe
         for (FieldWork w : fields) {
             w.newShard(shard);
         }
+        linkSharedFields();
+    }
+
+    /**
+     * Find the fields that load the same column as an earlier field on the shard we just moved to. This has to wait until every
+     * {@link FieldWork} is on the shard because whether two names are the same column depends on the shard's mapping.
+     */
+    private void linkSharedFields() {
+        for (int i = 0; i < fields.length; i++) {
+            FieldWork field = fields[i];
+            field.sharesWith = -1;
+            if (field.shareIdentity == null) {
+                continue;
+            }
+            for (int j = 0; j < i; j++) {
+                FieldWork earlier = fields[j];
+                if (earlier.sharesWith == -1
+                    && field.shareIdentity.equals(earlier.shareIdentity)
+                    && field.info.type() == earlier.info.type()
+                    && field.info.nullsFiltered() == earlier.info.nullsFiltered()) {
+                    field.sharesWith = j;
+                    break;
+                }
+            }
+        }
     }
 
     boolean positionFieldWorkDocGuaranteedAscending(int shard, int segment) {
@@ -534,6 +568,7 @@ public class ValuesSourceReaderOperator extends AbstractPageMappingToIteratorOpe
         for (FieldWork w : fields) {
             w.newShard(shard);
         }
+        linkSharedFields();
         return true;
     }
 
@@ -577,6 +612,17 @@ public class ValuesSourceReaderOperator extends AbstractPageMappingToIteratorOpe
         BlockLoader.ColumnAtATimeReader columnAtATime;
         @Nullable
         BlockLoader.RowStrideReader rowStride;
+        /**
+         * Equal on two fields of a shard when they can share one read, or {@code null} if this field cannot share. Never set
+         * when the field converts, because a converter belongs to a single field.
+         */
+        @Nullable
+        private Object shareIdentity;
+        /**
+         * Index of the first field that loads the same column on this shard, or {@code -1} if this field is that first field
+         * or shares with none.
+         */
+        int sharesWith = -1;
 
         FieldWork(FieldInfo info, int fieldIdx) {
             this.info = info;
@@ -603,6 +649,7 @@ public class ValuesSourceReaderOperator extends AbstractPageMappingToIteratorOpe
             LoaderAndConverter l = info.buildLoader.build(driverContext, shard);
             loader = l.loader;
             converter = l.converter == null ? null : converterEvaluators.get(shard, fieldIdx, info.name, l.converter);
+            shareIdentity = l.converter == null ? l.identity : null;
             log.debug("moved to shard {} {} {}", shard, loader, converter);
             sameShardNewSegment();
         }
@@ -785,13 +832,28 @@ public class ValuesSourceReaderOperator extends AbstractPageMappingToIteratorOpe
         @Nullable
         private final ConverterFactory converter;
 
-        private LoaderAndConverter(BlockLoader loader, @Nullable ConverterFactory converter) {
+        /**
+         * Fields with an equal identity on a shard can share one read. {@code null} never shares.
+         */
+        @Nullable
+        private final Object identity;
+
+        private LoaderAndConverter(BlockLoader loader, @Nullable ConverterFactory converter, @Nullable Object identity) {
             this.loader = loader;
             this.converter = converter;
+            this.identity = identity;
         }
 
         public BlockLoader loader() {
             return loader;
+        }
+
+        /**
+         * Fields that load from the same shard with equal, non-{@code null} identities can share one read.
+         */
+        @Nullable
+        public Object identity() {
+            return identity;
         }
     }
 

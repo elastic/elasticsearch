@@ -18,6 +18,7 @@ import org.elasticsearch.cluster.block.ClusterBlockException;
 import org.elasticsearch.cluster.block.ClusterBlockLevel;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
+import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.regex.Regex;
@@ -28,6 +29,8 @@ import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.core.UpdateForV10;
 import org.elasticsearch.index.Index;
+import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -40,6 +43,8 @@ import static java.util.Collections.unmodifiableMap;
 
 public class TransportGetSettingsAction extends TransportLocalProjectMetadataAction<GetSettingsRequest, GetSettingsResponse> {
 
+    private final Settings nodeDefaults;
+    private final boolean stateless;
     private final SettingsFilter settingsFilter;
     private final IndexScopedSettings indexScopedSettings;
     private final IndexNameExpressionResolver indexNameExpressionResolver;
@@ -69,6 +74,14 @@ public class TransportGetSettingsAction extends TransportLocalProjectMetadataAct
             threadPool.executor(ThreadPool.Names.MANAGEMENT),
             projectResolver
         );
+        Settings nodeSettings = clusterService.getSettings();
+        this.stateless = DiscoveryNode.isStateless(nodeSettings);
+        this.nodeDefaults = Settings.builder()
+            .put(
+                MapperService.INDEX_MAPPING_COMBINE_DYNAMIC_UPDATES_SETTING.getKey(),
+                IndexSettings.isCombineDynamicMappingUpdatesEnabledByDefault(nodeSettings)
+            )
+            .build();
         this.settingsFilter = settingsFilter;
         this.indexScopedSettings = indexedScopedSettings;
         this.indexNameExpressionResolver = indexNameExpressionResolver;
@@ -127,7 +140,16 @@ public class TransportGetSettingsAction extends TransportLocalProjectMetadataAct
 
             indexToSettings.put(concreteIndex.getName(), indexSettings);
             if (indexToDefaultSettings != null) {
-                Settings defaultSettings = settingsFilter.filter(indexScopedSettings.diff(indexMetadata.getSettings(), Settings.EMPTY));
+                Settings source = indexMetadata.getSettings();
+                // Setting.diff evaluates computed defaults against the source, which lacks the stateless flag.
+                // Only supply it when the index would otherwise be mistaken for a stateful 9.5 index.
+                if (stateless
+                    && IndexSettings.createdInStateful95(indexMetadata.getCreationVersion(), false)
+                    && IndexSettings.DISABLE_SEQUENCE_NUMBERS.exists(source) == false
+                    && IndexSettings.MODE.get(source).isStrictColumnar()) {
+                    source = Settings.builder().put(source).put(DiscoveryNode.STATELESS_ENABLED_SETTING_NAME, true).build();
+                }
+                Settings defaultSettings = settingsFilter.filter(indexScopedSettings.diff(source, nodeDefaults));
                 if (isFilteredRequest(request)) {
                     defaultSettings = defaultSettings.filter(k -> Regex.simpleMatch(request.names(), k));
                 }

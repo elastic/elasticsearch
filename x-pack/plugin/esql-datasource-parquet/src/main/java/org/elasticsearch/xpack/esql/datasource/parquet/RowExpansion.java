@@ -14,6 +14,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.RowRepeater;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 
 import java.util.HashMap;
@@ -185,7 +186,7 @@ final class RowExpansion implements RowEmitter {
                     // A batch that continues a row has that row only, which may be an error already.
                     int errors = continuedRowIsError ? 0 : expanded.rowsLosingElements();
                     continuedRowIsError |= expanded.lastRowLosesElements();
-                    return new Emitted(expand(blocks, expanded), 0, errors);
+                    return new Emitted(expand(blocks, expanded, 1), 0, errors);
                 }
             } catch (RuntimeException | Error e) {
                 ParquetReadFailures.closePreservingCause(e, blocks);
@@ -204,22 +205,28 @@ final class RowExpansion implements RowEmitter {
                     holdRow(blocks, rows.keptCount() - 1);
                 }
                 continuedRowIsError = expanded.lastRowGoesOn() && expanded.lastRowLosesElements();
-                return new Emitted(expand(blocks, expanded), rows.read(), rows.failed() + expanded.rowsLosingElements());
+                return new Emitted(expand(blocks, expanded, rows.keptCount()), rows.read(), rows.failed() + expanded.rowsLosingElements());
             }
         }
 
-        /** The page of a batch: each child in its column, and every other column repeated for the elements of its row. */
-        private Page expand(Block[] blocks, ListExpander.Expanded expanded) {
-            for (int col = 0; col < blocks.length; col++) {
-                Block row = blocks[col];
-                int child = childOfColumn[col];
-                if (child < 0) {
-                    blocks[col] = row.filter(true, expanded.rows());
-                } else {
-                    blocks[col] = expanded.children()[child];
-                    blocks[col].incRef();
+        /**
+         * The page of a batch: each child in its column, and every other column repeated for the elements of its row.
+         *
+         * @param rows how many rows the blocks of the other columns hold
+         */
+        private Page expand(Block[] blocks, ListExpander.Expanded expanded, int rows) {
+            try (RowRepeater repeater = new RowRepeater(blockFactory, expanded.rows(), rows)) {
+                for (int col = 0; col < blocks.length; col++) {
+                    Block row = blocks[col];
+                    int child = childOfColumn[col];
+                    if (child < 0) {
+                        blocks[col] = repeater.repeat(row);
+                    } else {
+                        blocks[col] = expanded.children()[child];
+                        blocks[col].incRef();
+                    }
+                    row.close();
                 }
-                row.close();
             }
             return new Page(expanded.rows().length, blocks);
         }

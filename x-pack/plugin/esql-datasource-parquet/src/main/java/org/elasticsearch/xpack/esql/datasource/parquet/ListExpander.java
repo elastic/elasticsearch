@@ -39,7 +39,9 @@ import java.util.function.IntConsumer;
  * other children must start their rows at the same entries and have no element at the same entries, or the values of
  * different elements would be paired; a file where they do not fails the read.
  * <p>
- * Use: {@link #nextBatch}, then read {@link #rows} rows of the columns outside the list and filter them, then {@link #read}.
+ * Use: {@link #nextBatch}, then read {@link #rows} rows of the columns outside the list and filter them, then {@link #read}. A
+ * batch that holds more of the last row, as {@link #continuesRow} says, has no rows of its own: {@link #readRestOfRow} reads it,
+ * keeping it when the row was kept.
  */
 final class ListExpander implements Releasable {
 

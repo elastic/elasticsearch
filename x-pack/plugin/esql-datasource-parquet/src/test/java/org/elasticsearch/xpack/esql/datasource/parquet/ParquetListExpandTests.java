@@ -43,6 +43,7 @@ import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.compute.operator.topn.SharedNumericThreshold;
@@ -525,6 +526,26 @@ public class ParquetListExpandTests extends ESTestCase {
         List<String> columns = List.of("id", "code", "items.x", "items.s");
         List<String> expected = expected(rows, columns, i -> i == 2 || i == 4 || i == 8);
         assertEquals(expected, read(reader, storage(file), context(columns, between(3, 120))));
+    }
+
+    /** The strings of the other columns are not copied for each element. */
+    public void testRepeatedStringsAreShared() throws IOException {
+        byte[] file = write(
+            "standard",
+            Collections.nCopies(20, List.of(new Elem(1L, "s"), new Elem(2L, "t"), new Elem(3L, "u"))),
+            20_000,
+            50,
+            i -> "c" + i
+        );
+        try (CloseableIterator<Page> pages = reader(X).read(storage(file), context(List.of("code", "items.x"), 100))) {
+            Page page = pages.next();
+            try {
+                OrdinalBytesRefBlock code = asInstanceOf(OrdinalBytesRefBlock.class, page.getBlock(0));
+                assertThat(code.getDictionaryVector().getPositionCount(), lessThan(page.getPositionCount()));
+            } finally {
+                page.releaseBlocks();
+            }
+        }
     }
 
     /** A column outside the list that is itself multivalued, and one inside the struct that holds the list. */

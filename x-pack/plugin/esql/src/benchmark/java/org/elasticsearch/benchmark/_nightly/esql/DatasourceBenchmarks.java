@@ -64,7 +64,15 @@ final class DatasourceBenchmarks {
      * {@link StorageObject#readBytes(long, ByteBuffer)} fast path.
      */
     static StorageObject inMemoryStorageObject(byte[] data, String uri) {
-        return new InMemoryStorageObject(data, uri, false);
+        return new InMemoryStorageObject(data, uri, false, null);
+    }
+
+    /**
+     * The same, with a version. A reader keeps the footer of a file that has one, so a benchmark that reads one file with one
+     * reader parses its footer once, as a query that finds the footer in the cache does.
+     */
+    static StorageObject inMemoryStorageObject(byte[] data, String uri, String version) {
+        return new InMemoryStorageObject(data, uri, false, version);
     }
 
     /**
@@ -73,7 +81,7 @@ final class DatasourceBenchmarks {
      * async wrapper over {@link StorageObject#readBytes}.
      */
     static StorageObject inMemoryNativeAsyncStorageObject(byte[] data, String uri) {
-        return new InMemoryStorageObject(data, uri, true);
+        return new InMemoryStorageObject(data, uri, true, null);
     }
 
     private static final class InMemoryStorageObject implements StorageObject {
@@ -88,11 +96,18 @@ final class DatasourceBenchmarks {
         private final byte[] data;
         private final String uri;
         private final boolean nativeAsync;
+        private final String version;
 
-        InMemoryStorageObject(byte[] data, String uri, boolean nativeAsync) {
+        InMemoryStorageObject(byte[] data, String uri, boolean nativeAsync, String version) {
             this.data = data;
             this.uri = uri;
             this.nativeAsync = nativeAsync;
+            this.version = version;
+        }
+
+        @Override
+        public String version() {
+            return version;
         }
 
         @Override

@@ -9,10 +9,22 @@
 
 package org.elasticsearch.common.blobstore.support;
 
+import org.elasticsearch.core.Nullable;
+
+import java.time.Instant;
+
 /**
- * Blob name and size.
+ * Blob name and size, plus the last-modified time and version when the store reports them in its listing.
  *
  * @param name name of the blob
  * @param length byte size of the blob
+ * @param lastModified when the blob was last written, or {@code null} if the store did not report it
+ * @param version an opaque token that changes whenever the blob's content changes (an ETag, a generation),
+ *                or {@code null} if the store did not report one
  */
-public record BlobMetadata(String name, long length) {}
+public record BlobMetadata(String name, long length, @Nullable Instant lastModified, @Nullable String version) {
+
+    public BlobMetadata(String name, long length) {
+        this(name, length, null, null);
+    }
+}

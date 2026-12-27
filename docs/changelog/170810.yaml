@@ -1,0 +1,6 @@
+area: Machine Learning
+issues:
+ - 98483
+pr: 170810
+summary: Expire old model-size statistics
+type: bug

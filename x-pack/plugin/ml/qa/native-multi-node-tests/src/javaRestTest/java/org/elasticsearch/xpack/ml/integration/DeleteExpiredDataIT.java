@@ -12,7 +12,6 @@ import org.elasticsearch.action.admin.indices.get.GetIndexResponse;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.index.IndexRequest;
-import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.action.update.TransportUpdateAction;
 import org.elasticsearch.action.update.UpdateRequest;
@@ -26,6 +25,7 @@ import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.core.ml.action.DeleteExpiredDataAction;
+import org.elasticsearch.xpack.core.ml.action.GetBucketsAction;
 import org.elasticsearch.xpack.core.ml.action.UpdateModelSnapshotAction;
 import org.elasticsearch.xpack.core.ml.annotations.Annotation;
 import org.elasticsearch.xpack.core.ml.annotations.AnnotationIndex;
@@ -36,6 +36,7 @@ import org.elasticsearch.xpack.core.ml.job.config.Detector;
 import org.elasticsearch.xpack.core.ml.job.config.Job;
 import org.elasticsearch.xpack.core.ml.job.persistence.AnomalyDetectorsIndex;
 import org.elasticsearch.xpack.core.ml.job.persistence.AnomalyDetectorsIndexFields;
+import org.elasticsearch.xpack.core.ml.job.process.autodetect.state.ModelSizeStats;
 import org.elasticsearch.xpack.core.ml.job.process.autodetect.state.ModelSnapshot;
 import org.elasticsearch.xpack.core.ml.job.results.Bucket;
 import org.elasticsearch.xpack.core.ml.job.results.ForecastRequestStats;
@@ -61,6 +62,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class DeleteExpiredDataIT extends MlNativeAutodetectIntegTestCase {
@@ -103,6 +105,90 @@ public class DeleteExpiredDataIT extends MlNativeAutodetectIntegTestCase {
     public void testDeleteExpiredData_GivenNothingToDelete() throws Exception {
         // Tests that nothing goes wrong when there's nothing to delete
         client().execute(DeleteExpiredDataAction.INSTANCE, new DeleteExpiredDataAction.Request()).get();
+    }
+
+    public void testModelSizeStatsRetentionShouldDeleteExpiredStatsAndKeepStabilitySamples() throws Exception {
+        assertModelSizeStatsRetention(runModelSizeStatsJob(TimeValue.timeValueHours(2), 0), Duration.ofHours(38), 0L);
+    }
+
+    public void testLongerSnapshotRetentionShouldKeepStatsOutsideStabilityWindow() throws Exception {
+        assertModelSizeStatsRetention(runModelSizeStatsJob(TimeValue.timeValueHours(1), 0), Duration.ofDays(1), 0L);
+    }
+
+    public void testShortBucketHistoryShouldDeferModelSizeStatsDeletion() throws Exception {
+        long startTime = Instant.now().minus(Duration.ofHours(8)).toEpochMilli();
+        String jobId = runModelSizeStatsJob(TimeValue.timeValueHours(1), startTime);
+        assertThat(getFinalizedBuckets(jobId).size(), lessThan(20));
+        assertModelSizeStatsRetention(jobId, Duration.ofDays(1), 1L);
+    }
+
+    private String runModelSizeStatsJob(TimeValue bucketSpan, long startTime) throws Exception {
+        String jobId = "model-size-stats-retention";
+        String datafeedId = jobId + "-feed";
+        putJob(
+            newJobBuilder(jobId, bucketSpan).setModelSnapshotRetentionDays(1L)
+                .setDailyModelSnapshotRetentionAfterDays(1L)
+                .setResultsRetentionDays(1L)
+        );
+        putDatafeed(new DatafeedConfig.Builder(datafeedId, jobId).setIndices(List.of(DATA_INDEX)).build());
+        openJob(jobId);
+        startDatafeed(datafeedId, startTime, System.currentTimeMillis());
+        waitUntilJobIsClosed(jobId);
+        return jobId;
+    }
+
+    private void assertModelSizeStatsRetention(String jobId, Duration expectedRetention, long expectedExpiredStatsRemaining)
+        throws Exception {
+        Instant latestBucket = getFinalizedBuckets(jobId).getLast().getTimestamp().toInstant();
+        Instant cutoff = latestBucket.minus(expectedRetention);
+        Instant latestLogTime = getJobStats(jobId).getFirst().getModelSizeStats().getLogTime().toInstant().plusMillis(1);
+        Instant expired = cutoff.minusMillis(1);
+        String expiredStatsId = indexModelSizeStats(jobId, expired, expired, 500);
+        String boundaryStatsId = indexModelSizeStats(jobId, cutoff, cutoff, 1000);
+        String recentStatsId = indexModelSizeStats(jobId, latestBucket, latestBucket, 1000);
+        // A newly logged record may have an older model time, for example after reverting a model snapshot.
+        String latestLoggedStatsId = indexModelSizeStats(jobId, expired, latestLogTime, 2000);
+        refresh(AnomalyDetectorsIndex.jobResultsAliasedName(jobId));
+
+        assertThat(countModelSizeStats(jobId, expiredStatsId, boundaryStatsId, recentStatsId, latestLoggedStatsId), equalTo(4L));
+        assertThat(getJobStats(jobId).getFirst().getModelSizeStats().getModelBytes(), equalTo(2000L));
+
+        var request = new DeleteExpiredDataAction.Request().setJobId(jobId);
+        assertThat(client().execute(DeleteExpiredDataAction.INSTANCE, request).get().isDeleted(), is(true));
+        refresh(AnomalyDetectorsIndex.jobResultsAliasedName(jobId));
+
+        assertThat("samples inside the longer retention window", countModelSizeStats(jobId, boundaryStatsId, recentStatsId), equalTo(2L));
+        assertThat(getJobStats(jobId).getFirst().getModelSizeStats().getModelBytes(), equalTo(2000L));
+        assertThat(countModelSizeStats(jobId, expiredStatsId), equalTo(expectedExpiredStatsRemaining));
+
+        assertThat(client().execute(DeleteExpiredDataAction.INSTANCE, request).get().isDeleted(), is(true));
+        refresh(AnomalyDetectorsIndex.jobResultsAliasedName(jobId));
+
+        assertThat("samples preserved after repeated cleanup", countModelSizeStats(jobId, boundaryStatsId, recentStatsId), equalTo(2L));
+    }
+
+    private List<Bucket> getFinalizedBuckets(String jobId) {
+        GetBucketsAction.Request request = new GetBucketsAction.Request(jobId);
+        request.setExcludeInterim(true);
+        return getBuckets(request);
+    }
+
+    private String indexModelSizeStats(String jobId, Instant timestamp, Instant logTime, long modelBytes) {
+        ModelSizeStats stats = new ModelSizeStats.Builder(jobId).setModelBytes(modelBytes)
+            .setTimestamp(Date.from(timestamp))
+            .setLogTime(Date.from(logTime))
+            .build();
+        prepareIndex(AnomalyDetectorsIndex.resultsWriteAlias(jobId)).setId(stats.getId())
+            .setRequireAlias(true)
+            .setSource(Strings.toString(stats), XContentType.JSON)
+            .get();
+        return stats.getId();
+    }
+
+    private long countModelSizeStats(String jobId, String... ids) {
+        return SearchResponseUtils.getTotalHitsValue(
+            prepareSearch(AnomalyDetectorsIndex.jobResultsAliasedName(jobId)).setQuery(QueryBuilders.idsQuery().addIds(ids))
+        );
     }
 
     public void testDeleteExpiredDataNoThrottle() throws Exception {
@@ -267,10 +353,7 @@ public class DeleteExpiredDataIT extends MlNativeAutodetectIntegTestCase {
 
         retainAllSnapshots("snapshots-retention-with-retain");
 
-        long totalModelSizeStatsBeforeDelete = SearchResponseUtils.getTotalHitsValue(
-            prepareSearch("*").setIndicesOptions(IndicesOptions.LENIENT_EXPAND_OPEN_CLOSED_HIDDEN)
-                .setQuery(QueryBuilders.termQuery("result_type", "model_size_stats"))
-        );
+        long totalModelSizeStatsBeforeDelete = countModelSizeStatsWithLongRetention();
         long totalNotificationsCountBeforeDelete = SearchResponseUtils.getTotalHitsValue(
             prepareSearch(NotificationsIndex.NOTIFICATIONS_INDEX)
         );
@@ -317,10 +400,7 @@ public class DeleteExpiredDataIT extends MlNativeAutodetectIntegTestCase {
         assertThat(getRecords("results-and-snapshots-retention").size(), equalTo(0));
         assertThat(getModelSnapshots("results-and-snapshots-retention").size(), equalTo(1));
 
-        long totalModelSizeStatsAfterDelete = SearchResponseUtils.getTotalHitsValue(
-            prepareSearch("*").setIndicesOptions(IndicesOptions.LENIENT_EXPAND_OPEN_CLOSED_HIDDEN)
-                .setQuery(QueryBuilders.termQuery("result_type", "model_size_stats"))
-        );
+        long totalModelSizeStatsAfterDelete = countModelSizeStatsWithLongRetention();
         long totalNotificationsCountAfterDelete = SearchResponseUtils.getTotalHitsValue(
             prepareSearch(NotificationsIndex.NOTIFICATIONS_INDEX)
         );
@@ -361,6 +441,15 @@ public class DeleteExpiredDataIT extends MlNativeAutodetectIntegTestCase {
                     equalTo(0)
                 );
             }
+        );
+    }
+
+    private long countModelSizeStatsWithLongRetention() {
+        return SearchResponseUtils.getTotalHitsValue(
+            prepareSearch(
+                AnomalyDetectorsIndex.jobResultsAliasedName("no-retention"),
+                AnomalyDetectorsIndex.jobResultsAliasedName("results-retention")
+            ).setQuery(QueryBuilders.termQuery("result_type", ModelSizeStats.RESULT_TYPE_VALUE))
         );
     }
 
@@ -428,10 +517,14 @@ public class DeleteExpiredDataIT extends MlNativeAutodetectIntegTestCase {
     }
 
     private static Job.Builder newJobBuilder(String id) {
+        return newJobBuilder(id, TimeValue.timeValueHours(1));
+    }
+
+    private static Job.Builder newJobBuilder(String id, TimeValue bucketSpan) {
         Detector.Builder detector = new Detector.Builder();
         detector.setFunction("count");
         AnalysisConfig.Builder analysisConfig = new AnalysisConfig.Builder(Collections.singletonList(detector.build()));
-        analysisConfig.setBucketSpan(TimeValue.timeValueHours(1));
+        analysisConfig.setBucketSpan(bucketSpan);
         DataDescription.Builder dataDescription = new DataDescription.Builder();
         dataDescription.setTimeField("time");
         Job.Builder jobBuilder = new Job.Builder(id);

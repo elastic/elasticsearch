@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 165050
+pr: 171085
+summary: Report `unable to connect to remote cluster` for a remote that is disconnecting
+type: bug

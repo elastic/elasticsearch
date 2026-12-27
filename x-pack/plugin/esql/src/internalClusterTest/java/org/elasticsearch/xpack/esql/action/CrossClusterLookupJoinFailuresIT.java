@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.action;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.test.transport.MockTransportService;
+import org.elasticsearch.transport.NodeNotConnectedException;
 import org.elasticsearch.transport.TransportChannel;
 import org.elasticsearch.transport.TransportResponse;
 import org.elasticsearch.transport.TransportService;
@@ -230,6 +231,57 @@ public class CrossClusterLookupJoinFailuresIT extends AbstractCrossClusterTestCa
             );
             assertTrue(ExceptionsHelper.isRemoteUnavailableException(ex));
         } finally {
+            clearSkipUnavailable(2);
+        }
+    }
+
+    /**
+     * The coordinator picks a connection to the remote that is still listed but has started to close, so the request to
+     * resolve the fields is not sent. The remote is skipped with the same reason as a remote that is already gone.
+     */
+    public void testLookupConnectionClosing() throws IOException {
+        setupClusters(2);
+        populateLookupIndex(LOCAL_CLUSTER, "values_lookup", 10);
+        populateLookupIndex(REMOTE_CLUSTER_1, "values_lookup", 10);
+
+        setSkipUnavailable(REMOTE_CLUSTER_1, true);
+        try {
+            // Mocked because the real failure needs a connection caught in the middle of closing:
+            // this throws what the transport throws when asked to send on such a connection.
+            for (TransportService transportService : cluster(LOCAL_CLUSTER).getInstances(TransportService.class)) {
+                MockTransportService ts = asInstanceOf(MockTransportService.class, transportService);
+                ts.addSendBehavior((connection, requestId, action, request, options) -> {
+                    if (action.equals(EsqlResolveFieldsAction.RESOLVE_REMOTE_TYPE.name())) {
+                        throw new NodeNotConnectedException(connection.getNode(), "connection already closed");
+                    }
+                    connection.sendRequest(requestId, action, request, options);
+                });
+            }
+
+            try (
+                EsqlQueryResponse resp = runQuery(
+                    "FROM c*:logs-* | EVAL lookup_key = v | LOOKUP JOIN values_lookup ON lookup_key",
+                    randomBoolean()
+                )
+            ) {
+                var columns = resp.columns().stream().map(ColumnInfoImpl::name).toList();
+                assertThat(columns, hasSize(1));
+                assertThat(columns, hasItems("<no-fields>"));
+                List<List<Object>> values = getValuesList(resp);
+                assertThat(values, hasSize(0));
+                EsqlExecutionInfo executionInfo = resp.getExecutionInfo();
+
+                var remoteCluster = executionInfo.getCluster(REMOTE_CLUSTER_1);
+                assertThat(remoteCluster.getStatus(), equalTo(EsqlExecutionInfo.Cluster.Status.SKIPPED));
+                assertThat(remoteCluster.getFailures(), not(empty()));
+                var failure = remoteCluster.getFailures().get(0);
+                assertThat(failure.reason(), containsString("unable to connect to remote cluster"));
+            }
+        } finally {
+            for (TransportService transportService : cluster(LOCAL_CLUSTER).getInstances(TransportService.class)) {
+                MockTransportService ts = asInstanceOf(MockTransportService.class, transportService);
+                ts.clearAllRules();
+            }
             clearSkipUnavailable(2);
         }
     }

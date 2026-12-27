@@ -28,6 +28,7 @@ import org.elasticsearch.transport.ConnectTransportException;
 import org.elasticsearch.transport.NoSuchRemoteClusterException;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.transport.RemoteTransportException;
+import org.elasticsearch.transport.SendRequestTransportException;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo.Cluster;
@@ -106,10 +107,10 @@ public class EsqlCCSUtils {
         // This applies even for subplans - if we had an error and have to skip a cluster, then it will remain skipped.
         executionInfo.markEndQuery();
         Exception exceptionForResponse;
-        if (e instanceof ConnectTransportException) {
-            // when field-caps has no field info (since no clusters could be connected to or had matching indices)
-            // it just throws the first exception in its list, so this odd special handling is here is to avoid
-            // having one specific remote alias name in all failure lists in the metadata response
+        if (e instanceof ConnectTransportException
+            || (e instanceof SendRequestTransportException && e.getCause() instanceof ConnectTransportException)) {
+            // The failure goes on every remote, so our own failure to connect, which names one cluster or node, is replaced
+            // by a common reason. A failure that a remote reported is in a RemoteTransportException and is kept.
             exceptionForResponse = new RemoteTransportException("connect_transport_exception - unable to connect to remote cluster", null);
         } else {
             exceptionForResponse = e;

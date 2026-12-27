@@ -170,4 +170,18 @@ public interface SystemIndexPlugin extends ActionPlugin {
     default void indicesMigrationComplete(Map<String, Object> preUpgradeMetadata, Client client, ActionListener<Boolean> listener) {
         listener.onResponse(true);
     }
+
+    /**
+     * Called before a snapshot restore that may restore this feature's state, and before any of the feature's indices are touched. That
+     * is a restore that names this feature in {@code feature_states}, or one with {@code include_global_state} and no explicit
+     * {@code feature_states}. In the latter case it is called for every installed feature, even if the snapshot does not contain this
+     * feature's state. Failing the listener rejects the whole restore. This runs in the thread context of the user that requested the
+     * restore, so a feature can require additional privileges for restoring its state, for example by executing an action without
+     * setting an origin.
+     *
+     * @param listener A listener to complete once the restore of this feature's state is allowed to proceed.
+     */
+    default void authorizeFeatureStateRestore(ActionListener<Void> listener) {
+        listener.onResponse(null);
+    }
 }

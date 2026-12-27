@@ -40,6 +40,7 @@ import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.compute.querydsl.query.QueryWarnings;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexSortParser;
 import org.elasticsearch.index.cache.query.TrivialQueryCachingPolicy;
 import org.elasticsearch.index.mapper.MapperService;
@@ -290,6 +291,7 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
      * A {@code long} field with binary doc values on an index sorted first on a computed key of another field.
      */
     public void testBinaryLongOnComputedKey() throws IOException {
+        assumeTrue("behind a feature flag", IndexSettings.BINARY_NUMERIC_DOC_VALUES_FEATURE_FLAG.isEnabled());
         Settings settings = Settings.builder()
             .put("index.mode", "columnar")
             .put("index.binary_numeric_doc_values.enabled", true)

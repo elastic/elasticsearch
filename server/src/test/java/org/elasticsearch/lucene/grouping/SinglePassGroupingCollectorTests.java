@@ -137,6 +137,7 @@ public class SinglePassGroupingCollectorTests extends ESTestCase {
             collapsingCollector = SinglePassGroupingCollector.createNumeric(
                 collapseField.getField(),
                 fieldType,
+                null,
                 sort,
                 expectedNumGroups,
                 null
@@ -217,7 +218,7 @@ public class SinglePassGroupingCollectorTests extends ESTestCase {
             final SegmentSearcher subSearcher = subSearchers[shardIDX];
             final SinglePassGroupingCollector<?> c;
             if (numeric) {
-                c = SinglePassGroupingCollector.createNumeric(collapseField.getField(), fieldType, sort, expectedNumGroups, null);
+                c = SinglePassGroupingCollector.createNumeric(collapseField.getField(), fieldType, null, sort, expectedNumGroups, null);
             } else {
                 c = SinglePassGroupingCollector.createKeyword(collapseField.getField(), fieldType, null, sort, expectedNumGroups, null);
             }
@@ -405,6 +406,7 @@ public class SinglePassGroupingCollectorTests extends ESTestCase {
         final SinglePassGroupingCollector<?> collapsingCollector = SinglePassGroupingCollector.createNumeric(
             "group",
             fieldType,
+            null,
             sort,
             10,
             null

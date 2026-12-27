@@ -10,6 +10,7 @@
 package org.elasticsearch.index.mapper;
 
 import org.apache.lucene.document.LongPoint;
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.search.IndexOrDocValuesQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermRangeQuery;
@@ -17,11 +18,14 @@ import org.elasticsearch.columnar.ColumnarNumericRangeQuery;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.fielddata.IndexFieldData;
+import org.elasticsearch.index.fielddata.SortedNumericLongValues;
 import org.elasticsearch.index.fielddata.plain.ColumnarLongIndexFieldData;
 import org.elasticsearch.index.mapper.NumberFieldMapper.NumberType;
 import org.elasticsearch.index.mapper.blockloader.docvalues.ColumnarLongsBlockLoader;
 import org.elasticsearch.script.field.LongDocValuesField;
 import org.elasticsearch.search.aggregations.support.ValuesSourceType;
+
+import java.io.IOException;
 
 /**
  * How a number field with binary doc values is searched and read, see
@@ -78,6 +82,11 @@ enum ColumnarNumbers {
         BlockLoader blockLoader(String field, @Nullable long[] roundToPoints) {
             return new ColumnarLongsBlockLoader(field, roundToPoints);
         }
+
+        @Override
+        SortedNumericLongValues collapseValues(LeafReader reader, String field) throws IOException {
+            return ColumnarLongIndexFieldData.longValues(reader, field);
+        }
     };
 
     /** The readers for {@code type}, which must be one the ColumNAR codec stores. */
@@ -106,4 +115,11 @@ enum ColumnarNumbers {
 
     /** Loads the column into ES|QL blocks, rounding values down to {@code roundToPoints} if set. */
     abstract BlockLoader blockLoader(String field, @Nullable long[] roundToPoints);
+
+    /**
+     * The column's values as the longs {@code collapse} groups on. They must be the values the type's
+     * {@code SORTED_NUMERIC} layout stores, which is not always the value itself: a floating point type stores its
+     * sortable bits, and decoding them to a number here would merge values that differ below the integer part.
+     */
+    abstract SortedNumericLongValues collapseValues(LeafReader reader, String field) throws IOException;
 }

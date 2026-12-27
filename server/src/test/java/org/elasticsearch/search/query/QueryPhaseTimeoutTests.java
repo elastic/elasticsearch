@@ -70,6 +70,7 @@ import org.elasticsearch.index.query.SearchExecutionContextHelper;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardTestCase;
 import org.elasticsearch.indices.breaker.NoneCircuitBreakerService;
+import org.elasticsearch.lucene.grouping.SinglePassGroupingCollector;
 import org.elasticsearch.lucene.grouping.TopFieldGroups;
 import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.aggregations.AbstractAggregationBuilder;
@@ -442,10 +443,14 @@ public class QueryPhaseTimeoutTests extends IndexShardTestCase {
         // a shard that times out has to report the same top docs type, sort fields and formats it would have without the timeout:
         // those are what the coordinating node merges on, and a shard that disagrees breaks the reduce of the shards that did not
         // time out. Total hits are not compared, they are accumulated per result rather than taken from the merge
+        NumberFieldMapper.NumberFieldType collapseFieldType = new NumberFieldMapper.NumberFieldType(
+            COLLAPSE_FIELD,
+            NumberFieldMapper.NumberType.LONG
+        );
         CollapseContext collapseContext = new CollapseContext(
             COLLAPSE_FIELD,
-            new NumberFieldMapper.NumberFieldType(COLLAPSE_FIELD, NumberFieldMapper.NumberType.LONG),
-            null
+            collapseFieldType,
+            (sort, topN, after) -> SinglePassGroupingCollector.createNumeric(COLLAPSE_FIELD, collapseFieldType, null, sort, topN, after)
         );
         for (boolean sorted : new boolean[] { false, true }) {
             for (boolean collapsed : new boolean[] { false, true }) {

@@ -48,6 +48,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Setting.Property;
+import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.ColumnarOffsetsBuilder;
 import org.elasticsearch.escf.EscfColumn;
@@ -65,6 +66,7 @@ import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.fielddata.IndexNumericFieldData.NumericType;
+import org.elasticsearch.index.fielddata.SortedNumericLongValues;
 import org.elasticsearch.index.fielddata.SourceValueFetcherSortedDoubleIndexFieldData;
 import org.elasticsearch.index.fielddata.SourceValueFetcherSortedNumericIndexFieldData;
 import org.elasticsearch.index.fielddata.plain.SortedDoublesIndexFieldData;
@@ -2696,6 +2698,18 @@ public class NumberFieldMapper extends FieldMapper {
         /** How this field's doc values are laid out on disk. */
         public DocValuesDiskFormat diskFormat() {
             return diskFormat;
+        }
+
+        /**
+         * Reads a segment's binary doc values as the longs {@code collapse} groups on, or returns {@code null} when the field's
+         * disk format isn't {@link DocValuesDiskFormat#BINARY}.
+         */
+        @Nullable
+        public CheckedFunction<LeafReaderContext, SortedNumericLongValues, IOException> binaryCollapseValues() {
+            if (columnar == null) {
+                return null;
+            }
+            return context -> columnar.collapseValues(context.reader(), name());
         }
 
         @Override

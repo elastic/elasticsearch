@@ -25,6 +25,7 @@ import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.fielddata.AbstractNumericDocValues;
 import org.elasticsearch.index.fielddata.SortableBinaryDocValues;
+import org.elasticsearch.index.fielddata.SortedNumericLongValues;
 import org.elasticsearch.index.mapper.MappedFieldType;
 
 import java.io.IOException;
@@ -46,16 +47,25 @@ abstract class GroupingDocValuesSelector<T> extends GroupSelector<T> {
     }
 
     /**
-     * Implementation for {@link NumericDocValues} and {@link SortedNumericDocValues}.
+     * Implementation for {@link NumericDocValues}, {@link SortedNumericDocValues} and binary doc values.
      * Fails with an {@link IllegalStateException} if a document contains multiple values for the specified field.
+     *
+     * <p>How a field's binary doc values are framed is settled by the mapping. {@code binaryValuesReader} arrives
+     * already bound to that decision: given a segment, it returns the field's values from that segment's binary doc
+     * values as longs. It is {@code null} for a field that writes no binary blob.
      */
     static class Numeric extends GroupingDocValuesSelector<Long> {
+        private final CheckedFunction<LeafReaderContext, SortedNumericLongValues, IOException> binaryValuesReader;
         private NumericDocValues values;
         private long value;
         private boolean hasValue;
 
-        Numeric(MappedFieldType fieldType) {
+        Numeric(
+            MappedFieldType fieldType,
+            @Nullable CheckedFunction<LeafReaderContext, SortedNumericLongValues, IOException> binaryValuesReader
+        ) {
             super(fieldType.name());
+            this.binaryValuesReader = binaryValuesReader;
         }
 
         @Override
@@ -94,40 +104,51 @@ abstract class GroupingDocValuesSelector<T> extends GroupSelector<T> {
                     final SortedNumericDocValues sorted = DocValues.getSortedNumeric(reader, field);
                     values = DocValues.unwrapSingleton(sorted);
                     if (values == null) {
-                        values = new AbstractNumericDocValues() {
-
-                            private long value;
-
-                            @Override
-                            public boolean advanceExact(int target) throws IOException {
-                                if (sorted.advanceExact(target)) {
-                                    if (sorted.docValueCount() > 1) {
-                                        throw new IllegalArgumentException(
-                                            "failed to extract doc:" + target + ", the grouping field must be single valued"
-                                        );
-                                    }
-                                    value = sorted.nextValue();
-                                    return true;
-                                } else {
-                                    return false;
-                                }
-                            }
-
-                            @Override
-                            public int docID() {
-                                return sorted.docID();
-                            }
-
-                            @Override
-                            public long longValue() throws IOException {
-                                return value;
-                            }
-
-                        };
+                        values = singleValued(SortedNumericLongValues.wrap(sorted));
                     }
                 }
-                default -> throw new IllegalArgumentException("unexpected doc values type " + type + "` for field `" + field + "`");
+                case BINARY -> {
+                    if (binaryValuesReader == null) {
+                        throw new IllegalArgumentException(
+                            "field `" + field + "` has binary doc values but its mapping does not name their format"
+                        );
+                    }
+                    values = singleValued(binaryValuesReader.apply(readerContext));
+                }
+                default -> throw new IllegalArgumentException("unexpected doc values type " + type + " for field `" + field + "`");
             }
+        }
+
+        private static NumericDocValues singleValued(SortedNumericLongValues sorted) {
+            return new AbstractNumericDocValues() {
+                private int doc = -1;
+                private long value;
+
+                @Override
+                public boolean advanceExact(int target) throws IOException {
+                    doc = target;
+                    if (sorted.advanceExact(target) == false) {
+                        return false;
+                    }
+                    if (sorted.docValueCount() > 1) {
+                        throw new IllegalArgumentException(
+                            "failed to extract doc:" + target + ", the grouping field must be single valued"
+                        );
+                    }
+                    value = sorted.nextValue();
+                    return true;
+                }
+
+                @Override
+                public int docID() {
+                    return doc;
+                }
+
+                @Override
+                public long longValue() {
+                    return value;
+                }
+            };
         }
 
         @Override

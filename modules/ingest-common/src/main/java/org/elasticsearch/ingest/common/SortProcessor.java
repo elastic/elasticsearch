@@ -16,8 +16,9 @@ import org.elasticsearch.ingest.FieldPath;
 import org.elasticsearch.ingest.IngestDocument;
 import org.elasticsearch.ingest.Processor;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 
@@ -95,14 +96,45 @@ public final class SortProcessor extends AbstractProcessor {
 
         List<? extends Comparable<Object>> copy = new ArrayList<>(list);
 
-        if (order.equals(SortOrder.ASCENDING)) {
-            Collections.sort(copy);
-        } else {
-            Collections.sort(copy, Collections.reverseOrder());
+        Comparator<Comparable<Object>> comparator = Comparator.naturalOrder();
+        if (copy.size() > 1 && copy.stream().map(Object::getClass).distinct().count() > 1) {
+            if (copy.stream().allMatch(Number.class::isInstance)) {
+                comparator = (left, right) -> compareNumbers((Number) left, (Number) right);
+            } else if (copy.stream().allMatch(value -> value instanceof Number || value instanceof String)) {
+                comparator = Comparator.comparing(Object::toString);
+            }
         }
+        copy.sort(order == SortOrder.ASCENDING ? comparator : comparator.reversed());
 
         document.setFieldValue(targetField, copy);
         return document;
+    }
+
+    private static int compareNumbers(Number left, Number right) {
+        boolean leftNonFinite = isNonFinite(left);
+        boolean rightNonFinite = isNonFinite(right);
+        if (leftNonFinite && rightNonFinite) {
+            return Double.compare(left.doubleValue(), right.doubleValue());
+        }
+        if (leftNonFinite) {
+            return left.doubleValue() == Double.NEGATIVE_INFINITY ? -1 : 1;
+        }
+        if (rightNonFinite) {
+            return right.doubleValue() == Double.NEGATIVE_INFINITY ? 1 : -1;
+        }
+        return exactDecimal(left).compareTo(exactDecimal(right));
+    }
+
+    private static boolean isNonFinite(Number number) {
+        return (number instanceof Double || number instanceof Float) && Double.isFinite(number.doubleValue()) == false;
+    }
+
+    private static BigDecimal exactDecimal(Number number) {
+        // The double constructor retains the exact represented binary floating-point value.
+        if (number instanceof Double || number instanceof Float) {
+            return new BigDecimal(number.doubleValue());
+        }
+        return new BigDecimal(number.toString());
     }
 
     @Override

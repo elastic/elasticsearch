@@ -365,31 +365,39 @@ public class TransportOpenJobAction extends TransportMasterNodeAction<OpenJobAct
 
         @Override
         public boolean test(PersistentTasksCustomMetadata.PersistentTask<?> persistentTask) {
-            JobState jobState = JobState.CLOSED;
-            String reason = null;
-            if (persistentTask != null) {
-                JobTaskState jobTaskState = (JobTaskState) persistentTask.getState();
-                jobState = jobTaskState == null ? JobState.OPENING : jobTaskState.getState();
-                reason = jobTaskState == null ? null : jobTaskState.getReason();
+            if (persistentTask == null) {
+                return false;
+            }
+            JobTaskState jobTaskState = (JobTaskState) persistentTask.getState();
+            JobState jobState = jobTaskState == null ? JobState.OPENING : jobTaskState.getState();
+            String reason = jobTaskState == null ? null : jobTaskState.getReason();
 
-                PersistentTasksCustomMetadata.Assignment assignment = persistentTask.getAssignment();
+            PersistentTasksCustomMetadata.Assignment assignment = persistentTask.getAssignment();
 
-                // This means we are awaiting a new node to be spun up, ok to return back to the user to await node creation
-                if (assignment != null && assignment.equals(JobNodeSelector.AWAITING_LAZY_ASSIGNMENT)) {
-                    return true;
-                }
+            // A job failure and loss of its assignment can be observed in the same cluster state update.
+            if (jobState == JobState.FAILED && assignment != null && assignment.isAssigned() == false) {
+                exception = ExceptionsHelper.serverError(
+                    "The job failed while waiting to be opened{}. Force close and reopen the job.",
+                    reason == null ? "" : " with reason [" + reason + "]"
+                );
+                return true;
+            }
 
-                // This logic is only appropriate when opening a job, not when reallocating following a failure,
-                // and this is why this class must only be used when opening a job
-                OpenJobAction.JobParams params = (OpenJobAction.JobParams) persistentTask.getParams();
-                Optional<ElasticsearchException> assignmentException = checkAssignmentState(assignment, params.getJobId(), logger);
-                if (assignmentException.isPresent()) {
-                    exception = assignmentException.get();
-                    // The persistent task should be cancelled so that the observed outcome is the
-                    // same as if the "fast fail" validation on the coordinating node had failed
-                    shouldCancel = true;
-                    return true;
-                }
+            // This means we are awaiting a new node to be spun up, ok to return back to the user to await node creation
+            if (assignment != null && assignment.equals(JobNodeSelector.AWAITING_LAZY_ASSIGNMENT)) {
+                return true;
+            }
+
+            // This logic is only appropriate when opening a job, not when reallocating following a failure,
+            // and this is why this class must only be used when opening a job
+            OpenJobAction.JobParams params = (OpenJobAction.JobParams) persistentTask.getParams();
+            Optional<ElasticsearchException> assignmentException = checkAssignmentState(assignment, params.getJobId(), logger);
+            if (assignmentException.isPresent()) {
+                exception = assignmentException.get();
+                // The persistent task should be cancelled so that the observed outcome is the
+                // same as if the "fast fail" validation on the coordinating node had failed
+                shouldCancel = true;
+                return true;
             }
             switch (jobState) {
                 // The OPENING case here is expected to be incredibly short-lived, just occurring during the

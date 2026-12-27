@@ -96,12 +96,15 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 public class OpenJobPersistentTasksExecutorTests extends ESTestCase {
@@ -112,6 +115,7 @@ public class OpenJobPersistentTasksExecutorTests extends ESTestCase {
     private Client client;
     private MlMemoryTracker mlMemoryTracker;
     private XPackLicenseState licenseState;
+    private AnomalyDetectionAuditor auditor;
 
     @Before
     public void setUpMocks() {
@@ -150,6 +154,7 @@ public class OpenJobPersistentTasksExecutorTests extends ESTestCase {
         when(client.threadPool()).thenReturn(tp);
         mlMemoryTracker = mock(MlMemoryTracker.class);
         licenseState = mock(XPackLicenseState.class);
+        auditor = mock(AnomalyDetectionAuditor.class);
     }
 
     public void testValidate_jobMissing() {
@@ -232,6 +237,41 @@ public class OpenJobPersistentTasksExecutorTests extends ESTestCase {
         assertNotNull(assignment);
         assertNull(assignment.getExecutorNode());
         assertEquals(JobNodeSelector.AWAITING_LAZY_ASSIGNMENT.getExplanation(), assignment.getExplanation());
+    }
+
+    public void testFailedJobWithoutMlNodesShouldRequireForceCloseAndReopen() {
+        var assignment = getAssignmentWithoutMlNodes("failed-job", JobState.FAILED, true);
+        assertNull(assignment.getExecutorNode());
+        assertEquals(
+            "Auditor calls: " + mockingDetails(auditor).getInvocations(),
+            "Job is in the failed state. Force close and reopen the job.",
+            assignment.getExplanation()
+        );
+        verifyNoInteractions(auditor);
+    }
+
+    public void testOpeningJobWithoutMlNodesShouldWaitForLazyNode() {
+        var assignment = getAssignmentWithoutMlNodes("opening-job", JobState.OPENING, false);
+        assertEquals(JobNodeSelector.AWAITING_LAZY_ASSIGNMENT, assignment);
+        verify(auditor).info(eq("opening-job"), contains("free memory on a machine learning node"));
+    }
+
+    private PersistentTasksCustomMetadata.Assignment getAssignmentWithoutMlNodes(String jobId, JobState state, boolean isStale) {
+        Settings settings = Settings.builder().put(MachineLearningField.MAX_LAZY_ML_NODES.getKey(), 1).build();
+        Metadata.Builder metadata = Metadata.builder();
+        RoutingTable.Builder routingTable = RoutingTable.builder();
+        addIndices(metadata, routingTable);
+        var persistentTasks = PersistentTasksCustomMetadata.builder();
+        addJobTask(jobId, null, state, persistentTasks, isStale);
+        metadata.putCustom(PersistentTasksCustomMetadata.TYPE, persistentTasks.build());
+        var clusterState = ClusterState.builder(ClusterName.DEFAULT).metadata(metadata).routingTable(routingTable.build()).build();
+
+        var memoryRequirement = ByteSizeValue.ofMb(40);
+        when(mlMemoryTracker.isRecentlyRefreshed()).thenReturn(true);
+        when(mlMemoryTracker.getJobMemoryRequirement(MlTasks.JOB_TASK_NAME, jobId)).thenReturn(memoryRequirement.getBytes());
+        var params = new OpenJobAction.JobParams(jobId);
+        params.setJob(BaseMlIntegTestCase.createFareQuoteJob(jobId, memoryRequirement).build(new Date()));
+        return createExecutor(settings).getAssignment(params, List.of(), clusterState, ProjectId.DEFAULT);
     }
 
     public void testGetAssignmentGivenLazyJobAtNodeCapShouldFail() {
@@ -596,7 +636,7 @@ public class OpenJobPersistentTasksExecutorTests extends ESTestCase {
             client,
             TestIndexNameExpressionResolver.newInstance(),
             licenseState,
-            mock(AnomalyDetectionAuditor.class)
+            auditor
         );
     }
 }

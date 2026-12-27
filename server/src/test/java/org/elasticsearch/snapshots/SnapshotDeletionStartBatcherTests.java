@@ -10,8 +10,6 @@
 package org.elasticsearch.snapshots;
 
 import org.apache.logging.log4j.Level;
-import org.elasticsearch.ElasticsearchException;
-import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.admin.cluster.repositories.delete.DeleteRepositoryRequest;
 import org.elasticsearch.action.admin.cluster.repositories.put.PutRepositoryRequest;
@@ -32,6 +30,7 @@ import org.elasticsearch.cluster.SnapshotsInProgress;
 import org.elasticsearch.cluster.coordination.ClusterStatePublisher;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
+import org.elasticsearch.cluster.metadata.ProcessClusterEventTimeoutException;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.metadata.RepositoriesMetadata;
@@ -69,6 +68,7 @@ import org.elasticsearch.repositories.RepositoriesService;
 import org.elasticsearch.repositories.RepositoriesStats;
 import org.elasticsearch.repositories.Repository;
 import org.elasticsearch.repositories.RepositoryData;
+import org.elasticsearch.repositories.RepositoryDataMasterServiceCache;
 import org.elasticsearch.repositories.RepositoryMissingException;
 import org.elasticsearch.repositories.RepositoryShardId;
 import org.elasticsearch.repositories.ShardGeneration;
@@ -83,9 +83,11 @@ import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.index.IndexVersionUtils;
+import org.junit.After;
 import org.junit.Before;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -109,7 +111,9 @@ import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.startsWith;
 
 public class SnapshotDeletionStartBatcherTests extends ESTestCase {
@@ -118,8 +122,11 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
     private ClusterService clusterService;
     private ClusterStatePublisher defaultClusterStatePublisher;
     private RepositoriesService repositoriesService;
+    private RepositoryDataMasterServiceCache repositoryDataMasterServiceCache;
     private SnapshotDeletionStartBatcher batcher;
     private String repoName;
+    private String repoType;
+    private Set<String> repoNames;
 
     private Set<SnapshotId> snapshotAbortNotifications;
     private Set<SnapshotId> snapshotEndNotifications;
@@ -187,7 +194,7 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
         clusterService = new ClusterService(settings, clusterSettings, projectScopedSettings, masterService, clusterApplierService);
         clusterService.start();
 
-        final var repoType = randomIdentifier("repo-type-");
+        repoType = randomIdentifier("repo-type-");
         repositoriesService = new RepositoriesService(
             settings,
             clusterService,
@@ -201,19 +208,8 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
 
         threadPool.getThreadContext().markAsSystemContext();
 
-        repoName = randomIdentifier("repo-");
-        safeAwait(l -> {
-            repositoriesService.registerRepository(
-                ProjectId.DEFAULT,
-                new PutRepositoryRequest(
-                    MasterNodeRequest.INFINITE_MASTER_NODE_TIMEOUT,
-                    MasterNodeRequest.INFINITE_MASTER_NODE_TIMEOUT,
-                    repoName
-                ).type(repoType).verify(false),
-                l.map(ignored -> null)
-            );
-            deterministicTaskQueue.runAllTasksInTimeOrder();
-        });
+        repoNames = new HashSet<>();
+        repoName = registerRepository();
 
         snapshotAbortNotifications = new HashSet<>();
         snapshotEndNotifications = new HashSet<>();
@@ -221,20 +217,20 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
         startedDeletions = new ArrayList<>();
         restoreSourceProtection = RestoreSourceProtection.NOOP;
 
+        repositoryDataMasterServiceCache = new RepositoryDataMasterServiceCache(clusterService::state);
         batcher = new SnapshotDeletionStartBatcher(
             repositoriesService,
             clusterService,
             threadPool,
-            ProjectId.DEFAULT,
-            repoName,
+            repositoryDataMasterServiceCache,
             snapshot -> {
                 assertEquals(ProjectId.DEFAULT, snapshot.getProjectId());
-                assertEquals(repoName, snapshot.getRepository());
+                assertThat(repoNames, hasItem(snapshot.getRepository()));
                 snapshotAbortNotifications.add(snapshot.getSnapshotId());
             },
             (projectId, repositoryName, repositoryData) -> {
                 assertEquals(ProjectId.DEFAULT, projectId);
-                assertEquals(repoName, repositoryName);
+                assertThat(repoNames, hasItem(repositoryName));
                 assertNotNull(repositoryData);
                 // The callback identifies the repository; ready work is recorded in the published cluster state.
                 final var state = clusterService.state();
@@ -266,6 +262,32 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
         );
 
         logger.info("----> services all created");
+    }
+
+    /**
+     * Registers a new repository (of the test repository type) with a random name, and returns its name.
+     */
+    private String registerRepository() {
+        final var name = randomIdentifier("repo-");
+        safeAwait(l -> {
+            repositoriesService.registerRepository(
+                ProjectId.DEFAULT,
+                new PutRepositoryRequest(
+                    MasterNodeRequest.INFINITE_MASTER_NODE_TIMEOUT,
+                    MasterNodeRequest.INFINITE_MASTER_NODE_TIMEOUT,
+                    name
+                ).type(repoType).verify(false),
+                l.map(ignored -> null)
+            );
+            deterministicTaskQueue.runAllTasksInTimeOrder();
+        });
+        repoNames.add(name);
+        return name;
+    }
+
+    @After
+    public void assertNoLeakedRepositoryDataClaims() {
+        assertTrue("leaked claims on cached repository data", repositoryDataMasterServiceCache.isEmpty());
     }
 
     private static class TestRepository extends AbstractLifecycleComponent implements Repository {
@@ -421,7 +443,11 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
     }
 
     private Snapshot randomSnapshot(String prefix) {
-        return new Snapshot(ProjectId.DEFAULT, repoName, new SnapshotId(randomIdentifier(prefix), randomUUID()));
+        return randomSnapshotIn(repoName, prefix);
+    }
+
+    private Snapshot randomSnapshotIn(String repository, String prefix) {
+        return new Snapshot(ProjectId.DEFAULT, repository, new SnapshotId(randomIdentifier(prefix), randomUUID()));
     }
 
     private void submitClusterStateUpdateTask(String source, ClusterStateUpdateTask clusterStateUpdateTask) {
@@ -483,13 +509,26 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
 
     private SubscribableListener<Void> startDeletion(String... snapshotNames) {
         return SubscribableListener.newForked(
-            l -> batcher.startDeletion(snapshotNames, true, MasterNodeRequest.INFINITE_MASTER_NODE_TIMEOUT, l)
+            l -> batcher.startDeletion(ProjectId.DEFAULT, repoName, snapshotNames, true, MasterNodeRequest.INFINITE_MASTER_NODE_TIMEOUT, l)
+        );
+    }
+
+    private SubscribableListener<Void> startDeletionIn(String repository, String... snapshotNames) {
+        return SubscribableListener.newForked(
+            l -> batcher.startDeletion(
+                ProjectId.DEFAULT,
+                repository,
+                snapshotNames,
+                true,
+                MasterNodeRequest.INFINITE_MASTER_NODE_TIMEOUT,
+                l
+            )
         );
     }
 
     private SubscribableListener<Void> startDeletionNoWait(String... snapshotNames) {
         return SubscribableListener.newForked(
-            l -> batcher.startDeletion(snapshotNames, false, MasterNodeRequest.INFINITE_MASTER_NODE_TIMEOUT, l)
+            l -> batcher.startDeletion(ProjectId.DEFAULT, repoName, snapshotNames, false, MasterNodeRequest.INFINITE_MASTER_NODE_TIMEOUT, l)
         );
     }
 
@@ -566,12 +605,12 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
 
         final var snapshotName = randomSnapshotName();
         final var deletionFuture = SubscribableListener.<Void>newForked(
-            l -> batcher.startDeletion(new String[] { snapshotName }, true, TimeValue.THIRTY_SECONDS, l)
+            l -> batcher.startDeletion(ProjectId.DEFAULT, repoName, new String[] { snapshotName }, true, TimeValue.THIRTY_SECONDS, l)
         );
         deletionFuture.addListener(ActionTestUtils.assertNoSuccessListener(e -> {
             assertThat(
-                asInstanceOf(ElasticsearchTimeoutException.class, e).getMessage(),
-                allOf(containsString(repoName), containsString("did not start snapshot deletion within [30s]"))
+                asInstanceOf(ProcessClusterEventTimeoutException.class, e).getMessage(),
+                allOf(containsString(repoName), containsString("within 30s"))
             );
             keepGoing.set(false);
         }));
@@ -815,6 +854,8 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
 
         final var deletionFuture = SubscribableListener.<Void>newForked(
             l -> batcher.startDeletion(
+                ProjectId.DEFAULT,
+                repoName,
                 new String[] { snapshot.getSnapshotId().getName() },
                 randomBoolean() /* doesn't matter if waiting for completion or not */,
                 MasterNodeRequest.INFINITE_MASTER_NODE_TIMEOUT,
@@ -843,28 +884,88 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
         assertTrue(snapshotEndNotifications.isEmpty());
         assertTrue(snapshotAbortNotifications.isEmpty());
 
+        // all three requests are in the same batch so they are combined into a single deletion
         assertThat(startedDeletions, hasSize(1));
 
         final var deletionsInProgress = SnapshotDeletionsInProgress.get(clusterService.state());
-        assertThat(deletionsInProgress.getEntries(), hasSize(2));
-        final var startedDeletionEntry = deletionsInProgress.getEntries().getFirst();
-        assertEquals(STARTED, startedDeletionEntry.state());
-        final var waitingDeletionEntry = deletionsInProgress.getEntries().getLast();
-        assertEquals(WAITING, waitingDeletionEntry.state());
-        assertThat(startedDeletionEntry.snapshots(), contains(snapshots[0].getSnapshotId()));
-        assertThat(waitingDeletionEntry.snapshots(), containsInAnyOrder(snapshots[1].getSnapshotId(), snapshots[2].getSnapshotId()));
+        assertThat(deletionsInProgress.getEntries(), hasSize(1));
+        final var deletionEntry = deletionsInProgress.getEntries().getFirst();
+        assertEquals(STARTED, deletionEntry.state());
+        assertThat(
+            deletionEntry.snapshots(),
+            containsInAnyOrder(snapshots[0].getSnapshotId(), snapshots[1].getSnapshotId(), snapshots[2].getSnapshotId())
+        );
 
-        final var deletionUuids = Set.of(startedDeletionEntry.uuid(), waitingDeletionEntry.uuid());
-        assertThat(completionHandlers.keySet(), equalTo(deletionUuids));
-
-        final var listeners = deletionUuids.stream()
-            .map(u -> Objects.requireNonNull(completionHandlers.get(u)))
-            .flatMap(Collection::stream)
-            .toList();
+        assertThat(completionHandlers.keySet(), equalTo(Set.of(deletionEntry.uuid())));
+        final var listeners = Objects.requireNonNull(completionHandlers.get(deletionEntry.uuid()));
         assertThat(listeners, hasSize(3));
         listeners.forEach(l -> l.onResponse(null));
         futures.forEach(l -> assertTrue(l.isDone()));
         futures.forEach(ESTestCase::safeAwait);
+    }
+
+    /**
+     * Batches of deletions queued behind a {@code STARTED} deletion are combined into a single {@code WAITING} entry, both when creating
+     * it and when updating it in a later batch.
+     */
+    public void testBatchesCreateAndUpdateWaitingDeletion() {
+        final var snapshots = new Snapshot[5];
+        for (int i = 0; i < snapshots.length; i++) {
+            snapshots[i] = randomSnapshot();
+            addCompleteSnapshot(snapshots[i]);
+        }
+
+        final var startedFuture = startDeletion(snapshots[0].getSnapshotId().getName());
+        deterministicTaskQueue.runAllTasksInTimeOrder();
+        assertFalse(startedFuture.isDone());
+        final var startedEntry = SnapshotDeletionsInProgress.get(clusterService.state()).getEntries().getFirst();
+        assertEquals(STARTED, startedEntry.state());
+        assertThat(startedEntry.snapshots(), contains(snapshots[0].getSnapshotId()));
+
+        // a batch of several requests creates a single WAITING entry
+        final var createFutures = List.of(
+            startDeletion(snapshots[1].getSnapshotId().getName()),
+            startDeletion(snapshots[2].getSnapshotId().getName())
+        );
+        deterministicTaskQueue.runAllTasksInTimeOrder();
+        createFutures.forEach(f -> assertFalse(f.isDone()));
+
+        final var afterCreate = SnapshotDeletionsInProgress.get(clusterService.state());
+        assertThat(afterCreate.getEntries(), hasSize(2));
+        assertEquals(startedEntry, afterCreate.getEntries().getFirst());
+        final var waitingEntry = afterCreate.getEntries().getLast();
+        assertEquals(WAITING, waitingEntry.state());
+        assertThat(waitingEntry.snapshots(), containsInAnyOrder(snapshots[1].getSnapshotId(), snapshots[2].getSnapshotId()));
+        assertThat(completionHandlers.keySet(), equalTo(Set.of(startedEntry.uuid(), waitingEntry.uuid())));
+        assertThat(completionHandlers.get(waitingEntry.uuid()), hasSize(2));
+
+        // a later batch of several requests updates that same WAITING entry
+        final var updateFutures = List.of(
+            startDeletion(snapshots[3].getSnapshotId().getName()),
+            startDeletion(snapshots[4].getSnapshotId().getName())
+        );
+        deterministicTaskQueue.runAllTasksInTimeOrder();
+        updateFutures.forEach(f -> assertFalse(f.isDone()));
+
+        final var afterUpdate = SnapshotDeletionsInProgress.get(clusterService.state());
+        assertThat(afterUpdate.getEntries(), hasSize(2));
+        assertEquals(startedEntry, afterUpdate.getEntries().getFirst());
+        final var updatedWaitingEntry = afterUpdate.getEntries().getLast();
+        assertEquals(WAITING, updatedWaitingEntry.state());
+        assertEquals(waitingEntry.uuid(), updatedWaitingEntry.uuid());
+        assertThat(
+            updatedWaitingEntry.snapshots(),
+            containsInAnyOrder(Arrays.stream(snapshots).skip(1).map(Snapshot::getSnapshotId).toArray(SnapshotId[]::new))
+        );
+        assertThat(completionHandlers.keySet(), equalTo(Set.of(startedEntry.uuid(), updatedWaitingEntry.uuid())));
+        assertThat(completionHandlers.get(startedEntry.uuid()), hasSize(1));
+        assertThat(completionHandlers.get(updatedWaitingEntry.uuid()), hasSize(4));
+
+        ActionListener.onResponse(completionHandlers.get(startedEntry.uuid()), null);
+        assertTrue(startedFuture.isSuccess());
+        ActionListener.onResponse(completionHandlers.get(updatedWaitingEntry.uuid()), null);
+        createFutures.forEach(f -> assertTrue(f.isSuccess()));
+        updateFutures.forEach(f -> assertTrue(f.isSuccess()));
     }
 
     public void testRepositoryDataFailure() {
@@ -911,8 +1012,8 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
                         allOf(
                             startsWith("snapshot-deletion-start[default/"),
                             containsString(repoName),
-                            containsString("[1]"),
-                            containsString(snapshots[0].getSnapshotId().getName())
+                            containsString(snapshots[0].getSnapshotId().getName()),
+                            containsString(snapshots[1].getSnapshotId().getName())
                         )
                     );
                     publishListener.onFailure(new NotMasterException(message));
@@ -920,15 +1021,23 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
             }
         });
 
-        final var futures = new ArrayList<SubscribableListener<Void>>();
-        for (final Snapshot snapshot : snapshots) {
-            futures.add(startDeletion(snapshot.getSnapshotId().getName()));
-        }
+        // the first batch fails to publish, and fails all the requests in it...
+        final var failedFutures = List.of(
+            startDeletion(snapshots[0].getSnapshotId().getName()),
+            startDeletion(snapshots[1].getSnapshotId().getName())
+        );
         deterministicTaskQueue.runAllTasksInTimeOrder();
-        final var firstFuture = futures.removeFirst();
-        assertTrue(firstFuture.isDone());
-        assertThat(asInstanceOf(NotMasterException.class, safeAwaitFailure(firstFuture)).getMessage(), equalTo(message));
-        futures.forEach(l -> assertFalse(l.isDone()));
+        for (final var failedFuture : failedFutures) {
+            assertTrue(failedFuture.isDone());
+            assertThat(asInstanceOf(NotMasterException.class, safeAwaitFailure(failedFuture)).getMessage(), equalTo(message));
+        }
+        assertTrue(startedDeletions.isEmpty());
+        assertFalse(SnapshotDeletionsInProgress.get(clusterService.state()).hasDeletionsInProgress());
+
+        // ...but later requests are unaffected
+        final var successFuture = startDeletion(snapshots[2].getSnapshotId().getName());
+        deterministicTaskQueue.runAllTasksInTimeOrder();
+        assertFalse(successFuture.isDone());
 
         assertTrue(snapshotEndNotifications.isEmpty());
         assertTrue(snapshotAbortNotifications.isEmpty());
@@ -939,14 +1048,14 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
         assertThat(deletionsInProgress.getEntries(), hasSize(1));
         final var deletionEntry = deletionsInProgress.getEntries().getFirst();
         assertEquals(STARTED, deletionEntry.state());
-        assertThat(deletionEntry.snapshots(), containsInAnyOrder(snapshots[1].getSnapshotId(), snapshots[2].getSnapshotId()));
+        assertThat(deletionEntry.snapshots(), contains(snapshots[2].getSnapshotId()));
 
         assertThat(completionHandlers.keySet(), equalTo(Set.of(deletionEntry.uuid())));
         final var listeners = completionHandlers.get(deletionEntry.uuid());
-        assertThat(listeners, hasSize(2));
+        assertThat(listeners, hasSize(1));
         listeners.forEach(l -> l.onResponse(null));
-        futures.forEach(l -> assertTrue(l.isDone()));
-        futures.forEach(ESTestCase::safeAwait);
+        assertTrue(successFuture.isDone());
+        safeAwait(successFuture);
     }
 
     public void testRejectsDeletionOfCloneSource() {
@@ -1252,7 +1361,7 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
         assertTrue(deleteAllFuture.isSuccess());
     }
 
-    public void testRejectsNoOpDeleteOnReadOnlyRepository() {
+    private void makeRepositoryReadOnly() {
         updateClusterState(currentState -> {
             final var projectMetadata = currentState.projectState(ProjectId.DEFAULT).metadata();
             final var oldRepoMetadata = RepositoriesMetadata.get(projectMetadata).repository(repoName);
@@ -1266,17 +1375,56 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
                 )
                 .build();
         });
+    }
 
-        final var deleteFuture = startDeletion("*");
-
-        deterministicTaskQueue.runAllTasksInTimeOrder();
-
+    private void assertRejectedAsReadOnly(SubscribableListener<Void> deleteFuture) {
         final var failure = asInstanceOf(IllegalArgumentException.class, safeAwaitFailure(deleteFuture));
         assertEquals("[" + repoName + "] repository is readonly", failure.getMessage());
         assertTrue(snapshotEndNotifications.isEmpty());
         assertTrue(snapshotAbortNotifications.isEmpty());
         assertTrue(startedDeletions.isEmpty());
         assertTrue(completionHandlers.isEmpty());
+    }
+
+    /**
+     * A no-op deletion (here, a wildcard matching nothing) is still rejected up front if the {@link Repository} instance is read-only,
+     * without ever reaching the master service queue.
+     */
+    public void testRejectsNoOpDeleteOnReadOnlyRepository() {
+        makeRepositoryReadOnly();
+        // changing the settings replaces the repository instance, so look it up again
+        assertTrue(RepositoriesService.isReadOnly(repositoriesService.repository(ProjectId.DEFAULT, repoName).getMetadata().settings()));
+
+        final var deleteFuture = startDeletion("*");
+
+        assertTrue(deleteFuture.isDone());
+        assertThat(clusterService.getMasterService().pendingTasks(), hasSize(0));
+        assertRejectedAsReadOnly(deleteFuture);
+    }
+
+    /**
+     * A no-op deletion is also rejected when the batch executes if the cluster state says the repository is read-only, in case it became
+     * read-only after the request started, while it was waiting for the repository data to load.
+     */
+    public void testRejectsNoOpDeleteOnRepositoryMadeReadOnlyWhileLoadingRepositoryData() {
+        final var repository = asInstanceOf(TestRepository.class, repositoriesService.repository(ProjectId.DEFAULT, repoName));
+
+        // hold up the request while it loads the repository data, so that the repository instance is not yet read-only when the request
+        // starts, but the cluster state says it is read-only by the time the batch executes. The request holds on to the original
+        // repository instance even though the settings change replaces it in the RepositoriesService.
+        final var repositoryDataListener = new SubscribableListener<RepositoryData>();
+        repository.repositoryDataListener = repositoryDataListener;
+
+        final var deleteFuture = startDeletion("*");
+        assertFalse(deleteFuture.isDone());
+
+        makeRepositoryReadOnly();
+        assertFalse(deleteFuture.isDone());
+
+        repositoryDataListener.onResponse(RepositoryData.EMPTY);
+        deterministicTaskQueue.runAllTasksInTimeOrder();
+
+        assertRejectedAsReadOnly(deleteFuture);
     }
 
     public void testPermitsNoOpDeleteWhileCleanupInProgress() {
@@ -1322,88 +1470,27 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
             addCompleteSnapshot(snapshots[i]);
         }
 
-        final var snapshot0Deletion1 = startDeletion(snapshots[0].getSnapshotId().getName()); // singleton batch
+        // the first deletion is processed as a singleton batch, creating a STARTED deletion
+        final var snapshot0Deletion1 = startDeletion(snapshots[0].getSnapshotId().getName());
+        deterministicTaskQueue.runAllTasksInTimeOrder();
+        {
+            final var deletionsInProgress = SnapshotDeletionsInProgress.get(clusterService.state());
+            assertThat(deletionsInProgress.getEntries(), hasSize(1));
+            final var deletionEntry = deletionsInProgress.getEntries().getFirst();
+            assertEquals(STARTED, deletionEntry.state());
+            assertThat(deletionEntry.snapshots(), contains(snapshots[0].getSnapshotId()));
+            assertThat(completionHandlers.keySet(), equalTo(Set.of(deletionEntry.uuid())));
+            assertThat(completionHandlers.get(deletionEntry.uuid()), hasSize(1));
+        }
+
+        // the remaining deletions are all processed in a single batch
         final var snapshot0Deletion2 = startDeletion(snapshots[0].getSnapshotId().getName());
         final var snapshot0Deletion3NoWait = startDeletionNoWait(snapshots[0].getSnapshotId().getName());
         final var snapshot1Deletion1 = deleteBothRunningAndWaiting
             ? startDeletion(snapshots[0].getSnapshotId().getName(), snapshots[1].getSnapshotId().getName())
             : startDeletion(snapshots[1].getSnapshotId().getName()); // batched with snapshot0Deletion2
-        final var completedAssertions = new AtomicBoolean(false);
-
-        // the first singleton batch is already enqueued with the master service, but the next batch is not; check the intermediate state:
-        submitClusterStateUpdateTask("assert-singleton-batch", new ClusterStateUpdateTask() {
-            @Override
-            public ClusterState execute(ClusterState currentState) {
-                final var deletionsInProgress = SnapshotDeletionsInProgress.get(clusterService.state());
-                assertThat(deletionsInProgress.getEntries(), hasSize(1));
-                final var deletionEntry = deletionsInProgress.getEntries().getFirst();
-                assertEquals(STARTED, deletionEntry.state());
-                assertThat(deletionEntry.snapshots(), contains(snapshots[0].getSnapshotId()));
-                assertThat(completionHandlers.keySet(), equalTo(Set.of(deletionEntry.uuid())));
-                assertThat(completionHandlers.get(deletionEntry.uuid()), hasSize(1));
-                return currentState;
-            }
-
-            @Override
-            public void onFailure(Exception e) {
-                fail(e);
-            }
-
-            @Override
-            public void clusterStateProcessed(ClusterState initialState, ClusterState newState) {
-                final var finalCheckTask = new ClusterStateUpdateTask() {
-                    private static final ElasticsearchException NOT_READY_EXCEPTION = new ElasticsearchException("not ready yet, retry");
-
-                    @Override
-                    public ClusterState execute(ClusterState currentState) {
-                        if (newState == currentState) {
-                            throw NOT_READY_EXCEPTION;
-                        }
-
-                        // verifying that the second batch is applied atomically, there are no more intermediate states
-
-                        final var deletionsInProgress = SnapshotDeletionsInProgress.get(clusterService.state());
-                        assertThat(deletionsInProgress.getEntries(), hasSize(2));
-
-                        final var startedDeletionEntry = deletionsInProgress.getEntries().getFirst();
-                        assertEquals(STARTED, startedDeletionEntry.state());
-                        assertThat(startedDeletionEntry.snapshots(), contains(snapshots[0].getSnapshotId()));
-
-                        final var waitingDeletionEntry = deletionsInProgress.getEntries().getLast();
-                        assertEquals(WAITING, waitingDeletionEntry.state());
-                        assertThat(
-                            waitingDeletionEntry.snapshots(),
-                            deleteBothRunningAndWaiting
-                                ? containsInAnyOrder(snapshots[0].getSnapshotId(), snapshots[1].getSnapshotId())
-                                : contains(snapshots[1].getSnapshotId())
-                        );
-
-                        assertThat(completionHandlers.keySet(), equalTo(Set.of(startedDeletionEntry.uuid(), waitingDeletionEntry.uuid())));
-                        assertThat(completionHandlers.get(startedDeletionEntry.uuid()), hasSize(2));
-                        assertThat(completionHandlers.get(waitingDeletionEntry.uuid()), hasSize(1));
-                        return currentState;
-                    }
-
-                    @Override
-                    public void onFailure(Exception e) {
-                        if (e == NOT_READY_EXCEPTION) {
-                            submitClusterStateUpdateTask("assert-second-batch", this);
-                        } else {
-                            fail(e);
-                        }
-                    }
-
-                    @Override
-                    public void clusterStateProcessed(ClusterState initialState, ClusterState newState) {
-                        assertTrue(completedAssertions.compareAndSet(false, true));
-                    }
-                };
-                submitClusterStateUpdateTask("assert-second-batch", finalCheckTask);
-            }
-        });
 
         deterministicTaskQueue.runAllTasksInTimeOrder();
-        assertTrue(completedAssertions.get());
         assertTrue(snapshot0Deletion3NoWait.isSuccess());
 
         final var deletionsInProgress = SnapshotDeletionsInProgress.get(clusterService.state());
@@ -1603,19 +1690,20 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
 
     public void testRetryOnStaleRepositoryData() {
         final var snapshot = randomSnapshot();
+        final var newGeneration = randomNonNegativeLong(); // not UNKNOWN_REPO_GEN so definitely a new generation
 
         submitClusterStateUpdateTask("update repository metadata", new ClusterStateUpdateTask() {
             @Override
             public ClusterState execute(ClusterState currentState) {
                 final var projectMetadata = currentState.projectState(ProjectId.DEFAULT).metadata();
                 final var repoMetadata = RepositoriesMetadata.get(projectMetadata).repository(repoName);
+                assertThat(repoMetadata.generation(), allOf(equalTo(RepositoryData.UNKNOWN_REPO_GEN), lessThan(0L)));
                 return ClusterState.builder(currentState)
                     .putProjectMetadata(
                         ProjectMetadata.builder(projectMetadata)
                             .putCustom(
                                 RepositoriesMetadata.TYPE,
-                                RepositoriesMetadata.get(projectMetadata)
-                                    .withUpdatedGeneration(repoName, repoMetadata.generation() + 1, repoMetadata.pendingGeneration() + 1)
+                                RepositoriesMetadata.get(projectMetadata).withUpdatedGeneration(repoName, newGeneration, newGeneration)
                             )
                     )
                     .build();
@@ -1629,6 +1717,12 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
             @Override
             public void clusterStateProcessed(ClusterState initialState, ClusterState newState) {
                 addCompleteSnapshot(snapshot);
+                final var repository = asInstanceOf(
+                    TestRepository.class,
+                    repositoriesService.repository(snapshot.getProjectId(), snapshot.getRepository())
+                );
+                final var newRepositoryData = safeAwait(repository.repositoryDataListener).withGenId(newGeneration);
+                repository.repositoryDataListener = SubscribableListener.newSucceeded(newRepositoryData);
             }
         });
 
@@ -1649,7 +1743,7 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
 
         assertEquals(
             clusterService.getMasterService().pendingTasks().stream().map(PendingClusterTask::source).toList(),
-            List.of("update repository metadata", "snapshot-deletion-start[default/" + repoName + "][1]", "ensure first attempt was no-op")
+            List.of("update repository metadata", "snapshot-deletion-start[default/" + repoName + "]", "ensure first attempt was no-op")
         );
 
         deterministicTaskQueue.runAllTasksInTimeOrder();
@@ -1677,6 +1771,155 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
         safeAwait(deletionFuture);
     }
 
+    /**
+     * Deletions in different repositories which are processed in the same batch are applied in a single cluster state update, each
+     * creating its own deletion entry in its own repository.
+     */
+    public void testBatchesDeletionsInMultipleRepositoriesAtomically() {
+        final var otherRepoName = registerRepository();
+        final var snapshot = randomSnapshotIn(repoName, "snapshot-");
+        final var otherSnapshot = randomSnapshotIn(otherRepoName, "other-snapshot-");
+        addCompleteSnapshot(snapshot);
+        addCompleteSnapshot(otherSnapshot);
+
+        final var versionBefore = clusterService.state().version();
+
+        final var future = startDeletionIn(repoName, snapshot.getSnapshotId().getName());
+        final var otherFuture = startDeletionIn(otherRepoName, otherSnapshot.getSnapshotId().getName());
+        deterministicTaskQueue.runAllTasksInTimeOrder();
+
+        // both repositories were updated by a single cluster state update
+        assertEquals(versionBefore + 1, clusterService.state().version());
+
+        final var deletionsInProgress = SnapshotDeletionsInProgress.get(clusterService.state());
+        assertThat(deletionsInProgress.getEntries(), hasSize(2));
+        final var entry = deletionsInProgress.getEntries().stream().filter(e -> e.repository().equals(repoName)).findFirst().orElseThrow();
+        final var otherEntry = deletionsInProgress.getEntries()
+            .stream()
+            .filter(e -> e.repository().equals(otherRepoName))
+            .findFirst()
+            .orElseThrow();
+        assertEquals(STARTED, entry.state());
+        assertThat(entry.snapshots(), contains(snapshot.getSnapshotId()));
+        assertEquals(STARTED, otherEntry.state());
+        assertThat(otherEntry.snapshots(), contains(otherSnapshot.getSnapshotId()));
+
+        assertThat(startedDeletions, containsInAnyOrder(entry, otherEntry));
+        assertThat(completionHandlers.keySet(), equalTo(Set.of(entry.uuid(), otherEntry.uuid())));
+        assertThat(completionHandlers.get(entry.uuid()), hasSize(1));
+        assertThat(completionHandlers.get(otherEntry.uuid()), hasSize(1));
+
+        assertFalse(future.isDone());
+        assertFalse(otherFuture.isDone());
+        ActionListener.onResponse(completionHandlers.get(entry.uuid()), null);
+        assertTrue(future.isSuccess());
+        assertFalse(otherFuture.isDone());
+        ActionListener.onResponse(completionHandlers.get(otherEntry.uuid()), null);
+        assertTrue(otherFuture.isSuccess());
+    }
+
+    /**
+     * If the cached {@link RepositoryData} for one repository is stale then just the deletions in that repository are retried, while the
+     * deletions in other repositories in the same batch are processed straight away.
+     */
+    public void testRetriesOnlyStaleRepositoryInMultiRepositoryBatch() {
+        final var staleRepoName = registerRepository();
+        final var freshSnapshot = randomSnapshotIn(repoName, "fresh-snapshot-");
+        final var staleSnapshot = randomSnapshotIn(staleRepoName, "stale-snapshot-");
+        addCompleteSnapshot(freshSnapshot);
+        addCompleteSnapshot(staleSnapshot);
+
+        final var newGeneration = randomNonNegativeLong(); // not UNKNOWN_REPO_GEN so definitely a new generation
+
+        // The deletions below load the repository data before this update is applied, so the data for the stale repository is stale by the
+        // time the batch executes.
+        submitClusterStateUpdateTask("update repository metadata", new ClusterStateUpdateTask() {
+            @Override
+            public ClusterState execute(ClusterState currentState) {
+                final var projectMetadata = currentState.projectState(ProjectId.DEFAULT).metadata();
+                return ClusterState.builder(currentState)
+                    .putProjectMetadata(
+                        ProjectMetadata.builder(projectMetadata)
+                            .putCustom(
+                                RepositoriesMetadata.TYPE,
+                                RepositoriesMetadata.get(projectMetadata).withUpdatedGeneration(staleRepoName, newGeneration, newGeneration)
+                            )
+                    )
+                    .build();
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                fail(e);
+            }
+
+            @Override
+            public void clusterStateProcessed(ClusterState initialState, ClusterState newState) {
+                final var staleRepository = asInstanceOf(
+                    TestRepository.class,
+                    repositoriesService.repository(ProjectId.DEFAULT, staleRepoName)
+                );
+                final var newRepositoryData = safeAwait(staleRepository.repositoryDataListener).withGenId(newGeneration);
+                staleRepository.repositoryDataListener = SubscribableListener.newSucceeded(newRepositoryData);
+            }
+        });
+
+        final var freshFuture = startDeletionIn(repoName, freshSnapshot.getSnapshotId().getName());
+        final var staleFuture = startDeletionIn(staleRepoName, staleSnapshot.getSnapshotId().getName());
+
+        submitClusterStateUpdateTask("check first attempt", new ClusterStateUpdateTask() {
+            @Override
+            public ClusterState execute(ClusterState currentState) {
+                // the fresh repository's deletion started, but the stale repository's deletion has not yet been retried
+                final var entries = SnapshotDeletionsInProgress.get(currentState).getEntries();
+                assertThat(entries, hasSize(1));
+                assertEquals(repoName, entries.getFirst().repository());
+                assertThat(entries.getFirst().snapshots(), contains(freshSnapshot.getSnapshotId()));
+                return currentState;
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                fail(e);
+            }
+        });
+
+        assertEquals(
+            clusterService.getMasterService().pendingTasks().stream().map(PendingClusterTask::source).toList(),
+            List.of(
+                "update repository metadata",
+                "snapshot-deletion-start[default/" + repoName + "]",
+                "snapshot-deletion-start[default/" + staleRepoName + "]",
+                "check first attempt"
+            )
+        );
+
+        deterministicTaskQueue.runAllTasksInTimeOrder();
+        assertFalse(freshFuture.isDone());
+        assertFalse(staleFuture.isDone());
+
+        final var deletionsInProgress = SnapshotDeletionsInProgress.get(clusterService.state());
+        assertThat(deletionsInProgress.getEntries(), hasSize(2));
+        final var freshEntry = deletionsInProgress.getEntries().getFirst();
+        final var staleEntry = deletionsInProgress.getEntries().getLast();
+        assertEquals(repoName, freshEntry.repository());
+        assertEquals(STARTED, freshEntry.state());
+        assertThat(freshEntry.snapshots(), contains(freshSnapshot.getSnapshotId()));
+        assertEquals(staleRepoName, staleEntry.repository());
+        assertEquals(STARTED, staleEntry.state());
+        assertThat(staleEntry.snapshots(), contains(staleSnapshot.getSnapshotId()));
+
+        assertThat(startedDeletions, containsInAnyOrder(freshEntry, staleEntry));
+        assertThat(completionHandlers.keySet(), equalTo(Set.of(freshEntry.uuid(), staleEntry.uuid())));
+        assertThat(completionHandlers.get(freshEntry.uuid()), hasSize(1));
+        assertThat(completionHandlers.get(staleEntry.uuid()), hasSize(1));
+
+        ActionListener.onResponse(completionHandlers.get(freshEntry.uuid()), null);
+        ActionListener.onResponse(completionHandlers.get(staleEntry.uuid()), null);
+        assertTrue(freshFuture.isSuccess());
+        assertTrue(staleFuture.isSuccess());
+    }
+
     public void testLogging() {
         final var snapshot = randomSnapshot("a-very-long-string-of-characters-to-ensure-that-the-log-message-is-truncated-");
         final var snapshotName = snapshot.getSnapshotId().getName();
@@ -1685,19 +1928,22 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
         final var iterations =
             // enough tasks to get to just under the 4kiB limit
             ByteSizeUnit.KB.toIntBytes(4) / (snapshotName.length() + 2)
-                // the first task runs unbatched
-                + 1
                 // the log messages overflows by at most a single item
                 + 1
                 // an item to omit
                 + 1;
 
-        for (int i = 0; i < iterations; i++) {
+        MockLog.assertThatLogger(() -> {
+            // a batch of a single deletion
             startDeletion(snapshotName);
-        }
+            deterministicTaskQueue.runAllTasksInTimeOrder();
 
-        MockLog.assertThatLogger(
-            deterministicTaskQueue::runAllTasksInTimeOrder,
+            // a single large batch
+            for (int i = 0; i < iterations; i++) {
+                startDeletion(snapshotName);
+            }
+            deterministicTaskQueue.runAllTasksInTimeOrder();
+        },
             SnapshotDeletionStartBatcher.class,
             new MockLog.SeenEventExpectation(
                 "singleton message",
@@ -1709,11 +1955,7 @@ public class SnapshotDeletionStartBatcherTests extends ESTestCase {
                 "truncated message",
                 SnapshotDeletionStartBatcher.class.getCanonicalName(),
                 Level.INFO,
-                Strings.format(
-                    "deleting snapshots [*, ... (%d in total, 1 omitted)] from repository [default/%s]",
-                    iterations - 1,
-                    repoName
-                )
+                Strings.format("deleting snapshots [*, ... (%d in total, 1 omitted)] from repository [default/%s]", iterations, repoName)
             )
         );
     }

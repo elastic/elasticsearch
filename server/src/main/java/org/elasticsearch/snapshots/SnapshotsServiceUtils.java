@@ -156,6 +156,19 @@ public class SnapshotsServiceUtils {
     }
 
     /**
+     * Returns the metadata for the named repository, throwing an exception if the repository is missing or read-only.
+     * @throws RepositoryMissingException if the repository is absent.
+     * @throws IllegalArgumentException if the repository is read-only.
+     */
+    public static RepositoryMetadata getWriteableRepositoryMetadataSafe(String repoName, ProjectMetadata projectMetadata) {
+        final var repositoryMetadata = getRepositoryMetadataSafe(repoName, projectMetadata);
+        if (RepositoriesService.isReadOnly(repositoryMetadata.settings())) {
+            throw new IllegalArgumentException("[" + repositoryMetadata.name() + "] repository is readonly");
+        }
+        return repositoryMetadata;
+    }
+
+    /**
      * Validates snapshot request
      *
      * @param repositoryName repository name

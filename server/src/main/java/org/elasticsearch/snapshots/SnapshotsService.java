@@ -184,6 +184,8 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
 
     private final SnapshotExternalChangesBatcher externalChangesBatcher;
 
+    private final SnapshotDeletionStartBatcher snapshotDeletionStartBatcher;
+
     private final ShardSnapshotUpdateCompletionHandler shardSnapshotUpdateCompletionHandler;
 
     /**
@@ -283,6 +285,17 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
             initializingClones::contains,
             this::runReadyShardClonesInCluster,
             this::ensureRepositoryDataWriteTaskRunning
+        );
+
+        this.snapshotDeletionStartBatcher = new SnapshotDeletionStartBatcher(
+            repositoriesService,
+            clusterService,
+            threadPool,
+            repositoryDataMasterServiceCache,
+            this::notifyAbortedByDeletion,
+            this::ensureRepositoryDataWriteTaskRunning,
+            this::completeOrAddDeleteListener,
+            this::protectedRestoreSources
         );
 
         this.shardSnapshotUpdateCompletionHandler = this::handleShardSnapshotUpdateCompletion;
@@ -978,8 +991,6 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
     // Snapshot deletion
     // ------------------------------------------------------------------------------------------------------------------------------------
 
-    private final Map<ProjectId, Map<String, SnapshotDeletionStartBatcher>> snapshotDeletionStartBatchers = new HashMap<>();
-
     /**
      * Deletes snapshots from the repository. In-progress snapshots matched by the delete will be aborted before deleting them.
      *
@@ -991,27 +1002,14 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
      * @param listener        listener a listener which will be resolved according to the wait_for_completion parameter
      */
     public void deleteSnapshots(final ProjectId projectId, final DeleteSnapshotRequest request, final ActionListener<Void> listener) {
-        final SnapshotDeletionStartBatcher snapshotDeletionStartBatcher;
-        synchronized (snapshotDeletionStartBatchers) {
-            repositoriesService.repository(projectId, request.repository()); // throws if repository not found
-            snapshotDeletionStartBatcher = snapshotDeletionStartBatchers.computeIfAbsent(projectId, ignored -> new HashMap<>())
-                .computeIfAbsent(
-                    request.repository(),
-                    ignored -> new SnapshotDeletionStartBatcher(
-                        repositoriesService,
-                        clusterService,
-                        threadPool,
-                        projectId,
-                        request.repository(),
-                        this::notifyAbortedByDeletion,
-                        this::ensureRepositoryDataWriteTaskRunning,
-                        this::completeOrAddDeleteListener,
-                        this::protectedRestoreSources
-                    )
-                );
-        }
-
-        snapshotDeletionStartBatcher.startDeletion(request.snapshots(), request.waitForCompletion(), request.masterNodeTimeout(), listener);
+        snapshotDeletionStartBatcher.startDeletion(
+            projectId,
+            request.repository(),
+            request.snapshots(),
+            request.waitForCompletion(),
+            request.masterNodeTimeout(),
+            listener
+        );
     }
 
     private void notifyAbortedByDeletion(Snapshot snapshot) {
@@ -1436,16 +1434,6 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
                 // this branch again, or else become master again without any intervening updates, but in rare cases we can still leak them.
                 failAllListenersOnMasterFailOver(new NotMasterException("no longer master"));
             }
-
-            // Clean up any now-obsolete deletion-start batchers
-            synchronized (snapshotDeletionStartBatchers) {
-                snapshotDeletionStartBatchers.keySet().removeAll(event.projectDelta().removed());
-                for (var perProjectDeletionStartBatchers : snapshotDeletionStartBatchers.entrySet()) {
-                    perProjectDeletionStartBatchers.getValue()
-                        .keySet()
-                        .retainAll(repositoriesService.getProjectRepositories(perProjectDeletionStartBatchers.getKey()).keySet());
-                }
-            }
         } catch (Exception e) {
             assert false : new AssertionError(e);
             logger.warn("Failed to update snapshot state ", e);
@@ -1516,19 +1504,6 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
             }
         });
         assert SnapshotsServiceUtils.assertNoDanglingSnapshots(currentState);
-        synchronized (snapshotDeletionStartBatchers) {
-            assert currentState.metadata().projects().keySet().containsAll(snapshotDeletionStartBatchers.keySet());
-            assert snapshotDeletionStartBatchers.entrySet()
-                .stream()
-                .allMatch(
-                    e -> RepositoriesMetadata.get(currentState.metadata().getProject(e.getKey()))
-                        .repositories()
-                        .stream()
-                        .map(RepositoryMetadata::name)
-                        .collect(Collectors.toSet())
-                        .containsAll(e.getValue().keySet())
-                );
-        }
         return true;
     }
 
@@ -3086,7 +3061,7 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
     // ------------------------------------------------------------------------------------------------------------------------------------
 
     /**
-     * Consulted by every {@link SnapshotDeletionStartBatcher} on each batch of deletions it resolves. Defaults to
+     * Consulted by the {@link SnapshotDeletionStartBatcher} on each batch of deletions it resolves. Defaults to
      * {@link RestoreSourceProtection#NOOP}, so an ordinary restore's source snapshot is protected by its
      * {@link org.elasticsearch.cluster.RestoreInProgress} entry alone.
      */
@@ -3094,7 +3069,7 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
 
     /**
      * Registers the {@link RestoreSourceProtection} consulted when resolving snapshot deletions. Takes effect for every batch resolved
-     * after this call, including by batchers that already exist.
+     * after this call.
      */
     public void setRestoreSourceProtection(RestoreSourceProtection restoreSourceProtection) {
         if (this.restoreSourceProtection != RestoreSourceProtection.NOOP) {

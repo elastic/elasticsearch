@@ -212,17 +212,20 @@ public abstract class SpatialRelatesFunction extends BinarySpatialFunction
 
         protected boolean compareGeometryAndGrid(Geometry geometry, long gridId, DataType gridType) {
             if (geometry instanceof Point point) {
-                long geoGridId = getGridId(point, gridId, gridType);
-                return switch (queryRelation) {
-                    case INTERSECTS -> gridId == geoGridId;
-                    case DISJOINT -> gridId != geoGridId;
-                    default -> throw new IllegalArgumentException("Unsupported grid relation: " + queryRelation);
-                };
+                return compareGridIds(gridId, getGridId(point, gridId, gridType));
             } else {
                 throw new IllegalArgumentException(
                     "Unsupported grid intersection geometry type: " + geometry.getClass().getSimpleName() + "; expected Point"
                 );
             }
+        }
+
+        private boolean compareGridIds(long gridId, long geoGridId) {
+            return switch (queryRelation) {
+                case INTERSECTS -> gridId == geoGridId;
+                case DISJOINT -> gridId != geoGridId;
+                default -> throw new IllegalArgumentException("Unsupported grid relation: " + queryRelation);
+            };
         }
 
         protected void processGeoPointDocValuesAndConstantGrid(
@@ -237,7 +240,7 @@ public abstract class SpatialRelatesFunction extends BinarySpatialFunction
             } else {
                 final Point point = spatialCoordinateType.longAsPoint(encodedPoint.getLong(position));
                 long geoGridId = getGridId(point, gridId, gridType);
-                builder.appendBoolean(gridId == geoGridId);
+                builder.appendBoolean(compareGridIds(gridId, geoGridId));
             }
         }
 
@@ -254,7 +257,7 @@ public abstract class SpatialRelatesFunction extends BinarySpatialFunction
                 final Point point = spatialCoordinateType.longAsPoint(encodedPoint.getLong(position));
                 final long gridId = gridIds.getLong(position);
                 long geoGridId = getGridId(point, gridId, gridType);
-                builder.appendBoolean(gridId == geoGridId);
+                builder.appendBoolean(compareGridIds(gridId, geoGridId));
             }
         }
 

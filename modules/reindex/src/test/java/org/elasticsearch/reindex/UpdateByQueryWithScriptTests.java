@@ -87,6 +87,7 @@ public class UpdateByQueryWithScriptTests extends AbstractAsyncBulkByPaginatedSe
             mock(ProjectResolver.class),
             null,
             null,
+            null,
             new ReindexSettings(),
             circuitBreakerService
         );
@@ -99,6 +100,7 @@ public class UpdateByQueryWithScriptTests extends AbstractAsyncBulkByPaginatedSe
             request,
             listener(),
             randomPositiveTimeValue(),
+            null,
             null,
             new ReindexSettings(),
             NoopCircuitBreaker.INSTANCE

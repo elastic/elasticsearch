@@ -55,6 +55,8 @@ public class TransportUpdateByQueryAction extends HandledTransportAction<UpdateB
     private final UpdateByQueryMetrics updateByQueryMetrics;
     @Nullable
     private final BulkByPaginatedSearchSearchContextMetrics bulkByPaginatedSearchSearchContextMetrics;
+    @Nullable
+    private final BulkByPaginatedSearchBulkMetrics bulkByPaginatedSearchBulkMetrics;
     private final TimeValue taskShutdownGracePeriod;
     private final ReindexSettings reindexSettings;
     private final CircuitBreaker requestBreaker;
@@ -70,6 +72,7 @@ public class TransportUpdateByQueryAction extends HandledTransportAction<UpdateB
         ProjectResolver projectResolver,
         @Nullable UpdateByQueryMetrics updateByQueryMetrics,
         @Nullable BulkByPaginatedSearchSearchContextMetrics bulkByPaginatedSearchSearchContextMetrics,
+        @Nullable BulkByPaginatedSearchBulkMetrics bulkByPaginatedSearchBulkMetrics,
         ReindexSettings reindexSettings,
         CircuitBreakerService circuitBreakerService
     ) {
@@ -81,6 +84,7 @@ public class TransportUpdateByQueryAction extends HandledTransportAction<UpdateB
         this.projectResolver = projectResolver;
         this.updateByQueryMetrics = updateByQueryMetrics;
         this.bulkByPaginatedSearchSearchContextMetrics = bulkByPaginatedSearchSearchContextMetrics;
+        this.bulkByPaginatedSearchBulkMetrics = bulkByPaginatedSearchBulkMetrics;
         // todo: if relocations are added to update-by-query and it gets its own timeout setting, this should be updated.
         // without this safe default, adding relocations to update-by-query without updating this might open it up to race conditions.
         this.taskShutdownGracePeriod = ShutdownPrepareService.MAXIMUM_REINDEXING_TIMEOUT_SETTING.get(clusterService.getSettings());
@@ -120,6 +124,7 @@ public class TransportUpdateByQueryAction extends HandledTransportAction<UpdateB
                     }),
                     taskShutdownGracePeriod,
                     bulkByPaginatedSearchSearchContextMetrics,
+                    bulkByPaginatedSearchBulkMetrics,
                     reindexSettings,
                     requestBreaker
                 ).start();
@@ -144,6 +149,7 @@ public class TransportUpdateByQueryAction extends HandledTransportAction<UpdateB
             ActionListener<BulkByPaginatedSearchResponse> listener,
             TimeValue maxTaskShutdownGracePeriod,
             @Nullable BulkByPaginatedSearchSearchContextMetrics bulkByPaginatedSearchSearchContextMetrics,
+            @Nullable BulkByPaginatedSearchBulkMetrics bulkByPaginatedSearchBulkMetrics,
             ReindexSettings reindexSettings,
             CircuitBreaker requestBreaker
         ) {
@@ -161,6 +167,7 @@ public class TransportUpdateByQueryAction extends HandledTransportAction<UpdateB
                 scriptService,
                 null,
                 bulkByPaginatedSearchSearchContextMetrics,
+                bulkByPaginatedSearchBulkMetrics,
                 BulkByPaginatedSearchSearchContextMetrics.TaskKind.UPDATE_BY_QUERY,
                 false,
                 maxTaskShutdownGracePeriod,

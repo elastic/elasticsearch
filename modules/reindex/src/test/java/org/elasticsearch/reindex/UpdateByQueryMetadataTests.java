@@ -47,6 +47,7 @@ public class UpdateByQueryMetadataTests extends AbstractAsyncBulkByPaginatedSear
                 listener(),
                 randomPositiveTimeValue(),
                 null,
+                null,
                 new ReindexSettings(),
                 NoopCircuitBreaker.INSTANCE
             );

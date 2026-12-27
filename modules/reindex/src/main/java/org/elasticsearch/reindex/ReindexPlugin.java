@@ -107,6 +107,7 @@ public class ReindexPlugin extends Plugin implements ActionPlugin, ExtensiblePlu
         components.add(new ReindexSslConfig(services.environment().settings(), services.environment(), services.resourceWatcherService()));
         components.add(new ReindexMetrics(services.telemetryProvider().getMeterRegistry()));
         components.add(new BulkByPaginatedSearchSearchContextMetrics(services.telemetryProvider().getMeterRegistry()));
+        components.add(new BulkByPaginatedSearchBulkMetrics(services.telemetryProvider().getMeterRegistry()));
         components.add(new UpdateByQueryMetrics(services.telemetryProvider().getMeterRegistry()));
         components.add(new DeleteByQueryMetrics(services.telemetryProvider().getMeterRegistry()));
         components.add(

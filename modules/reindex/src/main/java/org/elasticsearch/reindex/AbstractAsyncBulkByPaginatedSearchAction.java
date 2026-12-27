@@ -165,6 +165,8 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
 
     @Nullable
     private final BulkByPaginatedSearchSearchContextMetrics bulkByPaginatedSearchSearchContextMetrics;
+    @Nullable
+    private final BulkByPaginatedSearchBulkMetrics bulkByPaginatedSearchBulkMetrics;
     private final BulkByPaginatedSearchSearchContextMetrics.TaskKind bulkByPaginatedSearchTaskKind;
     private final boolean remoteBulkByPaginatedSearch;
 
@@ -195,6 +197,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         @Nullable ScriptService scriptService,
         @Nullable ReindexSslConfig sslConfig,
         @Nullable BulkByPaginatedSearchSearchContextMetrics bulkByPaginatedSearchSearchContextMetrics,
+        @Nullable BulkByPaginatedSearchBulkMetrics bulkByPaginatedSearchBulkMetrics,
         BulkByPaginatedSearchSearchContextMetrics.TaskKind bulkByPaginatedSearchTaskKind,
         boolean remoteBulkByPaginatedSearch,
         TimeValue maxTaskShutdownGracePeriod,
@@ -218,6 +221,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
             sslConfig,
             null,
             bulkByPaginatedSearchSearchContextMetrics,
+            bulkByPaginatedSearchBulkMetrics,
             bulkByPaginatedSearchTaskKind,
             remoteBulkByPaginatedSearch,
             maxTaskShutdownGracePeriod,
@@ -243,6 +247,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         @Nullable ReindexSslConfig sslConfig,
         @Nullable Version remoteVersion,
         @Nullable BulkByPaginatedSearchSearchContextMetrics bulkByPaginatedSearchSearchContextMetrics,
+        @Nullable BulkByPaginatedSearchBulkMetrics bulkByPaginatedSearchBulkMetrics,
         BulkByPaginatedSearchSearchContextMetrics.TaskKind bulkByPaginatedSearchTaskKind,
         boolean remoteBulkByPaginatedSearch,
         TimeValue maxTaskShutdownGracePeriod,
@@ -266,6 +271,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         this.mainRequest = mainRequest;
         this.searchContextKeepaliveDeadline = new SearchContextKeepaliveDeadline(threadPool::absoluteTimeInMillis);
         this.bulkByPaginatedSearchSearchContextMetrics = bulkByPaginatedSearchSearchContextMetrics;
+        this.bulkByPaginatedSearchBulkMetrics = bulkByPaginatedSearchBulkMetrics;
         this.bulkByPaginatedSearchTaskKind = bulkByPaginatedSearchTaskKind;
         this.remoteBulkByPaginatedSearch = remoteBulkByPaginatedSearch;
         this.relocationCooldownNanos = computeRelocationCooldownNanos(maxTaskShutdownGracePeriod);
@@ -698,7 +704,8 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
 
         // If there are unconsumed hits (the rest of the page, or hits past the request max docs), restore the reference so finishHim
         // can release them if the operation ends before the next prepareBulkRequest runs.
-        if (asyncResponse.hasRemainingHits()) {
+        final boolean pageHasMoreHits = asyncResponse.hasRemainingHits();
+        if (pageHasMoreHits) {
             currentPaginatedSearchResponse.set(asyncResponse);
         }
 
@@ -719,17 +726,51 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
                  */
                 cleanup.close();
                 cleanupHandedOff = true;
+                recordBulksPerPage(asyncResponse, pageHasMoreHits);
                 notifyDone(thisBatchStartTimeNS, asyncResponse, 0);
                 return;
             }
             request.timeout(mainRequest.getTimeout());
             request.waitForActiveShards(mainRequest.getWaitForActiveShards());
+            countAndRecordBulkSent(asyncResponse, request, pageHasMoreHits);
             sendBulkRequest(request, cleanup, () -> notifyDone(thisBatchStartTimeNS, asyncResponse, request.requests().size()));
             cleanupHandedOff = true;
         } finally {
             if (cleanupHandedOff == false) {
                 cleanup.close();
             }
+        }
+    }
+
+    /**
+     * Counts a bulk about to be sent, records its size, and on the page's last bulk records the page's bulk count. It runs before
+     * {@code sendBulkRequest} because the next prepare step for the page can start on another thread as soon as the bulk completes.
+     * {@code pageHasMoreHits} was read before the page was put back, as a concurrent {@code finishHim} can make a later read wrong.
+     */
+    private void countAndRecordBulkSent(PaginatedSearchConsumableHitsResponse asyncResponse, BulkRequest request, boolean pageHasMoreHits) {
+        asyncResponse.countBulkSent();
+        if (bulkByPaginatedSearchBulkMetrics != null) {
+            bulkByPaginatedSearchBulkMetrics.recordBulkSize(
+                bulkByPaginatedSearchTaskKind,
+                remoteBulkByPaginatedSearch,
+                request.estimatedSizeInBytes()
+            );
+        }
+        recordBulksPerPage(asyncResponse, pageHasMoreHits);
+    }
+
+    /**
+     * Records how many bulks the page was sent as, once its last bulk is known. A page that still has hits, or that sent nothing,
+     * records nothing. {@code pageHasMoreHits} must be the value read before the page was put back, as a concurrent
+     * {@code finishHim} can make a later {@code hasRemainingHits()} read wrong.
+     */
+    private void recordBulksPerPage(PaginatedSearchConsumableHitsResponse asyncResponse, boolean pageHasMoreHits) {
+        if (pageHasMoreHits) {
+            return;
+        }
+        final int bulksSent = asyncResponse.bulksSent();
+        if (bulkByPaginatedSearchBulkMetrics != null && bulksSent > 0) {
+            bulkByPaginatedSearchBulkMetrics.recordBulksPerPage(bulkByPaginatedSearchTaskKind, bulksSent);
         }
     }
 
@@ -1432,6 +1473,8 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
          * {@link AbstractAsyncBulkByPaginatedSearchAction#currentPaginatedSearchResponse} CAS, not on this field alone.
          */
         private volatile int consumedOffset = 0;
+        /** The number of bulks sent for this page so far. Written by one prepare step at a time. */
+        private volatile int bulksSent = 0;
         private final Releasable releaseRemainingHitsOnce;
 
         PaginatedSearchConsumableHitsResponse(PaginatedHitSource.AsyncResponse asyncResponse) {
@@ -1469,6 +1512,20 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
 
         boolean hasRemainingHits() {
             return remainingHits() > 0;
+        }
+
+        /**
+         * Counts a bulk about to be sent for this page.
+         */
+        void countBulkSent() {
+            bulksSent++;
+        }
+
+        /**
+         * The number of bulks sent for this page so far.
+         */
+        int bulksSent() {
+            return bulksSent;
         }
 
         int remainingHits() {

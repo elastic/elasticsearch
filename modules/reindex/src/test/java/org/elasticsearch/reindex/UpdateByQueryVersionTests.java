@@ -59,6 +59,7 @@ public class UpdateByQueryVersionTests extends AbstractAsyncBulkByPaginatedSearc
                 listener(),
                 randomPositiveTimeValue(),
                 null,
+                null,
                 new ReindexSettings(),
                 NoopCircuitBreaker.INSTANCE
             );

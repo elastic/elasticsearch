@@ -36,6 +36,7 @@ public class AsyncDeleteByQueryAction extends AbstractAsyncBulkByPaginatedSearch
         ScriptService scriptService,
         ActionListener<BulkByPaginatedSearchResponse> listener,
         @Nullable BulkByPaginatedSearchSearchContextMetrics bulkByPaginatedSearchSearchContextMetrics,
+        @Nullable BulkByPaginatedSearchBulkMetrics bulkByPaginatedSearchBulkMetrics,
         TimeValue maxTaskShutdownGracePeriod,
         ReindexSettings reindexSettings,
         CircuitBreaker requestBreaker
@@ -53,6 +54,7 @@ public class AsyncDeleteByQueryAction extends AbstractAsyncBulkByPaginatedSearch
             scriptService,
             null,
             bulkByPaginatedSearchSearchContextMetrics,
+            bulkByPaginatedSearchBulkMetrics,
             BulkByPaginatedSearchSearchContextMetrics.TaskKind.DELETE_BY_QUERY,
             false,
             maxTaskShutdownGracePeriod,

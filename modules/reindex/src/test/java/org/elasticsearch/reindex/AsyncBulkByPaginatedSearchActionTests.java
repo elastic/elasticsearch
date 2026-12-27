@@ -90,6 +90,9 @@ import org.elasticsearch.search.sort.FieldSortBuilder;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.tasks.TaskManager;
+import org.elasticsearch.telemetry.InstrumentType;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.client.NoOpClient;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -166,6 +169,9 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     private Map<String, String> expectedHeaders = new HashMap<>();
     private DiscoveryNode localNode;
     private TaskId taskId;
+    private RecordingMeterRegistry meterRegistry;
+    /** Null unless a test calls {@link #recordMetrics()}, which is how the action behaves when no metrics are wired in. */
+    private BulkByPaginatedSearchBulkMetrics bulkMetrics;
 
     @Before
     public void setupForTest() {
@@ -187,6 +193,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
         localNode = DiscoveryNodeUtils.builder("thenode").roles(emptySet()).build();
         taskId = new TaskId(localNode.getId(), testTask.getId());
+        meterRegistry = new RecordingMeterRegistry();
     }
 
     /**
@@ -2666,6 +2673,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
                 null,
                 null,
                 null,
+                bulkMetrics,
                 randomFrom(BulkByPaginatedSearchSearchContextMetrics.TaskKind.values()),
                 false,
                 maxTaskShutdownGracePeriod,
@@ -3199,9 +3207,11 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
     /**
      * Assert a 429 for the whole first of three bulks, or for one item of it, is retried with its hits, reserved bytes and the page
-     * charge still held, and every doc is written.
+     * charge still held, and every doc is written. It also asserts the page records three bulks, with the size of each distinct bulk once
+     * and the retry not counted.
      */
     public void test429OnTheFirstBulkIsRetriedWhileHoldingEverything() {
+        recordMetrics();
         final boolean wholeRequest = randomBoolean();
         if (wholeRequest) {
             client.bulkFailure = attempt -> attempt == 1 ? new EsRejectedExecutionException() : null;
@@ -3225,9 +3235,22 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         assertThat(status.getCreated(), equalTo(9L));
         assertEverythingFreed(page, breaker);
         assertThat(bulkEntryCounts(), equalTo(wholeRequest ? List.of(3, 3, 3, 3) : List.of(3, 1, 3, 3)));
+        assertThat(recordedBulksPerPage(), equalTo(List.of(3L)));
+        // Index 1 is the retry of the first bulk in both cases, so the three distinct bulks are 0, 2 and 3.
+        assertThat(
+            recordedBulkSizes(),
+            equalTo(
+                List.of(
+                    client.bulks.get(0).estimatedSizeInBytes(),
+                    client.bulks.get(2).estimatedSizeInBytes(),
+                    client.bulks.get(3).estimatedSizeInBytes()
+                )
+            )
+        );
     }
 
     public void testAllNoopLastBulkReleasesHitsAndChargeOnce() {
+        recordMetrics();
         setBulkMaxSize(THREE_DOC_BULK_MAX_SIZE);
         final var breaker = new TrackingCircuitBreaker();
         final var page = reservedPage(9, DOC_SOURCE_BYTES);
@@ -3237,6 +3260,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         final var status = safeGet(listener).getStatus();
         assertThat(bulkEntryCounts(), equalTo(List.of(3, 3)));
         assertThat(status.getCreated(), equalTo(6L));
+        assertThat(recordedBulksPerPage(), equalTo(List.of(2L)));
         assertEverythingFreed(page, breaker);
     }
 
@@ -3288,6 +3312,25 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         assertThat(page.nextPageDelay().get().nanos(), lessThanOrEqualTo(expectedNanos + toleranceNanos));
         assertThat(page.nextPageDelay().get().nanos(), greaterThan(expectedNanos - toleranceNanos));
         assertThat(delaysScheduled.get(), equalTo(0));
+    }
+
+    /**
+     * Assert a page split three ways records three bulks per page once, and the bulk sizes in the order the bulks were sent, when the
+     * scheduler runs the next bulk inside the send of the previous one.
+     */
+    public void testInlineSchedulerNestingTheNextBulkStillRecordsBulksPerPageOnceAndSizesInOrder() {
+        recordMetrics();
+        setupClient(inlineSchedulingThreadPool());
+        final int docsPerBulk = between(2, 5);
+        setBulkMaxSize(bulkMaxSizeForDocs(docsPerBulk));
+        final var page = page(between(2 * docsPerBulk + 1, 3 * docsPerBulk), DOC_SOURCE_BYTES);
+
+        runPage(new PageAction(NoopCircuitBreaker.INSTANCE), page);
+
+        safeGet(listener);
+        assertThat(client.bulks, hasSize(3));
+        assertThat(recordedBulksPerPage(), equalTo(List.of(3L)));
+        assertThat(recordedBulkSizes(), equalTo(client.bulks.stream().map(BulkRequest::estimatedSizeInBytes).toList()));
     }
 
     private static final int DOC_SOURCE_BYTES = 990;
@@ -3509,6 +3552,41 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
     private void runPage(DummyAsyncBulkByPaginatedSearchAction action, SplitPage page) {
         action.onPaginatedSearchResponse(System.nanoTime(), 0, page.consumable());
+    }
+
+    /**
+     * A thread pool whose scheduled commands run on the calling thread, so the next prepare step nests inside the previous send.
+     * The returned ScheduledCancellable is a mock because production code only reads it when rethrottling a delayed bulk
+     * request, which this pool never reaches.
+     */
+    private ThreadPool inlineSchedulingThreadPool() {
+        return new TestThreadPool(getTestName()) {
+            @Override
+            public ScheduledCancellable schedule(Runnable command, TimeValue delay, Executor executor) {
+                command.run();
+                return mock(ScheduledCancellable.class);
+            }
+        };
+    }
+
+    private void recordMetrics() {
+        bulkMetrics = new BulkByPaginatedSearchBulkMetrics(meterRegistry);
+    }
+
+    private List<Long> recordedBulksPerPage() {
+        return recordedValues(BulkByPaginatedSearchBulkMetrics.BULKS_PER_PAGE_HISTOGRAM);
+    }
+
+    private List<Long> recordedBulkSizes() {
+        return recordedValues(BulkByPaginatedSearchBulkMetrics.BULK_SIZE_HISTOGRAM);
+    }
+
+    private List<Long> recordedValues(String histogram) {
+        return meterRegistry.getRecorder()
+            .getMeasurements(InstrumentType.LONG_HISTOGRAM, histogram)
+            .stream()
+            .map(Measurement::getLong)
+            .toList();
     }
 
     private List<Integer> bulkEntryCounts() {

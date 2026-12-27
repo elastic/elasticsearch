@@ -729,8 +729,7 @@ public class RequestDispatcherTests extends ESAllocationTestCase {
                 TransportFieldCapabilitiesAction.buildSingleThreadedExecutor(EsExecutors.DIRECT_EXECUTOR_SERVICE, threadContext),
                 responseCollector::addIndexResponse,
                 responseCollector::addIndexFailure,
-                responseCollector::onComplete,
-                null
+                responseCollector::onComplete
             );
             final RequestTracker requestTracker = new RequestTracker(dispatcher, clusterState.routingTable(), withFilter);
             transportService.requestTracker.set(requestTracker);
@@ -774,7 +773,7 @@ public class RequestDispatcherTests extends ESAllocationTestCase {
 
             try (var ignored = threadContext.stashContext()) {
                 threadContext.putHeader(headerName, headerValue);
-                dispatcher.start();
+                dispatcher.execute();
             }
             assertThat(disconnects, not(empty()));
             // like TransportService#onConnectionClosed, deliver the failures from a thread without the sender's context

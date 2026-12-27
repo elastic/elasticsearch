@@ -255,6 +255,8 @@ public class DeprecationIndexingComponent extends AbstractLifecycleComponent imp
                 pendingRequestsBuffer.offer(new PendingBulk(bulkRequest, actionListener));
                 if (lifecycle.stoppedOrClosed()) {
                     failBuffer(); // in case the component stopped after the check above and missed this request
+                } else if (flushEnabled.get()) {
+                    flushBuffer(); // in case flushing was enabled after the check above and its flushBuffer() missed this request
                 }
             }
         }, listener, client.threadPool()).setMaxNumberOfRetries(3).setFlushInterval(flushInterval).build();

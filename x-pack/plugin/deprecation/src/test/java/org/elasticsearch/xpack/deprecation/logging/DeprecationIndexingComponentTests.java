@@ -95,14 +95,16 @@ public class DeprecationIndexingComponentTests extends ESTestCase {
      * must fail it rather than leave closing the component to wait for it.
      */
     public void testCloseDoesNotWaitWhenFlushNeverEnabled() throws Exception {
-        final DeprecationIndexingComponent component = createComponent(TimeValue.timeValueMillis(1));
-        component.start();
-        logDeprecation();
-        assertBusy(() -> assertThat(component.pendingRequestsBufferSize(), equalTo(1)));
+        // closing is idempotent: the try-with-resources makes sure the appender is detached even if an assertion below fails
+        try (DeprecationIndexingComponent component = createComponent(TimeValue.timeValueMillis(1))) {
+            component.start();
+            logDeprecation();
+            assertBusy(() -> assertThat(component.pendingRequestsBufferSize(), equalTo(1)));
 
-        assertClosesPromptly(component);
-        assertThat(component.pendingRequestsBufferSize(), equalTo(0));
-        assertThat(client.bulkRequests.get(), equalTo(0));
+            assertClosesPromptly(component);
+            assertThat(component.pendingRequestsBufferSize(), equalTo(0));
+            assertThat(client.bulkRequests.get(), equalTo(0));
+        }
     }
 
     /**
@@ -111,23 +113,25 @@ public class DeprecationIndexingComponentTests extends ESTestCase {
      * not wait for that batch.
      */
     public void testCloseDoesNotWaitForBatchPendingAtStop() {
-        final DeprecationIndexingComponent component = createComponent(TimeValue.timeValueHours(1));
-        component.start();
-        component.clusterChanged(templateAndPolicyInstalledEvent());
-        logDeprecation();
+        try (DeprecationIndexingComponent component = createComponent(TimeValue.timeValueHours(1))) {
+            component.start();
+            component.clusterChanged(templateAndPolicyInstalledEvent());
+            logDeprecation();
 
-        assertClosesPromptly(component);
-        assertThat(client.bulkRequests.get(), equalTo(0));
+            assertClosesPromptly(component);
+            assertThat(client.bulkRequests.get(), equalTo(0));
+        }
     }
 
     public void testFlushesDeprecationsOnceTemplateAndPolicyExist() throws Exception {
-        final DeprecationIndexingComponent component = createComponent(TimeValue.timeValueMillis(10));
-        component.start();
-        logDeprecation();
-        component.clusterChanged(templateAndPolicyInstalledEvent());
+        try (DeprecationIndexingComponent component = createComponent(TimeValue.timeValueMillis(10))) {
+            component.start();
+            logDeprecation();
+            component.clusterChanged(templateAndPolicyInstalledEvent());
 
-        assertBusy(() -> assertThat(client.bulkRequests.get(), equalTo(1)));
-        assertClosesPromptly(component);
+            assertBusy(() -> assertThat(client.bulkRequests.get(), equalTo(1)));
+            assertClosesPromptly(component);
+        }
     }
 
     private DeprecationIndexingComponent createComponent(TimeValue flushInterval) {

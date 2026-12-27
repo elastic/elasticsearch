@@ -14,10 +14,13 @@ import org.elasticsearch.ingest.AbstractProcessor;
 import org.elasticsearch.ingest.ConfigurationUtils;
 import org.elasticsearch.ingest.FieldPath;
 import org.elasticsearch.ingest.IngestDocument;
+import org.elasticsearch.ingest.IngestPipelineFieldAccessPattern;
 import org.elasticsearch.ingest.Processor;
 import org.elasticsearch.script.ScriptService;
 import org.elasticsearch.script.TemplateScript;
 
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -84,12 +87,40 @@ public final class RenameProcessor extends AbstractProcessor {
         }
 
         Object value = document.getFieldValue(path, Object.class);
+        // Classic array removal shifts subsequent elements, so restoring an array slot requires insertion rather than assignment.
+        List<Object> sourceList = null;
+        int sourceIndex = -1;
+        if (document.getAccessPattern() == IngestPipelineFieldAccessPattern.CLASSIC) {
+            String[] elements = path.toString().split("\\.");
+            if (elements.length > 1) {
+                String parentPath = String.join(".", Arrays.copyOf(elements, elements.length - 1));
+                // A namespace root is always a map, even if the source has a field of the same name.
+                Object parent = switch (parentPath) {
+                    case IngestDocument.INGEST_KEY -> document.getIngestMetadata();
+                    case IngestDocument.SOURCE_KEY -> document.getSource();
+                    default -> document.getFieldValue(parentPath, Object.class, true);
+                };
+                if (parent instanceof List<?>) {
+                    @SuppressWarnings("unchecked")
+                    List<Object> list = (List<Object>) parent;
+                    sourceList = list;
+                    sourceIndex = Integer.parseInt(elements[elements.length - 1]);
+                }
+            }
+        }
         document.removeField(path);
         try {
             document.setFieldValue(target, value);
         } catch (Exception e) {
-            // setting the value back to the original field shouldn't as we just fetched it from that field:
-            document.setFieldValue(path, value);
+            try {
+                if (sourceList != null) {
+                    sourceList.add(sourceIndex, value);
+                } else {
+                    document.setFieldValue(path, value);
+                }
+            } catch (Exception rollbackFailure) {
+                e.addSuppressed(rollbackFailure);
+            }
             throw e;
         }
         return document;

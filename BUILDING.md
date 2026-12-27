@@ -157,7 +157,7 @@ This approach ensures we have explicit control over all dependencies used in the
 
 1. **Avoid unused transitive dependencies** - Dependencies that are not actually used by our code should be excluded to reduce the attack surface and avoid potential conflicts.
 
-2. **Prefer versions declared in `build-tools-internal/version.properties`** - All dependency versions should be centrally managed in this file to ensure consistency across the entire build.
+2. **Declare dependency versions in `gradle/libs.versions.toml`** - Third-party dependency versions are centrally managed in this version catalog (accessed as `libs` in build scripts, e.g. `libs.netty.buffer`), which is also what Renovate updates. Do not add new versions to `build-tools-internal/version.properties`; it is deprecated for dependencies and only keeps the Elasticsearch, Lucene and bundled JDK versions plus dependencies not yet migrated to the catalog. Do not declare a literal version for a group that is managed in the catalog (enforced by `validateVersionCatalogUsage`).
 
 3. **Libraries required to compile our code should be direct dependencies** - If we directly use a library in our source code, it should be declared as a direct dependency rather than relying on it being transitively available.
 

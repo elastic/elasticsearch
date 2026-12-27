@@ -23,22 +23,22 @@ dependencies {
   compileOnly project(':server')
 
   // Core Netty (same set as transport-netty4)
-  implementation "io.netty:netty-buffer:${versions.netty}"
-  implementation "io.netty:netty-codec:${versions.netty}"
-  implementation "io.netty:netty-codec-http:${versions.netty}"
-  implementation "io.netty:netty-common:${versions.netty}"
-  implementation "io.netty:netty-handler:${versions.netty}"
-  implementation "io.netty:netty-resolver:${versions.netty}"
-  implementation "io.netty:netty-transport:${versions.netty}"
-  implementation "io.netty:netty-transport-native-unix-common:${versions.netty}"
+  implementation libs.netty.buffer
+  implementation libs.netty.codec
+  implementation libs.netty.codec.http
+  implementation libs.netty.common
+  implementation libs.netty.handler
+  implementation libs.netty.resolver
+  implementation libs.netty.transport
+  implementation libs.netty.transport.native.unix.common
 
   // Extended Netty modules needed by S3 and/or Azure async HTTP transports
-  implementation "io.netty:netty-codec-dns:${versions.netty}"
-  implementation "io.netty:netty-codec-http2:${versions.netty}"
-  implementation "io.netty:netty-codec-socks:${versions.netty}"
-  implementation "io.netty:netty-handler-proxy:${versions.netty}"
-  implementation "io.netty:netty-resolver-dns:${versions.netty}"
-  implementation "io.netty:netty-transport-classes-epoll:${versions.netty}"
+  implementation libs.netty.codec.dns
+  implementation libs.netty.codec.http2
+  implementation libs.netty.codec.socks
+  implementation libs.netty.handler.proxy
+  implementation libs.netty.resolver.dns
+  implementation libs.netty.transport.classes.epoll
 
   testImplementation project(':test:framework')
 }

@@ -137,18 +137,18 @@ dependencies {
 
   /* Netty (via AWS SDKv2) */
   implementation "software.amazon.awssdk:netty-nio-client:${versions.awsv2sdk}"
-  runtimeOnly "io.netty:netty-buffer:${versions.netty}"
-  runtimeOnly "io.netty:netty-codec-dns:${versions.netty}"
-  runtimeOnly "io.netty:netty-codec-http2:${versions.netty}"
-  runtimeOnly "io.netty:netty-codec-http:${versions.netty}"
-  runtimeOnly "io.netty:netty-codec:${versions.netty}"
-  runtimeOnly "io.netty:netty-common:${versions.netty}"
-  runtimeOnly "io.netty:netty-handler:${versions.netty}"
-  runtimeOnly "io.netty:netty-resolver-dns:${versions.netty}"
-  runtimeOnly "io.netty:netty-resolver:${versions.netty}"
-  runtimeOnly "io.netty:netty-transport-classes-epoll:${versions.netty}"
-  runtimeOnly "io.netty:netty-transport-native-unix-common:${versions.netty}"
-  runtimeOnly "io.netty:netty-transport:${versions.netty}"
+  runtimeOnly libs.netty.buffer
+  runtimeOnly libs.netty.codec.dns
+  runtimeOnly libs.netty.codec.http2
+  runtimeOnly libs.netty.codec.http
+  runtimeOnly libs.netty.codec
+  runtimeOnly libs.netty.common
+  runtimeOnly libs.netty.handler
+  runtimeOnly libs.netty.resolver.dns
+  runtimeOnly libs.netty.resolver
+  runtimeOnly libs.netty.transport.classes.epoll
+  runtimeOnly libs.netty.transport.native.unix.common
+  runtimeOnly libs.netty.transport
 
   /* Azure */
   /* Nimbus OAuth2/OIDC (required by azure-identity/MSAL at runtime) */
@@ -187,11 +187,11 @@ dependencies {
   api "com.fasterxml.jackson.module:jackson-module-jaxb-annotations:${versions.jackson}"
 
   // Netty
-  api "io.netty:netty-codec-dns:${versions.netty}"
-  api "io.netty:netty-codec-http2:${versions.netty}"
-  api "io.netty:netty-codec-socks:${versions.netty}"
-  api "io.netty:netty-handler-proxy:${versions.netty}"
-  api "io.netty:netty-resolver-dns:${versions.netty}"
+  api libs.netty.codec.dns
+  api libs.netty.codec.http2
+  api libs.netty.codec.socks
+  api libs.netty.handler.proxy
+  api libs.netty.resolver.dns
 
   // Reactor
   api "io.projectreactor.netty:reactor-netty-core:${versions.azureReactorNetty}"

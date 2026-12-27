@@ -63,6 +63,8 @@ describe("toBuildkitePipeline end-to-end", () => {
     expect(step.agents.machineType).toBe("n4-custom-32-98304");
     // Smart retry must stay off for flakiness steps even if wrapNeverFail is removed.
     expect(step.retry).toEqual({ automatic: false });
+    // ...and a manual retry must not reuse the seed or skip already-passed tests (pre-command reads this).
+    expect(step.env!["SMART_RETRY_DISABLED"]).toBe("true");
   });
 
   test("multiple batches sharing a key use parallelism with env dispatch", () => {
@@ -372,6 +374,8 @@ describe("toResolvePipeline (orchestration + separate generate step)", () => {
     // The script validates each of these and exits 2 if one is missing, so a dropped value fails at the
     // top of the step rather than expanding to an empty path partway through.
     expect(orchestration.env).toEqual({
+      // A manual retry must not reuse the previous attempt's seed or skip its passed tasks.
+      SMART_RETRY_DISABLED: "true",
       FLAKINESS_REFS_ARTIFACT: "flakiness-refs.json",
       FLAKINESS_PLAN_ARTIFACT: "flakiness-plan.json",
       FLAKINESS_TARGETS_DIR: "build/flakiness/project-targets",

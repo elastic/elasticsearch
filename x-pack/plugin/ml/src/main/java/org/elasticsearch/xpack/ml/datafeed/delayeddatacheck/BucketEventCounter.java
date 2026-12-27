@@ -12,6 +12,18 @@ import java.util.Map;
 @FunctionalInterface
 public interface BucketEventCounter {
 
+    /**
+     * The event counts per bucket of one read.
+     * @param counts the event count per bucket, keyed by bucket start time in epoch milliseconds
+     * @param complete {@code false} if some shards or remote clusters did not contribute, so the counts can be too low
+     */
+    record BucketEventCounts(Map<Long, Long> counts, boolean complete) {}
+
+    /** Returns the current event counts per bucket for {@code [start, end)}. */
+    BucketEventCounts countBucketEvents(long start, long end);
+
     /** Returns the current event count per bucket, keyed by bucket start time in epoch milliseconds, for {@code [start, end)}. */
-    Map<Long, Long> currentBucketEventCounts(long start, long end);
+    default Map<Long, Long> currentBucketEventCounts(long start, long end) {
+        return countBucketEvents(start, end).counts();
+    }
 }

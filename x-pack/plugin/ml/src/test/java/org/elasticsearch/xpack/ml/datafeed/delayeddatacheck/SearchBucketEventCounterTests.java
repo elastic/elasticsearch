@@ -42,6 +42,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.is;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 
@@ -154,6 +155,38 @@ public class SearchBucketEventCounterTests extends ESTestCase {
         assertThat(histogram.getFixedInterval().toString(), equalTo(BUCKET_SPAN_MS + "ms"));
     }
 
+    public void testSearchShouldNotAllowPartialResults() {
+        AtomicReference<SearchRequest> captured = new AtomicReference<>();
+
+        countWith(histogramResponse(), captured);
+
+        assertThat(captured.get().allowPartialSearchResults(), is(false));
+    }
+
+    public void testFullResponseShouldBeAComplete() {
+        SearchResponse response = histogramResponse(histogramBucket(180_000L, 3L));
+        try {
+            assertThat(counter(respondingWith(response, new AtomicReference<>())).countBucketEvents(START_MS, END_MS).complete(), is(true));
+        } finally {
+            response.decRef();
+        }
+    }
+
+    public void testSkippedRemoteClusterShouldMakeTheReadIncomplete() {
+        SearchResponse response = histogramResponseBuilder(histogramBucket(180_000L, 3L)).clusters(new SearchResponse.Clusters(2, 1, 1))
+            .build();
+        try {
+            BucketEventCounter.BucketEventCounts counts = counter(respondingWith(response, new AtomicReference<>())).countBucketEvents(
+                START_MS,
+                END_MS
+            );
+            assertThat(counts.complete(), is(false));
+            assertThat(counts.counts(), equalTo(Map.of(180_000L, 3L)));
+        } finally {
+            response.decRef();
+        }
+    }
+
     private Map<Long, Long> countWith(SearchResponse response, AtomicReference<SearchRequest> capturedRequest) {
         try {
             return counter(respondingWith(response, capturedRequest)).currentBucketEventCounts(START_MS, END_MS);
@@ -195,12 +228,14 @@ public class SearchBucketEventCounterTests extends ESTestCase {
     }
 
     private static SearchResponse histogramResponse(Histogram.Bucket... buckets) {
+        return histogramResponseBuilder(buckets).build();
+    }
+
+    private static SearchResponseUtils.SearchResponseBuilder histogramResponseBuilder(Histogram.Bucket... buckets) {
         InternalHistogram histogram = mock(InternalHistogram.class);
         doReturn(HISTOGRAM_NAME).when(histogram).getName();
         doReturn(List.of(buckets)).when(histogram).getBuckets();
-        return SearchResponseUtils.response(SearchHits.EMPTY_WITH_TOTAL_HITS)
-            .aggregations(InternalAggregations.from(List.of(histogram)))
-            .build();
+        return SearchResponseUtils.response(SearchHits.EMPTY_WITH_TOTAL_HITS).aggregations(InternalAggregations.from(List.of(histogram)));
     }
 
     private static Histogram.Bucket histogramBucket(Object key, long docCount) {

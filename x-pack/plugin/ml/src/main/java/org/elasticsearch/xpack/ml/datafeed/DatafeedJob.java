@@ -38,6 +38,8 @@ import org.elasticsearch.xpack.core.security.user.InternalUsers;
 import org.elasticsearch.xpack.ml.annotations.AnnotationPersister;
 import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataDetector;
 import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataDetectorFactory.BucketWithMissingData;
+import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.QueryDelayRecommender;
+import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.QueryDelayRecommender.Recommendation;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorUtils;
@@ -404,10 +406,19 @@ class DatafeedJob {
                 // Get the end of the last bucket and make it milliseconds
                 Date endTime = new Date((lastBucket.getEpoch() + lastBucket.getBucketSpan()) * 1000);
 
-                String msg = Messages.getMessage(
-                    Messages.JOB_AUDIT_DATAFEED_MISSING_DATA,
+                Recommendation recommendation = QueryDelayRecommender.recommend(
+                    missingDataBuckets,
+                    queryDelayMs,
+                    delayedDataDetector.getWindow(),
+                    delayedDataCheckInterval()
+                );
+                // The value is not in the message yet. The current schedule reads a bucket too seldom to measure the delay closely.
+                LOGGER.debug("[{}] delayed data check recommends query_delay [{}]", jobId, recommendation);
+                String msg = QueryDelayRecommender.message(
                     totalRecordsMissing,
-                    XContentElasticsearchExtension.DEFAULT_FORMATTER.format(lastBucket.getTimestamp().toInstant())
+                    XContentElasticsearchExtension.DEFAULT_FORMATTER.format(lastBucket.getTimestamp().toInstant()),
+                    null,
+                    queryDelayMs
                 );
 
                 Annotation annotation = createDelayedDataAnnotation(missingDataBuckets.get(0).getBucket().getTimestamp(), endTime, msg);
@@ -498,7 +509,11 @@ class DatafeedJob {
      * probably not even be noticeable at such a large timescale.
      */
     private boolean checkForMissingDataTriggered() {
-        return this.currentTimeSupplier.get() > this.lastDataCheckTimeMs + Math.min(delayedDataCheckFreq, delayedDataDetector.getWindow());
+        return this.currentTimeSupplier.get() > this.lastDataCheckTimeMs + delayedDataCheckInterval();
+    }
+
+    private long delayedDataCheckInterval() {
+        return Math.min(delayedDataCheckFreq, delayedDataDetector.getWindow());
     }
 
     /**

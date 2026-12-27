@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 165238
+pr: 169872
+summary: Fix MV_PERCENTILE with percentile 0 or 100 returning another row's value on multivalued fields
+type: bug

@@ -12,8 +12,10 @@ import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.search.SearchPhaseExecutionException;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.cluster.ClusterChangedEvent;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.ClusterStateListener;
 import org.elasticsearch.cluster.metadata.AliasMetadata;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
@@ -45,8 +47,13 @@ import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.TestIndexNameExpressionResolver;
 import org.elasticsearch.license.XPackLicenseState;
+import org.elasticsearch.persistent.PersistentTaskResponse;
 import org.elasticsearch.persistent.PersistentTasksCustomMetadata;
+import org.elasticsearch.persistent.PersistentTasksService;
+import org.elasticsearch.persistent.UpdatePersistentTaskStatusAction;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.core.ml.MachineLearningField;
@@ -56,6 +63,9 @@ import org.elasticsearch.xpack.core.ml.MlMetaIndex;
 import org.elasticsearch.xpack.core.ml.MlMetadata;
 import org.elasticsearch.xpack.core.ml.MlTasks;
 import org.elasticsearch.xpack.core.ml.action.OpenJobAction;
+import org.elasticsearch.xpack.core.ml.action.StartDatafeedAction;
+import org.elasticsearch.xpack.core.ml.action.StopDatafeedAction;
+import org.elasticsearch.xpack.core.ml.datafeed.DatafeedState;
 import org.elasticsearch.xpack.core.ml.job.config.AnalysisConfig;
 import org.elasticsearch.xpack.core.ml.job.config.Blocked;
 import org.elasticsearch.xpack.core.ml.job.config.DataDescription;
@@ -78,6 +88,7 @@ import org.elasticsearch.xpack.ml.notifications.AnomalyDetectionAuditor;
 import org.elasticsearch.xpack.ml.process.MlMemoryTracker;
 import org.elasticsearch.xpack.ml.support.BaseMlIntegTestCase;
 import org.junit.Before;
+import org.mockito.ArgumentCaptor;
 
 import java.net.InetAddress;
 import java.time.Instant;
@@ -94,9 +105,11 @@ import static org.elasticsearch.xpack.core.ml.job.config.JobTests.buildJobBuilde
 import static org.elasticsearch.xpack.ml.job.task.OpenJobPersistentTasksExecutor.validateJobAndId;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -105,6 +118,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 public class OpenJobPersistentTasksExecutorTests extends ESTestCase {
+
+    private static final String JOB_WITH_DATAFEED = "job-with-datafeed";
+    private static final String ASSOCIATED_DATAFEED = "associated-datafeed";
 
     private ClusterService clusterService;
     private AutodetectProcessManager autodetectProcessManager;
@@ -520,6 +536,104 @@ public class OpenJobPersistentTasksExecutorTests extends ESTestCase {
 
         // ResourceNotFoundException -> UpdateStateRetryableAction.shouldRetry() = false -> no retry
         verify(jobTask, org.mockito.Mockito.times(1)).updatePersistentTaskState(any(), any());
+    }
+
+    public void testFailedStateCannotBeCommittedShouldNotForceStopDatafeed() {
+        var jobTask = createJobTaskWithDatafeed();
+        var updateFailure = new ResourceNotFoundException("task allocation no longer exists");
+        doAnswer(invocation -> {
+            ActionListener<PersistentTaskResponse> listener = invocation.getArgument(2);
+            listener.onFailure(updateFailure);
+            return null;
+        }).when(client).execute(same(UpdatePersistentTaskStatusAction.INSTANCE), any(), any());
+
+        failJobTaskWithCurrentClusterState(jobTask);
+
+        assertFailedStateRequested(jobTask);
+        assertSame(updateFailure, jobTask.getFailure());
+        verify(client, never()).execute(same(StopDatafeedAction.INSTANCE), any(StopDatafeedAction.Request.class), any());
+    }
+
+    public void testFailedStateCommittedShouldForceStopDatafeed() {
+        var jobTask = createJobTaskWithDatafeed();
+        doAnswer(invocation -> {
+            UpdatePersistentTaskStatusAction.Request request = invocation.getArgument(1);
+            ActionListener<PersistentTaskResponse> listener = invocation.getArgument(2);
+            var tasks = PersistentTasksCustomMetadata.builder(
+                PersistentTasksCustomMetadata.get(clusterService.state().metadata().getProject())
+            );
+            tasks.updateTaskState(request.getTaskId(), request.getState());
+            listener.onResponse(new PersistentTaskResponse(tasks.build().getTask(request.getTaskId())));
+            return null;
+        }).when(client).execute(same(UpdatePersistentTaskStatusAction.INSTANCE), any(), any());
+
+        failJobTaskWithCurrentClusterState(jobTask);
+
+        assertFailedStateRequested(jobTask);
+        var stopRequest = ArgumentCaptor.forClass(StopDatafeedAction.Request.class);
+        verify(client).execute(same(StopDatafeedAction.INSTANCE), stopRequest.capture(), any());
+        assertEquals(ASSOCIATED_DATAFEED, stopRequest.getValue().getDatafeedId());
+        assertTrue(stopRequest.getValue().isForce());
+    }
+
+    private JobTask createJobTaskWithDatafeed() {
+        var tasks = PersistentTasksCustomMetadata.builder();
+        addJobTask(JOB_WITH_DATAFEED, "test-node", JobState.OPENING, tasks);
+        var datafeedParams = new StartDatafeedAction.DatafeedParams(ASSOCIATED_DATAFEED, 0L);
+        datafeedParams.setJobId(JOB_WITH_DATAFEED);
+        tasks.addTask(
+            MlTasks.datafeedTaskId(ASSOCIATED_DATAFEED),
+            MlTasks.DATAFEED_TASK_NAME,
+            datafeedParams,
+            new PersistentTasksCustomMetadata.Assignment("test-node", "test assignment")
+        );
+        tasks.updateTaskState(MlTasks.datafeedTaskId(ASSOCIATED_DATAFEED), DatafeedState.STARTED);
+        var persistentTasks = tasks.build();
+        clusterService.getClusterApplierService()
+            .setInitialState(
+                ClusterState.builder(ClusterName.DEFAULT)
+                    .metadata(Metadata.builder().putCustom(PersistentTasksCustomMetadata.TYPE, persistentTasks))
+                    .build()
+            );
+
+        doAnswer(invocation -> {
+            ActionListener<Set<String>> listener = invocation.getArgument(1);
+            listener.onResponse(Set.of(ASSOCIATED_DATAFEED));
+            return null;
+        }).when(datafeedConfigProvider).findDatafeedIdsForJobIds(eq(Set.of(JOB_WITH_DATAFEED)), any());
+        doAnswer(invocation -> {
+            ActionListener<StopDatafeedAction.Response> listener = invocation.getArgument(2);
+            listener.onResponse(new StopDatafeedAction.Response(true));
+            return null;
+        }).when(client).execute(same(StopDatafeedAction.INSTANCE), any(), any());
+
+        var task = MlTasks.getJobTask(JOB_WITH_DATAFEED, persistentTasks);
+        var jobTask = new JobTask(JOB_WITH_DATAFEED, 1L, "persistent", "open", TaskId.EMPTY_TASK_ID, Map.of(), licenseState);
+        jobTask.init(
+            new PersistentTasksService(clusterService, client.threadPool(), client),
+            mock(TaskManager.class),
+            task.getId(),
+            task.getAllocationId()
+        );
+        return jobTask;
+    }
+
+    private void failJobTaskWithCurrentClusterState(JobTask jobTask) {
+        clusterService = mock(ClusterService.class, delegatesTo(clusterService));
+        var executor = createExecutor(Settings.EMPTY);
+        var clusterListener = ArgumentCaptor.forClass(ClusterStateListener.class);
+        verify(clusterService).addListener(clusterListener.capture());
+        clusterListener.getValue()
+            .clusterChanged(new ClusterChangedEvent("test datafeed assignment", clusterService.state(), ClusterState.EMPTY_STATE));
+        executor.failTask(jobTask, "test failure");
+    }
+
+    private void assertFailedStateRequested(JobTask jobTask) {
+        var updateRequest = ArgumentCaptor.forClass(UpdatePersistentTaskStatusAction.Request.class);
+        verify(client).execute(same(UpdatePersistentTaskStatusAction.INSTANCE), updateRequest.capture(), any());
+        assertEquals(jobTask.getPersistentTaskId(), updateRequest.getValue().getTaskId());
+        assertEquals(jobTask.getAllocationId(), updateRequest.getValue().getAllocationId());
+        assertEquals(JobState.FAILED, ((JobTaskState) updateRequest.getValue().getState()).getState());
     }
 
     public void testCapacityConstrainedFailureShouldEscalateBackoffToCapacityCeiling() {

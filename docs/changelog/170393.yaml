@@ -1,0 +1,5 @@
+area: Snapshot/Restore
+issues: []
+pr: 170393
+summary: Add Microsoft APN partner attribution to the User-Agent of Azure Blob Storage requests
+type: enhancement

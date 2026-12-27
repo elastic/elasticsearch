@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.textstructure;
 
 import org.elasticsearch.cluster.node.DiscoveryNodes;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.Plugin;
@@ -44,7 +45,8 @@ public class TextStructurePlugin extends Plugin implements ActionPlugin {
     public Collection<?> createComponents(PluginServices services) {
         // One runner for every find_*structure action. Guice is unscoped, so an @Inject
         // constructor would mint a runner per transport action and double the processor cap.
-        return List.of(new TextStructExecutor(services.threadPool(), services.environment().settings()));
+        CircuitBreaker requestBreaker = services.indicesService().getCircuitBreakerService().getBreaker(CircuitBreaker.REQUEST);
+        return List.of(new TextStructExecutor(services.threadPool(), services.environment().settings(), requestBreaker));
     }
 
     @Override

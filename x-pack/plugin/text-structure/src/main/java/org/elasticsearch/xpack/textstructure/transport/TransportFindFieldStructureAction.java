@@ -79,7 +79,8 @@ public class TransportFindFieldStructureAction extends HandledTransportAction<Fi
                 }
                 var messages = getMessages(searchResponse, request.getField());
                 // Analysis is CPU-bound and holds the expanded sample on heap; enqueue on the shared throttle.
-                executor.execute(delegate, () -> buildTextStructureResponse(messages, request));
+                long sampleBytes = messages.stream().mapToLong(String::length).sum();
+                executor.execute(delegate, sampleBytes, () -> buildTextStructureResponse(messages, request));
             }));
     }
 

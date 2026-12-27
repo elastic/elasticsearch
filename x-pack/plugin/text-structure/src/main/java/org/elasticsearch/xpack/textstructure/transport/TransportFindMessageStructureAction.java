@@ -46,7 +46,8 @@ public class TransportFindMessageStructureAction extends HandledTransportAction<
 
     @Override
     protected void doExecute(Task task, FindMessageStructureAction.Request request, ActionListener<FindStructureResponse> listener) {
-        executor.execute(listener, () -> buildTextStructureResponse(request));
+        long sampleBytes = request.getMessages().stream().mapToLong(String::length).sum();
+        executor.execute(listener, sampleBytes, () -> buildTextStructureResponse(request));
     }
 
     private FindStructureResponse buildTextStructureResponse(FindMessageStructureAction.Request request) throws Exception {

@@ -71,7 +71,6 @@ public class PatternTextIndexFieldData implements IndexFieldData<LeafFieldData> 
 
     @Override
     public LeafFieldData loadDirect(LeafReaderContext context) throws IOException {
-        final BinaryDocValues values = PatternTextFallbackDocValues.from(context, fieldType);
         return new LeafFieldData() {
 
             final ToScriptFieldFactory<SortableBinaryDocValues> factory = KeywordDocValuesField::new;
@@ -83,6 +82,12 @@ public class PatternTextIndexFieldData implements IndexFieldData<LeafFieldData> 
 
             @Override
             public SortableBinaryDocValues getBytesValues() {
+                final BinaryDocValues values;
+                try {
+                    values = PatternTextFallbackDocValues.from(context, fieldType);
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
                 return new SortableBinaryDocValues(values) {
                     @Override
                     public boolean advanceExact(int doc) throws IOException {

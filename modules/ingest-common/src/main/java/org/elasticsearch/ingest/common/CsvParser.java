@@ -76,6 +76,11 @@ final class CsvParser {
 
         // we've reached end of string, we need to handle last field
         switch (state) {
+            case START -> {
+                if (length > 0 && line.charAt(length - 1) == separator) {
+                    setField("");
+                }
+            }
             case UNQUOTED -> setField(length);
             case QUOTED_END -> setField(length - 1);
             case QUOTED -> throw new IllegalArgumentException("Unmatched quote");
@@ -106,7 +111,7 @@ final class CsvParser {
                 return false;
             }
         }
-        return true;
+        return false;
     }
 
     private boolean processUnquoted() {
@@ -187,6 +192,10 @@ final class CsvParser {
         } else {
             value = builder.append(line, startIndex, endIndex).toString();
         }
+        return setField(value);
+    }
+
+    private boolean setField(String value) {
         if (value.length() > 0) {
             ingestDocument.setFieldValue(headers[currentHeader], value);
         } else if (emptyValue != null) {

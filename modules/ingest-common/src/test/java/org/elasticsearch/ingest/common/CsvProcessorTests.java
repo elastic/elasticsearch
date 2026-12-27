@@ -120,6 +120,33 @@ public class CsvProcessorTests extends ESTestCase {
         });
     }
 
+    /** A separator introduces another field, while unused target fields must remain absent. */
+    public void testTrailingEmptyFieldsUseEmptyValue() {
+        String[] headers = { "f1", "f2", "f3" };
+        IngestDocument single = processDocument(headers, "a" + separator, false, "EMPTY");
+        assertEquals("a", single.getFieldValue("f1", String.class));
+        assertEquals("EMPTY", single.getFieldValue("f2", String.class));
+        assertFalse(single.hasField("f3"));
+
+        IngestDocument multiple = processDocument(headers, "a" + separator + separator, false, "EMPTY");
+        assertEquals("a", multiple.getFieldValue("f1", String.class));
+        assertEquals("EMPTY", multiple.getFieldValue("f2", String.class));
+        assertEquals("EMPTY", multiple.getFieldValue("f3", String.class));
+
+        IngestDocument missing = processDocument(headers, "a", false, "EMPTY");
+        assertFalse(missing.hasField("f2"));
+        assertFalse(missing.hasField("f3"));
+    }
+
+    /** Decoded text from an escaped quote must stay in the preceding field. */
+    public void testTrailingEmptyFieldAfterEscapedQuote() {
+        assumeFalse("quote needed", quote.isEmpty());
+        String csv = quote + "a" + quote + quote + "b" + quote + separator;
+        IngestDocument document = processDocument(new String[] { "f1", "f2" }, csv, true, "EMPTY");
+        assertEquals("a" + quote + "b", document.getFieldValue("f1", String.class));
+        assertEquals("EMPTY", document.getFieldValue("f2", String.class));
+    }
+
     public void testLessFieldsThanHeaders() {
         int numItems = randomIntBetween(4, 10);
         Map<String, String> items = new LinkedHashMap<>();

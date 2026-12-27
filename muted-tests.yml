@@ -439,3 +439,8 @@ tests:
   - :x-pack:plugin:ilm:javaRestTest
   method: testILMRolloverOnManuallyRolledIndex
   issue: https://github.com/elastic/elasticsearch/issues/171684
+- class: org.elasticsearch.xpack.esql.heap_attack.HeapAttackLookupJoinIT
+  tasks:
+  - :test:external-modules:test-esql-heap-attack:javaRestTest
+  method: testLookupExplosionManyFields
+  issue: https://github.com/elastic/elasticsearch/issues/171695

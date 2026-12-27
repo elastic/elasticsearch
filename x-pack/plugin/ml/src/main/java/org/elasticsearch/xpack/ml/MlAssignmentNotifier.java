@@ -324,8 +324,9 @@ public class MlAssignmentNotifier implements ClusterStateListener {
             if (task.getExecutorNode() == null) {
                 final String taskName = task.getTaskName();
                 if (MlTasks.JOB_TASK_NAME.equals(taskName) || MlTasks.DATA_FRAME_ANALYTICS_TASK_NAME.equals(taskName)) {
-                    // Ignore failed tasks - they don't need to be assigned to a node
-                    if (task.getState() == null || ((MlTaskState) task.getState()).isFailed()) {
+                    // Tasks awaiting their first assignment have no state. Failed tasks do not need an assignment.
+                    final MlTaskState taskState = (MlTaskState) task.getState();
+                    if (taskState != null && taskState.isFailed()) {
                         continue;
                     }
                     final String mlId = ((MlTaskParams) task.getParams()).getMlId();

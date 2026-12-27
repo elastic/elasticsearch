@@ -156,28 +156,43 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
         enqueueBackloggedTasks();
     }
 
+    /**
+     * Pulls <b>all</b> the merges that are currently pending in the {@code mergeSource}, and submits each of them to the
+     * {@link ThreadPoolMergeExecutorService}, just like Lucene's {@code ConcurrentMergeScheduler} does.
+     * <p>
+     * Pulling a single merge per invocation would leave the remaining ones lingering in the {@code IndexWriter}'s internal queue,
+     * where they are invisible to the node-level merge queue and to the per-shard indexing throttling
+     * (see {@link #checkMergeTaskThrottling()}), both of which only account for merges that were submitted here. Under heavy indexing,
+     * or when a shard recovers with many accumulated segments, this lets segments pile up without any backpressure on indexing
+     * and limits the shard to one merge in flight at a time. The merge tasks are still ordered by size in the node-level queue,
+     * so submitting them early doesn't change which merge runs next, only that the merge pressure is accounted for sooner.
+     */
     @Override
     public void merge(MergeSource mergeSource, MergeTrigger trigger) {
-        if (closed || tragedy != null) {
-            // avoid pulling from the merge source when closing
-            return;
+        // check on every iteration, because the scheduler can be closed, or fail, while submitting merges.
+        // Merges that remain pending in the merge source are aborted by the IndexWriter when it closes.
+        while (closed == false && tragedy == null) {
+            PendingMerge pendingMerge = pollPendingMerge(mergeSource, trigger);
+            if (pendingMerge == null) {
+                break;
+            }
+            submitNewMergeTask(pendingMerge);
         }
-        PendingMerge pendingMerge = null;
+    }
+
+    @Nullable
+    private PendingMerge pollPendingMerge(MergeSource mergeSource, MergeTrigger trigger) {
         try {
             // From this point on Lucene considers the OneMerge as "running",
             // but it's not yet in the thread pool executor tasks queue!
             var merge = mergeSource.getNextMerge();
-            if (merge != null) {
-                pendingMerge = new PendingMerge(mergeSource, merge, trigger);
-            }
+            return merge != null ? new PendingMerge(mergeSource, merge, trigger) : null;
         } catch (IllegalStateException e) {
             if (verbose()) {
                 message("merge task poll failed, likely that index writer is failed");
             }
             // ignore exception, we expect the IW failure to be logged elsewhere
-        }
-        if (pendingMerge != null) {
-            submitNewMergeTask(pendingMerge);
+            return null;
         }
     }
 

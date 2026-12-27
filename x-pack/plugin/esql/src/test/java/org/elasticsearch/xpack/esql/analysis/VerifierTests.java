@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.esql.core.type.InvalidMappedRoleField;
 import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
+import org.elasticsearch.xpack.esql.enrich.ResolvedEnrichPolicy;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.DimensionValues;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Kql;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
@@ -37,6 +38,7 @@ import org.elasticsearch.xpack.esql.expression.function.vector.VectorSimilarityM
 import org.elasticsearch.xpack.esql.index.EsIndexGenerator;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
+import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.FillNull;
 import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -134,6 +136,33 @@ public class VerifierTests extends AnalyzerTestCase {
                 "1:40: second argument of [a - c] must be [date_nanos, datetime, numeric or dense_vector], found value [c] type [keyword]"
             )
         );
+    }
+
+    /** Both types are valid for a match policy individually, but the input field is ambiguous across indices. */
+    public void testEnrichOnKeywordTextConflictedMatchField() {
+        Map<String, Set<String>> typesToIndices = new LinkedHashMap<>();
+        typesToIndices.put("keyword", Set.of("test2"));
+        typesToIndices.put("text", Set.of("test"));
+        Map<String, EsField> mapping = Map.of("street", new InvalidMappedField("street", typesToIndices));
+        var street = new KeywordEsField("street", Map.of(), true, Integer.MAX_VALUE, false, false, EsField.TimeSeriesFieldType.NONE);
+        var policy = new ResolvedEnrichPolicy(
+            "street",
+            EnrichPolicy.MATCH_TYPE,
+            List.of("street"),
+            Map.of("", "test2"),
+            Map.of("street", street)
+        );
+
+        analyzer().addIndex(EsIndexGenerator.esIndex("test,test2", mapping))
+            .addEnrichPolicy(Enrich.Mode.ANY, "test-policy", policy)
+            .stripErrorPrefix(true)
+            .error(
+                "FROM test,test2| ENRICH test-policy ON street",
+                equalTo(
+                    "1:40: Cannot use field [street] due to ambiguities being mapped as [2] incompatible types:"
+                        + " [keyword] in [test2], [text] in [test]"
+                )
+            );
     }
 
     public void testEnrichOnByteLongConflictedMatchField() {

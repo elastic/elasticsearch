@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 165243
+pr: 169873
+summary: Keep the `WHERE` filter and window of `EARLIEST` and `LATEST`
+type: bug

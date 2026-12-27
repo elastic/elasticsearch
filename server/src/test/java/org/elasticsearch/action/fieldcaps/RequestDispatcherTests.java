@@ -46,6 +46,8 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexVersions;
@@ -63,6 +65,7 @@ import org.elasticsearch.test.gateway.TestGatewayAllocator;
 import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.transport.NodeDisconnectedException;
 import org.elasticsearch.transport.TcpTransport;
 import org.elasticsearch.transport.Transport;
 import org.elasticsearch.transport.TransportException;
@@ -83,6 +86,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -94,6 +98,7 @@ import java.util.stream.IntStream;
 
 import static org.elasticsearch.common.settings.ClusterSettings.createBuiltInClusterSettings;
 import static org.hamcrest.Matchers.anEmptyMap;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.greaterThan;
@@ -689,6 +694,107 @@ public class RequestDispatcherTests extends ESAllocationTestCase {
             dispatcher.start();
             responseCollector.awaitCompletion();
             assertThat(responseCollector.failures.keySet(), equalTo(Sets.newHashSet(targetIndices)));
+        }
+    }
+
+    public void testRetryAfterNodeDisconnectPreservesThreadContext() throws Exception {
+        final List<String> allIndices = IntStream.rangeClosed(1, between(1, 3)).mapToObj(n -> "index_" + n).toList();
+        final ClusterState clusterState;
+        final ProjectId projectId = randomProjectIdOrDefault();
+        {
+            DiscoveryNodes.Builder discoNodes = DiscoveryNodes.builder();
+            int numNodes = randomIntBetween(2, 5);
+            for (int i = 0; i < numNodes; i++) {
+                discoNodes.add(newNode("node_" + i, VersionUtils.randomVersion(), IndexVersionUtils.randomVersion()));
+            }
+            ProjectMetadata.Builder metadata = ProjectMetadata.builder(projectId);
+            for (String index : allIndices) {
+                metadata.put(
+                    IndexMetadata.builder(index)
+                        .settings(indexSettings(IndexVersions.MINIMUM_COMPATIBLE, between(1, 5), between(1, numNodes - 1)))
+                );
+            }
+            clusterState = newClusterState(Metadata.builder().put(metadata).build(), discoNodes.build());
+        }
+        try (TestTransportService transportService = TestTransportService.newTestTransportService()) {
+            final ThreadContext threadContext = transportService.threadPool.getThreadContext();
+            final String headerName = "requester";
+            final String headerValue = randomAlphaOfLength(10);
+            final boolean withFilter = randomBoolean();
+            final ResponseCollector responseCollector = new ResponseCollector();
+            final RequestDispatcher dispatcher = new RequestDispatcher(
+                mockClusterService(clusterState),
+                transportService,
+                TestProjectResolvers.singleProject(projectId),
+                coordinatorRewriteContextProvider(),
+                newRandomParentTask(),
+                randomFieldCapRequest(withFilter),
+                OriginalIndices.NONE,
+                randomNonNegativeLong(),
+                allIndices.toArray(new String[0]),
+                // direct, so that the first round is fully sent before any of its failures is delivered
+                TransportFieldCapabilitiesAction.buildSingleThreadedExecutor(EsExecutors.DIRECT_EXECUTOR_SERVICE, threadContext),
+                responseCollector::addIndexResponse,
+                responseCollector::addIndexFailure,
+                responseCollector::onComplete,
+                null
+            );
+            final RequestTracker requestTracker = new RequestTracker(dispatcher, clusterState.routingTable(), withFilter);
+            transportService.requestTracker.set(requestTracker);
+
+            final List<String> headersOnSend = new CopyOnWriteArrayList<>();
+            final List<Runnable> disconnects = new CopyOnWriteArrayList<>();
+            transportService.setTransportInterceptor(new TransportInterceptor.AsyncSender() {
+                @Override
+                public <T extends TransportResponse> void sendRequest(
+                    Transport.Connection connection,
+                    String action,
+                    TransportRequest request,
+                    TransportRequestOptions options,
+                    TransportResponseHandler<T> handler
+                ) {
+                    headersOnSend.add(Objects.requireNonNullElse(threadContext.getHeader(headerName), "<missing>"));
+                    // the interceptor sees the handler before TransportService wraps it to restore the sender's context
+                    final var contextRestoringHandler = new TransportService.ContextRestoreResponseHandler<>(
+                        threadContext.newRestorableContext(true),
+                        handler
+                    );
+                    if (dispatcher.executionRound() == 0) {
+                        disconnects.add(
+                            () -> contextRestoringHandler.executor()
+                                .execute(
+                                    () -> contextRestoringHandler.handleException(
+                                        new NodeDisconnectedException(connection.getNode(), action)
+                                    )
+                                )
+                        );
+                    } else {
+                        FieldCapabilitiesNodeRequest nodeRequest = (FieldCapabilitiesNodeRequest) request;
+                        Set<String> indices = nodeRequest.shardIds().stream().map(ShardId::getIndexName).collect(Collectors.toSet());
+                        transportService.sendResponse(
+                            contextRestoringHandler,
+                            randomNodeResponse(indices, Collections.emptyList(), Collections.emptySet())
+                        );
+                    }
+                }
+            });
+
+            try (var ignored = threadContext.stashContext()) {
+                threadContext.putHeader(headerName, headerValue);
+                dispatcher.start();
+            }
+            assertThat(disconnects, not(empty()));
+            // like TransportService#onConnectionClosed, deliver the failures from a thread without the sender's context
+            transportService.threadPool.generic().execute(() -> {
+                try (var ignored = threadContext.stashContext()) {
+                    disconnects.forEach(Runnable::run);
+                }
+            });
+            responseCollector.awaitCompletion();
+            assertThat(responseCollector.responses.keySet(), equalTo(Sets.newHashSet(allIndices)));
+            assertThat(responseCollector.failures, anEmptyMap());
+            assertThat(dispatcher.executionRound(), greaterThan(1));
+            assertThat("retries must be sent with the requester's context", headersOnSend, everyItem(equalTo(headerValue)));
         }
     }
 

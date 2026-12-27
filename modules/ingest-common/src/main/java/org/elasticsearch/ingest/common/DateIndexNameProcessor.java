@@ -75,6 +75,9 @@ public final class DateIndexNameProcessor extends AbstractProcessor {
         for (Function<String, ZonedDateTime> dateParser : dateFormats) {
             try {
                 dateTime = dateParser.apply(date);
+                if (dateTime != null) {
+                    break;
+                }
             } catch (Exception e) {
                 // try the next parser and keep track of the exceptions
                 lastException = ExceptionsHelper.useOrSuppress(lastException, e);

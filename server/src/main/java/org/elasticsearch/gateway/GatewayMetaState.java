@@ -565,8 +565,8 @@ public class GatewayMetaState implements Closeable {
             final var persistedState = new LucenePersistedState(persistedClusterStateService, committedState.term(), committedState) {
                 @Override
                 protected void writeCurrentTermToDisk(long currentTerm) {
-                    // No need to persist term changes on data-only nodes: we're going to persist the last-accepted state immediately after,
-                    // and that write includes the current term.
+                    // No need to separately persist term changes on data-only nodes: we're going to persist the last-accepted state
+                    // immediately after, and that write includes the current term.
                 }
             };
             boolean success = false;

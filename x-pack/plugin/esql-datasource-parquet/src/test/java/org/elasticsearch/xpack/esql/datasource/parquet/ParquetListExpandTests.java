@@ -1306,6 +1306,17 @@ public class ParquetListExpandTests extends ESTestCase {
         assertEquals(0L, ((OptimizedParquetColumnIterator) it).twoPhaseRowGroupsAllFiltered());
     }
 
+    /** A list of structs inside the element is refused as any list there: nothing asks this method for a chain. */
+    public void testListInsideTheElementIsRefused() {
+        DatasetField parts = DatasetField.list("parts", true, DatasetField.struct("element", true, Map.of("x", X)));
+        DatasetField items = DatasetField.list("items", true, DatasetField.struct("element", true, Map.of("x", X, "parts", parts)));
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> new ParquetFormatReader(blockFactory).withExpansion(List.of(items))
+        );
+        assertEquals("cannot expand [items]: [items.parts] is a list or a map", e.getMessage());
+    }
+
     /** A list of values is refused when the expansion is asked for, by the request's own exception. */
     public void testListOfValuesIsRefusedAsTheRequestRefusesIt() {
         DatasetField list = DatasetField.list("items", true, DatasetField.value("element", DataType.LONG, true));

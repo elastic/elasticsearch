@@ -51,6 +51,7 @@ final class RowExpansion implements RowEmitter {
         @Nullable SkipWarnings coercionWarnings,
         @Nullable Consumer<String> warningSink
     ) {
+        ListExpander.checkExpandable(plan);
         this.plan = plan;
         this.fileLocation = fileLocation;
         this.blockFactory = blockFactory;

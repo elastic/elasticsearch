@@ -58,21 +58,22 @@ final class MissingElements implements Releasable {
 
     /** For the leaf that is read for its levels only, which may be inside a list of the element. */
     static MissingElements of(ExpansionPlan plan, CircuitBreaker breaker) {
-        return of(plan, plan.elementDefLevel(), plan.innerListDefLevel(), breaker);
+        return of(plan.innermost(), plan.elementDefLevel(), plan.innerListDefLevel(), breaker);
     }
 
     /**
+     * @param list           the list the leaf is a child of
      * @param structDefLevel the definition level of the innermost struct of the element that the leaf shares with another
      *                       leaf read, or the element's when it shares none
      */
-    static MissingElements of(ExpansionPlan plan, int structDefLevel, CircuitBreaker breaker) {
-        return of(plan, structDefLevel, 0, breaker);
+    static MissingElements of(ExpansionPlan.Step list, int structDefLevel, CircuitBreaker breaker) {
+        return of(list, structDefLevel, 0, breaker);
     }
 
-    private static MissingElements of(ExpansionPlan plan, int structDefLevel, int innerListDefLevel, CircuitBreaker breaker) {
+    private static MissingElements of(ExpansionPlan.Step list, int structDefLevel, int innerListDefLevel, CircuitBreaker breaker) {
         // A null element is one level below an element; without null elements an entry without one has no list.
-        int listLevel = plan.elementOptional() ? plan.elementDefLevel() - 1 : plan.elementDefLevel();
-        return new MissingElements(plan.elementDefLevel(), listLevel, structDefLevel, innerListDefLevel, breaker);
+        int listLevel = list.elementOptional() ? list.elementDefLevel() - 1 : list.elementDefLevel();
+        return new MissingElements(list.elementDefLevel(), listLevel, structDefLevel, innerListDefLevel, breaker);
     }
 
     void startPage(ByteBuffer definitionLevels, int maxDefLevel, boolean lengthPrefixed) {

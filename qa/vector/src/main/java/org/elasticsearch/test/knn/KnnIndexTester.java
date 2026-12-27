@@ -374,22 +374,20 @@ public class KnnIndexTester {
                 }
             }
             case GPU_HNSW -> {
-                int graphDegree = ES92GpuHnswVectorsFormat.cagraGraphDegree(args.hnswM());
-                int intermediateGraphDegree = ES92GpuHnswVectorsFormat.cagraIntermediateGraphDegree(
-                    args.hnswM(),
-                    args.hnswEfConstruction()
-                );
+                // the GPU formats take the HNSW parameters: cuVS translates them to CAGRA parameters
+                int m = args.hnswM();
+                int efConstruction = args.hnswEfConstruction();
                 yield switch (quantizeBits) {
-                    case null -> new ES92GpuHnswVectorsFormat(graphDegree, intermediateGraphDegree);
+                    case null -> new ES92GpuHnswVectorsFormat(m, efConstruction);
                     case 1 -> new ES97GpuHnswBBQVectorsFormat(
                         CuVSGPUSupport.instance().getTotalGpuMemory(),
-                        graphDegree,
-                        intermediateGraphDegree,
+                        m,
+                        efConstruction,
                         args.onDiskRescore(),
                         args.flatVectorThreshold(),
                         args.onDiskMerge()
                     );
-                    case 7 -> new ES92GpuHnswSQVectorsFormat(graphDegree, intermediateGraphDegree);
+                    case 7 -> new ES92GpuHnswSQVectorsFormat(m, efConstruction);
                     default -> throw new IllegalArgumentException(
                         "GPU HNSW index type only supports 1 or 7 bits quantization, but got: " + quantizeBits
                     );

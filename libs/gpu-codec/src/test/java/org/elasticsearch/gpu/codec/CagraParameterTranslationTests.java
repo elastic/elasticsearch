@@ -14,16 +14,16 @@ import com.nvidia.cuvs.CuVSMatrix;
 
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.elasticsearch.common.logging.LogConfigurator;
+import org.elasticsearch.gpu.CuVSGPUSupport;
 import org.elasticsearch.test.ESTestCase;
+import org.junit.BeforeClass;
 
 import static java.util.Locale.ROOT;
 
 /**
- * Tests the full translation chain from Elasticsearch HNSW index parameters (m, ef_construction)
- * through to the actual CAGRA GPU build parameters, using the production code path.
- *
- * Step 1: ES92GpuHnswVectorsFormat translates (m, ef_construction) to (graphDegree, intermediateGraphDegree)
- * Step 2: ES92GpuHnswVectorsWriter creates CagraIndexParams from those translated values
+ * Tests the translation from Elasticsearch HNSW index parameters (m, ef_construction) to the CAGRA GPU build parameters,
+ * using the production code path: {@link ES92GpuHnswVectorsWriter} gets them from cuVS
+ * ({@link CagraIndexParams#fromHnswParams}), which needs the cuVS native library.
  */
 public class CagraParameterTranslationTests extends ESTestCase {
 
@@ -38,43 +38,54 @@ public class CagraParameterTranslationTests extends ESTestCase {
     private static final long L4_GPU_MEMORY = 24L * 1024 * 1024 * 1024; // 24 GB
     private static final long RTX_PRO_6000_GPU_MEMORY = 96L * 1024 * 1024 * 1024; // 96 GB
 
+    @BeforeClass
+    public static void checkGpuSupport() {
+        assumeTrue("cuvs not supported", CuVSGPUSupport.instance().isSupported());
+    }
+
     public void testDefaultParameters() {
         var params = translateAndBuild(16, 100);
-        assertEquals(12, params.getGraphDegree());
+        assertEquals(16, params.getGraphDegree());
         assertEquals(22, params.getIntermediateGraphDegree());
         assertEquals(CagraIndexParams.CagraGraphBuildAlgo.NN_DESCENT, params.getCagraGraphBuildAlgo());
         // 5 + ef_construction / 16 = 5 + 100 / 16 = 11
         assertEquals(11, params.getNNDescentNumIterations());
+        assertEquals(1, params.getNumWriterThreads());
     }
 
     public void testUserParameters_m24_ef200() {
         var params = translateAndBuild(24, 200);
-        assertEquals(18, params.getGraphDegree());
+        assertEquals(24, params.getGraphDegree());
         assertEquals(42, params.getIntermediateGraphDegree());
+        assertEquals(17, params.getNNDescentNumIterations());
     }
 
     public void testHighRecallParameters_m45_ef290() {
         var params = translateAndBuild(45, 290);
-        assertEquals(32, params.getGraphDegree());
+        assertEquals(45, params.getGraphDegree());
         assertEquals(95, params.getIntermediateGraphDegree());
-    }
-
-    public void testHighRecallParameters_m69_ef532() {
-        var params = translateAndBuild(69, 532);
-        assertEquals(48, params.getGraphDegree());
-        assertEquals(212, params.getIntermediateGraphDegree());
-    }
-
-    public void testHighRecallParameters_m93_ef528() {
-        var params = translateAndBuild(93, 528);
-        assertEquals(64, params.getGraphDegree());
-        assertEquals(284, params.getIntermediateGraphDegree());
+        assertEquals(23, params.getNNDescentNumIterations());
     }
 
     public void testHighRecallParameters_m93_ef800() {
         var params = translateAndBuild(93, 800);
-        assertEquals(64, params.getGraphDegree());
+        assertEquals(93, params.getGraphDegree());
         assertEquals(383, params.getIntermediateGraphDegree());
+        assertEquals(55, params.getNNDescentNumIterations());
+    }
+
+    public void testNNDescentIterationsFollowEfConstruction() {
+        for (int efConstruction : new int[] { 32, 100, 200, 400, 800 }) {
+            var params = translateAndBuild(16, efConstruction);
+            assertEquals("ef_construction=" + efConstruction, 5 + efConstruction / 16, params.getNNDescentNumIterations());
+        }
+    }
+
+    public void testIntermediateGraphDegreeIsLargerThanGraphDegree() {
+        // cuVS translates a small ef_construction to an intermediate graph degree equal to the graph degree
+        var params = translateAndBuild(16, 10);
+        assertEquals(16, params.getGraphDegree());
+        assertEquals(17, params.getIntermediateGraphDegree());
     }
 
     public void testDotProductSimilarity() {
@@ -97,24 +108,36 @@ public class CagraParameterTranslationTests extends ESTestCase {
         assertEquals(CagraIndexParams.CuvsDistanceType.CosineExpanded, params.getCuvsDistanceType());
     }
 
-    public void testL4AlgorithmSelection() {
-        var params = translateAndBuild(24, 200, 100_000, 1024, L4_GPU_MEMORY);
-        assertEquals(CagraIndexParams.CagraGraphBuildAlgo.NN_DESCENT, params.getCagraGraphBuildAlgo());
+    public void testAlgorithmSelection() {
+        // cuVS builds with NN-descent below 1M vectors, and with IVF-PQ from 1M vectors, whatever the GPU memory
+        for (long gpuMemory : new long[] { L4_GPU_MEMORY, RTX_PRO_6000_GPU_MEMORY }) {
+            var params = translateAndBuild(24, 200, 999_999, 1024, gpuMemory);
+            assertEquals(CagraIndexParams.CagraGraphBuildAlgo.NN_DESCENT, params.getCagraGraphBuildAlgo());
 
-        var largeParams = translateAndBuild(24, 200, 4_000_000, 1024, L4_GPU_MEMORY);
-        assertEquals(CagraIndexParams.CagraGraphBuildAlgo.IVF_PQ, largeParams.getCagraGraphBuildAlgo());
+            var largeParams = translateAndBuild(24, 200, 1_000_000, 1024, gpuMemory);
+            assertEquals(CagraIndexParams.CagraGraphBuildAlgo.IVF_PQ, largeParams.getCagraGraphBuildAlgo());
+        }
     }
 
-    public void testIvfPqGraphDegreeIsSet() {
+    public void testIvfPqParameters() {
         var params = translateAndBuild(24, 200, 4_000_000, 1024, L4_GPU_MEMORY);
         assertEquals(CagraIndexParams.CagraGraphBuildAlgo.IVF_PQ, params.getCagraGraphBuildAlgo());
-        assertEquals(18, params.getGraphDegree());
+        assertEquals(24, params.getGraphDegree());
         assertEquals(42, params.getIntermediateGraphDegree());
+        // n_lists = 4M / 2000 = 2000; n_probes = round(2 + sqrt(2000) / 20 + ef_construction / 16) = round(2 + 2.24 + 12) = 16
+        assertEquals(2000, params.getCuVSIvfPqParams().getIndexParams().getnLists());
+        assertEquals(16, params.getCuVSIvfPqParams().getSearchParams().getnProbes());
     }
 
-    public void testRtxPro6000AlgorithmSelection() {
-        var params = translateAndBuild(24, 200, 4_000_000, 1024, RTX_PRO_6000_GPU_MEMORY);
-        assertEquals(CagraIndexParams.CagraGraphBuildAlgo.NN_DESCENT, params.getCagraGraphBuildAlgo());
+    public void testIvfPqWhenNNDescentDoesNotFitInGpuMemory() {
+        long gpuMemory = 1024L * 1024 * 1024; // 1 GB
+        long requiredMemory = CuVSResourceManager.estimateNNDescentMemory(500_000, 1024, CuVSMatrix.DataType.FLOAT);
+        assertTrue("NN-descent should need more than the GPU memory: " + requiredMemory, requiredMemory > gpuMemory);
+
+        var params = translateAndBuild(24, 200, 500_000, 1024, gpuMemory);
+        assertEquals(CagraIndexParams.CagraGraphBuildAlgo.IVF_PQ, params.getCagraGraphBuildAlgo());
+        assertEquals(24, params.getGraphDegree());
+        assertEquals(42, params.getIntermediateGraphDegree());
     }
 
     public void testParameterTable() {
@@ -131,7 +154,15 @@ public class CagraParameterTranslationTests extends ESTestCase {
             { 128, 800 }, };
 
         StringBuilder table = new StringBuilder();
-        String header = String.format(ROOT, "%5s | %16s | %13s | %25s%n", "m", "ef_construction", "graphDegree", "intermediateGraphDegree");
+        String header = String.format(
+            ROOT,
+            "%5s | %16s | %13s | %25s | %20s%n",
+            "m",
+            "ef_construction",
+            "graphDegree",
+            "intermediateGraphDegree",
+            "nnDescentIterations"
+        );
         table.append(header);
         table.append("-".repeat(header.length())).append("\n");
         for (int[] c : hnswParams) {
@@ -139,7 +170,15 @@ public class CagraParameterTranslationTests extends ESTestCase {
             int ef = c[1];
             var params = translateAndBuild(m, ef);
             table.append(
-                String.format(ROOT, "%5d | %16d | %13d | %25d%n", m, ef, params.getGraphDegree(), params.getIntermediateGraphDegree())
+                String.format(
+                    ROOT,
+                    "%5d | %16d | %13d | %25d | %20d%n",
+                    m,
+                    ef,
+                    params.getGraphDegree(),
+                    params.getIntermediateGraphDegree(),
+                    params.getNNDescentNumIterations()
+                )
             );
         }
         logger.info("HNSW -> CAGRA parameter translation:\n{}", table);
@@ -217,18 +256,6 @@ public class CagraParameterTranslationTests extends ESTestCase {
         int dims,
         long gpuMemory
     ) {
-        int graphDegree = ES92GpuHnswVectorsFormat.cagraGraphDegree(m);
-        int intermediateGraphDegree = ES92GpuHnswVectorsFormat.cagraIntermediateGraphDegree(m, efConstruction);
-        int nnDescentNumIterations = ES92GpuHnswVectorsFormat.cagraNNDescentNumIterations(efConstruction);
-        return ES92GpuHnswVectorsWriter.createCagraIndexParams(
-            similarity,
-            numVectors,
-            dims,
-            graphDegree,
-            intermediateGraphDegree,
-            nnDescentNumIterations,
-            dataType,
-            gpuMemory
-        );
+        return ES92GpuHnswVectorsWriter.createCagraIndexParams(similarity, numVectors, dims, m, efConstruction, dataType, gpuMemory);
     }
 }

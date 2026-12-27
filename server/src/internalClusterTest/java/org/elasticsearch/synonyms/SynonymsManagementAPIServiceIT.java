@@ -25,9 +25,12 @@ import java.util.concurrent.TimeUnit;
 
 import static org.elasticsearch.action.synonyms.SynonymsTestUtils.randomSynonymRule;
 import static org.elasticsearch.action.synonyms.SynonymsTestUtils.randomSynonymsSet;
+import static org.elasticsearch.action.synonyms.SynonymsTestUtils.randomSynonymsSetWithoutIds;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
 public class SynonymsManagementAPIServiceIT extends ESIntegTestCase {
@@ -288,5 +291,55 @@ public class SynonymsManagementAPIServiceIT extends ESIntegTestCase {
 
         readLatch.await(5, TimeUnit.SECONDS);
         verify(logger).warn(anyString(), eq(synonymSetId));
+    }
+
+    public void testManySynonymSetsUnderLimitDoNotTriggerWarning() throws InterruptedException {
+        // Each synonym set is under the limit, but the total number of rules across all synonym sets is over it
+        int setsNumber = randomIntBetween(3, 5);
+        int rulesPerSet = maxSynonymSets / 2 + 1;
+        String[] synonymSetIds = new String[setsNumber];
+        CountDownLatch insertLatch = new CountDownLatch(setsNumber);
+        for (int i = 0; i < setsNumber; i++) {
+            synonymSetIds[i] = randomIdentifier() + "-" + i;
+            synonymsManagementAPIService.bulkUpdateSynonymsSet(
+                synonymSetIds[i],
+                randomSynonymsSetWithoutIds(rulesPerSet, rulesPerSet),
+                new ActionListener<>() {
+                    @Override
+                    public void onResponse(BulkResponse bulkItemResponses) {
+                        assertFalse(bulkItemResponses.buildFailureMessage(), bulkItemResponses.hasFailures());
+                        insertLatch.countDown();
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        fail(e);
+                    }
+                }
+            );
+        }
+        assertTrue(insertLatch.await(5, TimeUnit.SECONDS));
+
+        Logger logger = mock(Logger.class);
+        SynonymsManagementAPIService.logger = logger;
+
+        String synonymSetId = randomFrom(synonymSetIds);
+        CountDownLatch readLatch = new CountDownLatch(1);
+        synonymsManagementAPIService.getSynonymSetRules(synonymSetId, new ActionListener<>() {
+            @Override
+            public void onResponse(PagedResult<SynonymRule> synonymRulePagedResult) {
+                assertEquals(rulesPerSet, synonymRulePagedResult.totalResults());
+                assertEquals(rulesPerSet, synonymRulePagedResult.pageResults().length);
+                readLatch.countDown();
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                fail(e);
+            }
+        });
+
+        assertTrue(readLatch.await(5, TimeUnit.SECONDS));
+        verify(logger, never()).warn(anyString(), any(Object.class));
     }
 }

@@ -893,11 +893,12 @@ efforts, take the wrong approach to solving a problem, or solve a problem which
 does not need solving. An up-front discussion often saves a good deal of wasted
 time in these cases.
 
-We normally immediately reject isolated PRs that only perform simple
-refactorings or otherwise "tidy up" certain aspects of the code. We think the
-benefits of this kind of change are very small, and in our experience it is not
-worth investing the substantial effort needed to review them. This especially
-includes changes suggested by tools.
+We normally immediately reject isolated PRs which only perform simple
+refactorings, "tidy up" certain aspects of the code, or which otherwise have low
+practical benefit to the system. We find the benefits of this kind of change to
+be very small, and in our experience it is not worth investing the substantial
+effort needed to review them. This especially includes changes suggested by
+tools.
 
 We normally immediately reject PRs which target platforms or system
 configurations that are not in the [official support
@@ -921,12 +922,13 @@ formatted correctly and does not include unnecessary extra changes.
 
 We typically reject PRs that appear to have come fairly directly from a LLM, or
 where any follow-up conversation appears to be copied fairly directly from a
-LLM. This includes cases where the PR description is overly verbose or
-otherwise hard to interpret, as seems to be common for LLM-driven
-contributions. You may use LLMs to assist with your contribution, but you must
-add value to the contribution yourself too. We have access to LLMs ourselves,
-so there is little value in an external contributor acting as a simple proxy
-for one.
+LLM. This includes cases where the PR description is overly verbose or otherwise
+hard to interpret, as seems to be common for LLM-driven contributions. This also
+includes cases where we see a pattern of contributions spread widely across the
+codebase. You may use LLMs to assist with your contributions, but you must add
+value to the contributions yourself too. We have access to LLMs ourselves, so
+there is little value in an external contributor acting as a simple proxy for
+one.
 
 We sometimes reject contributions if we find ourselves performing many review
 iterations without making enough progress. Some iteration is expected,

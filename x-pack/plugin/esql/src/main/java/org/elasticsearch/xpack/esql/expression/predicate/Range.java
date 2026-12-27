@@ -22,7 +22,7 @@ import org.elasticsearch.xpack.esql.core.querydsl.query.RangeQuery;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.expression.function.scalar.string.FieldExtract;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.FlattenedKeyExpression;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
 import org.elasticsearch.xpack.esql.planner.TranslatorHandler;
 import org.elasticsearch.xpack.versionfield.Version;
@@ -231,7 +231,7 @@ public class Range extends ScalarFunction implements TranslationAware.SingleValu
         if (pushdownPredicates.isPushableAttribute(value)) {
             return Translatable.YES;
         }
-        if (value instanceof FieldExtract fe && fe.tryAsKeyedSubfieldName(pushdownPredicates).isPresent()) {
+        if (value instanceof FlattenedKeyExpression fe && fe.tryAsKeyedSubfieldName(pushdownPredicates).isPresent()) {
             // Candidate range against the keyed sub-field; RECHECK keeps the predicate in the
             // FilterOperator to null out multi-valued documents the range let through.
             return Translatable.RECHECK;
@@ -241,7 +241,7 @@ public class Range extends ScalarFunction implements TranslationAware.SingleValu
 
     @Override
     public Query asQuery(LucenePushdownPredicates pushdownPredicates, TranslatorHandler handler) {
-        if (value instanceof FieldExtract fe) {
+        if (value instanceof FlattenedKeyExpression fe) {
             Optional<String> keyedName = fe.tryAsKeyedSubfieldName(pushdownPredicates);
             if (keyedName.isPresent()) {
                 return translateFieldExtractRange(keyedName.get());

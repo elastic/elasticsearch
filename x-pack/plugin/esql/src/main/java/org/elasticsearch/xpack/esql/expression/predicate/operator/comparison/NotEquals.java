@@ -27,7 +27,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.FunctionInfo;
 import org.elasticsearch.xpack.esql.expression.function.Param;
-import org.elasticsearch.xpack.esql.expression.function.scalar.string.FieldExtract;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.FlattenedKeyExpression;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.EsqlArithmeticOperation;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
 import org.elasticsearch.xpack.esql.planner.TranslatorHandler;
@@ -261,7 +261,9 @@ public class NotEquals extends EsqlBinaryComparison implements Negatable<EsqlBin
 
     @Override
     public Query asQuery(LucenePushdownPredicates pushdownPredicates, TranslatorHandler handler) {
-        if (right() instanceof Literal lit && lit.value() instanceof Collection<?> == false && left() instanceof FieldExtract fe) {
+        if (right() instanceof Literal lit
+            && lit.value() instanceof Collection<?> == false
+            && left() instanceof FlattenedKeyExpression fe) {
             Optional<String> keyedName = fe.tryAsKeyedSubfieldName(pushdownPredicates);
             if (keyedName.isPresent()) {
                 return keyedName.map(kn -> {

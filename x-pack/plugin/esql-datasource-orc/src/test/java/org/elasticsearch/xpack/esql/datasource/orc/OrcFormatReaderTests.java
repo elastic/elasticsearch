@@ -110,6 +110,11 @@ import static org.hamcrest.Matchers.not;
 
 public class OrcFormatReaderTests extends ESTestCase {
 
+    static {
+        // Ensure orc.compression.zstd.impl=java is set before any test fixture calls OrcFile.createWriter.
+        OrcFormatReader.ensureZstdCodecConfigured();
+    }
+
     private static final StorageIdentity NOOP_IDENTITY = new StorageIdentity() {};
 
     private BlockFactory blockFactory;

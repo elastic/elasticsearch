@@ -105,6 +105,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equ
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.index.EsIndex;
+import org.elasticsearch.xpack.esql.index.GrantedNames;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.index.MappingException;
@@ -1465,6 +1466,29 @@ public class EsqlSessionTests extends ESTestCase {
             Set.of(new ExternalSourceSpec(path, asCsv)),
             captured.specsRequiringStats()
         );
+        assertEquals(
+            "only the aggregating spec owes an unbounded listing",
+            Set.of(new ExternalSourceSpec(path, asCsv)),
+            captured.specsRequiringUnboundedListing()
+        );
+    }
+
+    public void testUnservableUngroupedAggregateRequestsUnboundedListingWithoutEagerStats() {
+        String path = "s3://bucket/logs/*/*.parquet";
+        LogicalPlan plan = new Aggregate(
+            EMPTY,
+            new UnresolvedExternalRelation(EMPTY, Literal.keyword(EMPTY, path), Map.of()),
+            List.of(),
+            List.of(new Alias(EMPTY, "s", new UnresolvedFunction(EMPTY, "SUM", List.of(new UnresolvedAttribute(EMPTY, "value")))))
+        );
+
+        CapturedExternalResolve captured = captureExternalResolve(plan, path);
+        assertTrue("SUM must defer eager stats", captured.specsRequiringStats().isEmpty());
+        assertEquals(
+            "SUM must keep unbounded listing warming",
+            Set.of(new ExternalSourceSpec(path, Map.of())),
+            captured.specsRequiringUnboundedListing()
+        );
     }
 
     public void testPreAnalyzeExternalSourcesForwardsExternalPagedReducers() {
@@ -1560,6 +1584,7 @@ public class EsqlSessionTests extends ESTestCase {
     private record CapturedExternalResolve(
         List<ExternalSourceSpec> specs,
         Set<ExternalSourceSpec> specsRequiringStats,
+        Set<ExternalSourceSpec> specsRequiringUnboundedListing,
         Set<ExternalSourceSpec> specsReadingNoRows,
         Map<ExternalSourceSpec, List<PartitionFilterHintExtractor.PartitionFilterHint>> filterHints,
         Map<ExternalSourceSpec, FolderRangePredicate> folderRanges,
@@ -1586,13 +1611,14 @@ public class EsqlSessionTests extends ESTestCase {
     ) {
         AtomicReference<List<ExternalSourceSpec>> capturedSpecs = new AtomicReference<>();
         AtomicReference<Set<ExternalSourceSpec>> capturedStats = new AtomicReference<>();
+        AtomicReference<Set<ExternalSourceSpec>> capturedUnboundedListing = new AtomicReference<>();
         AtomicReference<Set<ExternalSourceSpec>> capturedNoRows = new AtomicReference<>();
         AtomicReference<Map<ExternalSourceSpec, List<PartitionFilterHintExtractor.PartitionFilterHint>>> capturedHints =
             new AtomicReference<>();
         AtomicReference<Map<ExternalSourceSpec, FolderRangePredicate>> capturedFolderRanges = new AtomicReference<>();
         AtomicBoolean capturedPagedReducers = new AtomicBoolean();
         AtomicBoolean resolveCalled = new AtomicBoolean();
-        // The one resolve the resolver has, so a fake overriding it cannot be bypassed by a narrower overload.
+        // Override the canonical 9-arg resolve entry point so session resolution cannot bypass this fake.
         ExternalSourceResolver capturingResolver = new ExternalSourceResolver(EsExecutors.DIRECT_EXECUTOR_SERVICE, null) {
             @Override
             public void resolve(
@@ -1600,6 +1626,7 @@ public class EsqlSessionTests extends ESTestCase {
                 Map<ExternalSourceSpec, List<PartitionFilterHintExtractor.PartitionFilterHint>> filterHints,
                 Map<String, DatasetMapping> declaredMappings,
                 Set<ExternalSourceSpec> specsRequiringStats,
+                Set<ExternalSourceSpec> specsRequiringUnboundedListing,
                 Set<ExternalSourceSpec> specsReadingNoRows,
                 Map<ExternalSourceSpec, FolderRangePredicate> folderRanges,
                 boolean externalPagedReducers,
@@ -1608,6 +1635,7 @@ public class EsqlSessionTests extends ESTestCase {
                 resolveCalled.set(true);
                 capturedSpecs.set(specs);
                 capturedStats.set(specsRequiringStats);
+                capturedUnboundedListing.set(specsRequiringUnboundedListing);
                 capturedNoRows.set(specsReadingNoRows);
                 capturedHints.set(filterHints);
                 capturedFolderRanges.set(folderRanges);
@@ -1621,6 +1649,7 @@ public class EsqlSessionTests extends ESTestCase {
             List.of(),
             List.of(),
             Set.of(),
+            false,
             false,
             false,
             false,
@@ -1656,11 +1685,31 @@ public class EsqlSessionTests extends ESTestCase {
         return new CapturedExternalResolve(
             capturedSpecs.get(),
             capturedStats.get(),
+            capturedUnboundedListing.get(),
             capturedNoRows.get(),
             capturedHints.get(),
             capturedFolderRanges.get(),
             capturedPagedReducers.get()
         );
+    }
+
+    /**
+     * A later analysis replaces the names of the patterns it resolved again, and keeps those of the others.
+     */
+    public void testALaterAnalysisKeepsTheGrantedNamesOfOtherPatterns() {
+        GrantedNames before = new GrantedNames(Map.of("", List.of()), false);
+        GrantedNames after = new GrantedNames(Map.of("", List.of()), true);
+        Map<String, GrantedNames> first = EsqlSession.withGrantedNames(
+            Map.of(),
+            List.of(resolvedIndex("again").withGrantedNames(before), resolvedIndex("once").withGrantedNames(before)),
+            List.of()
+        );
+        Map<String, GrantedNames> second = EsqlSession.withGrantedNames(
+            first,
+            List.of(resolvedIndex("again").withGrantedNames(after), IndexResolution.invalid("the filter left no index")),
+            List.of()
+        );
+        assertThat(second, equalTo(Map.of("again", after, "once", before)));
     }
 
     private static IndexResolution resolvedIndex(String indexName) {

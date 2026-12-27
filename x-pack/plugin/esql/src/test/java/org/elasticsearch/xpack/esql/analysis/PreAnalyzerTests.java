@@ -12,6 +12,7 @@ import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.expression.function.FunctionDefinition;
 import org.elasticsearch.xpack.esql.expression.function.inference.InferenceFunction;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -206,12 +207,40 @@ public class PreAnalyzerTests extends ESTestCase {
     }
 
     /** One index pattern cannot be resolved as both a standard and a time-series index, whichever source comes first. */
+    /** The plans of these can run in several executions, which then read one snapshot. It opens on the names security grants. */
+    public void testNeedsGrantedNamesForAQueryThatMayReadASnapshot() {
+        assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        assertNeedsGrantedNames("FROM books | INLINE STATS c = COUNT(*) BY author", true);
+        assertNeedsGrantedNames("FROM books | WHERE author IN (FROM authors | KEEP author)", true);
+        assertNeedsGrantedNames("FROM books | WHERE author NOT IN (FROM authors | KEEP author)", true);
+        assertNeedsGrantedNames("FROM books | EVAL known = author IN (FROM authors | KEEP author)", true);
+        assertNeedsGrantedNames("FROM books | FORK (WHERE year > 1900) (WHERE year < 1800)", true);
+        assertNeedsGrantedNames("FROM (FROM books | INLINE STATS c = COUNT(*)), (FROM authors)", true);
+        assertNeedsGrantedNames("PROMQL index=k8s step=1h (sum(network.cost) / sum(network.bytes_in))", true);
+    }
+
+    /** Resolving the names costs a lookup for each index the query reads, so a query that runs once doesn't ask for them. */
+    public void testNeedsNoGrantedNamesForAQueryThatRunsOnce() {
+        assertNeedsGrantedNames("FROM books", false);
+        assertNeedsGrantedNames("FROM books | WHERE year > 1900 | SORT year | LIMIT 10 | KEEP title", false);
+        assertNeedsGrantedNames("FROM books | STATS c = COUNT(*) BY author", false);
+        assertNeedsGrantedNames("FROM books | LOOKUP JOIN authors ON author", false);
+        assertNeedsGrantedNames("FROM (FROM books), (FROM authors)", false);
+        assertNeedsGrantedNames("TS k8s | STATS m = MAX(MAX_OVER_TIME(network.cost)) BY cluster", false);
+    }
+
     public void testSameIndexPatternWithDifferentIndexModesFails() {
         expectThrows(
             IllegalStateException.class,
             containsString("index pattern 'p' found with different index mode"),
             () -> new PreAnalyzer().preAnalyze(TEST_PARSER.parseQuery(randomFrom("FROM (FROM p), (TS p)", "FROM (TS p), (FROM p)")))
         );
+    }
+
+    private static void assertNeedsGrantedNames(String query, boolean expected) {
+        // the session resolves the subqueries of IN before the pre-analysis
+        var plan = InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query));
+        assertThat(query, new PreAnalyzer().preAnalyze(plan).needsGrantedNames(), equalTo(expected));
     }
 
     private static void assertNeedsAnalyzerGroups(String query, boolean expected) {

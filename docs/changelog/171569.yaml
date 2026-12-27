@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171569
+summary: Narrow eager external stats requirement
+type: enhancement

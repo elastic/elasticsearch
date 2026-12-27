@@ -25,7 +25,6 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.optimizer.rules.PlanConsistencyChecker;
@@ -117,11 +116,8 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     public void testOutputHasNoNestedScope() {
         LogicalPlan plan = nestedAnalyzer().statement("FROM ne | NESTED_EXPAND items");
         assertThat(names(plan.output()), hasItems("id", "items.qty", "items.sku"));
-        assertThat(names(plan.output()), everyItem(not(startsWith(NestedScopeField.PREFIX))));
-        plan.forEachDown(
-            EsRelation.class,
-            relation -> assertThat(names(relation.output()), everyItem(not(startsWith(NestedScopeField.PREFIX))))
-        );
+        assertThat(names(plan.output()), everyItem(not(startsWith("$$"))));
+        plan.forEachDown(EsRelation.class, relation -> assertThat(names(relation.output()), everyItem(not(startsWith("$$")))));
     }
 
     public void testConflictingChildIsAmbiguousLikeAnOrdinaryColumn() {
@@ -297,16 +293,16 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         );
     }
 
-    /** A union's output holds the nested schema as reference attributes, which the expansion does not read. */
-    public void testExpansionAfterSubqueryIsRejected() {
-        nestedAnalyzer().error(
+    /** The rows of a merge have no nested documents of their own, so a collection cannot be expanded after one yet. */
+    public void testExpansionAfterAMergeIsRejected() {
+        for (String query : List.of(
             "FROM ne, (FROM ne | WHERE id == \"1\") | NESTED_EXPAND items | KEEP items.sku",
-            containsString("NESTED_EXPAND requires a mapped nested field, not [items]")
-        );
-        nestedAnalyzer().error(
             "FROM ne, (FROM ne_orders) | NESTED_EXPAND items | KEEP items.sku",
-            containsString("NESTED_EXPAND requires a mapped nested field, not [items]")
-        );
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items | KEEP id, items.sku",
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | RENAME items AS i | NESTED_EXPAND i | KEEP id, i.sku"
+        )) {
+            nestedAnalyzer().error(query, containsString("cannot be read after a FORK or a subquery yet"));
+        }
     }
 
     /**
@@ -588,10 +584,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     }
 
     public void testChildOfNestedField() {
-        nestedAnalyzer().error(
-            "FROM ne | NESTED_EXPAND items.sku",
-            equalTo("1:25: NESTED_EXPAND requires a mapped nested field, not [items.sku]")
-        );
+        nestedAnalyzer().error("FROM ne | NESTED_EXPAND items.sku", equalTo("1:25: Unknown column [items.sku], did you mean [items]?"));
     }
 
     public void testOneNestingLevel() {
@@ -647,19 +640,19 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     public void testColumnNamedLikeTheCollection() {
         nestedAnalyzer().error(
             "FROM ne | EVAL items = 1 | NESTED_EXPAND items",
-            equalTo("1:42: NESTED_EXPAND cannot use [items]: a column of that name replaces it here")
+            equalTo("1:42: NESTED_EXPAND requires a mapped nested field, not [items]")
         );
     }
 
     /** Each child's path comes from the first index, so another index nesting it elsewhere would read nulls there. */
-    public void testIndicesDisagreeOnTheNestedPath() {
-        nestedAnalyzer().error(
-            "FROM ne_conflict | NESTED_EXPAND items",
-            equalTo(
-                "1:34: NESTED_EXPAND cannot read [items.sub]: its nested path is [items.sub] in [ne_conflict_nested] "
-                    + "but [items] in [ne_conflict_object]"
-            )
-        );
+    /**
+     * An object is no type, so where one index nests {@code items.sub} and another maps it as an object, it is a nested object of
+     * {@code items}, and the fields of the object are fields of the nested objects of {@code items}, as at the top level.
+     */
+    public void testAnObjectWhereAnotherIndexNestsIsExpandedAsFieldsOfTheCollection() {
+        NestedExpand expand = expand(nestedAnalyzer().query("FROM ne_conflict | NESTED_EXPAND items"));
+        assertThat(expand.paths(), hasItem("sub.v"));
+        assertThat(expand.paths(), not(hasItem("sub")));
     }
 
     public void testRuntimeFieldNamedUnderTheCollectionIsNotExpanded() {
@@ -730,6 +723,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         }
     }
 
+    /** Which documents own a child is a property of the indices, so renaming or dropping a column does not change it. */
     public void testRuntimeFieldRenamedOrDroppedBeforeTheExpansionLeavesTheNameToTheChild() {
         for (String query : List.of(
             "FROM ne_rt_mix | RENAME items.calc AS saved | NESTED_EXPAND items | KEEP id, saved, items.calc",
@@ -838,6 +832,26 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                         field("items", "nested"),
                         field("items.v", "object"),
                         field("items.v.label", "keyword")
+                    )
+                )
+            )
+            .addIndex(
+                "ne_raw",
+                resolution(
+                    "ne_raw",
+                    index(
+                        "ne_raw_keyword",
+                        IndexMode.STANDARD,
+                        field("items", "nested"),
+                        field("items.sku", "keyword"),
+                        field("items.sku.raw", "keyword")
+                    ),
+                    index(
+                        "ne_raw_text",
+                        IndexMode.STANDARD,
+                        field("items", "nested"),
+                        field("items.sku", "keyword"),
+                        field("items.sku.raw", "text")
                     )
                 )
             )
@@ -1115,7 +1129,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
      * column a branch lacks with nulls, so a nested scope column left in the union's output is checked for separately.
      */
     static void assertConsistentOnceAligned(LogicalPlan plan) {
-        plan.forEachDown(node -> assertThat(names(node.output()), everyItem(not(startsWith(NestedScopeField.PREFIX)))));
+        plan.forEachDown(node -> assertThat(names(node.output()), everyItem(not(startsWith("$$")))));
         assertConsistent(plan.transformUp(MergePlan.class, MergeBranchAlignment::alignBranches));
     }
 

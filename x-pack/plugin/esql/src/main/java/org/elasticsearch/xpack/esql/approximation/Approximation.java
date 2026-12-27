@@ -33,6 +33,7 @@ import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.SampledAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.local.CopyingLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
@@ -136,6 +137,10 @@ public class Approximation implements ApproximationDriver {
 
     Approximation(LogicalPlan logicalPlan, ApproximationVerifier.QueryProperties queryProperties, ApproximationSettings settings) {
         this.queryProperties = queryProperties;
+
+        // The right side of an INLINE STATS join aggregates the left side, and runs as a subplan.
+        // That subplan is the plan to count the rows of.
+        logicalPlan = logicalPlan.transformUp(InlineJoin.class, join -> join.subPlan(join.right()));
 
         // The plan is executed multiple times. Use CopyingLocalSupplier to
         // make sure the page is not released between executions.

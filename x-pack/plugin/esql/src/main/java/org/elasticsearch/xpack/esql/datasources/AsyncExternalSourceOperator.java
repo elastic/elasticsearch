@@ -424,7 +424,8 @@ public class AsyncExternalSourceOperator extends SourceOperator {
             buffer.capturedSourceMetadataSnapshot(),
             buffer.isPartial(),
             buffer.requestCount(),
-            buffer.retryCount()
+            buffer.retryCount(),
+            buffer.diskCacheStats().toMap()
         );
     }
 
@@ -453,6 +454,7 @@ public class AsyncExternalSourceOperator extends SourceOperator {
             .required("stripes_committed", ProfileSchema.integer())
             .required("partial", ProfileSchema.bool())
             .required("format_reader", ProfileSchema.dynamicObject(Map.of()))
+            .optional("cache", ProfileSchema.dynamicObject(Map.of()))
             .optional("failure", ProfileSchema.string())
             .build();
 
@@ -469,6 +471,10 @@ public class AsyncExternalSourceOperator extends SourceOperator {
         private static final TransportVersion ESQL_EXTERNAL_SOURCE_REQUEST_COUNTS = TransportVersion.fromName("esql_external_planning_io");
 
         private static final TransportVersion ESQL_BYTES_DECODED = TransportVersion.fromName("esql_bytes_decoded");
+
+        private static final TransportVersion ESQL_EXTERNAL_DISK_CACHE_PROFILE = TransportVersion.fromName(
+            "esql_external_disk_cache_profile"
+        );
 
         private final int pagesWaiting;
         private final int pagesEmitted;
@@ -488,6 +494,7 @@ public class AsyncExternalSourceOperator extends SourceOperator {
         private final boolean partial;
         private final long requestCount;
         private final long retryCount;
+        private final Map<String, Object> cache;
 
         Status(
             int pagesWaiting,
@@ -546,6 +553,48 @@ public class AsyncExternalSourceOperator extends SourceOperator {
             long requestCount,
             long retryCount
         ) {
+            this(
+                pagesWaiting,
+                pagesEmitted,
+                rowsEmitted,
+                bytesDecoded,
+                bytesBuffered,
+                failure,
+                processNanos,
+                splitsProcessed,
+                splitsTotal,
+                currentSplit,
+                bytesRead,
+                readCounters,
+                formatReader,
+                capturedSourceMetadata,
+                partial,
+                requestCount,
+                retryCount,
+                Map.of()
+            );
+        }
+
+        Status(
+            int pagesWaiting,
+            int pagesEmitted,
+            long rowsEmitted,
+            long bytesDecoded,
+            long bytesBuffered,
+            Throwable failure,
+            long processNanos,
+            int splitsProcessed,
+            int splitsTotal,
+            int currentSplit,
+            long bytesRead,
+            ExternalReadCounters readCounters,
+            FormatReaderStatus formatReader,
+            Map<String, List<Map<String, Object>>> capturedSourceMetadata,
+            boolean partial,
+            long requestCount,
+            long retryCount,
+            Map<String, Object> cache
+        ) {
             this.pagesWaiting = pagesWaiting;
             this.pagesEmitted = pagesEmitted;
             this.rowsEmitted = rowsEmitted;
@@ -563,6 +612,7 @@ public class AsyncExternalSourceOperator extends SourceOperator {
             this.partial = partial;
             this.requestCount = requestCount;
             this.retryCount = retryCount;
+            this.cache = cache == null || cache.isEmpty() ? Map.of() : cache;
         }
 
         Status(StreamInput in) throws IOException {
@@ -621,6 +671,12 @@ public class AsyncExternalSourceOperator extends SourceOperator {
                 requestCount = 0L;
                 retryCount = 0L;
             }
+            if (in.getTransportVersion().supports(ESQL_EXTERNAL_DISK_CACHE_PROFILE)) {
+                Map<String, Object> readCache = in.readGenericMap();
+                cache = readCache == null || readCache.isEmpty() ? Map.of() : readCache;
+            } else {
+                cache = Map.of();
+            }
         }
 
         @Override
@@ -664,6 +720,9 @@ public class AsyncExternalSourceOperator extends SourceOperator {
             if (out.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_REQUEST_COUNTS)) {
                 out.writeVLong(requestCount);
                 out.writeVLong(retryCount);
+            }
+            if (out.getTransportVersion().supports(ESQL_EXTERNAL_DISK_CACHE_PROFILE)) {
+                out.writeGenericMap(cache);
             }
         }
 
@@ -769,6 +828,10 @@ public class AsyncExternalSourceOperator extends SourceOperator {
             return retryCount;
         }
 
+        public Map<String, Object> cache() {
+            return cache;
+        }
+
         public ExternalReadCounters readCounters() {
             return readCounters;
         }
@@ -826,6 +889,9 @@ public class AsyncExternalSourceOperator extends SourceOperator {
                 status.formatReader.toXContent(builder, params);
             }
             builder.endObject();
+            if (status.cache.isEmpty() == false) {
+                builder.field("cache", status.cache);
+            }
             if (status.failure != null) {
                 builder.field("failure", status.failure.getMessage());
             }
@@ -860,7 +926,8 @@ public class AsyncExternalSourceOperator extends SourceOperator {
                 && partial == status.partial
                 && Objects.equals(formatReader, status.formatReader)
                 && Objects.equals(thisFailureMsg, otherFailureMsg)
-                && Objects.equals(capturedSourceMetadata, status.capturedSourceMetadata);
+                && Objects.equals(capturedSourceMetadata, status.capturedSourceMetadata)
+                && Objects.equals(cache, status.cache);
         }
 
         @Override
@@ -883,7 +950,8 @@ public class AsyncExternalSourceOperator extends SourceOperator {
                 readCounters.readCpuNanos(),
                 formatReader,
                 capturedSourceMetadata,
-                partial
+                partial,
+                cache
             );
         }
 

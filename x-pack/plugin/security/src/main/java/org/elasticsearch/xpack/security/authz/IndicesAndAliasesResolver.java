@@ -15,7 +15,6 @@ import org.elasticsearch.action.ResolvedIndexExpressions;
 import org.elasticsearch.action.admin.indices.alias.IndicesAliasesRequest;
 import org.elasticsearch.action.admin.indices.alias.get.GetAliasesRequest;
 import org.elasticsearch.action.admin.indices.mapping.put.PutMappingRequest;
-import org.elasticsearch.action.search.RenewPointInTimeRequest;
 import org.elasticsearch.action.search.SearchContextId;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.support.IndexComponentSelector;
@@ -263,13 +262,6 @@ class IndicesAndAliasesResolver {
     ResolvedIndices resolvePITIndices(SearchRequest request) {
         assert request.pointInTimeBuilder() != null;
         return resolvePITIndices(SearchContextId.decodeIndices(request.pointInTimeBuilder().getEncodedId()), request.allowsRemoteIndices());
-    }
-
-    /**
-     * Returns the resolved indices of a renewal of a point in time, as for a search on it.
-     */
-    ResolvedIndices resolvePITIndices(RenewPointInTimeRequest request) {
-        return resolvePITIndices(request.indices(), true);
     }
 
     private ResolvedIndices resolvePITIndices(String[] indices, boolean allowsRemoteIndices) {

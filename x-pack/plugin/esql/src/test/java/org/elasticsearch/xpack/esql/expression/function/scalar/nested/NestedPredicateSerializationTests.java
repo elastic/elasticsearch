@@ -123,6 +123,16 @@ public class NestedPredicateSerializationTests extends AbstractExpressionSeriali
         assertThat(field.positionIncrementGap(), is(50));
     }
 
+    /**
+     * A multi-field of a child whose type differs across indices is no column the predicate reads, so it is sent like the same
+     * multi-field of an ordinary column.
+     */
+    public void testRoundTripsAPredicateOverAChildWithAConflictingMultiField() throws IOException {
+        SerializationTestUtils.assertSerialization(
+            analyzedPredicate("FROM ne_raw | EVAL hit = NESTED_ANY(items.sku == \"x\") | KEEP hit | LIMIT 10")
+        );
+    }
+
     public void testRoundTripsAPredicateOverTheCollection() throws IOException {
         SerializationTestUtils.assertSerialization(analyzedPredicate("FROM ne | EVAL hit = NESTED_ANY(items, true) | LIMIT 10"));
     }

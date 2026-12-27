@@ -55,6 +55,8 @@ public final class PhysicalVerifier extends PostOptimizationPhasePlanVerifier<Ph
                             fieldExtractExec.child()
                         )
                     );
+                } else if (EsQueryExec.isDocAttribute(sourceAttribute) == false) {
+                    failures.add(fail(fieldExtractExec, "[{}] must read a [_doc] attribute", fieldExtractExec.nodeString()));
                 }
             }
 

@@ -17,8 +17,7 @@ import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
-import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
-import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
+import org.elasticsearch.xpack.esql.core.type.InvalidMappedRoleField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
@@ -285,8 +284,7 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
     }
 
     /**
-     * Gives the attribute of each field of a mapping that is a column, as {@link EsField#forEachMappedField} walks it. A field
-     * of the private nested schema is synthetic, which keeps it out of name resolution and out of the query output.
+     * Gives the attribute of each field of a mapping that is a column, as {@link EsField#forEachMappedField} walks it.
      */
     public static void forEachMappedField(
         Source source,
@@ -298,23 +296,23 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
             parentName,
             mapping,
             field -> true,
-            (parent, name, field) -> columns.accept(ofMappedField(source, parent, name, field, field instanceof NestedScopeField))
+            (parent, name, field) -> columns.accept(ofMappedField(source, parent, name, field, false))
         );
     }
 
     /**
-     * The attribute of a field as an index maps it. A field of an unsupported type, and a time series field whose role differs
-     * across indices, are unsupported attributes that say why, so that a query that uses one fails with that message.
+     * The attribute of a field as an index maps it. A field of an unsupported type, and a field whose role differs across indices,
+     * are unsupported attributes that say why, so that a query that uses one fails with that message.
      */
     public static FieldAttribute ofMappedField(Source source, @Nullable String parentName, String name, EsField field, boolean synthetic) {
         if (field instanceof UnsupportedEsField uef) {
             return UnsupportedAttribute.ofUnsupportedType(source, name, uef);
         }
-        if (field instanceof InvalidMappedTsField imtf) {
-            // Convert the TS role conflict directly to an UnsupportedAttribute with a meaningful message.
+        if (field instanceof InvalidMappedRoleField role) {
+            // Convert the role conflict directly to an UnsupportedAttribute with a meaningful message.
             // The original types don't matter. We pass a custom error message, anyway, which will fail the query in the verifier.
-            var carrier = new UnsupportedEsField(imtf.getName(), List.of(), null, imtf.getProperties());
-            return new UnsupportedAttribute(source, name, carrier, imtf.errorMessage());
+            var carrier = new UnsupportedEsField(role.getName(), List.of(), null, role.getProperties());
+            return new UnsupportedAttribute(source, name, carrier, role.errorMessage());
         }
         return new FieldAttribute(source, parentName, null, name, field, synthetic);
     }

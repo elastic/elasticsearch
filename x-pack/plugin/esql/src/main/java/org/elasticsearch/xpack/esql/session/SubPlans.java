@@ -208,6 +208,13 @@ public final class SubPlans {
     }
 
     /**
+     * The query as it is now: the main plan with every sub-plan that has not run back on the right side of its join.
+     */
+    public LogicalPlan query() {
+        return join(mainPlan).transformUp(PendingSubPlan.class, PendingSubPlan::child);
+    }
+
+    /**
      * For each sub-plan, by holder id, the ids of the sub-plans whose results it needs before it can run, as they were when the
      * plan was split.
      */

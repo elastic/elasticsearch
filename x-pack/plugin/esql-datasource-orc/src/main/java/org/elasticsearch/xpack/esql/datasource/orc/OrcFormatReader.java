@@ -50,6 +50,7 @@ import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.QlIllegalArgumentException;
@@ -102,6 +103,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
@@ -127,6 +129,39 @@ import java.util.function.IntConsumer;
 public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatReader, DynamicThresholdAware {
 
     private static final Logger LOGGER = LogManager.getLogger(OrcFormatReader.class);
+
+    static final String ZSTD_IMPL_PROPERTY = "orc.compression.zstd.impl";
+    static final String ZSTD_IMPL_JAVA = "java";
+    private static final AtomicBoolean ZSTD_OVERRIDE_WARNED = new AtomicBoolean(false);
+
+    static {
+        ensureZstdCodecConfigured();
+    }
+
+    /**
+     * Forces ORC's pure-Java ZSTD implementation (aircompressor, bundled via
+     * esql-datasource-compression-libs) before orc-core's {@code WriterImpl.<clinit>} runs.
+     * Without this, {@code WriterImpl.<clinit>} unconditionally calls
+     * {@code com.github.luben.zstd.util.Native.load()} on the first {@code OrcCodecPool.getCodec()}
+     * call for ANY compression codec (or writer creation even with {@code NONE}), throwing
+     * {@link NoClassDefFoundError} (fatal {@link Error}) because {@code zstd-jni} is not shipped
+     * in production.
+     */
+    @SuppressForbidden(reason = "orc-core WriterImpl.<clinit> only checks orc.compression.zstd.impl before loading zstd-jni")
+    static void ensureZstdCodecConfigured() {
+        String previous = System.getProperty(ZSTD_IMPL_PROPERTY);
+        if (ZSTD_IMPL_JAVA.equalsIgnoreCase(previous) == false) {
+            System.setProperty(ZSTD_IMPL_PROPERTY, ZSTD_IMPL_JAVA);
+            if (previous != null && ZSTD_OVERRIDE_WARNED.compareAndSet(false, true)) {
+                LOGGER.warn(
+                    "Overriding [{}] from [{}] to [{}] because zstd-jni is not bundled",
+                    ZSTD_IMPL_PROPERTY,
+                    previous,
+                    ZSTD_IMPL_JAVA
+                );
+            }
+        }
+    }
 
     private static final long MILLIS_PER_DAY = Duration.ofDays(1).toMillis();
 

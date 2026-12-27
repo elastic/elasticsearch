@@ -272,6 +272,15 @@ public final class SplitTimeSeriesByTsid implements LogicalPlanPostOptimizerRule
             .toList();
     }
 
+    /**
+     * Whether this rule made {@code fork}, rather than the query. Each of its branches reads one range of {@code _tsid}.
+     */
+    public static boolean isSplit(Fork fork) {
+        return fork.children()
+            .stream()
+            .allMatch(branch -> branch.anyMatch(p -> p instanceof Filter filter && filter.condition() instanceof TsidPrefixInRange));
+    }
+
     static LogicalPlan forkPlan(LogicalPlan plan, TimeSeriesAggregate aggregate, List<TsidPrefixRange> ranges) {
         List<LogicalPlan> branches = new ArrayList<>(ranges.size());
         for (TsidPrefixRange range : ranges) {

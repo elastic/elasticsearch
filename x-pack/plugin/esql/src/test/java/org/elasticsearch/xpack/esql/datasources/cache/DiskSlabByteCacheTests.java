@@ -1250,6 +1250,97 @@ public class DiskSlabByteCacheTests extends ESTestCase {
         }
     }
 
+    /**
+     * Regression for PR #171506 comment 5032199216: a duplicate streaming write carrying a ticket
+     * that is already live and unexpired in an earlier unpinned slab must skip before
+     * {@code ensureActiveSlab} rotates and evicts that slab, while releasing all producer budgets
+     * and invoking {@link DiskSlabByteCache.PublishAction#onAborted()}. A strictly newer ticket must still rotate
+     * and replace the entry.
+     */
+    public void testDuplicateStreamingTicketSkipsBeforeSlabRotation() throws Exception {
+        Path dir = createTempDir("disk-slab-dup-ticket-rotate");
+        AtomicLong clock = new AtomicLong(1_000L);
+        Layout layout = new Layout(64 * 1024, 2, 0, 0, 64, 1);
+        try (
+            DiskSlabByteCache cache = new DiskSlabByteCache(
+                dir,
+                layout,
+                512L * 1024L,
+                4L * 1024L * 1024L,
+                64,
+                DataAdmission.ALWAYS,
+                16,
+                32L * 1024L * 1024L,
+                TimeUnit.SECONDS.toNanos(1),
+                clock::get,
+                Files::deleteIfExists,
+                DiskSlabByteCacheTests::openDefault
+            )
+        ) {
+            byte[] p1 = randomByteArrayOfLength(64);
+            byte[] p2 = randomByteArrayOfLength(64);
+            byte[] p3 = randomByteArrayOfLength(64);
+
+            // Slab 1 holds k1 (unpinned, ticket 5); slab 2 holds filler (ticket 6).
+            assertTrue(cache.offerStreamingAsync("k1", p1.length, 256L, true, 10_000L, 5L, null, sink -> sink.write(p1, 0, p1.length)));
+            cache.awaitPendingWritesForTests(5_000);
+            assertTrue(cache.offerStreamingAsync("filler", p2.length, 256L, true, 10_000L, 6L, null, sink -> sink.write(p2, 0, p2.length)));
+            cache.awaitPendingWritesForTests(5_000);
+            assertEquals(2L, cache.writes());
+            assertEquals(0L, cache.evictions());
+            assertEquals(0L, cache.drops());
+
+            // Duplicate ticket 5 on full 2-slab ring would evict slab 1 if ensureActiveSlab ran first.
+            AtomicInteger dupProducerCalls = new AtomicInteger();
+            AtomicInteger dupPublishCalls = new AtomicInteger();
+            AtomicInteger dupAbortCalls = new AtomicInteger();
+            CountDownLatch dupAborted = new CountDownLatch(1);
+            DiskSlabByteCache.PublishAction dupAction = new DiskSlabByteCache.PublishAction() {
+                @Override
+                public void publish(Runnable commit) {
+                    dupPublishCalls.incrementAndGet();
+                    commit.run();
+                }
+
+                @Override
+                public void onAborted() {
+                    dupAbortCalls.incrementAndGet();
+                    dupAborted.countDown();
+                }
+            };
+            assertTrue(cache.offerStreamingAsync("k1", p3.length, 256L, true, 20_000L, 5L, dupAction, sink -> {
+                dupProducerCalls.incrementAndGet();
+                sink.write(p3, 0, p3.length);
+            }));
+            cache.awaitPendingWritesForTests(5_000);
+            assertEquals("duplicate ticket must skip before streaming producer runs", 0, dupProducerCalls.get());
+            assertEquals("duplicate ticket must skip before publishAction.publish", 0, dupPublishCalls.get());
+            assertTrue("duplicate ticket skip must complete publishAction.onAborted", dupAborted.await(5, TimeUnit.SECONDS));
+            assertEquals("duplicate ticket skip must invoke publishAction.onAborted", 1, dupAbortCalls.get());
+            assertEquals("duplicate ticket must not rotate/evict original slab", 0L, cache.evictions());
+            assertEquals(2L, cache.writes());
+            assertEquals(0L, cache.drops());
+            assertEquals(0L, cache.pendingWriteBytes());
+            assertEquals(0, cache.pendingStreamingProducers());
+            assertArrayEquals(p1, cache.getMetadata("k1"));
+
+            // Strictly newer ticket 7 must still rotate, evict slab 1, and publish replacement.
+            AtomicInteger newerProducerCalls = new AtomicInteger();
+            assertTrue(cache.offerStreamingAsync("k1", p3.length, 256L, true, 20_000L, 7L, null, sink -> {
+                newerProducerCalls.incrementAndGet();
+                sink.write(p3, 0, p3.length);
+            }));
+            cache.awaitPendingWritesForTests(5_000);
+            assertEquals(1, newerProducerCalls.get());
+            assertEquals(1L, cache.evictions());
+            assertEquals(3L, cache.writes());
+            assertEquals(0L, cache.drops());
+            assertEquals(0L, cache.pendingWriteBytes());
+            assertEquals(0, cache.pendingStreamingProducers());
+            assertArrayEquals(p3, cache.getMetadata("k1"));
+        }
+    }
+
     public void testDataAdmissionSettingParsing() {
         assertEquals(DataAdmission.SECOND_TOUCH, DataAdmission.parse("second_touch"));
         assertEquals(DataAdmission.ALWAYS, DataAdmission.parse("always"));

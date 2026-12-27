@@ -9,34 +9,34 @@ package org.elasticsearch.xpack.esql.type;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.xpack.esql.core.type.EsField;
-import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
+import org.elasticsearch.xpack.esql.core.type.InvalidMappedRoleField;
 
 import java.util.HashMap;
 import java.util.Map;
 import java.util.TreeMap;
 
-public class InvalidMappedTsFieldTests extends AbstractEsFieldTypeTests<InvalidMappedTsField> {
+public class InvalidMappedRoleFieldTests extends AbstractEsFieldTypeTests<InvalidMappedRoleField> {
 
-    static InvalidMappedTsField randomInvalidMappedTsField(int maxPropertiesDepth) {
+    static InvalidMappedRoleField randomInvalidMappedRoleField(int maxPropertiesDepth) {
         String name = randomAlphaOfLength(4);
         String errorMessage = randomAlphaOfLength(20);
         Map<String, EsField> properties = randomProperties(maxPropertiesDepth);
-        return new InvalidMappedTsField(name, errorMessage, new TreeMap<>(properties));
+        return new InvalidMappedRoleField(name, errorMessage, new TreeMap<>(properties));
     }
 
     @Override
-    protected InvalidMappedTsField createTestInstance() {
-        return randomInvalidMappedTsField(4);
+    protected InvalidMappedRoleField createTestInstance() {
+        return randomInvalidMappedRoleField(4);
     }
 
     @Override
-    protected InvalidMappedTsField copyInstance(InvalidMappedTsField instance, TransportVersion version) {
+    protected InvalidMappedRoleField copyInstance(InvalidMappedRoleField instance, TransportVersion version) {
         // writeContent throws UnsupportedOperationException; copy directly without going through the wire.
-        return new InvalidMappedTsField(instance.getName(), instance.errorMessage(), new TreeMap<>(instance.getProperties()));
+        return new InvalidMappedRoleField(instance.getName(), instance.errorMessage(), new TreeMap<>(instance.getProperties()));
     }
 
     @Override
-    protected InvalidMappedTsField mutateInstance(InvalidMappedTsField instance) {
+    protected InvalidMappedRoleField mutateInstance(InvalidMappedRoleField instance) {
         String name = instance.getName();
         String errorMessage = instance.errorMessage();
         Map<String, EsField> properties = instance.getProperties();
@@ -46,6 +46,6 @@ public class InvalidMappedTsFieldTests extends AbstractEsFieldTypeTests<InvalidM
             case 2 -> properties = randomValueOtherThan(properties, () -> randomProperties(4));
             default -> throw new IllegalArgumentException();
         }
-        return new InvalidMappedTsField(name, errorMessage, new HashMap<>(properties));
+        return new InvalidMappedRoleField(name, errorMessage, new HashMap<>(properties));
     }
 }

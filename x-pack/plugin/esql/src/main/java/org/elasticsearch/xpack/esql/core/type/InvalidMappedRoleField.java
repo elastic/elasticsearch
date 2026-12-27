@@ -14,8 +14,9 @@ import java.util.Objects;
 import java.util.TreeMap;
 
 /**
- * Represents a field that has the same ES data type across all indices but conflicting time-series
- * roles (e.g., {@code DIMENSION} in one index and {@code METRIC} in another).
+ * Represents a field whose role differs across indices in a way no cast resolves: a time-series role
+ * ({@code DIMENSION} in one index and {@code METRIC} in another), or the documents that own a field of a
+ * nested collection (its nested objects in one index and the parent documents in another).
  * <p>
  * Exists only during analysis and verification - it is not sent to data nodes.
  * The analyzer converts this to an {@link UnsupportedEsField}-backed
@@ -30,27 +31,27 @@ import java.util.TreeMap;
  * encounters an {@link UnsupportedEsField} parent. By using a distinct type here, subfields with
  * non-conflicting, supported types remain accessible.
  */
-public class InvalidMappedTsField extends EsField {
+public class InvalidMappedRoleField extends EsField {
 
     private final String errorMessage;
 
-    public InvalidMappedTsField(String name, String errorMessage) {
+    public InvalidMappedRoleField(String name, String errorMessage) {
         super(name, DataType.UNSUPPORTED, new TreeMap<>(), false, TimeSeriesFieldType.UNKNOWN);
         this.errorMessage = errorMessage;
     }
 
-    public InvalidMappedTsField(String name, String errorMessage, Map<String, EsField> properties) {
+    public InvalidMappedRoleField(String name, String errorMessage, Map<String, EsField> properties) {
         super(name, DataType.UNSUPPORTED, properties, false, TimeSeriesFieldType.UNKNOWN);
         this.errorMessage = errorMessage;
     }
 
     @Override
     public void writeContent(StreamOutput out) {
-        throw new UnsupportedOperationException("InvalidMappedTsField [" + getName() + "] must never leave the coordinator");
+        throw new UnsupportedOperationException("InvalidMappedRoleField [" + getName() + "] must never leave the coordinator");
     }
 
     /**
-     * Returns the human-readable error message describing the time-series role conflict.
+     * Returns the human-readable error message describing the role conflict.
      */
     public String errorMessage() {
         return errorMessage;
@@ -64,7 +65,7 @@ public class InvalidMappedTsField extends EsField {
     @Override
     public boolean equals(Object obj) {
         if (super.equals(obj)) {
-            InvalidMappedTsField other = (InvalidMappedTsField) obj;
+            InvalidMappedRoleField other = (InvalidMappedRoleField) obj;
             return Objects.equals(errorMessage, other.errorMessage);
         }
         return false;

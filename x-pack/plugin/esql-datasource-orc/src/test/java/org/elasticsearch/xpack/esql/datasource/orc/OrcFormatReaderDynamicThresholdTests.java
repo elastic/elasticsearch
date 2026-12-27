@@ -58,6 +58,11 @@ import static org.hamcrest.Matchers.lessThan;
 
 public class OrcFormatReaderDynamicThresholdTests extends ESTestCase {
 
+    static {
+        // Ensure orc.compression.zstd.impl=java is set before OrcFile.createWriter initializes WriterImpl.
+        OrcFormatReader.ensureZstdCodecConfigured();
+    }
+
     private static final StorageIdentity NOOP_IDENTITY = new StorageIdentity() {};
 
     private BlockFactory blockFactory;

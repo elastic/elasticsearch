@@ -28,6 +28,7 @@ import org.elasticsearch.xpack.esql.datasource.ndjson.NdJsonDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.orc.OrcDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourcePlugin;
+import org.elasticsearch.xpack.esql.datasources.spi.DiskCacheStats;
 import org.elasticsearch.xpack.esql.eql.EqlSourceOperatorStatus;
 import org.elasticsearch.xpack.esql.plugin.EsqlProfileSchemaRegistry;
 import org.junit.Test;
@@ -139,9 +140,13 @@ public class EsqlProfileSchemaDocumentTests {
             new DriverSleeps(Map.of("exchange empty", 1L), List.of(sleep), List.of(sleep))
         );
         PlanProfile plan = new PlanProfile("data", "cluster", "node", "Limit[10]", "Limit[10]", new PlanTimeProfile(1, 2, 3));
+        EsqlQueryProfile queryProfile = new EsqlQueryProfile();
+        queryProfile.addDiskCacheStats(
+            new DiskCacheStats(1, 512, 1, 512, 1, 2048, 0, 0, 0, 0, 0, 1, 512, 0, 2, 1024, 1, 256, 0, 1, 256, 0)
+        );
         var value = new EsqlQueryResponse.ProfileValue(
             new EsqlQueryResponse.Profile(List.of(driver), List.of(plan), null),
-            new EsqlQueryProfile(),
+            queryProfile,
             new QueryCost(1, 2, 3, 4)
         );
 

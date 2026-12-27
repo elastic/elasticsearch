@@ -177,7 +177,18 @@ public final class NestedPredicate extends AbstractNestedPredicate {
 
     @Override
     public NestedPredicate replaceChildren(List<Expression> newChildren) {
-        return new NestedPredicate(source(), path(), newChildren.getFirst(), inputs(), relativePaths(), queryBuilder, configuration());
+        Expression body = newChildren.getFirst();
+        return new NestedPredicate(source(), path(), body, inputsOf(body), relativePaths(), queryBuilder, configuration());
+    }
+
+    /**
+     * The inputs as {@code body} reads them. A rule that rewrites the attributes of the plan, such as the one that makes a conflicting
+     * sub-field transportable, reaches the body only, and the inputs are sent with it.
+     */
+    private List<Attribute> inputsOf(Expression body) {
+        Map<NameId, Attribute> read = new HashMap<>();
+        body.forEachDown(Attribute.class, attribute -> read.putIfAbsent(attribute.id(), attribute));
+        return inputs().stream().map(input -> read.getOrDefault(input.id(), input)).toList();
     }
 
     @Override

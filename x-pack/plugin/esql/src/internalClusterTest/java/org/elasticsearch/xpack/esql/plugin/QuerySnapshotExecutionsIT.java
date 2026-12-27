@@ -542,11 +542,21 @@ public class QuerySnapshotExecutionsIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * A {@code FORK} that fetches runs each branch as an execution of its own, and loads the columns of its rows after the
-     * merge. The branches and the fetch read one version, also when a write that updates, deletes and adds rows becomes
-     * visible between two branches.
+     * A {@code FORK} runs each branch as an execution of its own. The branches read one version, also when a write that updates,
+     * deletes and adds rows becomes visible between two of them.
+     */
+    public void testForkReadsOneVersion() {
+        assertForkReadsOneVersion(false);
+    }
+
+    /**
+     * A {@code FORK} that fetches loads the columns of its rows after the merge, from the version the branches read.
      */
     public void testForkThatFetchesReadsOneVersion() {
+        assertForkReadsOneVersion(true);
+    }
+
+    private void assertForkReadsOneVersion(boolean fetchPhase) {
         assumeTrue("the fetch_phase pragma needs a snapshot build", canUseQueryPragmas());
         createForkIndex();
         AtomicInteger executions = beforeSecondExecution(() -> {
@@ -556,7 +566,7 @@ public class QuerySnapshotExecutionsIT extends AbstractEsqlIntegTestCase {
             indicesAdmin().prepareRefresh(FORKED).get();
         });
         try {
-            assertThat(forkRows("FROM " + FORKED + FORK_BRANCHES, true, 1), equalTo(FORK_ROWS));
+            assertThat(forkRows("FROM " + FORKED + FORK_BRANCHES, fetchPhase, 1), equalTo(FORK_ROWS));
         } finally {
             clearRules();
         }
@@ -565,21 +575,20 @@ public class QuerySnapshotExecutionsIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * Only a {@code FORK} that fetches takes a snapshot. A {@code FORK} that loads every column eagerly, and the fetch after
-     * a plain {@code TopN}, take none.
+     * A {@code FORK} takes one snapshot, whether or not it fetches. The fetch after a plain {@code TopN} takes none.
      */
-    public void testOnlyAForkThatFetchesTakesASnapshot() {
+    public void testAForkTakesASnapshot() {
         assumeTrue("the fetch_phase pragma needs a snapshot build", canUseQueryPragmas());
         createForkIndex();
         AtomicInteger opens = countPointInTimeOpens();
         try {
-            assertThat(forkRows("FROM " + FORKED + FORK_BRANCHES, false, 2), equalTo(FORK_ROWS));
-            assertThat(opens.get(), equalTo(0));
             List<List<Object>> topN = forkRows("FROM " + FORKED + " | SORT v DESC | LIMIT 2 | KEEP v, p", true, 2);
             assertThat(topN, equalTo(List.of(List.of(19L, "p-19"), List.of(18L, "p-18"))));
             assertThat(opens.get(), equalTo(0));
-            assertThat(forkRows("FROM " + FORKED + FORK_BRANCHES, true, 2), equalTo(FORK_ROWS));
+            assertThat(forkRows("FROM " + FORKED + FORK_BRANCHES, false, 2), equalTo(FORK_ROWS));
             assertThat("a reader of the snapshot for the only shard", opens.get(), equalTo(1));
+            assertThat(forkRows("FROM " + FORKED + FORK_BRANCHES, true, 2), equalTo(FORK_ROWS));
+            assertThat("another one for the second query", opens.get(), equalTo(2));
         } finally {
             clearRules();
         }
@@ -619,7 +628,7 @@ public class QuerySnapshotExecutionsIT extends AbstractEsqlIntegTestCase {
         } finally {
             clearRules();
         }
-        assertThat("a reader of the snapshot for the shard of each index", opens.get(), equalTo(2));
+        assertThat("each query opens a reader of its snapshot for the shard of each index", opens.get(), equalTo(4));
         assertNoSnapshotLeft();
     }
 

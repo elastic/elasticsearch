@@ -374,6 +374,11 @@ public class AggConstructionContentionBenchmark {
         }
 
         @Override
+        public String parentPath(String fullName) {
+            return null;
+        }
+
+        @Override
         public void close() {
             List<Releasable> releaseMe = new ArrayList<>(this.releaseMe);
             releaseMe.add(preallocated);

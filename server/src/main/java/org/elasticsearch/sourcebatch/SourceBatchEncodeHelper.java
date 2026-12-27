@@ -13,6 +13,7 @@ import org.elasticsearch.common.util.ByteUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentString;
+import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -99,15 +100,27 @@ public final class SourceBatchEncodeHelper {
     /**
      * The client's spelling of a floating-point token, {@code text}, when it is not the canonical
      * {@code Double.toString} rendering of {@code value}, which readers fall back to; {@code null} when it is, the
-     * common case, so that nothing is stored for it.
+     * common case, so that nothing is stored for it. {@code tokenParsesToValue} says that {@code value} is the double that
+     * {@code text} parses to, which a JSON number is and the text of a binary float32 is not.
      */
     @Nullable
-    public static XContentString.UTF8Bytes lexicalForm(String text, double value, StringBuilder doubleBuffer) {
+    public static XContentString.UTF8Bytes lexicalForm(String text, double value, boolean tokenParsesToValue, StringBuilder doubleBuffer) {
+        if (tokenParsesToValue && CanonicalDoubleToken.mayDecide(text)) {
+            byte[] token = text.getBytes(StandardCharsets.ISO_8859_1);
+            return CanonicalDoubleToken.isCanonical(token, 0, token.length, value, doubleBuffer)
+                ? null
+                : new XContentString.UTF8Bytes(token);
+        }
         doubleBuffer.setLength(0);
         if (text.contentEquals(doubleBuffer.append(value))) {
             return null;
         }
         return new XContentString.UTF8Bytes(text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** Whether the numbers of {@code parser} are JSON tokens, so that a double is the one its text parses to. */
+    public static boolean parsesDoubles(XContentParser parser, XContentParser.NumberType numType) {
+        return numType == XContentParser.NumberType.DOUBLE && parser.contentType().canonical() == XContentType.JSON;
     }
 
     /**
@@ -504,7 +517,7 @@ public final class SourceBatchEncodeHelper {
                     elemNumeric[count] = Double.doubleToRawLongBits(val);
                 }
                 // The spelling rides in the var slot
-                elemVar[count] = doubleBuffer == null ? null : lexicalForm(text, val, doubleBuffer);
+                elemVar[count] = doubleBuffer == null ? null : lexicalForm(text, val, parsesDoubles(parser, numType), doubleBuffer);
             }
             case BIG_INTEGER, BIG_DECIMAL -> {
                 if (rejectOversizedNumbers) {

@@ -85,12 +85,13 @@ class InternalTestRerunPluginFuncTest extends AbstractGradleFuncTest {
         testExecuted(result.output, "SubProject2TestClazz1 > someTest1")
     }
 
-    def "excludes individual successful tests from partially-failed tasks"() {
+    def "excludes successful suites and reruns the successful tests of suites the randomized runner does not run"() {
         given:
         simpleTestSetup()
         writeHistory(
             [":subproject1:test"],
-            [":subproject2:test": ["org.acme.SubProject2TestClazz1#someTest1", "org.acme.SubProject2TestClazz1#someTest2"]]
+            [":subproject2:test": ["org.acme.SubProject2TestClazz2#someTest1"]],
+            [":subproject2:test": ["org.acme.SubProject2TestClazz1"]]
         )
         when:
         def result = gradleRunner("test", "--warning-mode", "all").build()
@@ -98,32 +99,13 @@ class InternalTestRerunPluginFuncTest extends AbstractGradleFuncTest {
         // subproject1 fully successful — skip entirely
         result.task(":subproject1:test").outcome == TaskOutcome.SKIPPED
 
-        // subproject2 partially failed — exclude the 2 successful tests
         result.task(":subproject2:test").outcome == TaskOutcome.SUCCESS
-        result.output.contains("excluding 0 successful suites and 2 successful tests")
+        result.output.contains("excluding 1 successful suites and 1 successful tests")
         testNotExecuted(result.output, "SubProject2TestClazz1 > someTest1")
         testNotExecuted(result.output, "SubProject2TestClazz1 > someTest2")
+        // Only ESRandomizedRunner leaves out the tests that passed, so a plain JUnit 4 suite runs all of them again
         testExecuted(result.output, "SubProject2TestClazz2 > someTest1")
         testExecuted(result.output, "SubProject2TestClazz2 > someTest2")
-    }
-
-    def "excludes specific methods while running others in the same class"() {
-        given:
-        simpleTestSetup()
-        writeHistory(
-            [],
-            [":subproject2:test": ["org.acme.SubProject2TestClazz2#someTest1"]]
-        )
-        when:
-        def result = gradleRunner("test", "--warning-mode", "all").build()
-        then:
-        result.task(":subproject2:test").outcome == TaskOutcome.SUCCESS
-        result.output.contains("excluding 0 successful suites and 1 successful tests")
-        testNotExecuted(result.output, "SubProject2TestClazz2 > someTest1")
-        testExecuted(result.output, "SubProject2TestClazz2 > someTest2")
-        // Other classes in the same task still run
-        testExecuted(result.output, "SubProject2TestClazz1 > someTest1")
-        testExecuted(result.output, "SubProject2TestClazz1 > someTest2")
     }
 
     def "excludes a single parameter of a parameterized test while its siblings still run"() {
@@ -158,6 +140,50 @@ class InternalTestRerunPluginFuncTest extends AbstractGradleFuncTest {
         // Without parameters the name of the test is just the method name, which is what the pattern matches
         testNotExecuted(result.output, "RandomizedTestClazz > someTest1")
         testExecuted(result.output, "RandomizedTestClazz > someTest2")
+    }
+
+    def "reruns every test of a suite when all of them were successful"() {
+        given:
+        parameterizedTestSetup()
+        writeHistory(
+            [],
+            [":subproject1:test": ["org.acme.RandomizedTestClazz#someTest1", "org.acme.RandomizedTestClazz#someTest2"]]
+        )
+        when:
+        def result = gradleRunner("test", "--warning-mode", "all").build()
+        then:
+        result.task(":subproject1:test").outcome == TaskOutcome.SUCCESS
+        // The suite failed outside of its tests, in a @BeforeClass or @AfterClass say, so it runs again as a whole
+        testExecuted(result.output, "RandomizedTestClazz > someTest1")
+        testExecuted(result.output, "RandomizedTestClazz > someTest2")
+    }
+
+    def "excludes successful tests of several randomized runner suites"() {
+        given:
+        parameterizedTestSetup()
+        writeHistory(
+            [],
+            [":subproject1:test": [
+                "org.acme.RandomizedTestClazz#someTest2",
+                "org.acme.ParameterizedTestClazz#someTest1 {phase=1}",
+                "org.acme.ParameterizedTestClazz#someTest2 {phase=0}",
+                "org.acme.ParameterizedTestClazz#someTest2 {phase=1}",
+                "org.acme.ParameterizedTestClazz#someTest2 {phase=2}"
+            ]]
+        )
+        when:
+        def result = gradleRunner("test", "--warning-mode", "all").build()
+        then:
+        result.task(":subproject1:test").outcome == TaskOutcome.SUCCESS
+        result.output.contains("excluding 0 successful suites and 5 successful tests")
+        testExecuted(result.output, "RandomizedTestClazz > someTest1")
+        testNotExecuted(result.output, "RandomizedTestClazz > someTest2")
+        testExecuted(result.output, "ParameterizedTestClazz > someTest1 {phase=0}")
+        testNotExecuted(result.output, "ParameterizedTestClazz > someTest1 {phase=1}")
+        testExecuted(result.output, "ParameterizedTestClazz > someTest1 {phase=2}")
+        testNotExecuted(result.output, "ParameterizedTestClazz > someTest2")
+        // A suite without history is untouched
+        testExecuted(result.output, "SubProject1TestClazz1 > someTest1")
     }
 
     def "excludes an entire parameterized suite via suite level pruning"() {

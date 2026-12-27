@@ -3374,6 +3374,7 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
         Codec codec = codecService.codec("default");
         assertThat(codec, instanceOf(PerFieldMapperCodec.class));
         KnnVectorsFormat knnVectorsFormat = ((PerFieldMapperCodec) codec).getKnnVectorsFormatForField("field");
+        DenseVectorFieldType fieldType = (DenseVectorFieldType) mapperService.fieldType("field");
 
         assertThat(
             "element type ["
@@ -3388,17 +3389,32 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
             knnVectorsFormat,
             hasToString(
                 startsWith(
-                    expectedFormatName
-                        + "(name="
-                        + expectedFormatName
-                        + ", maxConn="
-                        + expectedMaxConn
-                        + ", beamWidth="
-                        + expectedBeamWidth
-                        + ","
+                    expectedHnswFormatPrefix(
+                        elementType,
+                        fieldType.getIndexOptions() == null ? null : fieldType.getIndexOptions().getType(),
+                        expectedFormatName,
+                        expectedMaxConn,
+                        expectedBeamWidth
+                    )
                 )
             )
         );
+    }
+
+    /**
+     * The expected start of the {@code toString()} of the HNSW format chosen for a field with the given element type and
+     * resolved index type, given the format name and HNSW parameters the default (CPU) formats would use. Subclasses that
+     * plug in different formats, such as the GPU plugin's, override this to translate the expectation.
+     * {@code indexType} is {@code null} when the field resolves no index options, as for bit and byte fields without them.
+     */
+    protected String expectedHnswFormatPrefix(
+        ElementType elementType,
+        DenseVectorFieldMapper.VectorIndexType indexType,
+        String formatName,
+        int maxConn,
+        int beamWidth
+    ) {
+        return formatName + "(name=" + formatName + ", maxConn=" + maxConn + ", beamWidth=" + beamWidth + ",";
     }
 
     public void testConfidenceIntervalDeprecationOnLatestIndexVersion() throws IOException {

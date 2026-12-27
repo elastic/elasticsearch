@@ -957,7 +957,7 @@ public class StatelessPlugin extends Plugin
 
         // Memory metrics service for heap usage tracking
         var memoryMetricsService = new StatelessMemoryMetricsService(threadPool::relativeTimeInNanos, clusterService);
-        clusterService.addListener(memoryMetricsService);
+        clusterService.addStateApplier(memoryMetricsService);
         this.statelessMemoryMetricsService.set(memoryMetricsService);
         components.add(memoryMetricsService);
 
@@ -1488,6 +1488,7 @@ public class StatelessPlugin extends Plugin
             StatelessMemoryMetricsService.ADAPTIVE_EXTRA_OVERHEAD_SETTING,
             StatelessMemoryMetricsService.ADAPTIVE_SHARD_MEMORY_ESTIMATION_MIN_THRESHOLD_ENABLED_SETTING,
             StatelessMemoryMetricsService.SELF_REPORTED_SHARD_MEMORY_OVERHEAD_ENABLED_SETTING,
+            StatelessMemoryMetricsService.INITIAL_HEAP_USAGE_SHARD_REPORTS_TIMEOUT_SETTING,
             ShardsMappingSizeCollector.PUBLISHING_FREQUENCY_SETTING,
             ShardsMappingSizeCollector.CUT_OFF_TIMEOUT_SETTING,
             ShardsMappingSizeCollector.RETRY_INITIAL_DELAY_SETTING,

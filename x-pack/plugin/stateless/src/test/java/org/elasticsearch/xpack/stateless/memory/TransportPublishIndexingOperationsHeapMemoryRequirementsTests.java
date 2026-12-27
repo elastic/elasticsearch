@@ -39,6 +39,7 @@ public class TransportPublishIndexingOperationsHeapMemoryRequirementsTests exten
                 StatelessMemoryMetricsService.ADAPTIVE_EXTRA_OVERHEAD_SETTING,
                 StatelessMemoryMetricsService.SELF_REPORTED_SHARD_MEMORY_OVERHEAD_ENABLED_SETTING,
                 StatelessMemoryMetricsService.ADAPTIVE_SHARD_MEMORY_ESTIMATION_MIN_THRESHOLD_ENABLED_SETTING,
+                StatelessMemoryMetricsService.INITIAL_HEAP_USAGE_SHARD_REPORTS_TIMEOUT_SETTING,
                 SETTING_CLUSTER_MAX_SHARDS_PER_NODE
             )
         );

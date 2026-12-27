@@ -36,11 +36,17 @@ public class StatelessHeapUsageReader implements EstimatedHeapUsageCollector {
         this.plugin = plugin;
     }
 
+    /// On a newly elected master, waits a bounded time for index nodes to report the primaries that were started at election before
+    /// computing the estimates. `ClusterInfo` is only published once every fetch completes, so this keeps the placeholder estimates of
+    /// unreported shards out of the first `ClusterInfo` after a failover. If the wait times out or this node stops being master, the
+    /// estimates are computed from whatever has been reported by then.
     @Override
     public void collectEstimatedHeapUsage(ActionListener<EstimatedHeapUsageStats> listener) {
         StatelessMemoryMetricsService memoryMetricsService = plugin.getStatelessMemoryMetricsService();
         ClusterService clusterService = plugin.getClusterService();
-        ClusterState clusterState = clusterService.state();
-        ActionListener.completeWith(listener, () -> memoryMetricsService.getEstimatedHeapUsageStats(clusterState));
+        memoryMetricsService.addInitialHeapUsageShardReportsListener(ActionListener.running(() -> {
+            ClusterState clusterState = clusterService.state();
+            ActionListener.completeWith(listener, () -> memoryMetricsService.getEstimatedHeapUsageStats(clusterState));
+        }), clusterService.threadPool().generic());
     }
 }

@@ -7,14 +7,16 @@
 package org.elasticsearch.xpack.esql.core.expression.predicate.regex;
 
 import org.apache.lucene.util.automaton.Automaton;
-import org.apache.lucene.util.automaton.Operations;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
+import org.elasticsearch.lucene.util.automaton.CircuitBreakingOperations;
 import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.stream.Collectors;
@@ -71,10 +73,21 @@ public class RLikePatternList extends AbstractStringPattern implements Writeable
      * We create a single automaton that is the union of all individual automatons to improve performance
      */
     @Override
-    protected Automaton doCreateAutomaton(boolean ignoreCase) {
-        List<Automaton> automatonList = patternList.stream().map(x -> x.createAutomaton(ignoreCase)).toList();
-        Automaton result = Operations.union(automatonList);
-        return Operations.determinize(result, Operations.DEFAULT_DETERMINIZE_WORK_LIMIT);
+    public Automaton createAutomaton(boolean ignoreCase, CircuitBreaker circuitBreaker, String label) {
+        List<Automaton> automatonList = new ArrayList<>(patternList.size());
+        long held = 0;
+        try {
+            // each pattern's automaton stays live until the union is determinized, so each is held until then
+            for (RLikePattern pattern : patternList) {
+                Automaton automaton = pattern.createAutomaton(ignoreCase, circuitBreaker, label);
+                circuitBreaker.addEstimateBytesAndMaybeBreak(automaton.ramBytesUsed(), label);
+                held += automaton.ramBytesUsed();
+                automatonList.add(automaton);
+            }
+            return determinize(CircuitBreakingOperations.union(automatonList, circuitBreaker, label), circuitBreaker, label);
+        } finally {
+            circuitBreaker.addWithoutBreaking(-held, label);
+        }
     }
 
     /**

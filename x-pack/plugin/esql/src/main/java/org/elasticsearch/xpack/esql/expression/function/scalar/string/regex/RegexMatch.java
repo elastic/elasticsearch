@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.expression.function.scalar.string.regex;
 
-import org.apache.lucene.util.automaton.Automata;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -53,12 +52,7 @@ abstract class RegexMatch<P extends AbstractStringPattern> extends org.elasticse
 
     @Override
     public ExpressionEvaluator.Factory toEvaluator(ToEvaluator toEvaluator) {
-        return AutomataMatch.toEvaluator(
-            source(),
-            toEvaluator.apply(field()),
-            // The empty pattern will accept the empty string
-            pattern().pattern().isEmpty() ? Automata.makeEmptyString() : pattern().createAutomaton(caseInsensitive())
-        );
+        return AutomataMatch.toEvaluator(source(), toEvaluator.foldCtx(), toEvaluator.apply(field()), pattern(), caseInsensitive());
     }
 
     @Override

@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 148676
+pr: 170903
+summary: Bound the memory of `LIKE` and `RLIKE` patterns
+type: enhancement

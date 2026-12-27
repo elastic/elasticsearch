@@ -16,9 +16,11 @@ import org.elasticsearch.xpack.esql.core.QlClientException;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Context passed to {@link Expression#fold}. This is not thread safe.
+ * Context passed to {@link Expression#fold}. The branches of a query are planned on different threads and share one
+ * context, so the count of the bytes left is safe to update from any of them.
  */
 public class FoldContext {
     private static final long SMALL = MemorySizeValue.parseBytesSizeValueOrHeapRatio("5%", "small").getBytes();
@@ -33,11 +35,11 @@ public class FoldContext {
     }
 
     private final long initialAllowedBytes;
-    private long allowedBytes;
+    private final AtomicLong allowedBytes;
 
     public FoldContext(long allowedBytes) {
         this.initialAllowedBytes = allowedBytes;
-        this.allowedBytes = allowedBytes;
+        this.allowedBytes = new AtomicLong(allowedBytes);
     }
 
     /**
@@ -52,24 +54,24 @@ public class FoldContext {
      * The remaining allowed bytes.
      */
     long allowedBytes() {
-        return allowedBytes;
+        return allowedBytes.get();
     }
 
     @Override
     public boolean equals(Object o) {
         if (o == null || getClass() != o.getClass()) return false;
         FoldContext that = (FoldContext) o;
-        return initialAllowedBytes == that.initialAllowedBytes && allowedBytes == that.allowedBytes;
+        return initialAllowedBytes == that.initialAllowedBytes && allowedBytes.get() == that.allowedBytes.get();
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(initialAllowedBytes, allowedBytes);
+        return Objects.hash(initialAllowedBytes, allowedBytes.get());
     }
 
     @Override
     public String toString() {
-        return "FoldContext[" + allowedBytes + '/' + initialAllowedBytes + ']';
+        return "FoldContext[" + allowedBytes.get() + '/' + initialAllowedBytes + ']';
     }
 
     /**
@@ -85,9 +87,9 @@ public class FoldContext {
      * </p>
      */
     public void trackAllocation(Source source, long bytes) {
-        allowedBytes -= bytes;
-        assert allowedBytes <= initialAllowedBytes : "returned more bytes than it used";
-        if (allowedBytes < 0) {
+        long left = allowedBytes.addAndGet(-bytes);
+        assert left <= initialAllowedBytes : "returned more bytes than it used";
+        if (left < 0) {
             throw new FoldTooMuchMemoryException(source, bytes, initialAllowedBytes);
         }
     }
@@ -114,8 +116,8 @@ public class FoldContext {
             @Override
             public void addWithoutBreaking(long bytes) {
                 assert bytes <= 0 : "we only expect this to be used for deallocation";
-                allowedBytes -= bytes;
-                assert allowedBytes <= initialAllowedBytes : "returned more bytes than it used";
+                long left = allowedBytes.addAndGet(-bytes);
+                assert left <= initialAllowedBytes : "returned more bytes than it used";
             }
 
             @Override
@@ -124,7 +126,7 @@ public class FoldContext {
                  * This isn't expected to be used by we can implement it so we may as
                  * well. Maybe it'll be useful for debugging one day.
                  */
-                return initialAllowedBytes - allowedBytes;
+                return initialAllowedBytes - allowedBytes.get();
             }
 
             @Override

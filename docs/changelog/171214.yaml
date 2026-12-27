@@ -1,0 +1,6 @@
+area: Core/Infra
+issues:
+ - 167528
+pr: 171214
+summary: Fix inference settings test instance mutation
+type: bug

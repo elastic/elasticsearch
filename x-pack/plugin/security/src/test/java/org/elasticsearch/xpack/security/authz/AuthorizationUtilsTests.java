@@ -161,6 +161,7 @@ public class AuthorizationUtilsTests extends ESTestCase {
             PersistentTasksService.PERSISTENT_TASK_ORIGIN,
             ClientHelper.INDEX_LIFECYCLE_ORIGIN,
             ClientHelper.DATA_RECOVERY_ORIGIN,
+            ClientHelper.QUERY_SAMPLING_ORIGIN,
             AuthorizationUtils.METERING_ORIGIN
         )) {
             assertSwitchBasedOnOriginAndExecute(origin, InternalUsers.XPACK_USER, randomTransportVersion());

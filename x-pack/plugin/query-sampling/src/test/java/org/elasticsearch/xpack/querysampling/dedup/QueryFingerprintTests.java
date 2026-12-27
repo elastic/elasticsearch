@@ -7,8 +7,6 @@
 
 package org.elasticsearch.xpack.querysampling.dedup;
 
-import org.elasticsearch.action.search.SearchRequest;
-import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
@@ -16,53 +14,35 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.querysampling.capture.CapturedQuery;
 
 import java.util.List;
-import java.util.Map;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.not;
 
 public class QueryFingerprintTests extends ESTestCase {
 
-    private static final IndicesOptions DEFAULT_OPTIONS = SearchRequest.DEFAULT_INDICES_OPTIONS;
-
     public void testParametersThatDecideTheQualityAreInTheIdentityAndTheLabelIsNot() {
         float[] vector = randomVector(16);
-        CapturedQuery base = query(vector, DEFAULT_OPTIONS, 10, 10, 100, null, null, List.of(), "x");
+        CapturedQuery base = query(vector, 10, 10, 100, null, null, List.of(), "x");
 
         assertThat("only a label", QueryFingerprint.of(base), equalTo(QueryFingerprint.of(withLabel(base, "y"))));
         for (CapturedQuery other : List.of(
-            query(vector, DEFAULT_OPTIONS, 50, 10, 100, null, null, List.of(), "x"), // the same hits, but more candidates rescored
-            query(vector, DEFAULT_OPTIONS, 10, 5, 100, null, null, List.of(), "x"),
-            query(vector, DEFAULT_OPTIONS, 10, 10, 500, null, null, List.of(), "x"),
-            query(vector, DEFAULT_OPTIONS, 10, 10, 100, 0.1f, null, List.of(), "x"),
-            query(vector, DEFAULT_OPTIONS, 10, 10, 100, null, 3f, List.of(), "x")
+            query(vector, 50, 10, 100, null, null, List.of(), "x"), // the same hits, but more candidates rescored
+            query(vector, 10, 5, 100, null, null, List.of(), "x"),
+            query(vector, 10, 10, 500, null, null, List.of(), "x"),
+            query(vector, 10, 10, 100, 0.1f, null, List.of(), "x"),
+            query(vector, 10, 10, 100, null, 3f, List.of(), "x")
         )) {
             assertThat(QueryFingerprint.of(other), not(equalTo(QueryFingerprint.of(base))));
         }
     }
 
-    public void testHowTheIndicesResolveIsInTheIdentity() {
+    public void testTheConcreteIndicesAreInTheIdentityButTheirOrderIsNot() {
         float[] vector = randomVector(16);
-        QueryFingerprint base = QueryFingerprint.of(query(vector, DEFAULT_OPTIONS, 10, 10, 100, null, null, List.of(), "x"));
+        CapturedQuery base = withIndices(query(vector, 10, 10, 100, null, null, List.of(), "x"), "a", "b");
 
-        for (Map<String, Object> options : List.of(
-            Map.<String, Object>of("expand_wildcards", "open,hidden"),
-            Map.<String, Object>of("expand_wildcards", "all"),
-            Map.<String, Object>of("ignore_unavailable", true),
-            Map.<String, Object>of("allow_no_indices", false)
-        )) {
-            IndicesOptions other = IndicesOptions.fromMap(options, DEFAULT_OPTIONS);
-            assertThat(
-                options.toString(),
-                QueryFingerprint.of(query(vector, other, 10, 10, 100, null, null, List.of(), "x")),
-                not(equalTo(base))
-            );
-        }
-        assertThat(
-            "the same options",
-            QueryFingerprint.of(query(vector, IndicesOptions.fromMap(Map.of(), DEFAULT_OPTIONS), 10, 10, 100, null, null, List.of(), "x")),
-            equalTo(base)
-        );
+        assertThat(QueryFingerprint.of(withIndices(base, "b", "a")), equalTo(QueryFingerprint.of(base)));
+        assertThat(QueryFingerprint.of(withIndices(base, "a")), not(equalTo(QueryFingerprint.of(base))));
+        assertThat(QueryFingerprint.of(withIndices(base, "a", "b", "c")), not(equalTo(QueryFingerprint.of(base))));
     }
 
     public void testFiltersAreInTheIdentityButTheirOrderIsNot() {
@@ -86,7 +66,6 @@ public class QueryFingerprintTests extends ESTestCase {
 
     private static CapturedQuery query(
         float[] vector,
-        IndicesOptions indicesOptions,
         int k,
         int size,
         int numCandidates,
@@ -95,30 +74,32 @@ public class QueryFingerprintTests extends ESTestCase {
         List<String> filters,
         String label
     ) {
-        return new CapturedQuery(
-            new String[] { "a" },
-            indicesOptions,
-            "vec",
-            vector,
-            k,
-            size,
-            numCandidates,
-            visitPercentage,
-            oversample,
-            filters,
-            label
-        );
+        return new CapturedQuery(new String[] { "a" }, "vec", vector, k, size, numCandidates, visitPercentage, oversample, filters, label);
     }
 
     private static CapturedQuery withFilters(float[] vector, List<QueryBuilder> filters) {
         List<String> json = filters.stream().map(Strings::toString).toList();
-        return query(vector, DEFAULT_OPTIONS, 10, 10, 100, null, null, json, "x");
+        return query(vector, 10, 10, 100, null, null, json, "x");
+    }
+
+    private static CapturedQuery withIndices(CapturedQuery query, String... indices) {
+        return new CapturedQuery(
+            indices,
+            query.field(),
+            query.queryVector(),
+            query.k(),
+            query.size(),
+            query.numCandidates(),
+            query.visitPercentage(),
+            query.oversample(),
+            query.filters(),
+            query.opaqueId()
+        );
     }
 
     private static CapturedQuery withLabel(CapturedQuery query, String label) {
         return new CapturedQuery(
             query.indices(),
-            query.indicesOptions(),
             query.field(),
             query.queryVector(),
             query.k(),

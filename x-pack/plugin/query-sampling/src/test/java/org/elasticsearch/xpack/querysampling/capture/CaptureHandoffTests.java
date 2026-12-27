@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.querysampling.capture;
 
-import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsThreadPoolExecutor;
@@ -95,7 +94,6 @@ public class CaptureHandoffTests extends ESTestCase {
     private static CapturedSearch capturedSearch() {
         CapturedQuery query = new CapturedQuery(
             new String[] { "idx" },
-            SearchRequest.DEFAULT_INDICES_OPTIONS,
             "vec",
             new float[] { 1f },
             10,

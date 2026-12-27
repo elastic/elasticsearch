@@ -41,6 +41,15 @@ final class CliKeyStoreFormat {
 
     static final String BC_FIPS_PROVIDER_NAME = "BCFIPS";
 
+    /**
+     * Why a BCFKS runtime refuses a PKCS#12 or JKS keystore as input. A JVM restricted to FIPS 140 approved algorithms cannot read
+     * PKCS#12, so the conversion has to happen in a JVM that is not.
+     */
+    private static final String NOT_FIPS_APPROVED_KEYSTORE =
+        "PKCS#12 and JKS keystores are not accepted while the Bouncy Castle FIPS provider is registered, because they are not "
+            + "FIPS 140 approved. Provide the CA as PEM files, or convert it to BCFKS with keytool -importkeystore and the Bouncy "
+            + "Castle FIPS provider, in a JVM that is not restricted to FIPS 140 approved algorithms.";
+
     private final String type;
     private final String description;
     private final String extension;
@@ -209,12 +218,8 @@ final class CliKeyStoreFormat {
             };
             case "BCFKS" -> switch (fileType) {
                 case BCFKS, PEM_CERT, PEM_KEY, PEM_CERT_CHAIN, UNRECOGNIZED -> null;
-                case PKCS12 -> "PKCS#12 and JKS keystores are not accepted while the Bouncy Castle FIPS provider is registered, because "
-                    + "they are not FIPS 140 approved. Convert it to BCFKS with keytool -importkeystore and the Bouncy Castle FIPS "
-                    + "provider, or provide the CA as PEM files. A BCFKS keystore is only recognised by its .bcfks extension.";
-                case JKS -> "PKCS#12 and JKS keystores are not accepted while the Bouncy Castle FIPS provider is registered, because "
-                    + "they are not FIPS 140 approved. Convert it to BCFKS with keytool -importkeystore and the Bouncy Castle FIPS "
-                    + "provider, or provide the CA as PEM files.";
+                case PKCS12 -> NOT_FIPS_APPROVED_KEYSTORE + " A BCFKS keystore is only recognised by its .bcfks extension.";
+                case JKS -> NOT_FIPS_APPROVED_KEYSTORE;
             };
             default -> throw new IllegalStateException("unexpected keystore type [" + type + "]");
         };

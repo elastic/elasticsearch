@@ -32,10 +32,11 @@ public class VectorSimilarityPushdownTests extends ESTestCase {
         assertThat(pushed.field(), sameInstance(field));
     }
 
-    /** A vector of one dimension is a single value, which the evaluator handles. */
-    public void testOneDimensionLiteralIsNotPushed() {
+    /** A vector of one dimension reaches the function as a single number. */
+    public void testOneDimensionLiteral() {
         Literal query = new Literal(Source.EMPTY, 0.5f, DataType.DENSE_VECTOR);
-        assertThat(new CosineSimilarity(Source.EMPTY, field, query).tryPushToFieldLoading(stats), nullValue());
+        var pushed = new CosineSimilarity(Source.EMPTY, field, query).tryPushToFieldLoading(stats);
+        assertThat(pushed.field(), sameInstance(field));
     }
 
     public void testNullLiteralIsNotPushed() {

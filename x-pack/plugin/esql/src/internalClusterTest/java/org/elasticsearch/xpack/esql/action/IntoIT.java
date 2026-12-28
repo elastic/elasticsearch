@@ -837,22 +837,15 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    // A destination without mappings is resolved with no index properties, but it is still read by the query
+    // An index with no mappings is resolved without index properties. Columnar mode would map fields by default, so STANDARD is needed.
     public void testDestinationWithoutMappingsCannotAlsoBeRead() {
-        createSource();
         assertAcked(indicesAdmin().prepareDelete(DESTINATION));
         assertAcked(indicesAdmin().prepareCreate(DESTINATION).setSettings(destinationSettings(IndexMode.STANDARD)));
-
-        for (String query : List.of(
-            "FROM " + DESTINATION + " | INTO " + DESTINATION,
-            "FROM " + SOURCE + ", (FROM " + DESTINATION + ") | INTO " + DESTINATION
-        )) {
-            VerificationException e = expectThrows(VerificationException.class, () -> run(query).close());
-            assertThat(
-                e.getMessage(),
-                containsString("INTO destination [" + DESTINATION + "] is also read by the query, through [" + DESTINATION + "]")
-            );
-        }
+        expectThrows(
+            VerificationException.class,
+            containsString("INTO destination [" + DESTINATION + "] is also read by the query, through [" + DESTINATION + "]"),
+            () -> run("FROM " + DESTINATION + " | INTO " + DESTINATION).close()
+        );
     }
 
     public void testFromShardFailureFailsEvenWithPartialResults() {

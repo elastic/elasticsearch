@@ -1,0 +1,13 @@
+ProjectExec[[c{r}#0, language_name{r}#1]]
+\_LimitExec[1000[INTEGER],null]
+  \_ProjectExec[[c{r}#0, language_name{r}#1]]
+    \_ProjectExec[[c{r}#0, language_code{r}#2, language_name{f}#1]]
+      \_FilterExec[ISNOTNULL($$_join_marker$temp_name$0{r$}#3)]
+        \_HashJoinExec[[language_code{r}#2],[language_code{f}#4],[$$_join_marker$temp_name$0{r$}#3, language_name{r}#1],true]
+          |_AggregateExec[[language_code{r}#2],[COUNT(*[KEYWORD],true[BOOLEAN],PT0S[TIME_DURATION]) AS c#0, language_code{r}#2],FINAL,[language_code{r}#2, $$c$count{r}#5, $$c$seen{r}#6],null]
+          | \_ExchangeExec[[language_code{r}#2, $$c$count{r}#5, $$c$seen{r}#6],true]
+          |   \_FragmentExec[filter=null, estimatedRowSize=0, reducer=[], fragment=[<>
+Aggregate[[language_code{r}#2],[COUNT(*[KEYWORD],true[BOOLEAN],PT0S[TIME_DURATION]) AS c#0, language_code{r}#2]]
+\_Eval[[languages{f}#7 * 2[INTEGER] AS language_code#2]]
+  \_EsRelation[employees][avg_worked_seconds{f}#8, birth_date{f}#9, emp_no{f}#10, first_name{f}#11, gender{f}#12, height{f}#13, height.float{f}#14, height.half_float{f}#15, height.scaled_float{f}#16, hire_date{f}#17, is_rehired{f}#18, job_positions{f}#19, languages{f}#7, languages.byte{f}#20, languages.long{f}#21, languages.short{f}#22, last_name{f}#23, salary{f}#24, salary_change{f}#25, salary_change.int{f}#26, salary_change.keyword{f}#27, salary_change.long{f}#28, still_hired{f}#29]<>]]
+          \_LocalSourceExec[[language_code{f}#4, language_name{f}#1],Page{blocks=[IntVectorBlock[vector=IntArrayVector[positions=2, values=[2, 6]]], BytesRefVectorBlock[vector=BytesRefArrayVector[positions=2]]]}]

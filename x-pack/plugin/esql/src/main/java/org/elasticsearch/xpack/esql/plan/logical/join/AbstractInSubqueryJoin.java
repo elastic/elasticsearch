@@ -19,6 +19,7 @@ import org.elasticsearch.compute.data.IntBigArrayBlock;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.Operator;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.capabilities.TranslationAware.Translatable;
@@ -219,7 +220,15 @@ public abstract class AbstractInSubqueryJoin extends Join
         int configuredThreshold,
         ToIntFunction<EsRelation> maxIndexedValues
     ) {
-        EsRelation source = join.indexedFilterSource();
+        return filterPathThreshold(join.indexedFilterSource(), configuredThreshold, maxIndexedValues);
+    }
+
+    /**
+     * As {@link #filterPathThreshold(AbstractInSubqueryJoin, int, ToIntFunction)}, for a list of values pushed to {@code source}'s
+     * indices, or evaluated per row when {@code source} is {@code null}. An INNER JOIN on a subquery uses it to decide whether to filter
+     * its left side on the subquery's keys (see {@link InnerJoinKeyFilter}).
+     */
+    static int filterPathThreshold(@Nullable EsRelation source, int configuredThreshold, ToIntFunction<EsRelation> maxIndexedValues) {
         int known = source == null ? 0 : maxIndexedValues.applyAsInt(source);
         if (configuredThreshold >= 0) {
             return known > 0 && known < DEFAULT_FILTER_PATH_MAX_VALUES ? Math.min(configuredThreshold, known) : configuredThreshold;
@@ -695,7 +704,8 @@ public abstract class AbstractInSubqueryJoin extends Join
 
         Block[] dedupKeys = null;
         try {
-            dedupKeys = dedupViaBlockHash(dedupInput, blockFactory);
+            // Every key is kept: past the threshold the keys become the build side of a hash join.
+            dedupKeys = dedupViaBlockHash(dedupInput, blockFactory, Integer.MAX_VALUE);
             DedupResult result = new DedupResult(dedupKeys[0]);
             dedupKeys = null; // ownership transferred to the DedupResult
             return result;
@@ -709,7 +719,9 @@ public abstract class AbstractInSubqueryJoin extends Join
 
     /**
      * Runs {@code input} through a single-column {@link BlockHash} and returns the deduplicated keys as freshly allocated blocks owned
-     * by the caller.
+     * by the caller, or {@code null} if there are more than {@code maxKeys} of them, not counting null. Each value of a multivalued
+     * position is a key of its own. The {@code IN} subquery keeps every key; {@link InnerJoinKeyFilter} gives up past a few, so keys
+     * that could be too many are hashed a chunk at a time, and the hashing stops soon after there are too many.
      * <p>
      * Lifecycle: the {@link BlockHash} (and the {@link IntVector} returned by {@link BlockHash#nonEmpty()}) are released by their
      * try-with-resources blocks before this method returns. {@link BlockHash#getKeys} allocates a brand-new block per group column via
@@ -719,7 +731,8 @@ public abstract class AbstractInSubqueryJoin extends Join
      * <p>
      * Caller is responsible for releasing the returned {@code Block[]} (each element is a {@link Block} the caller now owns).
      */
-    private static Block[] dedupViaBlockHash(Block input, BlockFactory blockFactory) {
+    @Nullable
+    static Block[] dedupViaBlockHash(Block input, BlockFactory blockFactory, int maxKeys) {
         // emitBatchSize is the ordinal-flush chunk size used by composite hashes when streaming AddInput callbacks. It is unused for the
         // single-column hashes (Int/Long/BytesRef/Double/Boolean/Null BlockHash) that we always end up with here, so the exact value is
         // cosmetic. We match HashAggregationOperator's default (TARGET_PAGE_SIZE / Long.SIZE = 4096 positions) for consistency.
@@ -727,24 +740,51 @@ public abstract class AbstractInSubqueryJoin extends Join
         try (
             BlockHash hash = BlockHash.build(List.of(new BlockHash.GroupSpec(0, input.elementType())), blockFactory, emitBatchSize, false)
         ) {
-            hash.add(new Page(input), new GroupingAggregatorFunction.AddInput() {
-                @Override
-                public void add(int positionOffset, IntArrayBlock groupIds) {}
-
-                @Override
-                public void add(int positionOffset, IntBigArrayBlock groupIds) {}
-
-                @Override
-                public void add(int positionOffset, IntVector groupIds) {}
-
-                @Override
-                public void close() {}
-            });
-            try (IntVector selected = hash.nonEmpty()) {
-                return hash.getKeys(selected);
+            if (input.getTotalValueCount() <= maxKeys) {
+                hash.add(new Page(input), IGNORE_GROUP_IDS);
+            } else {
+                int positions = input.getPositionCount();
+                for (int start = 0; start < positions; start += emitBatchSize) {
+                    try (Block chunk = input.slice(start, Math.min(positions, start + emitBatchSize))) {
+                        hash.add(new Page(chunk), IGNORE_GROUP_IDS);
+                    }
+                    // numKeys counts the group of null as a key.
+                    if (hash.numKeys() - 1 > maxKeys) {
+                        return null;
+                    }
+                }
             }
+            Block[] keys;
+            try (IntVector selected = hash.nonEmpty()) {
+                keys = hash.getKeys(selected);
+            }
+            // The group of null, if any, comes first.
+            Block distinct = keys[0];
+            int nonNullKeys = distinct.getPositionCount() - (distinct.getPositionCount() > 0 && distinct.isNull(0) ? 1 : 0);
+            if (nonNullKeys > maxKeys) {
+                Releasables.closeExpectNoException(keys);
+                return null;
+            }
+            return keys;
         }
     }
+
+    /**
+     * Deduplicating needs only the keys a {@link BlockHash} collects, not the group each position is in.
+     */
+    private static final GroupingAggregatorFunction.AddInput IGNORE_GROUP_IDS = new GroupingAggregatorFunction.AddInput() {
+        @Override
+        public void add(int positionOffset, IntArrayBlock groupIds) {}
+
+        @Override
+        public void add(int positionOffset, IntBigArrayBlock groupIds) {}
+
+        @Override
+        public void add(int positionOffset, IntVector groupIds) {}
+
+        @Override
+        public void close() {}
+    };
 
     /**
      * Wraps the already-deduplicated key block from {@code dedup} into a {@link LocalRelation} with a sentinel TRUE column, builds a
@@ -1087,19 +1127,7 @@ public abstract class AbstractInSubqueryJoin extends Join
             specs.add(new BlockHash.GroupSpec(i, inputs[i].elementType()));
         }
         try (BlockHash hash = BlockHash.build(specs, blockFactory, emitBatchSize, false)) {
-            hash.add(new Page(inputs), new GroupingAggregatorFunction.AddInput() {
-                @Override
-                public void add(int positionOffset, IntArrayBlock groupIds) {}
-
-                @Override
-                public void add(int positionOffset, IntBigArrayBlock groupIds) {}
-
-                @Override
-                public void add(int positionOffset, IntVector groupIds) {}
-
-                @Override
-                public void close() {}
-            });
+            hash.add(new Page(inputs), IGNORE_GROUP_IDS);
             try (IntVector selected = hash.nonEmpty()) {
                 return hash.getKeys(selected);
             }

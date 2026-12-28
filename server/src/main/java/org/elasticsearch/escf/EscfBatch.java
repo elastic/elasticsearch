@@ -15,8 +15,9 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.plugins.internal.MeteringModel;
+import org.elasticsearch.sourcebatch.Slicer;
 import org.elasticsearch.sourcebatch.SourceBatch;
-import org.elasticsearch.sourcebatch.SourceRow;
+import org.elasticsearch.sourcebatch.SourceRowCursor;
 import org.elasticsearch.sourcebatch.SourceSchema;
 
 /**
@@ -119,12 +120,9 @@ public final class EscfBatch implements SourceBatch {
     }
 
     @Override
-    public SourceRow row(int docIndex) {
+    public SourceRowCursor rowCursor() {
         assertOpen();
-        if (docIndex < 0 || docIndex >= docCount) {
-            throw new IndexOutOfBoundsException("docIndex " + docIndex + " out of range [0, " + docCount + ")");
-        }
-        return new EscfRow(this, docIndex);
+        return new EscfRow.Cursor(this);
     }
 
     /**
@@ -174,20 +172,48 @@ public final class EscfBatch implements SourceBatch {
     }
 
     @Override
-    public SourceBatch slice(int from, int to) {
+    public Slicer<SourceBatch> slicer() {
         assertOpen();
-        if (from < 0 || to > docCount || from > to) {
-            throw new IndexOutOfBoundsException("slice [" + from + ", " + to + ") out of [0, " + docCount + ")");
+        return new BatchSlicer();
+    }
+
+    /** Walks one cursor per column, all of them in step, and cuts every column of a window between two positions of its cursor. */
+    private final class BatchSlicer implements Slicer<SourceBatch> {
+
+        private final EscfColumnCursor[] rows = new EscfColumnCursor[columns.length];
+        private int at;
+
+        BatchSlicer() {
+            for (int c = 0; c < columns.length; c++) {
+                rows[c] = columns[c].cursor();
+                rows[c].advanceTo(0); // a slice cannot start at a cursor that has not moved
+            }
         }
-        int newDocCount = to - from;
-        EscfColumn[] slicedColumns = new EscfColumn[columns.length];
-        for (int c = 0; c < columns.length; c++) {
-            slicedColumns[c] = columns[c].sliceInternal(from, newDocCount);
+
+        @Override
+        public void skip(int count) {
+            assertOpen();
+            at = Slicer.checkedAdvance(at, count, docCount);
+            for (EscfColumnCursor column : rows) {
+                column.advanceTo(at);
+            }
         }
-        // Preserve the cached serialized bytes only for a full-range slice; partial slices must be
-        // re-serialized at their new base (slices must not inherit mismatched wire bytes).
-        BytesReference slicedSerialized = (from == 0 && to == docCount) ? serialized : null;
-        return new EscfBatch(schema, newDocCount, slicedColumns, slicedSerialized, root);
+
+        @Override
+        public SourceBatch slice(int count) {
+            assertOpen();
+            at = Slicer.checkedAdvance(at, count, docCount);
+            final EscfColumn[] slicedColumns = new EscfColumn[columns.length];
+            for (int c = 0; c < columns.length; c++) {
+                final EscfColumnCursor start = rows[c].copy();
+                rows[c].advanceTo(at);
+                slicedColumns[c] = rows[c].slice(start);
+            }
+            // Preserve the cached serialized bytes only for a full-range slice; partial slices must be
+            // re-serialized at their new base (slices must not inherit mismatched wire bytes).
+            final BytesReference slicedSerialized = count == docCount ? serialized : null;
+            return new EscfBatch(schema, count, slicedColumns, slicedSerialized, root);
+        }
     }
 
     @Override
@@ -200,7 +226,7 @@ public final class EscfBatch implements SourceBatch {
     /**
      * Asserts that this batch, and the batch that owns its memory, are open. Does not check columns taken before the close.
      */
-    private void assertOpen() {
+    void assertOpen() {
         assert closed == false : "batch already closed";
         assert root.closed == false : "slice read after its batch closed";
     }

@@ -16,6 +16,7 @@ import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.monitor.jvm.JvmInfo;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapFootprint;
 import org.elasticsearch.xpack.esql.datasources.spi.QueryAdmission;
@@ -891,10 +892,34 @@ public final class ExternalSourceSettings {
     /**
      * Enables coordinator-independent bounded-load Rendezvous Hashing (HRW) soft-affinity routing
      * for {@code adaptive} external split distribution and the paged-broker first page, plus
-     * affinity-bucketed coalescing. Dynamic so clusters can A/B toggle without restart.
+     * affinity-bucketed coalescing. Defaults to {@code true} when the ES|QL disk cache is
+     * configured for split range reads ({@link ExternalSourceCacheSettings#DISK_CACHE_ENABLED} is
+     * {@code true}, {@link ExternalSourceCacheSettings#DISK_CACHE_MAX_SIZE} is positive, and
+     * {@link ExternalSourceCacheSettings#DISK_CACHE_RANGE_READS_ENABLED} is {@code true}), and
+     * {@code false} otherwise so footer-only mode does not change routing or coalescing. The
+     * default is derived from the coordinator's own node settings (even when the coordinator hosts
+     * no local cache itself), so a coordinator without disk range-read caching configured keeps
+     * affinity off even if data nodes have it enabled. Heterogeneous clusters should set
+     * {@code esql.external.distribution.affinity.enabled} explicitly cluster-wide. Dynamic so
+     * clusters can explicitly override or A/B toggle without restart.
      */
     public static final Setting<Boolean> DISTRIBUTION_AFFINITY_ENABLED = Setting.boolSetting(
         "esql.external.distribution.affinity.enabled",
+        settings -> Boolean.toString(
+            ExternalSourceCacheSettings.DISK_CACHE_ENABLED.get(settings)
+                && ExternalSourceCacheSettings.DISK_CACHE_MAX_SIZE.get(settings).getBytes() > 0
+                && ExternalSourceCacheSettings.DISK_CACHE_RANGE_READS_ENABLED.get(settings)
+        ),
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
+     * Enables parallel key-range splitting for large flat object-store listings on the async rail.
+     * Dynamic so a cluster can toggle it without restart.
+     */
+    public static final Setting<Boolean> KEY_RANGE_SPLIT_ENABLED = Setting.boolSetting(
+        "esql.external.listing.key_range_split.enabled",
         false,
         Setting.Property.NodeScope,
         Setting.Property.Dynamic
@@ -912,6 +937,7 @@ public final class ExternalSourceSettings {
             MAX_LISTED_OBJECTS,
             MAX_DIRECTORY_LISTINGS,
             MAX_GLOB_EXPANSION,
+            KEY_RANGE_SPLIT_ENABLED,
             MAX_DECOMPRESSION_RATIO,
             MAX_DECOMPRESSION_RATIO_ZSTD,
             SCHEMA_MAX_FIELDS,

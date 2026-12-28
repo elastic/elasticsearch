@@ -21,7 +21,8 @@ composed_of:
   - logs-otel@mappings
   - semconv-resource-to-ecs@mappings
   # Put dataset defaults before @custom so users can override them.
-  # Client logs and traces share the same session sort.
+  # Client logs and traces share the same session mappings and sort.
+  - otel-client-session@mappings
   - otel-client-session@settings
   # Later settings win, so order overrides from broadest to most specific.
   - logs@custom

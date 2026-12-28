@@ -1759,6 +1759,9 @@ public class LoggingAuditTrail implements AuditTrail, ClusterStateListener {
             if (putUserManagedServiceAccountRequest.getInitials() != null) {
                 builder.field("initials", putUserManagedServiceAccountRequest.getInitials());
             }
+            if (putUserManagedServiceAccountRequest.getColor() != null) {
+                builder.field("color", putUserManagedServiceAccountRequest.getColor());
+            }
             builder.endObject() // user_managed_service_account
                 .endObject();
             logEntry.with(PUT_CONFIG_FIELD_NAME, Strings.toString(builder));

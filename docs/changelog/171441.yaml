@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171441
+summary: Add idle range re-splitting and bounded hint parallel listing
+type: enhancement

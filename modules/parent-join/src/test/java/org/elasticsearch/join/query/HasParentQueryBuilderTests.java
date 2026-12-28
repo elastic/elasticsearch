@@ -255,6 +255,25 @@ public class HasParentQueryBuilderTests extends AbstractQueryTestCase<HasParentQ
 
     }
 
+    public void testRewriteChargesJoinMemory() throws IOException {
+        int parents = randomIntBetween(1, 10_000);
+        HasChildQueryBuilderTests.withParentsAndChildren(parents, searcher -> {
+            for (boolean score : new boolean[] { false, true }) {
+                for (QueryBuilder parentQuery : List.of(
+                    new MatchAllQueryBuilder(),
+                    new IdsQueryBuilder().addIds("p" + randomIntBetween(0, parents - 1))
+                )) {
+                    HasChildQueryBuilderTests.assertRewriteChargesJoin(
+                        searcher,
+                        hasParentQuery(PARENT_DOC, parentQuery, score),
+                        HasParentQueryBuilder.BREAKER_LABEL,
+                        true
+                    );
+                }
+            }
+        });
+    }
+
     public void testIgnoreUnmapped() throws IOException {
         final HasParentQueryBuilder queryBuilder = new HasParentQueryBuilder("unmapped", new MatchAllQueryBuilder(), false);
         queryBuilder.innerHit(new InnerHitBuilder());

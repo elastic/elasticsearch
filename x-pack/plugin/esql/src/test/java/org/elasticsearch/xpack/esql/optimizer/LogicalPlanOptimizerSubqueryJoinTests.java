@@ -32,7 +32,7 @@ import static org.hamcrest.Matchers.equalTo;
 public class LogicalPlanOptimizerSubqueryJoinTests extends AbstractLogicalPlanOptimizerTests {
 
     private static final String PAYLOAD_TYPE_ERROR =
-        "LEFT OUTER JOIN cannot return column [m] of type [AGGREGATE_METRIC_DOUBLE]; remove it from the subquery with KEEP or DROP";
+        "cannot return column [m] of type [AGGREGATE_METRIC_DOUBLE]; remove it from the subquery with KEEP or DROP";
 
     public LogicalPlanOptimizerSubqueryJoinTests(VersionMode versionMode) {
         super(versionMode);
@@ -55,6 +55,28 @@ public class LogicalPlanOptimizerSubqueryJoinTests extends AbstractLogicalPlanOp
             | LEFT OUTER JOIN (ROW language_code = 1, m = TO_AGGREGATE_METRIC_DOUBLE(1)) ON language_code
             """;
         VerificationException e = expectThrows(VerificationException.class, () -> optimizedJoinPlan(query));
+        assertThat(
+            e.getMessage(),
+            containsString("[LEFT OUTER JOIN (ROW language_code = 1, m = TO_AGGREGATE_METRIC_DOUBLE(1)) ON language_code]")
+        );
+        assertThat(e.getMessage(), containsString(PAYLOAD_TYPE_ERROR));
+    }
+
+    /**
+     * The filter turns the join into an inner join, which the error must not name, since the query wrote {@code LEFT OUTER JOIN}.
+     */
+    public void testPayloadTypesWithoutLookupAfterFilterTurnsJoinIntoInnerJoin() {
+        String query = """
+            FROM test
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (ROW language_code = 1, m = TO_AGGREGATE_METRIC_DOUBLE(1), n = "x") ON language_code
+            | WHERE n == "x"
+            """;
+        VerificationException e = expectThrows(VerificationException.class, () -> optimizedJoinPlan(query));
+        assertThat(
+            e.getMessage(),
+            containsString("[LEFT OUTER JOIN (ROW language_code = 1, m = TO_AGGREGATE_METRIC_DOUBLE(1), n = \"x\") ON language_code]")
+        );
         assertThat(e.getMessage(), containsString(PAYLOAD_TYPE_ERROR));
     }
 

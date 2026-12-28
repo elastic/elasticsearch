@@ -43,18 +43,18 @@ import java.util.function.IntConsumer;
  */
 final class ListExpander implements Releasable {
 
+    private static final int[] NO_LOSING_ROWS = new int[0];
+
     /**
      * The output rows of one batch.
      *
      * @param children      one block per field of the plan, each with one position per output row
      * @param rows          for each output row, its position among the rows that were kept, or 0 when the batch continues a row
      * @param lastRowGoesOn whether the last kept row may go on in the next batch, so that its other columns are needed again
-     * @param rowsLosingElements how many kept rows had an element dropped for a value that could not be converted
+     * @param losingKeptRows ascending distinct kept row indices that lost an element for a value that could not be converted
      * @param lastRowLosesElements whether the last kept row is one of those
      * @param rowsCharge    what {@code rows} is charged to the breaker, released with the batch
      */
-    private static final int[] NO_LOSING_ROWS = new int[0];
-
     record Expanded(
         Block[] children,
         int[] rows,

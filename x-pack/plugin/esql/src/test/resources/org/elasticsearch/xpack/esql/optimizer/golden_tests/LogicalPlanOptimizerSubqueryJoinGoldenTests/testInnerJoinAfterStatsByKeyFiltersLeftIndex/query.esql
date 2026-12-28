@@ -1,0 +1,4 @@
+FROM employees
+| STATS c = COUNT(*) BY language_code = languages
+| INNER JOIN (FROM languages) ON language_code
+| KEEP c, language_name

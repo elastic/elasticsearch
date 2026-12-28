@@ -7,13 +7,8 @@
 
 package org.elasticsearch.xpack.esql.plan.logical.join;
 
-import org.elasticsearch.compute.aggregation.GroupingAggregatorFunction;
-import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
-import org.elasticsearch.compute.data.IntArrayBlock;
-import org.elasticsearch.compute.data.IntBigArrayBlock;
-import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
@@ -28,6 +23,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvIntersects;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
+import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn.ExecuteLocation;
@@ -60,9 +56,13 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.VERSION;
  * <p>
  * The filter is added only where the index answers it as a {@code terms} query, since evaluated row by row it costs more than the
  * lookup it saves. So the key must be a field of an index that the left side reads through nothing but {@link Filter}, {@link Eval}
- * and {@link Project}, which may rename it, and the subquery must return few enough distinct keys: as many as an {@code IN} subquery
- * keeps as a list of values (see {@link AbstractInSubqueryJoin#filterPathThreshold}). With several keys, each such key gets a filter.
- * A key cast to a type it shares with the subquery's key gets none.
+ * and {@link Project}, which may rename it, and {@code STATS} grouped by it, and the subquery must return few enough distinct keys: as
+ * many as an {@code IN} subquery keeps as a list of values (see {@link AbstractInSubqueryJoin#filterPathThreshold}). With several keys,
+ * each such key gets a filter. A key cast to a type it shares with the subquery's key gets none.
+ * <p>
+ * Below a {@code STATS} grouped by the key, the filter drops only the rows of groups the join drops: a group whose key the subquery
+ * returned keeps every row with that key among its values. Nothing else may sit between the join and the index: below a
+ * {@code LIMIT}, for one, the filter would change which rows the {@code LIMIT} keeps.
  * <p>
  * The filter is {@link MvIntersects}, which keeps a row if any value of its key is in the list, and is answered as a plain
  * {@code terms} query. The join drops a row with a multivalued key and warns about it, so the warning still comes for a multivalued
@@ -76,11 +76,6 @@ final class InnerJoinKeyFilter {
      */
     private static final Set<DataType> KEY_TYPES = EnumSet.of(KEYWORD, INTEGER, LONG, DOUBLE, IP, VERSION, BOOLEAN);
 
-    /**
-     * Positions of the subquery's keys hashed at a time, between which the hash is checked for too many keys.
-     */
-    private static final int CHUNK_POSITIONS = 4096;
-
     private InnerJoinKeyFilter() {}
 
     /**
@@ -88,8 +83,8 @@ final class InnerJoinKeyFilter {
      */
     static HashJoin addTo(HashJoin join, LocalRelation result, SubPlanJoin.ResultContext context) {
         // A join kept on the coordinator reads a remote cluster or a linked project, which must not get the subquery's keys, or
-        // may have data nodes too old to read the filter. A join placed anywhere still runs on the coordinator after a LIMIT or STATS,
-        // but then its left side doesn't read an index directly, and gets no filter.
+        // may have data nodes too old to read the filter. A join placed anywhere still runs on the coordinator after a LIMIT or STATS:
+        // after a LIMIT it gets no filter, and after a STATS only one below the STATS, which still runs on the data nodes.
         if (join.kind() != HashJoin.Kind.ESQL_INNER_JOIN || join.executesOn() != ExecuteLocation.ANY) {
             return join;
         }
@@ -135,7 +130,7 @@ final class InnerJoinKeyFilter {
 
     /**
      * Follows {@code keys} down {@code plan} to the index it reads, or returns {@code null} if it reads anything else or reaches it
-     * through anything but {@link Filter}, {@link Eval} and {@link Project}.
+     * through anything but {@link Filter}, {@link Eval}, {@link Project} and {@link Aggregate}.
      */
     @Nullable
     private static Target target(LogicalPlan plan, List<Attribute> keys) {
@@ -145,6 +140,10 @@ final class InnerJoinKeyFilter {
                 current.replaceAll(key -> throughEval(eval, key));
             } else if (plan instanceof Project project) {
                 current.replaceAll(key -> throughProject(project, key));
+            } else if (plan.getClass() == Aggregate.class) {
+                // Not its subclasses: time series aggregations group by the time series too, and sampled ones count sampled rows.
+                Aggregate aggregate = (Aggregate) plan;
+                current.replaceAll(key -> throughGroupings(aggregate, key));
             } else if (plan instanceof Filter == false) {
                 return null;
             }
@@ -182,15 +181,46 @@ final class InnerJoinKeyFilter {
      */
     @Nullable
     private static Attribute throughProject(Project project, @Nullable Attribute key) {
+        return throughNamedExpressions(project.projections(), key);
+    }
+
+    /**
+     * The attribute that one of {@code outputs} renames to {@code key} or keeps as {@code key}, or {@code null} if it computes it or
+     * none outputs it.
+     */
+    @Nullable
+    private static Attribute throughNamedExpressions(List<? extends NamedExpression> outputs, @Nullable Attribute key) {
         if (key == null) {
             return null;
         }
-        for (NamedExpression projection : project.projections()) {
-            if (projection.id().equals(key.id())) {
-                if (projection instanceof Alias alias) {
+        for (NamedExpression output : outputs) {
+            if (output.id().equals(key.id())) {
+                if (output instanceof Alias alias) {
                     return alias.child() instanceof Attribute renamed ? renamed : null;
                 }
-                return projection instanceof Attribute kept ? kept : null;
+                return output instanceof Attribute kept ? kept : null;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The attribute {@code aggregate} groups by and outputs as {@code key}, or {@code null} if it groups by an expression or computes
+     * {@code key}.
+     */
+    @Nullable
+    private static Attribute throughGroupings(Aggregate aggregate, @Nullable Attribute key) {
+        // The output may name a grouping differently: the optimizer turns BY k = field into BY field, output as field AS k.
+        Attribute output = throughNamedExpressions(aggregate.aggregates(), key);
+        if (output == null) {
+            return null;
+        }
+        for (Expression grouping : aggregate.groupings()) {
+            if (grouping instanceof NamedExpression named && named.id().equals(output.id())) {
+                if (grouping instanceof Alias alias) {
+                    return alias.child() instanceof Attribute grouped ? grouped : null;
+                }
+                return grouping instanceof Attribute grouped ? grouped : null;
             }
         }
         return null;
@@ -214,28 +244,15 @@ final class InnerJoinKeyFilter {
 
     /**
      * The distinct values of {@code keys}, without null, or {@code null} if there are more than {@code limit}. Each value of a
-     * multivalued key counts, which the join drops anyway: the list only has to hold every key that matches. Stops hashing once there
-     * are too many.
+     * multivalued key counts, which the join drops anyway: the list only has to hold every key that matches.
      */
     @Nullable
     private static List<Object> distinctValues(Block keys, int limit, BlockFactory blockFactory) {
-        int positions = keys.getPositionCount();
-        Block[] distinct = null;
-        try (
-            BlockHash hash = BlockHash.build(List.of(new BlockHash.GroupSpec(0, keys.elementType())), blockFactory, CHUNK_POSITIONS, false)
-        ) {
-            for (int start = 0; start < positions; start += CHUNK_POSITIONS) {
-                try (Block chunk = keys.slice(start, Math.min(positions, start + CHUNK_POSITIONS))) {
-                    hash.add(new Page(chunk), IGNORE_GROUP_IDS);
-                }
-                // One more for the group of null.
-                if (hash.numKeys() > limit + 1) {
-                    return null;
-                }
-            }
-            try (IntVector selected = hash.nonEmpty()) {
-                distinct = hash.getKeys(selected);
-            }
+        Block[] distinct = AbstractInSubqueryJoin.dedupViaBlockHash(keys, blockFactory, limit);
+        if (distinct == null) {
+            return null;
+        }
+        try {
             Block values = distinct[0];
             List<Object> result = new ArrayList<>(values.getPositionCount());
             for (int p = 0; p < values.getPositionCount(); p++) {
@@ -243,34 +260,15 @@ final class InnerJoinKeyFilter {
                     result.add(toJavaObject(values, p));
                 }
             }
-            return result.size() > limit ? null : result;
+            return result;
         } finally {
-            if (distinct != null) {
-                Releasables.closeExpectNoException(distinct);
-            }
+            Releasables.closeExpectNoException(distinct);
         }
     }
 
     /**
-     * Only the keys matter, not which group each position is in.
-     */
-    private static final GroupingAggregatorFunction.AddInput IGNORE_GROUP_IDS = new GroupingAggregatorFunction.AddInput() {
-        @Override
-        public void add(int positionOffset, IntArrayBlock groupIds) {}
-
-        @Override
-        public void add(int positionOffset, IntBigArrayBlock groupIds) {}
-
-        @Override
-        public void add(int positionOffset, IntVector groupIds) {}
-
-        @Override
-        public void close() {}
-    };
-
-    /**
-     * Applies {@code condition} to the rows of {@code relation}, which {@code plan} reads through {@link Filter}, {@link Eval} and
-     * {@link Project}: in the filter right above it, or in a new one.
+     * Applies {@code condition} to the rows of {@code relation}, which {@code plan} reads through {@link Filter}, {@link Eval},
+     * {@link Project} and {@link Aggregate}: in the filter right above it, or in a new one.
      */
     private static LogicalPlan filterRelation(LogicalPlan plan, EsRelation relation, Expression condition) {
         if (plan == relation) {

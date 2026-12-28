@@ -626,6 +626,52 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
     }
 
     /**
+     * After a {@code STATS} grouped by the key, the join runs on the coordinator, and the filter goes below the {@code STATS}, which
+     * still runs on the data nodes. It drops only the rows of groups the join drops.
+     */
+    public void testInnerJoinAfterStatsByKeyFiltersLeftIndex() {
+        builder("""
+            FROM employees
+            | STATS c = COUNT(*) BY language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            | KEEP c, language_name
+            """).stages(KEY_FILTER_STAGES)
+            .since(HASH_JOIN_ON_DATA_NODES)
+            .hashJoinBuildSide(List.of(List.of(1, new BytesRef("English")), List.of(3, new BytesRef("Spanish"))))
+            .run();
+    }
+
+    /**
+     * A {@code STATS} grouped by an expression of a field, not by the field, gets no filter.
+     */
+    public void testInnerJoinAfterStatsByExpressionDoesNotFilterLeftIndex() {
+        builder("""
+            FROM employees
+            | STATS c = COUNT(*) BY language_code = languages * 2
+            | INNER JOIN (FROM languages) ON language_code
+            | KEEP c, language_name
+            """).stages(KEY_FILTER_STAGES)
+            .since(HASH_JOIN_ON_DATA_NODES)
+            .hashJoinBuildSide(List.of(List.of(2, new BytesRef("English")), List.of(6, new BytesRef("Spanish"))))
+            .run();
+    }
+
+    /**
+     * A key that the {@code STATS} computes, rather than groups by, gets no filter.
+     */
+    public void testInnerJoinOnAggregatedKeyDoesNotFilterLeftIndex() {
+        builder("""
+            FROM employees
+            | STATS language_code = MAX(languages) BY gender
+            | INNER JOIN (FROM languages) ON language_code
+            | KEEP gender, language_name
+            """).stages(KEY_FILTER_STAGES)
+            .since(HASH_JOIN_ON_DATA_NODES)
+            .hashJoinBuildSide(List.of(List.of(1, new BytesRef("English")), List.of(3, new BytesRef("Spanish"))))
+            .run();
+    }
+
+    /**
      * The subquery's result never leaves the coordinating cluster, so a left side that reads a remote cluster isn't filtered on it.
      */
     public void testInnerJoinWithRemoteLeftSideDoesNotFilterLeftIndex() {

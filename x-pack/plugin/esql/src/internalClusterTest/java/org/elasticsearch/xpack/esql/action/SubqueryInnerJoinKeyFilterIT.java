@@ -252,6 +252,35 @@ public class SubqueryInnerJoinKeyFilterIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
+     * After a {@code STATS} grouped by the key, the filter goes below the {@code STATS}. The subquery returns {@code m-4} to {@code m-9}
+     * and a NULL for marker 7. The group {@code m-4} counts two documents: marker 4, and marker 3, which holds {@code m-3} and
+     * {@code m-4}. The filter keeps marker 3, as one of its values is among the keys, so the count stays two, the same as without the
+     * filter. The groups {@code m-5}, {@code m-6}, {@code m-8} and {@code m-9} count one document each.
+     */
+    public void testStatsByMultivaluedKey() {
+        QueryResult filtered = runProfiled("""
+            FROM events
+            | STATS docs = COUNT(*) BY k_mv
+            | INNER JOIN (FROM events | WHERE marker >= 4 AND marker < 10 | KEEP k_mv) ON k_mv
+            | STATS groups = COUNT(*), total = SUM(docs)
+            """);
+
+        assertThat(filtered.rows(), equalTo(List.of(List.of(5L, 6L))));
+        assertThat("only the left rows with a key among the subquery's were read", filtered.rowsRead(), lessThan((long) DOCS));
+
+        updateClusterSettings(Settings.builder().put(PlannerSettings.IN_SUBQUERY_HASH_JOIN_THRESHOLD.getKey(), 0));
+        QueryResult unfiltered = runProfiled("""
+            FROM events
+            | STATS docs = COUNT(*) BY k_mv
+            | INNER JOIN (FROM events | WHERE marker >= 4 AND marker < 10 | KEEP k_mv) ON k_mv
+            | STATS groups = COUNT(*), total = SUM(docs)
+            """);
+
+        assertThat(unfiltered.rows(), equalTo(List.of(List.of(5L, 6L))));
+        assertThat("a threshold of 0 turns the filter off", unfiltered.rowsRead(), greaterThanOrEqualTo((long) DOCS));
+    }
+
+    /**
      * A {@code LEFT OUTER JOIN} keeps every left row, so it reads them all.
      */
     public void testLeftOuterJoinReadsEveryRow() {

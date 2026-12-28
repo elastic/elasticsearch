@@ -21,20 +21,22 @@ import java.io.IOException;
 /**
  * A {@code bool} of many {@code has_child} clauses must not be able to take a node down.
  *
- * <p>{@code has_child} is rewritten into a Lucene global ordinals join, which runs the child query on a plain {@code IndexSearcher}, so
- * nothing it allocates is charged to the request circuit breaker, and keeps what it collected until the request ends:
+ * <p>{@code has_child} is rewritten into a Lucene global ordinals join, which runs the child query on its own {@code IndexSearcher} and
+ * keeps what it collected until the request ends:
  * <ul>
  * <li>with {@code score_mode: none}, a {@code LongBitSet} of one bit per parent, about 62kb for {@link #PARENTS} parents;
  * <li>with a scoring {@code score_mode} such as {@code avg}, a float and an int per parent the child query reaches, about 4mb.
  * </ul>
  * Every clause is rewritten before the search starts, so a request holds what all of them collected at once, and with enough clauses more
- * than the heap. A case passes if the request either succeeds or is rejected by a circuit breaker and the node survives. Each case should
- * be run on its own, since a case that kills the node leaves the rest without one.
+ * than the heap. The rewrite charges the join to the request breaker under {@link #LABEL}, so a case passes if the small request succeeds
+ * and the large one is rejected under that label, with the node alive. Each case should be run on its own, since a case that kills the node
+ * leaves the rest without one.
  */
 public class HasChildHeapPressureIT extends SearchHeapPressureTestCase {
 
     private static final String INDEX = "has-child-heap-pressure";
     private static final int PARENTS = 500_000;
+    private static final String LABEL = "query[has_child]";
 
     @ClassRule
     public static ElasticsearchCluster cluster = heapConstrainedNode("256m").module("parent-join")
@@ -67,12 +69,12 @@ public class HasChildHeapPressureIT extends SearchHeapPressureTestCase {
 
     /** Each clause reaches nearly every parent and keeps a bit per parent. */
     public void testHasChildClausesWithoutScores() throws IOException {
-        assertTripsOnlyWhenLarge(n -> hasChildSearch(n, "none"), 20, 4000, null);
+        assertTripsOnlyWhenLarge(n -> hasChildSearch(n, "none"), 20, 4000, LABEL);
     }
 
     /** Each clause reaches nearly every parent and keeps a float and an int per parent. */
     public void testHasChildClausesWithAvgScores() throws IOException {
-        assertTripsOnlyWhenLarge(n -> hasChildSearch(n, "avg"), 2, 100, null);
+        assertTripsOnlyWhenLarge(n -> hasChildSearch(n, "avg"), 2, 100, LABEL);
     }
 
     /** A {@code bool} of {@code count} {@code has_child} clauses, each with a different child query so that they are not merged. */

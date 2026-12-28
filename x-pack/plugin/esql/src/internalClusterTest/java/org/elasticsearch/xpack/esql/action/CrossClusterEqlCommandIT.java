@@ -332,6 +332,7 @@ public class CrossClusterEqlCommandIT extends AbstractCrossClusterTestCase {
     }
 
     public void testRemoteLostAfterPlanningIsSkippedInAUnionWhicheverBranchFinishesFirst() throws Exception {
+        assumeTrue("Pragma does not work in release builds", Build.current().isSnapshot());
         setupUserEvents();
         setSkipUnavailable(REMOTE_CLUSTER_1, true);
         try {
@@ -550,7 +551,6 @@ public class CrossClusterEqlCommandIT extends AbstractCrossClusterTestCase {
     }
 
     private void setupRemoteEvents() throws IOException {
-        assumeTrue("EQL command is snapshot-only", Build.current().isSnapshot());
         setupClusters(2); // registers the remote connection and skip_unavailable settings
 
         // The EQL-shaped events live only on the remote cluster.

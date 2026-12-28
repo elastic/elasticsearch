@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.generator.command.source;
 
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.generator.Column;
 import org.elasticsearch.xpack.esql.generator.GenerationContext;
 import org.elasticsearch.xpack.esql.generator.QueryExecuted;
@@ -77,7 +76,6 @@ public class EqlGeneratorTests extends ESTestCase {
     }
 
     public void testGeneratesEveryModeAndRecordsItsShape() {
-        assumeEqlCommand();
         Set<Mode> modes = EnumSet.noneOf(Mode.class);
         for (int i = 0; i < 1000; i++) {
             CommandDescription description = generate(executor(COLUMNS, ROWS, Map.of("tags", 2)));
@@ -107,7 +105,6 @@ public class EqlGeneratorTests extends ESTestCase {
     }
 
     public void testMetadataClauseMatchesTheRecordedBranch() {
-        assumeEqlCommand();
         int withMetadata = 0;
         for (int i = 0; i < 1000; i++) {
             CommandDescription description = generate(executor(COLUMNS, ROWS, Map.of("tags", 2)));
@@ -116,13 +113,10 @@ public class EqlGeneratorTests extends ESTestCase {
             assertEquals(description.commandString(), String.join(", ", branch.metadata()), parsed[1] == null ? "" : parsed[1]);
             withMetadata += branch.metadata().isEmpty() ? 0 : 1;
         }
-        if (EsqlCapabilities.Cap.EQL_COMMAND_METADATA.isEnabled()) {
-            assertThat(withMetadata, greaterThan(0));
-        }
+        assertThat(withMetadata, greaterThan(0));
     }
 
     public void testTiebreakerIsASingleValuedNonNullLongInSource() {
-        assumeEqlCommand();
         int withTiebreaker = 0;
         for (int i = 0; i < 1000; i++) {
             CommandDescription description = generate(executor(COLUMNS, ROWS, Map.of("tags", 2)));
@@ -136,7 +130,6 @@ public class EqlGeneratorTests extends ESTestCase {
     }
 
     public void testSampleAndTimestampOptionsFollowTheMode() {
-        assumeEqlCommand();
         for (int i = 0; i < 1000; i++) {
             CommandDescription description = generate(executor(COLUMNS, ROWS, Map.of("tags", 2)));
             String options = options(description);
@@ -150,7 +143,6 @@ public class EqlGeneratorTests extends ESTestCase {
     }
 
     public void testOnlyUsesEligibleFieldsAndEscapesSampledValues() {
-        assumeEqlCommand();
         boolean escapedValue = false;
         for (int i = 0; i < 1000; i++) {
             CommandDescription description = generate(executor(COLUMNS, ROWS, Map.of("tags", 2)));
@@ -166,8 +158,6 @@ public class EqlGeneratorTests extends ESTestCase {
     }
 
     public void testSubqueryWrapsEqlAloneOrInAUnion() {
-        assumeEqlCommand();
-        assumeTrue("EQL in subqueries is snapshot-only", EsqlCapabilities.Cap.EQL_IN_SUBQUERY.isEnabled());
         int lone = 0;
         int unions = 0;
         for (int i = 0; i < 2000; i++) {
@@ -190,7 +180,6 @@ public class EqlGeneratorTests extends ESTestCase {
     }
 
     public void testSequencesNeedATimestampPresentInSource() {
-        assumeEqlCommand();
         List<List<Object>> rowsWithoutSource = new ArrayList<>();
         for (List<Object> row : ROWS) {
             List<Object> copy = new ArrayList<>(row);
@@ -204,7 +193,6 @@ public class EqlGeneratorTests extends ESTestCase {
     }
 
     public void testNeverUsesANullableTiebreaker() {
-        assumeEqlCommand();
         for (int i = 0; i < 500; i++) {
             CommandDescription description = generate(executor(COLUMNS, ROWS, Map.of("tags", 2), Map.of("pid", 1)));
             assertThat(description.commandString(), not(containsString("tiebreaker_field")));
@@ -212,7 +200,6 @@ public class EqlGeneratorTests extends ESTestCase {
     }
 
     public void testGeneratesEveryModeWhenAColumnIsNamedLikeASyntheticColumn() {
-        assumeEqlCommand();
         List<Column> columns = new ArrayList<>(COLUMNS);
         columns.add(columns.size() - 1, new Column("_sequence", "long", List.of()));
         List<List<Object>> rows = new ArrayList<>();
@@ -229,7 +216,6 @@ public class EqlGeneratorTests extends ESTestCase {
     }
 
     public void testNoFromBranchNextToEqlWhenATypeIsNotConvertible() {
-        assumeEqlCommand();
         List<Column> columns = new ArrayList<>(COLUMNS);
         columns.add(columns.size() - 1, new Column("location", "geo_point", List.of()));
         List<List<Object>> rows = new ArrayList<>();
@@ -245,8 +231,6 @@ public class EqlGeneratorTests extends ESTestCase {
     }
 
     public void testFromBranchNextToEqlWhenEveryTypeIsConvertible() {
-        assumeEqlCommand();
-        assumeTrue("EQL in subqueries is snapshot-only", EsqlCapabilities.Cap.EQL_IN_SUBQUERY.isEnabled());
         boolean fromBranch = false;
         for (int i = 0; i < 2000 && fromBranch == false; i++) {
             fromBranch = stripSetPrefix(generate(executor(COLUMNS, ROWS, Map.of("tags", 2)))).startsWith("FROM " + INDEX + ", (");
@@ -255,7 +239,6 @@ public class EqlGeneratorTests extends ESTestCase {
     }
 
     public void testNestedSourceObjectsCountAsInSource() {
-        assumeEqlCommand();
         List<Column> columns = List.of(new Column("source.ip", "ip", List.of()), new Column("_source", "_source", List.of()));
         List<List<Object>> rows = List.of(
             row("10.0.0.1", Map.of("source", Map.of("ip", "10.0.0.1"))),
@@ -269,7 +252,6 @@ public class EqlGeneratorTests extends ESTestCase {
     }
 
     public void testFallsBackToFromWhenNoFieldHasSampledValues() {
-        assumeEqlCommand();
         List<Column> columns = List.of(new Column("missing", "keyword", List.of()), new Column("_source", "_source", List.of()));
         List<List<Object>> rows = List.of(row(null, Map.of()), row(null, Map.of()));
         CommandDescription description = generate(executor(columns, rows, Map.of()));
@@ -277,7 +259,6 @@ public class EqlGeneratorTests extends ESTestCase {
     }
 
     public void testOnlyGeneratesSamplesWithoutASingleValuedDateField() {
-        assumeEqlCommand();
         for (int i = 0; i < 200; i++) {
             CommandDescription description = generate(executor(COLUMNS, ROWS, Map.of("@timestamp", 2)));
             assertThat(description.commandString(), branch(description).mode(), equalTo(Mode.SAMPLE));
@@ -363,10 +344,6 @@ public class EqlGeneratorTests extends ESTestCase {
     public void testValidateOutputDelegatesTheFromFallback() {
         CommandDescription from = new CommandDescription("from", FromGenerator.INSTANCE, "from " + INDEX, Map.of());
         assertTrue(EqlGenerator.INSTANCE.validateOutput(List.of(), from, null, null, columns("host"), List.of()).success());
-    }
-
-    private static void assumeEqlCommand() {
-        assumeTrue("the EQL command is snapshot-only", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
     }
 
     private static List<Object> row(Object... values) {

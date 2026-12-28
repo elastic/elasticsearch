@@ -50,7 +50,14 @@ enum DateFormat {
     Unix {
         @Override
         Function<String, ZonedDateTime> getFunction(String format, ZoneId timezone, Locale locale) {
-            return date -> Instant.ofEpochMilli((long) (Double.parseDouble(date) * 1000.0)).atZone(timezone);
+            return date -> {
+                double millis = Double.parseDouble(date) * 1000.0;
+                // casting NaN or an out of range double to long doesn't fail, it silently returns 0 or the closest long
+                if ((millis >= Long.MIN_VALUE && millis < Long.MAX_VALUE) == false) {
+                    throw new IllegalArgumentException("timestamp [" + date + "] is out of range");
+                }
+                return Instant.ofEpochMilli((long) millis).atZone(timezone);
+            };
         }
     },
     UnixMs {

@@ -286,6 +286,25 @@ public class DateProcessorTests extends ESTestCase {
         assertThat(ingestDocument.getFieldValue("date_as_date", String.class), equalTo("1970-01-01T00:16:40.500Z"));
     }
 
+    public void testUnixNonFiniteTimestamp() {
+        DateProcessor dateProcessor = new DateProcessor(
+            randomAlphaOfLength(10),
+            null,
+            templatize(ZoneOffset.UTC),
+            templatize(randomLocale(random())),
+            "date_as_string",
+            List.of("UNIX"),
+            "date_as_date"
+        );
+        String value = randomFrom("NaN", "Infinity", "-Infinity");
+        Map<String, Object> document = new HashMap<>();
+        document.put("date_as_string", value);
+        IngestDocument ingestDocument = RandomDocumentPicks.randomIngestDocument(random(), document);
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> dateProcessor.execute(ingestDocument));
+        assertThat(e.getMessage(), equalTo("unable to parse date [" + value + "]"));
+        assertFalse(ingestDocument.hasField("date_as_date"));
+    }
+
     public void testEpochMillis() {
         DateProcessor dateProcessor = new DateProcessor(
             randomAlphaOfLength(10),

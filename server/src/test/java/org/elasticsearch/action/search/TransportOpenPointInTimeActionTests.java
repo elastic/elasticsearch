@@ -13,6 +13,7 @@ import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.ResolvedIndexExpression;
 import org.elasticsearch.action.ResolvedIndexExpressions;
 import org.elasticsearch.action.admin.indices.resolve.ResolveIndexAction;
@@ -21,12 +22,14 @@ import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.VersionInformation;
+import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.rest.action.search.SearchResponseMetrics;
 import org.elasticsearch.search.SearchResponseUtils;
@@ -82,6 +85,86 @@ public class TransportOpenPointInTimeActionTests extends ESTestCase {
         SearchRequest opened = openPit(request, new IllegalStateException("unused"), true, resolutionReached);
         assertThat(opened.indices(), arrayContaining("logs-000001"));
         assertFalse("an origin-only open must not ask the linked project to resolve", resolutionReached.get());
+    }
+
+    /** A user may be able to read {@code index} only through {@code alias}, and the cluster doesn't report an alias without a filter. */
+    public void testARemoteShardOpensUnderTheAliasThatLeadsToIt() {
+        assertThat(namesToOpen(remoteShard("index"), "remote:alias"), arrayContaining("alias"));
+    }
+
+    /** Any of them may be the one that leads to the shard. */
+    public void testARemoteShardOpensUnderEveryAliasOfTheRequest() {
+        assertThat(namesToOpen(remoteShard("index"), "remote:alias", "remote:data-stream"), arrayContaining("alias", "data-stream"));
+    }
+
+    public void testARemoteShardWhoseIndexIsRequestedOpensUnderIt() {
+        assertThat(namesToOpen(remoteShard("index"), "remote:index", "remote:alias"), arrayContaining("index"));
+    }
+
+    /** Another index of the request can't lead to the shard. */
+    public void testARemoteShardBehindAnAliasLeavesOutTheRequestedIndices() {
+        SearchShardIterator behindTheAlias = remoteShard("index");
+        List<SearchShardIterator> shards = List.of(behindTheAlias, remoteShard("other-index"));
+        OpenPointInTimeRequest request = new OpenPointInTimeRequest("remote:alias", "remote:other-index");
+        var names = TransportOpenPointInTimeAction.remoteNames(request, shards);
+        assertThat(TransportOpenPointInTimeAction.namesToOpen(behindTheAlias, names).indices(), arrayContaining("alias"));
+    }
+
+    public void testARemoteShardKeepsTheAliasWithAFilter() {
+        SearchShardIterator shard = shard("remote", "index", "filtered-alias");
+        assertThat(namesToOpen(shard, "remote:filtered-alias", "remote:other-alias"), arrayContaining("filtered-alias"));
+    }
+
+    /** These can match more than the user may read, and security doesn't replace them in a request to one shard. */
+    public void testARemoteShardOpensUnderItsIndexIfANameIsAnExpression() {
+        for (String expression : List.of(
+            "remote:al*",
+            "remote:-other",
+            "remote:<index-{now/d}>",
+            "remote:_all",
+            "remote:logs::failures",
+            "rem*:x"
+        )) {
+            assertThat(expression, namesToOpen(remoteShard("index"), "remote:alias", expression), arrayContaining("index"));
+        }
+    }
+
+    /** The remote cluster drops a name the user may not read. The request for the shard would be denied for it. */
+    public void testARemoteShardOpensUnderItsIndexIfTheRequestIgnoresUnavailableNames() {
+        SearchShardIterator shard = remoteShard("index");
+        OpenPointInTimeRequest request = new OpenPointInTimeRequest("remote:alias", "remote:denied").indicesOptions(
+            IndicesOptions.lenientExpandOpen()
+        );
+        var names = TransportOpenPointInTimeAction.remoteNames(request, List.of(shard));
+        assertThat(TransportOpenPointInTimeAction.namesToOpen(shard, names).indices(), arrayContaining("index"));
+    }
+
+    /** This cluster knows the alias that leads to a shard of its own. */
+    public void testALocalShardKeepsItsNames() {
+        assertThat(namesToOpen(shard(null, "index", "index"), "alias", "remote:alias"), arrayContaining("index"));
+    }
+
+    public void testARemoteShardIgnoresTheNamesOfOtherClusters() {
+        assertThat(namesToOpen(remoteShard("index"), "alias", "other-remote:alias"), arrayContaining("index"));
+    }
+
+    private static String[] namesToOpen(SearchShardIterator shard, String... requested) {
+        var names = TransportOpenPointInTimeAction.remoteNames(new OpenPointInTimeRequest(requested), List.of(shard));
+        return TransportOpenPointInTimeAction.namesToOpen(shard, names).indices();
+    }
+
+    private static SearchShardIterator remoteShard(String index) {
+        return shard("remote", index, index);
+    }
+
+    private static SearchShardIterator shard(String clusterAlias, String index, String... names) {
+        return new SearchShardIterator(
+            clusterAlias,
+            new ShardId(index, index + "-uuid", 0),
+            List.of(),
+            new OriginalIndices(names, SearchRequest.DEFAULT_INDICES_OPTIONS),
+            SplitShardCountSummary.UNSET
+        );
     }
 
     private void assertOpenKeepsUnresolvedLinkedProject(Exception linkedFailure, boolean connected, boolean partial) {

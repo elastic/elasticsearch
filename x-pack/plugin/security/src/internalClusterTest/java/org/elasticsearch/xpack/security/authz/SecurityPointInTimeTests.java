@@ -145,29 +145,83 @@ public class SecurityPointInTimeTests extends SecurityIntegTestCase {
     }
 
     /**
-     * A user who can't search the indices of a point in time can't renew it, but can still close it.
+     * A renewal takes the privilege on some index, not on the indices of the point in time. The user still can't search it.
      */
-    public void testCannotRenewPointInTimeOnInaccessibleIndex() {
+    public void testRenewPointInTimeWithoutPrivilegesOnItsIndices() {
         createSecurityIndexWithWaitForActiveShards();
         final SecureString password = SecuritySettingsSourceField.TEST_PASSWORD_SECURE_STRING;
         createReadUser("owner", "read-owned", "owned", password);
         createReadUser("outsider", "read-other", "other", password);
-        createIndex("owned", "other");
+        createIndex("owned", 5, 0);
+        createIndex("other");
         ensureGreen("owned", "other");
 
         BytesReference pit = openPointInTime("owner", password, TimeValue.timeValueMinutes(1), "owned");
         var outsider = client().filterWithHeader(Map.of(BASIC_AUTH_HEADER, basicAuthHeaderValue("outsider", password)));
+        RenewPointInTimeResponse renewal = outsider.execute(
+            TransportRenewPointInTimeAction.TYPE,
+            new RenewPointInTimeRequest(pit, TimeValue.timeValueMinutes(5))
+        ).actionGet();
+        assertThat("every node renewed its readers", renewal.renewed(), equalTo(5));
         ElasticsearchSecurityException denied = expectThrows(
             ElasticsearchSecurityException.class,
-            () -> outsider.execute(TransportRenewPointInTimeAction.TYPE, new RenewPointInTimeRequest(pit, TimeValue.timeValueMinutes(5)))
+            outsider.prepareSearch().setPointInTime(new PointInTimeBuilder(pit))
+        );
+        assertThat(denied.status(), equalTo(RestStatus.FORBIDDEN));
+        assertTrue(outsider.execute(TransportClosePointInTimeAction.TYPE, new ClosePointInTimeRequest(pit)).actionGet().isSucceeded());
+    }
+
+    /**
+     * A user who may read nothing can't keep the readers of another user open. Closing them only releases resources, so it's allowed.
+     */
+    public void testCannotRenewPointInTimeWithoutAReadPrivilege() {
+        createSecurityIndexWithWaitForActiveShards();
+        final SecureString password = SecuritySettingsSourceField.TEST_PASSWORD_SECURE_STRING;
+        createReadUser("owner", "read-owned", "owned", password);
+        new PutRoleRequestBuilder(client()).name("monitor-owned")
+            .addIndices(new String[] { "owned" }, new String[] { "monitor" }, null, null, null, randomBoolean())
+            .get();
+        createUser("monitor", "monitor-owned", password);
+        createIndex("owned");
+        ensureGreen("owned");
+
+        BytesReference pit = openPointInTime("owner", password, TimeValue.timeValueMinutes(1), "owned");
+        var monitor = client().filterWithHeader(Map.of(BASIC_AUTH_HEADER, basicAuthHeaderValue("monitor", password)));
+        ElasticsearchSecurityException denied = expectThrows(
+            ElasticsearchSecurityException.class,
+            () -> monitor.execute(TransportRenewPointInTimeAction.TYPE, new RenewPointInTimeRequest(pit, TimeValue.timeValueMinutes(5)))
                 .actionGet()
         );
         assertThat(denied.status(), equalTo(RestStatus.FORBIDDEN));
         assertThat(
             denied.getMessage(),
-            containsString("action [indices:data/read/renew_point_in_time] is unauthorized for user [outsider]")
+            containsString("action [indices:data/read/renew_point_in_time] is unauthorized for user [monitor]")
         );
-        assertTrue(outsider.execute(TransportClosePointInTimeAction.TYPE, new ClosePointInTimeRequest(pit)).actionGet().isSucceeded());
+        assertTrue(monitor.execute(TransportClosePointInTimeAction.TYPE, new ClosePointInTimeRequest(pit)).actionGet().isSucceeded());
+    }
+
+    /**
+     * A user who reads an index only through an alias opens a point in time on the alias, and renews it.
+     */
+    public void testRenewPointInTimeOpenedThroughAnAlias() {
+        createSecurityIndexWithWaitForActiveShards();
+        final SecureString password = SecuritySettingsSourceField.TEST_PASSWORD_SECURE_STRING;
+        createReadUser("alias-reader", "read-alias", "the-alias", password);
+        createIndex("behind", 5, 0);
+        assertAcked(indicesAdmin().prepareAliases(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT).addAlias("behind", "the-alias"));
+        ensureGreen("behind");
+
+        BytesReference pit = openPointInTime("alias-reader", password, TimeValue.timeValueMinutes(1), "the-alias");
+        var reader = client().filterWithHeader(Map.of(BASIC_AUTH_HEADER, basicAuthHeaderValue("alias-reader", password)));
+        try {
+            RenewPointInTimeResponse renewal = reader.execute(
+                TransportRenewPointInTimeAction.TYPE,
+                new RenewPointInTimeRequest(pit, TimeValue.timeValueMinutes(5))
+            ).actionGet();
+            assertThat(renewal.renewed(), equalTo(5));
+        } finally {
+            reader.execute(TransportClosePointInTimeAction.TYPE, new ClosePointInTimeRequest(pit)).actionGet();
+        }
     }
 
     public void testPointInTimeReaderMustMatchAuthorizedShard() {

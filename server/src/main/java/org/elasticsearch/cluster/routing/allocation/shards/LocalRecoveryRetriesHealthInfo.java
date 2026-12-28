@@ -18,8 +18,8 @@ import java.io.IOException;
 import java.util.Map;
 
 /// Unused -- only kept to preserve the deserialization format for [org.elasticsearch.health.node.HealthInfo] and
-/// [org.elasticsearch.health.node.UpdateHealthInfoCacheAction.Request]'s `discardLegacyLocalRecoveryRetriesHealthInfo`
-/// compatibility shim. Safe to delete once that shim is removed.
+/// [org.elasticsearch.health.node.UpdateHealthInfoCacheAction.Request]. Safe to delete once that shim is removed,
+/// see `transportHasLegacyLocalRetries` in [org.elasticsearch.health.node.HealthInfo].
 public record LocalRecoveryRetriesHealthInfo(Map<ShardAllocationId, Integer> localRetries) implements Writeable {
 
     public static final LocalRecoveryRetriesHealthInfo EMPTY = new LocalRecoveryRetriesHealthInfo(Map.of());

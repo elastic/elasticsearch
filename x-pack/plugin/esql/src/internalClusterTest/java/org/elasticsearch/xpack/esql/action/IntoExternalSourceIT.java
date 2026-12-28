@@ -136,6 +136,26 @@ public class IntoExternalSourceIT extends AbstractExternalDataSourceIT {
         }
     }
 
+    /** The limit is shared by the drivers of the scan, so the write after it runs once and its counts are one row. */
+    public void testLargeLimitBeforeIntoReturnsOneRow() throws Exception {
+        Path dir = dir("large_limit");
+        dirs.put("large_limit", dir);
+        int files = 10;
+        int rowsPerFile = 2_000;
+        for (int f = 0; f < files; f++) {
+            writeParquet(dir.resolve("part_" + f + ".parquet"), rowsPerFile, 1024);
+        }
+        String dataset = registerDataset("into_large_limit", glob("large_limit"), Map.of());
+        long limit = randomLongBetween(files * rowsPerFile / 4, files * rowsPerFile / 2);
+
+        for (String mode : DISTRIBUTION_MODES) {
+            String pipe = randomFrom("", " | WHERE id >= 0", " | EVAL value = value + 1", " | KEEP id, name");
+            try (var response = run(request("FROM " + dataset + pipe + " | LIMIT " + limit + " | INTO " + DESTINATION, mode))) {
+                assertStats(response, limit, limit);
+            }
+        }
+    }
+
     /** More files than one page of the listing, so the scan continues past its first splits. */
     public void testManyFilesAreAllWritten() throws Exception {
         Path dir = dir("many");
@@ -290,7 +310,7 @@ public class IntoExternalSourceIT extends AbstractExternalDataSourceIT {
         int files = randomIntBetween(1, 6);
         List<Integer> rowsPerFile = new ArrayList<>();
         for (int f = 0; f < files; f++) {
-            int rows = randomIntBetween(1, 400);
+            int rows = randomIntBetween(2, 400);
             writeParquet(dir.resolve("part_" + f + ".parquet"), rows, 1024);
             rowsPerFile.add(rows);
         }

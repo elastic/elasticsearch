@@ -81,6 +81,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
+import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
@@ -1406,25 +1407,15 @@ public class ExternalDistributionTests extends ESTestCase {
         assertTrue(ExternalDistributionStrategy.needsGatherBoundary(new FragmentExec(new LimitBy(SRC, limitExpr, external, List.of()))));
     }
 
-    /** An INTO that writes in the fragment reports counts per driver chain, like a partial aggregation. */
-    public void testNeedsGatherBoundaryIncludesIntoInFragment() {
+    /** An INTO reports counts per driver chain, like a partial aggregation, whether it writes in the fragment or after a LIMIT. */
+    public void testNeedsGatherBoundaryIncludesInto() {
         ExternalRelation external = createExternalRelation();
-        Into into = new Into(SRC, external, "dst", IntoOptions.DEFAULT);
-        Mapper mapper = new Mapper();
-
-        PhysicalPlan mapped = mapper.map(new Versioned<>(into, TransportVersion.current()));
-        assertTrue(ExternalDistributionStrategy.needsGatherBoundary(mapped));
-        assertTrue(ExternalDistributionStrategy.hasReducingOperator(mapped));
-    }
-
-    /** After a LIMIT the write runs once on the coordinator, so the scan keeps its collapsed limit-only path. */
-    public void testNeedsGatherBoundaryExcludesIntoAfterLimit() {
-        ExternalRelation external = createExternalRelation();
-        Limit limit = new Limit(SRC, new Literal(SRC, 10, DataType.INTEGER), external);
-        Into into = new Into(SRC, limit, "dst", IntoOptions.DEFAULT);
+        LogicalPlan source = randomBoolean() ? external : new Limit(SRC, new Literal(SRC, 10, DataType.INTEGER), external);
+        Into into = new Into(SRC, source, "dst", IntoOptions.DEFAULT);
 
         PhysicalPlan mapped = new Mapper().map(new Versioned<>(into, TransportVersion.current()));
-        assertFalse(ExternalDistributionStrategy.needsGatherBoundary(mapped));
+        assertTrue(ExternalDistributionStrategy.needsGatherBoundary(mapped));
+        assertTrue(ExternalDistributionStrategy.hasReducingOperator(mapped));
     }
 
     public void testHasCollapsibleExternalExchangeFalseWithoutExchange() {

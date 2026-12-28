@@ -25,12 +25,12 @@ import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.into.IntoOptions;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
-import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
+import org.elasticsearch.xpack.esql.plan.physical.IntoExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitByExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
@@ -117,9 +117,9 @@ public class AdaptiveStrategyTests extends ESTestCase {
         assertFalse(AdaptiveStrategy.isLimitOnly(createPlanWithAggregation()));
     }
 
-    /** An INTO writes in the fragment, so a few splits already go to workers, which write in parallel. */
+    /** An INTO needs a gather, so a few splits already go to workers, which write in parallel. */
     public void testIntoWithFewSplitsDistributes() {
-        PhysicalPlan planWithInto = new FragmentExec(new Into(Source.EMPTY, EsqlTestUtils.emptySource(), "dst", IntoOptions.DEFAULT));
+        PhysicalPlan planWithInto = intoPlan();
         int nodes = randomIntBetween(2, 4);
         int splits = randomIntBetween(2, nodes);
 
@@ -131,8 +131,20 @@ public class AdaptiveStrategyTests extends ESTestCase {
         assertEquals(splits, totalAssigned(plan));
     }
 
+    private static PhysicalPlan intoPlan() {
+        return new IntoExec(
+            Source.EMPTY,
+            createExternalSourceExec(),
+            "dst",
+            IntoOptions.DEFAULT,
+            List.of(),
+            List.of(),
+            IntoExec.Mode.MERGE_STATS
+        );
+    }
+
     public void testIntoWithOneOrNoSplitsStaysLocal() {
-        PhysicalPlan planWithInto = new FragmentExec(new Into(Source.EMPTY, EsqlTestUtils.emptySource(), "dst", IntoOptions.DEFAULT));
+        PhysicalPlan planWithInto = intoPlan();
 
         ExternalDistributionPlan plan = strategy.planDistribution(
             new ExternalDistributionContext(planWithInto, createSplits(randomIntBetween(0, 1)), createNodes(3), QueryPragmas.EMPTY)

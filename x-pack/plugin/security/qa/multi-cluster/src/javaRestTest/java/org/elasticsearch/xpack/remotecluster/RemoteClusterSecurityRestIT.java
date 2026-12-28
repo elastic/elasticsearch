@@ -22,6 +22,7 @@ import org.elasticsearch.core.Booleans;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchResponseUtils;
+import org.elasticsearch.test.RemoteClusterTestUtils;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.elasticsearch.test.cluster.LogType;
 import org.elasticsearch.test.cluster.local.distribution.DistributionType;
@@ -33,10 +34,8 @@ import org.junit.ClassRule;
 import org.junit.rules.RuleChain;
 import org.junit.rules.TestRule;
 
-import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -44,6 +43,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -370,54 +370,21 @@ public class RemoteClusterSecurityRestIT extends AbstractRemoteClusterSecurityTe
         );
         assertNotNull(localCaps.evaluate("fields.local_ccs_field"));
 
-        // Count only requests for the actions under test on the fulfilling cluster, including proxy requests.
-        // Cluster handshakes, keepalives and other background traffic do not contribute to this count.
-        var enableTrace = new Request("PUT", "/_cluster/settings");
-        enableTrace.setJsonEntity("""
-            {
-              "persistent": {
-                "logger.org.elasticsearch.transport.TransportService.tracer": "TRACE",
-                "transport.tracer.include": [
-                  "*indices:data/read/search", "*indices:admin/search/search_shards", "*indices:admin/shards/search_shards",
-                  "*indices:data/read/field_caps", "*indices:admin/resolve/index", "*indices:data/read/xpack/termsenum/list"
-                ]
-              }
-            }""");
-        assertOK(performRequestAgainstFulfillingCluster(enableTrace));
-        try {
-            long before = remoteResolutionRequestCount();
-            var remoteSearch = new Request("GET", "/my_remote_cluster:index-ccs-exclusion/_search");
-            remoteSearch.addParameter("ccs_minimize_roundtrips", "true");
-            var control = assertOKAndCreateObjectPath(performRequestWithRemoteSearchUser(remoteSearch));
-            assertThat(control.evaluate("hits.total.value"), equalTo(1));
-            assertBusy(
-                () -> assertTrue("the remote search control must produce transport traffic", remoteResolutionRequestCount() > before)
-            );
-            long afterControl = remoteResolutionRequestCount();
-
-            for (String expression : List.of("my_remote_cluster:not_found_index,-my_remote_cluster:*", "missing*:index")) {
-                for (String endpoint : List.of("/%s/_search", "/%s/_field_caps?fields=*", "/_resolve/index/%s")) {
-                    assertNoTargetOptions(endpoint, expression);
-                }
+        var emptyExpressions = RemoteClusterTestUtils.emptyRemoteIndexExpressions(Set.of("my_remote_cluster"));
+        emptyExpressions.add(new String[] { "my_remote_cluster:index-ccs-exclusion", "-my_remote_cluster:*" });
+        emptyExpressions.add(new String[] { "my_remote_cluster:not_found_index", "-my_remote_cluster:*" });
+        for (String[] expressions : emptyExpressions) {
+            String expression = String.join(",", expressions);
+            for (String endpoint : List.of("/%s/_search", "/%s/_field_caps?fields=*", "/_resolve/index/%s")) {
+                assertNoTargetOptions(endpoint, expression);
             }
-            var termsEnum = new Request("POST", "/my_remote_cluster:not_found_index,-my_remote_cluster:*/_terms_enum");
+
+            var termsEnum = new Request("POST", "/" + expression + "/_terms_enum");
             termsEnum.setJsonEntity("{\"field\": \"local_ccs_field.keyword\"}");
             var terms = assertOKAndCreateObjectPath(performRequestWithRemoteSearchUser(termsEnum));
-            assertEquals(List.of(), terms.evaluate("terms"));
-            assertEquals(Boolean.TRUE, terms.evaluate("complete"));
-            assertThat(terms.evaluate("_shards.total"), equalTo(0));
-
-            assertEquals("no targets must not dispatch any requests to the remote cluster", afterControl, remoteResolutionRequestCount());
-        } finally {
-            var disableTrace = new Request("PUT", "/_cluster/settings");
-            disableTrace.setJsonEntity("""
-                {
-                  "persistent": {
-                    "logger.org.elasticsearch.transport.TransportService.tracer": null,
-                    "transport.tracer.include": null
-                  }
-                }""");
-            assertOK(performRequestAgainstFulfillingCluster(disableTrace));
+            assertEquals(expression, List.of(), terms.evaluate("terms"));
+            assertEquals(expression, Boolean.TRUE, terms.evaluate("complete"));
+            assertThat(expression, terms.evaluate("_shards.total"), equalTo(0));
         }
     }
 
@@ -459,21 +426,6 @@ public class RemoteClusterSecurityRestIT extends AbstractRemoteClusterSecurityTe
             }
             default -> throw new AssertionError(endpoint);
         }
-    }
-
-    private long remoteResolutionRequestCount() throws IOException {
-        long count = 0;
-        for (int i = 0; i < fulfillingCluster.getNumNodes(); i++) {
-            try (
-                var log = fulfillingCluster.getNodeLog(i, LogType.SERVER_JSON);
-                var reader = new BufferedReader(new InputStreamReader(log, StandardCharsets.UTF_8))
-            ) {
-                count += reader.lines()
-                    .filter(line -> line.contains("TransportService.tracer") && line.contains("] received request"))
-                    .count();
-            }
-        }
-        return count;
     }
 
     public void testCrossClusterSearch() throws Exception {

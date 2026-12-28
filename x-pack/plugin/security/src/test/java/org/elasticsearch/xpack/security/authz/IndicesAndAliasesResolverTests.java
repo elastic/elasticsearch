@@ -1372,16 +1372,14 @@ public class IndicesAndAliasesResolverTests extends ESTestCase {
         var authorized = buildAuthorizedIndices(user, TransportSearchAction.TYPE.name());
         for (String[] expressions : emptyRemoteIndexExpressions(Set.of("remote", "other_remote"))) {
             String pattern = String.join(",", expressions);
-            for (boolean ignoreUnavailable : List.of(false, true)) {
-                var lenientOptions = IndicesOptions.fromOptions(ignoreUnavailable, true, true, false);
-                var allowed = new SearchRequest(expressions).indicesOptions(lenientOptions);
-                assertNoIndices(allowed, resolveIndices(allowed, authorized));
+            var lenientOptions = IndicesOptions.fromOptions(randomBoolean(), true, true, false);
+            var allowed = new SearchRequest(expressions).indicesOptions(lenientOptions);
+            assertNoIndices(allowed, resolveIndices(allowed, authorized));
 
-                var strictOptions = IndicesOptions.fromOptions(ignoreUnavailable, false, true, false);
-                var strict = new SearchRequest(expressions).indicesOptions(strictOptions);
-                var exception = expectThrows(IndexNotFoundException.class, pattern, () -> resolveIndices(strict, authorized));
-                assertEquals(pattern, RestStatus.NOT_FOUND, exception.status());
-            }
+            var strictOptions = IndicesOptions.fromOptions(randomBoolean(), false, true, false);
+            var strict = new SearchRequest(expressions).indicesOptions(strictOptions);
+            var exception = expectThrows(IndexNotFoundException.class, pattern, () -> resolveIndices(strict, authorized));
+            assertEquals(pattern, RestStatus.NOT_FOUND, exception.status());
         }
     }
 

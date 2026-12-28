@@ -1567,6 +1567,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             footerBytes.put(cacheKey, availableTail);
         } else if (exactLen <= maxEntry) {
             footerBytes.put(cacheKey, Arrays.copyOfRange(availableTail, availableTail.length - exactLen, availableTail.length));
+        } else {
+            footerBytes.recordBytesFromSource(cacheKey, exactLen);
         }
     }
 
@@ -6535,10 +6537,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             if (hasNext() == false) {
                 throw new NoSuchElementException();
             }
-            int effectiveBatch = batchSize;
-            if (rowBudget != FormatReader.NO_LIMIT) {
-                effectiveBatch = Math.min(effectiveBatch, rowBudget);
-            }
+            // Cap input to remaining rowBudget on the baseline path so rows past LIMIT are neither
+            // decoded nor charged to skip_row error budgets (dropped rows only shrink output).
+            int effectiveBatch = rowBudget != FormatReader.NO_LIMIT ? Math.min(batchSize, rowBudget) : batchSize;
             int rowsToRead = (int) Math.min(effectiveBatch, rowsRemainingInGroup);
             // Pre-decrement snapshot of the in-block index of this batch's first row. Used to
             // synthesise the {@code _rowPosition} block when present in the projection. The
@@ -6643,7 +6644,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     throw e;
                 }
             }
+            Page page = new Page(blocks);
             if (rowBudget != FormatReader.NO_LIMIT) {
+                assert producedRows <= rowBudget : "baseline input cap must bound producedRows by rowBudget";
                 rowBudget -= producedRows;
             }
             if (counters != null) {
@@ -6652,7 +6655,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             // Emit only after the page is fully built: if any column read above threw, we
             // should not warn about absent columns — no data was produced for this batch.
             emitAbsentColumnWarningsOnce();
-            return new Page(blocks);
+            return page;
         }
 
         private void validateListColumnsExhausted() {

@@ -559,7 +559,6 @@ public class RemoteClusterSecurityEsqlIT extends AbstractRemoteClusterSecurityTe
      */
     @SuppressWarnings("unchecked")
     public void testCrossClusterEqlCommandWithRemoteDLSAndFLS() throws Exception {
-        assumeTrue("EQL command is snapshot-only", Build.current().isSnapshot());
         configureRemoteCluster();
         populateData();
 
@@ -647,7 +646,6 @@ public class RemoteClusterSecurityEsqlIT extends AbstractRemoteClusterSecurityTe
     }
 
     public void testCrossClusterEqlCommandSequencesSamplesAndMixedPatterns() throws Exception {
-        assumeTrue("EQL command is snapshot-only", Build.current().isSnapshot());
         configureRemoteCluster();
         populateData();
         createEqlEvents(fulfillingClusterClient, """

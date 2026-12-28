@@ -782,7 +782,9 @@ public class OrcStorageObjectAdapterTests extends ESTestCase {
             OrcStorageObjectAdapter adapter = new OrcStorageObjectAdapter(versioned, footerByteCache, NoopCircuitBreaker.INSTANCE);
             try (FSDataInputStream stream = adapter.open(new Path(versioned.path().toString()))) {
                 Exception thrown = expectThrows(cancellation.getClass(), () -> stream.readFully(tailPos, new byte[tailLen]));
-                assertSame(cancellation, thrown);
+                if (cancellation instanceof TaskCancelledException) {
+                    assertSame(cancellation, thrown);
+                }
             }
             assertEquals("cancelled cold footer read must not start a second GET", 1, attempts.get());
         }

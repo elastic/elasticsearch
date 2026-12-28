@@ -4231,7 +4231,8 @@ public class EsqlSession {
         }
         String writeIndex = destination.getWriteIndex().getName();
         for (EsRelation source : into.child().collect(EsRelation.class)) {
-            if (source.concreteQualifiedIndices().contains(writeIndex)) {
+            // Not concreteQualifiedIndices(), which is empty when none of the indices read has mappings
+            if (source.concreteIndices().getOrDefault(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY, List.of()).contains(writeIndex)) {
                 String message = "INTO destination [{}] is also read by the query, through [{}]";
                 throw new VerificationException(List.of(Failure.fail(into, message, into.destination(), source.indexPattern())));
             }

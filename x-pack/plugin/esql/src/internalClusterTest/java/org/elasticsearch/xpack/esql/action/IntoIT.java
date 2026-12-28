@@ -837,6 +837,24 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    // A destination without mappings is resolved with no index properties, but it is still read by the query
+    public void testDestinationWithoutMappingsCannotAlsoBeRead() {
+        createSource();
+        assertAcked(indicesAdmin().prepareDelete(DESTINATION));
+        assertAcked(indicesAdmin().prepareCreate(DESTINATION).setSettings(destinationSettings(IndexMode.STANDARD)));
+
+        for (String query : List.of(
+            "FROM " + DESTINATION + " | INTO " + DESTINATION,
+            "FROM " + SOURCE + ", (FROM " + DESTINATION + ") | INTO " + DESTINATION
+        )) {
+            VerificationException e = expectThrows(VerificationException.class, () -> run(query).close());
+            assertThat(
+                e.getMessage(),
+                containsString("INTO destination [" + DESTINATION + "] is also read by the query, through [" + DESTINATION + "]")
+            );
+        }
+    }
+
     public void testFromShardFailureFailsEvenWithPartialResults() {
         // The failing index has no @timestamp, so it sorts first on its node and no row may be written after it
         String node = clusterService().state().nodes().getDataNodes().values().iterator().next().getName();

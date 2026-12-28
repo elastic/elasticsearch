@@ -348,6 +348,22 @@ public class NodeIndicesStats implements Writeable, ChunkedToXContent {
         return statsByShard.get(index);
     }
 
+    /**
+     * The stats of each index that are not those of its shards, such as the coordination load of the queries this node coordinates
+     * for it. An index with none is left out.
+     */
+    public Map<Index, CommonStats> getStatsByIndex() {
+        return Collections.unmodifiableMap(statsByIndex);
+    }
+
+    /**
+     * The project of an index of {@link #getStatsByIndex()}, or {@code null} if the stats do not know it.
+     */
+    @Nullable
+    public ProjectId getProjectId(Index index) {
+        return projectsByIndex.get(index);
+    }
+
     static final class Fields {
         static final String INDICES = "indices";
         static final String SHARDS = "shards";

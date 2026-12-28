@@ -29,6 +29,7 @@ import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.operator.ProfileSchema;
 import org.elasticsearch.compute.operator.fetch.FetchGather;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.logging.LogManager;
@@ -67,7 +68,8 @@ import java.util.Set;
  * only store them. The driver thread then puts the fetched columns next to the rows, with the block factory of the driver.
  * <p>
  * A fetch that fails, because a context is gone, a node rejected the request or a node left, fails the query, also when
- * the query allows partial results.
+ * the query allows partial results. The exception is a remote cluster that the query skips when it fails, see
+ * {@link FetchFailures}: the operator drops all of its rows, and emits the others in the order of the cut.
  */
 public final class FetchOperator implements Operator {
     private static final Logger logger = LogManager.getLogger(FetchOperator.class);
@@ -104,9 +106,12 @@ public final class FetchOperator implements Operator {
 
     /**
      * The response of one node: its rows in request order, and the warnings of its fetch driver, like a value that failed
-     * to load. The warnings come in the completion info of the response, not in its headers.
+     * to load. The warnings come in the completion info of the response, not in its headers. No rows if the node failed and the
+     * query skips its cluster.
      */
-    private record NodeResponse(List<Page> pages, Set<String> warnings) {}
+    private record NodeResponse(List<Page> pages, Set<String> warnings) {
+        private static final NodeResponse SKIPPED = new NodeResponse(List.of(), Set.of());
+    }
 
     private final DriverContext driverContext;
     private final int docChannel;
@@ -130,8 +135,10 @@ public final class FetchOperator implements Operator {
      * The requests of the cut, planned once the input ended.
      */
     private FetchBatchPlanner.Batch batch;
-    private final List<Page> fetched = new ArrayList<>();
-    private final Set<String> warnings = new LinkedHashSet<>();
+    /**
+     * The responses that arrived, in the order of the nodes of {@link #batch}.
+     */
+    private final List<NodeResponse> responses = new ArrayList<>();
     /**
      * The pages of the cut with their fetched columns, once every node answered.
      */
@@ -242,8 +249,7 @@ public final class FetchOperator implements Operator {
         if (output == null) {
             NodeResponse response;
             while ((response = nodeRequests.fetchFromBuffer()) != null) {
-                fetched.addAll(response.pages());
-                warnings.addAll(response.warnings());
+                responses.add(response);
             }
             if (nodeRequests.isFinished() == false) {
                 return null;
@@ -261,23 +267,36 @@ public final class FetchOperator implements Operator {
      * Appends the fetched columns to the rows of every page of the cut.
      */
     private List<Page> gather() {
+        // every node answered or failed, so no other cluster is skipped from here on
+        Set<String> skipped = client.failures().skippedClusters();
+        List<Page> inputPages = List.copyOf(cut);
+        List<Page> fetchedPages = new ArrayList<>();
+        Set<String> warnings = new LinkedHashSet<>();
+        for (int n = 0; n < responses.size(); n++) {
+            NodeResponse response = responses.get(n);
+            if (skipped.contains(batch.nodes().get(n).clusterAlias())) {
+                // another node of its cluster failed, so its rows don't go out
+                Releasables.closeExpectNoException(Releasables.wrap(response.pages()));
+            } else {
+                fetchedPages.addAll(response.pages());
+                warnings.addAll(response.warnings());
+            }
+        }
+        // the gather releases them, also when it fails
+        cut.clear();
+        responses.clear();
         // Only the driver thread adds them. A response can arrive after a failed driver finished its context, which takes
         // no more warnings, but the rows it explains never go out then.
         for (String warning : warnings) {
             driverContext.addWarning(warning);
         }
-        List<Page> inputPages = List.copyOf(cut);
-        List<Page> fetchedPages = List.copyOf(fetched);
-        // the gather releases them, also when it fails
-        cut.clear();
-        fetched.clear();
         long gatherStart = System.nanoTime();
         List<Page> gathered = FetchGather.gather(
             driverContext.blockFactory(),
             inputPages,
             fetchedPages,
             fetchedTypes,
-            batch.responseRows(),
+            skipped.isEmpty() ? batch.responseRows() : batch.responseRowsWithout(skipped),
             batch.deduplicated()
         );
         gatherNanos = System.nanoTime() - gatherStart;
@@ -307,7 +326,7 @@ public final class FetchOperator implements Operator {
         try {
             Releasables.closeExpectNoException(
                 Releasables.wrap(cut),
-                Releasables.wrap(fetched),
+                Releasables.wrap(responses.stream().flatMap(response -> response.pages().stream()).toList()),
                 output == null ? () -> {} : Releasables.wrap(output),
                 // on the driver thread, which gets the response headers of every node
                 nodeRequests
@@ -341,7 +360,7 @@ public final class FetchOperator implements Operator {
         protected void performAsync(Page node, ActionListener<NodeResponse> listener) {
             FetchBatchPlanner.NodeBatch request = batch.nodes().get(node.<IntBlock>getBlock(0).getInt(0));
             FetchNode target = new FetchNode(request.clusterAlias(), request.nodeId());
-            client.fetch(target, request.shards(), attributes, listener.delegateFailureAndWrap((l, fetched) -> {
+            ActionListener<QueryFetchClient.Fetched> answered = listener.delegateFailureAndWrap((l, fetched) -> {
                 FetchResponse response = fetched.response();
                 nodeStats.add(
                     new NodeFetchStats(
@@ -361,7 +380,25 @@ public final class FetchOperator implements Operator {
                 // the base class releases the page that names the node only when the request fails
                 releasePageOnAnyThread(node);
                 l.onResponse(new NodeResponse(pages, response.completionInfo().warnings()));
-            }));
+            });
+            // only a failure of the request skips the cluster of its node, not one of the listener that reads the response
+            client.fetch(target, request.shards(), attributes, new ActionListener<>() {
+                @Override
+                public void onResponse(QueryFetchClient.Fetched fetched) {
+                    answered.onResponse(fetched);
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    if (client.failures().skip(target.clusterAlias(), e) == false) {
+                        answered.onFailure(e);
+                        return;
+                    }
+                    logger.debug(() -> Strings.format("skipping the cluster [%s], whose fetch failed", target.clusterAlias()), e);
+                    releasePageOnAnyThread(node);
+                    listener.onResponse(NodeResponse.SKIPPED);
+                }
+            });
         }
 
         @Override

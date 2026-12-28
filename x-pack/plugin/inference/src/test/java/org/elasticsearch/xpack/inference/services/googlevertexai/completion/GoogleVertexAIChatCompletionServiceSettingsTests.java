@@ -148,23 +148,43 @@ public class GoogleVertexAIChatCompletionServiceSettingsTests extends InferenceS
         );
     }
 
-    public void testFromMapGoogleVertexAi_UrlPresent_Failure() {
-        assertValidationFailure(
-            buildServiceSettingsMap(TEST_PROJECT_ID, TEST_LOCATION, TEST_MODEL_ID, TEST_URL, null, null, null),
-            Strings.format("""
-                Validation Failed: 1: [provider] is either [GOOGLE] or null. \
-                For Google Vertex AI models [uri] and [streaming_uri] must not be provided. Remove [url] and [streaming_url] fields. \
-                Provided values: [uri] is [%s], [streaming_uri] is [%s];""", TEST_URL, null)
-        );
+    public void testFromMapGoogleVertexAi_UrlPresent_Success() {
+        assertFromMapGoogleVertexAiWithUrls_Success(TEST_PROJECT_ID, TEST_LOCATION, TEST_MODEL_ID, TEST_URL, null, null);
     }
 
-    public void testFromMapGoogleVertexAi_StreamingUrlPresent_Failure() {
-        assertValidationFailure(
-            buildServiceSettingsMap(TEST_PROJECT_ID, TEST_LOCATION, TEST_MODEL_ID, null, TEST_STREAMING_URL, null, null),
-            Strings.format("""
-                Validation Failed: 1: [provider] is either [GOOGLE] or null. \
-                For Google Vertex AI models [uri] and [streaming_uri] must not be provided. Remove [url] and [streaming_url] fields. \
-                Provided values: [uri] is [%s], [streaming_uri] is [%s];""", null, TEST_STREAMING_URL)
+    public void testFromMapGoogleVertexAi_StreamingUrlPresent_Success() {
+        assertFromMapGoogleVertexAiWithUrls_Success(TEST_PROJECT_ID, TEST_LOCATION, TEST_MODEL_ID, null, TEST_STREAMING_URL, null);
+    }
+
+    /**
+     * Google Vertex AI models can target endpoints which can't be built from project_id, location and model_id
+     * (e.g. multi-region endpoints such as aiplatform.eu.rep.googleapis.com) by providing the URLs directly.
+     */
+    private static void assertFromMapGoogleVertexAiWithUrls_Success(
+        String projectId,
+        String location,
+        String modelId,
+        String url,
+        String streamingUrl,
+        String provider
+    ) {
+        GoogleVertexAiChatCompletionServiceSettings settings = GoogleVertexAiChatCompletionServiceSettings.fromMap(
+            buildServiceSettingsMap(projectId, location, modelId, url, streamingUrl, provider, TEST_RATE_LIMIT),
+            ConfigurationParseContext.REQUEST
+        );
+        assertThat(
+            settings,
+            is(
+                new GoogleVertexAiChatCompletionServiceSettings(
+                    projectId,
+                    location,
+                    modelId,
+                    url == null ? null : createUri(url),
+                    streamingUrl == null ? null : createUri(streamingUrl),
+                    GoogleModelGardenProvider.GOOGLE,
+                    new RateLimitSettings(TEST_RATE_LIMIT)
+                )
+            )
         );
     }
 
@@ -197,31 +217,27 @@ public class GoogleVertexAIChatCompletionServiceSettingsTests extends InferenceS
         );
     }
 
-    public void testFromMapGoogleModelGarden_NoProvider_Failure() {
-        assertValidationFailure(
-            buildServiceSettingsMap(null, null, null, TEST_URL, TEST_STREAMING_URL, null, null),
-            Strings.format(
-                """
-                    Validation Failed: 1: [provider] is either [GOOGLE] or null. For Google Vertex AI models [uri] and [streaming_uri] \
-                    must not be provided. \
-                    Remove [url] and [streaming_url] fields. Provided values: [uri] is [%s], [streaming_uri] is [%s];""",
-                TEST_URL,
-                TEST_STREAMING_URL
-            )
+    public void testFromMapGoogleVertexAi_OnlyUrls_NoProvider_Success() {
+        assertFromMapGoogleVertexAiWithUrls_Success(null, null, null, TEST_URL, TEST_STREAMING_URL, null);
+    }
+
+    public void testFromMapGoogleVertexAi_OnlyUrls_GoogleProvider_Success() {
+        assertFromMapGoogleVertexAiWithUrls_Success(
+            null,
+            null,
+            null,
+            TEST_URL,
+            TEST_STREAMING_URL,
+            GoogleModelGardenProvider.GOOGLE.toString()
         );
     }
 
-    public void testFromMapGoogleModelGarden_GoogleProvider_Failure() {
+    public void testFromMapGoogleVertexAi_NoUrlsNoProjectNoModel_Failure() {
         assertValidationFailure(
-            buildServiceSettingsMap(null, null, null, TEST_URL, TEST_STREAMING_URL, GoogleModelGardenProvider.GOOGLE.toString(), null),
-            Strings.format(
-                """
-                    Validation Failed: 1: [provider] is either [GOOGLE] or null. For Google Vertex AI models [uri] and [streaming_uri] \
-                    must not be provided. \
-                    Remove [url] and [streaming_url] fields. Provided values: [uri] is [%s], [streaming_uri] is [%s];""",
-                TEST_URL,
-                TEST_STREAMING_URL
-            )
+            buildServiceSettingsMap(null, TEST_LOCATION, null, null, null, GoogleModelGardenProvider.GOOGLE.toString(), null),
+            Strings.format("""
+                Validation Failed: 1: For Google Vertex AI models, you must provide either [url] or [streaming_url], \
+                or [project_id] and [model_id]. Provided values: [project_id] is [%s], [model_id] is [%s];""", null, null)
         );
     }
 
@@ -288,8 +304,8 @@ public class GoogleVertexAIChatCompletionServiceSettingsTests extends InferenceS
 
     public void testFromMapGoogleVertexAi_NoModel_Failure() {
         assertValidationFailure(buildServiceSettingsMap(TEST_PROJECT_ID, TEST_LOCATION, null, null, null, null, null), Strings.format("""
-            Validation Failed: 1: For Google Vertex AI models, you must provide [project_id] and [model_id]. \
-            Provided values: [project_id] is [%s], [model_id] is [%s];""", TEST_PROJECT_ID, null));
+            Validation Failed: 1: For Google Vertex AI models, you must provide either [url] or [streaming_url], \
+            or [project_id] and [model_id]. Provided values: [project_id] is [%s], [model_id] is [%s];""", TEST_PROJECT_ID, null));
     }
 
     public void testFromMapGoogleVertexAi_NoLocation_DefaultsToGlobalEndpoint() {
@@ -316,8 +332,8 @@ public class GoogleVertexAIChatCompletionServiceSettingsTests extends InferenceS
 
     public void testFromMapGoogleVertexAi_NoProject_Failure() {
         assertValidationFailure(buildServiceSettingsMap(null, TEST_LOCATION, TEST_MODEL_ID, null, null, null, null), Strings.format("""
-            Validation Failed: 1: For Google Vertex AI models, you must provide [project_id] and [model_id]. \
-            Provided values: [project_id] is [%s], [model_id] is [%s];""", null, TEST_MODEL_ID));
+            Validation Failed: 1: For Google Vertex AI models, you must provide either [url] or [streaming_url], \
+            or [project_id] and [model_id]. Provided values: [project_id] is [%s], [model_id] is [%s];""", null, TEST_MODEL_ID));
     }
 
     public void testFromMapGoogleVertexAi_EmptyLocation_Failure() {

@@ -194,9 +194,8 @@ public class GoogleVertexAiChatCompletionServiceSettings extends FilteredXConten
     ) {
         // GOOGLE is the default provider, so if provider is null, we treat it as GOOGLE
         boolean isNonGoogleProvider = provider != null && provider != GoogleModelGardenProvider.GOOGLE;
-        // If using a non-Google provider, at least one URL must be provided
         boolean hasAnyUrl = uri != null || streamingUri != null;
-        // For Google Vertex AI, project_id and model_id are required.
+        // Without a URL, project_id and model_id are required to build the Google Vertex AI URL.
         boolean hasRequiredVertexFields = projectId != null && modelId != null;
 
         if (isNonGoogleProvider) {
@@ -210,15 +209,11 @@ public class GoogleVertexAiChatCompletionServiceSettings extends FilteredXConten
                     )
                 );
             }
-        } else if (hasAnyUrl) {
-            // If using Google Vertex AI, URLs must not be provided
+        } else if (hasAnyUrl == false && hasRequiredVertexFields == false) {
+            // Google Vertex AI models may either provide the URLs directly (e.g. to target multi-region endpoints such as
+            // aiplatform.eu.rep.googleapis.com) or provide project_id and model_id, from which the URLs are built.
             validationException.addValidationError(String.format(Locale.ROOT, """
-                [provider] is either [GOOGLE] or null. For Google Vertex AI models [uri] and [streaming_uri] must not be provided. \
-                Remove [url] and [streaming_url] fields. Provided values: [uri] is [%s], [streaming_uri] is [%s]""", uri, streamingUri));
-        } else if (hasRequiredVertexFields == false) {
-            // If using Google Vertex AI, project_id and model_id must be provided
-            validationException.addValidationError(String.format(Locale.ROOT, """
-                For Google Vertex AI models, you must provide [project_id] and [model_id]. \
+                For Google Vertex AI models, you must provide either [url] or [streaming_url], or [project_id] and [model_id]. \
                 Provided values: [project_id] is [%s], [model_id] is [%s]""", projectId, modelId));
         }
     }

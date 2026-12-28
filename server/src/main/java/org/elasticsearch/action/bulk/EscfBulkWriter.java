@@ -67,6 +67,9 @@ public final class EscfBulkWriter implements Releasable {
         /** The bulks in flight of a {@link #fromIndexingPressure default} writer when the caller does not size them. */
         public static final int DEFAULT_BULKS_IN_FLIGHT = 8;
 
+        /** The pages of a bulk that INTO aims for, so that the batches a writer holds stay small next to the node's budget. */
+        public static final int TARGET_BULK_PAGES = 4;
+
         /** A policy that does not look at the node's indexing pressure usage. */
         public Policy(int maxBulksInFlight, long targetBulkBytes) {
             this(maxBulksInFlight, targetBulkBytes, Long.MAX_VALUE);
@@ -88,19 +91,29 @@ public final class EscfBulkWriter implements Releasable {
 
         /**
          * A policy for writers that do not need their rows in order. A writer slows down to one bulk once the node's usage reaches
-         * the low watermark, or half the coordinating limit if lower, so that other bulks keep the rest. Batches take the size of a
-         * streaming bulk chunk above the low watermark, or of that budget if smaller. At most {@code maxBulksInFlight} bulks are in
-         * flight, which callers size to the threads that index them.
+         * the low watermark, or half the coordinating limit if lower, so that other bulks keep the rest. Batches take
+         * at most an even share of that budget for the bulks in flight and the open batches of the producers, which are about as many,
+         * and at most {@link #MAX_TARGET_BULK_BYTES}. At most
+         * {@code maxBulksInFlight} bulks are in flight, which callers size to the threads that index them.
          */
         public static Policy fromIndexingPressure(IndexingPressure indexingPressure, int maxBulksInFlight) {
             long maxNodeBytes = Math.max(1, Math.min(indexingPressure.splitBulkLowWatermark(), indexingPressure.coordinatingLimit() / 2));
-            long targetBulkBytes = Math.clamp(
-                Math.min(indexingPressure.splitBulkLowWatermarkSize(), maxNodeBytes),
-                1,
-                MAX_TARGET_BULK_BYTES
-            );
-            int bulksInFlight = Math.clamp(maxNodeBytes / targetBulkBytes, 1, Math.max(1, maxBulksInFlight));
+            int slots = Math.max(1, maxBulksInFlight);
+            long targetBulkBytes = Math.clamp(maxNodeBytes / (2L * slots), 1, MAX_TARGET_BULK_BYTES);
+            int bulksInFlight = Math.clamp(maxNodeBytes / targetBulkBytes, 1, slots);
             return new Policy(bulksInFlight, targetBulkBytes, maxNodeBytes);
+        }
+
+        /**
+         * This policy with a target of whole pages of {@code pageBytes}: {@link #TARGET_BULK_PAGES}, or fewer if the target is
+         * smaller, but at least one. A batch of whole pages goes at most one page over it.
+         */
+        public Policy alignedToPages(long pageBytes) {
+            if (pageBytes < 1) {
+                throw new IllegalArgumentException("pageBytes must be at least 1 but was [" + pageBytes + "]");
+            }
+            long pages = Math.clamp(targetBulkBytes / pageBytes, 1, TARGET_BULK_PAGES);
+            return new Policy(maxBulksInFlight, Math.min(pages * pageBytes, MAX_TARGET_BULK_BYTES), maxNodeBytes);
         }
     }
 

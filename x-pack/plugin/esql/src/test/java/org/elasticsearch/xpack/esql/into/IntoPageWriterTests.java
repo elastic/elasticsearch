@@ -81,6 +81,7 @@ import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.REFUSED_WI
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.REFUSED_WITH_LONG_MESSAGE;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.REJECTED;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.REMOTE_MAPPER_REJECTED;
+import static org.elasticsearch.xpack.esql.into.IntoTestUtils.PAGE_BYTES;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.bulks;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.mockBigArrays;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.noFailures;
@@ -974,7 +975,17 @@ public class IntoPageWriterTests extends ComputeTestCase {
         IntoOptions options,
         boolean writesToDataStream
     ) {
-        return IntoPageWriter.Factory.createFactory(bulks(), client, breaker, DEST, columns, INDEX, options, writesToDataStream);
+        return IntoPageWriter.Factory.createFactory(
+            bulks(),
+            client,
+            breaker,
+            DEST,
+            columns,
+            INDEX,
+            options,
+            writesToDataStream,
+            PAGE_BYTES
+        );
     }
 
     /** Replaces the default {@link #sink} and {@link #writer} with ones that run under {@code keep_going}. */

@@ -68,6 +68,7 @@ import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.nullValue;
 
 public class EscfBulkWriterTests extends ESTestCase {
@@ -302,43 +303,82 @@ public class EscfBulkWriterTests extends ESTestCase {
     }
 
     public void testDefaultPolicyFollowsIndexingPressure() {
-        assertThat(defaultPolicy("20mb", "4mb", "1gb"), equalTo(new EscfBulkWriter.Policy(5, ONE_MB * 4, ONE_MB * 20)));
-        // the bulks in flight follow the size given by the caller, within the budget
+        // the target is an even share of the budget for the bulks in flight and as many open batches
+        assertThat(defaultPolicy(ONE_MB * 20, ONE_MB * 1024, 8), equalTo(new EscfBulkWriter.Policy(8, ONE_MB * 20 / 16, ONE_MB * 20)));
+        assertThat(defaultPolicy(ONE_MB, ONE_MB * 1024, 8), equalTo(new EscfBulkWriter.Policy(8, ONE_MB / 16, ONE_MB)));
         assertThat(
-            defaultPolicy("2gb", "4mb", "8gb"),
-            equalTo(new EscfBulkWriter.Policy(EscfBulkWriter.Policy.DEFAULT_BULKS_IN_FLIGHT, ONE_MB * 4, ONE_MB * 2048))
+            defaultPolicy(ONE_MB * 2048, ONE_MB * 8192, 48),
+            equalTo(new EscfBulkWriter.Policy(48, ONE_MB * 2048 / 96, ONE_MB * 2048))
         );
-        assertThat(defaultPolicy("2gb", "4mb", "8gb", 48), equalTo(new EscfBulkWriter.Policy(48, ONE_MB * 4, ONE_MB * 2048)));
-        assertThat(defaultPolicy("2gb", "4mb", "8gb", 0), equalTo(new EscfBulkWriter.Policy(1, ONE_MB * 4, ONE_MB * 2048)));
         // half the coordinating limit when it is below the watermark
-        assertThat(defaultPolicy("64mb", "4mb", "8mb"), equalTo(new EscfBulkWriter.Policy(1, ONE_MB * 4, ONE_MB * 4)));
-        // batches shrink to a budget below one batch
-        assertThat(defaultPolicy("1mb", "4mb", "1gb"), equalTo(new EscfBulkWriter.Policy(1, ONE_MB, ONE_MB)));
+        assertThat(defaultPolicy(ONE_MB * 64, ONE_MB * 8, 8), equalTo(new EscfBulkWriter.Policy(8, ONE_MB / 4, ONE_MB * 4)));
+        assertThat(defaultPolicy(ONE_MB * 2048, ONE_MB * 8192, 0), equalTo(new EscfBulkWriter.Policy(1, MAX_TARGET, ONE_MB * 2048)));
         // batches stay within what a writer may build
-        assertThat(
-            defaultPolicy("1gb", "1gb", "4gb"),
-            equalTo(new EscfBulkWriter.Policy(EscfBulkWriter.Policy.DEFAULT_BULKS_IN_FLIGHT, MAX_TARGET, ONE_MB * 1024))
-        );
+        assertThat(defaultPolicy(ONE_MB * 2048, ONE_MB * 8192, 8), equalTo(new EscfBulkWriter.Policy(8, MAX_TARGET, ONE_MB * 2048)));
     }
 
-    private static EscfBulkWriter.Policy defaultPolicy(String lowWatermark, String lowWatermarkSize, String coordinatingLimit) {
-        return defaultPolicy(lowWatermark, lowWatermarkSize, coordinatingLimit, EscfBulkWriter.Policy.DEFAULT_BULKS_IN_FLIGHT);
+    public void testDefaultPolicyTargetsAnEvenShareOfTheBudget() {
+        long lowWatermark = between(1, 4096) * ONE_MB / between(1, 64);
+        int slots = between(1, 64);
+        EscfBulkWriter.Policy policy = defaultPolicy(lowWatermark, lowWatermark * between(2, 8), slots);
+        assertThat(policy.maxNodeBytes(), equalTo(lowWatermark));
+        assertThat(policy.maxBulksInFlight(), equalTo(slots));
+        assertThat(policy.targetBulkBytes() * 2 * slots, lessThanOrEqualTo(lowWatermark));
+        // the largest share, unless the cap is lower
+        assertTrue(policy.targetBulkBytes() == MAX_TARGET || (policy.targetBulkBytes() + 1) * 2 * slots > lowWatermark);
     }
 
-    private static EscfBulkWriter.Policy defaultPolicy(
-        String lowWatermark,
-        String lowWatermarkSize,
-        String coordinatingLimit,
-        int maxBulksInFlight
-    ) {
+    private static EscfBulkWriter.Policy defaultPolicy(long lowWatermark, long coordinatingLimit, int maxBulksInFlight) {
         IndexingPressure pressure = new IndexingPressure(
             Settings.builder()
-                .put(IndexingPressure.SPLIT_BULK_LOW_WATERMARK.getKey(), lowWatermark)
-                .put(IndexingPressure.SPLIT_BULK_LOW_WATERMARK_SIZE.getKey(), lowWatermarkSize)
-                .put(IndexingPressure.MAX_COORDINATING_BYTES.getKey(), coordinatingLimit)
+                .put(IndexingPressure.SPLIT_BULK_LOW_WATERMARK.getKey(), lowWatermark + "b")
+                .put(IndexingPressure.MAX_COORDINATING_BYTES.getKey(), coordinatingLimit + "b")
                 .build()
         );
         return new EscfBulkService(pressure, Runnable::run, BytesRefRecycler.NON_RECYCLING_INSTANCE, maxBulksInFlight).defaultPolicy();
+    }
+
+    public void testPolicyAlignedToPages() {
+        int slots = between(1, 16);
+        long maxNodeBytes = between(1, 1_000_000_000);
+        long target = between(1, (int) ONE_MB * 64);
+        long pageBytes = between(1, (int) ONE_MB * 4);
+        EscfBulkWriter.Policy aligned = new EscfBulkWriter.Policy(slots, target, maxNodeBytes).alignedToPages(pageBytes);
+        long pages = aligned.targetBulkBytes() / pageBytes;
+        assertThat(aligned.targetBulkBytes() % pageBytes, equalTo(0L));
+        assertThat(pages, greaterThanOrEqualTo(1L));
+        assertThat(pages, lessThanOrEqualTo((long) EscfBulkWriter.Policy.TARGET_BULK_PAGES));
+        assertThat(aligned.targetBulkBytes(), lessThanOrEqualTo(MAX_TARGET));
+        // never above the target, unless that is below one page
+        if (target >= pageBytes) {
+            assertThat(aligned.targetBulkBytes(), lessThanOrEqualTo(target));
+        }
+        // the page count, when the target has room for it
+        if (target >= EscfBulkWriter.Policy.TARGET_BULK_PAGES * pageBytes) {
+            assertThat(pages, equalTo((long) EscfBulkWriter.Policy.TARGET_BULK_PAGES));
+        }
+        assertThat(aligned.maxBulksInFlight(), equalTo(slots));
+        assertThat(aligned.maxNodeBytes(), equalTo(maxNodeBytes));
+        assertThat(aligned.alignedToPages(pageBytes), equalTo(aligned));
+    }
+
+    public void testWriterBatchesFitTheBudgetWhenItAllowsOnePagePerSlot() {
+        long pageBytes = between(1, 4096) * 1024L;
+        int slots = between(1, 32);
+        long lowWatermark = between(1, 4096) * ONE_MB / between(1, 16);
+        EscfBulkWriter.Policy policy = defaultPolicy(lowWatermark, lowWatermark * between(2, 8), slots).alignedToPages(pageBytes);
+        assertThat(policy.targetBulkBytes() % pageBytes, equalTo(0L));
+        if (lowWatermark / (2L * slots) >= pageBytes) {
+            // the bulks in flight, and at most as many producers with an open batch
+            int producers = between(0, policy.maxBulksInFlight());
+            assertThat((policy.maxBulksInFlight() + producers) * policy.targetBulkBytes(), lessThanOrEqualTo(lowWatermark));
+        }
+    }
+
+    public void testPolicyAlignedToPagesKeepsTheCap() {
+        long pageBytes = MAX_TARGET + between(1, 1000);
+        assertThat(new EscfBulkWriter.Policy(1, MAX_TARGET).alignedToPages(pageBytes).targetBulkBytes(), equalTo(MAX_TARGET));
+        expectThrows(IllegalArgumentException.class, () -> new EscfBulkWriter.Policy(1, MAX_TARGET).alignedToPages(0));
     }
 
     public void testOwnBytesDoNotCountTowardsTheNodeLimit() {

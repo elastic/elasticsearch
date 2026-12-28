@@ -56,7 +56,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Streams an {@code INTO} query's pages through one {@link EscfBulkWriter}. Each driver has
- * its own producer. The writer bounds the bulks in flight with the node's {@link EscfBulkService#defaultPolicy()} and
+ * its own producer. The writer sends bulks of whole pages, bounded by the node's {@link EscfBulkService#defaultPolicy()}, and
  * charges the query breaker and coordinating indexing pressure. Rows are written with {@code create} unless
  * {@link IntoOptions#collisions()} is {@link IntoOptions.Collisions#REPLACE}, which overwrites the row with the same {@code _id} in the
  * shard that receives the write, so not one that custom routing put in another shard. A {@code _id} column sets each document's id
@@ -132,7 +132,8 @@ public final class IntoPageWriter {
             List<Attribute> output,
             Indexing indexing,
             IntoOptions options,
-            boolean writesToDataStream
+            boolean writesToDataStream,
+            long pageBytes
         ) {
             return new Factory(
                 bulks,
@@ -143,7 +144,8 @@ public final class IntoPageWriter {
                 output.stream().map(Attribute::dataType).toList(),
                 indexing,
                 options,
-                writesToDataStream
+                writesToDataStream,
+                pageBytes
             );
         }
 
@@ -156,7 +158,8 @@ public final class IntoPageWriter {
             List<DataType> types,
             Indexing indexing,
             IntoOptions options,
-            boolean writesToDataStream
+            boolean writesToDataStream,
+            long pageBytes
         ) {
             this.destination = destination;
             this.columns = columns;
@@ -167,7 +170,14 @@ public final class IntoPageWriter {
             this.collisions = options.collisions();
             this.opType = collisions.opType();
             this.writer = indexing == Indexing.INDEX
-                ? bulks.newWriter(client, breaker, destination, bulks.defaultPolicy(), this::onResponse, this::onCapacity)
+                ? bulks.newWriter(
+                    client,
+                    breaker,
+                    destination,
+                    bulks.defaultPolicy().alignedToPages(pageBytes),
+                    this::onResponse,
+                    this::onCapacity
+                )
                 : null;
         }
 

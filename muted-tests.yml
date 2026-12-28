@@ -516,3 +516,18 @@ tests:
   - :x-pack:plugin:esql:test
   method: testPrefetchBreakerTripSkipsSpeculativePrefetchAndCompletesQuery
   issue: https://github.com/elastic/elasticsearch/issues/171628
+- class: org.elasticsearch.xpack.esql.CsvLoadAllFromLoadIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:unmapped-type-conflicts.typeConflictPartiallyUnmappedTextFieldNotLoaded}
+  issue: https://github.com/elastic/elasticsearch/issues/171652
+- class: org.elasticsearch.xpack.encryption.NodeWithoutPasswordIT
+  tasks:
+  - :x-pack:plugin:encryption:internalClusterTest
+  method: testMasterEligibleNodeAdmittedWithoutPasswordLeavesUntilItHasOne
+  issue: https://github.com/elastic/elasticsearch/issues/171720
+- class: org.elasticsearch.xpack.oteldata.otlp.OTLPMetricsEscfComparisonRestIT
+  tasks:
+  - :x-pack:plugin:otel-data:javaRestTest
+  method: testStoredSourceBypassesBatchIndexing
+  issue: https://github.com/elastic/elasticsearch/issues/171723

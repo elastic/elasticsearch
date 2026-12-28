@@ -49,6 +49,8 @@ import java.util.stream.Collectors;
  */
 public class SampleProbability {
 
+    private static final Literal ONE = Literal.fromDouble(Source.EMPTY, 1.0);
+
     private SampleProbability() {}
 
     /**
@@ -117,66 +119,60 @@ public class SampleProbability {
     }
 
     /**
-     * Substitutes the {@link PlaceHolder} in the approximation plan
-     * by the actual sample probability. If the sample probability is 1.0, the
-     * SampledAggregate is also replaced by a regular Aggregate, a SampledTimeSeriesAggregate
-     * by a regular TimeSeriesAggregate, and the confidence interval by a trivial one.
+     * Substitutes the given {@link PlaceHolder} in the approximation plan by the actual probability.
+     * <p>
+     * A sampled aggregate with a probability of 1.0 is replaced by a regular Aggregate, and a sampled
+     * time-series aggregate with a probability of 1.0 by a regular TimeSeriesAggregate. When nothing is
+     * sampled anymore, the confidence intervals are replaced by trivial ones.
+     * <p>
+     * In a query with a merge (FORK), each branch has its own placeholders. If a sampled aggregate in a branch
+     * gets a probability of 1.0, the confidence intervals are kept: they're after the merge, and the other
+     * branches may be sampled. Instead, the bucket values are set to the (non-sampled) aggregate value in that
+     * branch.
      */
-    public static LogicalPlan substitute(LogicalPlan logicalPlan, double sampleProbability) {
-        logicalPlan = logicalPlan.transformExpressionsDown(PlaceHolder.class, prob -> Literal.fromDouble(Source.EMPTY, sampleProbability));
-        if (sampleProbability == 1.0) {
-            logicalPlan = logicalPlan.transformDown(SampledAggregate.class, SampleProbability::replaceSampledAggregate);
-            logicalPlan = logicalPlan.transformDown(SampledTimeSeriesAggregate.class, SampledTimeSeriesAggregate::withoutSampling);
+    public static LogicalPlan substitute(LogicalPlan logicalPlan, Expression placeHolder, double sampleProbability, boolean isForkBranch) {
+        assert placeHolder instanceof PlaceHolder : "not a placeholder: " + placeHolder;
+        Literal literal = Literal.fromDouble(Source.EMPTY, sampleProbability);
+        logicalPlan = logicalPlan.transformExpressionsDown(PlaceHolder.class, prob -> prob.equals(placeHolder) ? literal : prob);
 
-            // When there's no sampling: replace the confidence intervals by
-            // trivial ones (lower bound and upper bound of the actual value,
-            // and confidence of 1.0), and then prune all bucket-related fields.
-            // This is far more efficient than aggregating all buckets.
-            logicalPlan = logicalPlan.transformExpressionsDown(ConfidenceInterval.class, ci -> {
-                // For multivalued aggs (that occur in the case of INLINE STATS ... BY mv_field),
-                // set result of the CONFIDENCE_INTERVAL function to NULL. Otherwise, set it to
-                // [single_value, single_value, 1.0], which represents the zero-width confidence
-                // interval around single_value, with certified=true.
-                Expression value = ci.arguments().getFirst();
-                return new Case(
-                    Source.EMPTY,
-                    new Equals(Source.EMPTY, new MvCount(Source.EMPTY, value), Literal.integer(Source.EMPTY, 1)),
-                    List.of(
-                        new MvAppend(Source.EMPTY, new MvAppend(Source.EMPTY, value, value), Literal.fromDouble(Source.EMPTY, 1.0)),
-                        Literal.NULL
-                    )
-                );
-            });
+        if (sampleProbability == 1.0) {
+            logicalPlan = logicalPlan.transformDown(
+                SampledAggregate.class,
+                aggregate -> ONE.equals(aggregate.sampleProbability()) ? replaceSampledAggregate(aggregate) : aggregate
+            );
+            logicalPlan = logicalPlan.transformDown(
+                SampledTimeSeriesAggregate.class,
+                tsAgg -> ONE.equals(tsAgg.sampleProbability()) ? tsAgg.withoutSampling() : tsAgg
+            );
+            if (isForkBranch) {
+                // The buckets of the branch have the (non-sampled) aggregate value.
+                logicalPlan = logicalPlan.transformUp(MergePlan.class, MergePlan::refreshOutput);
+            } else if (logicalPlan.noneMatch(plan -> plan instanceof SampledAggregate || plan instanceof SampledTimeSeriesAggregate)) {
+                // When there's no sampling: replace the confidence intervals by
+                // trivial ones (lower bound and upper bound of the actual value,
+                // and confidence of 1.0), and then prune all bucket-related fields.
+                // This is far more efficient than aggregating all buckets.
+                logicalPlan = logicalPlan.transformExpressionsDown(ConfidenceInterval.class, ci -> {
+                    // For multivalued aggs (that occur in the case of INLINE STATS ... BY mv_field),
+                    // set result of the CONFIDENCE_INTERVAL function to NULL. Otherwise, set it to
+                    // [single_value, single_value, 1.0], which represents the zero-width confidence
+                    // interval around single_value, with certified=true.
+                    Expression value = ci.arguments().getFirst();
+                    return new Case(
+                        Source.EMPTY,
+                        new Equals(Source.EMPTY, new MvCount(Source.EMPTY, value), Literal.integer(Source.EMPTY, 1)),
+                        List.of(
+                            new MvAppend(Source.EMPTY, new MvAppend(Source.EMPTY, value, value), Literal.fromDouble(Source.EMPTY, 1.0)),
+                            Literal.NULL
+                        )
+                    );
+                });
+            }
             logicalPlan = new PruneColumns().apply(logicalPlan);
         }
 
-        logicalPlan.setOptimized();
-        return logicalPlan;
-    }
-
-    /**
-     * Substitutes the {@link PlaceHolder} in the approximation plan
-     * in the given fork branch (identified by the branch index) by the actual sample
-     * probability. If the sample probability is 1.0, the SampledAggregate is also
-     * replaced by a regular Aggregate, and the bucket values are set to this
-     * (non-sampled) aggregate value in that fork branch.
-     */
-    public static LogicalPlan substituteInForkBranch(LogicalPlan logicalPlan, double sampleProbability, int branchIndex) {
-        logicalPlan = logicalPlan.transformUp(MergePlan.class, mergePlan -> {
-            List<LogicalPlan> children = new ArrayList<>(mergePlan.children());
-            assert branchIndex >= 0 && branchIndex < children.size();
-
-            LogicalPlan child = children.get(branchIndex);
-            child = child.transformExpressionsDown(PlaceHolder.class, prob -> Literal.fromDouble(Source.EMPTY, sampleProbability));
-            if (sampleProbability == 1.0) {
-                child = child.transformDown(SampledAggregate.class, SampleProbability::replaceSampledAggregate);
-                child = child.transformDown(SampledTimeSeriesAggregate.class, SampledTimeSeriesAggregate::withoutSampling);
-            }
-
-            children.set(branchIndex, child);
-            return mergePlan.replaceSubPlans(children).refreshOutput();
-        });
-        logicalPlan = new PruneColumns().apply(logicalPlan);
+        // TODO: when points are sampled, the confidence intervals don't capture the error of sampling points:
+        // their buckets are by time series, and without sampling time series, they're trivial.
         logicalPlan.setOptimized();
         return logicalPlan;
     }

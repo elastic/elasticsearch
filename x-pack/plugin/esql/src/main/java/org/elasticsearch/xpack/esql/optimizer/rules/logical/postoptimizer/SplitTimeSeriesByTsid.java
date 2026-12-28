@@ -42,6 +42,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
+import org.elasticsearch.xpack.esql.plan.logical.SampledAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.SampledTimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
@@ -109,7 +110,7 @@ public final class SplitTimeSeriesByTsid implements LogicalPlanPostOptimizerRule
         // TODO: if query approximation uses sample probability 1.0, the aggregate runs exactly but isn't split. Therefore peak
         // memory usage can exceed that of the same query without approximation. Fix this. Note it's bounded though, because the
         // probability is only 1.0 when few rows reach the aggregate.
-        if (aggregate instanceof SampledTimeSeriesAggregate) {
+        if (aggregate instanceof SampledTimeSeriesAggregate || plan.anyMatch(SampledAggregate.class::isInstance)) {
             return null;
         }
         if (aggregate.singlePass() || aggregate.aggregates().stream().noneMatch(SplitTimeSeriesByTsid::requiresTimeSeriesSource)) {

@@ -29,7 +29,6 @@ import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Sample;
-import org.elasticsearch.xpack.esql.plan.logical.SampledTimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
@@ -37,6 +36,7 @@ import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
+import org.elasticsearch.xpack.esql.plan.physical.IsSampled;
 import org.elasticsearch.xpack.esql.plan.physical.LeafExec;
 import org.elasticsearch.xpack.esql.plan.physical.LookupJoinExec;
 import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
@@ -67,24 +67,32 @@ import java.util.stream.Collectors;
  * </pre>
  * is transformed into:
  * <pre>
- * {@code FROM data | SAMPLE prob | commands | STATS aggs | EVAL sample_correction}
+ * {@code FROM data | SAMPLE prob | commands | STATS aggs | EVAL sample_correction[prob]}
  * </pre>
- * In a time-series query, the rows of the approximated aggregate are time series, produced by a sampled
- * time-series aggregate ({@link SampledTimeSeriesAggregateExec}) below it. That one is replaced by a regular
- * time-series aggregate, and whole time series are sampled instead of rows, with the probability and seed of the
- * approximated aggregate, which corrects for the sampling of time series:
+ * For time-series aggregates, this works slightly differently. A time-series
+ * aggregate consists of two chained aggregations: an inner aggregation per
+ * time series, and an outer aggregation over the time series, e.g.
  * <pre>
- * {@code TS data | commands | SAMPLED_TS_STATS ts_aggs | commands | SAMPLED_STATS[prob, seed] aggs}
+ * {@code TS data | SAMPLED_TS_STATS[prob_points] ts_aggs | SAMPLED_STATS[prob_series, seed] aggs}
  * </pre>
- * is transformed into:
+ * The first aggregation ({@link SampledTimeSeriesAggregateExec}) samples the
+ * points of the time series with probability {@code prob_points}, and corrects
+ * for that. The rows of the second aggregation ({@link SampledAggregateExec})
+ * are whole time series. They are sampled with probability {@code prob_series}
+ * by adding a filter on hashed {@code _tsid}, and a second sample correction is
+ * applied. Therefore, the time-series-aggregation plan is transformed to:
  * <pre>
- * {@code TS data | WHERE TSID_HASH(_tsid, seed) < prob | commands | TS_STATS ts_aggs | commands | STATS aggs
- *     | EVAL sample_correction}
+ * {@code TS data
+ *  | SAMPLE prob_points
+ *  | WHERE TSID_HASH(_tsid, seed) < prob_series
+ *  | TS_STATS ts_aggs
+ *  | EVAL sample_correction[prob_points]
+ *  | STATS aggs
+ *  | EVAL sample_correction[prob_series]
+ * }
  * </pre>
- * In general, the probability of the aggregate is the probability with which its input rows are sampled, however
- * they are sampled, and the aggregate corrects for that probability.
  */
-public class ReplaceSampledStatsBySampleAndStats extends PhysicalOptimizerRules.OptimizerRule<SampledAggregateExec> {
+public class ReplaceSampledStatsBySampleAndStats extends PhysicalOptimizerRules.OptimizerRule<AggregateExec> {
 
     private final Runnable registerApproximatedApplied;
 
@@ -92,40 +100,38 @@ public class ReplaceSampledStatsBySampleAndStats extends PhysicalOptimizerRules.
         this.registerApproximatedApplied = registerApproximatedApplied;
     }
 
+    /**
+     * Replaces a sampled aggregate by sampling, a regular aggregate, and sample correction.
+     */
     @Override
-    protected PhysicalPlan rule(SampledAggregateExec plan) {
+    protected PhysicalPlan rule(AggregateExec plan) {
+        if (plan instanceof IsSampled == false) {
+            return plan;
+        }
+        IsSampled sampled = (IsSampled) plan;
+
         // Partial input is already corrected for sampling.
         if (plan.getMode().isInputPartial()) {
-            return new AggregateExec(
-                plan.source(),
-                plan.child(),
-                plan.groupings(),
-                plan.aggregates(),
-                plan.getMode(),
-                plan.intermediateAttributes(),
-                plan.estimatedRowSize()
-            );
+            return sampled.withoutSampling();
         }
 
-        assert (double) Foldables.literalValueOf(plan.sampleProbability()) < 1.0;
+        assert (double) Foldables.literalValueOf(sampled.sampleProbability()) < 1.0;
 
         registerApproximatedApplied.run();
 
-        PhysicalPlan child = addSample(plan.child(), plan.sampleProbability(), plan.seed(), null);
+        PhysicalPlan child = addSample(plan.child(), sampled.sampleProbability(), sampled.seed(), null);
+        AggregateExec aggregate = sampled.withoutSampling().replaceChild(child);
 
         List<Alias> sampleCorrections = new ArrayList<>();
-        List<Attribute> intermediateAttributes;
-        List<? extends NamedExpression> aggregates;
+        PhysicalPlan result;
         switch (plan.getMode()) {
             case INITIAL:
                 // In initial mode: correct the intermediate attributes for sampling.
-                intermediateAttributes = correctIntermediateAttributes(plan, sampleCorrections);
-                aggregates = plan.aggregates();
+                result = aggregate.withIntermediateAttributes(correctIntermediateAttributes(plan, sampleCorrections));
                 break;
             case SINGLE:
                 // In single mode: correct the final aggregates for sampling.
-                intermediateAttributes = plan.intermediateAttributes();
-                aggregates = correctAggregates(plan, sampleCorrections);
+                result = aggregate.withAggregates(correctAggregates(plan, sampleCorrections));
                 break;
             case INTERMEDIATE, FINAL:
                 // fall through
@@ -133,15 +139,6 @@ public class ReplaceSampledStatsBySampleAndStats extends PhysicalOptimizerRules.
                 throw new IllegalStateException("Unexpected aggregator mode: " + plan.getMode());
         }
 
-        PhysicalPlan result = new AggregateExec(
-            plan.source(),
-            child,
-            plan.groupings(),
-            aggregates,
-            plan.getMode(),
-            intermediateAttributes,
-            plan.estimatedRowSize()
-        );
         if (sampleCorrections.isEmpty() == false) {
             result = new ProjectExec(Source.EMPTY, new EvalExec(Source.EMPTY, result, sampleCorrections), plan.output());
         }
@@ -149,10 +146,12 @@ public class ReplaceSampledStatsBySampleAndStats extends PhysicalOptimizerRules.
     }
 
     /**
-     * Adds sampling in the appropriate place(s): {@code SAMPLE} to sample rows, or
-     * {@code WHERE TSID_HASH(_tsid, seed) < prob} to sample whole time series (see {@link #tsidSample}). A sampled
-     * time-series aggregate is replaced by a regular one, and below it, whole time series are sampled with the sample
-     * probability and the seed.
+     * Adds sampling in the appropriate place in the plan:
+     * <ul>
+     *     <li> {@code WHERE TSID_HASH(_tsid, seed) < prob} to sample whole time series,
+     *          when there is a time-series aggregate between the sampled aggregate and the source;
+     *     <li> {@code SAMPLE prob} to sample rows otherwise.
+     * </ul>
      *
      * @param plan the plan to add sampling to
      * @param sampleProbability the probability to sample rows or whole time series with
@@ -161,13 +160,11 @@ public class ReplaceSampledStatsBySampleAndStats extends PhysicalOptimizerRules.
      */
     private PhysicalPlan addSample(PhysicalPlan plan, Expression sampleProbability, long seed, @Nullable Attribute tsid) {
         return switch (plan) {
-            case SampledTimeSeriesAggregateExec tsAgg -> {
+            case TimeSeriesAggregateExec tsAgg -> {
                 // The data node phase of a time-series aggregate samples the same time series as its coordinator phase.
                 assert tsid == null || tsid.equals(tsAgg.tsid()) : "time-series aggregate phases that sample different time series";
-                yield tsAgg.withoutSampling().replaceChild(addSample(tsAgg.child(), sampleProbability, seed, tsAgg.tsid()));
+                yield tsAgg.replaceChild(addSample(tsAgg.child(), sampleProbability, seed, tsAgg.tsid()));
             }
-            // A time-series aggregate below a sampled aggregate is always sampled (see ApproximationPlan).
-            case TimeSeriesAggregateExec ignored -> throw new IllegalStateException("time-series aggregate isn't sampled");
             case FragmentExec fragment -> fragment.withFragment(addSample(fragment.fragment(), sampleProbability, seed, tsid));
             // For join: add sampling to the left branch, which is the larger index.
             case LookupJoinExec lookupJoin -> lookupJoin.replaceChildren(
@@ -186,15 +183,17 @@ public class ReplaceSampledStatsBySampleAndStats extends PhysicalOptimizerRules.
         };
     }
 
+    /**
+     * Adds sampling in the appropriate place in the plan,
+     * see {@link #addSample(PhysicalPlan, Expression, long, Attribute)}.
+     */
     private LogicalPlan addSample(LogicalPlan plan, Expression sampleProbability, long seed, @Nullable Attribute tsid) {
         return switch (plan) {
-            case SampledTimeSeriesAggregate tsAgg -> {
+            case TimeSeriesAggregate tsAgg -> {
                 // The data node phase of a time-series aggregate samples the same time series as its coordinator phase.
                 assert tsid == null || tsid.equals(tsAgg.tsid()) : "time-series aggregate phases that sample different time series";
-                yield tsAgg.withoutSampling().replaceChild(addSample(tsAgg.child(), sampleProbability, seed, tsAgg.tsid()));
+                yield tsAgg.replaceChild(addSample(tsAgg.child(), sampleProbability, seed, tsAgg.tsid()));
             }
-            // A time-series aggregate below a sampled aggregate is always sampled (see ApproximationPlan).
-            case TimeSeriesAggregate ignored -> throw new IllegalStateException("time-series aggregate isn't sampled");
             // For join: add sampling to the left branch, which is the larger index.
             case Join join -> join.replaceLeft(addSample(join.left(), sampleProbability, seed, tsid));
             case UnaryPlan unary -> unary.replaceChild(addSample(unary.child(), sampleProbability, seed, tsid));
@@ -212,17 +211,26 @@ public class ReplaceSampledStatsBySampleAndStats extends PhysicalOptimizerRules.
         return new LessThan(Source.EMPTY, new TsidHash(Source.EMPTY, tsid, Literal.fromLong(Source.EMPTY, seed)), sampleProbability);
     }
 
-    private List<Attribute> correctIntermediateAttributes(SampledAggregateExec plan, List<Alias> sampleCorrections) {
+    /**
+     * Returns (new) uncorrected intermediate attributes, and collects the
+     * sample correction expressions that need to be applied in {@code sampleCorrections}.
+     */
+    private List<Attribute> correctIntermediateAttributes(AggregateExec plan, List<Alias> sampleCorrections) {
         List<Attribute> intermediateAttributes = new ArrayList<>();
 
+        assert plan instanceof IsSampled : "the rule only corrects sampled aggregates";
+        Expression sampleProbability = ((IsSampled) plan).sampleProbability();
         Expression bucketSampleProbability = new Div(
             Source.EMPTY,
-            plan.sampleProbability(),
+            sampleProbability,
             Literal.integer(Source.EMPTY, ApproximationPlan.BUCKET_COUNT)
         );
 
-        Set<String> originalIntermediateNames = plan.originalIntermediateAttributes()
-            .stream()
+        // Only an approximated aggregate has bucket aggregates. A sampled time-series aggregate has just original ones.
+        List<Attribute> originalIntermediateAttributes = plan instanceof SampledAggregateExec sampledAggregate
+            ? sampledAggregate.originalIntermediateAttributes()
+            : plan.intermediateAttributes();
+        Set<String> originalIntermediateNames = originalIntermediateAttributes.stream()
             .map(NamedExpression::name)
             .collect(Collectors.toSet());
 
@@ -260,7 +268,7 @@ public class ReplaceSampledStatsBySampleAndStats extends PhysicalOptimizerRules.
                     Expression corrected = new Div(
                         Source.EMPTY,
                         uncorrectedAlias.toAttribute(),
-                        originalIntermediateNames.contains(attr.name()) ? plan.sampleProbability() : bucketSampleProbability
+                        originalIntermediateNames.contains(attr.name()) ? sampleProbability : bucketSampleProbability
                     );
                     Alias correctedAlias = new Alias(Source.EMPTY, attr.name(), corrected, attr.id(), attr.synthetic());
                     sampleCorrections.add(correctedAlias);
@@ -273,16 +281,26 @@ public class ReplaceSampledStatsBySampleAndStats extends PhysicalOptimizerRules.
         return intermediateAttributes;
     }
 
-    private List<? extends NamedExpression> correctAggregates(SampledAggregateExec plan, List<Alias> sampleCorrections) {
+    /**
+     * Returns (new) uncorrected aggregates, and collects the sample correction
+     * expressions that need to be applied in {@code sampleCorrections}.
+     */
+    private List<? extends NamedExpression> correctAggregates(AggregateExec plan, List<Alias> sampleCorrections) {
         List<NamedExpression> aggregates = new ArrayList<>();
 
+        assert plan instanceof IsSampled : "the rule only corrects sampled aggregates";
+        Expression sampleProbability = ((IsSampled) plan).sampleProbability();
         Expression bucketSampleProbability = new Div(
             Source.EMPTY,
-            plan.sampleProbability(),
+            sampleProbability,
             Literal.integer(Source.EMPTY, ApproximationPlan.BUCKET_COUNT)
         );
 
-        Set<String> originalAggregatesNames = plan.originalAggregates().stream().map(NamedExpression::name).collect(Collectors.toSet());
+        // Only an approximated aggregate has bucket aggregates. A sampled time-series aggregate has just original ones.
+        List<? extends NamedExpression> originalAggregates = plan instanceof SampledAggregateExec sampledAggregate
+            ? sampledAggregate.originalAggregates()
+            : plan.aggregates();
+        Set<String> originalAggregatesNames = originalAggregates.stream().map(NamedExpression::name).collect(Collectors.toSet());
 
         // The following intermediate attributes are the aggregates states.
         // They come in the same order as the aggregates.
@@ -304,7 +322,7 @@ public class ReplaceSampledStatsBySampleAndStats extends PhysicalOptimizerRules.
                 Expression corrected = new Div(
                     Source.EMPTY,
                     uncorrectedAlias.toAttribute(),
-                    originalAggregatesNames.contains(attr.name()) ? plan.sampleProbability() : bucketSampleProbability
+                    originalAggregatesNames.contains(attr.name()) ? sampleProbability : bucketSampleProbability
                 );
                 Alias correctedAlias = ((Alias) aggOrKey).replaceChild(corrected);
                 sampleCorrections.add(correctedAlias);

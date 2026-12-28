@@ -1,0 +1,3 @@
+SET approximation={"rows": 10000};
+TS k8s
+  | STATS a = AVG(AVG_OVER_TIME(network.eth0.tx)) BY cluster

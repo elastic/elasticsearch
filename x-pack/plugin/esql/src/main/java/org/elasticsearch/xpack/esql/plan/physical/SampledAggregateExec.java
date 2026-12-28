@@ -31,7 +31,7 @@ import java.util.Objects;
  * In a time-series query, its input rows are time series, which are sampled whole with the {@code seed}, so that all
  * nodes sample the same time series.
  */
-public class SampledAggregateExec extends AggregateExec {
+public class SampledAggregateExec extends AggregateExec implements IsSampled {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         PhysicalPlan.class,
         "SampledAggregateExec",
@@ -130,6 +130,11 @@ public class SampledAggregateExec extends AggregateExec {
     }
 
     @Override
+    public AggregateExec withIntermediateAttributes(List<Attribute> newIntermediateAttributes) {
+        throw new UnsupportedOperationException("Changing intermediate attributes is not supported for SampledAggregateExec");
+    }
+
+    @Override
     public SampledAggregateExec withMode(AggregatorMode newMode) {
         return new SampledAggregateExec(
             source(),
@@ -163,14 +168,24 @@ public class SampledAggregateExec extends AggregateExec {
         );
     }
 
+    /**
+     * Returns this aggregate without sampling its input.
+     */
+    @Override
+    public AggregateExec withoutSampling() {
+        return new AggregateExec(source(), child(), groupings(), aggregates(), getMode(), intermediateAttributes(), estimatedRowSize());
+    }
+
     public List<? extends NamedExpression> originalAggregates() {
         return originalAggregates;
     }
 
+    @Override
     public Expression sampleProbability() {
         return sampleProbability;
     }
 
+    @Override
     public long seed() {
         return seed;
     }

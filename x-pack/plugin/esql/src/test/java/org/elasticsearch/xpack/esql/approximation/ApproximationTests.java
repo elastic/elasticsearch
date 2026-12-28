@@ -474,8 +474,8 @@ public class ApproximationTests extends ApproximationTestCase {
         // The main plan should sample time series with probability 10^5 / 10^8, instead of 10^5 / 10^9 when counting
         // all source rows. The aggregate after the time-series aggregate has that probability, and corrects for the
         // sampling of time series.
-        assertThat(mainPlan, not(hasPlan(TimeSeriesAggregate.class)));
-        assertThat(mainPlan, hasPlan(SampledTimeSeriesAggregate.class, withTimeSeriesProbability(1.0)));
+        assertThat(mainPlan, not(hasPlan(SampledTimeSeriesAggregate.class)));
+        assertThat(mainPlan, hasPlan(TimeSeriesAggregate.class));
         assertThat(mainPlan, hasPlan(SampledAggregate.class, withProbability(1e-3), withAggs(Sum.class)));
     }
 
@@ -521,8 +521,8 @@ public class ApproximationTests extends ApproximationTestCase {
         // The main plan should sample time series with probability 10^5 / 10^9. The aggregate after the time-series
         // aggregate has that probability, and corrects for the sampling of time series.
         assertThat(mainPlan, hasPlan(Filter.class));
-        assertThat(mainPlan, not(hasPlan(TimeSeriesAggregate.class)));
-        assertThat(mainPlan, hasPlan(SampledTimeSeriesAggregate.class, withTimeSeriesProbability(1.0)));
+        assertThat(mainPlan, not(hasPlan(SampledTimeSeriesAggregate.class)));
+        assertThat(mainPlan, hasPlan(TimeSeriesAggregate.class));
         assertThat(mainPlan, hasPlan(SampledAggregate.class, withProbability(1e-4), withAggs(Sum.class)));
     }
 }

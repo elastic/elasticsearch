@@ -67,6 +67,8 @@ import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.QueryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.SampledAggregate;
+import org.elasticsearch.xpack.esql.plan.logical.SampledTimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
@@ -142,13 +144,6 @@ public abstract class GoldenTestCase extends ESTestCase {
      * which must stay stable across seeds and parameters.
      */
     private static final Pattern RANDOMIZED_RUNNER_SUFFIX_AT_END = Pattern.compile("(?:\\s+\\{[^}]*\\})+$");
-
-    /**
-     * Fixed sample probability that is used for all query approximation plans.
-     * Normally it would be determined from subplan execution, but those are
-     * not supported in the golden tests.
-     */
-    private static final double SAMPLE_PROBABILITY = 0.0123456789;
 
     /**
      * {@code {current}} checks the newest version range at {@link TransportVersion#current()}; {@code {historical}} checks
@@ -275,6 +270,8 @@ public abstract class GoldenTestCase extends ESTestCase {
         private QueryBuilder requestFilter;
         private Map<String, String> views = Map.of();
         private boolean singleConcreteIndex;
+        private Double sampleProbability;
+        private Double timeseriesSampleProbability;
         private EsqlFlags flags = EsqlFlags.withFetchPhase(EsqlFlags.FetchPhaseMode.DISABLED);
 
         private TestBuilder(
@@ -443,6 +440,25 @@ public abstract class GoldenTestCase extends ESTestCase {
 
         public TestBuilder singleConcreteIndex() {
             this.singleConcreteIndex = true;
+            return this;
+        }
+
+        /**
+         * Sets the sample probability of the sampled aggregates of a query approximation plan. It's required for a query
+         * that is approximated: normally it would be determined from subplan execution, but that isn't supported in the
+         * golden tests. With a FORK, it has to be below 1.0.
+         */
+        public TestBuilder sampleProbability(double sampleProbability) {
+            this.sampleProbability = sampleProbability;
+            return this;
+        }
+
+        /**
+         * Sets the sample probability of the sampled time-series aggregates of a query approximation plan, with which
+         * the points of the time series are sampled. It's required for a time-series query that is approximated.
+         */
+        public TestBuilder timeseriesSampleProbability(double timeseriesSampleProbability) {
+            this.timeseriesSampleProbability = timeseriesSampleProbability;
             return this;
         }
 
@@ -651,6 +667,8 @@ public abstract class GoldenTestCase extends ESTestCase {
                 requestFilter,
                 views,
                 singleConcreteIndex,
+                sampleProbability,
+                timeseriesSampleProbability,
                 flags
             );
         }
@@ -801,6 +819,8 @@ public abstract class GoldenTestCase extends ESTestCase {
         QueryBuilder requestFilter,
         Map<String, String> views,
         boolean singleConcreteIndex,
+        Double sampleProbability,
+        Double timeseriesSampleProbability,
         EsqlFlags flags
     ) {
 
@@ -907,8 +927,31 @@ public abstract class GoldenTestCase extends ESTestCase {
                 // `SampleProbabilityPlaceholder`s. After subplan execution, these are replaced
                 // by literal sample probabilities. This is required for physical plan
                 // optimization. Since subplan execution is not done in the golden tests,
-                // manually replace the placeholders instead by a fixed value.
-                logicallyOptimized = SampleProbability.substitute(logicallyOptimized, SAMPLE_PROBABILITY);
+                // manually replace the placeholders instead by the values of the test.
+                for (SampledTimeSeriesAggregate tsAgg : logicallyOptimized.collect(SampledTimeSeriesAggregate.class)) {
+                    assertNotNull(
+                        "an approximated time-series query needs a sample probability (see TestBuilder#timeseriesSampleProbability)",
+                        timeseriesSampleProbability
+                    );
+                    logicallyOptimized = SampleProbability.substitute(
+                        logicallyOptimized,
+                        tsAgg.sampleProbability(),
+                        timeseriesSampleProbability,
+                        false
+                    );
+                }
+                for (SampledAggregate aggregate : logicallyOptimized.collect(SampledAggregate.class)) {
+                    assertNotNull(
+                        "an approximated query needs a sample probability (see TestBuilder#sampleProbability)",
+                        sampleProbability
+                    );
+                    logicallyOptimized = SampleProbability.substitute(
+                        logicallyOptimized,
+                        aggregate.sampleProbability(),
+                        sampleProbability,
+                        false
+                    );
+                }
                 logicallyOptimized = substituteHashJoinBuildSides(logicallyOptimized);
                 var physicalPlanOptimizer = new PhysicalPlanOptimizer(new PhysicalOptimizerContext(configuration, transportVersion));
                 PhysicalPlan physicalPlan = physicalPlanOptimizer.optimize(

@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
+import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EstimatesRowSize;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
@@ -251,6 +252,10 @@ class LateMaterializationPlanner {
         // The EVALs the hoist left below the cut run in the reduce driver, above its cut, which reads the fields they need
         List<Eval> hoistedEvals = new ArrayList<>();
         LogicalPlan pipelineBreaker = hoistedEvalsBelow(topLevelProject.child(), hoistedEvals);
+        // A joined column is not in the source the reduce driver reads by _doc, so its EVALs stay in the data drivers
+        if (hoistedEvals.isEmpty() == false && pipelineBreaker.anyMatch(plan -> plan instanceof Join)) {
+            return null;
+        }
         LocalPhysicalOptimizerContext context = contextFactory.apply(SEARCH_STATS_LATE_MATERIALIZATION_REPLACEMENT);
 
         List<Attribute> physicalPlanOutput = toNonOptimizedPhysicalDataPlan(pipelineBreaker, context).output();

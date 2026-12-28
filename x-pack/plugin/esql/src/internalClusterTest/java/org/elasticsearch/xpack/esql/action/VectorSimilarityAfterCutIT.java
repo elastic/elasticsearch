@@ -474,6 +474,44 @@ public class VectorSimilarityAfterCutIT extends AbstractEsqlIntegTestCase {
         assertScoresAndLabels(run);
     }
 
+    public void testScoreOfAColumnTheLookupJoinReplaces() throws IOException {
+        String joined = "vector_joined";
+        assertAcked(
+            indicesAdmin().prepareCreate(joined)
+                .setSettings(Settings.builder().put("index.number_of_shards", 1).put("index.mode", "lookup"))
+                .setMapping(
+                    XContentFactory.jsonBuilder()
+                        .startObject()
+                        .startObject("properties")
+                        .startObject("unique_sort")
+                        .field("type", "long")
+                        .endObject()
+                        .startObject("vec")
+                        .field("type", "dense_vector")
+                        .field("dims", 3)
+                        .field("index", true)
+                        .field("similarity", "cosine")
+                        .endObject()
+                        .endObject()
+                        .endObject()
+                )
+        );
+        BulkRequestBuilder bulk = client().prepareBulk();
+        for (int i = 0; i < DOCS; i++) {
+            bulk.add(prepareIndex(joined).setId(Integer.toString(i)).setSource(Map.of("unique_sort", i, "vec", List.of(1, 1, 1))));
+        }
+        bulk.setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
+        String query = "FROM "
+            + INDEX
+            + " | LOOKUP JOIN "
+            + joined
+            + " ON unique_sort | SORT unique_sort DESC | LIMIT 20 | EVAL s = V_COSINE(vec, "
+            + QUERY_VECTOR
+            + ") | KEEP s";
+        Run run = profiled(query);
+        assertThat(run.rows(), equalTo(profiled(query, false).rows()));
+    }
+
     public void testScoreAfterAnMvExpand() {
         Run run = profiled(
             cut() + " | EVAL t = [1, 2] | MV_EXPAND t | EVAL s = V_COSINE(vec, " + QUERY_VECTOR + ") | KEEP unique_sort, t, s"

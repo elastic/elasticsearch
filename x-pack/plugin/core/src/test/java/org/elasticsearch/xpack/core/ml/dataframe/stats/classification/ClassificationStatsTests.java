@@ -59,7 +59,24 @@ public class ClassificationStatsTests extends AbstractBWCSerializationTestCase<C
 
     @Override
     protected ClassificationStats mutateInstance(ClassificationStats instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        String jobId = instance.getJobId();
+        Instant timestamp = instance.getTimestamp();
+        int iteration = instance.getIteration();
+        Hyperparameters hyperparameters = instance.getHyperparameters();
+        TimingStats timingStats = instance.getTimingStats();
+        ValidationLoss validationLoss = instance.getValidationLoss();
+
+        switch (between(0, 5)) {
+            case 0 -> jobId = randomValueOtherThan(jobId, () -> randomAlphaOfLength(10));
+            case 1 -> timestamp = timestamp.plusMillis(randomIntBetween(1, 10_000));
+            case 2 -> iteration = randomValueOtherThan(iteration, () -> randomIntBetween(1, Integer.MAX_VALUE));
+            case 3 -> hyperparameters = randomValueOtherThan(hyperparameters, HyperparametersTests::createRandom);
+            case 4 -> timingStats = randomValueOtherThan(timingStats, TimingStatsTests::createRandom);
+            case 5 -> validationLoss = randomValueOtherThan(validationLoss, ValidationLossTests::createRandom);
+            default -> throw new AssertionError("unreachable");
+        }
+
+        return new ClassificationStats(jobId, timestamp, iteration, hyperparameters, timingStats, validationLoss);
     }
 
     public static ClassificationStats createRandom() {

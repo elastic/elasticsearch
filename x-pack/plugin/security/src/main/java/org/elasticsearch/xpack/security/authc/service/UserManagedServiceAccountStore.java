@@ -387,7 +387,7 @@ public class UserManagedServiceAccountStore implements CacheInvalidatorRegistry.
 
     /**
      * Creates the account, or replaces it wholesale if it already exists. A {@code null} {@code description},
-     * {@code fullName} or {@code initials} leaves the account without that field.
+     * {@code fullName}, {@code initials} or {@code color} leaves the account without that field.
      * <p>
      * The write is a single update with an upsert, so that which of the two happened is decided by the index rather
      * than by a read that a concurrent write could make stale. The upsert is the whole document with the caller as
@@ -399,7 +399,8 @@ public class UserManagedServiceAccountStore implements CacheInvalidatorRegistry.
      * but they come from the caller rather than from the server, so a write that sets them is refused until then rather
      * than stored without them; a write that does not set them leaves the field out entirely. A full name is refused
      * until then too, even though its mapping already exists: an older node replacing the account would leave the
-     * field out of its update, so a full name stored by a newer node would survive the replacement.
+     * field out of its update, so a full name stored by a newer node would survive the replacement. The color is
+     * gated the same way as the initials, by a feature of its own.
      */
     void putAccount(
         ServiceAccountId accountId,
@@ -408,6 +409,7 @@ public class UserManagedServiceAccountStore implements CacheInvalidatorRegistry.
         @Nullable String description,
         @Nullable String fullName,
         @Nullable String initials,
+        @Nullable String color,
         Authentication authentication,
         WriteRequest.RefreshPolicy refreshPolicy,
         ActionListener<PutResult> listener
@@ -420,7 +422,7 @@ public class UserManagedServiceAccountStore implements CacheInvalidatorRegistry.
             );
             return;
         }
-        final ValidationException validationException = validatePutRequest(accountId, roles, description, fullName, initials);
+        final ValidationException validationException = validatePutRequest(accountId, roles, description, fullName, initials, color);
         if (validationException != null) {
             listener.onFailure(validationException);
             return;
@@ -438,6 +440,18 @@ public class UserManagedServiceAccountStore implements CacheInvalidatorRegistry.
             );
             return;
         }
+        final boolean writeColor = featureService.clusterHasFeature(
+            clusterService.state(),
+            SecurityFeatures.USER_MANAGED_SERVICE_ACCOUNT_COLOR
+        );
+        if (writeColor == false && color != null) {
+            listener.onFailure(
+                new IllegalArgumentException(
+                    "cannot set the color of a user-managed service account because not all nodes in the cluster support it yet"
+                )
+            );
+            return;
+        }
         final boolean recordAttribution = featureService.clusterHasFeature(
             clusterService.state(),
             SecurityFeatures.USER_MANAGED_SERVICE_ACCOUNT_ATTRIBUTION
@@ -446,8 +460,29 @@ public class UserManagedServiceAccountStore implements CacheInvalidatorRegistry.
         final Instant now = clock.instant();
         final List<String> distinctRoles = sortedDistinct(roles);
         try (
-            XContentBuilder upsert = newAccountDocument(accountId, distinctRoles, enabled, description, fullName, initials, author, now);
-            XContentBuilder doc = accountChanges(distinctRoles, enabled, description, fullName, initials, writeInitials, author, now)
+            XContentBuilder upsert = newAccountDocument(
+                accountId,
+                distinctRoles,
+                enabled,
+                description,
+                fullName,
+                initials,
+                color,
+                author,
+                now
+            );
+            XContentBuilder doc = accountChanges(
+                distinctRoles,
+                enabled,
+                description,
+                fullName,
+                initials,
+                writeInitials,
+                color,
+                writeColor,
+                author,
+                now
+            )
         ) {
             final UpdateRequest updateRequest = client.prepareUpdate(SECURITY_MAIN_ALIAS, docIdForPrincipal(accountId.asPrincipal()))
                 .setDoc(doc)
@@ -556,7 +591,8 @@ public class UserManagedServiceAccountStore implements CacheInvalidatorRegistry.
         @Nullable List<String> roles,
         @Nullable String description,
         @Nullable String fullName,
-        @Nullable String initials
+        @Nullable String initials,
+        @Nullable String color
     ) {
         final ValidationException validationException = new ValidationException();
         addIfError(validationException, Validation.UserManagedServiceAccounts.validateNamespace(accountId.namespace()));
@@ -570,6 +606,7 @@ public class UserManagedServiceAccountStore implements CacheInvalidatorRegistry.
         addIfError(validationException, Validation.UserManagedServiceAccounts.validateDescription(description));
         addIfError(validationException, Validation.UserManagedServiceAccounts.validateFullName(fullName));
         addIfError(validationException, Validation.UserManagedServiceAccounts.validateInitials(initials));
+        addIfError(validationException, Validation.UserManagedServiceAccounts.validateColor(color));
         return validationException.validationErrors().isEmpty() ? null : validationException;
     }
 
@@ -588,8 +625,8 @@ public class UserManagedServiceAccountStore implements CacheInvalidatorRegistry.
     }
 
     /**
-     * The whole document, for when the account does not exist yet. The description, full name and initials are each
-     * left out rather than written as {@code null}, so that an account without one looks the same as one written
+     * The whole document, for when the account does not exist yet. The description, full name, initials and color are
+     * each left out rather than written as {@code null}, so that an account without one looks the same as one written
      * before the field existed. The caller is recorded as the creator; there is no updater until the account is
      * replaced.
      */
@@ -600,6 +637,7 @@ public class UserManagedServiceAccountStore implements CacheInvalidatorRegistry.
         @Nullable String description,
         @Nullable String fullName,
         @Nullable String initials,
+        @Nullable String color,
         @Nullable ServiceAccountAuthor createdBy,
         Instant now
     ) throws IOException {
@@ -619,6 +657,9 @@ public class UserManagedServiceAccountStore implements CacheInvalidatorRegistry.
         if (initials != null) {
             builder.field("initials", initials);
         }
+        if (color != null) {
+            builder.field("color", color);
+        }
         if (createdBy != null) {
             addAuthor(builder, "creator", createdBy);
             builder.field("creation_time", now.toEpochMilli());
@@ -628,10 +669,11 @@ public class UserManagedServiceAccountStore implements CacheInvalidatorRegistry.
 
     /**
      * The fields a write changes, for when the account already exists. Merged into the stored document, so the
-     * description, full name and initials are each written as an explicit {@code null} when there is none: left out,
-     * the old one would survive. The initials are the exception while {@code writeInitials} is false: the mapping may
-     * not hold the field yet, so not even a {@code null} is written, and since no node can have stored initials until
-     * then there is nothing to clear. The caller is recorded as the updater; the creator is not touched.
+     * description, full name, initials and color are each written as an explicit {@code null} when there is none: left
+     * out, the old one would survive. The initials are the exception while {@code writeInitials} is false, and the
+     * color while {@code writeColor} is: the mapping may not hold the field yet, so not even a {@code null} is written,
+     * and since no node can have stored the field until then there is nothing to clear. The caller is recorded as the
+     * updater; the creator is not touched.
      */
     private static XContentBuilder accountChanges(
         List<String> roles,
@@ -640,11 +682,14 @@ public class UserManagedServiceAccountStore implements CacheInvalidatorRegistry.
         @Nullable String fullName,
         @Nullable String initials,
         boolean writeInitials,
+        @Nullable String color,
+        boolean writeColor,
         @Nullable ServiceAccountAuthor updatedBy,
         Instant now
     ) throws IOException {
         assert writeInitials || (fullName == null && initials == null)
             : "a full name or initials must be refused before the cluster supports them";
+        assert writeColor || color == null : "a color must be refused before the cluster supports it";
         final XContentBuilder builder = XContentFactory.jsonBuilder()
             .startObject()
             .field("version", UserManagedServiceAccount.Version.CURRENT.id())
@@ -654,6 +699,9 @@ public class UserManagedServiceAccountStore implements CacheInvalidatorRegistry.
             .field("full_name", fullName);
         if (writeInitials) {
             builder.field("initials", initials);
+        }
+        if (writeColor) {
+            builder.field("color", color);
         }
         if (updatedBy != null) {
             addAuthor(builder, "updated_by", updatedBy);
@@ -714,7 +762,7 @@ public class UserManagedServiceAccountStore implements CacheInvalidatorRegistry.
             return null;
         }
         // Each absent in documents written before the field existed, and for accounts written without one since.
-        // Length rules are enforced on write, not on read, for the same reason as role-name rules.
+        // Length and format rules are enforced on write, not on read, for the same reason as role-name rules.
         final Object descriptionValue = source.get("description");
         if (descriptionValue != null && descriptionValue instanceof String == false) {
             logger.warn("service account document [{}] has an invalid [description] field", expectedPrincipal);
@@ -730,6 +778,11 @@ public class UserManagedServiceAccountStore implements CacheInvalidatorRegistry.
             logger.warn("service account document [{}] has an invalid [initials] field", expectedPrincipal);
             return null;
         }
+        final Object colorValue = source.get("color");
+        if (colorValue != null && colorValue instanceof String == false) {
+            logger.warn("service account document [{}] has an invalid [color] field", expectedPrincipal);
+            return null;
+        }
         if (source.get("enabled") instanceof Boolean enabled) {
             // Each attribution field is absent in documents written before they were recorded, and the updater and
             // its timestamp in every document until the account is first replaced.
@@ -741,6 +794,7 @@ public class UserManagedServiceAccountStore implements CacheInvalidatorRegistry.
                     (String) descriptionValue,
                     (String) fullNameValue,
                     (String) initialsValue,
+                    (String) colorValue,
                     parseAuthor(source.get("creator"), "creator"),
                     parseTimestamp(source.get("creation_time"), "creation_time"),
                     parseAuthor(source.get("updated_by"), "updated_by"),

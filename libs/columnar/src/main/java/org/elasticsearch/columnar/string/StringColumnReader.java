@@ -276,6 +276,13 @@ public abstract sealed class StringColumnReader implements ColumnPrefetcher.Colu
     }
 
     /**
+     * The most heap a query scanning this column can hold at once, beyond the reader itself: the
+     * decoded chunks of every byte stream it reads. Not the page storage of a block read, which is
+     * charged to a {@link PageBudget}.
+     */
+    public abstract long bytesToCharge();
+
+    /**
      * Whether the slot at {@code valueAddress} is null rather than a value. How that is recorded is the
      * layout's own, so answering it is too — see {@link PlainStringColumnReader} and
      * {@link DictionaryStringColumnReader}.

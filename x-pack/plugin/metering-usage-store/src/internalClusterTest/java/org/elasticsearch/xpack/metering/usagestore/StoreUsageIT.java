@@ -32,8 +32,9 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.sameInstance;
 
 /**
- * {@link StoreUsageAction} with security: Kibana writes, as {@code kibana_system} or as its service account; others with
- * cluster privileges short of {@code manage} don't.
+ * {@link StoreUsageAction} with security: Kibana writes, as {@code kibana_system} or as its service account; no cluster privilege,
+ * not even {@code all}, grants the write, as it is an index action on {@link StoreUsageAction#USAGE_INDEX}
+ * (pending on elastic/elasticsearch-team#6009).
  */
 public class StoreUsageIT extends SecurityIntegTestCase {
 
@@ -47,7 +48,7 @@ public class StoreUsageIT extends SecurityIntegTestCase {
     @Override
     protected String configUsers() {
         String password = SecuritySettingsSource.TEST_PASSWORD_HASHED;
-        return super.configUsers() + "kibana_user:" + password + "\nmonitor_user:" + password + "\n";
+        return super.configUsers() + "kibana_user:" + password + "\nmonitor_user:" + password + "\ncluster_admin:" + password + "\n";
     }
 
     @Override
@@ -55,6 +56,7 @@ public class StoreUsageIT extends SecurityIntegTestCase {
         return super.configUsersRoles() + """
             kibana_system:kibana_user
             monitor_only:monitor_user
+            cluster_all:cluster_admin
             """;
     }
 
@@ -64,6 +66,8 @@ public class StoreUsageIT extends SecurityIntegTestCase {
 
             monitor_only:
               cluster: [ monitor ]
+            cluster_all:
+              cluster: [ all ]
             """;
     }
 
@@ -81,14 +85,22 @@ public class StoreUsageIT extends SecurityIntegTestCase {
     }
 
     public void testMonitorIsForbidden() {
-        ElasticsearchSecurityException e = expectThrows(ElasticsearchSecurityException.class, () -> write(clientAs("monitor_user")));
+        assertForbidden("monitor_user");
+    }
+
+    public void testClusterAllIsForbidden() {
+        assertForbidden("cluster_admin");
+    }
+
+    private void assertForbidden(String user) {
+        ElasticsearchSecurityException e = expectThrows(ElasticsearchSecurityException.class, () -> write(clientAs(user)));
         assertThat(e.status(), equalTo(RestStatus.FORBIDDEN));
-        assertThat(e.getMessage(), containsString("[" + StoreUsageAction.NAME + "] is unauthorized for user [monitor_user]"));
+        assertThat(e.getMessage(), containsString("[" + StoreUsageAction.NAME + "] is unauthorized for user [" + user + "]"));
     }
 
     private static ActionResponse.Empty write(Client client) {
         StoreUsageAction.Request request = new StoreUsageAction.Request(
-            List.of(new UsageRecord("workflows", randomUUID(), Instant.now(), 3))
+            List.of(new StoreUsageAction.UsageRecord(randomUUID(), Instant.now(), "workflows", randomBoolean() ? "managed" : null, 3))
         );
         return client.execute(StoreUsageAction.INSTANCE, request).actionGet();
     }

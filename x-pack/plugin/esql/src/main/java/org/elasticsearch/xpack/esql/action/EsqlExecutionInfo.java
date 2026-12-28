@@ -30,6 +30,7 @@ import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.ToXContentFragment;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xpack.esql.plugin.QuerySnapshot;
+import org.elasticsearch.xpack.esql.telemetry.QuerySourceCommand;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -158,6 +159,8 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
      * response, which is read back on another node, still shows the cost of the query in its profile.
      */
     private volatile boolean externalSource;
+    // Whether the query writes with INTO. Only read where the query is stopped, on the coordinator, so it is not sent anywhere.
+    private volatile boolean writesInto;
     /**
      * The cap on the CPU time of the query in nanoseconds, or {@code -1} for none: {@code esql.external.max_query_cpu_time} as it was
      * when the query started, so that the whole query is held to one value. Coordinator-only, not serialized.
@@ -175,6 +178,7 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     // What the computes that failed did: a failure carries no DriverCompletionInfo, unlike a compute that succeeds. Created when
     // the first one is added, which is never for most queries.
     private final transient AtomicReference<DriverCompletionInfo.AtomicAccumulator> failedWork = new AtomicReference<>();
+    private transient volatile QuerySourceCommand sourceCommand = QuerySourceCommand.UNKNOWN;
     /**
      * The index expression each source pattern contributed to a cluster, one entry per pattern. {@link Cluster#getIndexExpression()}
      * joins them with commas for display, which loses where one pattern ends and the next starts. Exclusions only apply within
@@ -321,6 +325,15 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         this.externalSource = true;
     }
 
+    public void markWritesInto() {
+        this.writesInto = true;
+    }
+
+    /** Whether the query writes with {@code INTO}, whose writes an async {@code STOP} ends without closing their exchange. */
+    public boolean writesInto() {
+        return writesInto;
+    }
+
     /** @return whether the analyzed plan contained an external relation, whether or not anything was scanned */
     public boolean externalSource() {
         return externalSource;
@@ -368,6 +381,15 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         );
         failedWork.updateAndGet(accumulator -> accumulator == null ? new DriverCompletionInfo.AtomicAccumulator() : accumulator)
             .accumulate(counters);
+    }
+
+    /** What the query reads, or {@link QuerySourceCommand#UNKNOWN} if it failed before its sources were known. */
+    public QuerySourceCommand sourceCommand() {
+        return sourceCommand;
+    }
+
+    public void sourceCommand(QuerySourceCommand sourceCommand) {
+        this.sourceCommand = sourceCommand;
     }
 
     /** @return the work added by {@link #addFailedWork}, which is nothing for a query that did not fail */
@@ -483,6 +505,10 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     public boolean shouldSkipOnFailure(String clusterAlias) {
         if (RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY.equals(clusterAlias)) {
             // local cluster is not skippable for now
+            return false;
+        }
+        if (writesInto) {
+            // INTO would write the rows of the other clusters, and leave a destination that silently lacks the rows of this one.
             return false;
         }
         return skipOnFailurePredicate.test(clusterAlias);

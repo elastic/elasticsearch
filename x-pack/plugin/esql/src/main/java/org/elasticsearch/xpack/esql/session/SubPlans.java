@@ -208,6 +208,13 @@ public final class SubPlans {
     }
 
     /**
+     * The query as it is now: the main plan with every sub-plan that has not run back on the right side of its join.
+     */
+    public LogicalPlan query() {
+        return join(mainPlan).transformUp(PendingSubPlan.class, PendingSubPlan::child);
+    }
+
+    /**
      * For each sub-plan, by holder id, the ids of the sub-plans whose results it needs before it can run, as they were when the
      * plan was split.
      */
@@ -353,10 +360,7 @@ public final class SubPlans {
     private List<Integer> sharedWith(int id, Map<Integer, LogicalPlan> runnable) {
         Pending subPlan = pending.get(id);
         LogicalPlan plan = runnable.get(id);
-        if (subPlan.isSubqueryJoin == false
-            || runnable.size() == 1
-            || SameQuery.canBeCompared(plan) == false
-            || SameQuery.runsOnceForAll(plan) == false) {
+        if (subPlan.isSubqueryJoin == false || runnable.size() == 1 || SameQuery.runsOnceForAll(plan) == false) {
             return List.of();
         }
         int key = key(id, plan);

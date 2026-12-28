@@ -1,7 +1,7 @@
 {
   "snapshot.cleanup_repository": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-cleanup-repository",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-snapshot-cleanup-repository",
       "description": "Clean up the snapshot repository"
     },
     "stability": "stable",

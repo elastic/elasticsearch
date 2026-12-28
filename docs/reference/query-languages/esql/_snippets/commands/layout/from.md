@@ -1,8 +1,3 @@
-```yaml {applies_to}
-serverless: ga
-stack: ga
-```
-
 The `FROM` source command returns a table with data from an
 [index](docs-content://manage-data/data-store/index-basics.md),
 [data stream](docs-content://manage-data/data-store/data-streams.md),

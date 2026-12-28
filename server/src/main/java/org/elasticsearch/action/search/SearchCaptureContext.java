@@ -13,6 +13,7 @@ import org.apache.lucene.search.TotalHits;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.logging.activity.QueryCaptureContext;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.store.DirectoryMetrics;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.search.scheduling.SearchMemoryMetrics;
@@ -30,6 +31,8 @@ public class SearchCaptureContext extends QueryCaptureContext {
     private final @Nullable SearchSourceBuilder rewrittenSource;
     private final @Nullable SearchResponse response;
     private final NamedWriteableRegistry namedWriteableRegistry;
+    // What the shards reported before the search failed, as it has no response
+    private final DirectoryMetrics failedDirectoryMetrics;
     // Cached index names
     private String[] indexNames = null;
 
@@ -47,6 +50,9 @@ public class SearchCaptureContext extends QueryCaptureContext {
         this.rewrittenSource = rewrittenSource;
         this.response = response;
         this.namedWriteableRegistry = namedWriteableRegistry;
+        this.failedDirectoryMetrics = response == null && task instanceof SearchTask searchTask
+            ? searchTask.directoryMetricsSoFar()
+            : DirectoryMetrics.EMPTY;
     }
 
     SearchCaptureContext(
@@ -82,6 +88,14 @@ public class SearchCaptureContext extends QueryCaptureContext {
     @Nullable
     public SearchResponse getResponse() {
         return response;
+    }
+
+    /**
+     * The task of the search, or {@code null} if it does not run as a {@link SearchTask}.
+     */
+    @Nullable
+    SearchTask searchTask() {
+        return getTask() instanceof SearchTask searchTask ? searchTask : null;
     }
 
     /**
@@ -122,19 +136,27 @@ public class SearchCaptureContext extends QueryCaptureContext {
 
     String[] getIndexNames() {
         if (indexNames == null) {
-            if (request.pointInTimeBuilder() == null) {
-                indexNames = request.indices();
-            } else {
-                final SearchContextId searchContextId = request.pointInTimeBuilder().getSearchContextId(namedWriteableRegistry);
-                indexNames = searchContextId.getActualIndices();
-            }
+            indexNames = indexNames(request, namedWriteableRegistry);
         }
         return indexNames;
+    }
+
+    /** The indices a search targets: those of its point in time, if it has one. */
+    static String[] indexNames(SearchRequest request, NamedWriteableRegistry namedWriteableRegistry) {
+        if (request.pointInTimeBuilder() == null) {
+            return request.indices();
+        }
+        return request.pointInTimeBuilder().getSearchContextId(namedWriteableRegistry).getActualIndices();
     }
 
     @Override
     public boolean isTimedOut() {
         return response != null && response.isTimedOut();
+    }
+
+    @Override
+    public boolean isCancelled() {
+        return getTask() instanceof SearchTask searchTask ? searchTask.isCancelledByCaller() : super.isCancelled();
     }
 
     @Override
@@ -151,10 +173,7 @@ public class SearchCaptureContext extends QueryCaptureContext {
      */
     @Nullable
     SearchLoadMetrics getSearchLoad() {
-        if (response == null) {
-            return null;
-        }
-        return response.getDirectoryMetrics().metrics(SearchLoadMetrics.NAME) instanceof SearchLoadMetrics metrics ? metrics : null;
+        return directoryMetrics().metrics(SearchLoadMetrics.NAME) instanceof SearchLoadMetrics metrics ? metrics : null;
     }
 
     /**
@@ -162,10 +181,11 @@ public class SearchCaptureContext extends QueryCaptureContext {
      */
     @Nullable
     SearchMemoryMetrics getSearchMemory() {
-        if (response == null) {
-            return null;
-        }
-        return response.getDirectoryMetrics().metrics(SearchMemoryMetrics.NAME) instanceof SearchMemoryMetrics metrics ? metrics : null;
+        return directoryMetrics().metrics(SearchMemoryMetrics.NAME) instanceof SearchMemoryMetrics metrics ? metrics : null;
+    }
+
+    DirectoryMetrics directoryMetrics() {
+        return response == null ? failedDirectoryMetrics : response.getDirectoryMetrics();
     }
 
     @Override

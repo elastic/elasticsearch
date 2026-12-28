@@ -110,14 +110,18 @@ final class UsageReportingLogs {
 
     static final String NO_WINDOW = "n/a";
 
-    /** The window the records cover: from the earliest start to the latest end, or {@link #NO_WINDOW} for no record. */
+    /**
+     * The window the records cover: from the earliest start to the latest end, or {@link #NO_WINDOW} for no record. The timestamp of a
+     * record is the end of its window, so the start is one report period before it (the real window of a short or late drain differs,
+     * see {@code period_start} in the metadata of the record).
+     */
     static String windowOf(List<UsageRecord> records) {
         Instant start = null;
         Instant end = null;
         for (UsageRecord record : records) {
-            Instant recordEnd = record.usageTimestamp().plusSeconds(record.periodSeconds());
-            start = start == null || record.usageTimestamp().isBefore(start) ? record.usageTimestamp() : start;
-            end = end == null || recordEnd.isAfter(end) ? recordEnd : end;
+            Instant recordStart = record.usageTimestamp().minusSeconds(record.periodSeconds());
+            start = start == null || recordStart.isBefore(start) ? recordStart : start;
+            end = end == null || record.usageTimestamp().isAfter(end) ? record.usageTimestamp() : end;
         }
         return start == null ? NO_WINDOW : window(start, end);
     }

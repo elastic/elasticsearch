@@ -103,7 +103,7 @@ public class SearchShardCacheWarmingIT extends AbstractStatelessPluginIntegTestC
 
     /**
      * Same as {@link #searchNodeCacheSettings()} but with a tiny non-relocation recovery warming timeout so the race against
-     * {@link SharedBlobCacheWarmingService#searchRecoveryWarmingListener} reliably completes before warming when prewarm is stalled.
+     * {@link SearchRecoveryWarmingWaitService#registerRecoveryWait} reliably completes before warming when prewarm is stalled.
      */
     private static Settings searchNodeCacheSettingsWithFastNonRelocationWarmingTimeout() {
         return Settings.builder()
@@ -243,7 +243,7 @@ public class SearchShardCacheWarmingIT extends AbstractStatelessPluginIntegTestC
         // the STARTED shard, which would trigger it to assert.
         assertBusy(
             () -> assertThat(
-                telemetryOnB.getDoubleHistogramMeasurement(SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARM_DURATION_METRIC),
+                telemetryOnB.getDoubleHistogramMeasurement(SearchRecoveryWarmingWaitService.WARM_DURATION_METRIC),
                 not(empty())
             )
         );

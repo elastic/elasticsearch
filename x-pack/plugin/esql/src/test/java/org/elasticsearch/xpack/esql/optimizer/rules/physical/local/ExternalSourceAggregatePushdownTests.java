@@ -1225,7 +1225,7 @@ public class ExternalSourceAggregatePushdownTests extends ESTestCase {
     }
 
     private static LocalPhysicalOptimizerContext buildContext(FormatReaderRegistry registry) {
-        return new LocalPhysicalOptimizerContext(null, null, null, null, null, new ExternalOptimizerContext(registry));
+        return new LocalPhysicalOptimizerContext(null, null, null, null, null, new ExternalOptimizerContext(registry, false));
     }
 
     private static LocalPhysicalOptimizerContext nullRegistryContext() {

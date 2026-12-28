@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170127
+summary: Collect the top N in batches on computed sort keys
+type: enhancement

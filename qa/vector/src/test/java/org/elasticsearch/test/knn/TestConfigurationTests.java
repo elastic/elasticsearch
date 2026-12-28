@@ -28,6 +28,15 @@ import static org.hamcrest.Matchers.not;
 
 public class TestConfigurationTests extends ESTestCase {
 
+    /** Prevent reuse of GPU graphs built with the previous ef_construction default. */
+    public void testGpuHnswIndexPathIncludesEfConstruction() throws Exception {
+        var builder = new TestConfiguration.Builder().setIndexType("gpu_hnsw").setDocVectors(List.of("docs")).setDimensions(128);
+        var dirConfig = KnnIndexTester.getDirectoryTypeConfig("default");
+        assertThat(KnnIndexTester.formatIndexPath(builder.build(), dirConfig), containsString("-gpu_hnsw-100.index"));
+        var previousConfig = builder.setHnswEfConstruction(200).build();
+        assertThat(KnnIndexTester.formatIndexPath(previousConfig, dirConfig), containsString("-gpu_hnsw-200.index"));
+    }
+
     public void testSlicedIvfIndexPathIncludesLayoutVersion() throws Exception {
         String json = """
             {

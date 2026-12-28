@@ -17,12 +17,15 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.datasources.cache.StripeStatsStaging;
+import org.elasticsearch.xpack.esql.datasources.spi.DiskCacheStats;
+import org.elasticsearch.xpack.esql.datasources.spi.DiskCacheStatsCounters;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReaderStatus;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObjectMetrics;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -36,6 +39,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.ToLongFunction;
 
 /**
@@ -125,6 +129,8 @@ public final class AsyncExternalSourceBuffer {
     private final ConcurrentMap<String, List<Map<String, Object>>> capturedSourceMetadata = new ConcurrentHashMap<>();
     private volatile Map<String, List<Map<String, Object>>> cachedMetadataSnapshot = Map.of();
     private volatile int cachedMetadataPathCount = 0;
+    /** Provenance keys per path, stamped on the final snapshot's contributions; see {@link #statsProvenance}. */
+    private volatile Function<String, Map<String, Object>> statsProvenance = path -> Map.of();
 
     /**
      * Client-visible warnings recorded by the background reader path — both genuine partial-results
@@ -183,6 +189,14 @@ public final class AsyncExternalSourceBuffer {
             throw new IllegalArgumentException("max_buffer_bytes must be at least one; got=" + maxBufferBytes);
         }
         this.maxBufferBytes = maxBufferBytes;
+    }
+
+    /**
+     * Sets the provenance keys (source identity, object version) every contribution for a path carries back to the
+     * coordinator. Stamped here rather than by each producer, so every kind (whole-file, stripe, poison) gets it.
+     */
+    void statsProvenance(Function<String, Map<String, Object>> statsProvenance) {
+        this.statsProvenance = statsProvenance;
     }
 
     /** The mutable per-file capture sink shared with the iterator wrapping. */
@@ -281,6 +295,8 @@ public final class AsyncExternalSourceBuffer {
         if (currentSize == cachedMetadataPathCount && isFinished() == false) {
             return cachedMetadataSnapshot;
         }
+        // Only the final snapshot reaches DriverCompletionInfo, so only it pays for the provenance copy.
+        boolean stamp = isFinished();
         HashMap<String, List<Map<String, Object>>> snapshot = new HashMap<>(currentSize);
         for (var entry : capturedSourceMetadata.entrySet()) {
             List<Map<String, Object>> list = entry.getValue();
@@ -288,7 +304,7 @@ public final class AsyncExternalSourceBuffer {
             synchronized (list) {
                 copy = List.copyOf(list);
             }
-            snapshot.put(entry.getKey(), copy);
+            snapshot.put(entry.getKey(), stamp ? withProvenance(copy, statsProvenance.apply(entry.getKey())) : copy);
         }
         Map<String, List<Map<String, Object>>> result = Collections.unmodifiableMap(snapshot);
         // Write snapshot before count so that a reader observing the new count via the volatile
@@ -296,6 +312,19 @@ public final class AsyncExternalSourceBuffer {
         cachedMetadataSnapshot = result;
         cachedMetadataPathCount = currentSize;
         return result;
+    }
+
+    private static List<Map<String, Object>> withProvenance(List<Map<String, Object>> contributions, Map<String, Object> provenance) {
+        if (provenance.isEmpty()) {
+            return contributions;
+        }
+        List<Map<String, Object>> stamped = new ArrayList<>(contributions.size());
+        for (Map<String, Object> contribution : contributions) {
+            Map<String, Object> copy = new HashMap<>(contribution);
+            provenance.forEach(copy::putIfAbsent); // a producer's own key wins
+            stamped.add(copy);
+        }
+        return List.copyOf(stamped);
     }
 
     /**
@@ -690,6 +719,14 @@ public final class AsyncExternalSourceBuffer {
         StorageObjectMetrics metrics = metricsOrZero(object);
         requestBaseline = metrics.requestCount();
         retryBaseline = metrics.retryCount();
+        boolean attached = false;
+        try {
+            attached = object.attachDiskCacheStats(committedDiskCacheStats);
+        } catch (Exception e) {
+            logger.trace(() -> "telemetry: attachDiskCacheStats failed", e);
+        }
+        diskCacheStatsAttached = attached;
+        diskCacheBaseline = attached ? DiskCacheStats.ZERO : diskCacheStatsOrZero(object);
     }
 
     /**
@@ -712,6 +749,7 @@ public final class AsyncExternalSourceBuffer {
             long delta = Math.max(0L, current - view.baseline());
             bytesView = new BytesView(view.committed() + delta, current, object);
             foldRequestRetry(metrics, false);
+            foldDiskCacheStats(object, false);
         } catch (Exception e) {
             logger.trace(() -> "telemetry: bytesRead snapshot failed", e);
         }
@@ -732,6 +770,7 @@ public final class AsyncExternalSourceBuffer {
                     delta = Math.max(0L, metrics.bytesRead() - view.baseline());
                     foldRequestRetry(metrics, true);
                 }
+                foldDiskCacheStats(object, true);
             } catch (Exception e) {
                 logger.trace(() -> "telemetry: bytesRead snapshot failed", e);
                 delta = 0L;
@@ -741,6 +780,8 @@ public final class AsyncExternalSourceBuffer {
         if (object == null) {
             requestBaseline = 0L;
             retryBaseline = 0L;
+            diskCacheBaseline = DiskCacheStats.ZERO;
+            diskCacheStatsAttached = false;
         }
     }
 
@@ -839,6 +880,52 @@ public final class AsyncExternalSourceBuffer {
         }
         long delta = field.applyAsLong(metricsOrZero(object)) - baseline;
         return delta > 0 ? delta : 0L;
+    }
+
+    private final DiskCacheStatsCounters committedDiskCacheStats = DiskCacheStatsCounters.root();
+    private volatile DiskCacheStats diskCacheBaseline = DiskCacheStats.ZERO;
+    private volatile boolean diskCacheStatsAttached;
+
+    /** Adds per-object disk-cache stats observed off the tracked object. */
+    public void addDiskCacheStats(DiskCacheStats stats) {
+        committedDiskCacheStats.add(stats);
+    }
+
+    /** Returns cumulative disk-cache stats, including any live delta on an unattached tracked object. */
+    public DiskCacheStats diskCacheStats() {
+        DiskCacheStats committed = committedDiskCacheStats.snapshot();
+        if (diskCacheStatsAttached) {
+            return committed;
+        }
+        StorageObject object = bytesView.object();
+        if (object == null) {
+            return committed;
+        }
+        DiskCacheStats delta = diskCacheStatsOrZero(object).subtractClamped(diskCacheBaseline);
+        return delta.isZero() ? committed : committed.add(delta);
+    }
+
+    private void foldDiskCacheStats(StorageObject object, boolean clearBaseline) {
+        if (diskCacheStatsAttached) {
+            if (clearBaseline) {
+                diskCacheBaseline = DiskCacheStats.ZERO;
+                diskCacheStatsAttached = false;
+            }
+            return;
+        }
+        DiskCacheStats current = diskCacheStatsOrZero(object);
+        DiskCacheStats delta = current.subtractClamped(diskCacheBaseline);
+        committedDiskCacheStats.add(delta);
+        diskCacheBaseline = clearBaseline ? DiskCacheStats.ZERO : current;
+    }
+
+    private static DiskCacheStats diskCacheStatsOrZero(StorageObject obj) {
+        try {
+            DiskCacheStats stats = obj == null ? null : obj.diskCacheStats();
+            return stats == null ? DiskCacheStats.ZERO : stats;
+        } catch (Exception e) {
+            return DiskCacheStats.ZERO;
+        }
     }
 
     private static StorageObjectMetrics metricsOrZero(StorageObject obj) {

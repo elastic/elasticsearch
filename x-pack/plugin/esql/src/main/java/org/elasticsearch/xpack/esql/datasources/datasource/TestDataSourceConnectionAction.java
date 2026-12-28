@@ -12,7 +12,6 @@ import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.support.TransportAction;
 import org.elasticsearch.common.io.stream.StreamOutput;
-import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xcontent.ConstructingObjectParser;
 import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.ToXContentObject;
@@ -36,8 +35,7 @@ import java.util.Objects;
  *
  * <p>The transport layer applies a per-node deadline of
  * {@link TransportTestDataSourceConnectionAction#PROBE_TIMEOUT} (30 seconds). A node that exceeds
- * this deadline contributes {@code untestable} to the aggregate rather than {@code failure} —
- * a timeout is inconclusive, not a definitive connectivity problem.
+ * this deadline fails the call.
  */
 public class TestDataSourceConnectionAction extends ActionType<TestDataSourceConnectionAction.Response> {
 
@@ -111,67 +109,14 @@ public class TestDataSourceConnectionAction extends ActionType<TestDataSourceCon
     }
 
     /**
-     * Result of a connection test. Use {@link #success()}, {@link #failure(String)}, or
-     * {@link #untestable(String)} to construct instances.
-     *
-     * <p>Wire format:
-     * {@code {"status": "success"|"failure"|"untestable"[, "error": "..."][, "message": "..."]}}
+     * Result of a successful connection test: an empty object. A failed test is not a response: it is reported
+     * as an HTTP 400 error whose reason is the probe's message.
      */
     public static class Response extends ActionResponse implements ToXContentObject {
-        private static final String STATUS_SUCCESS = "success";
-        private static final String STATUS_FAILURE = "failure";
-        private static final String STATUS_UNTESTABLE = "untestable";
 
-        private final String status;
-        @Nullable
-        private final String error;
-        /** Optional user-visible explanation for {@code untestable} results. */
-        @Nullable
-        private final String message;
+        public static final Response INSTANCE = new Response();
 
-        /** Probe ran and the backend is reachable. */
-        public static Response success() {
-            return new Response(STATUS_SUCCESS, null, null);
-        }
-
-        /**
-         * Probe ran but failed.
-         *
-         * @param error human-readable reason; must not be {@code null}
-         */
-        public static Response failure(String error) {
-            return new Response(STATUS_FAILURE, Objects.requireNonNull(error, "error"), null);
-        }
-
-        /** Type is valid but has no connectivity probe; no additional guidance. */
-        public static Response untestable() {
-            return new Response(STATUS_UNTESTABLE, null, null);
-        }
-
-        /** Type is valid but has no connectivity probe; {@code message} carries user-visible guidance. */
-        public static Response untestable(@Nullable String message) {
-            return new Response(STATUS_UNTESTABLE, null, message);
-        }
-
-        private Response(String status, @Nullable String error, @Nullable String message) {
-            this.status = Objects.requireNonNull(status, "status");
-            this.error = error;
-            this.message = message;
-        }
-
-        public String status() {
-            return status;
-        }
-
-        @Nullable
-        public String error() {
-            return error;
-        }
-
-        @Nullable
-        public String message() {
-            return message;
-        }
+        private Response() {}
 
         @Override
         public void writeTo(StreamOutput out) throws IOException {
@@ -180,30 +125,7 @@ public class TestDataSourceConnectionAction extends ActionType<TestDataSourceCon
 
         @Override
         public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
-            builder.startObject();
-            builder.field("status", status);
-            if (error != null) {
-                builder.field("error", error);
-            }
-            if (message != null) {
-                builder.field("message", message);
-            }
-            builder.endObject();
-            return builder;
-        }
-
-        @Override
-        public boolean equals(Object o) {
-            if (this == o) return true;
-            if (o instanceof Response response) {
-                return status.equals(response.status) && Objects.equals(error, response.error) && Objects.equals(message, response.message);
-            }
-            return false;
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(status, error, message);
+            return builder.startObject().endObject();
         }
     }
 }

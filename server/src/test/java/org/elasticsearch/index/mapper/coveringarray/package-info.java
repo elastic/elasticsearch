@@ -22,6 +22,8 @@
  *     values.</li>
  *     <li>{@link org.elasticsearch.index.mapper.coveringarray.BatchPathParityCoveringArrayTests}: the batch (columnar) parse path
  *     writes the same Lucene fields as the row parse path.</li>
+ *     <li>{@link org.elasticsearch.index.mapper.coveringarray.IndexSortCoveringArrayTests}: an index sorted on the field holds its
+ *     documents in the field's order.</li>
  * </ul>
  * What the classes have in common: {@link org.elasticsearch.index.mapper.coveringarray.CoveringArrayField} (the field a row maps, and what
  * more than one class needs to know about it), {@link org.elasticsearch.index.mapper.coveringarray.CoveringArrayIndex} (the row's settings

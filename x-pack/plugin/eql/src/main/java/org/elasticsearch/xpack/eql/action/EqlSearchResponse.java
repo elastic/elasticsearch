@@ -25,6 +25,8 @@ import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.RefCounted;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.SimpleRefCounted;
 import org.elasticsearch.index.get.GetResult;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
@@ -63,6 +65,8 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
     private final List<EqlClusterShards> clusterShards;
     private DirectoryMetrics directoryMetrics = DirectoryMetrics.EMPTY;
     private Map<String, List<ShardSearchFailure>> skippedClusters = Map.of();
+    // Request breaker charge for the fetched hits behind the events and sequences, released when this response is.
+    private Releasable fetchCharge;
 
     public static final TransportVersion EQL_RESPONSE_CLUSTER_SHARDS = TransportVersion.fromName("eql_response_cluster_shards");
     public static final TransportVersion EQL_EXTERNAL_POINT_IN_TIME = TransportVersion.fromName("eql_external_point_in_time");
@@ -217,6 +221,11 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
         this.skippedClusters = skippedClusters;
     }
 
+    public void adoptFetchCharge(@Nullable Releasable charge) {
+        assert fetchCharge == null : "a fetch charge was already adopted";
+        fetchCharge = charge;
+    }
+
     public boolean isTimeout() {
         return isTimeout;
     }
@@ -284,6 +293,8 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
     public boolean decRef() {
         if (refCounted.decRef()) {
             releaseEventSources(hits);
+            Releasables.closeExpectNoException(fetchCharge);
+            fetchCharge = null;
             return true;
         }
         return false;

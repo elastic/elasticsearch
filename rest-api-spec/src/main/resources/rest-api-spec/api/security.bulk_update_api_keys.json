@@ -1,7 +1,7 @@
 {
   "security.bulk_update_api_keys": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-bulk-update-api-keys",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-bulk-update-api-keys",
       "description": "Bulk update API keys"
     },
     "stability": "stable",

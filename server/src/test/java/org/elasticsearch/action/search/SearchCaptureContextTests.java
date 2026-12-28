@@ -15,6 +15,7 @@ import org.elasticsearch.index.mapper.vectors.DecodedVector;
 import org.elasticsearch.index.query.InnerHitBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.index.store.DirectoryMetrics;
 import org.elasticsearch.search.AbstractSearchTestCase;
 import org.elasticsearch.search.aggregations.AggregationBuilders;
 import org.elasticsearch.search.aggregations.bucket.terms.SignificantTermsAggregationBuilder;
@@ -25,6 +26,7 @@ import org.elasticsearch.search.fetch.subphase.highlight.HighlightBuilder;
 import org.elasticsearch.search.rescore.QueryRescorerBuilder;
 import org.elasticsearch.search.retriever.KnnRetrieverBuilder;
 import org.elasticsearch.search.retriever.StandardRetrieverBuilder;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.search.sort.NestedSortBuilder;
 import org.elasticsearch.search.sort.ScriptSortBuilder;
 import org.elasticsearch.search.sort.SortBuilders;
@@ -32,6 +34,7 @@ import org.elasticsearch.search.vectors.KnnSearchBuilder;
 import org.elasticsearch.search.vectors.KnnVectorQueryBuilder;
 import org.elasticsearch.search.vectors.VectorData;
 import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskCancelHelper;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.json.JsonXContent;
@@ -57,6 +60,44 @@ public class SearchCaptureContextTests extends AbstractSearchTestCase {
         var task = new Task(randomNonNegativeLong(), "test", "test", "", TaskId.EMPTY_TASK_ID, Map.of());
         var request = new SearchRequest().source(source);
         return new SearchCaptureContext(task, new NamedWriteableRegistry(List.of()), request, 1L, new RuntimeException("test"));
+    }
+
+    public void testFailedSearchReportsTheLoadSoFar() {
+        SearchLoadMetrics load = new SearchLoadMetrics(randomLongBetween(1, 1000), randomLongBetween(0, 1000), randomNonNegativeLong());
+        DirectoryMetrics.Builder builder = new DirectoryMetrics.Builder();
+        builder.add(SearchLoadMetrics.NAME, load);
+        DirectoryMetrics soFar = builder.build();
+        var task = new SearchTask(randomNonNegativeLong(), "test", "test", () -> "", TaskId.EMPTY_TASK_ID, Map.of());
+        task.setDirectoryMetricsSoFar(() -> soFar);
+        var context = new SearchCaptureContext(
+            task,
+            new NamedWriteableRegistry(List.of()),
+            new SearchRequest(),
+            1L,
+            new RuntimeException()
+        );
+        assertEquals(load, context.getSearchLoad());
+    }
+
+    public void testFailedSearchWithoutSearchTaskReportsNoLoad() {
+        assertNull(captureContext(new SearchSourceBuilder()).getSearchLoad());
+    }
+
+    public void testCancelledByCaller() {
+        SearchTask task = new SearchTask(1, "test", TransportSearchAction.NAME, () -> "", TaskId.EMPTY_TASK_ID, Map.of());
+        assertFalse(cancelledContext(task).isCancelled());
+        TaskCancelHelper.cancel(task, "channel closed");
+        assertTrue(cancelledContext(task).isCancelled());
+    }
+
+    public void testCancelledAfterShardFailure() {
+        SearchTask task = new SearchTask(1, "test", TransportSearchAction.NAME, () -> "", TaskId.EMPTY_TASK_ID, Map.of());
+        TaskCancelHelper.cancel(task, "Fatal failure during search: " + AbstractSearchAsyncAction.INTERNAL_PARTIAL_RESULTS_CANCEL_REASON);
+        assertFalse(cancelledContext(task).isCancelled());
+    }
+
+    private static SearchCaptureContext cancelledContext(SearchTask task) {
+        return new SearchCaptureContext(task, new NamedWriteableRegistry(List.of()), new SearchRequest(), 1L, new RuntimeException("test"));
     }
 
     /** Asserts the logged query holds the base64 form of the vector and not the numeric array form. */

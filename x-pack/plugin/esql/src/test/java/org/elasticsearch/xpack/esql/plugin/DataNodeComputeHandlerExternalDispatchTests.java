@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.plugin.DataNodeComputeHandler.ExternalDispat
 import org.elasticsearch.xpack.esql.plugin.DataNodeComputeHandler.ExternalNodeConnectionLookup;
 import org.elasticsearch.xpack.esql.plugin.DataNodeComputeHandler.ExternalWalkSeed;
 import org.elasticsearch.xpack.esql.plugin.DataNodeComputeHandler.ExternalWorkerRoute;
+import org.elasticsearch.xpack.esql.plugin.DataNodeComputeHandler.ExternalWorkerTarget;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -177,16 +178,21 @@ public class DataNodeComputeHandlerExternalDispatchTests extends ESTestCase {
             id -> node0,
             node -> connection0
         );
-        ExternalDispatchResolution after = DataNodeComputeHandler.reassignUnreachableSplits(before);
+        ExternalDispatchResolution after = DataNodeComputeHandler.reassignUnreachableSplits(before, false, false);
         assertThat("without a continuation the empty target is not sent", after.resolved(), empty());
-        ExternalDispatchResolution kept = DataNodeComputeHandler.keepEmptyAssignmentsForPagedListing(before, after, true);
+        ExternalDispatchResolution kept = DataNodeComputeHandler.reassignUnreachableSplits(before, true, false);
         assertThat(kept.resolved(), hasSize(1));
         assertThat(kept.resolved().get(0).node(), equalTo(node0));
         assertThat(kept.resolved().get(0).splits(), empty());
         assertThat(
             "a non-paged empty target stays dropped",
-            DataNodeComputeHandler.keepEmptyAssignmentsForPagedListing(before, after, false).resolved(),
+            DataNodeComputeHandler.reassignUnreachableSplits(before, false, false).resolved(),
             empty()
+        );
+        assertThat(
+            "dynamic split source retains empty resolved workers so every node pulls",
+            DataNodeComputeHandler.reassignUnreachableSplits(before, false, true).resolved(),
+            hasSize(1)
         );
     }
 
@@ -268,7 +274,10 @@ public class DataNodeComputeHandlerExternalDispatchTests extends ESTestCase {
             ExternalWorkerRoute route = new ExternalWorkerRoute(seed.workers(), seed.first());
             for (int hop = 0; hop < count; hop++) {
                 assertTrue(route.hasNext(Set.of()));
-                assertThat(route.next(Set.of()), sameInstance(resolved.get((walk + hop) % count)));
+                ExternalWorkerTarget target = route.next(Set.of());
+                ResolvedExternalNode expected = resolved.get((walk + hop) % count);
+                assertThat(target.node(), sameInstance(expected.node()));
+                assertThat(target.connection(), sameInstance(expected.connection()));
             }
             assertFalse(route.hasNext(Set.of()));
             assertNull(route.next(Set.of()));
@@ -304,7 +313,7 @@ public class DataNodeComputeHandlerExternalDispatchTests extends ESTestCase {
             }
             return connection(node == older ? TransportVersionUtils.getPreviousVersion(planned) : planned);
         };
-        ExternalWorkerRoute route = new ExternalWorkerRoute(List.of(new ResolvedExternalNode(had, connection(planned), splits(1))), 0);
+        ExternalWorkerRoute route = new ExternalWorkerRoute(List.of(new ExternalWorkerTarget(had, connection(planned))), 0);
         assertThat(route.next(Set.of()).node(), sameInstance(had));
         assertFalse(route.hasNext(Set.of()));
 
@@ -334,10 +343,7 @@ public class DataNodeComputeHandlerExternalDispatchTests extends ESTestCase {
         DiscoveryNode d = node("node-d");
         Set<String> refusers = new HashSet<>();
         ExternalWorkerRoute route = new ExternalWorkerRoute(
-            List.of(
-                new ResolvedExternalNode(a, connection(planned), splits(1)),
-                new ResolvedExternalNode(b, connection(planned), splits(1))
-            ),
+            List.of(new ExternalWorkerTarget(a, connection(planned)), new ExternalWorkerTarget(b, connection(planned))),
             0
         );
         refusers.add(a.getEphemeralId());
@@ -392,7 +398,9 @@ public class DataNodeComputeHandlerExternalDispatchTests extends ESTestCase {
         ExternalNodeConnectionLookup connections
     ) {
         return DataNodeComputeHandler.reassignUnreachableSplits(
-            DataNodeComputeHandler.resolveExternalAssignments(assignments, nodes, connections)
+            DataNodeComputeHandler.resolveExternalAssignments(assignments, nodes, connections),
+            false,
+            false
         );
     }
 

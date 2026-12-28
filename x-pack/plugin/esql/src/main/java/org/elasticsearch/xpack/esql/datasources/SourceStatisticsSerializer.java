@@ -71,6 +71,16 @@ public final class SourceStatisticsSerializer {
      * {@code _stats.} prefix so the FirstFileWins / union-by-name stat merges preserve it. Value: {@code List<String>}.
      */
     public static final String PARTITION_COLUMNS_KEY = "_partition.columns";
+    /**
+     * Names of columns that are physically multivalued / list-backed in at least one file of the
+     * source (e.g., Parquet {@code LIST<primitive>} or {@code REPEATED} leaves). Stamped at
+     * metadata resolution and propagated across {@code union_by_name}, declared {@code path}
+     * renames, and {@code strict} read configurations so filter pushdown can keep single-value
+     * predicates on these columns at {@code RECHECK} instead of promoting them to {@code YES}
+     * and dropping {@code FilterExec} (which emits the standard ES|QL multi-value warning).
+     * Deliberately NOT under {@code _stats.} so stat strips/merges preserve it. Value: {@code List<String>}.
+     */
+    public static final String MULTIVALUED_COLUMNS_KEY = "_multivalued.columns";
     // Package-private: consumed by the *Key helpers here and by SplitStats.of/toMap (the round-trip between the
     // flat keys and the compact model), all within this package.
     static final String NULL_COUNT_SUFFIX = ".null_count";
@@ -116,6 +126,57 @@ public final class SourceStatisticsSerializer {
             return Collections.unmodifiableSet(new LinkedHashSet<>((Collection<String>) collection));
         }
         return Set.of();
+    }
+
+    /**
+     * Returns the names of physically multivalued / list-backed columns stamped under
+     * {@link #MULTIVALUED_COLUMNS_KEY} in {@code sourceMetadata}, preserving iteration order.
+     */
+    @SuppressWarnings("unchecked")
+    public static Set<String> multivaluedColumnNames(@Nullable Map<String, Object> sourceMetadata) {
+        if (sourceMetadata == null) {
+            return Set.of();
+        }
+        Object names = sourceMetadata.get(MULTIVALUED_COLUMNS_KEY);
+        if (names instanceof Collection<?> collection) {
+            return Collections.unmodifiableSet(new LinkedHashSet<>((Collection<String>) collection));
+        }
+        return Set.of();
+    }
+
+    /**
+     * Returns a copy of {@code sourceMetadata} stamped with {@link #MULTIVALUED_COLUMNS_KEY} when
+     * {@code multivaluedColumns} is non-empty, or {@code sourceMetadata} unchanged when empty.
+     */
+    public static Map<String, Object> stampMultivaluedColumns(
+        @Nullable Map<String, Object> sourceMetadata,
+        Collection<String> multivaluedColumns
+    ) {
+        if (multivaluedColumns == null || multivaluedColumns.isEmpty()) {
+            return sourceMetadata != null ? sourceMetadata : Map.of();
+        }
+        Map<String, Object> out = sourceMetadata != null ? new HashMap<>(sourceMetadata) : new HashMap<>();
+        out.put(MULTIVALUED_COLUMNS_KEY, List.copyOf(new LinkedHashSet<>(multivaluedColumns)));
+        return Map.copyOf(out);
+    }
+
+    /**
+     * Translates any physical names inside {@link #MULTIVALUED_COLUMNS_KEY} to their logical names
+     * using {@code physicalToLogical}, preserving order and deduplicating.
+     */
+    public static Set<String> rekeyMultivaluedColumns(
+        @Nullable Collection<String> multivaluedColumns,
+        @Nullable Map<String, String> physicalToLogical
+    ) {
+        if (multivaluedColumns == null || multivaluedColumns.isEmpty()) {
+            return Set.of();
+        }
+        LinkedHashSet<String> rekeyed = new LinkedHashSet<>(multivaluedColumns.size());
+        Map<String, String> moves = physicalToLogical == null ? Map.of() : physicalToLogical;
+        for (String col : multivaluedColumns) {
+            rekeyed.add(moves.getOrDefault(col, col));
+        }
+        return Collections.unmodifiableSet(rekeyed);
     }
 
     /**
@@ -559,6 +620,10 @@ public final class SourceStatisticsSerializer {
             }
         }
         out.putAll(staged);
+        if (physicalToLogical.isEmpty() == false && out.containsKey(MULTIVALUED_COLUMNS_KEY)) {
+            Set<String> rekeyed = rekeyMultivaluedColumns(multivaluedColumnNames(out), physicalToLogical);
+            out.put(MULTIVALUED_COLUMNS_KEY, List.copyOf(rekeyed));
+        }
         for (String column : poisonColumns) {
             poisonColumnExtrema(out, column);        // drops .min/.max, writes both unservable markers
             out.remove(columnValueCountKey(column)); // count-family unknown, not zero: SplitStats.of defaults both

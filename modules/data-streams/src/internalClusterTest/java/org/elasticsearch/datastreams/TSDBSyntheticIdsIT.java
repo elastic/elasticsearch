@@ -79,6 +79,7 @@ import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.indices.IndicesService;
+import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.indices.recovery.RecoveryState;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.SearchHit;
@@ -678,7 +679,8 @@ public class TSDBSyntheticIdsIT extends ESIntegTestCase {
                     false,
                     true,
                     true,
-                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                    RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
                 )
             ) {
                 assertThat(luceneSnapshot.totalOperations(), equalTo(docsIdsBySeqNo.size()));
@@ -2211,7 +2213,8 @@ public class TSDBSyntheticIdsIT extends ESIntegTestCase {
                 false,
                 true,
                 true,
-                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             )
         ) {
             assertThat(luceneSnapshot.totalOperations(), equalTo(totalDocs + nbGaps));

@@ -39,6 +39,11 @@ final class RawJsonUtf8Value implements Utf8Value {
         return maxLength;
     }
 
+    @Override
+    public boolean needsDestinationPadding() {
+        return true;
+    }
+
     /**
      * {@inheritDoc}
      *

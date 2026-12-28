@@ -4,6 +4,7 @@
 // 2.0.
 package org.elasticsearch.xpack.esql.expression.function.vector;
 
+import java.lang.Float;
 import java.lang.IllegalArgumentException;
 import java.lang.Override;
 import java.lang.String;
@@ -34,6 +35,8 @@ public final class KnnRuntimeScoreEvaluator implements ExpressionEvaluator {
 
   private final VectorSimilarityMetric similarityMetric;
 
+  private final Float similarityThreshold;
+
   private final float boost;
 
   private final float[] scratchVector;
@@ -43,12 +46,13 @@ public final class KnnRuntimeScoreEvaluator implements ExpressionEvaluator {
   private Warnings warnings;
 
   public KnnRuntimeScoreEvaluator(Source source, ExpressionEvaluator fieldBlock,
-      float[] queryVector, VectorSimilarityMetric similarityMetric, float boost,
-      float[] scratchVector, DriverContext driverContext) {
+      float[] queryVector, VectorSimilarityMetric similarityMetric, Float similarityThreshold,
+      float boost, float[] scratchVector, DriverContext driverContext) {
     this.source = source;
     this.fieldBlock = fieldBlock;
     this.queryVector = queryVector;
     this.similarityMetric = similarityMetric;
+    this.similarityThreshold = similarityThreshold;
     this.boost = boost;
     this.scratchVector = scratchVector;
     this.driverContext = driverContext;
@@ -72,7 +76,7 @@ public final class KnnRuntimeScoreEvaluator implements ExpressionEvaluator {
     try(DoubleBlock.Builder result = driverContext.blockFactory().newDoubleBlockBuilder(positionCount, true)) {
       position: for (int p = 0; p < positionCount; p++) {
         try {
-          result.appendDouble(Knn.runtimeScore(p, fieldBlockBlock, this.queryVector, this.similarityMetric, this.boost, this.scratchVector));
+          result.appendDouble(Knn.runtimeScore(p, fieldBlockBlock, this.queryVector, this.similarityMetric, this.similarityThreshold, this.boost, this.scratchVector));
         } catch (IllegalArgumentException e) {
           warnings().registerException(e);
           result.appendNull();
@@ -84,7 +88,7 @@ public final class KnnRuntimeScoreEvaluator implements ExpressionEvaluator {
 
   @Override
   public String toString() {
-    return "KnnRuntimeScoreEvaluator[" + "fieldBlock=" + fieldBlock + ", queryVector=" + queryVector + ", similarityMetric=" + similarityMetric + ", boost=" + boost + "]";
+    return "KnnRuntimeScoreEvaluator[" + "fieldBlock=" + fieldBlock + ", queryVector=" + queryVector + ", similarityMetric=" + similarityMetric + ", similarityThreshold=" + similarityThreshold + ", boost=" + boost + "]";
   }
 
   @Override
@@ -108,29 +112,32 @@ public final class KnnRuntimeScoreEvaluator implements ExpressionEvaluator {
 
     private final VectorSimilarityMetric similarityMetric;
 
+    private final Float similarityThreshold;
+
     private final float boost;
 
     private final Function<DriverContext, float[]> scratchVector;
 
     public Factory(Source source, ExpressionEvaluator.Factory fieldBlock, float[] queryVector,
-        VectorSimilarityMetric similarityMetric, float boost,
+        VectorSimilarityMetric similarityMetric, Float similarityThreshold, float boost,
         Function<DriverContext, float[]> scratchVector) {
       this.source = source;
       this.fieldBlock = fieldBlock;
       this.queryVector = queryVector;
       this.similarityMetric = similarityMetric;
+      this.similarityThreshold = similarityThreshold;
       this.boost = boost;
       this.scratchVector = scratchVector;
     }
 
     @Override
     public KnnRuntimeScoreEvaluator get(DriverContext context) {
-      return new KnnRuntimeScoreEvaluator(source, fieldBlock.get(context), queryVector, similarityMetric, boost, scratchVector.apply(context), context);
+      return new KnnRuntimeScoreEvaluator(source, fieldBlock.get(context), queryVector, similarityMetric, similarityThreshold, boost, scratchVector.apply(context), context);
     }
 
     @Override
     public String toString() {
-      return "KnnRuntimeScoreEvaluator[" + "fieldBlock=" + fieldBlock + ", queryVector=" + queryVector + ", similarityMetric=" + similarityMetric + ", boost=" + boost + "]";
+      return "KnnRuntimeScoreEvaluator[" + "fieldBlock=" + fieldBlock + ", queryVector=" + queryVector + ", similarityMetric=" + similarityMetric + ", similarityThreshold=" + similarityThreshold + ", boost=" + boost + "]";
     }
   }
 }

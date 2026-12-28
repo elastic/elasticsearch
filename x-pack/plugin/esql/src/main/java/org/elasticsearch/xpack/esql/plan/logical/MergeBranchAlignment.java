@@ -17,6 +17,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -122,6 +123,18 @@ public final class MergeBranchAlignment {
     private static DataType nullFillType(Attribute column) {
         DataType type = alignmentDataType(column);
         return type == UNSUPPORTED ? KEYWORD : type;
+    }
+
+    /**
+     * Whether the {@link DataType#NESTED nested} columns among {@code columns}, the columns of one name of every branch, merge as
+     * unsupported columns. They do beside a column of another type: a nested column holds no value, so beside an unsupported column
+     * the merged column is unsupported, as a dataset whose files disagree on a list of structs makes it, and beside a value the types
+     * conflict as they do for an unsupported column. Beside nested columns only, or the nulls filling a branch without the column,
+     * they stay nested. This goes by type alone, so a dataset's list of structs and an index's nested field merge alike.
+     */
+    public static boolean nestedMergesAsUnsupported(Collection<Attribute> columns) {
+        return columns.stream().anyMatch(column -> column.dataType() == DataType.NESTED)
+            && columns.stream().anyMatch(column -> column.dataType() != DataType.NESTED);
     }
 
     /**

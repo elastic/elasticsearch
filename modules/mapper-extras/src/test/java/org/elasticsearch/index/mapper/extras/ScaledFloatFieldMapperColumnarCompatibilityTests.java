@@ -180,6 +180,13 @@ public class ScaledFloatFieldMapperColumnarCompatibilityTests extends AbstractCo
                 doc("d3", 3L, "{\"f\":79.99}"),
                 doc("d4", 4L, "{\"f\":\"7\"}")
             ),
+            batch(
+                "spelled double then string",
+                1L,
+                doc("d1", 1L, "{\"f\":0.20}"),
+                doc("d2", 2L, "{\"f\":\"0.2\"}"),
+                doc("d3", 3L, "{\"f\":1e-1}")
+            ),
             batch("empty string", 1L, doc("d1", 1L, "{\"f\":1.5}"), doc("d2", 2L, "{\"f\":\"\"}"), doc("d3", 3L, "{\"f\":3}"))
         );
     }

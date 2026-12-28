@@ -47,7 +47,37 @@ public class ResolutionDemandTests extends ESTestCase {
         ResolutionDemand demand = ResolutionDemand.of(SPEC, Set.of(SPEC), Set.of());
         assertEquals(ResolutionDemand.EAGER_STATS, demand);
         assertTrue(demand.requiresStats());
+        assertTrue(demand.requiresUnboundedListing());
         assertFalse("an eagerly-aggregated path reads every file, so it cannot be bounded", demand.isSchemaDiscovery());
+    }
+
+    public void testPathUnderUnservableUngroupedAggregateNeedsFullListingWithoutEagerStats() {
+        ResolutionDemand demand = ResolutionDemand.of(SPEC, Set.of(), Set.of(SPEC), Set.of());
+        assertEquals(ResolutionDemand.FULL_LISTING, demand);
+        assertFalse(demand.requiresStats());
+        assertTrue(demand.requiresUnboundedListing());
+        assertFalse(demand.isSchemaDiscovery());
+
+        assertEquals(
+            "EAGER_STATS outranks FULL_LISTING",
+            ResolutionDemand.EAGER_STATS,
+            ResolutionDemand.of(SPEC, Set.of(SPEC), Set.of(SPEC), Set.of())
+        );
+        assertEquals(
+            "FULL_LISTING outranks SCHEMA_DISCOVERY",
+            ResolutionDemand.FULL_LISTING,
+            ResolutionDemand.of(SPEC, Set.of(), Set.of(SPEC), Set.of(SPEC))
+        );
+        assertEquals(
+            "null unbounded-listing set adds no extra FULL_LISTING specs",
+            ResolutionDemand.ROWS,
+            ResolutionDemand.of(SPEC, Set.of(), null, Set.of())
+        );
+        assertEquals(
+            "null unbounded-listing set leaves SCHEMA_DISCOVERY intact",
+            ResolutionDemand.SCHEMA_DISCOVERY,
+            ResolutionDemand.of(SPEC, Set.of(), null, Set.of(SPEC))
+        );
     }
 
     public void testPathReadingNoRowsNeedsSchemaDiscoveryOnly() {
@@ -69,10 +99,10 @@ public class ResolutionDemandTests extends ESTestCase {
     }
 
     /**
-     * The exclusivity the enum exists to hold, asserted against the two extractors rather than restated: the
-     * shape that puts a path in the stats set is an ungrouped aggregate above it, and an aggregate above a
-     * relation is exactly what stops the other extractor calling it schema discovery. If either extractor is changed
-     * so that both can claim one path, this goes red and {@link ResolutionDemand#of} has to choose explicitly.
+     * The exclusivity the enum exists to hold, asserted against the two extractors rather than restated:
+     * {@code STATS COUNT(*) | LIMIT 0} is emptied entirely by {@code SkipQueryOnLimitZero}, so it belongs in the
+     * schema-discovery set rather than the eager-stats set. If either extractor is changed so that both can claim
+     * one path, this goes red and {@link ResolutionDemand#of} has to choose explicitly.
      */
     public void testTheTwoExtractorsCannotClaimTheSameSpec() {
         UnresolvedExternalRelation relation = new UnresolvedExternalRelation(SRC, Literal.keyword(SRC, PATH), Map.of());
@@ -85,8 +115,8 @@ public class ResolutionDemandTests extends ESTestCase {
             new Shape(
                 "STATS COUNT(*) | LIMIT 0",
                 new Limit(SRC, new Literal(SRC, 0, DataType.INTEGER), new Aggregate(SRC, relation, List.of(), List.of())),
-                true,
-                false
+                false,
+                true
             ),
             new Shape("FROM ds | LIMIT 10", new Limit(SRC, new Literal(SRC, 10, DataType.INTEGER), relation), false, false)
         );
@@ -128,24 +158,15 @@ public class ResolutionDemandTests extends ESTestCase {
         assertEquals(ResolutionDemand.SCHEMA_DISCOVERY, ResolutionDemand.of(other, Set.of(), Set.of(other)));
     }
 
-    /** {@code STATS COUNT(*) | LIMIT 0} consumes every row to produce the one the limit discards. */
-    public void testAggregateUnderZeroLimitNeedsMoreThanSchemaDiscovery() {
+    /** {@code STATS COUNT(*) | LIMIT 0} is emptied by {@code SkipQueryOnLimitZero}, so it resolves as schema discovery. */
+    public void testAggregateUnderZeroLimitIsSchemaDiscovery() {
         UnresolvedExternalRelation relation = new UnresolvedExternalRelation(SRC, Literal.keyword(SRC, PATH), Map.of());
         LogicalPlan plan = new Limit(SRC, new Literal(SRC, 0, DataType.INTEGER), new Aggregate(SRC, relation, List.of(), List.of()));
 
-        // Asserted against the extractor directly as well: this shape is also in the eager-stats set, so of()
-        // answers EAGER_STATS — and therefore not schema discovery — even if the schema discovery extractor wrongly
-        // claimed the path, which would make the demand assertion alone unable to fail.
-        assertFalse(
-            "an aggregate below the zero limit consumes every row, so the relation is read",
-            SchemaDiscoveryPathExtractor.specsReadingNoRows(plan).contains(SPEC)
-        );
-        ResolutionDemand demand = ResolutionDemand.of(
-            SPEC,
-            ExternalStatsRequirementExtractor.specsRequiringEagerStats(plan),
-            SchemaDiscoveryPathExtractor.specsReadingNoRows(plan)
-        );
-
-        assertFalse("bounding this would answer COUNT(*) from a prefix of the dataset", demand.isSchemaDiscovery());
+        Set<ExternalSourceSpec> stats = ExternalStatsRequirementExtractor.specsRequiringEagerStats(plan);
+        Set<ExternalSourceSpec> noRows = SchemaDiscoveryPathExtractor.specsReadingNoRows(plan);
+        assertFalse("Limit(0) suppresses eager stats", stats.contains(SPEC));
+        assertTrue("Limit(0) marks the aggregate subtree as reading no rows", noRows.contains(SPEC));
+        assertEquals(ResolutionDemand.SCHEMA_DISCOVERY, ResolutionDemand.of(SPEC, stats, noRows));
     }
 }

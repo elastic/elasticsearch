@@ -28,6 +28,7 @@ import org.elasticsearch.index.SliceSelection;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.mapper.FieldTypeTestCase;
 import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.DenseVectorFieldType;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.VectorSimilarity;
 import org.elasticsearch.index.query.SearchExecutionContext;
@@ -1211,6 +1212,37 @@ public class DenseVectorFieldTypeTests extends FieldTypeTestCase {
             indexOptions,
             Collections.emptyMap(),
             false
+        );
+    }
+
+    /**
+     * Before any vector is indexed the field loads as all nulls. That is the right answer for a similarity, but not for
+     * presence, which must be false rather than null.
+     */
+    public void testLoaderConfigSupportWithNoVectorsIndexed() {
+        DenseVectorFieldType ft = new DenseVectorFieldType(
+            "f",
+            IndexVersion.current(),
+            FLOAT,
+            null,
+            indexed,
+            VectorSimilarity.COSINE,
+            indexed ? randomIndexOptionsAll() : null,
+            Collections.emptyMap(),
+            false
+        );
+        MappedFieldType.FieldExtractPreference preference = MappedFieldType.FieldExtractPreference.NONE;
+        assertTrue(
+            ft.supportsBlockLoaderConfig(
+                new BlockLoaderFunctionConfig.JustFunction(BlockLoaderFunctionConfig.Function.V_COSINE),
+                preference
+            )
+        );
+        assertFalse(
+            ft.supportsBlockLoaderConfig(
+                new BlockLoaderFunctionConfig.JustFunction(BlockLoaderFunctionConfig.Function.IS_NOT_NULL),
+                preference
+            )
         );
     }
 

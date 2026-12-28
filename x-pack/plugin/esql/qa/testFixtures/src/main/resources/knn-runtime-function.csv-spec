@@ -410,3 +410,63 @@ id:integer | _score:double
 0          | 0.0
 1          | 0.0
 ;
+
+// The vector of id 5 is below the similarity threshold, so knn does not match it and adds nothing to its score. The
+// OR keeps the row through its other side.
+knnRuntimeSimilarityThresholdUnderOrWithScore
+required_capability: knn_runtime_field
+required_capability: fn_knn_runtime_score_similarity_threshold
+
+FROM knn_hex_vectors METADATA _score
+| EVAL dv = to_dense_vector(emb_hex)
+| WHERE knn(dv, [64, 0, 0], {"similarity": 0.6}) OR id == 5
+| SORT id ASC
+| KEEP id, _score
+;
+
+id:integer | _score:double
+0          | 1.0
+3          | 0.8535534143447876
+4          | 0.9456390142440796
+5          | 0.0
+;
+
+// SCORE() scores every row, so the rows below the similarity threshold, ids 1, 2 and 5, score zero, as the knn filter does not match them.
+knnRuntimeSimilarityThresholdInScoreFunction
+required_capability: knn_runtime_field
+required_capability: score_function
+required_capability: fn_knn_runtime_score_similarity_threshold
+
+FROM knn_hex_vectors
+| EVAL dv = to_dense_vector(emb_hex)
+| EVAL s = SCORE(KNN(dv, [64, 0, 0], {"similarity": 0.6}))
+| SORT id ASC
+| KEEP id, s
+;
+
+id:integer | s:double
+0          | 1.0
+1          | 0.0
+2          | 0.0
+3          | 0.8535534143447876
+4          | 0.9456390142440796
+5          | 0.0
+;
+
+// The vector of id 0 is exactly as similar to the query as the threshold, which is enough to match, and no other vector is. The
+// OR keeps id 4, which is below the threshold, so it adds nothing to the score of id 4.
+knnRuntimeSimilarityThresholdAtTheBoundaryUnderOrWithScore
+required_capability: knn_runtime_field
+required_capability: fn_knn_runtime_score_similarity_threshold
+
+FROM knn_hex_vectors METADATA _score
+| EVAL dv = to_dense_vector(emb_hex)
+| WHERE knn(dv, [64, 0, 0], {"similarity": 1.0}) OR id == 4
+| SORT id ASC
+| KEEP id, _score
+;
+
+id:integer | _score:double
+0          | 1.0
+4          | 0.0
+;

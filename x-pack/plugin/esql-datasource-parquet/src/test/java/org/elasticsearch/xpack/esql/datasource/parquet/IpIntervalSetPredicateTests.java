@@ -148,5 +148,34 @@ public class IpIntervalSetPredicateTests extends ESTestCase {
         expectThrows(IllegalArgumentException.class, () -> IpIntervalSetPredicate.points(new byte[4]));
         expectThrows(IllegalArgumentException.class, () -> IpIntervalSetPredicate.points(new byte[0][]));
         expectThrows(IllegalArgumentException.class, () -> IpIntervalSetPredicate.bound(null, true, true));
+        expectThrows(IllegalArgumentException.class, () -> IpIntervalSetPredicate.of(new byte[0][]));
+        expectThrows(IllegalArgumentException.class, () -> IpIntervalSetPredicate.of(new byte[][] { ip("10.0.0.1") }));
+        expectThrows(IllegalArgumentException.class, () -> IpIntervalSetPredicate.of(new byte[][] { ip("10.0.0.2"), ip("10.0.0.1") }));
+    }
+
+    public void testIntervalUnionSortAndMerge() {
+        IpIntervalSetPredicate merged = IpIntervalSetPredicate.of(
+            new byte[][] {
+                ip("192.168.1.0"),
+                ip("192.168.1.255"),
+                ip("10.0.1.0"),
+                ip("10.0.1.0"),
+                ip("10.0.0.255"),
+                ip("10.0.0.255"),
+                ip("10.0.1.5"),
+                ip("10.0.1.20"),
+                ip("10.0.1.10"),
+                ip("10.0.1.30") }
+        );
+        assertEquals(3, merged.intervalCount());
+        assertFalse(merged.keep(bin("10.0.0.254")));
+        assertTrue(merged.keep(bin("10.0.0.255")));
+        assertTrue(merged.keep(bin("10.0.1.0")));
+        assertFalse(merged.keep(bin("10.0.1.1")));
+        assertTrue(merged.keep(bin("10.0.1.15")));
+        assertTrue(merged.keep(bin("10.0.1.30")));
+        assertFalse(merged.keep(bin("10.0.1.31")));
+        assertTrue(merged.keep(bin("::ffff:192.168.1.42")));
+        assertTrue(merged.toString().contains("intervals=3"));
     }
 }

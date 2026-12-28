@@ -1,8 +1,3 @@
-```yaml {applies_to}
-stack: preview =9.0, ga 9.1+
-serverless: ga
-```
-
 `LOOKUP JOIN` enables you to add data from another index, AKA a 'lookup'
 index, to your {{esql}} query results, simplifying data enrichment
 and analysis workflows.

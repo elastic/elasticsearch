@@ -94,6 +94,8 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
     private final ActionListener<Void> batchExchangeStatusListener; // Listener for batch exchange status completion
     // Accumulated directory bytes read across all worker BatchExchangeStatusResponses (set on transport threads).
     private final AtomicLong totalBytesRead = new AtomicLong();
+    // Accumulated thread CPU time of the server drivers across all worker BatchExchangeStatusResponses (set on transport threads).
+    private final AtomicLong totalCpuNanos = new AtomicLong();
     /**
      * Warnings accumulated from lookup-side {@link DriverContext} across all worker
      * {@link BatchExchangeStatusResponse}s. Replayed into the {@link DriverContext}
@@ -306,6 +308,24 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
         logger.debug("Created client-to-server sink handler: exchangeId={}", worker.clientToServerId);
 
         // Send setup request to server via callback
+        try {
+            sendSetupRequest(worker);
+        } catch (Exception e) {
+            // The callback threw instead of failing its listener, for example because the lookup index was deleted in
+            // between. Nothing else releases the refs of this worker, and callers wait for them to learn that all
+            // workers completed.
+            if (worker.setupReadyListener.isDone() == false) {
+                logExchangeFailure(logger, Level.ERROR, e, "Server setup threw for worker={}: {}", worker.workerId, e.getMessage());
+                onWorkerConnectionComplete(worker, "Setup threw");
+                worker.sinkRef.onFailure(e);
+                worker.statusRef.onFailure(e);
+                worker.setupReadyListener.onFailure(e);
+            }
+            throw e;
+        }
+    }
+
+    private void sendSetupRequest(Worker worker) {
         serverSetupCallback.sendSetupRequest(
             worker.serverNode,
             worker.clientToServerId,
@@ -396,9 +416,12 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
                     );
                     if (response.isSuccess()) {
                         totalBytesRead.addAndGet(response.bytesRead());
+                        totalCpuNanos.addAndGet(response.cpuNanos());
                         warnings.addAll(response.warnings());
                         worker.statusRef.onResponse(null);
                     } else {
+                        // A failed or cancelled server driver still used CPU time, and it is billed.
+                        totalCpuNanos.addAndGet(response.cpuNanos());
                         Exception failure = response.getFailure();
                         logExchangeFailure(
                             logger,
@@ -639,6 +662,14 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
     }
 
     /**
+     * Runs {@code listener} once every worker has completed, with a success or a failure, so {@link #cpuNanos()} is final.
+     * Completes only after {@link #finish()}.
+     */
+    public void whenAllWorkersCompleted(ActionListener<Void> listener) {
+        allWorkersCompleted.addListener(listener);
+    }
+
+    /**
      * Returns the current number of buffered pages.
      */
     public int bufferedPageCount() {
@@ -668,6 +699,15 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
      */
     public long bytesRead() {
         return totalBytesRead.get();
+    }
+
+    /**
+     * Returns the thread CPU time the server drivers used, accumulated from {@link BatchExchangeStatusResponse}s
+     * across all workers that answered successfully. Updated on transport callback threads, before the response of
+     * the worker completes the exchange.
+     */
+    public long cpuNanos() {
+        return totalCpuNanos.get();
     }
 
     /**

@@ -1,7 +1,7 @@
 {
   "security.get_user_profile": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-get-user-profile",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-get-user-profile",
       "description": "Get a user profile"
     },
     "stability": "stable",

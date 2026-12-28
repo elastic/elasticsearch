@@ -373,7 +373,7 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
                 );
             }
         }
-        return executeScatterGather(ctx, List.of(), plan.missRuns(), factory, executor, listener, barge);
+        return executeScatterGather(ctx, List.of(), plan.missRuns(), factory, executor, listener, barge, true);
     }
 
     private Releasable servePartialBlockHit(
@@ -385,7 +385,7 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
         boolean barge
     ) {
         cache.recordBlockPartialHit(plan.alignExpandExtraBytes());
-        return executeScatterGather(ctx, plan.hitBlocks(), plan.missRuns(), factory, executor, listener, barge);
+        return executeScatterGather(ctx, plan.hitBlocks(), plan.missRuns(), factory, executor, listener, barge, false);
     }
 
     private Releasable serveFullBlockHit(
@@ -444,7 +444,7 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
                             try {
                                 ByteBuffer dst = targetBase.duplicate();
                                 dst.position(hb.targetOffset()).limit(hb.targetOffset() + hb.sliceLength());
-                                ok = cache.readSliceInto(lease, hb.sliceOffset(), hb.sliceLength(), dst, factory, diskCacheStats);
+                                ok = cache.readSliceInto(lease, hb.sliceOffset(), hb.sliceLength(), dst, factory, diskCacheStats, false);
                             } catch (Exception e) {
                                 logger.debug(
                                     "disk cache readSliceInto threw for [{}#{}]; failing open",
@@ -505,7 +505,8 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
                         barge,
                         storedContext,
                         callerContext,
-                        callerObserver
+                        callerObserver,
+                        false
                     );
                     if (cancelled.get()) {
                         state.cancel();
@@ -566,7 +567,8 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
         DirectBufferFactory factory,
         Executor executor,
         ActionListener<DirectReadBuffer> listener,
-        boolean barge
+        boolean barge,
+        boolean missAlreadyRecorded
     ) {
         final DirectReadBuffer target;
         try {
@@ -590,7 +592,8 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
             barge,
             storedContext,
             callerContext,
-            callerObserver
+            callerObserver,
+            missAlreadyRecorded
         );
         try {
             if (hitBlocks.isEmpty() == false) {
@@ -629,6 +632,9 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
         private final AtomicBoolean completed = new AtomicBoolean();
         private final AtomicBoolean cancelled = new AtomicBoolean();
         private final AtomicBoolean handedOff = new AtomicBoolean();
+        // Counting unit: at most one miss per read request that dispatches any backing-storage GET
+        // (cold align-expand, partial hit, evicted lease, corrupt slot, or IO error fallback).
+        private final AtomicBoolean missRecorded;
         private final List<Releasable> handles = new ArrayList<>();
 
         private ScatterGatherState(
@@ -641,7 +647,8 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
             boolean barge,
             @Nullable Supplier<ThreadContext.StoredContext> storedContext,
             StorageRetryCancellation.ContextSnapshot callerContext,
-            @Nullable CacheInsertionObserver callerObserver
+            @Nullable CacheInsertionObserver callerObserver,
+            boolean missAlreadyRecorded
         ) {
             this.ctx = ctx;
             this.target = target;
@@ -653,6 +660,13 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
             this.storedContext = storedContext;
             this.callerContext = callerContext;
             this.callerObserver = callerObserver;
+            this.missRecorded = new AtomicBoolean(missAlreadyRecorded);
+        }
+
+        private void recordFallbackMissOnce() {
+            if (missRecorded.compareAndSet(false, true)) {
+                cache.recordDataFallbackMiss(diskCacheStats);
+            }
         }
 
         private boolean isAborted() {
@@ -779,7 +793,15 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
                                 try {
                                     ByteBuffer dst = targetBase.duplicate();
                                     dst.position(hb.targetOffset()).limit(hb.targetOffset() + hb.sliceLength());
-                                    ok = cache.readSliceInto(lease, hb.sliceOffset(), hb.sliceLength(), dst, factory, diskCacheStats);
+                                    ok = cache.readSliceInto(
+                                        lease,
+                                        hb.sliceOffset(),
+                                        hb.sliceLength(),
+                                        dst,
+                                        factory,
+                                        diskCacheStats,
+                                        false
+                                    );
                                 } catch (Exception e) {
                                     logger.debug(
                                         "disk cache readSliceInto threw for [{}#{}]; falling back",
@@ -879,6 +901,7 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
 
         private void startMissRun(BlockReadPlanner.MissRun run) {
             beginOp();
+            recordFallbackMissOnce();
             DirectBufferFactory runFactory = missBufferFactory(run);
             AtomicBoolean finished = new AtomicBoolean();
             ActionListener<DirectReadBuffer> missListener = new ActionListener<>() {
@@ -1028,9 +1051,11 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
                     }
                     boolean ok = false;
                     boolean drbClosed = false;
+                    boolean readThrew = false;
                     try {
                         ok = cache.readInto(lease, drb.buffer(), diskCacheStats);
                     } catch (Exception e) {
+                        readThrew = true;
                         logger.debug("disk cache readInto threw for key [{}]; failing open", key, e);
                     } catch (Error err) {
                         try {
@@ -1053,7 +1078,9 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
                             listener.onFailure(new TaskCancelledException("disk cache read cancelled"));
                             return;
                         }
-                        diskCacheStats.recordDataMiss();
+                        if (readThrew) {
+                            cache.recordDataFallbackMiss(diskCacheStats);
+                        }
                         startFallback();
                         return;
                     }

@@ -1750,13 +1750,18 @@ public class CachingStorageObjectTests extends ESTestCase {
             // Cold 512B read expands to 1024B block -> 1 miss, 1024B actual GET, 1 write of 1024B.
             assertArrayEquals(Arrays.copyOfRange(content, 0, 512), readAsync(obj, 0, 512, Runnable::run));
             cache.awaitPendingWritesForTests(5000);
+            assertEquals(1L, cache.misses());
             assertEquals(1L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_MISSES_TOTAL, "data"));
+            assertEquals(1L, obj.diskCacheStats().dataMisses());
             assertEquals(1024L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_SOURCE_TOTAL, "data"));
             assertEquals(1L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_WRITES_TOTAL, "data"));
             assertEquals(1024L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_WRITTEN_TOTAL, "data"));
 
-            // Warm 512B hit serves from block 0 -> 1 hit, 512B from cache, zero additional source bytes.
+            // Warm 512B hit serves from block 0 -> 1 hit, 512B from cache, zero additional source bytes or misses.
             assertArrayEquals(Arrays.copyOfRange(content, 0, 512), readAsync(obj, 0, 512, Runnable::run));
+            assertEquals(1L, cache.misses());
+            assertEquals(1L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_MISSES_TOTAL, "data"));
+            assertEquals(1L, obj.diskCacheStats().dataMisses());
             assertEquals(1L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_HITS_TOTAL, "data"));
             assertEquals(512L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_CACHE_TOTAL, "data"));
             assertEquals(1024L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_SOURCE_TOTAL, "data"));
@@ -1764,12 +1769,219 @@ public class CachingStorageObjectTests extends ESTestCase {
             // Whole-file 2048B read (> maxEntryBytes 1024) splits into block 0 hit + block 1 miss (1024B GET).
             assertArrayEquals(Arrays.copyOfRange(content, 0, 2048), readAsync(obj, 0, 2048, Runnable::run));
             cache.awaitPendingWritesForTests(5000);
+            assertEquals(2L, cache.misses());
+            assertEquals(2L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_MISSES_TOTAL, "data"));
+            assertEquals(2L, obj.diskCacheStats().dataMisses());
             assertEquals(2L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_HITS_TOTAL, "data"));
             assertEquals(1536L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_CACHE_TOTAL, "data"));
             assertEquals(2048L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_SOURCE_TOTAL, "data"));
             assertEquals(2L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_WRITES_TOTAL, "data"));
             assertEquals(2048L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_WRITTEN_TOTAL, "data"));
             assertEquals(0L, apmBypassSum(registry, ExternalSourceMetrics.DISK_CACHE_BYPASS_TOTAL, "oversized"));
+        }
+    }
+
+    public void testMixedPartialHitRecordsSingleMissAcrossGlobalApmAndProfile() throws Exception {
+        Path dir = createTempDir("caching-obj-mixed-miss");
+        int blockSize = 4096;
+        byte[] content = randomByteArrayOfLength(3 * blockSize);
+        StorageIdentity id = StorageIdentity.unique();
+        RecordingMeterRegistry registry = new RecordingMeterRegistry();
+        ExternalSourceMetrics metrics = new ExternalSourceMetrics(registry);
+
+        try (DiskSlabByteCache cache = newBlockCache(dir, 16 * 1024, blockSize, DiskSlabByteCache.DataAdmission.ALWAYS)) {
+            cache.attachMetrics(metrics);
+            FakeStorageObject delegate = new FakeStorageObject(id, "s3://bucket/mixed-miss.parquet", content, "v1", content.length, 0L);
+            // Warm block 0 on a separate object so mixedQuery starts at 0 misses/hits.
+            CachingStorageObject warmer = new CachingStorageObject(delegate, cache, null, blockSize);
+            assertArrayEquals(Arrays.copyOfRange(content, 0, blockSize), readAsync(warmer, 0, blockSize, Runnable::run));
+            cache.awaitPendingWritesForTests(5000);
+            long missesBefore = cache.misses();
+            long apmMissesBefore = apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_MISSES_TOTAL, "data");
+            long sourceBytesBefore = apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_SOURCE_TOTAL, "data");
+
+            // maxMissGetBytes = blockSize forces blocks 1 and 2 into 2 separate miss runs; still 1 miss for the request.
+            CachingStorageObject mixedQuery = new CachingStorageObject(delegate, cache, null, blockSize);
+            assertArrayEquals(content, readAsync(mixedQuery, 0, 3 * blockSize, Runnable::run));
+            cache.awaitPendingWritesForTests(5000);
+
+            assertEquals(missesBefore + 1L, cache.misses());
+            assertEquals(apmMissesBefore + 1L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_MISSES_TOTAL, "data"));
+            assertEquals(1L, mixedQuery.diskCacheStats().dataMisses());
+            assertEquals(1L, mixedQuery.diskCacheStats().dataHits());
+            assertEquals(blockSize, mixedQuery.diskCacheStats().dataBytesFromCache());
+            assertEquals(2L * blockSize, mixedQuery.diskCacheStats().dataBytesFromSource());
+            assertEquals(
+                sourceBytesBefore + 2L * blockSize,
+                apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_SOURCE_TOTAL, "data")
+            );
+        }
+    }
+
+    public void testFullHitEvictionRaceRecordsSingleMissAcrossGlobalApmAndProfile() throws Exception {
+        Path dir = createTempDir("caching-obj-full-evict-miss");
+        int blockSize = 4096;
+        byte[] content = randomByteArrayOfLength(2 * blockSize);
+        StorageIdentity id = StorageIdentity.unique();
+        RecordingMeterRegistry registry = new RecordingMeterRegistry();
+        ExternalSourceMetrics metrics = new ExternalSourceMetrics(registry);
+
+        try (DiskSlabByteCache cache = newBlockCache(dir, 16 * 1024, blockSize, DiskSlabByteCache.DataAdmission.ALWAYS)) {
+            cache.attachMetrics(metrics);
+            FakeStorageObject delegate = new FakeStorageObject(id, "s3://bucket/full-evict.parquet", content, "v1", content.length, 0L);
+            CachingStorageObject warmer = new CachingStorageObject(delegate, cache, null, 2 * blockSize);
+            assertArrayEquals(content, readAsync(warmer, 0, 2 * blockSize, Runnable::run));
+            cache.awaitPendingWritesForTests(5000);
+
+            long missesBefore = cache.misses();
+            long apmMissesBefore = apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_MISSES_TOTAL, "data");
+            long sourceBytesBefore = apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_SOURCE_TOTAL, "data");
+
+            // Saturate disk-read workers so FULL_HIT queues after planning both blocks as hits.
+            int threads = cache.readThreadsForTests();
+            CountDownLatch entered = new CountDownLatch(threads);
+            CountDownLatch release = new CountDownLatch(1);
+            for (int i = 0; i < threads; i++) {
+                cache.submitRead(new DiskSlabByteCache.ReadTask() {
+                    @Override
+                    public void run() {
+                        entered.countDown();
+                        try {
+                            release.await(10, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+
+                    @Override
+                    public void abort() {}
+                });
+            }
+            assertTrue("expected all disk-read workers to be occupied", entered.await(5, TimeUnit.SECONDS));
+
+            CachingStorageObject query = new CachingStorageObject(delegate, cache, null, 2 * blockSize);
+            CountDownLatch latch = new CountDownLatch(1);
+            AtomicReference<byte[]> out = new AtomicReference<>();
+            AtomicReference<Exception> err = new AtomicReference<>();
+            query.readBytesAsync(0, 2 * blockSize, HEAP_FACTORY, Runnable::run, ActionListener.wrap(buf -> {
+                try {
+                    byte[] bytes = new byte[buf.buffer().remaining()];
+                    buf.buffer().get(bytes);
+                    out.set(bytes);
+                } finally {
+                    buf.close();
+                    latch.countDown();
+                }
+            }, e -> {
+                err.set(e);
+                latch.countDown();
+            }));
+
+            // Evict both blocks before the queued ReadTask calls tryAcquireRead -> 2 fallbacks, still 1 miss.
+            cache.invalidate(new DiskSlabByteCache.BlockKey(id, "s3://bucket/full-evict.parquet", "v1", content.length, 0L));
+            cache.invalidate(new DiskSlabByteCache.BlockKey(id, "s3://bucket/full-evict.parquet", "v1", content.length, 1L));
+            release.countDown();
+
+            assertTrue("full hit eviction fallback timed out", latch.await(5, TimeUnit.SECONDS));
+            assertNull(err.get());
+            assertArrayEquals(content, out.get());
+            cache.awaitPendingWritesForTests(5000);
+
+            assertEquals(missesBefore + 1L, cache.misses());
+            assertEquals(apmMissesBefore + 1L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_MISSES_TOTAL, "data"));
+            assertEquals(1L, query.diskCacheStats().dataMisses());
+            assertEquals(0L, query.diskCacheStats().dataHits());
+            assertEquals(2L * blockSize, query.diskCacheStats().dataBytesFromSource());
+            assertEquals(
+                sourceBytesBefore + 2L * blockSize,
+                apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_SOURCE_TOTAL, "data")
+            );
+        }
+    }
+
+    public void testMultiBlockCorruptionRecordsSingleMissWithoutDuplicateCredit() throws Exception {
+        Path dir = createTempDir("caching-obj-multi-corrupt-miss");
+        int blockSize = 4096;
+        byte[] content = randomByteArrayOfLength(2 * blockSize);
+        StorageIdentity id = StorageIdentity.unique();
+        RecordingMeterRegistry registry = new RecordingMeterRegistry();
+        ExternalSourceMetrics metrics = new ExternalSourceMetrics(registry);
+
+        try (DiskSlabByteCache cache = newBlockCache(dir, 16 * 1024, blockSize, DiskSlabByteCache.DataAdmission.ALWAYS)) {
+            cache.attachMetrics(metrics);
+            FakeStorageObject delegate = new FakeStorageObject(id, "s3://bucket/multi-corrupt.parquet", content, "v1", content.length, 0L);
+            CachingStorageObject warmer = new CachingStorageObject(delegate, cache, null, 2 * blockSize);
+            assertArrayEquals(content, readAsync(warmer, 0, 2 * blockSize, Runnable::run));
+            cache.awaitPendingWritesForTests(5000);
+
+            // Corrupt both stored block slots on disk so both readSliceInto calls fail CRC.
+            Path dataSlab = cache.slabPathForTests(0);
+            assertNotNull(dataSlab);
+            try (FileChannel ch = FileChannel.open(dataSlab, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+                for (long pos : new long[] { 16L, 16L + blockSize }) {
+                    ByteBuffer one = ByteBuffer.allocate(1);
+                    ch.read(one, pos);
+                    one.flip();
+                    one.put(0, (byte) (one.get(0) ^ 0xFF));
+                    ch.write(one, pos);
+                }
+            }
+
+            long missesBefore = cache.misses();
+            long apmMissesBefore = apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_MISSES_TOTAL, "data");
+            long sourceBytesBefore = apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_SOURCE_TOTAL, "data");
+            long corruptBefore = cache.corruptOrIoErrors();
+
+            CachingStorageObject query = new CachingStorageObject(delegate, cache, null, 2 * blockSize);
+            assertArrayEquals(content, readAsync(query, 0, 2 * blockSize, Runnable::run));
+            cache.awaitPendingWritesForTests(5000);
+
+            assertEquals(corruptBefore + 2L, cache.corruptOrIoErrors());
+            assertEquals(missesBefore + 1L, cache.misses());
+            assertEquals(apmMissesBefore + 1L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_MISSES_TOTAL, "data"));
+            assertEquals(1L, query.diskCacheStats().dataMisses());
+            assertEquals(0L, query.diskCacheStats().dataHits());
+            assertEquals(2L * blockSize, query.diskCacheStats().dataBytesFromSource());
+            assertEquals(
+                sourceBytesBefore + 2L * blockSize,
+                apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_SOURCE_TOTAL, "data")
+            );
+        }
+    }
+
+    public void testRangeFallbackCorruptionKeepsGlobalApmAndProfileEqual() throws Exception {
+        Path dir = createTempDir("caching-obj-range-corrupt-miss");
+        byte[] content = randomByteArrayOfLength(4096);
+        StorageIdentity id = StorageIdentity.unique();
+        RecordingMeterRegistry registry = new RecordingMeterRegistry();
+        ExternalSourceMetrics metrics = new ExternalSourceMetrics(registry);
+
+        try (DiskSlabByteCache cache = newApmTestCache(dir, metrics)) {
+            FakeStorageObject subView = new FakeStorageObject(id, "s3://bucket/range-corrupt.parquet", content, "v1", 2048, 0L);
+            CachingStorageObject warmer = new CachingStorageObject(subView, cache);
+            assertArrayEquals(Arrays.copyOfRange(content, 0, 512), readAsync(warmer, 0, 512, Runnable::run));
+            cache.awaitPendingWritesForTests(5000);
+
+            Path dataSlab = cache.slabPathForTests(0);
+            assertNotNull(dataSlab);
+            try (FileChannel ch = FileChannel.open(dataSlab, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+                ByteBuffer one = ByteBuffer.allocate(1);
+                ch.read(one, 16L);
+                one.flip();
+                one.put(0, (byte) (one.get(0) ^ 0xFF));
+                ch.write(one, 16L);
+            }
+
+            long missesBefore = cache.misses();
+            long apmMissesBefore = apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_MISSES_TOTAL, "data");
+            CachingStorageObject query = new CachingStorageObject(subView, cache);
+            assertArrayEquals(Arrays.copyOfRange(content, 0, 512), readAsync(query, 0, 512, Runnable::run));
+            cache.awaitPendingWritesForTests(5000);
+
+            assertEquals(missesBefore + 1L, cache.misses());
+            assertEquals(apmMissesBefore + 1L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_MISSES_TOTAL, "data"));
+            assertEquals(1L, query.diskCacheStats().dataMisses());
+            assertEquals(512L, query.diskCacheStats().dataBytesFromSource());
         }
     }
 

@@ -1467,11 +1467,26 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         blockHits.incrementAndGet();
     }
 
+    /**
+     * Records a partial block-hit request and any alignment-expansion bytes. Callers attribute the
+     * backing-storage miss centrally once per request when dispatching a miss/fallback GET via
+     * {@link #recordDataFallbackMiss(DiskCacheStatsCounters)}.
+     */
     void recordBlockPartialHit(long extraBytes) {
         blockPartialHits.incrementAndGet();
         if (extraBytes > 0L) {
             alignExpandExtraBytes.addAndGet(extraBytes);
         }
+    }
+
+    /**
+     * Records a single data-cache miss across global, APM, and optional per-query profile counters
+     * for partial-hit, evicted-lease, corrupt-slot, or read-error fallback GETs without touching
+     * {@code blockMisses} or alignment-expansion counters.
+     */
+    void recordDataFallbackMiss(@Nullable DiskCacheStatsCounters stats) {
+        misses.incrementAndGet();
+        recordMiss(stats, Kind.DATA);
     }
 
     void recordBlockMiss(long extraBytes) {
@@ -2079,6 +2094,24 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         DirectBufferFactory scratchFactory,
         @Nullable DiskCacheStatsCounters stats
     ) {
+        return readSliceInto(lease, sliceOffset, sliceLength, dst, scratchFactory, stats, true);
+    }
+
+    /**
+     * Reads {@code [sliceOffset, sliceOffset + sliceLength)} from a {@link ReadLease} after
+     * verifying {@link CRC32C} over the full stored slot. When {@code recordMissOnFailure} is
+     * {@code false}, corrupt/short/IO failures still evict the slot and bump
+     * {@code corruptOrIoErrors} so callers performing fallback GETs own miss attribution once.
+     */
+    boolean readSliceInto(
+        ReadLease lease,
+        int sliceOffset,
+        int sliceLength,
+        ByteBuffer dst,
+        DirectBufferFactory scratchFactory,
+        @Nullable DiskCacheStatsCounters stats,
+        boolean recordMissOnFailure
+    ) {
         int expectedLen = lease.slot.length;
         if (sliceOffset < 0 || sliceLength < 0 || sliceLength > expectedLen || sliceOffset > expectedLen - sliceLength) {
             throw new IllegalArgumentException(
@@ -2091,13 +2124,14 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             );
         }
         if (sliceOffset == 0 && sliceLength == expectedLen) {
-            return readInto(lease, dst, stats);
+            return readInto(lease, dst, stats, recordMissOnFailure);
         }
         long committed = lease.slab.committedBytes;
         if (lease.slot.offset < 0 || expectedLen <= 0 || committed < expectedLen || lease.slot.offset > committed - expectedLen) {
             handleCorruptOrIoError(
                 lease,
-                "slot bounds [" + lease.slot.offset + "+" + expectedLen + "] exceed committed [" + committed + "]"
+                "slot bounds [" + lease.slot.offset + "+" + expectedLen + "] exceed committed [" + committed + "]",
+                recordMissOnFailure
             );
             return false;
         }
@@ -2114,7 +2148,11 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             long fileOffset = lease.slot.offset;
             int read = Channels.readFromFileChannel(lease.slab.channel, fileOffset, scratch);
             if (read != expectedLen) {
-                handleCorruptOrIoError(lease, "short read at offset [" + fileOffset + "]: got " + read + " of " + expectedLen);
+                handleCorruptOrIoError(
+                    lease,
+                    "short read at offset [" + fileOffset + "]: got " + read + " of " + expectedLen,
+                    recordMissOnFailure
+                );
                 return false;
             }
             scratch.position(scratchStart).limit(scratchStart + expectedLen);
@@ -2129,7 +2167,8 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
                         + "]: expected "
                         + lease.slot.crc32c
                         + ", actual "
-                        + actualCrc
+                        + actualCrc,
+                    recordMissOnFailure
                 );
                 return false;
             }
@@ -2142,7 +2181,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             recordHit(stats, lease.slot.kind, sliceLength);
             return true;
         } catch (IOException e) {
-            handleCorruptOrIoError(lease, e.getMessage());
+            handleCorruptOrIoError(lease, e.getMessage(), recordMissOnFailure);
             return false;
         }
     }
@@ -2589,7 +2628,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         corruptOrIoErrors.incrementAndGet();
         if (recordMiss) {
             misses.incrementAndGet();
-            metrics.recordDiskCacheMiss(lease.slot.kind == Kind.DATA);
+            recordMiss(lease.stats, lease.slot.kind);
         }
         logger.debug("disk cache read failed open for key [{}]: [{}]", lease.key, reason);
     }

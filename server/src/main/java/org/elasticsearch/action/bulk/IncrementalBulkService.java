@@ -43,7 +43,6 @@ import org.elasticsearch.tasks.TaskAwareRequest;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.tasks.TaskManager;
-import org.elasticsearch.telemetry.metric.LongCounter;
 import org.elasticsearch.telemetry.metric.LongHistogram;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.threadpool.Scheduler;
@@ -71,8 +70,6 @@ public class IncrementalBulkService {
 
     private static final Logger logger = LogManager.getLogger(IncrementalBulkService.class);
     public static final String CHUNK_WAIT_TIME_HISTOGRAM_NAME = "es.rest.incremental_bulk.wait_for_next_chunk.duration.histogram";
-    public static final String CHANNELS_CLOSED_FOR_RETAINED_RESPONSES_COUNTER_NAME =
-        "es.rest.incremental_bulk.retained_responses.channels_closed.total";
     public static final String BULK_SESSION_TASK_TYPE = "bulk";
     public static final String BULK_SESSION_ACTION = "internal:bulk";
 
@@ -123,7 +120,6 @@ public class IncrementalBulkService {
     // What the responses of each connection retain, for the connections that retain something: an entry is removed when its count
     // returns to zero. HttpChannel does not override equals and hashCode, so this is keyed by identity.
     private final Map<HttpChannel, ChannelRetainedResponse.RetainedByChannel> retainedByChannel = new ConcurrentHashMap<>();
-    private final LongCounter channelsClosedForRetainedResponses;
 
     /* Capture in milliseconds because the APM histogram only has a range of 100,000 */
     private final LongHistogram chunkWaitTimeMillisHistogram;
@@ -163,11 +159,6 @@ public class IncrementalBulkService {
             CHUNK_WAIT_TIME_HISTOGRAM_NAME,
             "Total time in millis spent waiting for next chunk of a bulk request",
             "ms"
-        );
-        this.channelsClosedForRetainedResponses = meterRegistry.registerLongCounter(
-            CHANNELS_CLOSED_FOR_RETAINED_RESPONSES_COUNTER_NAME,
-            "Total number of connections closed because the responses to their incremental bulk requests retained too much",
-            "count"
         );
         if (clusterSettings != null) {
             clusterSettings.initializeAndWatch(REQUEST_TIMEOUT, value -> this.requestTimeout = value);
@@ -277,7 +268,6 @@ public class IncrementalBulkService {
                     maxRetainedResponseBytes,
                     MAX_RETAINED_RESPONSE_SIZE.getKey()
                 );
-                channelsClosedForRetainedResponses.increment();
                 channel.close();
             }
         }

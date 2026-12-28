@@ -25,7 +25,10 @@ import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.FixedBitSet;
+import org.elasticsearch.columnar.ColumNARDocValuesConsumer.MergeInput;
 import org.elasticsearch.columnar.ColumNARDocValuesConsumer.MergedVocabulary;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
 import org.elasticsearch.columnar.string.BestCoverage;
@@ -98,6 +101,133 @@ public class StringColumnMergeVocabularyTests extends ESTestCase {
                 assertTrue("and the one live term is named", column.hasDictionary());
                 assertEquals("and it is the only one the dictionary holds", List.of("a"), dictionaryTerms(column));
             }
+        }
+    }
+
+    // NOTE: every input names all of its values, so without deletions the union of the dictionaries settles the merge.
+    // That union also names a value whose last document was deleted, so with deletions the merge reads the live values.
+    public void testADeletedTermDoesNotSurviveTheMergeOfCompleteDictionaries() throws IOException {
+        final DictionaryPolicy policy = new DictionaryPolicy(64, 0.5, 1.0);
+        final List<String> segment = repeated("head", 100);
+        segment.addAll(repeated("tail-dead", 50));
+        try (Directory dir = newDirectory()) {
+            flushMarked(dir, List.of(segment, segment), policy, StringColumnOptions.DEFAULT_SUMMARY);
+            assertEquals(MergedVocabulary.Source.DICTIONARY_UNION, settledBy(dir, policy, StringColumnOptions.DEFAULT_SUMMARY));
+            deleteTails(dir, policy, StringColumnOptions.DEFAULT_SUMMARY);
+            assertEquals(MergedVocabulary.Source.SURVEY, settledBy(dir, policy, StringColumnOptions.DEFAULT_SUMMARY));
+            forceMerge(dir, policy, StringColumnOptions.DEFAULT_SUMMARY);
+            withMergedColumn(dir, column -> {
+                assertTrue(column.hasDictionary());
+                assertEquals("the deleted term is not named", List.of("head"), dictionaryTerms(column));
+            });
+        }
+    }
+
+    public void testADeletedTermIsNamedUntilTheNextMergeDropsIt() throws IOException {
+        final DictionaryPolicy policy = new DictionaryPolicy(64, 0.5, 1.0);
+        final SummaryPolicy summaryPolicy = StringColumnOptions.DEFAULT_SUMMARY;
+        final List<String> withDeadTerm = repeated("head", 100);
+        withDeadTerm.addAll(repeated("tail-dead", 50));
+        try (Directory dir = newDirectory()) {
+            flushMarked(dir, List.of(withDeadTerm), policy, summaryPolicy);
+            deleteTails(dir, policy, summaryPolicy);
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                assertEquals(100, reader.numDocs());
+                assertEquals(
+                    "the segment is untouched by the deletion, so its dictionary still names the dead term",
+                    List.of("head", "tail-dead"),
+                    dictionaryTerms(stringColumn(reader.leaves().get(0).reader()))
+                );
+            }
+            flushMarked(dir, List.of(repeated("head", 100)), policy, summaryPolicy);
+            forceMerge(dir, policy, summaryPolicy);
+            withMergedColumn(dir, column -> {
+                assertTrue(column.hasDictionary());
+                assertEquals("the merge read the deletions and dropped the dead term", List.of("head"), dictionaryTerms(column));
+            });
+        }
+    }
+
+    // NOTE: with soft deletes nearly every merge has a deletion somewhere. One in a segment that holds no values for the
+    // field cannot have removed one of its terms, so it must not send the merge from the exact union to the values.
+    public void testDeletionsInASegmentWithoutTheFieldKeepTheDictionaryUnion() throws IOException {
+        final DictionaryPolicy policy = new DictionaryPolicy(64, 0.5, 1.0);
+        final SummaryPolicy summaryPolicy = StringColumnOptions.DEFAULT_SUMMARY;
+        final List<String> segment = repeated("head", 100);
+        segment.addAll(repeated("tail-live", 50));
+        try (Directory dir = newDirectory()) {
+            flushMarked(dir, List.of(segment, segment), policy, summaryPolicy);
+            flushWithoutTheField(dir, policy, summaryPolicy);
+            try (IndexWriter writer = new IndexWriter(dir, writerConfig(NoMergePolicy.INSTANCE, policy, summaryPolicy))) {
+                writer.deleteDocuments(new Term(MARKER, "other-dead"));
+                writer.commit();
+            }
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                assertTrue("the deletion is there", reader.leaves().stream().anyMatch(leaf -> leaf.reader().hasDeletions()));
+            }
+            assertEquals(MergedVocabulary.Source.DICTIONARY_UNION, settledBy(dir, policy, summaryPolicy));
+            forceMerge(dir, policy, summaryPolicy);
+            withMergedColumn(dir, column -> {
+                assertTrue(column.hasDictionary());
+                assertEquals(List.of("head", "tail-live"), dictionaryTerms(column));
+            });
+        }
+    }
+
+    // NOTE: SoftDeletesRetentionMergePolicy gives a merge a live set with the retained documents turned back on, so a
+    // segment can carry a live set with every bit set. It deleted nothing, so it must not send the merge to the values.
+    public void testALiveSetWithNoClearedBitIsNotADeletion() {
+        assertFalse(ColumNARDocValuesConsumer.deletesAny(null, 10));
+        final FixedBitSet allLive = new FixedBitSet(10);
+        allLive.set(0, 10);
+        assertFalse(ColumNARDocValuesConsumer.deletesAny(allLive, 10));
+        assertFalse(ColumNARDocValuesConsumer.deletesAny(new BitsOf(allLive), 10));
+        allLive.clear(7);
+        assertTrue(ColumNARDocValuesConsumer.deletesAny(allLive, 10));
+        assertTrue(ColumNARDocValuesConsumer.deletesAny(new BitsOf(allLive), 10));
+    }
+
+    /** A {@link Bits} that is not a {@link FixedBitSet}, so the scan rather than the cardinality shortcut decides. */
+    private record BitsOf(FixedBitSet bits) implements Bits {
+        @Override
+        public boolean get(int index) {
+            return bits.get(index);
+        }
+
+        @Override
+        public int length() {
+            return bits.length();
+        }
+    }
+
+    public void testATermWithALiveDocumentSurvivesTheMergeThatReadsDeletions() throws IOException {
+        final DictionaryPolicy policy = new DictionaryPolicy(64, 0.5, 1.0);
+        final SummaryPolicy summaryPolicy = StringColumnOptions.DEFAULT_SUMMARY;
+        final List<String> segment = repeated("head", 100);
+        segment.addAll(repeated("tail-partly-deleted", 50));
+        try (Directory dir = newDirectory()) {
+            flushMarked(dir, List.of(segment, segment), policy, summaryPolicy);
+            try (
+                IndexWriter writer = new IndexWriter(dir, writerConfig(NoMergePolicy.INSTANCE, policy, summaryPolicy));
+                DirectoryReader reader = DirectoryReader.open(writer)
+            ) {
+                for (LeafReaderContext leaf : reader.leaves()) {
+                    for (int doc = 100; doc < 125; doc++) {
+                        assertTrue(writer.tryDeleteDocument(reader, leaf.docBase + doc) >= 0);
+                    }
+                }
+                writer.commit();
+            }
+            assertEquals(MergedVocabulary.Source.SURVEY, settledBy(dir, policy, summaryPolicy));
+            forceMerge(dir, policy, summaryPolicy);
+            withMergedColumn(dir, column -> {
+                assertTrue(column.hasDictionary());
+                assertEquals(
+                    "half of its documents are still live, so the term stays named",
+                    List.of("head", "tail-partly-deleted"),
+                    dictionaryTerms(column)
+                );
+            });
         }
     }
 
@@ -875,6 +1005,22 @@ public class StringColumnMergeVocabularyTests extends ESTestCase {
         }
     }
 
+    /**
+     * A segment of documents that never hold the field. Half carry the marker {@code other-dead} and half {@code other-live},
+     * so deleting the first leaves a segment with a deletion rather than one Lucene drops whole.
+     */
+    private static void flushWithoutTheField(Directory dir, DictionaryPolicy dictionaryPolicy, SummaryPolicy summaryPolicy)
+        throws IOException {
+        try (IndexWriter writer = new IndexWriter(dir, writerConfig(NoMergePolicy.INSTANCE, dictionaryPolicy, summaryPolicy))) {
+            for (int i = 0; i < 20; i++) {
+                final Document doc = new Document();
+                doc.add(new StringField(MARKER, i < 10 ? "other-dead" : "other-live", Field.Store.NO));
+                writer.addDocument(doc);
+            }
+            writer.commit();
+        }
+    }
+
     private static void deleteTails(Directory dir, DictionaryPolicy dictionaryPolicy, SummaryPolicy summaryPolicy) throws IOException {
         try (IndexWriter writer = new IndexWriter(dir, writerConfig(NoMergePolicy.INSTANCE, dictionaryPolicy, summaryPolicy))) {
             writer.deleteDocuments(new Term(MARKER, "tail"));
@@ -986,17 +1132,21 @@ public class StringColumnMergeVocabularyTests extends ESTestCase {
         return BytesRef.deepCopyOf(new StringBinaryPayload.Builder().encode(slots));
     }
 
-    /** Which way the merge settles its vocabulary for the segments flushed so far. */
+    /**
+     * Which way {@code vocabularyFrom} settles the vocabulary for the segments flushed so far. Inputs are built
+     * here like {@code mergeInputs} builds them, so changes to that method are not covered.
+     */
     private static MergedVocabulary.Source settledBy(Directory dir, DictionaryPolicy dictionaryPolicy, SummaryPolicy summaryPolicy)
         throws IOException {
         try (DirectoryReader reader = DirectoryReader.open(dir)) {
-            final List<StringColumnReader> columns = new ArrayList<>(reader.leaves().size());
-            boolean hasDeletions = false;
+            final List<MergeInput> inputs = new ArrayList<>(reader.leaves().size());
             for (LeafReaderContext leaf : reader.leaves()) {
-                columns.add(stringColumn(leaf.reader()));
-                hasDeletions |= leaf.reader().hasDeletions();
+                final StringColumnReader column = leaf.reader().getBinaryDocValues(FIELD) == null ? null : stringColumn(leaf.reader());
+                inputs.add(
+                    new MergeInput(column, ColumNARDocValuesConsumer.deletesAny(leaf.reader().getLiveDocs(), leaf.reader().maxDoc()))
+                );
             }
-            return ColumNARDocValuesConsumer.vocabularyFrom(columns, hasDeletions, dictionaryPolicy, summaryPolicy).source();
+            return ColumNARDocValuesConsumer.vocabularyFrom(inputs, dictionaryPolicy, summaryPolicy).source();
         }
     }
 

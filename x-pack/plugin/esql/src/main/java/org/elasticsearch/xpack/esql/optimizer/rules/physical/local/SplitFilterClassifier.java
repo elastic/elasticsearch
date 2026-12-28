@@ -12,6 +12,7 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.datasources.StatValueComparator;
+import org.elasticsearch.xpack.esql.datasources.StatsLeafRules;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitStats;
@@ -295,6 +296,9 @@ public final class SplitFilterClassifier {
         if (columnName == null) {
             return SplitMatch.AMBIGUOUS;
         }
+        if (ExternalSourceAggregatePushdown.readsAsNull(isNull.field())) {
+            return SplitMatch.MATCH;
+        }
         if (ExternalSourceAggregatePushdown.columnStatUnservable(splitStats, columnName, implicitNullsForAbsentColumn)) {
             return SplitMatch.AMBIGUOUS;
         }
@@ -320,6 +324,9 @@ public final class SplitFilterClassifier {
         String columnName = extractColumnName(isNotNull.field());
         if (columnName == null) {
             return SplitMatch.AMBIGUOUS;
+        }
+        if (ExternalSourceAggregatePushdown.readsAsNull(isNotNull.field())) {
+            return SplitMatch.MISS;
         }
         if (ExternalSourceAggregatePushdown.columnStatUnservable(splitStats, columnName, implicitNullsForAbsentColumn)) {
             return SplitMatch.AMBIGUOUS;
@@ -389,15 +396,11 @@ public final class SplitFilterClassifier {
             return SplitMatch.MISS;
         }
 
-        int minMaxCmp = compareValues(min, max);
-        if (minMaxCmp == Integer.MIN_VALUE) {
-            return SplitMatch.AMBIGUOUS;
-        }
-        if (minMaxCmp == 0 && statsMayHideNaN(min, max) == false) {
-            for (Object lit : literalValues) {
-                if (compareValues(min, lit) == 0 && matchableColumn(columnName, splitStats)) {
-                    return SplitMatch.MATCH;
-                }
+        boolean mayHideNaN = statsMayHideNaN(min, max);
+        for (Object lit : literalValues) {
+            if (StatsLeafRules.equal(compareValues(min, lit), compareValues(max, lit), mayHideNaN)
+                && matchableColumn(columnName, splitStats)) {
+                return SplitMatch.MATCH;
             }
         }
         return SplitMatch.AMBIGUOUS;
@@ -483,7 +486,7 @@ public final class SplitFilterClassifier {
         if (minCmp == Integer.MIN_VALUE) {
             return SplitMatch.AMBIGUOUS;
         }
-        if (minCmp > 0 && statsMayHideNaN(min, max) == false && matchableColumn(columnName, splitStats)) {
+        if (StatsLeafRules.greaterThan(minCmp, statsMayHideNaN(min, max)) && matchableColumn(columnName, splitStats)) {
             return SplitMatch.MATCH;
         }
         return SplitMatch.AMBIGUOUS;
@@ -509,7 +512,7 @@ public final class SplitFilterClassifier {
         if (minCmp == Integer.MIN_VALUE) {
             return SplitMatch.AMBIGUOUS;
         }
-        if (minCmp >= 0 && statsMayHideNaN(min, max) == false && matchableColumn(columnName, splitStats)) {
+        if (StatsLeafRules.greaterThanOrEqual(minCmp, statsMayHideNaN(min, max)) && matchableColumn(columnName, splitStats)) {
             return SplitMatch.MATCH;
         }
         return SplitMatch.AMBIGUOUS;
@@ -535,7 +538,7 @@ public final class SplitFilterClassifier {
         if (maxCmp == Integer.MIN_VALUE) {
             return SplitMatch.AMBIGUOUS;
         }
-        if (maxCmp < 0 && statsMayHideNaN(min, max) == false && matchableColumn(columnName, splitStats)) {
+        if (StatsLeafRules.lessThan(maxCmp, statsMayHideNaN(min, max)) && matchableColumn(columnName, splitStats)) {
             return SplitMatch.MATCH;
         }
         return SplitMatch.AMBIGUOUS;
@@ -561,7 +564,7 @@ public final class SplitFilterClassifier {
         if (maxCmp == Integer.MIN_VALUE) {
             return SplitMatch.AMBIGUOUS;
         }
-        if (maxCmp <= 0 && statsMayHideNaN(min, max) == false && matchableColumn(columnName, splitStats)) {
+        if (StatsLeafRules.lessThanOrEqual(maxCmp, statsMayHideNaN(min, max)) && matchableColumn(columnName, splitStats)) {
             return SplitMatch.MATCH;
         }
         return SplitMatch.AMBIGUOUS;
@@ -584,14 +587,14 @@ public final class SplitFilterClassifier {
         if (minCmp < 0 || maxCmp > 0) {
             return SplitMatch.MISS;
         }
-        if (minCmp == 0 && maxCmp == 0 && statsMayHideNaN(min, max) == false && matchableColumn(columnName, splitStats)) {
+        if (StatsLeafRules.equal(minCmp, maxCmp, statsMayHideNaN(min, max)) && matchableColumn(columnName, splitStats)) {
             return SplitMatch.MATCH;
         }
         return SplitMatch.AMBIGUOUS;
     }
 
     /**
-     * {@code col != lit}: MATCH when min == max and min != lit (and no nulls), MISS when min == max == lit
+     * {@code col != lit}: MATCH when lit lies strictly outside [min, max] (and no nulls), MISS when min == max == lit
      */
     private static SplitMatch classifyNotEquals(String columnName, Object literalValue, SplitStats splitStats) {
         Object min = splitStats.columnMin(columnName);
@@ -599,19 +602,15 @@ public final class SplitFilterClassifier {
         if (unusableExtrema(min, max)) {
             return SplitMatch.AMBIGUOUS;
         }
-        int minCmp = compareValues(literalValue, min);
-        int maxCmp = compareValues(literalValue, max);
-        if (minCmp == Integer.MIN_VALUE || maxCmp == Integer.MIN_VALUE) {
+        int minCmp = compareValues(min, literalValue);
+        int maxCmp = compareValues(max, literalValue);
+        if (minCmp == StatValueComparator.INCOMPARABLE || maxCmp == StatValueComparator.INCOMPARABLE) {
             return SplitMatch.AMBIGUOUS;
         }
-        int minMaxCmp = compareValues(min, max);
-        if (minMaxCmp == Integer.MIN_VALUE) {
-            return SplitMatch.AMBIGUOUS;
-        }
-        if (minMaxCmp == 0 && minCmp == 0 && statsMayHideNaN(min, max) == false) {
+        if (minCmp == 0 && maxCmp == 0 && statsMayHideNaN(min, max) == false) {
             return SplitMatch.MISS;
         }
-        if (minMaxCmp == 0 && minCmp != 0 && matchableColumn(columnName, splitStats)) {
+        if (StatsLeafRules.notEqual(minCmp, maxCmp) && matchableColumn(columnName, splitStats)) {
             return SplitMatch.MATCH;
         }
         return SplitMatch.AMBIGUOUS;
@@ -623,7 +622,7 @@ public final class SplitFilterClassifier {
      * {@link #matchableColumn}: {@code !=} MATCH stays sound with a hidden NaN (NaN != lit is true).
      */
     private static boolean statsMayHideNaN(Object min, Object max) {
-        return isFloatingStat(min) || isFloatingStat(max);
+        return StatsLeafRules.mayHideNaN(min, max);
     }
 
     /**
@@ -642,10 +641,6 @@ public final class SplitFilterClassifier {
             }
         }
         return false;
-    }
-
-    private static boolean isFloatingStat(Object value) {
-        return value instanceof Double || value instanceof Float;
     }
 
     private static boolean isNaNStat(Object value) {

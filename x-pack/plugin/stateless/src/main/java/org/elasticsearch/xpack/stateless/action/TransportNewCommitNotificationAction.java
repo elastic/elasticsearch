@@ -26,6 +26,7 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.engine.EngineException;
 import org.elasticsearch.index.shard.IndexShard;
+import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.indices.IndexClosedException;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.injection.guice.Inject;
@@ -147,8 +148,12 @@ public class TransportNewCommitNotificationAction extends TransportBroadcastUnpr
             // Step 4: update the things that need updating, and compute the final response containing the commits that are still in use
             .<NewCommitNotificationResponse>andThen((l, searchEngine) -> {
                 shard.updateGlobalCheckpointOnReplica(searchEngine.getLastSyncedGlobalCheckpoint(), "new commit notification");
-                // Since new data has been written, update the shard size tracking.
-                searchShardSizeCollector.collectShardSize(shard.shardId());
+                // Update shard size tracking once the shard is started; recovering shards skip this and rely on
+                // [org.elasticsearch.xpack.stateless.StatelessSearchNodeLifecycleListener#afterIndexShardStarted]
+                // to collect the latest size on start.
+                if (shard.state() == IndexShardState.STARTED) {
+                    searchShardSizeCollector.collectShardSize(shard.shardId());
+                }
                 final Set<PrimaryTermAndGeneration> acquiredPrimaryTermAndGenerations = searchEngine.getAcquiredPrimaryTermAndGenerations();
                 if (logger.isDebugEnabled()) {
                     logger.debug(
@@ -167,10 +172,11 @@ public class TransportNewCommitNotificationAction extends TransportBroadcastUnpr
             .addListener(listener);
     }
 
-    /// Completes with the shard's [SearchEngine] once the shard has finished starting up, or an exception if the index is closed or the
+    /// Completes with the shard's [SearchEngine] once the shard has opened its engine, or an exception if the index is closed or the
     /// engine is absent.
     ///
-    /// N.b. currently the listener is invoked after offline warming, which can take more than 10 minutes.
+    /// N.b. when early engine open during offline warming is disabled, the listener is only completed after the shard finishes recovery
+    /// (including offline warming, which can take more than 10 minutes).
     static SubscribableListener<SearchEngine> waitForSearchEngine(IndexShard shard) {
         // Step 1: wait to ensure the shard is no longer in the process of starting up: when this step completes the shard either now
         // has an engine, or it closed without ever creating an engine.

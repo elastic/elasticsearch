@@ -13,6 +13,7 @@ import org.elasticsearch.cluster.ClusterInfo;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.DiskUsage;
 import org.elasticsearch.cluster.RestoreInProgress;
+import org.elasticsearch.cluster.SearchCopyDemandResolver;
 import org.elasticsearch.cluster.metadata.DesiredNodes;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
@@ -29,6 +30,7 @@ import org.elasticsearch.cluster.routing.allocation.decider.Decision;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.snapshots.RestoreService;
 import org.elasticsearch.snapshots.SnapshotShardSizeInfo;
 
 import java.util.Collections;
@@ -63,6 +65,8 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
 
     // Lazily populated; MutableRoutingAllocation invalidates entries when shard state changes.
     final Map<String, Double> nodeMaxShardWriteLoadProportionCache = new ConcurrentHashMap<>();
+
+    private final SearchCopyDemandResolver searchCopyDemandResolver;
 
     private Map<ShardId, Set<String>> ignoredShardToNodes = null;
 
@@ -101,6 +105,7 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
         this.preserveDecisionLabels = preserveDecisionLabels;
         this.clusterState = clusterState;
         this.clusterInfo = clusterInfo;
+        this.searchCopyDemandResolver = new SearchCopyDemandResolver(clusterState.metadata(), clusterInfo);
         this.shardSizeInfo = shardSizeInfo;
         this.currentNanoTime = currentNanoTime;
         this.nodeReplacementTargets = nodeReplacementTargets(clusterState);
@@ -245,6 +250,11 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
 
     protected void invalidateNodeMaxShardWriteLoadProportion(String nodeId) {
         nodeMaxShardWriteLoadProportionCache.remove(nodeId);
+    }
+
+    /** Resolves search copy demands, bound to this allocation's metadata and original {@link ClusterInfo} */
+    public SearchCopyDemandResolver searchCopyDemandResolver() {
+        return searchCopyDemandResolver;
     }
 
     public SnapshotShardSizeInfo snapshotShardSizeInfo() {
@@ -457,7 +467,8 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
             currentNanoTime,
             true,
             changesObserver,
-            preserveDecisionLabels
+            preserveDecisionLabels,
+            RestoreService.RestoreInProgressUpdater.NOOP
         );
     }
 

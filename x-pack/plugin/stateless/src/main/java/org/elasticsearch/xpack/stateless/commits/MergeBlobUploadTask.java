@@ -33,8 +33,8 @@ import static org.elasticsearch.core.Strings.format;
 /// The cache is warmed concurrently with the first upload attempt, and a failure warming it does not fail the upload.
 ///
 /// Once the merge is aborted then no upload attempt is made, and the upload fails with a [MergePolicy.MergeAbortedException]. A failure
-/// caused by the abort is not retried. Otherwise the caller decides with a predicate whether a failed attempt is retried. An attempt in
-/// flight is not interrupted.
+/// caused by the abort, or by a corrupt file, is not retried. Otherwise the caller decides with a predicate whether a failed attempt is
+/// retried. An attempt in flight is not interrupted.
 ///
 /// The task takes over the reference that the caller holds on the source, and releases it when it is finished.
 class MergeBlobUploadTask extends UploadRetryableAction<UploadTiming> {
@@ -57,7 +57,7 @@ class MergeBlobUploadTask extends UploadRetryableAction<UploadTiming> {
     /// @param source               the source of the blob, whose reference the task takes over
     /// @param isMergeAborted       whether the merge is aborted, in which case no attempt is made nor retried
     /// @param shouldRetryPredicate whether a failed attempt is retried. It is only asked once per failure, and not for a failure caused
-    ///                             by the abort
+    ///                             by the abort or by a corrupt file
     MergeBlobUploadTask(
         ThreadPool threadPool,
         SharedBlobCacheWarmingService cacheWarmingService,
@@ -116,6 +116,9 @@ class MergeBlobUploadTask extends UploadRetryableAction<UploadTiming> {
     public boolean shouldRetry(Exception e) {
         if (ExceptionsHelper.unwrap(e, MergePolicy.MergeAbortedException.class) != null) {
             assert isMergeAborted.getAsBoolean() : "the upload failed because the merge is aborted but it is not";
+            return false;
+        }
+        if (ExceptionsHelper.unwrapCorruption(e) != null) {
             return false;
         }
         return shouldRetryPredicate.test(e);

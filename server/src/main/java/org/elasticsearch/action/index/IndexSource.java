@@ -148,7 +148,7 @@ public class IndexSource implements Writeable, Releasable {
         }
         assert sourceBatch != null : "batch row set but no batch attached";
         try (XContentBuilder xcb = XContentFactory.contentBuilder(contentType)) {
-            SourceRowToXContent.writeRow(sourceBatch.row(rowIndex), sourceBatch.schema(), xcb);
+            SourceRowToXContent.writeRow(sourceBatch.rowCursor().advanceTo(rowIndex), sourceBatch.schema(), xcb);
             this.source = BytesReference.bytes(xcb);
         }
         this.rowIndex = -1;
@@ -195,7 +195,7 @@ public class IndexSource implements Writeable, Releasable {
             builder.map(source);
             source(builder);
         } catch (IOException e) {
-            throw new ElasticsearchGenerationException("Failed to generate [" + source + "]", e);
+            throw new ElasticsearchGenerationException("Failed to generate the source document", e);
         }
     }
 
@@ -206,7 +206,7 @@ public class IndexSource implements Writeable, Releasable {
             builder.map(source, ensureNoSelfReferences);
             source(builder);
         } catch (IOException e) {
-            throw new ElasticsearchGenerationException("Failed to generate [" + source + "]", e);
+            throw new ElasticsearchGenerationException("Failed to generate the source document", e);
         }
     }
 

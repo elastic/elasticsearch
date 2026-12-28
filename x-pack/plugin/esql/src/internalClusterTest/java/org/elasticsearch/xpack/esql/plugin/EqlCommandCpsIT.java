@@ -193,12 +193,14 @@ public class EqlCommandCpsIT extends AbstractEsqlIntegTestCase {
                             EQL_SEARCHES.add(captured);
                         } else if (TransportFieldCapabilitiesAction.NAME.equals(action)) {
                             EQL_FIELD_CAPS.add(captured);
-                        } else if (TransportOpenPointInTimeAction.TYPE.name().equals(action)) {
-                            EQL_PITS.add(captured);
-                        } else if (TransportSearchAction.TYPE.name().equals(action)
+                        } else if (TransportOpenPointInTimeAction.TYPE.name().equals(action)
                             && captured.indicesOptions().resolveCrossProjectIndexExpression()) {
-                                EQL_EVENT_SEARCHES.add(captured);
-                            }
+                                // the point in time of the query's own snapshot resolves qualified expressions, not EQL's
+                                EQL_PITS.add(captured);
+                            } else if (TransportSearchAction.TYPE.name().equals(action)
+                                && captured.indicesOptions().resolveCrossProjectIndexExpression()) {
+                                    EQL_EVENT_SEARCHES.add(captured);
+                                }
                     }
                     chain.proceed(task, action, request, listener);
                 }

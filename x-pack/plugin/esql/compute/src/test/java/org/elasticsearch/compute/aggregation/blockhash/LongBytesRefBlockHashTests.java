@@ -10,9 +10,13 @@ package org.elasticsearch.compute.aggregation.blockhash;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.BooleanVector;
+import org.elasticsearch.compute.data.BytesRefArrayVector;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.BytesRefVector;
+import org.elasticsearch.compute.data.DirectBytesRefVector;
 import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.data.IntArrayVector;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.LongBlock;
@@ -21,7 +25,10 @@ import org.elasticsearch.compute.data.OrdinalBytesRefVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.ReleasableIterator;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.swisshash.BytesRefSwissHash;
 
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -31,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.IntUnaryOperator;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
@@ -38,12 +46,15 @@ import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.startsWith;
 
 public class LongBytesRefBlockHashTests extends BlockHashTestCase {
 
     public void testAdd() {
         try (LongBytesRefBlockHash hash = newHash()) {
+            Set<BytesRef> rowBytes = new HashSet<>();
             int numPages = between(1, 5);
             for (int i = 0; i < numPages; i++) {
                 int positionCount = between(1, 100);
@@ -55,8 +66,17 @@ public class LongBytesRefBlockHashTests extends BlockHashTestCase {
                 }
                 try (bytes; LongBlock longs = randomLongs(positionCount)) {
                     addAndAssertGroupIds(hash, longs, bytes);
+                    for (int p = 0; p < positionCount; p++) {
+                        for (Key key : keysAt(longs, bytes, p)) {
+                            if (key.bytes() != null) {
+                                rowBytes.add(key.bytes());
+                            }
+                        }
+                    }
                 }
             }
+            // dictionary entries no row references never enter the hash
+            assertThat(hash.bytesHashSize(), equalTo((long) rowBytes.size()));
         }
     }
 
@@ -76,7 +96,7 @@ public class LongBytesRefBlockHashTests extends BlockHashTestCase {
                 }
             }
             final int numKeys = hash.numKeys();
-            final Map<Key, Integer> groups = groupsByKey(hash);
+            final long bytesHashSize = hash.bytesHashSize();
             int numLookups = between(1, 10);
             for (int i = 0; i < numLookups; i++) {
                 int positionCount = between(1, 20);
@@ -87,31 +107,150 @@ public class LongBytesRefBlockHashTests extends BlockHashTestCase {
                     bytes = randomBytes(positionCount);
                 }
                 try (bytes; LongBlock longs = randomLongs(positionCount)) {
-                    long lookupsBefore = hash.ordinalLookups();
-                    int position = 0;
-                    try (ReleasableIterator<IntBlock> it = hash.lookup(new Page(longs, bytes), ByteSizeValue.ofKb(between(1, 16)))) {
-                        while (it.hasNext()) {
-                            try (IntBlock ords = it.next()) {
-                                for (int p = 0; p < ords.getPositionCount(); p++, position++) {
-                                    // unknown combinations are simply absent; a position with none of them known is null
-                                    Set<Integer> expected = new HashSet<>();
-                                    for (Key key : keysAt(longs, bytes, position)) {
-                                        Integer groupId = groups.get(key);
-                                        if (groupId != null) {
-                                            expected.add(groupId);
-                                        }
-                                    }
-                                    assertThat("position " + position, groupIdsAt(ords, p), equalTo(expected));
-                                }
-                            }
-                        }
-                    }
-                    assertThat(position, equalTo(positionCount));
-                    long expectedLookups = hasDenseOrdinals(bytes) ? lookupsBefore + 1 : lookupsBefore;
-                    assertThat(hash.ordinalLookups(), equalTo(expectedLookups));
+                    lookupAndAssertGroupIds(hash, longs, bytes);
                 }
             }
             assertThat(hash.numKeys(), equalTo(numKeys));
+            assertThat(hash.bytesHashSize(), equalTo(bytesHashSize));
+        }
+    }
+
+    /**
+     * A dense page whose dictionary has entries no position references, including ordinal 0: only the referenced
+     * entries are hashed on add, and a lookup through the same dictionary adds nothing.
+     */
+    public void testDenseOrdinalsHashOnlyReferencedEntries() {
+        List<String> dictionary = List.of("unused-0", "a", "b", "unused-3");
+        int positionCount = 12;
+        assertTrue(OrdinalBytesRefBlock.isDense(positionCount, dictionary.size()));
+        try (LongBytesRefBlockHash hash = newHash()) {
+            try (
+                BytesRefBlock bytes = ordinalVector(positionCount, p -> 1 + p % 2, dictionary);
+                LongBlock longs = blockFactory.newConstantLongBlockWith(7, positionCount)
+            ) {
+                addAndAssertGroupIds(hash, longs, bytes);
+            }
+            assertThat(hash.bytesHashSize(), equalTo(2L));
+            assertThat(hash.numKeys(), equalTo(2));
+            // a is known, unused-3 is not
+            try (
+                BytesRefBlock bytes = ordinalVector(positionCount, p -> p % 2 == 0 ? 1 : 3, dictionary);
+                LongBlock longs = blockFactory.newConstantLongBlockWith(7, positionCount)
+            ) {
+                lookupAndAssertGroupIds(hash, longs, bytes);
+            }
+            assertThat(hash.ordinalLookups(), equalTo(1L));
+            assertThat(hash.bytesHashSize(), equalTo(2L));
+        }
+    }
+
+    /**
+     * {@link OrdinalBytesRefBlock#keepMask} keeps the whole dictionary; a value dropped by the mask must not be hashed.
+     */
+    public void testMaskedDenseOrdinalsHashOnlyKeptEntries() {
+        int positionCount = 12;
+        try (
+            LongBytesRefBlockHash hash = newHash();
+            IntBlock.Builder ords = blockFactory.newIntBlockBuilder(positionCount);
+            BooleanVector.Builder mask = blockFactory.newBooleanVectorFixedBuilder(positionCount)
+        ) {
+            // the dropped entry is ordinal 0, so a masked position read as its raw value slot would hash it
+            for (int p = 0; p < positionCount; p++) {
+                boolean keep = p != 3 && p != 7;
+                ords.appendInt(keep ? 1 + p % 2 : 0);
+                mask.appendBoolean(keep);
+            }
+            try (
+                OrdinalBytesRefBlock block = new OrdinalBytesRefBlock(ords.build(), dictVector(List.of("dropped", "a", "b")));
+                BooleanVector maskVector = mask.build();
+                BytesRefBlock bytes = block.keepMask(maskVector);
+                LongBlock longs = blockFactory.newConstantLongBlockWith(7, positionCount)
+            ) {
+                assertNotNull(bytes.asOrdinals());
+                assertTrue(bytes.asOrdinals().isDense());
+                addAndAssertGroupIds(hash, longs, bytes);
+            }
+            assertThat(hash.bytesHashSize(), equalTo(2L));
+        }
+    }
+
+    /**
+     * A page that is not dense but repeats a few entries, as a row group clustered by the key, hashes each of them once
+     * and leaves the rest of the dictionary out.
+     */
+    public void testRepeatedSparseOrdinalsHashOnlyReferencedEntries() {
+        List<String> dictionary = IntStream.range(0, 100).mapToObj(i -> "d-" + i).toList();
+        int[] used = { 50, 0, 99, 3 };
+        int positionCount = 40;
+        assertFalse(OrdinalBytesRefBlock.isDense(positionCount, dictionary.size()));
+        try (LongBytesRefBlockHash hash = newHash()) {
+            final BytesRefBlock bytes;
+            if (randomBoolean()) {
+                bytes = ordinalVector(positionCount, p -> used[p % used.length], dictionary);
+            } else {
+                try (IntBlock.Builder ords = blockFactory.newIntBlockBuilder(positionCount)) {
+                    for (int p = 0; p < positionCount; p++) {
+                        if (p % 5 == 4) {
+                            ords.appendNull();
+                        } else {
+                            ords.appendInt(used[p % used.length]);
+                        }
+                    }
+                    bytes = new OrdinalBytesRefBlock(ords.build(), dictVector(dictionary));
+                }
+            }
+            try (bytes; LongBlock longs = randomLongs(positionCount)) {
+                assertTrue(takesOrdinalAddPath(bytes));
+                addAndAssertGroupIds(hash, longs, bytes);
+            }
+            assertThat(hash.bytesHashSize(), equalTo((long) used.length));
+        }
+    }
+
+    /**
+     * Ordinal pages added to a hash past the prefetch threshold: a repeated, not dense page and a dense, partly
+     * referenced page both hash their entries through the prefetching path, and only the entries they reference.
+     */
+    public void testOrdinalsOnPrefetchingHash() {
+        BytesRefSwissHash.PREFETCH_THRESHOLD = between(1, 1024);
+        int seeded = between(2_000, 4_000); // exceeds the small-core capacity so a big core (and the prefetch path) forms
+        int added = between(1, 100);
+        int unused = between(1, 100);
+        List<String> dictionary = new ArrayList<>();
+        IntStream.range(0, seeded).forEach(i -> dictionary.add("v" + i));
+        IntStream.range(0, added).forEach(i -> dictionary.add("new-" + i));
+        IntStream.range(0, unused).forEach(i -> dictionary.add("unused-" + i));
+        try (LongBytesRefBlockHash hash = newHash()) {
+            try (
+                BytesRefBlock bytes = dictVector(dictionary.subList(0, seeded)).asBlock();
+                LongBlock longs = blockFactory.newConstantLongBlockWith(7, seeded)
+            ) {
+                addAndAssertGroupIds(hash, longs, bytes);
+            }
+            assertThat(hash.bytesHashSize(), equalTo((long) seeded));
+
+            int referencedCount = between(1, DictionaryOrdinals.EARLY_CHECK_VALUES / DictionaryOrdinals.MIN_AVERAGE_REPEATS);
+            int stride = seeded / referencedCount;
+            int sparsePositions = Math.max(DictionaryOrdinals.MIN_VALUES, referencedCount * between(4, 8));
+            try (
+                BytesRefBlock bytes = ordinalVector(sparsePositions, p -> (p % referencedCount) * stride, dictionary);
+                LongBlock longs = blockFactory.newConstantLongBlockWith(7, sparsePositions)
+            ) {
+                assertFalse(bytes.asOrdinals().isDense());
+                assertTrue(takesOrdinalAddPath(bytes));
+                addAndAssertGroupIds(hash, longs, bytes);
+            }
+            assertThat(hash.bytesHashSize(), equalTo((long) seeded));
+
+            int densePositions = 2 * dictionary.size();
+            try (
+                BytesRefBlock bytes = ordinalVector(densePositions, p -> p % (seeded + added), dictionary);
+                LongBlock longs = blockFactory.newConstantLongBlockWith(7, densePositions)
+            ) {
+                assertTrue(bytes.asOrdinals().isDense());
+                addAndAssertGroupIds(hash, longs, bytes);
+            }
+            assertThat(hash.bytesHashSize(), equalTo((long) seeded + added));
         }
     }
 
@@ -140,9 +279,270 @@ public class LongBytesRefBlockHashTests extends BlockHashTestCase {
         }
     }
 
+    public void testAddBytesVectorBranchesWithOracle() {
+        Map<Key, Integer> oracle = new LinkedHashMap<>();
+        try (LongBytesRefBlockHash hash = newHash()) {
+            addAndVerifySpecializedBranches(hash, oracle);
+        }
+    }
+
+    public void testAddBytesVectorPrefetchBranchesWithOracle() {
+        int oldThreshold = BytesRefSwissHash.PREFETCH_THRESHOLD;
+        BytesRefSwissHash.PREFETCH_THRESHOLD = 1;
+        try (LongBytesRefBlockHash hash = newHash()) {
+            Map<Key, Integer> oracle = new LinkedHashMap<>();
+            // Exceed the small-core capacity so BytesRefSwissHash transitions to BigCore and shouldPrefetch() is true.
+            int seeded = 2_500;
+            List<String> seedTerms = IntStream.range(0, seeded).mapToObj(i -> "seed-" + i).toList();
+            long[] seedLongs = new long[seeded];
+            for (int i = 0; i < seeded; i++) {
+                seedLongs[i] = i;
+            }
+            try (
+                LongBlock longs = blockFactory.newLongArrayVector(seedLongs, seeded).asBlock();
+                BytesRefBlock bytes = dictVector(seedTerms).asBlock()
+            ) {
+                addAndAssertOracle(hash, longs, bytes, false, oracle);
+            }
+            // Also cover multi-batch prefetching (> PREFETCH_BATCH = 64 positions).
+            int batchPositions = 70;
+            List<String> batchTerms = IntStream.range(0, batchPositions).mapToObj(i -> "batch-" + (i % 25)).toList();
+            long[] batchLongs = new long[batchPositions];
+            for (int i = 0; i < batchPositions; i++) {
+                batchLongs[i] = i % 10L;
+            }
+            try (
+                LongBlock longs = blockFactory.newLongArrayVector(batchLongs, batchPositions).asBlock();
+                BytesRefBlock bytes = dictVector(batchTerms).asBlock()
+            ) {
+                addAndAssertOracle(hash, longs, bytes, false, oracle);
+            }
+
+            addAndVerifySpecializedBranches(hash, oracle);
+        } finally {
+            BytesRefSwissHash.PREFETCH_THRESHOLD = oldThreshold;
+        }
+    }
+
+    private void addAndVerifySpecializedBranches(LongBytesRefBlockHash hash, Map<Key, Integer> oracle) {
+        // 1. BytesRefArrayVector branch
+        try (
+            LongBlock longs = blockFactory.newLongArrayVector(new long[] { 10L, 20L, 10L, 30L, 10L }, 5).asBlock();
+            BytesRefBlock bytes = dictVector(List.of("alpha", "beta", "alpha", "", "gamma")).asBlock()
+        ) {
+            assertThat(bytes.asVector(), instanceOf(BytesRefArrayVector.class));
+            addAndAssertOracle(hash, longs, bytes, false, oracle);
+        }
+
+        List<String> arrDict = List.of(
+            "unused-0",
+            "alpha",
+            "unused-2",
+            "beta",
+            "unused-4",
+            "unused-5",
+            "delta",
+            "unused-7",
+            "epsilon",
+            "unused-9"
+        );
+        // 2. Non-dense OrdinalBytesRefVector (IntArrayVector ordinals + BytesRefArrayVector dictionary)
+        int[] arrOrds = { 1, 3, 6, 8 };
+        try (
+            LongBlock longs = blockFactory.newLongArrayVector(new long[] { 10L, 20L, 40L, 40L }, 4).asBlock();
+            BytesRefBlock bytes = ordinalVector(4, p -> arrOrds[p], arrDict)
+        ) {
+            assertThat(bytes.asVector(), instanceOf(OrdinalBytesRefVector.class));
+            OrdinalBytesRefVector ov = (OrdinalBytesRefVector) bytes.asVector();
+            assertThat(ov.isDense(), equalTo(false));
+            assertThat(ov.getOrdinalsVector(), instanceOf(IntArrayVector.class));
+            assertThat(ov.getDictionaryVector(), instanceOf(BytesRefArrayVector.class));
+            assertThat(takesOrdinalAddPath(bytes), equalTo(false));
+            addAndAssertOracle(hash, longs, bytes, false, oracle);
+        }
+
+        // 3. Non-dense OrdinalBytesRefVector (non-IntArrayVector ordinals + BytesRefArrayVector dictionary)
+        try (
+            LongBlock longs = blockFactory.newLongArrayVector(new long[] { 10L, 20L, 60L, 70L }, 4).asBlock();
+            BytesRefBlock bytes = new OrdinalBytesRefVector(blockFactory.newConstantIntVector(3, 4), dictVector(arrDict)).asBlock()
+        ) {
+            assertThat(bytes.asVector(), instanceOf(OrdinalBytesRefVector.class));
+            OrdinalBytesRefVector ov = (OrdinalBytesRefVector) bytes.asVector();
+            assertThat(ov.isDense(), equalTo(false));
+            assertThat(ov.getOrdinalsVector(), not(instanceOf(IntArrayVector.class)));
+            assertThat(ov.getDictionaryVector(), instanceOf(BytesRefArrayVector.class));
+            assertThat(takesOrdinalAddPath(bytes), equalTo(false));
+            addAndAssertOracle(hash, longs, bytes, false, oracle);
+        }
+
+        List<String> directDict = List.of("direct-1", "unused-dir-1", "ord-dir-2", "unused-dir-3", "ord-dir-4", "const-dir-5");
+        // 4. Non-dense OrdinalBytesRefVector (IntArrayVector ordinals + DirectBytesRefVector dictionary)
+        int[] dirOrds = { 0, 2, 4, 2 };
+        try (
+            LongBlock longs = blockFactory.newLongArrayVector(new long[] { 50L, 80L, 90L, 80L }, 4).asBlock();
+            BytesRefBlock bytes = new OrdinalBytesRefVector(
+                blockFactory.newIntArrayVector(dirOrds, dirOrds.length),
+                directBytesVector(directDict)
+            ).asBlock()
+        ) {
+            assertThat(bytes.asVector(), instanceOf(OrdinalBytesRefVector.class));
+            OrdinalBytesRefVector ov = (OrdinalBytesRefVector) bytes.asVector();
+            assertThat(ov.isDense(), equalTo(false));
+            assertThat(ov.getOrdinalsVector(), instanceOf(IntArrayVector.class));
+            assertThat(ov.getDictionaryVector(), instanceOf(DirectBytesRefVector.class));
+            assertThat(takesOrdinalAddPath(bytes), equalTo(false));
+            addAndAssertOracle(hash, longs, bytes, false, oracle);
+        }
+
+        // 5. Non-dense OrdinalBytesRefVector (non-IntArrayVector ordinals + DirectBytesRefVector dictionary)
+        try (
+            LongBlock longs = blockFactory.newLongArrayVector(new long[] { 100L, 110L, 100L, 120L }, 4).asBlock();
+            BytesRefBlock bytes = new OrdinalBytesRefVector(blockFactory.newConstantIntVector(5, 4), directBytesVector(directDict))
+                .asBlock()
+        ) {
+            assertThat(bytes.asVector(), instanceOf(OrdinalBytesRefVector.class));
+            OrdinalBytesRefVector ov = (OrdinalBytesRefVector) bytes.asVector();
+            assertThat(ov.isDense(), equalTo(false));
+            assertThat(ov.getOrdinalsVector(), not(instanceOf(IntArrayVector.class)));
+            assertThat(ov.getDictionaryVector(), instanceOf(DirectBytesRefVector.class));
+            assertThat(takesOrdinalAddPath(bytes), equalTo(false));
+            addAndAssertOracle(hash, longs, bytes, false, oracle);
+        }
+
+        // 6. DirectBytesRefVector generic fallback branch
+        try (
+            LongBlock longs = blockFactory.newLongArrayVector(new long[] { 10L, 40L, 50L, 30L, 50L }, 5).asBlock();
+            BytesRefBlock bytes = directBytesVector(List.of("alpha", "delta", "direct-1", "", "direct-2")).asBlock()
+        ) {
+            assertThat(bytes.asVector(), instanceOf(DirectBytesRefVector.class));
+            addAndAssertOracle(hash, longs, bytes, false, oracle);
+        }
+
+        assertThat(hash.numKeys(), equalTo(oracle.size()));
+
+        List<String> probeTerms = List.of(
+            "alpha",
+            "beta",
+            "",
+            "delta",
+            "epsilon",
+            "beta",
+            "direct-1",
+            "ord-dir-2",
+            "ord-dir-4",
+            "const-dir-5",
+            "direct-2",
+            "missing",
+            "unused-0",
+            "unused-dir-1"
+        );
+        long[] probeLongVals = { 10L, 20L, 30L, 40L, 40L, 60L, 50L, 80L, 90L, 110L, 50L, 10L, 10L, 80L };
+        try (
+            LongBlock probeLongs = blockFactory.newLongArrayVector(probeLongVals, probeLongVals.length).asBlock();
+            BytesRefBlock probeBytes = dictVector(probeTerms).asBlock();
+            ReleasableIterator<IntBlock> it = hash.lookup(new Page(probeLongs, probeBytes), ByteSizeValue.ofKb(between(1, 16)))
+        ) {
+            int position = 0;
+            while (it.hasNext()) {
+                try (IntBlock ords = it.next()) {
+                    for (int p = 0; p < ords.getPositionCount(); p++, position++) {
+                        Key key = new Key(probeLongs.getLong(position), new BytesRef(probeTerms.get(position)));
+                        Integer expected = oracle.get(key);
+                        if (expected == null) {
+                            assertTrue("expected missing key at position " + position, ords.isNull(p));
+                        } else {
+                            assertFalse("expected hit at position " + position, ords.isNull(p));
+                            assertThat(ords.getValueCount(p), equalTo(1));
+                            assertThat(ords.getInt(ords.getFirstValueIndex(p)), equalTo(expected));
+                        }
+                    }
+                }
+            }
+            assertThat(position, equalTo(probeTerms.size()));
+        }
+    }
+
+    private static void addAndAssertOracle(
+        LongBytesRefBlockHash hash,
+        LongBlock longs,
+        BytesRefBlock bytes,
+        boolean expectOrdinals,
+        Map<Key, Integer> oracle
+    ) {
+        int positionCount = longs.getPositionCount();
+        int[] expectedGroupIds = new int[positionCount];
+        for (int p = 0; p < positionCount; p++) {
+            Key key = new Key(longs.getLong(p), BytesRef.deepCopyOf(bytes.getBytesRef(p, new BytesRef())));
+            expectedGroupIds[p] = oracle.computeIfAbsent(key, k -> oracle.size());
+        }
+        Map<Integer, Integer> emitted = new HashMap<>();
+        add(hash, expectOrdinals, ordsAndKeys -> {
+            IntBlock ords = ordsAndKeys.ords();
+            for (int p = 0; p < ords.getPositionCount(); p++) {
+                int position = ordsAndKeys.positionOffset() + p;
+                assertThat(ords.getValueCount(p), equalTo(1));
+                Integer prev = emitted.put(position, ords.getInt(ords.getFirstValueIndex(p)));
+                assertNull("position " + position + " emitted twice", prev);
+            }
+        }, longs, bytes);
+        assertThat(emitted.size(), equalTo(positionCount));
+        for (int p = 0; p < positionCount; p++) {
+            assertThat("position " + p, emitted.get(p), equalTo(expectedGroupIds[p]));
+        }
+    }
+
+    private BytesRefVector directBytesVector(List<String> values) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        int[] offsets = new int[values.size() + 1];
+        for (int i = 0; i < values.size(); i++) {
+            byte[] utf8 = values.get(i).getBytes(StandardCharsets.UTF_8);
+            out.writeBytes(utf8);
+            offsets[i + 1] = out.size();
+        }
+        return blockFactory.newDirectBytesRefVector(out.toByteArray(), offsets, values.size());
+    }
+
     private static boolean hasDenseOrdinals(BytesRefBlock bytes) {
         OrdinalBytesRefBlock ordinals = bytes.asOrdinals();
         return ordinals != null && ordinals.isDense();
+    }
+
+    /**
+     * Whether adding {@code bytes} goes through the dictionary: dense pages always, other pages if they repeat their
+     * values enough.
+     */
+    private static boolean takesOrdinalAddPath(BytesRefBlock bytes) {
+        OrdinalBytesRefBlock ordinals = bytes.asOrdinals();
+        return ordinals != null && (ordinals.isDense() || DictionaryOrdinals.distinct(ordinals.getOrdinalsBlock()) != null);
+    }
+
+    /**
+     * Looks the page up and checks that every position resolves to exactly the groups of its known key combinations.
+     */
+    private static void lookupAndAssertGroupIds(LongBytesRefBlockHash hash, LongBlock longs, BytesRefBlock bytes) {
+        final Map<Key, Integer> groups = groupsByKey(hash);
+        long lookupsBefore = hash.ordinalLookups();
+        int position = 0;
+        try (ReleasableIterator<IntBlock> it = hash.lookup(new Page(longs, bytes), ByteSizeValue.ofKb(between(1, 16)))) {
+            while (it.hasNext()) {
+                try (IntBlock ords = it.next()) {
+                    for (int p = 0; p < ords.getPositionCount(); p++, position++) {
+                        // unknown combinations are simply absent; a position with none of them known is null
+                        Set<Integer> expected = new HashSet<>();
+                        for (Key key : keysAt(longs, bytes, position)) {
+                            Integer groupId = groups.get(key);
+                            if (groupId != null) {
+                                expected.add(groupId);
+                            }
+                        }
+                        assertThat("position " + position, groupIdsAt(ords, p), equalTo(expected));
+                    }
+                }
+            }
+        }
+        assertThat(position, equalTo(longs.getPositionCount()));
+        long expectedLookups = hasDenseOrdinals(bytes) ? lookupsBefore + 1 : lookupsBefore;
+        assertThat(hash.ordinalLookups(), equalTo(expectedLookups));
     }
 
     private static void add(LongBytesRefBlockHash hash, boolean expectOrdinals, Consumer<OrdsAndKeys> callback, Block... values) {
@@ -227,7 +627,7 @@ public class LongBytesRefBlockHashTests extends BlockHashTestCase {
     private static int addAndAssertGroupIds(LongBytesRefBlockHash hash, LongBlock longs, BytesRefBlock bytes) {
         Map<Integer, Set<Integer>> emitted = new HashMap<>();
         int[] chunks = new int[1];
-        add(hash, hasDenseOrdinals(bytes), ordsAndKeys -> {
+        add(hash, takesOrdinalAddPath(bytes), ordsAndKeys -> {
             // only collect here: this chunk may end partway through a position
             chunks[0]++;
             IntBlock ords = ordsAndKeys.ords();
@@ -337,6 +737,19 @@ public class LongBytesRefBlockHashTests extends BlockHashTestCase {
         }
     }
 
+    private BytesRefBlock ordinalVector(int positionCount, IntUnaryOperator ordAt, List<String> dictionary) {
+        try (IntVector.Builder ords = blockFactory.newIntVectorFixedBuilder(positionCount)) {
+            for (int p = 0; p < positionCount; p++) {
+                ords.appendInt(ordAt.applyAsInt(p));
+            }
+            return new OrdinalBytesRefVector(ords.build(), dictVector(dictionary)).asBlock();
+        }
+    }
+
+    /**
+     * Random ordinal bytes. The dictionary may hold entries no position references, before and after the referenced
+     * ones (as with a shared Parquet row-group dictionary), sometimes enough of them that the page is not dense.
+     */
     private OrdinalBytesRefBlock randomOrdinalBytes(int positionCount) {
         if (randomBoolean()) {
             // constant ordinals; point at a random entry so the dictionary ord and the hash ord can differ
@@ -345,6 +758,9 @@ public class LongBytesRefBlockHashTests extends BlockHashTestCase {
             return new OrdinalBytesRefVector(ords, dictVector(dict)).asBlock();
         }
         Map<String, Integer> dict = new LinkedHashMap<>();
+        for (int i = randomBoolean() ? 0 : between(1, 3); i > 0; i--) {
+            dict.put("unused-leading-" + i, dict.size());
+        }
         Supplier<Integer> dictOrd = () -> {
             String term = randomFrom(TERMS);
             int idx = dict.getOrDefault(term, -1);
@@ -354,12 +770,25 @@ public class LongBytesRefBlockHashTests extends BlockHashTestCase {
             }
             return idx;
         };
+        Supplier<Collection<String>> dictWithTrailing = () -> {
+            int trailing = switch (between(0, 2)) {
+                case 0 -> 0;
+                case 1 -> between(1, 3);
+                case 2 -> between(positionCount, 3 * positionCount);
+                default -> throw new AssertionError("unexpected");
+            };
+            List<String> entries = new ArrayList<>(dict.keySet());
+            for (int i = 0; i < trailing; i++) {
+                entries.add("unused-trailing-" + i);
+            }
+            return entries;
+        };
         if (randomBoolean()) {
             try (var ords = blockFactory.newIntVectorFixedBuilder(positionCount)) {
                 for (int p = 0; p < positionCount; p++) {
                     ords.appendInt(p, dictOrd.get());
                 }
-                return new OrdinalBytesRefVector(ords.build(), dictVector(dict.keySet())).asBlock();
+                return new OrdinalBytesRefVector(ords.build(), dictVector(dictWithTrailing.get())).asBlock();
             }
         }
         try (var ords = blockFactory.newIntBlockBuilder(positionCount)) {
@@ -377,7 +806,7 @@ public class LongBytesRefBlockHashTests extends BlockHashTestCase {
                     }
                 }
             }
-            return new OrdinalBytesRefBlock(ords.build(), dictVector(dict.keySet()));
+            return new OrdinalBytesRefBlock(ords.build(), dictVector(dictWithTrailing.get()));
         }
     }
 }

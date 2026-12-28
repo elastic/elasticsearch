@@ -27,7 +27,14 @@ public class SystemIndexStreamReader {
         this.client = client;
     }
 
+    /** The metadata of a stream and the version of the document it was read from, for a write that depends on that read. */
+    public record StoredStream(StreamMetadata metadata, long seqNo, long primaryTerm) {}
+
     public void getStreamMetadata(String streamId, ActionListener<StreamMetadata> listener) {
+        getStoredStream(streamId, listener.map(StoredStream::metadata));
+    }
+
+    public void getStoredStream(String streamId, ActionListener<StoredStream> listener) {
         client.prepareGet(INDEX, streamId).setRouting(streamId).execute(ActionListener.wrap(get -> {
             if (get.isExists() == false) {
                 throw new ResourceNotFoundException(streamId);
@@ -38,7 +45,7 @@ public class SystemIndexStreamReader {
                 // page, which is not a stream.
                 throw new ResourceNotFoundException(streamId);
             }
-            listener.onResponse(metadata);
+            listener.onResponse(new StoredStream(metadata, get.getSeqNo(), get.getPrimaryTerm()));
         }, e -> {
             if (ExceptionsHelper.unwrapCause(e) instanceof IndexNotFoundException) {
                 listener.onFailure(new ResourceNotFoundException(streamId));
@@ -48,6 +55,13 @@ public class SystemIndexStreamReader {
         }));
     }
 
+    /**
+     * Reads pages of a stream, refreshing the stream index if the stream is still running, see
+     * {@link TransportReadStreamPagesAction}.
+     * <p>
+     * Call this after {@link #getStreamMetadata}, which is a realtime read. Without it a page read cannot tell a missing stream, a
+     * running stream and a finished stream apart, as all of them look like a read without pages.
+     */
     public void getStreamPages(
         TransportReadStreamPagesAction.Request request,
         ActionListener<TransportReadStreamPagesAction.Response> listener

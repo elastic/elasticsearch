@@ -487,6 +487,14 @@ public class Configuration implements Writeable {
     }
 
     /**
+     * Returns a new Configuration whose status interval is at most the default, see {@link QueryPragmas#withStatusIntervalAtMostDefault}.
+     */
+    public Configuration withStatusIntervalAtMostDefault() {
+        QueryPragmas clamped = pragmas.withStatusIntervalAtMostDefault();
+        return clamped == pragmas ? this : new ConfigurationBuilder(this).pragmas(clamped).build();
+    }
+
+    /**
      * Whether the query returns every row it produces: the analyzer adds no default limit and does not cap an explicit one to
      * the max result size. Set for {@code POST /_query/stream} with {@code store} {@code none}, which streams pages out as they are
      * produced instead of holding them.

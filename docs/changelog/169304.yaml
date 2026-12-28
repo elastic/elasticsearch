@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169304
+summary: Keep counter types in merge null-fills
+type: bug

@@ -60,12 +60,17 @@
         body:
           settings:
             number_of_shards: 1
+            # no replica on a single-node cluster, where it could never be assigned and green would never be reached
+            auto_expand_replicas: 0-1
             # make sure no relocation as we will verify segments.
             routing.rebalance.enable: "none"
   - do:
       cluster.health:
         index: test_index2
         # ensure that all shards are ready before indexing/refresh as we will verify segments.
+        # An unassigned replica does not count as initializing, so wait for green: a replica that starts after
+        # @timestamp is dynamically mapped would sort its segments, unlike the primary.
+        wait_for_status: green
         wait_for_events: languid
         wait_for_no_initializing_shards: true
   # 1st segment

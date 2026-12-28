@@ -10,6 +10,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.VirtualAttribute;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
@@ -93,12 +94,14 @@ public final class ExternalSchema implements Iterable<DatasetField> {
 
     /**
      * The schema fields for {@code attributes}, one per attribute, in order. A field is nullable unless its attribute
-     * says {@link Nullability#FALSE}.
+     * says {@link Nullability#FALSE}. A {@link DataType#NESTED} column, a list of structs, is {@link DataType#UNSUPPORTED}, the type
+     * the source gives it, so that a reader gives null for it.
      */
     public static List<DatasetField> fieldsOf(List<? extends Attribute> attributes) {
         List<DatasetField> fields = new ArrayList<>(attributes.size());
         for (Attribute attr : attributes) {
-            fields.add(DatasetField.value(attr.name(), attr.dataType(), attr.nullable() != Nullability.FALSE));
+            DataType type = attr.dataType() == DataType.NESTED ? DataType.UNSUPPORTED : attr.dataType();
+            fields.add(DatasetField.value(attr.name(), type, attr.nullable() != Nullability.FALSE));
         }
         return fields;
     }
@@ -117,6 +120,26 @@ public final class ExternalSchema implements Iterable<DatasetField> {
 
     public Set<String> names() {
         return names;
+    }
+
+    /** Names of the columns that are unsupported. */
+    Set<String> unsupportedNames() {
+        return attributes.stream().filter(c -> c.dataType() == DataType.UNSUPPORTED).map(DatasetField::name).collect(Collectors.toSet());
+    }
+
+    /**
+     * This file's schema with the columns in {@code names} unsupported, which is how files that disagree on what a column is
+     * have it merged. A reader gives null for such a column whatever the file holds.
+     */
+    ExternalSchema withUnsupported(Set<String> names) {
+        if (attributes.stream().noneMatch(c -> c.dataType() != DataType.UNSUPPORTED && names.contains(c.name()))) {
+            return this;
+        }
+        return new ExternalSchema(
+            attributes.stream()
+                .map(c -> names.contains(c.name()) ? DatasetField.value(c.name(), DataType.UNSUPPORTED, c.nullable()) : c)
+                .toList()
+        );
     }
 
     public int size() {

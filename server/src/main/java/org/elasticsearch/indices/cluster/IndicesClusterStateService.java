@@ -129,6 +129,17 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         Setting.Property.NodeScope
     );
 
+    /// How long a new copy of a shard waits for the shard lock before a warning is logged, and how often that warning is repeated while it
+    /// is still waiting. The warning describes what is holding the lock. This is independent of [#SHARD_LOCK_RETRY_TIMEOUT_SETTING], so
+    /// that waits that are slow enough to be a problem remain visible however long the timeout is. The wait is polled every
+    /// [#SHARD_LOCK_RETRY_INTERVAL_SETTING], so this is rounded down to a multiple of that.
+    public static final Setting<TimeValue> SHARD_LOCK_RETRY_WARN_INTERVAL_SETTING = Setting.timeSetting(
+        "indices.store.shard_lock_retry.warn_interval",
+        TimeValue.timeValueSeconds(25),
+        TimeValue.timeValueMillis(1),
+        Setting.Property.NodeScope
+    );
+
     /**
      * Maximum number of shards to try and close concurrently. Defaults to the smaller of {@code node.processors} and {@code 10}, but can be
      * set to any positive integer.
@@ -303,6 +314,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
     private final NodeClient client;
     private final TimeValue shardLockRetryInterval;
     private final TimeValue shardLockRetryTimeout;
+    private final int shardLockRetriesPerWarning;
     private volatile boolean localRecoveryRetryEnabled;
     private volatile int localRecoveryMaxAttempts;
 
@@ -379,6 +391,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         this.client = client;
         this.shardLockRetryInterval = SHARD_LOCK_RETRY_INTERVAL_SETTING.get(settings);
         this.shardLockRetryTimeout = SHARD_LOCK_RETRY_TIMEOUT_SETTING.get(settings);
+        this.shardLockRetriesPerWarning = retriesWithin(SHARD_LOCK_RETRY_WARN_INTERVAL_SETTING.get(settings));
         this.shardCloseExecutor = new ShardCloseExecutor(settings, threadPool.generic());
         // settings only registered in serverless and in tests today:
         clusterService.getClusterSettings()
@@ -1239,7 +1252,6 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                 key,
                 inFlightTicket,
                 0,
-                0L,
                 new RunOnce(
                     // forked so that hot threads sampling (which blocks for a while) never runs while holding this service's monitor
                     () -> threadPool.generic()
@@ -1315,6 +1327,11 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         return Optional.of(inFlightTicket);
     }
 
+    /// The number of retries of the shard lock wait that fit in the given time, rounded down, but at least one.
+    private int retriesWithin(TimeValue time) {
+        return Math.clamp(time.millis() / Math.max(1L, shardLockRetryInterval.millis()), 1, Integer.MAX_VALUE);
+    }
+
     private void createShardWhenLockAvailable(
         ShardRouting shardRouting,
         ClusterState state,
@@ -1323,7 +1340,6 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         ShardAllocationId key,
         PendingAllocationState.InFlight inFlightTicket,
         int iteration,
-        long delayMillis,
         RunOnce dumpHotThreads,
         ActionListener<Boolean> listener
     ) {
@@ -1351,15 +1367,31 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                 listener.onFailure(e);
                 return;
             }
-            final Level level = (iteration + 25) % 30 == 0 ? Level.WARN : Level.DEBUG;
+            final long elapsedMillis = threadPool.relativeTimeInMillis() - inFlightTicket.startTimeMillis();
+            if (elapsedMillis > shardLockRetryTimeout.millis()) {
+                logger.warn(
+                    "timed out after [{}={}/{}ms] while waiting to acquire shard lock for {}, the last attempt failed with: [{}]",
+                    SHARD_LOCK_RETRY_TIMEOUT_SETTING.getKey(),
+                    shardLockRetryTimeout,
+                    shardLockRetryTimeout.millis(),
+                    shardRouting,
+                    e.getMessage()
+                );
+                dumpHotThreads.run();
+                listener.onFailure(new ElasticsearchTimeoutException("timed out while waiting to acquire shard lock for " + shardRouting));
+                return;
+            }
+            // Warn each time the wait has lasted for another warn_interval, but not at every retry, which would be noisy. The message
+            // includes what the holder of the lock reported it was doing.
+            final Level level = iteration > 0 && iteration % shardLockRetriesPerWarning == 0 ? Level.WARN : Level.DEBUG;
             logger.log(
                 level,
                 """
                     shard lock for [{}] has been unavailable for at least [{}/{}ms], \
                     attempting to create shard while applying cluster state [version={},uuid={}], will retry in [{}]: [{}]""",
                 shardRouting,
-                TimeValue.timeValueMillis(delayMillis),
-                delayMillis,
+                TimeValue.timeValueMillis(elapsedMillis),
+                elapsedMillis,
                 state.version(),
                 state.stateUUID(),
                 shardLockRetryInterval,
@@ -1393,24 +1425,6 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                                     // when new cluster state applied or the shard has been failed and master has been notified.
                                     logger.debug("{} giving up on shard lock retry: no longer own the InFlight ticket", key);
                                     listener.onResponse(false);
-                                    return;
-                                }
-
-                                final var newDelayMillis = threadPool.relativeTimeInMillis() - inFlightTicket.startTimeMillis();
-                                if (newDelayMillis > shardLockRetryTimeout.millis()) {
-                                    logger.warn(
-                                        "timed out after [{}={}/{}ms] while waiting to acquire shard lock for {}",
-                                        SHARD_LOCK_RETRY_TIMEOUT_SETTING.getKey(),
-                                        shardLockRetryTimeout,
-                                        shardLockRetryTimeout.millis(),
-                                        shardRouting
-                                    );
-                                    dumpHotThreads.run();
-                                    listener.onFailure(
-                                        new ElasticsearchTimeoutException(
-                                            "timed out while waiting to acquire shard lock for " + shardRouting
-                                        )
-                                    );
                                     return;
                                 }
 
@@ -1462,7 +1476,6 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                                     key,
                                     inFlightTicket,
                                     iteration + 1,
-                                    newDelayMillis,
                                     dumpHotThreads,
                                     listener
                                 );

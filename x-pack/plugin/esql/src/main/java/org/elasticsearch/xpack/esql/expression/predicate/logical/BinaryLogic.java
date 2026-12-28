@@ -14,6 +14,7 @@ import org.elasticsearch.compute.data.DoubleVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.capabilities.TranslationAware;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
@@ -126,7 +127,23 @@ public abstract class BinaryLogic extends BinaryOperator<Boolean, Boolean, Boole
 
     @Override
     public ExpressionEvaluator.Factory toScorer(ToScorer toScorer) {
-        return context -> new BinaryLogicScorer(context, toScorer.toScorer(left()).get(context), toScorer.toScorer(right()).get(context));
+        // Map the sides once for all drivers. Mapping a full-text function analyzes or compiles its query, and the
+        // factory of a pushed-down one caches the query it builds for each shard.
+        ExpressionEvaluator.Factory leftScorer = toScorer.toScorer(left());
+        ExpressionEvaluator.Factory rightScorer = toScorer.toScorer(right());
+        return context -> {
+            ExpressionEvaluator left = leftScorer.get(context);
+            boolean success = false;
+            try {
+                BinaryLogicScorer scorer = new BinaryLogicScorer(context, left, rightScorer.get(context));
+                success = true;
+                return scorer;
+            } finally {
+                if (success == false) {
+                    Releasables.closeExpectNoException(left);
+                }
+            }
+        };
     }
 
     @Override
@@ -144,16 +161,26 @@ public abstract class BinaryLogic extends BinaryOperator<Boolean, Boolean, Boole
 
         @Override
         public DoubleBlock eval(Page page) {
-            DoubleVector.Builder builder = driverContext.blockFactory().newDoubleVectorFixedBuilder(page.getPositionCount());
+            int positions = page.getPositionCount();
             try (
-                DoubleVector leftVector = ((DoubleBlock) left.eval(page)).asVector();
-                DoubleVector rightVector = ((DoubleBlock) right.eval(page)).asVector()
+                DoubleBlock leftScores = (DoubleBlock) left.eval(page);
+                DoubleBlock rightScores = (DoubleBlock) right.eval(page);
+                DoubleVector.FixedBuilder builder = driverContext.blockFactory().newDoubleVectorFixedBuilder(positions)
             ) {
-                for (int i = 0; i < page.getPositionCount(); i++) {
-                    builder.appendDouble(leftVector.getDouble(i) + rightVector.getDouble(i));
+                for (int i = 0; i < positions; i++) {
+                    builder.appendDouble(i, score(leftScores, i) + score(rightScores, i));
                 }
+                return builder.build().asBlock();
             }
-            return builder.build().asBlock();
+        }
+
+        /**
+         * The score a side adds for a row. A scorer that fails on a row, such as a runtime {@code knn} on a vector whose
+         * dimensions differ from the query vector's, warns and returns null for it. That row did not match the side,
+         * so the side adds nothing.
+         */
+        private static double score(DoubleBlock scores, int position) {
+            return scores.isNull(position) ? 0.0 : scores.getDouble(scores.getFirstValueIndex(position));
         }
 
         @Override
@@ -163,8 +190,7 @@ public abstract class BinaryLogic extends BinaryOperator<Boolean, Boolean, Boole
 
         @Override
         public void close() {
-            left.close();
-            right.close();
+            Releasables.closeExpectNoException(left, right);
         }
     }
 }

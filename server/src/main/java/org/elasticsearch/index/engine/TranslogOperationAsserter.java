@@ -10,6 +10,7 @@
 package org.elasticsearch.index.engine;
 
 import org.apache.lucene.search.similarities.BM25Similarity;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.index.cache.query.TrivialQueryCachingPolicy;
 import org.elasticsearch.index.mapper.DocumentParser;
 import org.elasticsearch.index.mapper.MappingLookup;
@@ -150,7 +151,9 @@ public abstract class TranslogOperationAsserter {
                 op.seqNo(),
                 true,
                 false,
-                false
+                false,
+                0,
+                NoopCircuitBreaker.INSTANCE
             );
         }
     }

@@ -19,6 +19,7 @@ import java.nio.ByteBuffer;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -74,6 +75,7 @@ final class CrossRegionAwareResponseTransformer<R extends SdkResponse> implement
     private final StoragePath path;
 
     private final AtomicInteger prepareCallCount = new AtomicInteger();
+    private final AtomicLong priorBytesReceived = new AtomicLong();
     private final AtomicReference<KnownLengthAsyncResponseTransformer<R>> currentInner = new AtomicReference<>();
     // Set by discard() before the current inner is released. prepare() re-reads it after publishing
     // a new inner so a cross-region prepare() that races discard() cannot keep a new charge.
@@ -102,6 +104,11 @@ final class CrossRegionAwareResponseTransformer<R extends SdkResponse> implement
     R response() {
         KnownLengthAsyncResponseTransformer<R> inner = currentInner.get();
         return inner != null ? inner.response() : null;
+    }
+
+    long bytesReceived() {
+        KnownLengthAsyncResponseTransformer<R> inner = currentInner.get();
+        return priorBytesReceived.get() + (inner != null ? inner.bytesReceived() : 0L);
     }
 
     /**
@@ -137,6 +144,7 @@ final class CrossRegionAwareResponseTransformer<R extends SdkResponse> implement
         CompletableFuture<DirectReadBuffer> future = newInner.prepare();
         KnownLengthAsyncResponseTransformer<R> old = currentInner.getAndSet(newInner);
         if (old != null) {
+            priorBytesReceived.addAndGet(old.bytesReceived());
             // Cross-region redirect: abandon the previous inner transformer. If it still holds
             // resources (buffer allocated but redirect arrived before streaming started), release
             // them. The typical case — redirect exception already completed old's future — is a

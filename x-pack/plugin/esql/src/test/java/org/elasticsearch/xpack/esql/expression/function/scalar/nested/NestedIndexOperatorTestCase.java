@@ -217,6 +217,16 @@ public abstract class NestedIndexOperatorTestCase extends OperatorTestCase {
         }
     }
 
+    /** The shard, segment and doc id of child {@code child} of {@code parent}, which precede the parent in its segment. */
+    protected final int[] childDoc(int parent, int child) {
+        return new int[] { parent % shardCount(), parentSegments[parent], parentDocs[parent] - parent % 4 + child };
+    }
+
+    /** The shard, segment and doc id of {@code parent}. */
+    protected final int[] parentDoc(int parent) {
+        return new int[] { parent % shardCount(), parentSegments[parent], parentDocs[parent] };
+    }
+
     private void appendParent(DocBlock.Builder builder, int parent) {
         builder.appendShard(parent % shardCount()).appendSegment(parentSegments[parent]).appendDoc(parentDocs[parent]);
     }

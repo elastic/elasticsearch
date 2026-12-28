@@ -174,6 +174,23 @@ public final class DataSourceCounters {
         for (int b = 0; b < DataSourceUsageAccumulator.BUCKET_COUNT; b++) {
             counters.inc("datasources.discovery.bytes_listed." + cs.get(b), acc.discoveryBytesListed(b));
         }
+
+        // ---- background cache warming counters ----
+        for (int i = 0; i < DataSourceUsageAccumulator.WARMING_ENTRY_COUNT; i++) {
+            counters.inc(
+                "datasources.warming.entries.total." + DataSourceUsageAccumulator.WARMING_ENTRY_NAMES.get(i),
+                acc.warmingEntries(i)
+            );
+        }
+        counters.inc("datasources.warming.bytes_read.total", acc.warmingBytesRead());
+        counters.inc("datasources.warming.requests.total", acc.warmingRequests());
+        counters.inc("datasources.warming.duration_ms.total", acc.warmingDurationMs());
+        for (int i = 0; i < DataSourceUsageAccumulator.WARMING_ABORT_COUNT; i++) {
+            counters.inc(
+                "datasources.warming.aborted.total." + DataSourceUsageAccumulator.WARMING_ABORT_NAMES.get(i),
+                acc.warmingAborted(i)
+            );
+        }
     }
 
     /**

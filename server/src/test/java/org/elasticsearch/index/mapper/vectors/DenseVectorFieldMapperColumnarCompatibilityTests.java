@@ -257,7 +257,8 @@ public class DenseVectorFieldMapperColumnarCompatibilityTests extends AbstractCo
     }
 
     /**
-     * Whole-number elements reach the batch path as longs, and elements mixing whole and fractional numbers as a union, when the
+     * Whole-number elements reach the batch path as longs, elements mixing whole and fractional numbers as a union, and
+     * elements that are not spelled as {@code Double.toString} spells them as doubles stored with their spelling, when the
      * coordinating node does not know the vector; when it does, they reach it as floats.
      */
     public void testIntegerAndMixedElements() throws IOException {
@@ -265,8 +266,31 @@ public class DenseVectorFieldMapperColumnarCompatibilityTests extends AbstractCo
             vectorMapping("float", "l2_norm"),
             vectordbColumnarSettings(),
             batch("integer elements", 1L, doc("d1", 1L, vectorDoc("[1,2,3,4,5,6,7,8]")), doc("d2", 2L, vectorDoc("[0,0,0,0,0,0,0,1]"))),
-            batch("mixed elements", 1L, doc("d1", 1L, vectorDoc("[1,0.5,3,-0.25,5,6.75,7,8]")))
+            batch("mixed elements", 1L, doc("d1", 1L, vectorDoc("[1,0.5,3,-0.25,5,6.75,7,8]"))),
+            batch("spelled elements", 1L, doc("d1", 1L, vectorDoc("[1.50,0.5,3e0,-0.25,5.0,6.750,7.0,8.0]")))
         );
+    }
+
+    /**
+     * A vector that the coordinating node does not know as one, with whole numbers next to an element spelled a hair below or above
+     * the midpoint between two floats. Its array mixes types, so the element is stored with its spelling, and the float is rounded
+     * from that text, as the row path rounds it.
+     */
+    public void testSpelledElementsNearFloatMidpointsOfAnUnknownVector() throws IOException {
+        for (SourceEncoder encoder : SourceEncoder.available()) {
+            assertColumnarMatchesXContent(
+                vectorMapping("float", "l2_norm"),
+                vectordbColumnarSettings(),
+                encoder,
+                false,
+                batch(
+                    "spelled float midpoints, " + encoder,
+                    1L,
+                    doc("d1", 1L, vectorDoc("[1,1.0000001788139343261718749,3,4,5,6,7,8]")),
+                    doc("d2", 2L, vectorDoc("[1,1.0000001788139343261718751,3,4,5,6,7,8]"))
+                )
+            );
+        }
     }
 
     /** The paths the coordinating node parses as float elements: float and bfloat16 vectors, also under objects and nested. */
@@ -616,7 +640,7 @@ public class DenseVectorFieldMapperColumnarCompatibilityTests extends AbstractCo
                 // as TransportShardBulkAction#sourceToParse does for the row path: the row is parsed in place, while the batch is open
                 final RowSource row = new RowSource(
                     SourceRowXContentParser.buildSchemaTree(batch.schema()),
-                    batch.row(0),
+                    batch.rowCursor().advanceTo(0),
                     XContentType.JSON
                 );
                 final ParsedDocument doc = mapper.parse(

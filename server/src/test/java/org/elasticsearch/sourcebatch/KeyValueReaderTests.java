@@ -49,6 +49,18 @@ public class KeyValueReaderTests extends ESTestCase {
         assertFalse(kv.next());
     }
 
+    public void testJsonFloatingPointLiteralKeepsANonCanonicalSpelling() throws IOException {
+        // "3.140" is not Double.toString(3.14), so the value carries its spelling.
+        KeyValueReader kv = new KeyValueReader(kvPayload("{\"pi\": 3.140}"));
+        assertTrue(kv.next());
+        assertEquals("pi", kv.key());
+        assertEquals(SourceValueType.DOUBLE_TEXT, kv.type());
+        assertEquals(3.14, kv.doubleValue(), 0.0);
+        assertEquals("3.140", kv.stringValue());
+        assertEquals("3.140", utf8(kv.utf8Value()));
+        assertFalse(kv.next());
+    }
+
     public void testJsonFloatingPointLiteralEncodesAsDouble() throws IOException {
         // JSON floating-point literals are parsed as DOUBLE; width is preserved from the parser.
         KeyValueReader kv = new KeyValueReader(kvPayload("{\"pi\": 1.5}"));

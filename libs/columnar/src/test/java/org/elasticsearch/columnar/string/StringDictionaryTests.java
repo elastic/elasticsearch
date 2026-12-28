@@ -909,7 +909,8 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
                     dir,
                     IOContext.DEFAULT,
                     out.outputs(),
-                    out.skipIndex()
+                    out.skipIndex(),
+                    ColumNARDocValuesFormat.DEFAULT_BLOCK_WINDOW_SIZE
                 );
             }
             assertEquals("a vocabulary in hand does not make a dictionary", StringColumnLayout.PLAIN, metadata.layout());

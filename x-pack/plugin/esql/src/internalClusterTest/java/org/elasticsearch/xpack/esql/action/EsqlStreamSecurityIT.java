@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.apache.http.util.EntityUtils;
 import org.elasticsearch.Build;
+import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.EscfBulkService;
@@ -40,6 +41,8 @@ import org.elasticsearch.test.rest.ObjectPath;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.core.XPackSettings;
 import org.elasticsearch.xpack.core.async.AsyncSearchSecurity;
+import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.ExecutionMetadata;
+import org.elasticsearch.xpack.core.esql.action.EsqlStreamInternalQueryAction;
 import org.elasticsearch.xpack.core.security.SecurityContext;
 import org.elasticsearch.xpack.core.security.action.apikey.CreateApiKeyAction;
 import org.elasticsearch.xpack.core.security.action.apikey.CreateApiKeyRequest;
@@ -79,13 +82,19 @@ import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
 import static org.elasticsearch.xpack.core.security.authc.support.UsernamePasswordToken.basicAuthHeaderValue;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_EXPIRATION_TIME_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_HEADERS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_ID_FIELD;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasKey;
+import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.nullValue;
 
 /**
  * Stored streams on a cluster with security, with real users that the security plugin authenticates.
@@ -354,6 +363,66 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
         assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(404));
     }
 
+    public void testInternalQueryReadsAnIndexTheUserCanRead() {
+        int docCount = indexDocs();
+        Client asUser1 = client().filterWithHeader(Map.of("Authorization", basicAuthHeaderValue(USER_1, PASSWORD)));
+        var listener = new EsqlStreamInternalQueryActionIT.RecordingListener((header, stream) -> stream.request(Long.MAX_VALUE));
+
+        EsqlStreamInternalQueryActionIT.execute(asUser1, "FROM " + SOURCE_INDEX, ExecutionMetadata.NEVER, listener)
+            .actionGet(TEST_REQUEST_TIMEOUT);
+
+        safeAwait(listener.ended);
+        assertThat(listener.values, hasSize(docCount));
+    }
+
+    public void testInternalQueryIsUnauthorizedForAUserThatMayReadNoIndex() {
+        indexDocs();
+        Client asRunAsUser = client().filterWithHeader(Map.of("Authorization", basicAuthHeaderValue(RUN_AS_USER, PASSWORD)));
+        var listener = new EsqlStreamInternalQueryActionIT.RecordingListener((header, stream) -> stream.request(Long.MAX_VALUE));
+
+        expectThrows(
+            ElasticsearchSecurityException.class,
+            containsString("action [" + EsqlStreamInternalQueryAction.NAME + "] is unauthorized for user [" + RUN_AS_USER + "]"),
+            () -> EsqlStreamInternalQueryActionIT.execute(asRunAsUser, "FROM " + SOURCE_INDEX, ExecutionMetadata.NEVER, listener)
+                .actionGet(TEST_REQUEST_TIMEOUT)
+        );
+        assertThat(listener.values, empty());
+        assertThat(listener.completed, nullValue());
+        assertThat(listener.failure, nullValue());
+    }
+
+    public void testKeepAliveChangesTheStreamOfItsOwnerOnly() throws Exception {
+        int docCount = indexDocs();
+        String streamId = storeStream(Map.of("Authorization", basicAuthHeaderValue(USER_1, PASSWORD)));
+        storedHeaders(streamId);
+        long stored = storedExpiration(streamId);
+
+        // a user with the same role is not the owner: not found, and not changed
+        ResponseException notOwner = expectThrows(ResponseException.class, () -> getStream(USER_2, Map.of(), streamId, "2d"));
+        assertThat(notOwner.getResponse().getStatusLine().getStatusCode(), equalTo(404));
+        assertThat(storedExpiration(streamId), equalTo(stored));
+
+        // a user that is not authorized for the action
+        ResponseException unauthorized = expectThrows(ResponseException.class, () -> getStream(RUN_AS_USER, Map.of(), streamId, "2d"));
+        assertThat(unauthorized.getResponse().getStatusLine().getStatusCode(), equalTo(403));
+        assertThat(storedExpiration(streamId), equalTo(stored));
+
+        // the owner, who has no privilege on the stream index: the update is made by the node, after it has checked the owner
+        long start = System.currentTimeMillis();
+        assertBusy(() -> assertReadsEveryRow(getStream(USER_1, Map.of(), streamId, "2d"), streamId, docCount));
+        long extended = storedExpiration(streamId);
+        assertThat(extended, greaterThan(start + TimeValue.timeValueDays(1).millis()));
+        assertThat(extended, lessThanOrEqualTo(System.currentTimeMillis() + TimeValue.timeValueDays(2).millis()));
+
+        // run-as is the owner too
+        assertReadsEveryRow(
+            getStream(RUN_AS_USER, Map.of(AuthenticationServiceField.RUN_AS_USER_HEADER, USER_1), streamId, "4d"),
+            streamId,
+            docCount
+        );
+        assertThat(storedExpiration(streamId), greaterThan(start + TimeValue.timeValueDays(3).millis()));
+    }
+
     public void testGetOfAStreamStartedAsRunAs() throws Exception {
         int docCount = indexDocs();
         String streamId = storeStream(
@@ -536,12 +605,27 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
     }
 
     private static Response getStream(String user, Map<String, String> extraHeaders, String streamId) throws IOException {
+        return getStream(user, extraHeaders, streamId, null);
+    }
+
+    private static Response getStream(String user, Map<String, String> extraHeaders, String streamId, @Nullable String keepAlive)
+        throws IOException {
         Request request = new Request("GET", "/_query/stream/" + streamId);
+        if (keepAlive != null) {
+            request.addParameter("keep_alive", keepAlive);
+        }
         RequestOptions.Builder options = RequestOptions.DEFAULT.toBuilder()
             .addHeader("Authorization", basicAuthHeaderValue(user, PASSWORD));
         extraHeaders.forEach(options::addHeader);
         request.setOptions(options);
         return getRestClient().performRequest(request);
+    }
+
+    private static long storedExpiration(String streamId) {
+        Client storeClient = new OriginSettingClient(internalCluster().getInstance(Client.class), ESQL_ORIGIN);
+        var metadata = storeClient.prepareGet(INDEX, streamId).setRouting(streamId).get();
+        assertTrue("the metadata document of [" + streamId + "] must exist", metadata.isExists());
+        return ((Number) metadata.getSourceAsMap().get(STREAM_EXPIRATION_TIME_FIELD)).longValue();
     }
 
     /**
@@ -557,8 +641,7 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
     /**
      * @param onStreamStarted called with the stream when the query starts it, while the query still runs
      */
-    private String storeStream(Map<String, String> requestHeaders, Consumer<EsqlStreamQueryAction.ResultStream> onStreamStarted)
-        throws IOException {
+    private String storeStream(Map<String, String> requestHeaders, Consumer<StreamHeader> onStreamStarted) throws IOException {
         Client nodeClient = internalCluster().getInstance(Client.class);
         List<String> lines = StreamQueryTestUtils.executeStreamRequestOverRest(
             nodeClient.filterWithHeader(requestHeaders),

@@ -32,7 +32,6 @@ import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.esql.fetch.FetchRequest;
 import org.elasticsearch.xpack.esql.fetch.FetchService;
 import org.elasticsearch.xpack.esql.plugin.ComputeService;
-import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.Before;
@@ -83,7 +82,6 @@ public class StatelessEsqlFetchPhaseIT extends AbstractStatelessPluginIntegTestC
 
     @Before
     public void checkTheFetchPhaseIsAvailable() {
-        assumeTrue("the fetch phase needs its feature flag", EsqlFlags.FETCH_PHASE_FEATURE_FLAG.isEnabled());
         assumeTrue("the fetch_phase pragma needs a snapshot build", Build.current().isSnapshot());
     }
 

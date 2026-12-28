@@ -1,0 +1,5 @@
+area: Security
+issues: []
+pr: 168535
+summary: Grant `kibana_system` remote `view_index_metadata` on `metrics-endpoint.metadata_current_*` so the Elastic Defend metadata transform can checkpoint its cross-cluster source
+type: bug

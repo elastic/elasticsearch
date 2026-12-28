@@ -82,7 +82,6 @@ public class CountDistinct extends UnaryAggregateFunction
         Map.entry(DataType.IP, CountDistinctBytesRefAggregatorFunctionSupplier::new),
         Map.entry(DataType.VERSION, CountDistinctBytesRefAggregatorFunctionSupplier::new),
         Map.entry(DataType.TEXT, CountDistinctBytesRefAggregatorFunctionSupplier::new),
-        Map.entry(DataType.TSID_DATA_TYPE, CountDistinctBytesRefAggregatorFunctionSupplier::new),
         Map.entry(DataType.FLATTENED, CountDistinctBytesRefAggregatorFunctionSupplier::new),
         // Geo-grid types are encoded as long values
         Map.entry(DataType.GEOHASH, CountDistinctLongAggregatorFunctionSupplier::new),
@@ -156,8 +155,7 @@ public class CountDistinct extends UnaryAggregateFunction
                 "keyword",
                 "long",
                 "text",
-                "version",
-                "_tsid" },
+                "version" },
             description = "Column or literal for which to count the number of distinct values."
         ) Expression field,
         @Param(

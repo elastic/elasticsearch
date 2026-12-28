@@ -54,43 +54,9 @@ import java.util.UUID;
  * A seeded matrix is a random orthonormal projection generated from a seed rather than learned from data, see
  * {@link SeededProjections}. Only its seed is stored, its id is derived from its shape and seed, and its W^T is shared by
  * every segment that uses it. Nothing is learned into it, so it is never inherited at merge.
- *
- * <h2>Reuse at merge</h2>
- * With dimensionality reduction, a merge keeps the W of one of its inputs as-is, with its id, if W was learned from a full
- * sample ({@code trainingFactor x dims} vectors) and fits the merged vectors: the subspace it spans must retain at least
- * {@code 1 - tolerance} of the energy of the merged training sample, centered by cluster, that a short refinement of it
- * retains (the two multiplications a warm start runs). A rotation within the subspace doesn't change the energy, and the
- * comparison is relative to the merged vectors, so it doesn't depend on their scale or spectrum. Of several such inputs, the
- * W used by the most live vectors is checked. A W that doesn't fit, as after the distribution of the indexed data shifts,
- * is not refined, since a short refinement stays anchored to it: the merge learns a new W from its sample, as training from
- * scratch does (#160522). The subspace refined from W can stay where W is, though, when the new data's directions are
- * orthogonal to W's subspace, as W's subspace is then nearly invariant under the merged second-moment matrix. So W must also
- * retain at least {@code 1 - retainedEnergyTolerance} of its recorded retained energy (see {@link #retainedEnergy}) on the
- * merged sample, which such a shift brings down.
  * <p>
- * Otherwise a merge warm-starts from the learned input W with the most live vectors, or trains. Without dimensionality
- * reduction it always does: every rotation of the whole space retains all the energy, so the check cannot judge it.
- * <p>
- * The tolerance, 2%, is experimental: on Cohere, GIST and dbpedia, merges of vectors from one distribution retained
- * 0.989-0.997 of the refined energy, and merges across a shift between embedding models 0.867-0.930. As the comparison is
- * with a short refinement rather than the best subspace, a strong shift is caught and a mild one may not be.
- *
- * <h2>Sharing across a shard's segments</h2>
- * The segments of a shard share one W per field, so that a search projects its query once (see
- * {@code QueryTransformCache}) and flushes skip learning W. The shard's shared W is per-shard state that writers keep in
- * {@code AshProjectionRegistry}; only a W learned from a full sample, with dimensionality reduction, is shared.
- * <ul>
- *     <li>A flush uses the shared W if, on a sample of its vectors, W retains at least {@code 1 - retainedEnergyTolerance}
- *     (5%, experimental) of its recorded retained energy: 0.986-0.996 on Cohere, GIST and dbpedia, 0.51 after a shift between
- *     embedding models. This costs well under 1% of learning W, as no second-moment matrix is built. A flush too small to
- *     learn W from uses the seeded projection, to store only the seed.</li>
- *     <li>A merge tries the shared W first, with the checks above.</li>
- *     <li>A flush or merge that rejects the shared W learns its own, which replaces it if learned from a full sample. A
- *     partial-sample W leaves it, as the segments it still fits keep using it and those it doesn't reject it too.</li>
- *     <li>The registry starts empty with every {@code Store}, as after a restart or relocation. The first full-sample W a
- *     flush or merge writes becomes shared: a merge reuses the W most of its inputs' vectors use, if it fits, and a flush
- *     learns one, onto which later merges move the older segments.</li>
- * </ul>
+ * A merge may keep an input's W as-is, see {@link AsymmetricHashingQuantizer#reuseIfFits}, and a shard's segments share
+ * one W per field, see {@code AshProjectionRegistry}.
  */
 public final class AshProjectionMatrix implements Accountable {
 

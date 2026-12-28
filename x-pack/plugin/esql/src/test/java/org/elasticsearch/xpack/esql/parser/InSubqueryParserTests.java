@@ -16,7 +16,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Lambda;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
-import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
@@ -532,7 +532,7 @@ public class InSubqueryParserTests extends AbstractStatementParserTests {
 
         Keep keep = as(inSubquery.subquery(), Keep.class);
         UnresolvedMetadata subMetadata = as(keep.child(), UnresolvedMetadata.class);
-        List<String> metadataFieldNames = subMetadata.metadataFields().stream().map(NamedExpression::name).toList();
+        List<String> metadataFieldNames = subMetadata.metadataFields().stream().map(MetadataAttribute::metadataName).toList();
         assertEquals(List.of("_id", "_index"), metadataFieldNames);
         UnresolvedRelation subRelation = as(subMetadata.child(), UnresolvedRelation.class);
         assertEquals("sub_index", subRelation.indexPattern().indexPattern());

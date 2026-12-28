@@ -231,12 +231,13 @@ public class EscfBulkWriterTests extends ESTestCase {
             }
 
             @Override
-            public void append(EscfBatchBuilder batch) {
+            public void append(EscfBulkWriter.Batch batch) {
+                EscfBatchBuilder builder = batch.byRow();
                 for (int i = 0; i < count; i++) {
-                    EscfRowBuffer row = batch.beginRow();
+                    EscfRowBuffer row = builder.beginRow();
                     row.longField("value", first + i);
                     row.finishRow();
-                    batch.commit(0);
+                    builder.commit(0);
                 }
             }
 
@@ -256,13 +257,14 @@ public class EscfBulkWriterTests extends ESTestCase {
             }
 
             @Override
-            public void append(EscfBatchBuilder batch) {
+            public void append(EscfBulkWriter.Batch batch) {
+                EscfBatchBuilder builder = batch.byRow();
                 long[] values = new long[] { id, id + 1 };
                 byte[] packed = SourceBatchEncodeHelper.packFixedArray(SourceValueType.LONG, values, new Object[2], 2);
-                EscfRowBuffer row = batch.beginRow();
+                EscfRowBuffer row = builder.beginRow();
                 row.arrayField("value", SourceValueType.FIXED_ARRAY, packed);
                 row.finishRow();
-                batch.commit(0);
+                builder.commit(0);
             }
 
             @Override
@@ -280,6 +282,23 @@ public class EscfBulkWriterTests extends ESTestCase {
         expectThrows(IllegalArgumentException.class, () -> new EscfBulkWriter.Policy(0, ONE_MB));
         expectThrows(IllegalArgumentException.class, () -> new EscfBulkWriter.Policy(1, 0));
         expectThrows(IllegalArgumentException.class, () -> new EscfBulkWriter.Policy(1, MAX_TARGET + 1));
+    }
+
+    public void testBatchIsWrittenByRowOrByColumn() {
+        try (EscfBulkWriter.Batch batch = new EscfBulkWriter.Batch(recycler)) {
+            batch.byColumn().column("value").addLong(1L);
+            batch.byColumn().commitRows(1);
+            IllegalStateException e = expectThrows(IllegalStateException.class, batch::byRow);
+            assertThat(e.getMessage(), equalTo("rows written by row to a batch written by column"));
+            try (EscfBatch built = batch.build()) {
+                assertThat(built.docCount(), equalTo(1));
+            }
+        }
+        try (EscfBulkWriter.Batch batch = new EscfBulkWriter.Batch(recycler)) {
+            batch.byRow();
+            IllegalStateException e = expectThrows(IllegalStateException.class, batch::byColumn);
+            assertThat(e.getMessage(), equalTo("rows written by column to a batch written by row"));
+        }
     }
 
     public void testDefaultPolicyFollowsIndexingPressure() {
@@ -419,7 +438,7 @@ public class EscfBulkWriterTests extends ESTestCase {
         assertThat(contextBytes, greaterThan(0L));
         EscfBulkWriter.Rows rows = page(0, between(1, 100));
         long expected;
-        try (EscfBatchBuilder reference = new EscfBatchBuilder(recycler)) {
+        try (EscfBulkWriter.Batch reference = new EscfBulkWriter.Batch(recycler)) {
             rows.append(reference);
             expected = reference.ramBytesUsed();
         }
@@ -898,6 +917,37 @@ public class EscfBulkWriterTests extends ESTestCase {
         expectThrows(IllegalStateException.class, () -> completed(done));
     }
 
+    public void testStopDropsTheRowsNotSentAndFinishesWithoutAFailure() {
+        EscfBulkService service = service(UNBOUNDED);
+        EscfBulkWriter writer = writer(service, new EscfBulkWriter.Policy(1, MAX_TARGET));
+        EscfBulkWriter.Producer producer = writer.newProducer();
+        producer.add(page(0, 1), false);
+        long inFlight = coordinatingBytes(service);
+        producer.add(page(1, 1), false);
+        PlainActionFuture<Void> done = new PlainActionFuture<>();
+        writer.finish(done);
+
+        // drops the producer's batch and calls the producers back
+        writer.stop();
+        taskQueue.runAllRunnableTasks();
+        assertThat(coordinatingBytes(service), equalTo(inFlight));
+        assertThat(capacitySignals.get(), greaterThan(0));
+        assertTrue(producer.hasCapacity());
+        assertNull(writer.failure());
+
+        // rows added after the stop are dropped as well
+        producer.add(page(2, 1), false);
+        assertThat(coordinatingBytes(service), equalTo(inFlight));
+
+        answer();
+        assertThat("only the bulk that was in flight is sent", client.bulks, empty());
+        assertFalse(done.isDone());
+        producer.close();
+        completed(done);
+        assertNull(writer.failure());
+        assertThat(coordinatingBytes(service), equalTo(0L));
+    }
+
     public void testCloseOnceDoneDoesNothing() {
         EscfBulkWriter writer = writer(new EscfBulkWriter.Policy(1, MAX_TARGET));
         try (EscfBulkWriter.Producer producer = writer.newProducer()) {
@@ -1238,7 +1288,7 @@ public class EscfBulkWriterTests extends ESTestCase {
                 }
 
                 @Override
-                public void append(EscfBatchBuilder batch) throws IOException {
+                public void append(EscfBulkWriter.Batch batch) throws IOException {
                     throw new IOException("unwritable");
                 }
 
@@ -1265,7 +1315,7 @@ public class EscfBulkWriterTests extends ESTestCase {
                 }
 
                 @Override
-                public void append(EscfBatchBuilder batch) throws IOException {
+                public void append(EscfBulkWriter.Batch batch) throws IOException {
                     rows.append(batch);
                 }
 

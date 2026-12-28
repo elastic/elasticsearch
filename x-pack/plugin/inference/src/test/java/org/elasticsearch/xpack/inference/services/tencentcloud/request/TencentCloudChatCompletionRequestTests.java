@@ -82,10 +82,9 @@ public class TencentCloudChatCompletionRequestTests extends ESTestCase {
         var requestMap = entityAsMap(httpPost.getBodyText());
         assertThat(requestMap.get("stream"), is(true));
         assertThat(requestMap.get("model"), is(MODEL_ID));
-        assertThat(requestMap.get("n"), is(1));
         assertThat(requestMap.get("messages"), is(List.of(Map.of("role", ROLE, "content", input))));
         assertThat(requestMap.get("stream_options"), is(Map.of("include_usage", true)));
-        assertThat(requestMap, aMapWithSize(5));
+        assertThat(requestMap, aMapWithSize(4));
     }
 
     public void testCreateRequest_NonStreaming_SetsStreamFalse() throws IOException {

@@ -384,11 +384,14 @@ public class ExternalSourceSettingsTests extends ESTestCase {
 
     public void testSettingsListNotEmpty() {
         assertFalse(ExternalSourceSettings.settings().isEmpty());
-        assertEquals(22, ExternalSourceSettings.settings().size());
+        assertEquals(27, ExternalSourceSettings.settings().size());
         assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.MAX_CONCURRENT_REQUESTS));
         assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.WORKER_READY_TIMEOUT));
         assertEquals(TimeValue.timeValueSeconds(10), ExternalSourceSettings.WORKER_READY_TIMEOUT.get(Settings.EMPTY));
         assertTrue(ExternalSourceSettings.WORKER_READY_TIMEOUT.isDynamic());
+        assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.MAX_QUERY_CPU_TIME));
+        assertTrue(ExternalSourceSettings.MAX_QUERY_CPU_TIME.isDynamic());
+        assertEquals(TimeValue.MINUS_ONE, ExternalSourceSettings.MAX_QUERY_CPU_TIME.get(Settings.EMPTY));
         assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.FIRST_ATTEMPT_LISTING_FILES));
         assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.MAX_LISTED_OBJECTS));
         assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.MAX_DIRECTORY_LISTINGS));
@@ -399,6 +402,20 @@ public class ExternalSourceSettingsTests extends ESTestCase {
         assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.ADMISSION_RESCUE_ENABLED));
         assertTrue(ExternalSourceSettings.ADMISSION_RESCUE_ENABLED.get(Settings.EMPTY));
         assertTrue(ExternalSourceSettings.ADMISSION_RESCUE_ENABLED.isDynamic());
+        assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.ADMISSION_DATA_NODE_ENABLED));
+        assertFalse(ExternalSourceSettings.ADMISSION_DATA_NODE_ENABLED.get(Settings.EMPTY));
+        assertTrue(ExternalSourceSettings.ADMISSION_DATA_NODE_ENABLED.isDynamic());
+        assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.ADMISSION_DATA_NODE_TIMEOUT));
+        assertEquals(TimeValue.timeValueSeconds(60), ExternalSourceSettings.ADMISSION_DATA_NODE_TIMEOUT.get(Settings.EMPTY));
+        assertTrue(ExternalSourceSettings.ADMISSION_DATA_NODE_TIMEOUT.isDynamic());
+        assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED));
+        assertFalse(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(Settings.EMPTY));
+        assertTrue(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.isDynamic());
+        assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.KEY_RANGE_SPLIT_ENABLED));
+        assertEquals("esql.external.listing.key_range_split.enabled", ExternalSourceSettings.KEY_RANGE_SPLIT_ENABLED.getKey());
+        assertFalse(ExternalSourceSettings.KEY_RANGE_SPLIT_ENABLED.get(Settings.EMPTY));
+        assertTrue(ExternalSourceSettings.KEY_RANGE_SPLIT_ENABLED.isDynamic());
+        assertTrue(ExternalSourceSettings.KEY_RANGE_SPLIT_ENABLED.getProperties().contains(Setting.Property.NodeScope));
         // Registered rather than merely declared: an unregistered key fails a node that carries it in its config.
         assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.ALLOWED_ENDPOINT_HOSTS));
     }

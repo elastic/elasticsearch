@@ -1,5 +1,5 @@
 #!/bin/bash
-# Checks that the default and Docker Hub build contexts in an artifacts directory verify the Elasticsearch download
+# Checks that the default build contexts in an artifacts directory verify the Elasticsearch download
 # against the checksums of the Linux tarballs in the same directory. Their Dockerfiles download the published tarballs,
 # which are not reproducible between builds, so the contexts and tarballs must be published by the same build.
 #
@@ -10,7 +10,7 @@ set -euo pipefail
 ARTIFACTS="$1"
 VERSION="$2"
 
-contexts=("$ARTIFACTS/elasticsearch-$VERSION-docker-build-context"*.tar.gz "$ARTIFACTS/elasticsearch-$VERSION-docker-hub-build-context"*.tar.gz)
+contexts=("$ARTIFACTS/elasticsearch-$VERSION-docker-build-context"*.tar.gz)
 for context in "${contexts[@]}"; do
   dockerfile="$(tar -xzOf "$context" Dockerfile)"
   for arch in x86_64 aarch64; do

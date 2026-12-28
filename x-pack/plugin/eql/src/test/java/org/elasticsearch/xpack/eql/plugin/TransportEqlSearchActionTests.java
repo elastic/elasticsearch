@@ -7,20 +7,34 @@
 
 package org.elasticsearch.xpack.eql.plugin;
 
+import org.apache.lucene.search.TotalHits;
 import org.elasticsearch.action.search.SearchContextId;
+import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.cluster.metadata.AliasMetadata;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.TestIndexNameExpressionResolver;
+import org.elasticsearch.search.SearchHit;
+import org.elasticsearch.search.SearchHits;
 import org.elasticsearch.search.SearchModule;
+import org.elasticsearch.search.SearchResponseUtils;
+import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.internal.AliasFilter;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.core.async.AsyncExecutionId;
+import org.elasticsearch.xpack.eql.action.EqlSearchResponse;
+import org.elasticsearch.xpack.eql.execution.payload.EventPayload;
+import org.elasticsearch.xpack.eql.session.Results;
 
 import java.util.List;
 import java.util.Map;
@@ -29,6 +43,7 @@ import java.util.Set;
 import static org.elasticsearch.index.query.QueryBuilders.termQuery;
 import static org.elasticsearch.xpack.eql.EqlTestUtils.pitId;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 
 public class TransportEqlSearchActionTests extends ESTestCase {
 
@@ -76,6 +91,38 @@ public class TransportEqlSearchActionTests extends ESTestCase {
     public void testOnlyTheIndicesThePatternSearchesAreChecked() {
         SearchContextId pit = pointInTime(Map.of(filtered.getUUID(), AliasFilter.of(termQuery("key", "k0"), "filtered_k0")));
         TransportEqlSearchAction.checkAliasFilters(pit, Set.of("plain"), new String[] { "plain" }, project, resolver);
+    }
+
+    public void testTheResponseHoldsTheChargeOfItsEventsUntilItIsReleased() {
+        CircuitBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(100));
+        SearchHit hit = new SearchHit(1, "1");
+        hit.shard(new SearchShardTarget("n1", new ShardId("test", "_na_", 0), null));
+        SearchHits searchHits = new SearchHits(new SearchHit[] { hit }, new TotalHits(1, TotalHits.Relation.EQUAL_TO), 1.0f);
+        SearchResponse search;
+        try {
+            search = SearchResponseUtils.successfulResponse(searchHits);
+        } finally {
+            searchHits.decRef();
+        }
+        search.chargeReadResponse(breaker, 0, "fetch");
+        long charged = breaker.getUsed();
+        assertThat(charged, greaterThan(0L));
+        EventPayload payload;
+        try {
+            payload = new EventPayload(search, List.of());
+            payload.adoptFetchCharge(search.transferCoordinatorFetchCharge());
+        } finally {
+            search.decRef();
+        }
+        assertThat(breaker.getUsed(), equalTo(charged));
+
+        AsyncExecutionId id = randomBoolean() ? null : new AsyncExecutionId(randomAlphaOfLength(8), new TaskId("node", 1));
+        EqlSearchResponse response = TransportEqlSearchAction.createResponse(Results.fromPayload(payload), id);
+        response.incRef();
+        response.decRef();
+        assertThat(breaker.getUsed(), equalTo(charged));
+        response.decRef();
+        assertThat(breaker.getUsed(), equalTo(0L));
     }
 
     public void testAPatternThatRoutesItsSearchIsRejected() {

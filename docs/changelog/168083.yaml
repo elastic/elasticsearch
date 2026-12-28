@@ -1,0 +1,5 @@
+area: Infra/Scripting
+issues: []
+pr: 168083
+summary: Charge `WriteField.doc` in Painless allocation tracking
+type: enhancement

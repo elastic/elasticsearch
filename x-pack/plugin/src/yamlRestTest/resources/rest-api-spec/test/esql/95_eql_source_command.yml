@@ -115,7 +115,7 @@ setup:
                 properties:
                   category: { type: keyword }
               pid: { type: long }
-              join_keys: { type: keyword }
+              _join_keys: { type: keyword }
 
   - do:
       bulk:
@@ -123,9 +123,9 @@ setup:
         refresh: true
         body:
           - { "index": { "_id": "p1" } }
-          - { "@timestamp": "2024-01-01T00:00:01Z", "event": { "category": "process" }, "pid": 1, "join_keys": "mapped-p1" }
+          - { "@timestamp": "2024-01-01T00:00:01Z", "event": { "category": "process" }, "pid": 1, "_join_keys": "mapped-p1" }
           - { "index": { "_id": "n1" } }
-          - { "@timestamp": "2024-01-01T00:00:02Z", "event": { "category": "network" }, "pid": 1, "join_keys": "mapped-n1" }
+          - { "@timestamp": "2024-01-01T00:00:02Z", "event": { "category": "network" }, "pid": 1, "_join_keys": "mapped-n1" }
 
 ---
 "Event query renders METADATA _source through the REST layer":
@@ -153,6 +153,13 @@ setup:
 
 ---
 "Sequence query prepends the synthetic columns":
+  - requires:
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [method, path, parameters, capabilities]
+          capabilities: [eql_command_underscore_join_keys]
+      reason: "the sequence join-keys column is named _join_keys"
   - do:
       allowed_warnings:
         - "No limit defined, adding default limit of [1000]"
@@ -160,12 +167,12 @@ setup:
         - '.*EQL query used the default size of \[10\] matches.*'
       esql.query:
         body:
-          query: 'EQL eql_events "sequence [process where message == \"start\"] [process where message == \"run\"]" | KEEP _sequence, _sequence_stage, join_keys'
+          query: 'EQL eql_events "sequence [process where message == \"start\"] [process where message == \"run\"]" | KEEP _sequence, _sequence_stage, _join_keys'
   - match: { columns.0.name: _sequence }
   - match: { columns.0.type: long }
   - match: { columns.1.name: _sequence_stage }
   - match: { columns.1.type: integer }
-  - match: { columns.2.name: join_keys }
+  - match: { columns.2.name: _join_keys }
   - match: { columns.2.type: keyword }
   - length: { values: 2 }
   - match: { values.0.0: 0 }
@@ -207,14 +214,14 @@ setup:
         - method: POST
           path: /_query
           parameters: [method, path, parameters, capabilities]
-          capabilities: [eql_command_size_independent_of_limit]
+          capabilities: [eql_command_size_independent_of_limit, eql_command_underscore_join_keys]
       reason: "LIMIT only trims rows, so it keeps the first rows of the last 10 sequences"
   - do:
       warnings_regex:
         - '.*EQL query used the default size of \[10\] matches.*'
       esql.query:
         body:
-          query: 'EQL eql_pairs "sequence by pid [process where true] [network where true]" | LIMIT 3 | KEEP _sequence, _sequence_stage, join_keys'
+          query: 'EQL eql_pairs "sequence by pid [process where true] [network where true]" | LIMIT 3 | KEEP _sequence, _sequence_stage, _join_keys'
   - match: { values: [[0, 0, "3"], [0, 1, "3"], [1, 0, "4"]] }
 
   - do:
@@ -222,7 +229,7 @@ setup:
         - '.*EQL query used the default size of \[10\] matches.*'
       esql.query:
         body:
-          query: 'EQL eql_pairs "sequence by pid [process where true] [network where true]" WITH {"result_position": "head"} | LIMIT 3 | KEEP _sequence, _sequence_stage, join_keys'
+          query: 'EQL eql_pairs "sequence by pid [process where true] [network where true]" WITH {"result_position": "head"} | LIMIT 3 | KEEP _sequence, _sequence_stage, _join_keys'
   - match: { values: [[0, 0, "1"], [0, 1, "1"], [1, 0, "2"]] }
 
 ---
@@ -264,17 +271,17 @@ setup:
         - method: POST
           path: /_query
           parameters: [method, path, parameters, capabilities]
-          capabilities: [eql_command_errors_and_shadowed_fields, fn_json_extract]
+          capabilities: [eql_command_errors_and_shadowed_fields, eql_command_underscore_join_keys, fn_json_extract]
       reason: "the EQL command's column wins over a mapped field of the same name, with a warning"
   - do:
       allowed_warnings:
         - "No limit defined, adding default limit of [1000]"
       warnings:
-        - "Line 1:1: Mapped field [join_keys] is shadowed by the EQL command's column of the same name; read it with FROM, or with JSON_EXTRACT on METADATA _source if the document stores it"
+        - "Line 1:1: Mapped field [_join_keys] is shadowed by the EQL command's column of the same name; read it with FROM, or with JSON_EXTRACT on METADATA _source if the document stores it"
       esql.query:
         body:
-          query: 'EQL eql_join_keys "sequence by pid [process where true] [network where true]" METADATA _source WITH {"size": 1} | EVAL mapped = JSON_EXTRACT(_source, "join_keys") | KEEP _sequence_stage, join_keys, mapped | SORT _sequence_stage'
-  - match: { columns.1.name: join_keys }
+          query: 'EQL eql_join_keys "sequence by pid [process where true] [network where true]" METADATA _source WITH {"size": 1} | EVAL mapped = JSON_EXTRACT(_source, "_join_keys") | KEEP _sequence_stage, _join_keys, mapped | SORT _sequence_stage'
+  - match: { columns.1.name: _join_keys }
   - match: { columns.1.type: keyword }
   - match: { values: [[0, "1", "mapped-p1"], [1, "1", "mapped-n1"]] }
 
@@ -283,7 +290,7 @@ setup:
         - "No limit defined, adding default limit of [1000]"
       esql.query:
         body:
-          query: 'EQL eql_join_keys "process where true" WITH {"size": 1} | KEEP join_keys'
+          query: 'EQL eql_join_keys "process where true" WITH {"size": 1} | KEEP _join_keys'
   - match: { columns.0.type: keyword }
   - match: { values: [["mapped-p1"]] }
 
@@ -297,7 +304,7 @@ setup:
         - method: POST
           path: /_query
           parameters: [method, path, parameters, capabilities]
-          capabilities: [eql_command_errors_and_shadowed_fields]
+          capabilities: [eql_command_errors_and_shadowed_fields, eql_command_underscore_join_keys]
       reason: "the warning of an EQL source inside a view names the view, not the view definition"
   - do:
       esql.put_view:
@@ -309,10 +316,10 @@ setup:
       allowed_warnings:
         - "No limit defined, adding default limit of [1000]"
       warnings:
-        - "Line 1:1 (in view [eql_join_keys_view]): Mapped field [join_keys] is shadowed by the EQL command's column of the same name; read it with FROM, or with JSON_EXTRACT on METADATA _source if the document stores it"
+        - "Line 1:1 (in view [eql_join_keys_view]): Mapped field [_join_keys] is shadowed by the EQL command's column of the same name; read it with FROM, or with JSON_EXTRACT on METADATA _source if the document stores it"
       esql.query:
         body:
-          query: 'FROM eql_join_keys_view | KEEP _sequence_stage, join_keys | SORT _sequence_stage'
+          query: 'FROM eql_join_keys_view | KEEP _sequence_stage, _join_keys | SORT _sequence_stage'
   - match: { values: [[0, "1"], [1, "1"]] }
 
   - do:

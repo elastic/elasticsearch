@@ -81,13 +81,14 @@ processingCommand
     | mmrCommand
     | highlightCommand
     | denseVectorCommand
+    | decisionCommand
     | describeCommand
     | fillNullCommand
     // in development
     | {this.isDevVersion()}? lookupCommand
     | dedupCommand
     | {this.isDevVersion()}? intoCommand
-    | {this.isDevVersion()}? nestedExpandCommand
+    | {EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled()}? nestedExpandCommand
     ;
 
 whereCommand
@@ -367,6 +368,10 @@ forkSubQueryProcessingCommand
 
 rerankCommand
     : RERANK (targetField=qualifiedName ASSIGN)? queryText=constant ON rerankFields=fields commandNamedParameters
+    ;
+
+decisionCommand
+    : DECISION decisions=fields ON inputFields=fields commandNamedParameters
     ;
 
 completionCommand

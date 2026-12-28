@@ -1,7 +1,7 @@
 {
   "query_rules.get_ruleset": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-query-rules-get-ruleset",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-query-rules-get-ruleset",
       "description": "Get a query ruleset"
     },
     "stability": "stable",

@@ -49,12 +49,14 @@ import org.elasticsearch.xpack.esql.expression.function.grouping.TBucket;
 import org.elasticsearch.xpack.esql.expression.function.grouping.TStep;
 import org.elasticsearch.xpack.esql.expression.function.grouping.TimeSeriesWithout;
 import org.elasticsearch.xpack.esql.expression.function.scalar.date.TRange;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Neg;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.NotEquals;
 import org.elasticsearch.xpack.esql.into.IntoDestinationMapping;
 import org.elasticsearch.xpack.esql.into.IntoMappingCheck;
+import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
@@ -63,8 +65,10 @@ import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Dissect;
 import org.elasticsearch.xpack.esql.plan.logical.Drop;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
+import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.FillNull;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
@@ -96,6 +100,7 @@ import org.elasticsearch.xpack.esql.plan.logical.ViewSubquery;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.Fuse;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.FuseScoreEval;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Completion;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Decision;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
@@ -178,12 +183,6 @@ public class Verifier {
 
         Failures failures = new Failures();
 
-        // Checked first: in these modes, the join keys may resolve in ways the join does not support, and add errors of their own.
-        checkSubqueryJoinUnmappedFields(plan, unmappedResolution, context, failures);
-        if (failures.hasFailures()) {
-            return failures.failures();
-        }
-
         boolean unmappedTimestampHandled = unmappedResolution != UnmappedResolution.DEFAULT
             && isTimestampUnmappedInAllIndices(plan, failures);
 
@@ -210,7 +209,9 @@ public class Verifier {
         checkHighlightSupported(plan, failures, context.minimumVersion());
         checkHighlightAnalyzersAgree(plan, failures, context.minimumVersion());
         checkDenseVectorSupported(plan, failures, context.minimumVersion());
+        checkDecisionSupported(plan, failures, context.minimumVersion());
         checkFillNullFieldCount(plan, failures, context.flags().maxFillNullFields());
+        checkNestedAnyNotOverDataset(plan, failures);
 
         // collect plan checkers
         QueryPragmas pragmas = context.configuration() == null ? QueryPragmas.EMPTY : context.configuration().pragmas();
@@ -348,6 +349,25 @@ public class Verifier {
         }
     }
 
+    /**
+     * A dataset cannot run a bound {@code NESTED_ANY} yet. This is the only place that refuses it, so enabling it removes one
+     * check. A predicate over an index is not refused because a dataset sits elsewhere in the plan: only the rows the predicate
+     * reads count, not the right side of a subquery.
+     */
+    private static void checkNestedAnyNotOverDataset(LogicalPlan plan, Failures failures) {
+        plan.forEachDown(node -> {
+            if (AbstractNestedPredicate.usedBy(node)
+                && node.children()
+                    .stream()
+                    .anyMatch(child -> IndependentSubqueryJoin.anyMatchInMainScope(child, ExternalRelation.class::isInstance))) {
+                node.forEachExpression(
+                    AbstractNestedPredicate.class,
+                    predicate -> failures.add(fail(predicate, "NESTED_ANY is not supported over a dataset"))
+                );
+            }
+        });
+    }
+
     /** Fails fast with a 4xx so older recipients never see the node and 5xx on deserialization. */
     private static void checkTimeSeriesCollapseSupported(LogicalPlan plan, Failures failures, TransportVersion minimumVersion) {
         if (minimumVersion.supports(TimeSeriesCollapse.TS_COLLAPSE)) {
@@ -418,6 +438,23 @@ public class Verifier {
         );
     }
 
+    /** Fails fast with a 4xx so older recipients never see the node and 5xx on deserialization. */
+    private static void checkDecisionSupported(LogicalPlan plan, Failures failures, TransportVersion minimumVersion) {
+        if (minimumVersion.supports(Decision.ESQL_DECISION_COMMAND)) {
+            return;
+        }
+        plan.forEachDown(
+            Decision.class,
+            decision -> failures.add(
+                fail(
+                    decision,
+                    "DECISION is not supported on every participating node; "
+                        + "rolling upgrade in progress, or a remote cluster is on an older version"
+                )
+            )
+        );
+    }
+
     /**
      * A stream with store=none sends the pages to the client as they are produced and is bounded by its own max_rows and max_bytes,
      * so no implicit limit is added, and a SORT with no LIMIT after it has nothing to bound it. This is a failure of the verification
@@ -425,9 +462,14 @@ public class Verifier {
      * A SORT before an inference command (RERANK, COMPLETION, ...) is bounded by that command's row limit, so it is accepted.
      * A SORT whose input is capped by a LIMIT was already given a LIMIT above it by {@code AddImplicitLimit}.
      * INTO reports its own failure for an unbounded SORT.
+     * With {@code SET exemplars} the analyzed metrics query is not executed and its result order is discarded: it is replaced by the
+     * exemplars query, which is never built with an unbounded SORT. So the check does not apply to either analysis pass.
      */
     private static void checkUnboundedSortWithUnlimitedResults(LogicalPlan plan, AnalyzerContext context, Failures failures) {
         if (context.configuration() == null || context.configuration().unlimitedResults() == false || plan instanceof Into) {
+            return;
+        }
+        if (QuerySettings.EXEMPLARS.get(context.configuration().resolvedSettings()).enabled()) {
             return;
         }
         OrderBy sort = Into.unboundedSort(plan);
@@ -822,34 +864,6 @@ public class Verifier {
     }
 
     /**
-     * Rejects a {@code JOIN} on a subquery in a scope whose {@code unmapped_fields} is not the default. A view decides the mode of its
-     * own body, as in {@link #checkLoadRestrictions}.
-     */
-    private static void checkSubqueryJoinUnmappedFields(
-        LogicalPlan plan,
-        UnmappedResolution resolution,
-        AnalyzerContext context,
-        Failures failures
-    ) {
-        if (plan instanceof BranchPlan branchPlan) {
-            List<LogicalPlan> children = branchPlan.children();
-            for (int i = 0; i < children.size(); i++) {
-                UnmappedResolution childResolution = branchPlan.isViewBranch(i)
-                    ? ViewQuerySettings.forView(branchPlan.branchIdentity(i).settingsViewName(), context.viewSettings()).unmappedFields()
-                    : resolution;
-                checkSubqueryJoinUnmappedFields(children.get(i), childResolution, context, failures);
-            }
-            return;
-        }
-        if (plan instanceof SubqueryJoin join && resolution != UnmappedResolution.DEFAULT) {
-            failures.add(fail(join, "JOIN on a subquery is not supported with unmapped_fields=\"{}\"", resolution.settingValue()));
-        }
-        for (LogicalPlan child : plan.children()) {
-            checkSubqueryJoinUnmappedFields(child, resolution, context, failures);
-        }
-    }
-
-    /**
      * Applies the loading-mode restrictions to one scope, then to each nested view under that view's own mode.
      * A view branch is not inspected as part of the enclosing scope.
      * <p>
@@ -913,6 +927,7 @@ public class Verifier {
                 String command = p instanceof EsRelation esr && esr.indexMode().isTsdb() ? "TS"
                     : p instanceof BranchPlan ? "BranchPlan"
                     : p instanceof ViewSubquery ? "ViewSubquery"
+                    : p instanceof EqlRelation ? "EQL"
                     : p instanceof TelemetryAware ta ? ta.telemetryLabel()
                     : p.nodeName();
                 failures.add(fail(p, loadAllUnsupportedCommandMessage(command)));
@@ -924,7 +939,9 @@ public class Verifier {
         return "unmapped_fields=\"LOAD_ALL\" only supports the FROM, ROW, KEEP, DROP, RENAME, EVAL, GROK, DISSECT, IP_LOCATION, "
             + (EsqlCapabilities.Cap.FILLNULL.isEnabled() ? "FILLNULL, " : "")
             + "REGISTERED_DOMAIN, URI_PARTS, USER_AGENT, MV_EXPAND, SAMPLE, CHANGE_POINT, DEDUP, WHERE, SORT, LIMIT, "
-            + "LIMIT BY, STATS, INLINE STATS, LOOKUP JOIN, ENRICH, COMPLETION, DENSE_VECTOR, RERANK, FUSE, HIGHLIGHT, MMR, "
+            + "LIMIT BY, STATS, INLINE STATS, LOOKUP JOIN, ENRICH, COMPLETION, "
+            + (EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled() ? "DECISION, " : "")
+            + "DENSE_VECTOR, RERANK, FUSE, HIGHLIGHT, MMR, "
             + "TS, METRICS_INFO, TS_INFO, FORK and subquery commands; ["
             + command
             + "] is not supported yet";
@@ -965,6 +982,7 @@ public class Verifier {
             // These commands read or add columns of their own and pass the rest through, so the _unmapped_fields column survives them.
             // FUSE groups its input, so, like STATS, it does not return the column.
             || plan instanceof Completion
+            || plan instanceof Decision
             || plan instanceof DenseVector
             || plan instanceof Rerank
             || plan instanceof Fuse
@@ -972,6 +990,8 @@ public class Verifier {
             || plan instanceof Highlight
             || plan instanceof MMR
             || plan instanceof AbstractInSubqueryJoin
+            // The subquery's unmapped fields are not returned: _unmapped_fields comes from the left side only.
+            || plan instanceof SubqueryJoin
             // The time-series commands. PackDims and UnpackDims pack and unpack the dimension columns that a time-series aggregation groups
             // by. METRICS_INFO and TS_INFO replace the columns of their input with their own, so, like STATS, they do not return the
             // _unmapped_fields column.

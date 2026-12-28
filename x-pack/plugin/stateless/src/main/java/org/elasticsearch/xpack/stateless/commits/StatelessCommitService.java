@@ -1435,6 +1435,30 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
     }
 
     /**
+     * Returns the location of the given file only if the blob that stores it is already uploaded, so that callers do not try to read a
+     * file that is not in the object store yet.
+     *
+     * @return the location of the file, or {@code null} if the file is unknown or its blob is not uploaded yet
+     */
+    @Nullable
+    public BlobLocation getUploadedBlobLocationOrNull(ShardId shardId, String fileName) {
+        final ShardCommitState commitState = getSafe(shardsCommitsStates, shardId);
+        final BatchedCompoundCommit latestUploadedBcc = commitState.latestUploadedBcc;
+        final CommitAndBlobLocation commitAndBlobLocation = commitState.blobLocations.get(fileName);
+        if (commitAndBlobLocation == null) {
+            return null;
+        }
+        final BlobLocation blobLocation = commitAndBlobLocation.blobLocation;
+        final boolean uploaded = switch (blobLocation.blob()) {
+            case BccBlob bccBlob -> latestUploadedBcc != null
+                && bccBlob.termAndGeneration().compareTo(latestUploadedBcc.primaryTermAndGeneration()) <= 0;
+            // A merge blob is uploaded before its files are tracked in blobLocations
+            case MergeBlob ignored -> true;
+        };
+        return uploaded ? blobLocation : null;
+    }
+
+    /**
      * Returns all still-tracked blob files that have been uploaded with generation at or below {@code maxUploadedGeneration},
      * including blobs pending async deletion. Blobs created after relocation started are never uploaded
      * ({@link ShardCommitState#pauseUpload}) and can be excluded by the caller passing the latest uploaded BCC generation.

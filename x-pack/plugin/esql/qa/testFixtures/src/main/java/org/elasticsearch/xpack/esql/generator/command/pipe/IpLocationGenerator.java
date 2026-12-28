@@ -177,7 +177,9 @@ public class IpLocationGenerator implements CommandGenerator {
         List<List<Object>> output
     ) {
         // Under LOAD_ALL the _unmapped_fields column stays last, after the columns this command adds.
-        List<Column> previousColumns = CommandGenerator.withoutUnmappedFieldsColumn(previousOutputColumns);
+        List<Column> previousColumns = CommandGenerator.withoutNoFieldsColumn(
+            CommandGenerator.withoutUnmappedFieldsColumn(previousOutputColumns)
+        );
         List<Column> columns = CommandGenerator.withoutUnmappedFieldsColumn(outputColumns);
         if (commandDescription == EMPTY_DESCRIPTION) {
             return VALIDATION_OK;

@@ -1,0 +1,6 @@
+area: Search
+issues:
+ - 168243
+pr: 170659
+summary: Add lookup support to the `bitmap_terms` query
+type: enhancement

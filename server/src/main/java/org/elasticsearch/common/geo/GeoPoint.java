@@ -191,8 +191,16 @@ public final class GeoPoint implements SpatialPoint, ToXContentFragment {
 
     /** Return the point in Lucene encoded format used to stored points as doc values */
     public long getEncoded() {
-        final int latitudeEncoded = GeoEncodingUtils.encodeLatitude(this.lat);
-        final int longitudeEncoded = GeoEncodingUtils.encodeLongitude(this.lon);
+        return encode(this.lat, this.lon);
+    }
+
+    /** Return the point in Lucene encoded format used to stored points as doc values */
+    public static long encode(double lat, double lon) {
+        return encode(GeoEncodingUtils.encodeLatitude(lat), GeoEncodingUtils.encodeLongitude(lon));
+    }
+
+    /** Like {@link #encode(double, double)}, for a latitude and longitude that are already quantized. */
+    public static long encode(int latitudeEncoded, int longitudeEncoded) {
         return (((long) latitudeEncoded) << 32) | (longitudeEncoded & 0xFFFFFFFFL);
     }
 

@@ -73,6 +73,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
     }
@@ -132,6 +133,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
 
@@ -393,6 +395,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
         processor.execute(ingestDocument);
@@ -416,6 +419,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
         processor.execute(ingestDocument);
@@ -442,6 +446,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
         Exception exception = expectThrows(Exception.class, () -> processor.execute(ingestDocument));
@@ -465,6 +470,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
         Exception exception = expectThrows(Exception.class, () -> processor.execute(ingestDocument));
@@ -516,6 +522,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
 
@@ -541,6 +548,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
 
@@ -585,6 +593,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
 
@@ -643,6 +652,7 @@ public class AttachmentProcessorTests extends ESTestCase {
                 -1,
                 new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
                 "",
+                new SetOnce<>(),
                 new SetOnce<>()
             );
             Map<String, Object> document = new HashMap<>();
@@ -668,6 +678,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             randomIntBetween(1, 4),
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
         ElasticsearchParseException ex = expectThrows(
@@ -693,6 +704,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             100,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
         // Each "QQ==" is four bytes and decodes to two bytes; raw field size exceeds the cap while decoded size stays modest.
@@ -722,6 +734,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             100,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
         Map<String, Object> document = new HashMap<>();
@@ -750,6 +763,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             8,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
         // 8 characters is exactly at the limit (and decodes to just 6 bytes)
@@ -794,6 +808,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             randomIntBetween(100000, 200000),
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
         final var attachmentData = parseDocument("text-in-english.txt", processor);
@@ -821,6 +836,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             bytes,
             nodeLimit,
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
 
@@ -857,6 +873,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             final var expectedRelativeByteSizeValue = new RelativeByteSizeValue(ByteSizeValue.ofBytes(bytes));
             final var testFactory = new AttachmentProcessor.Factory(
                 Settings.builder().put("ingest.attachment.max_field_size", bytes + "b").build(),
+                new SetOnce<>(),
                 new SetOnce<>()
             );
             int expectedProcessorBytes = -1;
@@ -894,6 +911,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             final var expectedRelativeByteSizeValue = new RelativeByteSizeValue(new RatioValue(percent * 1.0));
             final var testFactory = new AttachmentProcessor.Factory(
                 Settings.builder().put("ingest.attachment.max_field_size", percent + "%").build(),
+                new SetOnce<>(),
                 new SetOnce<>()
             );
             long heapMaxBytes = JvmInfo.jvmInfo().getMem().getHeapMax().getBytes();
@@ -949,6 +967,7 @@ public class AttachmentProcessorTests extends ESTestCase {
                 .put(AttachmentProcessor.MAX_FIELD_SIZE_SETTING.getKey(), "1b")
                 .put(AttachmentProcessor.MAX_FIELD_SIZE_MESSAGE_SUFFIX_SETTING.getKey(), customMessage)
                 .build(),
+            new SetOnce<>(),
             new SetOnce<>()
         ).create(null, "t", null, config, null);
 
@@ -980,7 +999,8 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            metricsRef
+            metricsRef,
+            new SetOnce<>()
         );
         int bytes = randomIntBetween(1, 100);
         assertThat(parseRandomStringAttachmentAndGetTargetField(bytes, processor), notNullValue());
@@ -1006,7 +1026,8 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            metricsRef
+            metricsRef,
+            new SetOnce<>()
         );
         int bytes = 1_048_576;
         assertThat(parseRandomStringAttachmentAndGetTargetField(bytes, processor), notNullValue());
@@ -1032,7 +1053,8 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            metricsRef
+            metricsRef,
+            new SetOnce<>()
         );
         IngestDocument ingestDocument = RandomDocumentPicks.randomIngestDocument(random(), Collections.emptyMap());
         processor.execute(ingestDocument);
@@ -1066,7 +1088,8 @@ public class AttachmentProcessorTests extends ESTestCase {
             0,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            metricsRef
+            metricsRef,
+            new SetOnce<>()
         );
 
         int bytes = randomIntBetween(1, 100);
@@ -1098,7 +1121,8 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            metricsRef
+            metricsRef,
+            new SetOnce<>()
         );
         expectThrows(ElasticsearchParseException.class, () -> parseDocument("encrypted.pdf", processor));
         assertThat(
@@ -1168,6 +1192,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
 
@@ -1230,6 +1255,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
+            new SetOnce<>(),
             new SetOnce<>()
         );
     }

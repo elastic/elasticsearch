@@ -1503,6 +1503,78 @@ public class RestEsqlIT extends RestEsqlTestCase {
     }
 
     /**
+     * A point range is not costly for a no-limit scan, so the cost threshold decides, also for a range under {@code NOT}.
+     * A point set ({@code IN}) and a wildcard keep {@code SEGMENT}, as each {@code DOC} slice would build their set again.
+     */
+    public void testAutoPartitioningPointClauses() throws IOException {
+        indexTimestampData(1);
+        assumeTrue("require pragmas", Build.current().isSnapshot());
+        String range = fromIndex() + " | WHERE value >= 100 AND value < 900 | STATS AVG(value)";
+        assertLuceneSourceStrategy(runWithLuceneSourceProfile(range, 10, null), "DOC");
+        // A cost threshold above the 1,000 docs of the index.
+        assertLuceneSourceStrategy(runWithLuceneSourceProfile(range, 2000, null), "SEGMENT");
+
+        // The negation comes from the request filter, where a detection rule puts its exception list.
+        String all = fromIndex() + " | STATS AVG(value)";
+        CheckedConsumer<XContentBuilder, IOException> notInRange = b -> {
+            b.startObject("bool").startObject("must_not").startObject("range");
+            b.startObject("value").field("gte", 100).field("lt", 900).endObject();
+            b.endObject().endObject().endObject();
+        };
+        assertLuceneSourceStrategy(runWithLuceneSourceProfile(all, 10, notInRange), "DOC");
+        assertLuceneSourceStrategy(runWithLuceneSourceProfile(all, 2000, notInRange), "SEGMENT");
+
+        String wildcard = fromIndex() + " | WHERE value >= 100 AND value < 900 AND test.keyword LIKE \"value*\" | STATS AVG(value)";
+        assertLuceneSourceStrategy(runWithLuceneSourceProfile(wildcard, 10, null), "SEGMENT");
+
+        // A point set stays on SEGMENT even when its estimated cost clears the threshold.
+        String in = fromIndex() + " | WHERE value IN (100, 200, 300, 400, 500) | STATS AVG(value)";
+        assertLuceneSourceStrategy(runWithLuceneSourceProfile(in, 10, null), "SEGMENT");
+    }
+
+    private Map<String, Object> runWithLuceneSourceProfile(
+        String query,
+        int minDocsPerSlice,
+        @Nullable CheckedConsumer<XContentBuilder, IOException> filter
+    ) throws IOException {
+        RequestObjectBuilder builder = requestObjectBuilder().query(query);
+        if (filter != null) {
+            builder.filter(filter);
+        }
+        builder.profile(true);
+        builder.pragmas(
+            Settings.builder()
+                .put("data_partitioning", "auto")
+                .put("esql.docs_threshold_auto_partitioning", 20)
+                .put("min_docs_per_slice", minDocsPerSlice)
+                .build()
+        );
+        return runEsql(builder);
+    }
+
+    private static void assertLuceneSourceStrategy(Map<String, Object> result, String expectedStrategy) {
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> profiles = (List<Map<String, Object>>) ((Map<String, Object>) result.get("profile")).get("drivers");
+        int sources = 0;
+        for (Map<String, Object> p : profiles) {
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> operators = (List<Map<String, Object>>) p.get("operators");
+            for (Map<String, Object> o : operators) {
+                String name = signature(o);
+                if (name.equals("LuceneSourceOperator")) {
+                    sources++;
+                    MapMatcher status = matchesMap().entry(
+                        "partitioning_strategies",
+                        matchesMap().entry("rest-esql-test:0", expectedStrategy)
+                    ).extraOk();
+                    assertMap(o, matchesMap().entry("operator", startsWith(name)).entry("status", status).extraOk());
+                }
+            }
+        }
+        assertThat("query should read with a LuceneSourceOperator", sources, greaterThan(0));
+    }
+
+    /**
      * {@code LOAD_ALL} and {@code LOAD} read {@code _source} for the fields that are not mapped, and the profile counts what they read.
      * A {@code KEEP} with a wildcard makes {@code LOAD_ALL} build the {@code _unmapped_fields} column, which reads the whole
      * {@code _source} of each document, while naming the field reads just that field, so the first reads far more. The counters

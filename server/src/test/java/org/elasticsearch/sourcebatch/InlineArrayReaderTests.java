@@ -148,6 +148,41 @@ public class InlineArrayReaderTests extends ESTestCase {
         assertFalse(reader.next());
     }
 
+    public void testUnionArrayDoubleTextElementCarriesValueAndSpelling() {
+        byte[] spelling = "-1.90".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] elemTypes = { SourceValueType.DOUBLE_TEXT, SourceValueType.DOUBLE };
+        long[] elemNumeric = { Double.doubleToRawLongBits(-1.9), Double.doubleToRawLongBits(2.5) };
+        Object[] elemVar = { new XContentString.UTF8Bytes(spelling, 0, spelling.length), null };
+        byte[] packed = SourceBatchEncodeHelper.packUnionArray(elemTypes, elemNumeric, elemVar, 2);
+        InlineArrayReader reader = new InlineArrayReader(packed, false);
+        assertTrue(reader.next());
+        assertEquals(SourceValueType.DOUBLE_TEXT, reader.type());
+        assertEquals(-1.9, reader.doubleValue(), 0.0);
+        assertEquals("-1.90", reader.stringValue());
+        assertEquals("-1.90", reader.textValue().string());
+        assertTrue(reader.next());
+        assertEquals(SourceValueType.DOUBLE, reader.type());
+        assertEquals(2.5, reader.doubleValue(), 0.0);
+        assertFalse(reader.next());
+    }
+
+    public void testFixedArrayDoubleText() {
+        byte[] a = "12.40".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] b = "1.90".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        long[] elemNumeric = { Double.doubleToRawLongBits(12.4), Double.doubleToRawLongBits(1.9) };
+        Object[] elemVar = { new XContentString.UTF8Bytes(a, 0, a.length), new XContentString.UTF8Bytes(b, 0, b.length) };
+        byte[] packed = SourceBatchEncodeHelper.packFixedArray(SourceValueType.DOUBLE_TEXT, elemNumeric, elemVar, 2);
+        InlineArrayReader reader = new InlineArrayReader(packed, true);
+        assertTrue(reader.next());
+        assertEquals(SourceValueType.DOUBLE_TEXT, reader.type());
+        assertEquals(12.4, reader.doubleValue(), 0.0);
+        assertEquals("12.40", reader.textValue().string());
+        assertTrue(reader.next());
+        assertEquals(1.9, reader.doubleValue(), 0.0);
+        assertEquals("1.90", reader.textValue().string());
+        assertFalse(reader.next());
+    }
+
     public void testFixedArrayDoubles() {
         long[] elemNumeric = { Double.doubleToRawLongBits(3.14), Double.doubleToRawLongBits(-2.718) };
         byte[] packed = SourceBatchEncodeHelper.packFixedArray(SourceValueType.DOUBLE, elemNumeric, new Object[2], 2);
@@ -188,6 +223,19 @@ public class InlineArrayReaderTests extends ESTestCase {
         assertEquals(SourceValueType.INT, kv.type());
         assertEquals(42, kv.intValue());
         assertFalse(kv.next());
+        assertFalse(reader.next());
+    }
+
+    public void testTextValueOfDoubleElements() {
+        byte[] elemTypes = { SourceValueType.DOUBLE, SourceValueType.DOUBLE };
+        long[] elemNumeric = { Double.doubleToRawLongBits(0.1), Double.doubleToRawLongBits(1000.0) };
+        byte[] packed = SourceBatchEncodeHelper.packUnionArray(elemTypes, elemNumeric, new Object[2], 2);
+        InlineArrayReader reader = new InlineArrayReader(packed, false);
+        // an inline element keeps no spelling, so its text is the canonical rendering of its value
+        for (String expected : new String[] { "0.1", "1000.0" }) {
+            assertTrue(reader.next());
+            assertEquals(expected, reader.textValue().string());
+        }
         assertFalse(reader.next());
     }
 }

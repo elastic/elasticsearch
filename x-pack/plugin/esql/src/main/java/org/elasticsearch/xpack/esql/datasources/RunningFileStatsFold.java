@@ -12,6 +12,7 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
+import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.TypeWidening;
@@ -23,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BiPredicate;
 
 /**
  * Folds one file's harvest into a single relation-level {@code _stats} map and then drops that file's
@@ -48,6 +50,7 @@ final class RunningFileStatsFold {
     private final boolean implicitNullsForAbsentColumn;
     private final Map<String, DataType> anchorTypes;
     private final Set<String> declaredTypeColumns;
+    private final BiPredicate<DataType, DataType> coercionSupport;
 
     private Map<String, DataType> runningTypes = Map.of();
     private SplitStats accumulator;
@@ -68,28 +71,32 @@ final class RunningFileStatsFold {
         Mode mode,
         boolean implicitNullsForAbsentColumn,
         @Nullable Map<String, DataType> anchorTypes,
-        Set<String> declaredTypeColumns
+        Set<String> declaredTypeColumns,
+        BiPredicate<DataType, DataType> coercionSupport
     ) {
         this.mode = mode;
         this.implicitNullsForAbsentColumn = implicitNullsForAbsentColumn;
         this.anchorTypes = anchorTypes == null ? Map.of() : anchorTypes;
         this.declaredTypeColumns = declaredTypeColumns;
+        this.coercionSupport = coercionSupport;
     }
 
     static RunningFileStatsFold reconciliation(boolean implicitNullsForAbsentColumn) {
-        return new RunningFileStatsFold(Mode.RECONCILIATION, implicitNullsForAbsentColumn, null, Set.of());
+        return new RunningFileStatsFold(Mode.RECONCILIATION, implicitNullsForAbsentColumn, null, Set.of(), DeclaredTypeCoercions::supports);
     }
 
     static RunningFileStatsFold firstFileWins(
         Map<String, DataType> anchorTypes,
         boolean implicitNullsForAbsentColumn,
-        Set<String> declaredTypeColumns
+        Set<String> declaredTypeColumns,
+        BiPredicate<DataType, DataType> coercionSupport
     ) {
         return new RunningFileStatsFold(
             Mode.FIRST_FILE_WINS,
             implicitNullsForAbsentColumn,
             anchorTypes,
-            declaredTypeColumns == null ? Set.of() : declaredTypeColumns
+            declaredTypeColumns == null ? Set.of() : declaredTypeColumns,
+            coercionSupport
         );
     }
 
@@ -257,7 +264,8 @@ final class RunningFileStatsFold {
                 implicitNullsForAbsentColumn,
                 declaredTypeColumns,
                 invalidCountColumns,
-                unsignedForeignDomainColumns
+                unsignedForeignDomainColumns,
+                coercionSupport
             );
         }
         Map<String, DataType> fileTypes = ExternalSourceResolver.attributesToTypeMap(meta.schema());

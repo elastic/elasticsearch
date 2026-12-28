@@ -1,0 +1,6 @@
+area: Vector Search
+issues:
+ - 161127
+pr: 170908
+summary: Check cancellation in vector bulk scorers
+type: bug

@@ -16,7 +16,6 @@ import org.apache.lucene.index.IndexFormatTooOldException;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.store.AlreadyClosedException;
-import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.StringHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
@@ -34,6 +33,7 @@ import org.elasticsearch.index.engine.Engine.Searcher;
 import org.elasticsearch.index.engine.Engine.SearcherSupplier;
 import org.elasticsearch.index.shard.ShardFieldStats;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.index.store.ShardCodecState;
 import org.elasticsearch.index.store.ShardCodecStateDirectory;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -192,7 +192,7 @@ public class SearchEngineTests extends AbstractEngineTestCase {
         }
     }
 
-    private static final class State implements Accountable {
+    private static final class State implements ShardCodecState {
         @Override
         public long ramBytesUsed() {
             return 0;
@@ -1178,6 +1178,10 @@ public class SearchEngineTests extends AbstractEngineTestCase {
 
             closeThread.join(TimeValue.timeValueSeconds(5).millis());
             registerThread.join(TimeValue.timeValueSeconds(5).millis());
+            assertFalse(closeThread.isAlive());
+            assertFalse(registerThread.isAlive());
+            // Both threads are done, so no registration is in flight and nothing may be left behind
+            assertThat(searchEngine.getSegmentGenerationListenersCount(), equalTo(0));
 
             // We registered a listener in the future, so it should always fail with an AlreadyClosedException
             var exception = expectThrows(Exception.class, () -> listenerResult.actionGet(TimeValue.timeValueSeconds(2)));

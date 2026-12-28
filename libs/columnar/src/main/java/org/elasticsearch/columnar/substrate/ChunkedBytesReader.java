@@ -46,6 +46,8 @@ public final class ChunkedBytesReader {
     private long cachedChunk = -1;
     private long cachedStart = 0;
     private int cachedLength = 0;
+    // The largest decoded chunk of a compressed stream, read off the chunk index on first use.
+    private long largestChunk = -1;
 
     public ChunkedBytesReader(
         IndexInput data,
@@ -200,6 +202,36 @@ public final class ChunkedBytesReader {
         return numChunks == 0 ? 0 : starts.get(numChunks);
     }
 
+    /**
+     * The heap the buffers this reader keeps can take: the largest decoded chunk, and the buffer
+     * that puts a span crossing chunks back together. Chunks stored as they are do not need a
+     * decoded chunk unless there is only one. Each is counted at the size
+     * {@link ArrayUtil#growNoCopy} allocates, which is a little over what it holds. A span over
+     * {@link #RETAINED_SPAN_BYTES} gets a buffer of its own, which is not counted: what it takes
+     * depends on the values, not the column.
+     */
+    public long bytesToCharge() {
+        if (numChunks == 0) {
+            return 0;
+        }
+        final long retained = allocated(Math.min(length(), RETAINED_SPAN_BYTES));
+        if (codec.isIdentity()) {
+            return numChunks == 1 ? allocated(length()) : retained;
+        }
+        if (largestChunk < 0) {
+            long largest = 0;
+            for (long i = 0; i < numChunks; i++) {
+                largest = Math.max(largest, starts.get(i + 1) - starts.get(i));
+            }
+            largestChunk = largest;
+        }
+        return allocated(largestChunk) + retained;
+    }
+
+    private static long allocated(long bytes) {
+        return ArrayUtil.oversize((int) Math.min(bytes, ArrayUtil.MAX_ARRAY_LENGTH), Byte.BYTES);
+    }
+
     /** Copies {@code length} bytes at {@code offset} out of however many chunks hold them. */
     private void gather(long offset, int length, byte[] dst) throws IOException {
         int written = 0;
@@ -212,6 +244,14 @@ public final class ChunkedBytesReader {
             written += take;
             at += take;
         }
+    }
+
+    /** Whether the {@code length} bytes at {@code offset} lie in one chunk, so reading them decompresses no other. */
+    public boolean inOneChunk(long offset, int length) {
+        if (length == 0 || codec.isIdentity()) {
+            return true;
+        }
+        return offset + length <= starts.get(chunkContaining(offset) + 1);
     }
 
     /** The chunk holding {@code offset}, by binary search over the chunk starts. */

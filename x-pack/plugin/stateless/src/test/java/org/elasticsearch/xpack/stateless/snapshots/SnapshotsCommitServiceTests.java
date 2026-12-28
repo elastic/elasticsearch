@@ -51,6 +51,7 @@ import org.elasticsearch.xpack.stateless.cluster.coordination.StatelessClusterCo
 import org.elasticsearch.xpack.stateless.commits.StaleCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitCleaner;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService.RecoveredCommitsReleasable;
+import org.elasticsearch.xpack.stateless.commits.StatelessCommitServiceTestUtils;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.lucene.StatelessCommitRef;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService;
@@ -892,7 +893,12 @@ public class SnapshotsCommitServiceTests extends ESTestCase {
 
     private TestFixture createTestFixture(RecordingMeterRegistry meterRegistry, TimeProvider timeProvider) throws IOException {
         Set<StaleCompoundCommit> deletedCommits = ConcurrentCollections.newConcurrentSet();
-        final var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class)) {
+        final var commitCleaner = new StatelessCommitCleaner(
+            null,
+            null,
+            mock(ObjectStoreService.class),
+            StatelessCommitServiceTestUtils.commitCleanerClusterSettings()
+        ) {
             @Override
             protected void deleteCommit(StaleCompoundCommit staleCompoundCommit) {
                 deletedCommits.add(staleCompoundCommit);

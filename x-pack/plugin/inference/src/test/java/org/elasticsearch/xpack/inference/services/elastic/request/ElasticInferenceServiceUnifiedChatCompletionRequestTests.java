@@ -45,9 +45,9 @@ public class ElasticInferenceServiceUnifiedChatCompletionRequestTests extends ES
         assertThat(httpPost.getBody().getContentType().toString(), is("application/json; charset=UTF-8"));
 
         var requestMap = entityAsMap(httpPost.getBodyText());
-        assertThat(requestMap, aMapWithSize(4));
+        assertThat(requestMap, aMapWithSize(3));
         assertThat(requestMap.get("model"), is(modelId));
-        assertThat(requestMap.get("n"), is(1));
+        assertFalse(requestMap.containsKey("n"));
         assertThat(requestMap.get("stream"), is(false));
         @SuppressWarnings("unchecked")
         var messages = (List<Map<String, Object>>) requestMap.get("messages");

@@ -444,6 +444,14 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
             err = error(fullTextAnalyzer().query("FROM test | CHANGE_POINT id ON id" + aggs));
             assertThat(aggs, err, containsString("[MATCH] function cannot be used after CHANGE_POINT when it targets an indexed field"));
         }
+        // a plain WHERE right after CHANGE_POINT is rejected already by the analyzer, and names CHANGE_POINT, not the SORT and
+        // LIMIT of its plan
+        var e = expectThrows(
+            VerificationException.class,
+            () -> fullTextAnalyzer().query("FROM test | CHANGE_POINT id ON id | WHERE match(title, \"Meditation\")")
+        );
+        assertThat(e.getMessage(), containsString("[MATCH] function cannot be used after CHANGE_POINT"));
+        assertThat(e.getMessage(), not(containsString("SORT and LIMIT")));
     }
 
     /**

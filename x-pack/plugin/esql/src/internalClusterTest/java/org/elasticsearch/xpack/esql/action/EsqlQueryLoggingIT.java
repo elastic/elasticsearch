@@ -32,6 +32,7 @@ import org.elasticsearch.index.query.TermQueryBuilder;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.MockSearchService;
 import org.elasticsearch.search.SearchService;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.test.ActivityLoggingUtils;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.FailingFieldPlugin;
@@ -44,6 +45,7 @@ import org.elasticsearch.xpack.esql.parser.EsqlConfig;
 import org.elasticsearch.xpack.esql.parser.EsqlParser;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.parser.QueryParams;
+import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.querylog.EsqlCaptureContext;
 import org.elasticsearch.xpack.esql.querylog.EsqlLogProducer;
@@ -62,6 +64,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_ID_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_LEAF_ID_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_LEAF_NAME_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_LEAF_TYPE_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_NAME_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_OBJECT_ID_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_OBJECT_TYPE_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_TYPE_FIELD;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_FILTER;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_INDICES;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_PARAMS;
@@ -78,6 +88,7 @@ import static org.elasticsearch.test.ActivityLoggingUtils.getMessageData;
 import static org.elasticsearch.test.ActivityLoggingUtils.getMessageField;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsConstant;
+import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.asyncEsqlQueryRequest;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.containsString;
@@ -120,6 +131,18 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
         return plugins;
     }
 
+    /**
+     * Turns the shard routing wait off. {@link #testLoggingPartialShardFailure} stops a node of an index without replicas, so a stale
+     * coordinator would wait the full timeout, as long as the request timeout of {@link #run}, for a copy that never comes.
+     */
+    @Override
+    protected Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {
+        return Settings.builder()
+            .put(super.nodeSettings(nodeOrdinal, otherSettings))
+            .put(EsqlPlugin.SHARD_ROUTING_WAIT_TIMEOUT.getKey(), TimeValue.ZERO)
+            .build();
+    }
+
     @Before
     public void enableLog() {
         ActivityLoggingUtils.enableLoggers();
@@ -143,6 +166,27 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
             "aggregate function [count(*)] not allowed outside STATS command",
             VerificationException.class
         );
+    }
+
+    public void testLoggingKibanaContext() {
+        setupIndex("index-kibana", "192.168.0.1");
+        String opaqueId = "req;kibana:application:dashboards:d;dashboard::d;lens:lnsXY:panel";
+        EsqlQueryRequest request = randomBoolean()
+            ? syncEsqlQueryRequest("FROM index-kibana | LIMIT 1")
+            : asyncEsqlQueryRequest("FROM index-kibana | LIMIT 1").waitForCompletionTimeout(TimeValue.timeValueMinutes(1));
+        client().filterWithHeader(Map.of(Task.X_OPAQUE_ID_HTTP_HEADER, opaqueId))
+            .execute(EsqlQueryAction.INSTANCE, request)
+            .actionGet(30, TimeUnit.SECONDS)
+            .close();
+        Map<String, String> message = getMessageData(appender.getLastEventAndReset());
+        assertThat(message.get(KIBANA_TYPE_FIELD), equalTo("application"));
+        assertThat(message.get(KIBANA_NAME_FIELD), equalTo("dashboards"));
+        assertThat(message.get(KIBANA_ID_FIELD), equalTo("d"));
+        assertThat(message.get(KIBANA_LEAF_TYPE_FIELD), equalTo("lens"));
+        assertThat(message.get(KIBANA_LEAF_NAME_FIELD), equalTo("lnsXY"));
+        assertThat(message.get(KIBANA_LEAF_ID_FIELD), equalTo("panel"));
+        assertThat(message.get(KIBANA_OBJECT_TYPE_FIELD), equalTo("dashboard"));
+        assertThat(message.get(KIBANA_OBJECT_ID_FIELD), equalTo("d"));
     }
 
     public void testAnalyzeOnlyIsNotLogged() throws Exception {

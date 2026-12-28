@@ -7,9 +7,13 @@
 
 package org.elasticsearch.xpack.esql.datasource.s3;
 
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
 import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.http.SdkHttpResponse;
+import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.HeadBucketRequest;
@@ -17,6 +21,9 @@ import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
 import software.amazon.awssdk.services.s3.model.S3Exception;
+import software.amazon.awssdk.services.sts.StsClient;
+import software.amazon.awssdk.services.sts.model.GetCallerIdentityResponse;
+import software.amazon.awssdk.services.sts.model.StsException;
 
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.settings.Settings;
@@ -26,13 +33,14 @@ import org.elasticsearch.xpack.esql.datasources.StorageIterator;
 import org.elasticsearch.xpack.esql.datasources.StorageProviderRegistry;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalCredentialsExpiredException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException;
+import org.elasticsearch.xpack.esql.datasources.spi.InvalidListingContinuationException;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
-import org.elasticsearch.xpack.esql.datasources.spi.TestConnectionNotSupportedException;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.URI;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.instanceOf;
@@ -280,41 +288,210 @@ public class S3StorageProviderFailureTests extends ESTestCase {
             .build();
     }
 
-    public void testTestConnectionAnonymousIsUntestable() {
+    public void testTestConnectionAnonymousSkipsProbe() {
         S3Configuration config = S3Configuration.fromFields(null, null, null, null, "anonymous");
         S3StorageProvider provider = new S3StorageProvider(config, null);
-        TestConnectionNotSupportedException ex = expectThrows(TestConnectionNotSupportedException.class, provider::testConnection);
-        assertThat(ex.getMessage(), containsString("anonymous"));
+        // No credentials to verify: returns without building an STS client.
+        provider.testConnection();
     }
 
-    public void testTestConnectionAccessDeniedIsUntestable() {
-        S3Client client = mock(S3Client.class);
-        S3Exception accessDenied = (S3Exception) S3Exception.builder()
+    public void testTestConnectionNonAwsEndpointWithoutStsEndpointSkipsProbe() {
+        // S3-compatible stores (MinIO and similar) do not implement the Security Token Service.
+        S3Configuration config = S3Configuration.fromFields("key", "secret", "http://localhost:9000", null);
+        assertTrue(S3StorageProvider.shouldSkipConnectionTest(config));
+        new S3StorageProvider(config, null).testConnection();
+    }
+
+    public void testTestConnectionAwsEndpointIsProbed() {
+        for (String endpoint : new String[] {
+            "https://s3.eu-west-1.amazonaws.com",
+            "https://s3.eu-west-1.amazonaws.com.",
+            "https://bucket.vpce-0123456789abcdef-abcdefgh.s3.eu-west-1.vpce.amazonaws.com",
+            "https://s3.cn-north-1.amazonaws.com.cn",
+            "https://S3.US-GOV-WEST-1.AMAZONAWS.COM" }) {
+            assertFalse(endpoint, S3StorageProvider.shouldSkipConnectionTest(S3Configuration.fromFields("key", "secret", endpoint, null)));
+        }
+    }
+
+    public void testTestConnectionNonAwsEndpointWithStsEndpointIsProbed() {
+        S3Configuration config = S3Configuration.fromFederatedFields(
+            "arn:aws:iam::123456789012:role/r",
+            null,
+            null,
+            "https://sts.example.com",
+            null,
+            "http://localhost:9000",
+            null
+        );
+        assertFalse(S3StorageProvider.shouldSkipConnectionTest(config));
+    }
+
+    /**
+     * Hosts under amazonaws.com that are not AWS S3 endpoints may front an S3-compatible store: not probed. That includes
+     * EC2 and load balancer names, even one whose name starts with {@code s3-}, and a bucket-prefixed host.
+     */
+    public void testTestConnectionNonS3AwsHostIsSkipped() {
+        for (String endpoint : new String[] {
+            "http://ec2-198-51-100-1.compute-1.amazonaws.com:9000",
+            "https://my-lb-123.us-east-1.elb.amazonaws.com",
+            "https://s3-minio-123.us-east-1.elb.amazonaws.com",
+            "https://logs-cn-north-1.s3.us-east-1.amazonaws.com" }) {
+            assertTrue(endpoint, S3StorageProvider.shouldSkipConnectionTest(S3Configuration.fromFields("key", "secret", endpoint, null)));
+        }
+    }
+
+    public void testRegionFromAwsEndpoint() {
+        assertEquals("eu-west-1", S3StorageProvider.regionFromAwsEndpoint("https://s3.eu-west-1.amazonaws.com"));
+        assertEquals("eu-west-1", S3StorageProvider.regionFromAwsEndpoint("https://s3.eu-west-1.amazonaws.com."));
+        assertEquals("cn-north-1", S3StorageProvider.regionFromAwsEndpoint("https://s3.cn-north-1.amazonaws.com.cn"));
+        assertEquals("us-gov-west-1", S3StorageProvider.regionFromAwsEndpoint("https://s3.us-gov-west-1.amazonaws.com"));
+        assertEquals("us-gov-west-1", S3StorageProvider.regionFromAwsEndpoint("https://S3.US-GOV-WEST-1.AMAZONAWS.COM"));
+        assertEquals("eu-west-1", S3StorageProvider.regionFromAwsEndpoint("https://bucket.vpce-0123-abcd.s3.eu-west-1.vpce.amazonaws.com"));
+        assertEquals("us-west-2", S3StorageProvider.regionFromAwsEndpoint("https://s3-us-west-2.amazonaws.com"));
+        assertNull("global endpoint names no region", S3StorageProvider.regionFromAwsEndpoint("https://s3.amazonaws.com"));
+        assertNull("not an S3 host", S3StorageProvider.regionFromAwsEndpoint("http://ec2-198-51-100-1.compute-1.amazonaws.com:9000"));
+        assertNull(
+            "S3-prefixed load balancer",
+            S3StorageProvider.regionFromAwsEndpoint("https://s3-minio-123.us-east-1.elb.amazonaws.com")
+        );
+        assertNull(
+            "a region-shaped bucket name is not an endpoint",
+            S3StorageProvider.regionFromAwsEndpoint("https://logs-cn-north-1.s3.amazonaws.com")
+        );
+        assertNull("not an AWS host", S3StorageProvider.regionFromAwsEndpoint("https://s3.eu-west-1.example.com"));
+        assertNull(S3StorageProvider.regionFromAwsEndpoint(null));
+    }
+
+    public void testStsClientRegionFromAwsEndpoint() {
+        AwsCredentialsProvider creds = StaticCredentialsProvider.create(AwsBasicCredentials.create("key", "secret"));
+        S3Configuration china = S3Configuration.fromFields("key", "secret", "https://s3.cn-north-1.amazonaws.com.cn", null);
+        try (StsClient sts = S3StorageProvider.buildStsClient(china, creds, 1)) {
+            assertEquals(Region.CN_NORTH_1, sts.serviceClientConfiguration().region());
+        }
+        // An explicit region still wins over the endpoint.
+        S3Configuration explicit = S3Configuration.fromFields("key", "secret", "https://s3.cn-north-1.amazonaws.com.cn", "cn-northwest-1");
+        try (StsClient sts = S3StorageProvider.buildStsClient(explicit, creds, 1)) {
+            assertEquals(Region.CN_NORTHWEST_1, sts.serviceClientConfiguration().region());
+        }
+    }
+
+    public void testTestConnectionLookalikeAwsHostIsSkipped() {
+        assertTrue(
+            S3StorageProvider.shouldSkipConnectionTest(
+                S3Configuration.fromFields("key", "secret", "https://amazonaws.com.evil.example", null)
+            )
+        );
+    }
+
+    public void testTestConnectionCallsGetCallerIdentity() {
+        // Mock needed: StsClient would call the real Security Token Service; no local fake exists for it.
+        StsClient sts = mock(StsClient.class);
+        when(sts.getCallerIdentity()).thenReturn(GetCallerIdentityResponse.builder().arn("arn:aws:iam::123456789012:user/u").build());
+        S3StorageProvider provider = new S3StorageProvider(S3Configuration.fromFields("key", "secret", null, null), null);
+        provider.testConnection(sts);
+        verify(sts).getCallerIdentity();
+    }
+
+    public void testTestConnectionFailurePropagatesAwsMessage() {
+        // Mock needed: StsClient would call the real Security Token Service; no local fake exists for it.
+        StsClient sts = mock(StsClient.class);
+        StsException invalidToken = (StsException) StsException.builder()
             .statusCode(403)
-            .message("Access Denied")
+            .message("The security token included in the request is invalid.")
+            .awsErrorDetails(AwsErrorDetails.builder().errorCode("InvalidClientTokenId").build())
+            .build();
+        when(sts.getCallerIdentity()).thenThrow(invalidToken);
+        S3StorageProvider provider = new S3StorageProvider(S3Configuration.fromFields("key", "secret", null, null), null);
+        StsException ex = expectThrows(StsException.class, () -> provider.testConnection(sts));
+        assertThat(ex.getMessage(), containsString("The security token included in the request is invalid."));
+    }
+
+    public void testStsClientRegionAndEndpoint() {
+        AwsCredentialsProvider creds = StaticCredentialsProvider.create(AwsBasicCredentials.create("key", "secret"));
+        // sts_region wins over region; sts_endpoint is honored.
+        S3Configuration federated = S3Configuration.fromFederatedFields(
+            "arn:aws:iam::123456789012:role/r",
+            null,
+            null,
+            "https://sts.eu-west-3.amazonaws.com",
+            "eu-west-3",
+            null,
+            "us-west-2"
+        );
+        try (StsClient sts = S3StorageProvider.buildStsClient(federated, creds, 1)) {
+            assertEquals(Region.EU_WEST_3, sts.serviceClientConfiguration().region());
+            assertEquals(URI.create("https://sts.eu-west-3.amazonaws.com"), sts.serviceClientConfiguration().endpointOverride().get());
+        }
+        // No sts_region: falls back to region.
+        try (StsClient sts = S3StorageProvider.buildStsClient(S3Configuration.fromFields("key", "secret", null, "us-west-2"), creds, 1)) {
+            assertEquals(Region.US_WEST_2, sts.serviceClientConfiguration().region());
+            assertTrue(sts.serviceClientConfiguration().endpointOverride().isEmpty());
+        }
+        // Neither: us-east-1.
+        try (StsClient sts = S3StorageProvider.buildStsClient(S3Configuration.fromFields("key", "secret", null, null), creds, 1)) {
+            assertEquals(Region.US_EAST_1, sts.serviceClientConfiguration().region());
+        }
+    }
+
+    public void testListObjectsPageContinuationTokenRejectionClassification() throws IOException {
+        S3Client client = mock(S3Client.class);
+        S3StorageProvider provider = S3StorageProvider.forTesting(client, null);
+
+        // AWS 400 InvalidArgument mentioning continuation token on resumed page -> InvalidListingContinuationException.
+        S3Exception tokenRejected = s3FailureWithErrorCodeAndMessage(
+            400,
+            "InvalidArgument",
+            "The continuation token provided is incorrect"
+        );
+        when(client.listObjectsV2(any(ListObjectsV2Request.class))).thenThrow(tokenRejected);
+        InvalidListingContinuationException thrown = expectThrows(
+            InvalidListingContinuationException.class,
+            () -> provider.listObjectsPage(PREFIX, "", true, "tok-1")
+        );
+        assertSame(tokenRejected, thrown.getCause());
+
+        // Same error without a continuation token (page 1) is NOT a token rejection.
+        IOException pageOneErr = expectThrows(IOException.class, () -> provider.listObjectsPage(PREFIX, "", true, null));
+        assertFalse(pageOneErr instanceof InvalidListingContinuationException);
+
+        // Generic 400 InvalidArgument without continuation-token wording stays plain IOException.
+        when(client.listObjectsV2(any(ListObjectsV2Request.class))).thenThrow(
+            s3FailureWithErrorCodeAndMessage(400, "InvalidArgument", "Invalid prefix parameter")
+        );
+        IOException genericArg = expectThrows(IOException.class, () -> provider.listObjectsPage(PREFIX, "", true, "tok-1"));
+        assertFalse(genericArg instanceof InvalidListingContinuationException);
+
+        // InvalidRequest and non-S3 error code InvalidContinuationToken stay plain IOException.
+        for (String code : new String[] { "InvalidRequest", "InvalidContinuationToken" }) {
+            when(client.listObjectsV2(any(ListObjectsV2Request.class))).thenThrow(
+                s3FailureWithErrorCodeAndMessage(400, code, "The continuation token provided is incorrect")
+            );
+            IOException nonMatch = expectThrows(IOException.class, () -> provider.listObjectsPage(PREFIX, "", true, "tok-1"));
+            assertFalse(
+                code + " must not map to InvalidListingContinuationException",
+                nonMatch instanceof InvalidListingContinuationException
+            );
+        }
+
+        // InvalidToken stays ExternalCredentialsExpiredException (expired STS/session credentials, not continuation token).
+        when(client.listObjectsV2(any(ListObjectsV2Request.class))).thenThrow(
+            s3FailureWithErrorCodeAndMessage(400, "InvalidToken", "The continuation token provided is incorrect")
+        );
+        expectThrows(ExternalCredentialsExpiredException.class, () -> provider.listObjectsPage(PREFIX, "", true, "tok-1"));
+    }
+
+    private static S3Exception s3FailureWithErrorCodeAndMessage(int status, String errorCode, String message) {
+        return (S3Exception) S3Exception.builder()
+            .statusCode(status)
+            .message(message)
             .awsErrorDetails(
                 AwsErrorDetails.builder()
-                    .errorCode("AccessDenied")
-                    .sdkHttpResponse(SdkHttpResponse.builder().statusCode(403).build())
+                    .errorCode(errorCode)
+                    .errorMessage(message)
+                    .sdkHttpResponse(SdkHttpResponse.builder().statusCode(status).build())
                     .build()
             )
             .build();
-        when(client.listBuckets()).thenThrow(accessDenied);
-        // Non-anonymous config so the short-circuit does not fire; we test the 403-AccessDenied branch.
-        S3Configuration config = S3Configuration.fromFields("key", "secret", null, null);
-        S3StorageProvider provider = new S3StorageProvider(config, client);
-        TestConnectionNotSupportedException ex = expectThrows(TestConnectionNotSupportedException.class, provider::testConnection);
-        assertThat(ex.getMessage(), containsString("AccessDenied"));
     }
 
-    public void testTestConnectionAuthorizationHeaderMalformedIsUntestable() {
-        S3Client client = mock(S3Client.class);
-        S3Exception authMalformed = s3FailureWithErrorCode(400, "AuthorizationHeaderMalformed", "eu-west-1");
-        when(client.listBuckets()).thenThrow(authMalformed);
-        // Non-anonymous config so the anonymous short-circuit does not fire.
-        S3Configuration config = S3Configuration.fromFields("key", "secret", null, null);
-        S3StorageProvider provider = new S3StorageProvider(config, client);
-        TestConnectionNotSupportedException ex = expectThrows(TestConnectionNotSupportedException.class, provider::testConnection);
-        assertThat(ex.getMessage(), containsString("AuthorizationHeaderMalformed"));
-    }
 }

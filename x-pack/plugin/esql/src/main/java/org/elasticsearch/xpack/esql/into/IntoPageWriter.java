@@ -34,7 +34,6 @@ import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.IsBlockedResult;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.escf.EscfBatchBuilder;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.index.mapper.MapperException;
@@ -68,6 +67,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * silently lose data. A row whose {@code _id} already exists is handled by the {@linkplain IntoOptions#collisions() collisions
  * policy} and is never a refusal: {@code abort} fails the run, even when {@code keep_going} is set, {@code keep} leaves the
  * document and counts a version conflict, and {@code replace} overwrites it and counts an update.
+ * An async {@code STOP} sends nothing more: the rows not sent yet are dropped, the bulks in flight settle, and the run reports
+ * what they wrote.
  */
 public final class IntoPageWriter {
 
@@ -408,6 +409,8 @@ public final class IntoPageWriter {
     private final boolean reportsStats;
 
     private boolean finished;
+    // Set by an async STOP, on the thread that stops the query, and read by the driver.
+    private volatile boolean stopped;
     private boolean producerClosed;
     private final AtomicBoolean asyncAction = new AtomicBoolean();
     // null whenever no driver is blocked on this writer; allocated in isBlocked() and cleared in wake().
@@ -422,7 +425,38 @@ public final class IntoPageWriter {
         if (producer == null) {
             // Nothing is written, so there is nothing to settle.
             producerClosed = true;
+        } else {
+            driverContext.addStopHook(this::stop);
         }
+    }
+
+    /**
+     * An async {@code STOP}: nothing more is sent to the destination. The pages offered from now on are dropped, and so are the
+     * rows that were taken but not sent yet, so that the query can answer as soon as the bulks already in flight settle, with the
+     * statistics of the rows those wrote. What reaches this writer after a stop is also not what the query was asked to store,
+     * such as an aggregation over the rows that were read by then.
+     *
+     * <p>A write that has taken all its pages counts as cut too while its bulks have not settled, as the caller has to wait for
+     * their statistics.
+     *
+     * @return whether this cut a write that had not settled
+     */
+    private boolean stop() {
+        synchronized (this) {
+            if (stopped || (finished && sink.settled)) {
+                return false;
+            }
+            stopped = true;
+        }
+        // The writer is shared by the drivers of the node, which are all stopped
+        sink.writer.stop();
+        wake();
+        return true;
+    }
+
+    /** Whether an async {@code STOP} cut this write, which then has to be {@linkplain #finish() finished} without waiting for its input. */
+    boolean stopped() {
+        return stopped;
     }
 
     IntoStats stats() {
@@ -437,7 +471,7 @@ public final class IntoPageWriter {
 
     public void consume(Page page) {
         try {
-            if (producer != null && page.getPositionCount() > 0 && sink.failure.get() == null) {
+            if (producer != null && stopped == false && page.getPositionCount() > 0 && sink.failure.get() == null) {
                 int[] rows = rowsWithValidIds(page);
                 if (rows == null || rows.length > 0) {
                     if (asyncAction.compareAndSet(false, true)) {
@@ -648,7 +682,7 @@ public final class IntoPageWriter {
         if (producer == null) {
             return true;
         }
-        return finished ? sink.settled : producer.hasCapacity();
+        return finished ? sink.settled : stopped || producer.hasCapacity();
     }
 
     public synchronized boolean isFinished() {
@@ -671,8 +705,8 @@ public final class IntoPageWriter {
         }
 
         @Override
-        public void append(EscfBatchBuilder batch) {
-            PageToEscfBatch.append(batch, page, columns, types, idColumnPosition, rows);
+        public void append(EscfBulkWriter.Batch batch) {
+            PageToEscfBatch.append(batch.byColumn(), page, columns, types, idColumnPosition, rows);
         }
 
         @Override

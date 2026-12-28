@@ -20,6 +20,7 @@ import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.DocBlock;
+import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.Page;
@@ -65,6 +66,8 @@ import java.util.stream.Collectors;
 import java.util.stream.LongStream;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.lessThan;
 
 /**
  * Reads the children of real nested documents through {@link NestedChildren}, which picks and wraps the block loader of each
@@ -538,10 +541,14 @@ public class NestedChildLoadersTests extends ComputeTestCase {
                 position -> position != 0 || firstParentIsDone.test(rows) == false,
                 page -> {
                     IntVector parentPositions = page.<IntBlock>getBlock(0).asVector();
+                    DocVector childDocs = page.<DocBlock>getBlock(page.getBlockCount() - 1).asVector();
                     for (int p = 0; p < page.getPositionCount(); p++) {
+                        int parent = parentPositions.getInt(p);
+                        assertThat(childDocs.docs().getInt(p), lessThan(parentDocs[parent]));
+                        assertThat(childDocs.docs().getInt(p), greaterThan(parent == 0 ? -1 : parentDocs[parent - 1]));
                         List<Object> row = new ArrayList<>();
-                        row.add(parentPositions.getInt(p));
-                        for (int b = 1; b < page.getBlockCount(); b++) {
+                        row.add(parent);
+                        for (int b = 1; b < page.getBlockCount() - 1; b++) {
                             row.add(normalize(BlockUtils.toJavaObject(page.<Block>getBlock(b), p)));
                         }
                         rows.add(row);

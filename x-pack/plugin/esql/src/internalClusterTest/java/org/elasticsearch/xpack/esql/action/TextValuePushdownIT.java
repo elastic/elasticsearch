@@ -12,6 +12,7 @@ import org.elasticsearch.compute.lucene.query.LuceneOperator;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.Before;
 
 import java.util.List;
@@ -153,9 +154,15 @@ public class TextValuePushdownIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    /** The rows the Lucene source handed to the compute engine, which a pushed predicate has already narrowed. */
+    /**
+     * The rows the Lucene source handed to the compute engine, which a pushed predicate has already narrowed. The
+     * {@code source_pass} pragma is off: with it the source evaluates the predicate Lucene could not answer and emits only
+     * the rows that pass, so its rows would no longer tell what Lucene answered.
+     */
     private long rowsEmitted(String index, String tail) {
-        try (var response = run(syncEsqlQueryRequest("FROM " + index + " | " + tail + " | KEEP id").profile(true))) {
+        EsqlQueryRequest request = syncEsqlQueryRequest("FROM " + index + " | " + tail + " | KEEP id").profile(true);
+        request.pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.SOURCE_PASS.getKey(), false).build()));
+        try (var response = run(request)) {
             assertThat(response.profile(), notNullValue());
             long rows = 0;
             for (var driver : response.profile().drivers()) {

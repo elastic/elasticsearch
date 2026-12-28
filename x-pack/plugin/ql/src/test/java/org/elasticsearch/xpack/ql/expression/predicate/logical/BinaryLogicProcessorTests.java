@@ -11,6 +11,7 @@ import org.elasticsearch.common.io.stream.Writeable.Reader;
 import org.elasticsearch.test.AbstractWireSerializingTestCase;
 import org.elasticsearch.xpack.ql.expression.gen.processor.ConstantProcessor;
 import org.elasticsearch.xpack.ql.expression.gen.processor.Processor;
+import org.elasticsearch.xpack.ql.expression.predicate.logical.BinaryLogicProcessor.BinaryLogicOperation;
 import org.elasticsearch.xpack.ql.expression.processor.Processors;
 
 public class BinaryLogicProcessorTests extends AbstractWireSerializingTestCase<BinaryLogicProcessor> {
@@ -34,7 +35,12 @@ public class BinaryLogicProcessorTests extends AbstractWireSerializingTestCase<B
 
     @Override
     protected BinaryLogicProcessor mutateInstance(BinaryLogicProcessor instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        BinaryLogicOperation operation = randomValueOtherThan(instance.function(), () -> randomFrom(BinaryLogicOperation.values()));
+        return new BinaryLogicProcessor(
+            new ConstantProcessor(randomFrom(Boolean.FALSE, Boolean.TRUE, null)),
+            new ConstantProcessor(randomFrom(Boolean.FALSE, Boolean.TRUE, null)),
+            operation
+        );
     }
 
     @Override

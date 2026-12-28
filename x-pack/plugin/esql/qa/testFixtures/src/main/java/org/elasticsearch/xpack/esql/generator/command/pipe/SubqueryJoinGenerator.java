@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.generator.command.CommandGenerator;
 import org.elasticsearch.xpack.esql.generator.command.source.FromGenerator;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -78,7 +79,7 @@ public class SubqueryJoinGenerator implements CommandGenerator {
             }
             throw ExceptionsHelper.convertToRuntime(probe.exception());
         }
-        if (probe.outputSchema().stream().allMatch(SubqueryJoinGenerator::usable)) {
+        if (probe.outputSchema().stream().allMatch(SubqueryJoinGenerator::returnable)) {
             return join(previousOutput, index, probe.outputSchema());
         }
         return joinSubquery(previousOutput, "FROM " + index, probe.outputSchema());
@@ -86,7 +87,7 @@ public class SubqueryJoinGenerator implements CommandGenerator {
 
     private CommandDescription joinSubquery(List<Column> left, String query, List<Column> right) {
         // Wildcard sources can be very wide and include columns a hash join cannot return, such as ranges.
-        List<Column> projected = right.stream().filter(SubqueryJoinGenerator::usable).toList();
+        List<Column> projected = right.stream().filter(SubqueryJoinGenerator::returnable).toList();
         if (projected.isEmpty()) {
             return EMPTY_DESCRIPTION;
         }
@@ -97,9 +98,22 @@ public class SubqueryJoinGenerator implements CommandGenerator {
         return join(left, "(" + query + " | KEEP " + keep + " | LIMIT 100)", projected);
     }
 
+    /** Whether the column can be a JOIN key. */
     private static boolean usable(Column column) {
         DataType type = DataType.fromTypeName(column.type());
         return EsqlQueryGenerator.fieldCanBeUsed(column) && type != null && AbstractInSubqueryJoin.isSubqueryJoinUnsupported(type) == false;
+    }
+
+    /**
+     * Whether the JOIN can return the right-side column. The right side of a JOIN never loads unmapped fields, so it has no
+     * {@code _unmapped_fields} column to keep.
+     */
+    private static boolean returnable(Column column) {
+        DataType type = DataType.fromTypeName(column.type());
+        return EsqlQueryGenerator.fieldCanBeUsed(column)
+            && EsqlQueryGenerator.isUnmappedFieldsColumn(column) == false
+            && type != null
+            && HashJoin.isSupportedPayloadType(type);
     }
 
     private static boolean compatible(Column left, Column right) {
@@ -112,6 +126,7 @@ public class SubqueryJoinGenerator implements CommandGenerator {
         List<Column> candidates = left.stream().filter(SubqueryJoinGenerator::usable).toList();
         Map<String, String> matches = new LinkedHashMap<>();
         for (Column column : right) {
+            // The right side can return columns of types that cannot be keys
             if (usable(column) == false) {
                 continue;
             }
@@ -154,10 +169,12 @@ public class SubqueryJoinGenerator implements CommandGenerator {
 
     /**
      * A sub-field of a flattened left column that the subquery names is also added to the left side, as an extra column.
+     * Only names that appear in the JOIN command count, so other extra columns still fail the check.
      * Remove this once https://github.com/elastic/elasticsearch/issues/170923 is fixed.
      */
-    private static boolean isLeakedFlattenedSubField(String name, List<Column> left) {
-        return left.stream().anyMatch(column -> "flattened".equals(column.type()) && name.startsWith(column.name() + "."));
+    private static boolean isLeakedFlattenedSubField(String name, List<Column> left, String join) {
+        return join.contains(name)
+            && left.stream().anyMatch(column -> "flattened".equals(column.type()) && name.startsWith(column.name() + "."));
     }
 
     @Override
@@ -179,7 +196,7 @@ public class SubqueryJoinGenerator implements CommandGenerator {
         List<?> expectedOrder = expected.stream().filter(name -> unmapped.equals(name) == false).toList();
         List<String> compared = actual.stream()
             .filter(name -> unmapped.equals(name) == false)
-            .filter(name -> expected.contains(name) || isLeakedFlattenedSubField(name, previousColumns) == false)
+            .filter(name -> expected.contains(name) || isLeakedFlattenedSubField(name, previousColumns, command.commandString()) == false)
             .toList();
         if (expectedOrder.equals(compared) == false || expected.contains(unmapped) != actual.contains(unmapped)) {
             return new ValidationResult(false, "Expected JOIN columns " + expected + ", got " + actual);

@@ -106,6 +106,12 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
      */
     private static final Set<String> UNMAPPED_FIELDS_LOAD_ERRORS = Set.of();
 
+    /**
+     * A JOIN on a subquery can read the TS or PROMQL index with FROM. That isn't supported, but fails with a 500:
+     * https://github.com/elastic/elasticsearch/issues/171752
+     */
+    private static final Set<String> TIME_SERIES_JOIN_ERRORS = Set.of("index pattern '.*' found with different index mode");
+
     private static final Map<GenerativeFeature, Set<String>> FEATURE_ALLOWED_ERRORS = Map.of(
         GenerativeFeature.SUBQUERIES,
         Set.of(
@@ -154,10 +160,15 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
             // $$field$converted_to$type reference that ExternalSourceResolver introduces when merging
             // schemas across heterogeneous sources (external parquet dataset + ES index).
             ".*Plan \\[AggregateExec\\[.*optimized incorrectly due to missing references.*\\$\\$.*\\$converted_to\\$.*",
-            // A LOOKUP JOIN on a dataset can't find its lookup index once a subquery reads an index
+            // A LOOKUP JOIN on a dataset can't find its lookup index once a subquery reads an index. Only the lookup indices are
+            // allowed, so a dataset that fails to resolve, which is reported the same way, still fails the test.
             // https://github.com/elastic/elasticsearch/issues/171753
-            "Unknown index \\[.*\\]"
+            "Unknown index \\[[^\\]]*_lookup\\]"
         ),
+        GenerativeFeature.METRICS,
+        TIME_SERIES_JOIN_ERRORS,
+        GenerativeFeature.PROMQL,
+        TIME_SERIES_JOIN_ERRORS,
         GenerativeFeature.EQL,
         Set.of(
             // EQL source columns of a type the EQL page converter cannot extract are unsupported, unlike under FROM
@@ -259,9 +270,6 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
 
         // TS-command tests (acceptable errors)
         "time-series.*the first aggregation.*is not allowed",
-        // A JOIN on a subquery can read the TS or PROMQL index with FROM. That isn't supported, but fails with a 500:
-        // https://github.com/elastic/elasticsearch/issues/171752
-        "index pattern '.*' found with different index mode",
         "count_star .* can't be used with TS command",
         "time_series aggregate.* can only be used with the TS command",
         "implicit time-series aggregation function",

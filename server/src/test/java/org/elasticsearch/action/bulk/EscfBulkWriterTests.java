@@ -465,6 +465,126 @@ public class EscfBulkWriterTests extends ESTestCase {
         assertThat(coordinatingBytes(service), equalTo(0L));
     }
 
+    /**
+     * Does what the bulk action does with the batch of a bulk: closes the original batch and counts the batch of the shard as
+     * coordinating bytes. Returns what to close when the bulk is answered.
+     */
+    private static Releasable scatter(EscfBulkService service, BulkRequest bulk, long shardBytes) {
+        Releasables.close(bulk.takePreBuiltBatches().values());
+        return service.indexingPressure().markCoordinatingOperationStarted(1, shardBytes, true);
+    }
+
+    private long builderBytes(EscfBulkWriter.Rows rows) throws IOException {
+        try (EscfBulkWriter.Batch reference = new EscfBulkWriter.Batch(recycler)) {
+            rows.append(reference);
+            return reference.ramBytesUsed();
+        }
+    }
+
+    private static long requestBytes(EscfBulkWriter.Rows rows) {
+        long bytes = 0;
+        for (int i = 0; i < rows.count(); i++) {
+            bytes += rows.request(i).ramBytesUsed();
+        }
+        return bytes;
+    }
+
+    public void testIndexingPressureCountsTheBatchOnceAfterTheBulkScattersIt() throws IOException {
+        EscfBulkService service = service(UNBOUNDED);
+        long contextBytes;
+        EscfBulkWriter writer;
+        try (var ignored = threadPool.getThreadContext().stashContext()) {
+            threadPool.getThreadContext().putHeader(USER, "user");
+            contextBytes = threadPool.getThreadContext().estimatedRequestContextBytes();
+            writer = writer(service, new EscfBulkWriter.Policy(randomIntBetween(1, 4), MAX_TARGET));
+        }
+        EscfBulkWriter.Rows rows = page(0, between(1, 100));
+        long builderBytes = builderBytes(rows);
+        long requestBytes = requestBytes(rows);
+        try (EscfBulkWriter.Producer producer = writer.newProducer()) {
+            producer.add(rows, false);
+        }
+        assertThat(coordinatingBytes(service), equalTo(builderBytes + requestBytes + contextBytes));
+        long shardBytes = between(1, 10_000);
+        Releasable shard = scatter(service, client.bulks.getFirst(), shardBytes);
+        // the writer's estimate still holds the batch, which node checks subtract
+        assertThat(breaker.getUsed(), equalTo(builderBytes + requestBytes));
+        assertThat(coordinatingBytes(service), equalTo(shardBytes + requestBytes + contextBytes));
+        shard.close();
+        answer();
+        assertThat(breaker.getUsed(), equalTo(0L));
+        assertThat(coordinatingBytes(service), equalTo(0L));
+        assertNull(writer.failure());
+    }
+
+    public void testScatteredBulkThatFailsReleasesItsIndexingPressureExactlyOnce() {
+        EscfBulkService service = service(UNBOUNDED);
+        EscfBulkWriter writer = writer(service, new EscfBulkWriter.Policy(1, MAX_TARGET));
+        try (EscfBulkWriter.Producer producer = writer.newProducer()) {
+            producer.add(page(0, between(1, 100)), false);
+        }
+        Releasable shard = scatter(service, client.bulks.getFirst(), between(1, 10_000));
+        shard.close();
+        client.fail(new IllegalStateException("boom"));
+        taskQueue.runAllRunnableTasks();
+        assertThat(writer.failure(), instanceOf(IllegalStateException.class));
+        assertThat(coordinatingBytes(service), equalTo(0L));
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    public void testBulkRejectedBeforeTakingItsBatchReleasesItsIndexingPressureExactlyOnce() {
+        EscfBulkService service = service(UNBOUNDED);
+        EscfBulkWriter writer = writer(service, new EscfBulkWriter.Policy(1, MAX_TARGET));
+        try (EscfBulkWriter.Producer producer = writer.newProducer()) {
+            producer.add(page(0, between(1, 100)), false);
+        }
+        assertThat(coordinatingBytes(service), greaterThan(0L));
+        client.fail(new EsRejectedExecutionException("rejected"));
+        taskQueue.runAllRunnableTasks();
+        assertThat(writer.failure(), instanceOf(EsRejectedExecutionException.class));
+        assertThat(coordinatingBytes(service), equalTo(0L));
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    public void testRowsCountedAfterATripAreCountedOnceAfterTheBulkScattersThem() throws IOException {
+        EscfBulkWriter.Policy policy = new EscfBulkWriter.Policy(3, MAX_TARGET);
+        EscfBulkWriter.Rows rows = page(0, 1);
+        long builderBytes = builderBytes(rows);
+        long oneBatch;
+        EscfBulkService unbounded = service(UNBOUNDED);
+        try (EscfBulkWriter.Producer producer = writer(unbounded, policy).newProducer()) {
+            producer.add(rows, false);
+            oneBatch = coordinatingBytes(unbounded);
+        }
+        answer();
+        // fits two batches, not three
+        EscfBulkService service = service(2 * oneBatch + oneBatch / 2);
+        EscfBulkWriter writer = writer(service, policy);
+        EscfBulkWriter.Producer first = writer.newProducer();
+        EscfBulkWriter.Producer second = writer.newProducer();
+        first.add(page(0, 1), false);
+        second.add(page(1, 1), false);
+        first.add(page(2, 1), false);
+        assertThat(service.indexingPressure().stats().getCoordinatingRejections(), equalTo(1L));
+        assertThat(client.bulks, hasSize(3));
+        assertThat(coordinatingBytes(service), equalTo(3 * oneBatch));
+
+        List<Releasable> shards = new ArrayList<>();
+        long shardBytes = between(1, 1000);
+        for (BulkRequest bulk : List.copyOf(client.bulks)) {
+            shards.add(scatter(service, bulk, shardBytes));
+        }
+        assertThat(coordinatingBytes(service), equalTo(3 * (oneBatch - builderBytes + shardBytes)));
+        Releasables.close(shards);
+        first.close();
+        second.close();
+        answer();
+        answer();
+        answer();
+        assertThat(coordinatingBytes(service), equalTo(0L));
+        assertNull(writer.failure());
+    }
+
     public void testIndexingPressureCountsTheContextOncePerBulk() {
         EscfBulkService service = service(UNBOUNDED);
         long contextBytes;

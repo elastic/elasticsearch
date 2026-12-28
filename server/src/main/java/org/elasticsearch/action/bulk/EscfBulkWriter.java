@@ -44,10 +44,11 @@ import java.util.function.Supplier;
  * order, as bulk slots free up.
  * <p>
  * Bulks and callbacks run in the thread context of the thread that created the writer. The memory of the batches is charged to
- * the task's breaker and to the node's coordinating {@link IndexingPressure} until their bulk is acknowledged. When either trips,
- * the writer sends every batch it holds and the producers wait for those rows to be sent. If the writer holds no rows, the trip
- * fails it. Its {@link ResponseHandler} chooses which failed items fail the writer. A failure, or {@link #close()}, drops the
- * rows not sent yet.
+ * the task's breaker and to the node's coordinating {@link IndexingPressure} until their bulk is acknowledged, except that
+ * indexing pressure stops counting a batch once the bulk scattered it, since it counts the shard requests from then on. When
+ * either trips, the writer sends every batch it holds and the producers wait for those rows to be sent. If the writer holds no
+ * rows, the trip fails it. Its {@link ResponseHandler} chooses which failed items fail the writer. A failure, or {@link #close()},
+ * drops the rows not sent yet.
  * <p>
  * The bulks fail while the cluster does not support batch indexing, so callers check
  * {@link ShardBatchIndexer#isBatchIndexingSupported} before they create a writer.
@@ -177,11 +178,15 @@ public final class EscfBulkWriter implements Releasable {
         }
 
         EscfBatch build() {
+            return build(() -> {});
+        }
+
+        EscfBatch build(Releasable afterClose) {
             if (byRow != null) {
-                return byRow.buildPartition(0);
+                return byRow.buildPartition(0, afterClose);
             }
             if (byColumn != null) {
-                return byColumn.build();
+                return byColumn.build(afterClose);
             }
             throw new IllegalStateException("no rows written");
         }
@@ -224,6 +229,9 @@ public final class EscfBulkWriter implements Releasable {
         private IndexingPressure.Coordinating forcedPressure;
         private long builderBytes;
         private long requestBytes;
+        // the bytes counted by each of the two operations
+        private long countedBytes;
+        private long forcedCountedBytes;
         // the context its bulk carries is counted in indexing pressure
         private boolean contextCounted;
         // its rows tripped the breaker or indexing pressure
@@ -239,6 +247,19 @@ public final class EscfBulkWriter implements Releasable {
                 forcedPressure = service.indexingPressure().createCoordinatingOperation(true);
             }
             return forcedPressure;
+        }
+
+        /**
+         * Gives back what indexing pressure counts for the batch, once the bulk closed it after scattering it into shard requests.
+         * Called at most once, before {@link #releasePressure()}.
+         */
+        void releaseBuilderPressure() {
+            long fromPressure = Math.min(builderBytes, countedBytes);
+            pressure.reduceBytes(fromPressure);
+            if (builderBytes > fromPressure) {
+                assert forcedPressure != null && forcedCountedBytes >= builderBytes - fromPressure;
+                forcedPressure.reduceBytes(builderBytes - fromPressure);
+            }
         }
 
         /**
@@ -515,12 +536,13 @@ public final class EscfBulkWriter implements Releasable {
         }
         long pressureBytes = chunk.contextCounted ? bytes : bytes + contextBytes;
         try {
-            tripped |= chargeOrForce(
-                bytes,
-                EsRejectedExecutionException.class,
-                () -> chunk.pressure.increment(operations, pressureBytes),
-                () -> chunk.forcedPressure().increment(operations, pressureBytes)
-            );
+            tripped |= chargeOrForce(bytes, EsRejectedExecutionException.class, () -> {
+                chunk.pressure.increment(operations, pressureBytes);
+                chunk.countedBytes += pressureBytes;
+            }, () -> {
+                chunk.forcedPressure().increment(operations, pressureBytes);
+                chunk.forcedCountedBytes += pressureBytes;
+            });
         } catch (RuntimeException e) {
             breaker.addWithoutBreaking(-bytes);
             charged.addAndGet(-bytes);
@@ -635,7 +657,7 @@ public final class EscfBulkWriter implements Releasable {
         // the rows are counted in indexing pressure already
         bulk.incrementalState(new BulkRequest.IncrementalState(Map.of(), true));
         try (chunk) {
-            EscfBatch batch = chunk.builder.build();
+            EscfBatch batch = chunk.builder.build(chunk::releaseBuilderPressure);
             // the bulk owns the batch from here on
             bulk.setPreBuiltBatches(Map.of(index, batch));
             for (int i = 0; i < chunk.requests.size(); i++) {

@@ -18,6 +18,7 @@ composed_of:
   - otel@settings
   - traces-otel@mappings
   - semconv-resource-to-ecs@mappings
+  - otel-client-session@mappings
   - otel-client-session@settings
   - traces@custom
   - traces-otel@custom

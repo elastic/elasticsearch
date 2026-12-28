@@ -32,12 +32,10 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsIdentifier;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsPattern;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
-import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
-import static org.hamcrest.Matchers.startsWith;
 
 /**
  * Tests for parsing the {@code EQL "<query>"} source command into an {@link UnresolvedEqlRelation}.
@@ -140,15 +138,11 @@ public class EqlCommandParsingTests extends AbstractStatementParserTests {
         assumeTrue("requires snapshot builds", Build.current().isSnapshot());
 
         expectError("EQL logs-* \"process where\"", expectedEqlParserError("process where", "1:14"));
-        ParsingException samplePipe = expectThrows(
-            ParsingException.class,
-            () -> query("EQL logs-* \"sample by c [a where true] [b where true] | head 2\"")
+        expectError(
+            "EQL logs-* \"sample by c [a where true] [b where true] | head 2\"",
+            "line 1:12: cannot parse EQL query [sample by c [a where true] [b where true] | head 2]: "
+                + "line 1:43 of the EQL query: Samples do not support pipes yet"
         );
-        assertThat(
-            samplePipe.getMessage(),
-            startsWith("line 1:12: cannot parse EQL query [sample by c [a where true] [b where true] | head 2]: line 1:")
-        );
-        assertThat(samplePipe.getMessage(), endsWith(" of the EQL query: Samples do not support pipes yet"));
     }
 
     public void testEqlParserErrorWithoutAPositionIsReportedWithoutOne() {

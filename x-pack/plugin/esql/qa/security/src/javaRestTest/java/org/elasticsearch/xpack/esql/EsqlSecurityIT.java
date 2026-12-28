@@ -117,6 +117,8 @@ public class EsqlSecurityIT extends ESRestTestCase {
         // Pinned so the data source and dataset authorization tests do not depend on the default, which is off on a
         // stateless release build.
         .setting(Federation.FEDERATION_ENABLED.getKey(), "true")
+        // a reader that isn't renewed goes away within a test
+        .setting("search.keep_alive_interval", "100ms")
         .rolesFile(Resource.fromClasspath("roles.yml"))
         .user("test-admin", "x-pack-test-password", "test-admin", true)
         .user("user1", "x-pack-test-password", "user1", false)
@@ -169,6 +171,11 @@ public class EsqlSecurityIT extends ESRestTestCase {
         .user("metadata1_alias_read2", "x-pack-test-password", "metadata1_alias_read2", false)
         .user("alias_user1", "x-pack-test-password", "alias_user1", false)
         .user("alias_user2", "x-pack-test-password", "alias_user2", false)
+        .user("alias_and_index_user", "x-pack-test-password", "alias_and_index_user", false)
+        .user("alerts_alias_user", "x-pack-test-password", "alerts_alias_user", false)
+        .user("alias_view_user", "x-pack-test-password", "alias_view_user", false)
+        .user("ts_alias_user", "x-pack-test-password", "ts_alias_user", false)
+        .user("failure_store_user", "x-pack-test-password", "failure_store_user", false)
         .user("logs_foo_all", "x-pack-test-password", "logs_foo_all", false)
         .user("logs_foo_16_only", "x-pack-test-password", "logs_foo_16_only", false)
         .user("logs_foo_after_2021", "x-pack-test-password", "logs_foo_after_2021", false)
@@ -1069,19 +1076,207 @@ public class EsqlSecurityIT extends ESRestTestCase {
     }
 
     /**
-     * A user with privileges on an alias only can't open a point in time on its index, so a query that needs a snapshot fails.
-     * Without the snapshot, it reads through the alias.
+     * A user with privileges on an alias only can't name the index behind it. The snapshot of the query opens on the alias, also
+     * when a wildcard matched it, and keeps its filter.
      */
     public void testAliasOnlyPrivilegesWithInlineStats() throws Exception {
-        String query = "from first-alias | inline stats total = sum(value) | stats rows = count(*), total = max(total)";
-        if (EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled()) {
-            ResponseException e = expectThrows(ResponseException.class, () -> runESQLCommand("alias_user1", query));
-            assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
-            assertThat(e.getMessage(), containsString("indices:data/read/open_point_in_time"));
-        } else {
-            Response resp = runESQLCommand("alias_user1", query);
+        for (String from : List.of("first-alias", "first-*", "first-*,index-*", "*,-lookup-*,-second-*")) {
+            Response resp = runESQLCommand(
+                "alias_user1",
+                "from " + from + " | where value is not null | inline stats total = sum(value) | stats rows = count(*), total = max(total)"
+            );
             assertOK(resp);
-            assertThat(entityAsMap(resp).get("values"), equalTo(List.of(List.of(1, 31.0))));
+            assertThat("from " + from, entityAsMap(resp).get("values"), equalTo(List.of(List.of(1, 31.0))));
+        }
+    }
+
+    /**
+     * The user reads one index through its alias only, and may name the other index that the wildcard matches.
+     */
+    public void testAliasNextToAWildcardThatGrantsAnIndexWithInlineStats() throws Exception {
+        String inlineStats = " | INLINE STATS c = COUNT(*) | STATS rows = COUNT(*), c = MAX(c)";
+        for (String from : List.of("first-alias,index-*", "first-*,index-*")) {
+            Response resp = runESQLCommand("alias_and_index_user", "FROM " + from + inlineStats);
+            assertThat(from, entityAsMap(resp).get("values"), equalTo(List.of(List.of(3, 3))));
+        }
+    }
+
+    /**
+     * Each pattern of the query opens under its own names, whichever way the query writes it.
+     */
+    public void testAliasOnlyPrivilegesWithASubqueryOverASecondPattern() throws Exception {
+        for (String from : List.of("first-alias", "first-*")) {
+            for (String second : List.of("lookup-first-alias", "lookup-first-*")) {
+                String query = "FROM " + from + " | WHERE org IN (FROM " + second + " | KEEP org) | KEEP value, org | LIMIT 10";
+                Response resp = runESQLCommand("alias_user1", query);
+                assertThat(query, entityAsMap(resp).get("values"), equalTo(List.of(List.of(31.0, "sales"))));
+            }
+        }
+    }
+
+    /**
+     * The request filter matches no index, so the first analysis knows no column and fails. The query is analyzed again without
+     * the filter, and its snapshot still opens on the alias.
+     */
+    public void testAliasOnlyPrivilegesAfterAnAnalysisWithoutTheFilter() throws Exception {
+        XContentBuilder json = JsonXContent.contentBuilder().startObject();
+        json.field("query", "FROM first-* | INLINE STATS total = COUNT(value) | STATS rows = COUNT(*), total = MAX(total) | LIMIT 10");
+        json.startObject("filter").startObject("range").startObject("value").field("gt", 1000).endObject().endObject().endObject();
+        Request request = new Request("POST", "_query");
+        request.setJsonEntity(Strings.toString(json.endObject()));
+        setUser(request, "alias_user1");
+        List<Object> noRows = Arrays.asList(0, null);
+        assertThat(entityAsMap(client().performRequest(request)).get("values"), equalTo(List.of(noRows)));
+    }
+
+    /**
+     * The alias points to a data stream, and its role filters the documents.
+     */
+    public void testAliasOnlyPrivilegesOnADataStreamWithInlineStats() throws Exception {
+        createDataStream();
+        String inlineStats = " | INLINE STATS c = COUNT(*) | STATS rows = COUNT(*), c = MAX(c)";
+        for (String from : List.of("alias-foo", "alias-*")) {
+            Response resp = runESQLCommand("logs_foo_after_2021_alias", "FROM " + from + inlineStats);
+            assertThat(from, entityAsMap(resp).get("values"), equalTo(List.of(List.of(1, 1))));
+        }
+        for (String from : List.of("logs-foo", "logs-*")) {
+            Response resp = runESQLCommand("logs_foo_all", "FROM " + from + inlineStats);
+            assertThat(from, entityAsMap(resp).get("values"), equalTo(List.of(List.of(2, 2))));
+        }
+    }
+
+    /**
+     * A view over an alias, read by a user whose privileges come through that alias only.
+     */
+    public void testAliasOnlyPrivilegesThroughAViewWithInlineStats() throws Exception {
+        createView("test-admin", "alias-view", "FROM first-alias");
+        Response resp = runESQLCommand(
+            "alias_view_user",
+            "FROM alias-view | INLINE STATS c = COUNT(*) | STATS rows = COUNT(*), c = MAX(c)"
+        );
+        assertThat(entityAsMap(resp).get("values"), equalTo(List.of(List.of(1, 1))));
+    }
+
+    /**
+     * A time series query, whose index the user can only name through its alias.
+     */
+    public void testAliasOnlyPrivilegesOnATimeSeriesIndexWithInlineStats() throws Exception {
+        Request create = new Request("PUT", "ts-idx");
+        create.setJsonEntity("""
+            {"settings": {"index.mode": "time_series", "index.routing_path": ["host"],
+                          "index.time_series.start_time": "2020-01-01T00:00:00Z", "index.time_series.end_time": "2030-01-01T00:00:00Z"},
+             "aliases": {"ts-alias": {}},
+             "mappings": {"properties": {"@timestamp": {"type": "date"},
+                                         "host": {"type": "keyword", "time_series_dimension": true},
+                                         "cpu": {"type": "double", "time_series_metric": "gauge"}}}}""");
+        assertOK(adminClient().performRequest(create));
+        Request bulk = new Request("POST", "ts-alias/_bulk");
+        bulk.addParameter("refresh", "true");
+        bulk.setJsonEntity("""
+            {"index":{}}
+            {"@timestamp":"2025-01-01T00:00:00Z","host":"a","cpu":1.0}
+            {"index":{}}
+            {"@timestamp":"2025-01-01T00:00:10Z","host":"b","cpu":2.0}
+            """);
+        assertOK(adminClient().performRequest(bulk));
+        Response resp = runESQLCommand("ts_alias_user", """
+            TS ts-alias
+            | STATS m = MAX(MAX_OVER_TIME(cpu)) BY host
+            | INLINE STATS t = SUM(m)
+            | STATS rows = COUNT(*), t = MAX(t)""");
+        assertThat(entityAsMap(resp).get("values"), equalTo(List.of(List.of(2, 3.0))));
+    }
+
+    /**
+     * A hidden alias that rolled over, whose concrete indices a role on the alias can't name.
+     */
+    public void testAliasOnlyPrivilegesOnAHiddenRolloverAliasWithInlineStats() throws Exception {
+        Request create = new Request("PUT", ".internal.alerts-test-000001");
+        create.setJsonEntity("""
+            {"aliases": {".alerts-test": {"is_hidden": true, "is_write_index": true}},
+             "mappings": {"properties": {"value": {"type": "double"}}}}""");
+        // the name of a hidden index starts with a dot, which warns
+        create.setOptions(RequestOptions.DEFAULT.toBuilder().setWarningsHandler(WarningsHandler.PERMISSIVE));
+        assertOK(adminClient().performRequest(create));
+        for (String batch : List.of("{\"index\":{}}\n{\"value\":1}\n{\"index\":{}}\n{\"value\":2}\n", "{\"index\":{}}\n{\"value\":3}\n")) {
+            Request bulk = new Request("POST", ".alerts-test/_bulk");
+            bulk.addParameter("refresh", "true");
+            bulk.setJsonEntity(batch);
+            assertOK(adminClient().performRequest(bulk));
+            Request rollover = new Request("POST", ".alerts-test/_rollover");
+            rollover.setOptions(RequestOptions.DEFAULT.toBuilder().setWarningsHandler(WarningsHandler.PERMISSIVE));
+            assertOK(adminClient().performRequest(rollover));
+        }
+        String inlineStats = " | INLINE STATS c = COUNT(*) | STATS rows = COUNT(*), c = MAX(c)";
+        for (String from : List.of(".alerts-test", ".alerts-test*", ".alerts-test,.alerts-test")) {
+            Response resp = runESQLCommand("alerts_alias_user", "FROM " + from + inlineStats);
+            assertThat(from, entityAsMap(resp).get("values"), equalTo(List.of(List.of(3, 3))));
+        }
+    }
+
+    /**
+     * The failure store of a data stream is read through the {@code ::failures} selector.
+     */
+    public void testFailureStoreSelectorWithInlineStats() throws Exception {
+        Request template = new Request("PUT", "_index_template/fs-template");
+        template.setJsonEntity("""
+            {"index_patterns": ["fs-*"], "data_stream": {},
+             "template": {"data_stream_options": {"failure_store": {"enabled": true}}}}""");
+        assertOK(adminClient().performRequest(template));
+        assertOK(adminClient().performRequest(new Request("PUT", "_data_stream/fs-foo")));
+        Request bad = new Request("POST", "fs-foo/_doc");
+        bad.addParameter("refresh", "true");
+        bad.setJsonEntity("{\"@timestamp\": \"not a date\"}");
+        assertOK(adminClient().performRequest(bad));
+        String inlineStats = " | INLINE STATS c = COUNT(*) | STATS rows = COUNT(*), c = MAX(c)";
+        for (String from : List.of("fs-foo::failures", "fs-*::failures")) {
+            Response resp = runESQLCommand("failure_store_user", "FROM " + from + inlineStats);
+            assertThat(from, entityAsMap(resp).get("values"), equalTo(List.of(List.of(1, 1))));
+        }
+    }
+
+    /**
+     * The branches and the fetch of a {@code FORK} read the snapshot through the alias.
+     */
+    public void testAliasOnlyPrivilegesWithAForkThatFetches() throws Exception {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        assumeTrue("the fetch_phase pragma needs a snapshot build", Build.current().isSnapshot());
+        EsqlResult fetched = assertFetchPhaseMatchesEager("alias_user1", """
+            FROM first-*
+            | FORK (WHERE value > 0 | SORT value DESC | LIMIT 5) (WHERE value > 1 | SORT value DESC | LIMIT 5)
+            | SORT value DESC, _fork
+            | LIMIT 5
+            | KEEP value, org, _fork""");
+        assertThat(fetched.values("org"), equalTo(List.of("sales", "sales")));
+    }
+
+    /**
+     * The query reads its index again three keep-alives after it opened its snapshot. The renewals keep the readers open until
+     * then, though the user can't name the index they renew.
+     */
+    public void testAliasOnlyPrivilegesRenewTheSnapshot() throws Exception {
+        assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        assumeTrue("delay() is only available in snapshot builds", Build.current().isSnapshot());
+        // the default can't be above the max
+        updateClusterSettings(
+            adminClient(),
+            Settings.builder().put("search.default_keep_alive", "1s").put("search.max_keep_alive", "2s").build()
+        );
+        try {
+            Response resp = runESQLCommand("alias_user1", """
+                FROM first-alias
+                | WHERE value IN (FROM first-alias | SORT value | LIMIT 1 | WHERE delay(6s) | KEEP value)
+                | KEEP value, org
+                | LIMIT 10""");
+            assertOK(resp);
+            Map<String, Object> result = entityAsMap(resp);
+            assertThat(result.get("values"), equalTo(List.of(List.of(31.0, "sales"))));
+            assertThat(result.get("is_partial"), equalTo(false));
+        } finally {
+            updateClusterSettings(
+                adminClient(),
+                Settings.builder().putNull("search.default_keep_alive").putNull("search.max_keep_alive").build()
+            );
         }
     }
 
@@ -1107,12 +1302,12 @@ public class EsqlSecurityIT extends ESRestTestCase {
         );
         createIndex("eql-events", Settings.EMPTY, """
             "properties":{"@timestamp":{"type":"date"},"event":{"properties":{"category":{"type":"keyword"}}},\
-            "message":{"type":"keyword"}}
+            "message":{"type":"keyword"},"host":{"type":"keyword"}}
             """);
         for (String doc : List.of("""
-            {"@timestamp":"2024-01-01T00:00:01Z","event":{"category":"process"},"message":"a"}""", """
-            {"@timestamp":"2024-01-01T00:00:02Z","event":{"category":"process"},"message":"b"}""", """
-            {"@timestamp":"2024-01-01T00:00:03Z","event":{"category":"network"},"message":"c"}""")) {
+            {"@timestamp":"2024-01-01T00:00:01Z","event":{"category":"process"},"message":"a","host":"h1"}""", """
+            {"@timestamp":"2024-01-01T00:00:02Z","event":{"category":"process"},"message":"b","host":"h1"}""", """
+            {"@timestamp":"2024-01-01T00:00:03Z","event":{"category":"network"},"message":"c","host":"h1"}""")) {
             Request indexDoc = new Request("POST", "/eql-events/_doc");
             indexDoc.setJsonEntity(doc);
             assertOK(client().performRequest(indexDoc));
@@ -1131,6 +1326,30 @@ public class EsqlSecurityIT extends ESRestTestCase {
         Response network = runESQLCommand("eql_dls_user", "EQL eql-events \"network where true\" WITH {\"size\": 100} | KEEP message");
         assertOK(network);
         assertThat(entityAsMap(network).get("values"), equalTo(List.of()));
+
+        for (String mode : List.of("sample", "sequence")) {
+            String acrossCategories = "EQL eql-events \""
+                + mode
+                + " by host [process where true] [network where true]\" WITH {\"size\": 100}"
+                + " | KEEP _sequence_stage, event.category | SORT _sequence_stage";
+            Response admin = runESQLCommand("test-admin", acrossCategories);
+            assertOK(admin);
+            assertThat(mode, entityAsMap(admin).get("values"), equalTo(List.of(List.of(0, "process"), List.of(1, "network"))));
+
+            Response hidden = runESQLCommand("eql_dls_user", acrossCategories);
+            assertOK(hidden);
+            assertThat(mode, entityAsMap(hidden).get("values"), equalTo(List.of()));
+
+            Response visible = runESQLCommand(
+                "eql_dls_user",
+                "EQL eql-events \""
+                    + mode
+                    + " by host [process where true] [process where true]\" WITH {\"size\": 100} | KEEP message"
+                    + " | SORT message"
+            );
+            assertOK(visible);
+            assertThat(mode, entityAsMap(visible).get("values"), equalTo(List.of(List.of("a"), List.of("b"))));
+        }
 
         // user2 has no privilege on eql-events: the EQL command is denied at resolution exactly like FROM.
         ResponseException denied = expectThrows(

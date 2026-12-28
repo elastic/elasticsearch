@@ -454,6 +454,115 @@ emp_no:integer | language_name:keyword
 10008          | French
 ;
 
+leftOuterJoinSubqueryThenSearchOnConvertedSubqueryColumnWithScore
+required_capability: join_on_subquery
+required_capability: metadata_score
+required_capability: fn_match_runtime_score
+// The search runs above the join and scores its point there.
+
+FROM employees METADATA _score
+| WHERE emp_no <= 10010
+| EVAL language_code = languages
+| LEFT OUTER JOIN (FROM languages_lookup) ON language_code
+| WHERE MATCH(TO_TEXT(language_name), "French")
+| KEEP emp_no, language_name, _score
+| SORT emp_no
+;
+
+emp_no:integer | language_name:keyword | _score:double
+10001          | French                | 1.0
+10008          | French                | 1.0
+;
+
+leftOuterJoinSubqueryThenSearchOnConvertedSubqueryColumnAndScoreFilter
+required_capability: join_on_subquery
+required_capability: metadata_score
+required_capability: fn_match_runtime_score
+required_capability: fix_score_predicate_pushed_below_join
+// The _score filter stays above the join with the search, so it sees the search's score, not the 0.0 baseline.
+
+FROM employees METADATA _score
+| WHERE emp_no <= 10010
+| EVAL language_code = languages
+| LEFT OUTER JOIN (FROM languages_lookup) ON language_code
+| WHERE MATCH(TO_TEXT(language_name), "French") AND _score > 0
+| KEEP emp_no, language_name, _score
+| SORT emp_no
+;
+
+emp_no:integer | language_name:keyword | _score:double
+10001          | French                | 1.0
+10008          | French                | 1.0
+;
+
+leftOuterJoinSubqueryThenSearchOrPredicateAndScoreFilter
+required_capability: join_on_subquery
+required_capability: metadata_score
+required_capability: fn_match_runtime_score
+required_capability: full_text_functions_disjunctions_compute_engine
+required_capability: fix_score_predicate_pushed_below_join
+// The _score filter stays above the join with the disjunction holding the search. 10003 passes the disjunction
+// without a search score, so the _score filter drops it.
+
+FROM employees METADATA _score
+| WHERE emp_no <= 10010
+| EVAL language_code = languages
+| LEFT OUTER JOIN (FROM languages_lookup) ON language_code
+| WHERE (MATCH(TO_TEXT(language_name), "French") OR emp_no == 10003) AND _score > 0
+| KEEP emp_no, language_name, _score
+| SORT emp_no
+;
+
+emp_no:integer | language_name:keyword | _score:double
+10001          | French                | 1.0
+10008          | French                | 1.0
+;
+
+leftOuterJoinSubqueryThenSearchAndScoreFilterOrPredicate
+required_capability: join_on_subquery
+required_capability: metadata_score
+required_capability: fn_match_runtime_score
+required_capability: fix_score_predicate_pushed_below_join
+// The disjunction reading _score stays above the join with the search, so 10001 passes on the search's score.
+// Below the join it would see the 0.0 baseline and only 10008 would pass, on emp_no.
+
+FROM employees METADATA _score
+| WHERE emp_no <= 10010
+| EVAL language_code = languages, language_name = "French"
+| LEFT OUTER JOIN (FROM languages_lookup) ON language_code
+| WHERE MATCH(TO_TEXT(language_name), "French")
+| WHERE _score > 0 OR emp_no > 10003
+| KEEP emp_no, language_name, _score
+| SORT emp_no
+;
+
+emp_no:integer | language_name:keyword | _score:double
+10001          | French                | 1.0
+10008          | French                | 1.0
+;
+
+innerJoinSubqueryThenSearchOnConvertedSubqueryColumnAndScoreFilter
+required_capability: join_on_subquery
+required_capability: inner_join_on_subquery
+required_capability: metadata_score
+required_capability: fn_match_runtime_score
+required_capability: fix_score_predicate_pushed_below_join
+// An INNER join also pushes its left filters below it, so the _score filter stays above it with the search.
+
+FROM employees METADATA _score
+| WHERE emp_no <= 10010
+| EVAL language_code = languages
+| INNER JOIN (FROM languages_lookup) ON language_code
+| WHERE MATCH(TO_TEXT(language_name), "French") AND _score > 0
+| KEEP emp_no, language_name, _score
+| SORT emp_no
+;
+
+emp_no:integer | language_name:keyword | _score:double
+10001          | French                | 1.0
+10008          | French                | 1.0
+;
+
 leftOuterJoinSubqueryThenInlineStats
 required_capability: join_on_subquery
 required_capability: inline_stats
@@ -518,6 +627,26 @@ FROM employees
 emp_no:integer | language_name:keyword | c:long
 10001          | French                | 1
 10002          | null                  | null
+;
+
+// The grouping reads first_name but returns an integer: the join must match the integer, not the keyword column.
+leftOuterJoinOnTypeChangingInlineStatsGrouping
+required_capability: join_on_subquery
+required_capability: inline_stats_fix_grouping_named_like_a_column_it_reads
+
+ROW first_name = 7
+| LEFT OUTER JOIN (
+    FROM employees
+    | WHERE emp_no <= 10005
+    | INLINE STATS c = COUNT(*) BY first_name = LENGTH(first_name)
+  ) ON first_name
+| KEEP emp_no, c
+| SORT emp_no
+;
+
+emp_no:integer | c:long
+10002          | 2
+10005          | 2
 ;
 
 leftOuterJoinSubqueryWithInSubqueryInSubquery

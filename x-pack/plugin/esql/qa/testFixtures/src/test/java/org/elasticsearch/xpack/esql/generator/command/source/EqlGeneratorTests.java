@@ -300,7 +300,7 @@ public class EqlGeneratorTests extends ESTestCase {
 
     public void testValidateOutputAcceptsMatchingSequenceOutput() {
         Branch branch = new Branch(Mode.SEQUENCE, 2, 1, List.of("_id"));
-        List<Column> columns = columns("_sequence", "_sequence_stage", "join_keys", "host", "_id");
+        List<Column> columns = columns("_sequence", "_sequence_stage", "_join_keys", "host", "_id");
         List<List<Object>> output = List.of(List.of(0, 0, "a", "h", "1"), List.of(0, 1, "a", "h", "2"));
         assertTrue(validate(branch, false, columns, output).success());
     }
@@ -313,7 +313,7 @@ public class EqlGeneratorTests extends ESTestCase {
     public void testValidateOutputRejectsANegativeSequence() {
         Branch branch = new Branch(Mode.SAMPLE, 2, EqlGenerator.DEFAULT_SIZE, List.of());
         List<List<Object>> output = List.of(row(-1, 0, "a"));
-        ValidationResult result = validate(branch, false, columns("_sequence", "_sequence_stage", "join_keys"), output);
+        ValidationResult result = validate(branch, false, columns("_sequence", "_sequence_stage", "_join_keys"), output);
         assertFalse(result.success());
         assertThat(result.errorMessage(), containsString("_sequence must be a non-negative number"));
     }
@@ -328,7 +328,7 @@ public class EqlGeneratorTests extends ESTestCase {
     public void testValidateOutputRejectsANonNumericSequence() {
         Branch branch = new Branch(Mode.SEQUENCE, 2, EqlGenerator.DEFAULT_SIZE, List.of());
         List<List<Object>> output = List.of(row("x", 0, "a"));
-        ValidationResult result = validate(branch, false, columns("_sequence", "_sequence_stage", "join_keys"), output);
+        ValidationResult result = validate(branch, false, columns("_sequence", "_sequence_stage", "_join_keys"), output);
         assertFalse(result.success());
         assertThat(result.errorMessage(), containsString("_sequence must be a non-negative number"));
     }
@@ -336,7 +336,7 @@ public class EqlGeneratorTests extends ESTestCase {
     public void testValidateOutputRejectsStageOutsideTheQueryStages() {
         Branch branch = new Branch(Mode.SEQUENCE, 2, EqlGenerator.DEFAULT_SIZE, List.of());
         List<List<Object>> output = List.of(row(0, 2, "a"));
-        ValidationResult result = validate(branch, false, columns("_sequence", "_sequence_stage", "join_keys"), output);
+        ValidationResult result = validate(branch, false, columns("_sequence", "_sequence_stage", "_join_keys"), output);
         assertFalse(result.success());
         assertThat(result.errorMessage(), containsString("_sequence_stage must be in [0, 2)"));
     }

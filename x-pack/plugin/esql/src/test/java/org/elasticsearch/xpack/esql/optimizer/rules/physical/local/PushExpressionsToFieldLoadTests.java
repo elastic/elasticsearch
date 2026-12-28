@@ -807,7 +807,10 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
 
     private TestPlannerOptimizer nestedPlannerOptimizer() {
         assumeTrue("NESTED_ANY needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
-        return new TestPlannerOptimizer(config, nestedAnalyzer(NestedPredicate.VERSION).configuration(config).buildAnalyzer());
+        return new TestPlannerOptimizer(
+            config,
+            nestedAnalyzer(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE).configuration(config).buildAnalyzer()
+        );
     }
 
     // ---- Fork test ----

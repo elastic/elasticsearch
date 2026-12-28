@@ -33,11 +33,20 @@ public final class PotentiallyUnmappedSingleTypeEsField extends TypeConflictedFi
     private final Set<String> mappedIndices;
 
     public PotentiallyUnmappedSingleTypeEsField(EsField mappedField, Set<String> mappedIndices) {
+        this(mappedField, mappedIndices, new TreeMap<>());
+    }
+
+    private PotentiallyUnmappedSingleTypeEsField(EsField mappedField, Set<String> mappedIndices, Map<String, EsField> properties) {
         // Without widening, mappingAsAttributes (which swaps any non-widened small-numeric field for a plain widened one) would replace
         // this PUNK wrapper, losing the unmapped leg and fallback.
-        super(mappedField.getName(), mappedField.getDataType().widenSmallNumeric(), new TreeMap<>(), false, TimeSeriesFieldType.UNKNOWN);
+        super(mappedField.getName(), mappedField.getDataType().widenSmallNumeric(), properties, false, TimeSeriesFieldType.UNKNOWN);
         this.mappedField = mappedField;
         this.mappedIndices = Set.copyOf(mappedIndices);
+    }
+
+    @Override
+    public EsField withProperties(Map<String, EsField> newProperties) {
+        return new PotentiallyUnmappedSingleTypeEsField(mappedField, mappedIndices, newProperties);
     }
 
     public EsField mappedField() {

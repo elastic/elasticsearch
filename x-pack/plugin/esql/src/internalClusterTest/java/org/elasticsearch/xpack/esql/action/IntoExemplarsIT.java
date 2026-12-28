@@ -122,6 +122,12 @@ public class IntoExemplarsIT extends AbstractEsqlIntegTestCase {
         try (EsqlQueryResponse readBack = run("FROM " + DESTINATION + keep)) {
             assertThat(getValuesList(readBack), equalTo(exemplars));
         }
+        // The document of an exemplar is a column like the others, so what is not a column of its own, such as the attributes, is
+        // written too
+        String source = " | KEEP exemplar_source.trace_id, exemplar_source.attributes.cpu | SORT exemplar_source.trace_id";
+        try (EsqlQueryResponse readBack = run("FROM " + DESTINATION + source)) {
+            assertThat(getValuesList(readBack), equalTo(List.of(List.of("trace-0", "cpu0"), List.of("trace-1", "cpu1"))));
+        }
     }
 
     /** A limit in the setting is on the exemplars that are written: the most recent ones. */
@@ -151,7 +157,7 @@ public class IntoExemplarsIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    /** The destination maps the columns of an exemplar and nothing else: the {@code _source} column is metadata, which is not written. */
+    /** The destination maps the columns of an exemplar and nothing else: its document is the object {@code exemplar_source}. */
     private void createDestination() {
         assertAcked(indicesAdmin().prepareCreate(DESTINATION).setMapping("""
             {
@@ -161,7 +167,17 @@ public class IntoExemplarsIT extends AbstractEsqlIntegTestCase {
                 "metric_name": { "type": "keyword" },
                 "value": { "type": "double" },
                 "trace_id": { "type": "keyword" },
-                "span_id": { "type": "keyword" }
+                "span_id": { "type": "keyword" },
+                "exemplar_source": {
+                  "properties": {
+                    "@timestamp": { "type": "date" },
+                    "attributes": { "properties": { "cpu": { "type": "keyword" } } },
+                    "metric_name": { "type": "keyword" },
+                    "value": { "type": "double" },
+                    "trace_id": { "type": "keyword" },
+                    "span_id": { "type": "keyword" }
+                  }
+                }
               }
             }"""));
     }

@@ -303,7 +303,30 @@ public class NestedExpandFullTextIT extends AbstractEsqlIntegTestCase {
         String query = "FROM attrs_long, attrs_flattened | NESTED_EXPAND items | WHERE MATCH(items.attrs.score, \"not-a-number\") "
             + "| KEEP items.attrs.score";
         Exception e = expectThrows(Exception.class, () -> run(query).close());
-        assertThat(e.getMessage(), containsString("a key of a flattened field"));
+        assertThat(
+            e.getMessage(),
+            containsString("NESTED_EXPAND cannot search [items.attrs.score] with [MATCH]: it is a [keyword] field in [attrs_flattened")
+        );
+    }
+
+    public void testSearchOfAKeyOfAFlattenedFieldOfAKeywordColumnSearchesIt() {
+        assumeTrue("flattened keys are behind a feature flag", EsqlCapabilities.Cap.FLATTENED_KEYS.isEnabled());
+        assertAcked(prepareCreate("labels_keyword").setMapping("""
+            {"properties": {"items": {"type": "nested", "properties": {"attrs": {"properties": {"label": {"type": "keyword"}}}}}}}
+            """));
+        assertAcked(prepareCreate("labels_flattened").setMapping("""
+            {"properties": {"items": {"type": "nested", "properties": {"attrs": {"type": "flattened"}}}}}
+            """));
+        prepareIndex("labels_keyword").setId("1").setSource("""
+            {"items": [{"attrs": {"label": "red"}}, {"attrs": {"label": "blue"}}]}""", XContentType.JSON).get();
+        prepareIndex("labels_flattened").setId("1").setSource("""
+            {"items": [{"attrs": {"label": "red"}}, {"attrs": {"label": "green"}}]}""", XContentType.JSON).get();
+        refresh("labels_keyword", "labels_flattened");
+        String query = "FROM labels_* METADATA _index | NESTED_EXPAND items | WHERE MATCH(items.attrs.label, \"red\") "
+            + "| KEEP _index, items.attrs.label | SORT _index";
+        try (EsqlQueryResponse response = run(query)) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of("labels_flattened", "red"), List.of("labels_keyword", "red"))));
+        }
     }
 
     public void testSearchOrOfAnEvalOverTheExpansionKeepsTheSearchOfTheChildDocuments() {

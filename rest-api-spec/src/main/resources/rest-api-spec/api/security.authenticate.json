@@ -1,7 +1,7 @@
 {
   "security.authenticate": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-authenticate",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-authenticate",
       "description": "Authenticate a user"
     },
     "stability": "stable",

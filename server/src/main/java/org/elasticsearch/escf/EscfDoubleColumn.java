@@ -67,12 +67,6 @@ final class EscfDoubleColumn extends AbstractFixed64Column {
         return lexicalForms.getStringValue(row);
     }
 
-    /** The stored spelling of the value at {@code row}, or {@code null} when its canonical rendering is its spelling. */
-    @Nullable
-    BytesRef lexicalForm(int row) {
-        return hasLexicalForm(row) ? lexicalForms.getBinaryValue(row) : null;
-    }
-
     private boolean hasLexicalForm(int row) {
         return lexicalForms != null && lexicalForms.valueLength(row) > 0;
     }
@@ -80,6 +74,15 @@ final class EscfDoubleColumn extends AbstractFixed64Column {
     @Override
     public EscfColumnCursor cursor() {
         return new DoubleCursor(this);
+    }
+
+    /**
+     * A cursor over the stored spellings alone, row for row with the values, for a caller that reads the values some other way; a
+     * row without a stored spelling has a zero {@link EscfColumnCursor#valueLength()}. {@code null} when no row has one.
+     */
+    @Nullable
+    EscfColumnCursor lexicalFormsCursor() {
+        return lexicalForms == null ? null : lexicalForms.cursor();
     }
 
     /**
@@ -124,12 +127,19 @@ final class EscfDoubleColumn extends AbstractFixed64Column {
 
         /**
          * The stored spelling of the current value, or {@code null} when its canonical rendering is its spelling. As with
-         * {@link #binaryValue(BytesRef)}, the returned ref must not be modified and may be {@code scratch} itself.
+         * {@link #binaryValue(BytesRef)}, the returned ref may be {@code scratch} itself, and the bytes it points to must not be
+         * modified but stay valid as long as the column does.
          */
         @Nullable
         BytesRef lexicalFormBytes(BytesRef scratch) {
             final EscfColumnCursor spelling = lexicalForm();
             return spelling == null ? null : spelling.binaryValue(scratch);
+        }
+
+        /** The cursor over the spellings, moved up to this cursor's {@link #row()}; only for a column that has spellings. */
+        private EscfColumnCursor lexicalFormsAtRow() {
+            lexicalForms.advanceTo(row());
+            return lexicalForms;
         }
 
         @Nullable
@@ -144,13 +154,21 @@ final class EscfDoubleColumn extends AbstractFixed64Column {
     }
 
     @Override
-    EscfColumn sliceInternal(int from, int count) {
+    EscfColumn sliceInternal(@Nullable EscfColumnCursor fromCursor, EscfColumnCursor toCursor) {
+        final int from = fromCursor == null ? 0 : fromCursor.row();
+        final int count = toCursor.row() - from;
         return new EscfDoubleColumn(
             count,
             windowValidity(validity, from, count),
             data.slice(from * 8, count * 8),
-            lexicalForms == null ? null : (EscfStringColumn) lexicalForms.sliceInternal(from, count)
+            lexicalForms == null ? null : sliceLexicalForms((DoubleCursor) fromCursor, (DoubleCursor) toCursor)
         );
+    }
+
+    /** Cuts the spellings of the rows between the cursors, from the cursors over the spellings that walk along with them. */
+    private static EscfStringColumn sliceLexicalForms(@Nullable DoubleCursor from, DoubleCursor to) {
+        final EscfColumnCursor end = to.lexicalFormsAtRow();
+        return (EscfStringColumn) (from == null ? end.slice() : end.slice(from.lexicalFormsAtRow()));
     }
 
     @Override

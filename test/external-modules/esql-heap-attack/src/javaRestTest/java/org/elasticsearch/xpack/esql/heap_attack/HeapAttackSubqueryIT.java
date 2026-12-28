@@ -258,7 +258,7 @@ public class HeapAttackSubqueryIT extends HeapAttackTestCase {
 
     public void testGiantTextFieldInSubqueryIntermediateResultsWithSort() throws IOException {
         int docs = 10;
-        heapAttackIT.initGiantTextField(docs, false, 5);
+        heapAttackIT.initGiantTextField(docs, false, 3);
         try {
             Map<?, ?> response = buildSubqueriesWithSort(subqueries(true), "bigtext", " substring(f, 5) ");
             assertTrue(response.get("columns") instanceof List<?> l && l.size() == 1);

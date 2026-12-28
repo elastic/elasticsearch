@@ -13,6 +13,9 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FilterDirectory;
 import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.RamUsageEstimator;
+import org.elasticsearch.common.Strings;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 
 import java.io.IOException;
 import java.util.Objects;
@@ -40,9 +43,13 @@ import java.util.function.Supplier;
  *
  * <p>Each state reports the heap it holds, as {@link Accountable}, and this directory reports their sum. What a state holds
  * only while the shard is written to it releases on {@link ShardCodecState#releaseTransientState}, which
- * {@link #releaseTransientState} calls when the shard goes inactive, and {@link #close} when the {@code Store} closes.
+ * {@link #releaseTransientState} calls when the shard goes inactive, and {@link #close} when the {@code Store} closes. Release
+ * is best effort: a state that fails to release is logged and does not stop the others from releasing, or the directory from
+ * closing.
  */
 public final class ShardCodecStateDirectory extends DelegatingByteSizeDirectory implements Accountable {
+
+    private static final Logger logger = LogManager.getLogger(ShardCodecStateDirectory.class);
 
     private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(ShardCodecStateDirectory.class)
         + RamUsageEstimator.shallowSizeOfInstance(ConcurrentHashMap.class);
@@ -95,7 +102,13 @@ public final class ShardCodecStateDirectory extends DelegatingByteSizeDirectory 
     /** Releases each state's transient state, see {@link ShardCodecState#releaseTransientState}. */
     public void releaseTransientState() {
         for (ShardCodecState state : states.values()) {
-            state.releaseTransientState();
+            try {
+                state.releaseTransientState();
+            } catch (Exception e) {
+                // no state is expected to throw here, so this is a bug; WARN rather than DEBUG, as it may leave memory or
+                // circuit breaker reservations held until the store closes
+                logger.warn(() -> Strings.format("failed to release transient state of [%s]", state.getClass().getName()), e);
+            }
         }
     }
 

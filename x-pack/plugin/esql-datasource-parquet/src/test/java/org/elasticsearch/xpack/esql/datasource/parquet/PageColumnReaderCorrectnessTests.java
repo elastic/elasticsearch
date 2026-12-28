@@ -1930,9 +1930,10 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
 
     /**
      * With the V2 writer, parquet-mr falls back from dictionary to DELTA_BYTE_ARRAY rather than PLAIN. A batch that
-     * starts on such a page leaves the ordinal path for the required/optional readers, whose slow path decodes the
-     * delta pages. Batches on the dictionary pages stay ordinal, the batch that straddles the switch stays correct,
-     * and so does a sparse read whose first page, past the skipped ones, is a fallback page.
+     * starts on such a page leaves the ordinal path for the required/optional readers, whose native bulk delta path
+     * decodes directly into {@link DirectBytesRefVector}. Batches on the dictionary pages stay ordinal, the batch
+     * that straddles the switch stays correct, and so does a sparse read whose first page, past the skipped ones, is
+     * a fallback page.
      */
     public void testDictionaryFallbackDeltaPagesV2() throws IOException {
         for (boolean optional : new boolean[] { false, true }) {
@@ -1941,10 +1942,10 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
             int dictRows = dictionaryEncodedRows(data, Encoding.DELTA_BYTE_ARRAY);
             assertThat("nulls must stay on the dictionary pages", dictRows, greaterThan(NULLABLE_ROWS));
             IntFunction<BytesRef> expected = row -> asBytesRef(valueFor.apply(row));
-            assertMixedRead(data, dictRows, 0, dictRows, expected, -1, BlockKind.SLOW);
-            assertMixedRead(data, dictRows, 0, randomIntBetween(2, MIXED_ROWS), expected, -1, BlockKind.SLOW);
+            assertMixedRead(data, dictRows, 0, dictRows, expected, -1, BlockKind.DIRECT);
+            assertMixedRead(data, dictRows, 0, randomIntBetween(2, MIXED_ROWS), expected, -1, BlockKind.DIRECT);
             int sparseStart = randomFrom(fallbackPageStarts(data, dictRows));
-            assertMixedRead(data, dictRows, sparseStart, randomIntBetween(2, MIXED_ROWS), expected, -1, BlockKind.SLOW);
+            assertMixedRead(data, dictRows, sparseStart, randomIntBetween(2, MIXED_ROWS), expected, -1, BlockKind.DIRECT);
             assertOptimizedMatchesBaseline(data, List.of("s"));
         }
     }
@@ -3413,7 +3414,7 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
 
     /**
      * Verifies {@code fallbackReader} is dropped immediately when advancing from a fallback page
-     * ({@code DELTA_BYTE_ARRAY}) to a native page ({@code PLAIN}) and on {@code close()}, so retired
+     * ({@code DELTA_LENGTH_BYTE_ARRAY}) to a native page ({@code PLAIN}) and on {@code close()}, so retired
      * page buffers are not pinned across subsequent native pages.
      */
     public void testFallbackReaderClearedAcrossTransitionToPlainPage() throws IOException {
@@ -3427,13 +3428,13 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
 
         byte[] delta0Bytes;
         byte[] delta2Bytes;
-        try (DeltaByteArrayWriter w = new DeltaByteArrayWriter(1024, 1024, HeapByteBufferAllocator.getInstance())) {
+        try (DeltaLengthByteArrayValuesWriter w = new DeltaLengthByteArrayValuesWriter(1024, 1024, HeapByteBufferAllocator.getInstance())) {
             for (String s : page0) {
                 w.writeBytes(Binary.fromString(s));
             }
             delta0Bytes = w.getBytes().toByteArray();
         }
-        try (DeltaByteArrayWriter w = new DeltaByteArrayWriter(1024, 1024, HeapByteBufferAllocator.getInstance())) {
+        try (DeltaLengthByteArrayValuesWriter w = new DeltaLengthByteArrayValuesWriter(1024, 1024, HeapByteBufferAllocator.getInstance())) {
             for (String s : page2) {
                 w.writeBytes(Binary.fromString(s));
             }
@@ -3454,7 +3455,7 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
                 page0.length,
                 BytesInput.empty(),
                 BytesInput.empty(),
-                Encoding.DELTA_BYTE_ARRAY,
+                Encoding.DELTA_LENGTH_BYTE_ARRAY,
                 BytesInput.from(delta0Bytes),
                 new IntStatistics()
             ),
@@ -3474,7 +3475,7 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
                 page2.length,
                 BytesInput.empty(),
                 BytesInput.empty(),
-                Encoding.DELTA_BYTE_ARRAY,
+                Encoding.DELTA_LENGTH_BYTE_ARRAY,
                 BytesInput.from(delta2Bytes),
                 new IntStatistics()
             )
@@ -3505,10 +3506,10 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
         List<Block> retained = new ArrayList<>();
         try (PageColumnReader pcr = new PageColumnReader(pr, desc, info, RowRanges.all(12))) {
             retained.add(pcr.readBatch(2, factory));
-            assertNotNull("DELTA_BYTE_ARRAY page must install fallbackReader", pcr.fallbackReaderForTest());
+            assertNotNull("DELTA_LENGTH_BYTE_ARRAY page must install fallbackReader", pcr.fallbackReaderForTest());
 
             retained.add(pcr.readBatch(2, factory));
-            assertNotNull("still on DELTA_BYTE_ARRAY page 0", pcr.fallbackReaderForTest());
+            assertNotNull("still on DELTA_LENGTH_BYTE_ARRAY page 0", pcr.fallbackReaderForTest());
 
             retained.add(pcr.readBatch(2, factory));
             assertNull("transitioning to PLAIN page must clear fallbackReader", pcr.fallbackReaderForTest());
@@ -3517,7 +3518,7 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
             assertNull("remaining PLAIN page must keep fallbackReader cleared", pcr.fallbackReaderForTest());
 
             retained.add(pcr.readBatch(2, factory));
-            assertNotNull("second DELTA_BYTE_ARRAY page must install fallbackReader", pcr.fallbackReaderForTest());
+            assertNotNull("second DELTA_LENGTH_BYTE_ARRAY page must install fallbackReader", pcr.fallbackReaderForTest());
 
             pcr.close();
             assertNull("close() must clear fallbackReader", pcr.fallbackReaderForTest());

@@ -136,7 +136,7 @@ final class ListExpander implements Releasable {
             super(name, info.descriptor(), pages, breaker, MissingElements.of(plan, plan.structDefLevel(slot), breaker));
             this.slot = slot;
             // No row ranges: they are file rows, and the positions of a child are entries.
-            this.values = PageColumnReader.ofListChild(this.pages, info.descriptor(), info, name, coercion, sink);
+            this.values = PageColumnReader.ofListChild(this.pages, info.descriptor(), info, name, coercion, sink, breaker);
         }
 
         /** The decoder asks for the next page, which it does when it holds none: every entry of the one before was read. */

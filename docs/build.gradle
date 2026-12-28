@@ -1,4 +1,5 @@
 import org.elasticsearch.gradle.VersionProperties
+import org.elasticsearch.gradle.internal.ProjectDirectoriesService
 import org.elasticsearch.gradle.internal.doc.DocSnippetTask
 
 /*
@@ -87,11 +88,11 @@ def docsUnitTest = sourceSets.getByName('test')
 
 dependencies {
   // build the cluster with all non-repository plugins
-  project.rootProject.subprojects.findAll { it.parent.path == ':plugins' }.each { subproj ->
-    if (subproj.path.startsWith(':plugins:repository-')) {
+  ProjectDirectoriesService.of(project).getChildPaths(':plugins').each { pluginPath ->
+    if (pluginPath.startsWith(':plugins:repository-')) {
       return
     }
-    clusterPlugins(project(subproj.path))
+    clusterPlugins(project(pluginPath))
   }
   testImplementation project(':test:framework')
 }

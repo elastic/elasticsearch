@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
+import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
@@ -568,6 +569,59 @@ public class PushFiltersToSourceTests extends ESTestCase {
         };
         registry.registerLazy("parquet", (settings, blockFactory) -> parquet, null, null);
         return registry;
+    }
+
+    public void testMultivaluedColumnNamesTranslatedToPhysicalOnPushdownSupport() {
+        FieldAttribute logicalTags = fieldAttr("my_tags", DataType.KEYWORD);
+        FieldAttribute id = fieldAttr("id");
+        Map<String, Object> sourceMetadata = SourceStatisticsSerializer.stampMultivaluedColumns(Map.of(), List.of("my_tags"));
+        ExternalSourceExec source = new ExternalSourceExec(
+            SRC,
+            "file:///test.parquet",
+            "parquet",
+            List.of(id, logicalTags),
+            Map.of(),
+            sourceMetadata,
+            null,
+            null
+        ).withDeclaredReadSpec(DeclaredReadSpec.of(Map.of("my_tags", "raw_tags"), Map.of(), Set.of()));
+
+        Equals eqTags = new Equals(SRC, logicalTags, new Literal(SRC, new BytesRef("x"), DataType.KEYWORD));
+        Equals eqId = new Equals(SRC, id, intLiteral(1));
+        FilterExec filter = new FilterExec(SRC, source, new And(SRC, eqId, eqTags));
+
+        List<Set<String>> capturedMvCols = new ArrayList<>();
+        FormatReader mvAwareReader = new DroppingStubReader() {
+            @Override
+            public FilterPushdownSupport filterPushdownSupport() {
+                return new FilterPushdownSupport() {
+                    @Override
+                    public PushdownResult pushFilters(List<Expression> filters) {
+                        return new PushdownResult("opaque", filters, List.of());
+                    }
+
+                    @Override
+                    public FilterPushdownSupport withMultivaluedColumns(Set<String> mvCols) {
+                        capturedMvCols.add(mvCols);
+                        return new FilterPushdownSupport() {
+                            @Override
+                            public PushdownResult pushFilters(List<Expression> filters) {
+                                List<Expression> rem = filters.stream()
+                                    .filter(e -> e.references().stream().anyMatch(a -> mvCols.contains(a.name())))
+                                    .toList();
+                                return new PushdownResult("opaque", filters, rem);
+                            }
+                        };
+                    }
+                };
+            }
+        };
+        FormatReaderRegistry reg = new FormatReaderRegistry(null);
+        reg.registerLazy("parquet", (s, bf) -> mvAwareReader, null, null);
+        PhysicalPlan result = applyRule(filter, reg);
+        assertEquals(List.of(Set.of("raw_tags")), capturedMvCols);
+        assertTrue("RECHECK MV conjunct must keep FilterExec", result instanceof FilterExec);
+        assertEquals(eqTags, ((FilterExec) result).condition());
     }
 
     private static FieldAttribute fieldAttr(String name) {

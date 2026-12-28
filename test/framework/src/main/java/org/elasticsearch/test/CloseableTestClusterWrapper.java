@@ -9,7 +9,9 @@
 
 package org.elasticsearch.test;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.collect.Iterators;
+import org.elasticsearch.core.IOUtils;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -33,5 +35,29 @@ public record CloseableTestClusterWrapper(TestCluster testCluster) implements Cl
 
     public static Iterable<Closeable> wrap(TestCluster... clusters) {
         return wrap(() -> Iterators.forArray(clusters));
+    }
+
+    /**
+     * Closes every node or cluster even if closing an earlier one fails, adding later failures as suppressed. Unlike
+     * {@link IOUtils#close(Iterable)}, this continues past an {@link AssertionError}, such as a node shutdown timeout.
+     */
+    static void closeAll(Iterable<? extends Closeable> closeables) throws IOException {
+        Throwable failure = null;
+        for (Closeable closeable : closeables) {
+            try {
+                closeable.close();
+            } catch (IOException | RuntimeException | AssertionError e) {
+                failure = ExceptionsHelper.useOrSuppress(failure, e);
+            }
+        }
+        if (failure instanceof IOException e) {
+            throw e;
+        }
+        if (failure instanceof RuntimeException e) {
+            throw e;
+        }
+        if (failure instanceof AssertionError e) {
+            throw e;
+        }
     }
 }

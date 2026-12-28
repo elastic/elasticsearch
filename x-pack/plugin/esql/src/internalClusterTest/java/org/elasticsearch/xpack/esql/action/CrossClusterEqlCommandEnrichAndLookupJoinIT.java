@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.action;
 
-import org.elasticsearch.Build;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.client.internal.Client;
@@ -51,8 +50,6 @@ public class CrossClusterEqlCommandEnrichAndLookupJoinIT extends AbstractEnrichB
 
     @Before
     public void setupEqlEventsAndLookup() {
-        assumeTrue("EQL command is snapshot-only", Build.current().isSnapshot());
-
         createEqlEvents(client(LOCAL_CLUSTER));
         createEqlEvents(client(REMOTE_CLUSTER_1));
 

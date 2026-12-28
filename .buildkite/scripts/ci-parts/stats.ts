@@ -29,18 +29,28 @@ export interface JobSelection {
   days: number;
   /** Only these build numbers (within the window), for example builds that ran a part layout main doesn't run yet. */
   builds?: string[];
+  /**
+   * Query clauses that pick the pipelines and branches whose jobs count: the code the assignment applies to. Defaults to
+   * PULL_REQUESTS_AGAINST_MAIN. elasticsearch-serverless, which runs these scripts from its elasticsearch submodule,
+   * passes its own pipelines.
+   */
+  scope?: object[];
 }
 
+/** Jobs of pull requests against main in the pull request pipeline. */
+export const PULL_REQUESTS_AGAINST_MAIN: object[] = [
+  { term: { "build.values.Pipeline.keyword": "elasticsearch-pull-request" } },
+  { term: { "build.values.PR Target Branch.keyword": "main" } },
+];
+
 /**
- * Jobs of pull requests against main in the pull request pipeline: the code the assignment applies to. Retried jobs
- * are left out: smart retry skips the tests that passed in the attempt before, so a retry's durations cover only part
- * of a task.
+ * The selected jobs in the window (see JobSelection.scope). Retried jobs are left out: smart retry skips the tests that
+ * passed in the attempt before, so a retry's durations cover only part of a task.
  */
 export const jobFilter = (jobs: JobSelection): object[] => [
   { range: { "@timestamp": { gte: `now-${jobs.days}d` } } },
-  { term: { "build.values.Pipeline.keyword": "elasticsearch-pull-request" } },
+  ...(jobs.scope ?? PULL_REQUESTS_AGAINST_MAIN),
   { regexp: { "build.values.Job Name.keyword": jobs.jobName } },
-  { term: { "build.values.PR Target Branch.keyword": "main" } },
   ...(jobs.builds ? [{ terms: { "build.values.Job Number.keyword": jobs.builds } }] : []),
   { bool: { must_not: [{ term: { "build.tags.keyword": "RETRY" } }] } },
 ];
@@ -110,7 +120,7 @@ export const numberAt = (value: unknown, ...path: string[]): number | null => {
 const P50_AGG = { d: { percentiles: { field: "duration", percents: [50] } } };
 const p50 = (bucket: CompositeBucket): number | null => numberAt(bucket, "d", "values", "50.0");
 
-/** Median executed duration of every task path (test or not) in the selected jobs. */
+/** Median executed duration and run count of every task path and type (test or not) in the selected jobs. */
 export const taskRows = async (client: SearchClient, jobs: JobSelection): Promise<TaskRow[]> => {
   const buckets = await compositeSearch(
     client,
@@ -121,6 +131,6 @@ export const taskRows = async (client: SearchClient, jobs: JobSelection): Promis
   );
   return buckets.flatMap((b) => {
     const v = p50(b);
-    return v === null ? [] : [{ path: b.key.p, type: b.key.t, p50Ms: v }];
+    return v === null ? [] : [{ path: b.key.p, type: b.key.t, p50Ms: v, runs: b.doc_count }];
   });
 };

@@ -81,6 +81,8 @@ $$$partition-path$$$
 
     Each placeholder labels one path segment. For example, `{year}/{month}` extracts `year` and `month` columns from a two-level path. The default `partition_detection` of `auto` reads Hive directory names first and uses the template for other paths. For placeholder syntax, refer to [define partition paths](esql-data-federation-patterns.md#define-partition-paths). For ready-to-use examples, refer to [common partition path templates](esql-data-federation-patterns.md#common-partition-path-templates).
 
+    {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` When `partition_detection` is `template`, a segment can also combine literal text and placeholders, such as `dt={year}-{month}-{day}`. For the rules and upgrade behavior, refer to [composite path segments](esql-data-federation-patterns.md#composite-path-segments).
+
 $$$partition-spec$$$
 
 `partition_spec` {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview`
@@ -88,7 +90,7 @@ $$$partition-spec$$$
 
     - **Default:** None
     - **Valid values:** A comma-separated list. Bindings take one of these forms:
-      - `[key=]transform(column[, unit])`: A temporal or identity transform. `transform` is `identity`, `year`, `month`, `day`, or `hour`. `unit` is `epoch_second` or `epoch_millis`, and applies only to temporal transforms. The default unit is `epoch_millis`. Unit names follow the [date format](/reference/elasticsearch/mapping-reference/mapping-date-format.md) names.
+      - `[key=]transform(column[, unit])`: A temporal or identity transform. `transform` is `identity`, `year`, `month`, `day`, `hour`, or `minute`. `unit` is `epoch_second` or `epoch_millis`, and applies only to temporal transforms. The default unit is `epoch_millis`. Unit names follow the [date format](/reference/elasticsearch/mapping-reference/mapping-date-format.md) names.
       - `key=column`: Binds a column to a differently named key.
       - `column`: Binds a column to the key with the same name.
       Also allowed, and not bindings:
@@ -120,7 +122,7 @@ $$$partition-types$$$
     A column name that contains a comma can't be declared.
 
     :::{dropdown} Behavior at query time
-    A directory name that the declared type can't hold reads as null for that column, and the query returns a warning.<br><br>A declared column that isn't detected in the folder paths is ignored, and the query returns a warning. When `partition_detection` is `hive`, the query fails instead.<br><br>The year, month, day, and hour keys that `partition_spec` binds are compared as numbers. Declaring one of them as `keyword` stops the list of those numbers from skipping folders. A time range on the bound column can still skip a folder: it reads the folder name as a number, whichever type the column is declared.
+    A directory name that the declared type can't hold reads as null for that column, and the query returns a warning.<br><br>A declared column that isn't detected in the folder paths is ignored, and the query returns a warning. When `partition_detection` is `hive`, the query fails instead.<br><br>The year, month, day, hour, and minute keys that `partition_spec` binds are compared as numbers. Declaring one of them as `keyword` stops the list of those numbers from skipping folders. A time range on the bound column can still skip a folder: it reads the folder name as a number, whichever type the column is declared.
 
     :::
 

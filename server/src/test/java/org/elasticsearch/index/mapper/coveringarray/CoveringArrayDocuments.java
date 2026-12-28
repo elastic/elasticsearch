@@ -23,6 +23,7 @@ import java.util.Set;
 
 import static org.elasticsearch.index.mapper.coveringarray.CoveringArrayField.FIELD;
 import static org.elasticsearch.index.mapper.coveringarray.CoveringArrayField.OBJECT;
+import static org.elasticsearch.index.mapper.coveringarray.CoveringArrayField.flatten;
 import static org.elasticsearch.index.mapper.coveringarray.CoveringArrayParameters.ABSENT;
 import static org.elasticsearch.index.mapper.coveringarray.CoveringArrayParameters.IGNORE_MALFORMED_TYPES;
 import static org.elasticsearch.test.ESTestCase.between;
@@ -48,7 +49,10 @@ final class CoveringArrayDocuments {
     /** An unmapped field holding an empty object, named apart from {@link #SIBLING} so that field's dynamic mapping never applies to it. */
     private static final String EMPTY_OBJECT_SIBLING = "empty_sibling";
     static final String TIMESTAMP = "@timestamp";
-    /** Documents get strictly decreasing timestamps so the index sort (timestamp descending) keeps them in insertion order. */
+    /**
+     * Documents get strictly increasing timestamps, as logs arrive, so the mode's index sort (timestamp descending) reverses them, and a
+     * document's timestamp names it after a sort reorders them (CoveringArrayIndex#inDocIdOrder).
+     */
     private static final long TIMESTAMP_BASE = 1_700_000_000_000L;
 
     private static final Set<String> NUMERIC_TYPES = Set.of("long", "integer", "short", "byte", "double", "float", "half_float");
@@ -112,7 +116,7 @@ final class CoveringArrayDocuments {
         "unmapped_sibling"
     );
 
-    /** Every value shape that applies to the field's type, sharing three random values, each with a strictly decreasing timestamp. */
+    /** Every value shape that applies to the field's type, sharing three random values, each with a strictly increasing timestamp. */
     List<Input> generate() {
         List<Object> v = distinctValues();
         List<Input> docs = new ArrayList<>();
@@ -192,9 +196,9 @@ final class CoveringArrayDocuments {
         };
     }
 
-    /** The logsdb default mapping requires a timestamp in every document; a later position gets an earlier timestamp. */
+    /** The logsdb default mapping requires a timestamp in every document; a later position gets a later timestamp, as logs arrive. */
     private static void addTimestamp(Input input, int position) {
-        String timestamp = DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER.formatMillis(TIMESTAMP_BASE - position * 1000L);
+        String timestamp = DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER.formatMillis(TIMESTAMP_BASE + position * 1000L);
         input.source().put(TIMESTAMP, timestamp);
         if (input.json() != null) {
             input.json().put(TIMESTAMP, timestamp);
@@ -234,6 +238,36 @@ final class CoveringArrayDocuments {
             case "array", "array_duplicates", "array_with_null", "nested_array", "long_array", "object_array" -> "[multi_value=false]";
             default -> throw new AssertionError("shape [" + input.shape() + "] is never predicted rejected");
         };
+    }
+
+    /**
+     * The values the field keeps in doc values for {@code input}, in document order, as a block holds them: nulls, malformed and ignored
+     * values dropped.
+     */
+    List<Object> docValues(Input input) {
+        if (input.shape().equals("malformed") || input.source().containsKey(FIELD) == false) {
+            return List.of();
+        }
+        Object value = input.source().get(FIELD);
+        List<Object> flat = new ArrayList<>();
+        if (value instanceof List<?> list) {
+            flatten(list, flat);
+        } else {
+            flat.add(value);
+        }
+        if (input.outcome() == Outcome.FIELD_IGNORED && field.multiValueAllowed() == false && flat.size() > 1) {
+            // the values after the first go to the failure column. A null that broke the nullability rule needs nothing here: such a
+            // field has no null_value, so blockScalar drops it
+            flat = flat.subList(0, 1);
+        }
+        List<Object> out = new ArrayList<>();
+        for (Object o : flat) {
+            Object b = field.blockScalar(o);
+            if (b != null) {
+                out.add(b);
+            }
+        }
+        return out;
     }
 
     /**

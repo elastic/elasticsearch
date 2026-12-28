@@ -14,8 +14,6 @@ template:
             priority: 40
             time_series_dimension: true
             properties:
-              service.name:
-                type: keyword
               host.name:
                 type: keyword
                 ignore_above: 1024
@@ -100,6 +98,8 @@ template:
               k8s.cluster.name:
                 type: keyword
                 ignore_above: 1024
+      # Passthrough already exposes matching names such as service.name. When the ECS
+      # name differs, an alias needs an explicitly mapped target above.
       service.node.name:
         type: alias
         path: resource.attributes.service.instance.id

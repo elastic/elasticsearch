@@ -9,7 +9,7 @@ package org.elasticsearch.xpack.inference.external.http.sender;
 
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.inference.DecisionQuestions;
-import org.elasticsearch.inference.InferenceString;
+import org.elasticsearch.inference.InferenceStringGroup;
 
 import java.util.Objects;
 
@@ -21,16 +21,16 @@ public class DecisionInput extends InferenceInputs {
 
     private static final long SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(DecisionInput.class);
 
-    private final InferenceString input;
+    private final InferenceStringGroup input;
     private final DecisionQuestions questions;
 
-    public DecisionInput(InferenceString input, DecisionQuestions questions) {
+    public DecisionInput(InferenceStringGroup input, DecisionQuestions questions) {
         super(false);
         this.input = Objects.requireNonNull(input);
         this.questions = Objects.requireNonNull(questions);
     }
 
-    public InferenceString getInput() {
+    public InferenceStringGroup getInput() {
         return input;
     }
 

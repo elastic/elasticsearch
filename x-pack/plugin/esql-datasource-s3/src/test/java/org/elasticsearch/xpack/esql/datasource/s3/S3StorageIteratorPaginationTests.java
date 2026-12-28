@@ -7,34 +7,64 @@
 
 package org.elasticsearch.xpack.esql.datasource.s3;
 
+import fixture.s3.S3ConsistencyModel;
+import fixture.s3.S3HttpFixture;
 import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
+import software.amazon.awssdk.awscore.retry.AwsRetryStrategy;
+import software.amazon.awssdk.core.async.AsyncResponseTransformer;
 import software.amazon.awssdk.http.SdkHttpResponse;
+import software.amazon.awssdk.retries.api.RetryStrategy;
+import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.CommonPrefix;
+import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.S3Object;
 
+import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
+import com.sun.net.httpserver.HttpHandler;
+
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.datasources.BudgetedStorageProvider;
+import org.elasticsearch.xpack.esql.datasources.DelegatingStorageProvider;
+import org.elasticsearch.xpack.esql.datasources.FileSplitProvider;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.StorageIterator;
 import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
+import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
+import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider.ListingPage;
 import org.mockito.ArgumentCaptor;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
@@ -50,6 +80,7 @@ import static org.mockito.Mockito.when;
  * entries. The S3 client is mocked because the shared {@code S3HttpHandler} fixture always answers a listing in a
  * single page and cannot script multi-page shapes.
  */
+@ThreadLeakFilters(filters = { S3StorageObjectAsyncTests.DelaySchedulerThreadFilter.class })
 public class S3StorageIteratorPaginationTests extends ESTestCase {
 
     private static final StoragePath PREFIX = StoragePath.of("s3://test-bucket/data");
@@ -434,6 +465,409 @@ public class S3StorageIteratorPaginationTests extends ESTestCase {
         }
         assertTrue(healed.get());
         assertEquals("wrong-region heal retry must count both dispatched LISTs", 2L, healIo.requestCount());
+    }
+
+    /**
+     * Sol R5 #1 pins for real {@link S3StorageProvider} physical-dispatch gating:
+     * (a) an empty S3 page followed by a non-empty page must admit page 2 independently at the physical
+     * dispatch boundary (cap=1 stops before page 2; cap=2 succeeds);
+     * (b) multi-page {@code listChildren} must admit page 2 independently (cap=1 stops before page 2; cap=2 succeeds).
+     */
+    public void testBudgetedEmptyS3PageAndListChildrenRespectTightRequestCaps() throws IOException {
+        // (a) Empty page 1 + non-empty page 2 under lazy listObjects.
+        S3Client clientCap1 = clientReturning(List.of(page(List.of(), "tok-2"), lastPage(List.of("data/a.csv"))));
+        CountingGate cap1Gate = new CountingGate(1);
+        StorageProvider budgetedCap1 = BudgetedStorageProvider.wrap(S3StorageProvider.forTesting(clientCap1, null), cap1Gate);
+        try (StorageIterator it = budgetedCap1.listObjects(PREFIX, true)) {
+            expectThrows(TaskCancelledException.class, it::hasNext);
+        }
+        verify(clientCap1, times(1)).listObjectsV2(any(ListObjectsV2Request.class));
+        assertEquals(0, cap1Gate.inFlight.get());
+        assertEquals(1, cap1Gate.committed.get());
+
+        S3Client clientCap2 = clientReturning(List.of(page(List.of(), "tok-2"), lastPage(List.of("data/a.csv"))));
+        CountingGate cap2Gate = new CountingGate(2);
+        StorageProvider budgetedCap2 = BudgetedStorageProvider.wrap(S3StorageProvider.forTesting(clientCap2, null), cap2Gate);
+        try (StorageIterator it = budgetedCap2.listObjects(PREFIX, true)) {
+            assertTrue(it.hasNext());
+            assertEquals("a.csv", it.next().path().objectName());
+            assertFalse(it.hasNext());
+        }
+        verify(clientCap2, times(2)).listObjectsV2(any(ListObjectsV2Request.class));
+        assertEquals(0, cap2Gate.inFlight.get());
+        assertEquals(2, cap2Gate.committed.get());
+
+        // (b) Multi-page listChildren loop.
+        S3Client childrenCap1 = clientReturning(List.of(page(List.of("data/a.csv"), "tok-2"), lastPage(List.of("data/b.csv"))));
+        CountingGate childrenGate1 = new CountingGate(1);
+        StorageProvider budgetedChildren1 = BudgetedStorageProvider.wrap(S3StorageProvider.forTesting(childrenCap1, null), childrenGate1);
+        expectThrows(TaskCancelledException.class, () -> budgetedChildren1.listChildren(PREFIX, 100));
+        verify(childrenCap1, times(1)).listObjectsV2(any(ListObjectsV2Request.class));
+        assertEquals(0, childrenGate1.inFlight.get());
+        assertEquals(1, childrenGate1.committed.get());
+
+        S3Client childrenCap2 = clientReturning(List.of(page(List.of("data/a.csv"), "tok-2"), lastPage(List.of("data/b.csv"))));
+        CountingGate childrenGate2 = new CountingGate(2);
+        StorageProvider budgetedChildren2 = BudgetedStorageProvider.wrap(S3StorageProvider.forTesting(childrenCap2, null), childrenGate2);
+        StorageChildren children = budgetedChildren2.listChildren(PREFIX, 100);
+        assertNotNull(children);
+        assertEquals(2, children.files().size());
+        verify(childrenCap2, times(2)).listObjectsV2(any(ListObjectsV2Request.class));
+        assertEquals(0, childrenGate2.inFlight.get());
+        assertEquals(2, childrenGate2.committed.get());
+    }
+
+    /**
+     * Sol R6 #2 pin: a real {@link S3StorageProvider} (with Apache {@link AbortRegisteringHttpClient},
+     * {@code standardRetryStrategy}, and {@code WarmingExecutionInterceptor}) hitting a local HTTP fixture
+     * returning 503 at {@code max_requests = 1} must dispatch exactly 1 physical HTTP wire request and stop
+     * before the SDK issues retry #2 (also pinning 500 at cap=1 and 500 -> 200 at cap=2).
+     */
+    public void testRealS3ClientHttp503AtCapOneStopsSdkRetryBeforeWire() throws Throwable {
+        AtomicInteger wireRequests = new AtomicInteger();
+        AtomicInteger statusToReturn = new AtomicInteger(503);
+        AtomicBoolean flip500To200 = new AtomicBoolean(false);
+        AtomicReferenceFixture holder = new AtomicReferenceFixture(wireRequests, statusToReturn, flip500To200);
+        holder.startFixture();
+        try (
+            S3StorageProvider realProvider = new S3StorageProvider(
+                S3Configuration.fromFields("test-access-key", "test-secret-key", holder.getAddress(), "us-east-1")
+            )
+        ) {
+            // 1. HTTP 503 at cap=1: trips stopOnThrottle and aborts SDK retry #2 before hitting the wire.
+            CountingGate gate503 = new CountingGate(1);
+            StorageProvider budgeted503 = BudgetedStorageProvider.wrap(realProvider, gate503);
+            expectThrows(TaskCancelledException.class, () -> budgeted503.listObjectsPage(PREFIX, "", true, null));
+            assertEquals("only 1 physical HTTP request must hit the wire on 503 at cap=1", 1, wireRequests.get());
+            assertTrue("HTTP 503 must trip gate.onThrottled()", gate503.stopped.get());
+            assertEquals(0, gate503.inFlight.get());
+            assertEquals(1, gate503.committed.get());
+
+            // 2. HTTP 500 at cap=1: cap exhaustion aborts SDK retry #2 before hitting the wire.
+            wireRequests.set(0);
+            statusToReturn.set(500);
+            CountingGate gate500Cap1 = new CountingGate(1);
+            StorageProvider budgeted500Cap1 = BudgetedStorageProvider.wrap(realProvider, gate500Cap1);
+            expectThrows(TaskCancelledException.class, () -> budgeted500Cap1.listObjectsPage(PREFIX, "", true, null));
+            assertEquals("only 1 physical HTTP request must hit the wire on 500 at cap=1", 1, wireRequests.get());
+            assertEquals(0, gate500Cap1.inFlight.get());
+            assertEquals(1, gate500Cap1.committed.get());
+
+            // 3. HTTP 500 -> 200 at cap=2: SDK retry #2 reserves request 2 and succeeds cleanly.
+            wireRequests.set(0);
+            statusToReturn.set(500);
+            flip500To200.set(true);
+            CountingGate gate500Cap2 = new CountingGate(2);
+            StorageProvider budgeted500Cap2 = BudgetedStorageProvider.wrap(realProvider, gate500Cap2);
+            ListingPage page = budgeted500Cap2.listObjectsPage(PREFIX, "", true, null);
+            assertEquals(List.of("a.csv"), namesOf(page));
+            assertEquals(2, wireRequests.get());
+            assertEquals(0, gate500Cap2.inFlight.get());
+            assertEquals(2, gate500Cap2.committed.get());
+        } finally {
+            holder.stopFixture();
+        }
+    }
+
+    /**
+     * Sol R7 #2 pin: a real native-async {@link S3StorageProvider} footer read (Netty {@code S3AsyncClient}
+     * wrapped by {@link BudgetedStorageProvider}) hitting HTTP 503 at {@code max_requests = 1} must dispatch
+     * exactly 1 physical wire GET and stop immediately without scheduling a Netty retry (also pinning 429
+     * even with budget headroom, 500 at cap=1, and 500 -> 200 byte reconciliation at cap=2).
+     */
+    public void testRealAsyncS3FooterReadHttp503AtCapOneStopsNettyRetry() throws Throwable {
+        byte[] footerBytes = "PAR1-footer-payload-PAR1".getBytes(StandardCharsets.UTF_8);
+        StoragePath footerPath = StoragePath.of("s3://test-bucket/data/part-0.parquet");
+        DirectBufferFactory heapFactory = len -> new DirectReadBuffer(ByteBuffer.allocate(len), () -> {});
+
+        AtomicInteger wireRequests = new AtomicInteger();
+        AtomicInteger statusToReturn = new AtomicInteger(503);
+        AtomicBoolean flip500To200 = new AtomicBoolean(false);
+        AtomicReferenceFixture holder = new AtomicReferenceFixture(wireRequests, statusToReturn, flip500To200, footerBytes);
+        holder.startFixture();
+        try (
+            S3StorageProvider realProvider = new S3StorageProvider(
+                S3Configuration.fromFields("test-access-key", "test-secret-key", holder.getAddress(), "us-east-1")
+            )
+        ) {
+            // 1. HTTP 503 at cap=1: trips gate.onThrottled() and fails immediately with zero Netty retry.
+            CountingGate gate503 = new CountingGate(1);
+            StorageObject budgeted503 = BudgetedStorageProvider.wrap(realProvider, gate503).newObject(footerPath, footerBytes.length);
+            ExecutionException ex503 = expectThrows(
+                ExecutionException.class,
+                () -> readAsyncFuture(budgeted503, 0L, footerBytes.length, heapFactory).get(10, TimeUnit.SECONDS)
+            );
+            assertTrue(ex503.getCause() instanceof ExternalUnavailableException unavailable && unavailable.throttling());
+            assertEquals("only 1 physical wire GET must run on async 503 at cap=1", 1, wireRequests.get());
+            assertTrue("async HTTP 503 must trip gate.onThrottled()", gate503.stopped.get());
+            assertEquals(0, gate503.inFlight.get());
+            assertEquals(1, gate503.committed.get());
+            assertEquals(0L, gate503.committedBytes.get());
+
+            // 2. HTTP 429 even at cap=3: stops on throttle after 1 physical wire GET.
+            wireRequests.set(0);
+            statusToReturn.set(429);
+            CountingGate gate429 = new CountingGate(3);
+            StorageObject budgeted429 = BudgetedStorageProvider.wrap(realProvider, gate429).newObject(footerPath, footerBytes.length);
+            ExecutionException ex429 = expectThrows(
+                ExecutionException.class,
+                () -> readAsyncFuture(budgeted429, 0L, footerBytes.length, heapFactory).get(10, TimeUnit.SECONDS)
+            );
+            assertTrue(ex429.getCause() instanceof ExternalUnavailableException unavailable && unavailable.throttling());
+            assertEquals("only 1 physical wire GET must run on async 429", 1, wireRequests.get());
+            assertTrue(gate429.stopped.get());
+            assertEquals(0, gate429.inFlight.get());
+            assertEquals(1, gate429.committed.get());
+
+            // 3. HTTP 500 at cap=1: Netty retry #2 is rejected pre-dispatch by warming budget exhaustion.
+            wireRequests.set(0);
+            statusToReturn.set(500);
+            CountingGate gate500Cap1 = new CountingGate(1);
+            StorageObject budgeted500Cap1 = BudgetedStorageProvider.wrap(realProvider, gate500Cap1)
+                .newObject(footerPath, footerBytes.length);
+            ExecutionException ex500 = expectThrows(
+                ExecutionException.class,
+                () -> readAsyncFuture(budgeted500Cap1, 0L, footerBytes.length, heapFactory).get(10, TimeUnit.SECONDS)
+            );
+            assertTrue(ex500.getCause() instanceof TaskCancelledException);
+            assertEquals("only 1 physical wire GET must run on async 500 at cap=1", 1, wireRequests.get());
+            assertEquals(0, gate500Cap1.inFlight.get());
+            assertEquals(1, gate500Cap1.committed.get());
+
+            // 4. HTTP 500 -> 200 at cap=2: retry #2 reserves request 2 and reconciles exact footer bytes once.
+            wireRequests.set(0);
+            statusToReturn.set(500);
+            flip500To200.set(true);
+            CountingGate gate500Cap2 = new CountingGate(2);
+            StorageObject budgeted500Cap2 = BudgetedStorageProvider.wrap(realProvider, gate500Cap2)
+                .newObject(footerPath, footerBytes.length);
+            try (DirectReadBuffer buf = readAsyncFuture(budgeted500Cap2, 0L, footerBytes.length, heapFactory).get(10, TimeUnit.SECONDS)) {
+                byte[] actual = new byte[buf.buffer().remaining()];
+                buf.buffer().get(actual);
+                assertArrayEquals(footerBytes, actual);
+            }
+            assertEquals(2, wireRequests.get());
+            assertEquals(0, gate500Cap2.inFlight.get());
+            assertEquals(2, gate500Cap2.committed.get());
+            assertEquals(footerBytes.length, gate500Cap2.committedBytes.get());
+        } finally {
+            holder.stopFixture();
+        }
+    }
+
+    /**
+     * Verifies that when a delayed async retry's {@code readAttempt} fails with a fatal {@link Error}
+     * after acquiring its attempt reservation token, the reservation is refunded ({@code inFlight == 0},
+     * {@code inFlightBytes == 0}, {@code committed == 1}), the read listener is settled, and the
+     * original {@link Error} is forwarded to the uncaught exception handler rather than trapped in the
+     * unobserved delay future.
+     */
+    @SuppressWarnings("unchecked")
+    public void testDelayedAsyncRetryFatalErrorRefundsReservationAndSettlesListener() throws Exception {
+        StoragePath path = StoragePath.of("s3://test-bucket/data/part-0.parquet");
+        DirectBufferFactory heapFactory = len -> new DirectReadBuffer(ByteBuffer.allocate(len), () -> {});
+        RetryStrategy delayedStrategy = AwsRetryStrategy.standardRetryStrategy()
+            .toBuilder()
+            .backoffStrategy(attempt -> Duration.ofMillis(1))
+            .throttlingBackoffStrategy(attempt -> Duration.ofMillis(1))
+            .build();
+
+        S3Client syncClient = mock(S3Client.class);
+        S3AsyncClient asyncClient = mock(S3AsyncClient.class);
+        AtomicInteger attempts = new AtomicInteger();
+        AssertionError fatalError = new AssertionError("fatal async start");
+        when(asyncClient.getObject(any(GetObjectRequest.class), any(AsyncResponseTransformer.class))).thenAnswer(inv -> {
+            if (attempts.incrementAndGet() == 1) {
+                return CompletableFuture.failedFuture(s3Failure(500));
+            }
+            throw fatalError;
+        });
+
+        S3StorageProvider baseProvider = S3StorageProvider.forTesting(syncClient, asyncClient);
+        StorageProvider rawProvider = new DelegatingStorageProvider() {
+            @Override
+            protected StorageProvider delegate() {
+                return baseProvider;
+            }
+
+            @Override
+            public StorageObject newObject(StoragePath p, long length) {
+                return new S3StorageObject(syncClient, asyncClient, delayedStrategy, "test-bucket", "data/part-0.parquet", p, length);
+            }
+
+            @Override
+            public void close() throws IOException {
+                baseProvider.close();
+            }
+        };
+
+        Thread.UncaughtExceptionHandler originalHandler = Thread.getDefaultUncaughtExceptionHandler();
+        CountDownLatch uncaughtLatch = new CountDownLatch(1);
+        AtomicReference<Throwable> uncaughtError = new AtomicReference<>();
+        Thread.setDefaultUncaughtExceptionHandler((thread, throwable) -> {
+            if ("elasticsearch-error-rethrower".equals(thread.getName())) {
+                uncaughtError.set(throwable);
+                uncaughtLatch.countDown();
+                return;
+            }
+            if (originalHandler != null) {
+                originalHandler.uncaughtException(thread, throwable);
+            }
+        });
+        try {
+            CountingGate gate = new CountingGate(2);
+            StorageObject budgeted = BudgetedStorageProvider.wrap(rawProvider, gate).newObject(path, 16L);
+            ExecutionException thrown = expectThrows(
+                ExecutionException.class,
+                () -> readAsyncFuture(budgeted, 0L, 16, heapFactory).get(10, TimeUnit.SECONDS)
+            );
+            assertEquals(2, attempts.get());
+            assertNotNull(thrown.getCause());
+            assertSame(fatalError, thrown.getCause().getCause());
+            assertTrue("fatal Error was not forwarded to uncaught handler", uncaughtLatch.await(10, TimeUnit.SECONDS));
+            assertSame(fatalError, uncaughtError.get());
+            assertEquals("delayed retry attempt reservation must be refunded", 0, gate.inFlight.get());
+            assertEquals("delayed retry byte reservation must be refunded", 0L, gate.inFlightBytes.get());
+            assertEquals("only attempt 1 should remain committed", 1, gate.committed.get());
+            assertEquals(0L, gate.committedBytes.get());
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(originalHandler);
+        }
+    }
+
+    private static PlainActionFuture<DirectReadBuffer> readAsyncFuture(
+        StorageObject object,
+        long pos,
+        int len,
+        DirectBufferFactory factory
+    ) {
+        PlainActionFuture<DirectReadBuffer> future = new PlainActionFuture<>();
+        object.readBytesAsync(pos, len, factory, Runnable::run, ActionListener.wrap(future::onResponse, future::onFailure));
+        return future;
+    }
+
+    @SuppressForbidden(reason = "overrides S3HttpFixture.createHandler which returns com.sun.net.httpserver.HttpHandler")
+    private static final class AtomicReferenceFixture extends S3HttpFixture {
+        private final AtomicInteger wireRequests;
+        private final AtomicInteger statusToReturn;
+        private final AtomicBoolean flip500To200;
+        private final byte[] objectBytes;
+
+        AtomicReferenceFixture(AtomicInteger wireRequests, AtomicInteger statusToReturn, AtomicBoolean flip500To200) {
+            this(wireRequests, statusToReturn, flip500To200, new byte[0]);
+        }
+
+        AtomicReferenceFixture(AtomicInteger wireRequests, AtomicInteger statusToReturn, AtomicBoolean flip500To200, byte[] objectBytes) {
+            super(true, () -> S3ConsistencyModel.STRONG_MPUS);
+            this.wireRequests = wireRequests;
+            this.statusToReturn = statusToReturn;
+            this.flip500To200 = flip500To200;
+            this.objectBytes = objectBytes;
+        }
+
+        void startFixture() throws Throwable {
+            before();
+        }
+
+        void stopFixture() {
+            after();
+        }
+
+        @Override
+        protected HttpHandler createHandler() {
+            return exchange -> {
+                try (exchange) {
+                    int attempt = wireRequests.incrementAndGet();
+                    int status = statusToReturn.get();
+                    if (flip500To200.get() && attempt >= 2) {
+                        status = 200;
+                    }
+                    if (status == 200) {
+                        String path = exchange.getRequestURI().getPath();
+                        if (path != null && path.endsWith(".parquet")) {
+                            exchange.getResponseHeaders().add("Content-Type", "application/octet-stream");
+                            exchange.getResponseHeaders().add("ETag", "\"etag-1\"");
+                            exchange.getResponseHeaders()
+                                .add("Content-Range", "bytes 0-" + (objectBytes.length - 1) + "/" + objectBytes.length);
+                            exchange.sendResponseHeaders(206, objectBytes.length);
+                            exchange.getResponseBody().write(objectBytes);
+                            return;
+                        }
+                        String xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                            + "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+                            + "<Name>test-bucket</Name><Prefix>data/</Prefix>"
+                            + "<KeyCount>1</KeyCount><MaxKeys>1000</MaxKeys>"
+                            + "<IsTruncated>false</IsTruncated>"
+                            + "<Contents><Key>data/a.csv</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified>"
+                            + "<Size>1</Size><StorageClass>STANDARD</StorageClass></Contents>"
+                            + "</ListBucketResult>";
+                        byte[] bytes = xml.getBytes(StandardCharsets.UTF_8);
+                        exchange.getResponseHeaders().add("Content-Type", "application/xml");
+                        exchange.sendResponseHeaders(200, bytes.length);
+                        exchange.getResponseBody().write(bytes);
+                    } else {
+                        exchange.sendResponseHeaders(status, -1);
+                    }
+                }
+            };
+        }
+    }
+
+    private static final class CountingGate implements FileSplitProvider.WarmingGate {
+        private final int maxRequests;
+        private final AtomicInteger reserved = new AtomicInteger();
+        private final AtomicInteger inFlight = new AtomicInteger();
+        private final AtomicLong inFlightBytes = new AtomicLong();
+        private final AtomicInteger committed = new AtomicInteger();
+        private final AtomicLong committedBytes = new AtomicLong();
+        private final AtomicBoolean stopped = new AtomicBoolean();
+
+        CountingGate(int maxRequests) {
+            this.maxRequests = maxRequests;
+        }
+
+        @Override
+        public int maxFooterConcurrency(int defaultConcurrency) {
+            return defaultConcurrency;
+        }
+
+        @Override
+        public synchronized IoReservation tryReserveIo(int requestedRequests, long requestedBytes) {
+            if (stopped.get() || reserved.get() + requestedRequests > maxRequests) {
+                stopped.set(true);
+                return null;
+            }
+            long needBytes = Math.max(0L, requestedBytes);
+            reserved.addAndGet(requestedRequests);
+            inFlight.addAndGet(requestedRequests);
+            inFlightBytes.addAndGet(needBytes);
+            AtomicBoolean settled = new AtomicBoolean();
+            return (actualBytes, actualRequests) -> {
+                if (settled.compareAndSet(false, true)) {
+                    synchronized (CountingGate.this) {
+                        inFlight.addAndGet(-requestedRequests);
+                        inFlightBytes.addAndGet(-needBytes);
+                        int used = (int) actualRequests;
+                        reserved.addAndGet(used - requestedRequests);
+                        committed.addAndGet(used);
+                        if (actualBytes > 0L) {
+                            committedBytes.addAndGet(actualBytes);
+                        }
+                    }
+                }
+            };
+        }
+
+        @Override
+        public synchronized void recordUnreservedIo(long actualBytes, long actualRequests) {
+            committed.addAndGet((int) actualRequests);
+            reserved.addAndGet((int) actualRequests);
+        }
+
+        @Override
+        public void onThrottled() {
+            stopped.set(true);
+        }
     }
 
     private static List<String> namesOf(ListingPage page) {

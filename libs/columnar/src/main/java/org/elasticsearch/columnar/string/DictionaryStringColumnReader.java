@@ -167,6 +167,11 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
     }
 
     @Override
+    public long bytesToCharge() {
+        return dictionary.bytesToCharge() + ordinals.bytesToCharge() + (escapes == null ? 0 : escapes.bytesToCharge());
+    }
+
+    @Override
     public int dictionarySize() {
         return dictionarySize;
     }
@@ -666,10 +671,10 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
     private ColumnIterator presenceForOrdinalRange(long lowOrdinal, long highOrdinal, boolean escapesCanMatch, PlainSkipQuery escapeQuery)
         throws IOException {
         final ColumnIterator presence = iterator();
-        if (ordinalSkipperMeta == null) {
+        final DocValuesSkipper skipper = ordinalSkipper();
+        if (skipper == null) {
             return presence;
         }
-        final DocValuesSkipper skipper = SkipIndexCodec.forId(ordinalSkipperMeta.codecId()).reader(ordinalSkipperMeta, skipIndex);
         return new OrdinalRangePresence(
             presence,
             skipper,
@@ -680,6 +685,11 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
             escapeFilters,
             escapeQuery
         );
+    }
+
+    /** The bounds of the ordinals per interval of documents, or null if the column keeps none. */
+    DocValuesSkipper ordinalSkipper() throws IOException {
+        return ordinalSkipperMeta == null ? null : SkipIndexCodec.forId(ordinalSkipperMeta.codecId()).reader(ordinalSkipperMeta, skipIndex);
     }
 
     @Override

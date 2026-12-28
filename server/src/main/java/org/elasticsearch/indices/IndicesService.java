@@ -125,6 +125,7 @@ import org.elasticsearch.index.merge.MergeStats;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.CoordinatorRewriteContextProvider;
 import org.elasticsearch.index.query.DataRewriteContext;
+import org.elasticsearch.index.query.LookupReservation;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.recovery.RecoveryStats;
@@ -191,6 +192,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
@@ -1763,6 +1765,23 @@ public class IndicesService extends AbstractLifecycleComponent
     }
 
     /**
+     * For tests: analyzer cache references held by something other than this node's indices, such as a {@link MapperService}
+     * that was never closed. Zero once in-flight operations finish. Empty if the cache's reference count changed while counting,
+     * since the difference would then be meaningless; callers retry.
+     */
+    public OptionalLong leakedAnalyzerReferences() {
+        long inRegistry = analysisRegistry.heldReferences();
+        long heldByIndices = 0;
+        for (IndexService indexService : this) {
+            // a closed index has no mapper service, and so no analyzers
+            if (indexService.mapperService() != null) {
+                heldByIndices += indexService.getIndexAnalyzers().heldReferences();
+            }
+        }
+        return analysisRegistry.heldReferences() == inRegistry ? OptionalLong.of(inRegistry - heldByIndices) : OptionalLong.empty();
+    }
+
+    /**
      * FieldDataCacheCleaner is a scheduled Runnable used to clean a Guava cache
      * periodically. In this case it is the field data cache, because a cache that
      * has an entry invalidated may not clean up the entry if it is not read from
@@ -2076,7 +2095,7 @@ public class IndicesService extends AbstractLifecycleComponent
         final boolean isProfile,
         final boolean allowPartialSearchResults
     ) {
-        return new QueryRewriteContext(
+        final QueryRewriteContext context = new QueryRewriteContext(
             parserConfig,
             client,
             nowInMillis,
@@ -2090,6 +2109,8 @@ public class IndicesService extends AbstractLifecycleComponent
             isProfile,
             allowPartialSearchResults
         );
+        context.setLookupReservation(new LookupReservation(circuitBreakerService.getBreaker(CircuitBreaker.REQUEST)));
+        return context;
     }
 
     public DataRewriteContext getDataRewriteContext(LongSupplier nowInMillis) {

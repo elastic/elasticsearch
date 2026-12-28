@@ -12,6 +12,7 @@ import org.elasticsearch.test.ESTestCase;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.hamcrest.Matchers.equalTo;
 
@@ -45,6 +46,36 @@ public class UsageReportingLogsTests extends ESTestCase {
             ),
             equalTo("usage-reporting batch-held: deployment=\"d\" detail=\"status [400]: {'a': [1]} next  lines\"")
         );
+    }
+
+    /** The timestamp of a record is the end of its window, which is one report period long. */
+    public void testTheWindowOfRecordsEndsAtTheirTimestampAndStartsOnePeriodBefore() {
+        SourceIdentity identity = new SourceIdentity("n", "d", "c", "aws", "eu-west-1");
+        UsageRecord first = new UsageRecord(
+            "a",
+            Instant.parse("2026-11-23T10:05:00Z"),
+            Instant.parse("2026-11-23T10:05:00Z"),
+            UsageTypes.EXTERNAL_SOURCES_CPU,
+            1,
+            300,
+            Map.of(),
+            null,
+            identity
+        );
+        UsageRecord second = new UsageRecord(
+            "b",
+            Instant.parse("2026-11-23T10:10:00Z"),
+            Instant.parse("2026-11-23T10:10:00Z"),
+            UsageTypes.EXTERNAL_SOURCES_CPU,
+            1,
+            300,
+            Map.of(),
+            null,
+            identity
+        );
+        assertThat(UsageReportingLogs.windowOf(List.of(first)), equalTo("2026-11-23T10:00:00Z/2026-11-23T10:05:00Z"));
+        assertThat(UsageReportingLogs.windowOf(List.of(second, first)), equalTo("2026-11-23T10:00:00Z/2026-11-23T10:10:00Z"));
+        assertThat(UsageReportingLogs.windowOf(List.of()), equalTo(UsageReportingLogs.NO_WINDOW));
     }
 
     public void testALossLineHasAllItsFieldsInOrder() {

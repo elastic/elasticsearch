@@ -259,6 +259,10 @@ public class EqlRequestsTests extends ESTestCase {
         assertTrue(build("process where true", "logs", List.of(source), Map.of()).fetchSource());
     }
 
+    public void testTheRequestKeepsTheFetchCharge() {
+        assertTrue(build("process where true", "logs", NO_SCHEMA, Map.of()).keepFetchCharge());
+    }
+
     public void testLoadColumnFetchesTheSource() {
         FieldAttribute loaded = new FieldAttribute(EMPTY, "foo", new PotentiallyUnmappedKeywordEsField("foo"));
         assertTrue(build("process where true", "logs", List.of(loaded), Map.of()).fetchSource());

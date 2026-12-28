@@ -15,7 +15,10 @@ import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.unit.MemorySizeValue;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.operator.ThreadCpuTimer;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
@@ -30,16 +33,26 @@ import org.elasticsearch.xpack.esql.datasources.PartitionMetadata;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
+import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.WarningSinks;
+import org.elasticsearch.xpack.esql.datasources.glob.CompactListingCodec;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
+import org.elasticsearch.xpack.esql.datasources.spi.RowGroupIo;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageIoAffinity;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
 import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -57,6 +70,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.LongFunction;
 
@@ -1100,12 +1114,13 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             long maxEntry = service.listingMaxEntryBytes();
             StoragePath path = StoragePath.of("s3://bucket/lru/a.csv");
             String pattern = "s3://bucket/lru/*.csv";
-            long baseBytes = GlobExpander.compactedListingOf(List.of(new StorageEntry(path, 10, Instant.EPOCH, "")), pattern, HIVE_ON)
+            long baseBytes = GlobExpander.compactedListingOf(List.of(new StorageEntry(path, 10, Instant.EPOCH)), pattern, HIVE_ON)
                 .estimatedBytes();
             LongFunction<FileList> weightedList = targetBytes -> {
                 int padChars = Math.toIntExact((targetBytes - baseBytes) / Character.BYTES);
+                StoragePath paddedPath = StoragePath.of("s3://bucket/lru/a" + "p".repeat(padChars) + ".csv");
                 FileList built = GlobExpander.compactedListingOf(
-                    List.of(new StorageEntry(path, 10, Instant.EPOCH, "v".repeat(padChars))),
+                    List.of(new StorageEntry(paddedPath, 10, Instant.EPOCH)),
                     pattern,
                     HIVE_ON
                 );
@@ -1304,7 +1319,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             long maxEntry = service.listingMaxEntryBytes();
             StoragePath path = StoragePath.of("s3://bucket/boundary/a.csv");
             String pattern = "s3://bucket/boundary/*.csv";
-            long baseBytes = GlobExpander.compactedListingOf(List.of(new StorageEntry(path, 10, Instant.EPOCH, "")), pattern, HIVE_ON)
+            long baseBytes = GlobExpander.compactedListingOf(List.of(new StorageEntry(path, 10, Instant.EPOCH)), pattern, HIVE_ON)
                 .estimatedBytes();
             long boundaryBytes = maxEntry & ~1L;
             assertTrue(
@@ -1312,8 +1327,9 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 maxEntry - boundaryBytes < ExternalSourceCacheService.LISTING_ENTRY_SHALLOW_BYTES
             );
             int padChars = Math.toIntExact((boundaryBytes - baseBytes) / Character.BYTES);
+            StoragePath paddedPath = StoragePath.of("s3://bucket/boundary/a" + "p".repeat(padChars) + ".csv");
             FileList boundaryList = GlobExpander.compactedListingOf(
-                List.of(new StorageEntry(path, 10, Instant.EPOCH, "v".repeat(padChars))),
+                List.of(new StorageEntry(paddedPath, 10, Instant.EPOCH)),
                 pattern,
                 HIVE_ON
             );
@@ -2483,9 +2499,9 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
     }
 
     /**
-     * The stripe rail's half of the cross-store case. A contribution names a path, an mtime, a format config and a
-     * read config — never which store it was read from — so two entries that differ only in the identity they were
-     * derived under are both matches, and a stripe delta from one store would otherwise be folded into the other's
+     * The stripe rail's half of the cross-store case. An unstamped contribution (an older node) names a path, an mtime,
+     * a format config and a read config — never which store it was read from — so two entries that differ only in the
+     * identity they were derived under are both matches, and a stripe delta from one store would otherwise be folded into the other's
      * cover. That is worse on this rail than on the whole-file one: the cover accumulates, so a foreign fragment can
      * complete a span and make a partial read answer as a whole one.
      * <p>
@@ -2537,6 +2553,532 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 );
             }
         }
+    }
+
+    /**
+     * Competing reads in one reconcile: two stores serving one path at one mtime under one format config. Stamped with
+     * their source, each harvest enriches only its own store's record, where an unstamped one enriches neither (see
+     * {@link #testStripeDeltaFromAnotherStoreEntersNeitherCover}).
+     */
+    public void testStampedContributionsFromTwoStoresEnrichOnlyTheirOwnRecords() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey storeA = storeKey(path, mtime, null, "endpoint=a");
+            SchemaCacheKey storeB = storeKey(path, mtime, null, "endpoint=b");
+            seedSchemaCache(service, storeA, path, "fp");
+            seedSchemaCache(service, storeB, path, "fp");
+
+            boolean stripes = randomBoolean();
+            Map<String, Object> fromA = stamped(stripes ? eofStripe(mtime, 10L) : wholeFileStats(mtime, "fp", 10L), "endpoint=a", null);
+            Map<String, Object> fromB = stamped(stripes ? eofStripe(mtime, 20L) : wholeFileStats(mtime, "fp", 20L), "endpoint=b", null);
+            service.reconcileSourceStatsFromContributions(Map.of(path, List.of(fromA, fromB)));
+
+            assertEquals(10L, warm(service, storeA).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+            assertEquals(20L, warm(service, storeB).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /** A source that names no cached record enriches nothing, even when path, mtime and config match. */
+    public void testContributionFromAnUncachedSourceEnrichesNothing() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey storeA = storeKey(path, mtime, null, "endpoint=a");
+            seedSchemaCache(service, storeA, path, "fp");
+
+            service.reconcileSourceStatsFromContributions(
+                Map.of(path, List.of(stamped(wholeFileStats(mtime, "fp", 10L), "endpoint=c", null)))
+            );
+
+            assertNull(warm(service, storeA).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /**
+     * Competing reads in one reconcile: one store, one path, one mtime, two object versions (a rewrite within the
+     * mtime's granularity). Each version's harvest lands on its own record; unstamped they would disagree on the row
+     * count and neither would be filed.
+     */
+    public void testStampedContributionsOfTwoObjectVersionsEnrichOnlyTheirOwnRecords() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey v1 = storeKey(path, mtime, "v1", "endpoint=a");
+            SchemaCacheKey v2 = storeKey(path, mtime, "v2", "endpoint=a");
+            seedSchemaCache(service, v1, path, "fp");
+            seedSchemaCache(service, v2, path, "fp");
+
+            boolean stripes = randomBoolean();
+            Map<String, Object> atV1 = stamped(stripes ? eofStripe(mtime, 10L) : wholeFileStats(mtime, "fp", 10L), "endpoint=a", "v1");
+            Map<String, Object> atV2 = stamped(stripes ? eofStripe(mtime, 20L) : wholeFileStats(mtime, "fp", 20L), "endpoint=a", "v2");
+            service.reconcileSourceStatsFromContributions(Map.of(path, List.of(atV1, atV2)));
+
+            assertEquals(10L, warm(service, v1).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+            assertEquals(20L, warm(service, v2).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /** A record of another version is not enriched, while one with no version known keeps matching on the mtime. */
+    public void testContributionOfAnotherObjectVersionDoesNotEnrich() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey v1 = storeKey(path, mtime, "v1", "endpoint=a");
+            seedSchemaCache(service, v1, path, "fp");
+
+            service.reconcileSourceStatsFromContributions(
+                Map.of(path, List.of(stamped(wholeFileStats(mtime, "fp", 20L), "endpoint=a", "v2")))
+            );
+            assertNull(warm(service, v1).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+
+            SchemaCacheKey unversioned = storeKey("s3://bucket/data/b.ndjson", mtime, null, "endpoint=a");
+            seedSchemaCache(service, unversioned, unversioned.location(), "fp");
+            service.reconcileSourceStatsFromContributions(
+                Map.of(unversioned.location(), List.of(stamped(wholeFileStats(mtime, "fp", 30L), "endpoint=a", "v2")))
+            );
+            assertEquals(30L, warm(service, unversioned).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /**
+     * A fragment whose node saw no version joins its source's only known version, so one stripe cover is not split in
+     * two by the read that could not see it.
+     */
+    public void testUnversionedFragmentJoinsItsSourcesVersion() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey v1 = storeKey(path, mtime, "v1", "endpoint=a");
+            seedSchemaCache(service, v1, path, "fp");
+
+            Map<String, Object> head = stamped(stripeFragment(mtime, "fp", 4L, 100L, 0, 0, 50, true, false, false), "endpoint=a", "v1");
+            Map<String, Object> tail = stamped(stripeFragment(mtime, "fp", 6L, 100L, 0, 50, 100, false, true, true), "endpoint=a", null);
+            service.reconcileSourceStatsFromContributions(Map.of(path, List.of(head, tail)));
+
+            assertEquals(10L, warm(service, v1).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /**
+     * A contribution with no version, from a source that read two versions, would match both versions' records: it is
+     * dropped, and each version keeps its own count.
+     */
+    public void testUnversionedContributionOfASourceThatReadTwoVersionsIsDropped() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey v1 = storeKey(path, mtime, "v1", "endpoint=a");
+            SchemaCacheKey v2 = storeKey(path, mtime, "v2", "endpoint=a");
+            seedSchemaCache(service, v1, path, "fp");
+            seedSchemaCache(service, v2, path, "fp");
+
+            List<Map<String, Object>> contributions = new ArrayList<>(
+                List.of(
+                    stamped(wholeFileStats(mtime, "fp", 10L), "endpoint=a", "v1"),
+                    stamped(wholeFileStats(mtime, "fp", 20L), "endpoint=a", "v2"),
+                    stamped(wholeFileStats(mtime, "fp", 99L), "endpoint=a", null)
+                )
+            );
+            Collections.shuffle(contributions, random());
+            service.reconcileSourceStatsFromContributions(Map.of(path, contributions));
+
+            assertEquals(10L, warm(service, v1).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+            assertEquals(20L, warm(service, v2).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /**
+     * In a mixed cluster an older node stamps nothing. Beside one stamped group its contribution joins that group, so a
+     * cover split across old and new nodes still completes; beside several it could belong to any, and is dropped.
+     */
+    public void testUnstampedContributionJoinsTheOnlyStampedGroupAndIsDroppedBesideSeveral() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            long mtime = 1000L;
+            String single = "s3://bucket/data/a.ndjson";
+            SchemaCacheKey onlyA = storeKey(single, mtime, null, "endpoint=a");
+            seedSchemaCache(service, onlyA, single, "fp");
+            Map<String, Object> head = stamped(stripeFragment(mtime, "fp", 4L, 100L, 0, 0, 50, true, false, false), "endpoint=a", null);
+            Map<String, Object> tail = stripeFragment(mtime, "fp", 6L, 100L, 0, 50, 100, false, true, true);
+            service.reconcileSourceStatsFromContributions(Map.of(single, List.of(head, tail)));
+            assertEquals(10L, warm(service, onlyA).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+
+            // Two groups of one store: the participants agree, so only dropping it keeps it off both records.
+            String shared = "s3://bucket/data/b.ndjson";
+            SchemaCacheKey v1 = storeKey(shared, mtime, "v1", "endpoint=a");
+            SchemaCacheKey v2 = storeKey(shared, mtime, "v2", "endpoint=a");
+            seedSchemaCache(service, v1, shared, "fp");
+            seedSchemaCache(service, v2, shared, "fp");
+            service.reconcileSourceStatsFromContributions(
+                Map.of(
+                    shared,
+                    List.of(
+                        stamped(wholeFileStats(mtime, "fp", 10L), "endpoint=a", "v1"),
+                        stamped(wholeFileStats(mtime, "fp", 20L), "endpoint=a", "v2"),
+                        wholeFileStats(mtime, "fp", 99L)
+                    )
+                )
+            );
+            assertEquals(10L, warm(service, v1).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+            assertEquals(20L, warm(service, v2).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /** A dataset promise sums what its own source measured, not what another store serving the same paths did. */
+    public void testDatasetAggregateSumsItsOwnSourcesCounts() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String pathA = "s3://bucket/data/a.csv";
+            String pathB = "s3://bucket/data/b.csv";
+            long mtime = 1000L;
+            DatasetAggregateKey key = DatasetAggregateKey.of(
+                "s3://bucket/data/*.csv",
+                new FileSetFingerprint(111, 222),
+                TestDatasetIdentities.identity("csv", "endpoint=a", Map.of())
+            );
+            service.registerPendingDatasetAggregate(
+                key,
+                Map.of(pathA, mtime, pathB, mtime),
+                2,
+                "fp",
+                Map.of(),
+                Map.of(),
+                "csv",
+                "s3://bucket/data/*.csv"
+            );
+
+            List<Map<String, Object>> a = new ArrayList<>(
+                List.of(
+                    stamped(wholeFileStats(mtime, "fp", 99L), "endpoint=b", null),
+                    stamped(wholeFileStats(mtime, "fp", 10L), "endpoint=a", null)
+                )
+            );
+            Collections.shuffle(a, random());
+            service.reconcileSourceStatsFromContributions(
+                Map.of(pathA, a, pathB, List.of(stamped(wholeFileStats(mtime, "fp", 20L), "endpoint=a", null)))
+            );
+
+            Map<String, Object> aggregate = service.getDatasetAggregate(key);
+            assertNotNull(aggregate);
+            assertEquals(30L, ((Number) aggregate.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
+        }
+    }
+
+    /**
+     * An unstamped harvest beside one stamped group may come from another store: joined to that group, it still meets the
+     * cross-store check, so it enriches neither of two stores' records.
+     */
+    public void testUnstampedHarvestBesideOneStampedGroupKeepsTheCrossStoreCheck() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey storeA = storeKey(path, mtime, null, "endpoint=a");
+            SchemaCacheKey storeB = storeKey(path, mtime, null, "endpoint=b");
+            seedSchemaCache(service, storeA, path, "fp");
+            seedSchemaCache(service, storeB, path, "fp");
+
+            Map<String, Object> fromA = stamped(stripeFragment(mtime, "fp", 4L, 100L, 0, 0, 50, true, false, false), "endpoint=a", null);
+            service.reconcileSourceStatsFromContributions(Map.of(path, List.of(fromA, wholeFileStats(mtime, "fp", 20L))));
+
+            assertNull(warm(service, storeA).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+            assertNull(warm(service, storeB).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /**
+     * A stripe cover split across a new node reading store A and an older one must not complete onto store B's record
+     * when A's own has been evicted: the stamped part names A, so a record of another store is never a match.
+     */
+    public void testMixedCoverBoundToItsStampedSourceDoesNotEnrichAnotherStore() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey storeB = storeKey(path, mtime, null, "endpoint=b");
+            seedSchemaCache(service, storeB, path, "fp");
+
+            Map<String, Object> head = stamped(stripeFragment(mtime, "fp", 4L, 100L, 0, 0, 50, true, false, false), "endpoint=a", null);
+            Map<String, Object> tail = stripeFragment(mtime, "fp", 6L, 100L, 0, 50, 100, false, true, true);
+            service.reconcileSourceStatsFromContributions(Map.of(path, List.of(head, tail)));
+
+            assertNull(warm(service, storeB).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /** A stripe cover stamped in part by store A's node is not store B's, whatever the unstamped part is. */
+    public void testMixedHarvestBoundToAnotherSourceDoesNotFulfillADatasetAggregate() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.csv";
+            String other = "s3://bucket/data/b.csv";
+            long mtime = 1000L;
+            DatasetAggregateKey key = DatasetAggregateKey.of(
+                "s3://bucket/data/*.csv",
+                new FileSetFingerprint(111, 222),
+                TestDatasetIdentities.identity("csv", "endpoint=b", Map.of())
+            );
+            service.registerPendingDatasetAggregate(
+                key,
+                Map.of(path, mtime, other, mtime),
+                2,
+                "fp",
+                Map.of(),
+                Map.of(),
+                "csv",
+                "s3://bucket/data/*.csv"
+            );
+            Map<String, Object> fromB = stamped(wholeFileStats(mtime, "fp", 5L), "endpoint=b", null);
+
+            Map<String, Object> head = stamped(stripeFragment(mtime, "fp", 4L, 100L, 0, 0, 50, true, false, false), "endpoint=a", null);
+            Map<String, Object> tail = stripeFragment(mtime, "fp", 6L, 100L, 0, 50, 100, false, true, true);
+            service.reconcileSourceStatsFromContributions(Map.of(path, List.of(head, tail), other, List.of(fromB)));
+            assertNull(service.getDatasetAggregate(key));
+
+            // The promise stands: B's own harvest of the path fulfills it.
+            service.reconcileSourceStatsFromContributions(
+                Map.of(path, List.of(stamped(wholeFileStats(mtime, "fp", 20L), "endpoint=b", null)), other, List.of(fromB))
+            );
+            assertEquals(25L, ((Number) service.getDatasetAggregate(key).get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
+        }
+    }
+
+    /** Several versions of one source cannot all claim a record that knows no version: it is left unenriched. */
+    public void testRewrittenSourceDoesNotEnrichAnUnversionedRecord() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey unversioned = storeKey(path, mtime, null, "endpoint=a");
+            seedSchemaCache(service, unversioned, path, "fp");
+
+            List<Map<String, Object>> contributions = new ArrayList<>(
+                List.of(
+                    stamped(wholeFileStats(mtime, "fp", 10L), "endpoint=a", "v1"),
+                    stamped(wholeFileStats(mtime, "fp", 20L), "endpoint=a", "v2")
+                )
+            );
+            Collections.shuffle(contributions, random());
+            service.reconcileSourceStatsFromContributions(Map.of(path, contributions));
+
+            assertNull(warm(service, unversioned).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /**
+     * A dataset promise with no listed version cannot tell which of two versions its source read is the listed one, so it
+     * is left unfulfilled, even when only one of them was read whole.
+     */
+    public void testDatasetAggregateIsNotFulfilledFromTwoVersionsOfOnePath() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String pathA = "s3://bucket/data/a.csv";
+            String pathB = "s3://bucket/data/b.csv";
+            long mtime = 1000L;
+            DatasetAggregateKey key = DatasetAggregateKey.of(
+                "s3://bucket/data/*.csv",
+                new FileSetFingerprint(111, 222),
+                TestDatasetIdentities.identity("csv", "endpoint=a", Map.of())
+            );
+            service.registerPendingDatasetAggregate(
+                key,
+                Map.of(pathA, mtime, pathB, mtime),
+                2,
+                "fp",
+                Map.of(),
+                Map.of(),
+                "csv",
+                "s3://bucket/data/*.csv"
+            );
+
+            List<Map<String, Object>> a = new ArrayList<>(
+                List.of(
+                    stamped(wholeFileStats(mtime, "fp", 10L), "endpoint=a", "v1"),
+                    stamped(
+                        randomBoolean()
+                            ? wholeFileStats(mtime, "fp", 20L)
+                            : stripeFragment(mtime, "fp", 4L, 100L, 0, 0, 50, true, false, false),
+                        "endpoint=a",
+                        "v2"
+                    )
+                )
+            );
+            Collections.shuffle(a, random());
+            service.reconcileSourceStatsFromContributions(
+                Map.of(pathA, a, pathB, List.of(stamped(wholeFileStats(mtime, "fp", 5L), "endpoint=a", "v1")))
+            );
+
+            assertNull(service.getDatasetAggregate(key));
+        }
+    }
+
+    /** A poison marker from a node that stamps nothing cannot be attributed, so it discards every source's harvest. */
+    public void testUnstampedPoisonDiscardsEveryGroup() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey storeA = storeKey(path, mtime, null, "endpoint=a");
+            seedSchemaCache(service, storeA, path, "fp");
+
+            Map<String, Object> poison = new LinkedHashMap<>();
+            poison.put(ExternalStats.CHUNK_HAD_ERRORS_KEY, Boolean.TRUE);
+            Map<String, Object> stampedPoison = stamped(new LinkedHashMap<>(poison), "endpoint=b", null);
+            Map<String, Object> fromA = stamped(wholeFileStats(mtime, "fp", 10L), "endpoint=a", null);
+
+            // Another source's poison leaves this source's harvest alone; an unattributable one does not.
+            service.reconcileSourceStatsFromContributions(Map.of(path, List.of(fromA, stampedPoison)));
+            assertEquals(10L, warm(service, storeA).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+
+            SchemaCacheKey other = storeKey("s3://bucket/data/b.ndjson", mtime, null, "endpoint=a");
+            seedSchemaCache(service, other, other.location(), "fp");
+            service.reconcileSourceStatsFromContributions(
+                Map.of(other.location(), List.of(stamped(wholeFileStats(mtime, "fp", 10L), "endpoint=a", null), poison))
+            );
+            assertNull(warm(service, other).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /** An unstamped harvest might come from a source that was poisoned, so it is discarded with that source's. */
+    public void testUnstampedHarvestBesideAPoisonedSourceIsDiscarded() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey storeA = storeKey(path, mtime, null, "endpoint=a");
+            seedSchemaCache(service, storeA, path, "fp");
+
+            Map<String, Object> poison = new LinkedHashMap<>();
+            poison.put(ExternalStats.CHUNK_HAD_ERRORS_KEY, Boolean.TRUE);
+            List<Map<String, Object>> contributions = new ArrayList<>(
+                List.of(
+                    stamped(wholeFileStats(mtime, "fp", 10L), "endpoint=a", "v1"),
+                    stamped(wholeFileStats(mtime, "fp", 20L), "endpoint=a", "v2"),
+                    stamped(poison, "endpoint=a", null),
+                    wholeFileStats(mtime, "fp", 30L)
+                )
+            );
+            Collections.shuffle(contributions, random());
+            service.reconcileSourceStatsFromContributions(Map.of(path, contributions));
+
+            assertNull(warm(service, storeA).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /**
+     * An unstamped harvest beside a stamped v1 stripe of store A may be store B's harvest of v2. B's record is of another
+     * version, but still in reach, so neither record is enriched. With no other store in reach, the stamped part's
+     * version still picks the record.
+     */
+    public void testMixedHarvestDoesNotEnrichAcrossStoresAndVersions() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey storeA = storeKey(path, mtime, "v1", "endpoint=a");
+            SchemaCacheKey storeB = storeKey(path, mtime, "v2", "endpoint=b");
+            seedSchemaCache(service, storeA, path, "fp");
+            seedSchemaCache(service, storeB, path, "fp");
+
+            Map<String, Object> head = stamped(stripeFragment(mtime, "fp", 4L, 100L, 0, 0, 50, true, false, false), "endpoint=a", "v1");
+            service.reconcileSourceStatsFromContributions(Map.of(path, List.of(head, wholeFileStats(mtime, "fp", 20L))));
+            assertNull(warm(service, storeA).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+            assertNull(warm(service, storeB).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+
+            String single = "s3://bucket/data/b.ndjson";
+            SchemaCacheKey v1 = storeKey(single, mtime, "v1", "endpoint=a");
+            SchemaCacheKey v2 = storeKey(single, mtime, "v2", "endpoint=a");
+            seedSchemaCache(service, v1, single, "fp");
+            seedSchemaCache(service, v2, single, "fp");
+            Map<String, Object> tail = stripeFragment(mtime, "fp", 6L, 100L, 0, 50, 100, false, true, true);
+            service.reconcileSourceStatsFromContributions(Map.of(single, List.of(head, tail)));
+            assertEquals(10L, warm(service, v1).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+            assertNull(warm(service, v2).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /**
+     * A rewrite that keeps the mtime and size keeps the file set's key, so only the listed versions tell the files apart:
+     * a scan of v2 does not fulfill a promise listed at v1, and one that read both picks v1's counts.
+     */
+    public void testDatasetAggregateIsFulfilledOnlyByTheListedVersions() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String pathA = "s3://bucket/data/a.csv";
+            String pathB = "s3://bucket/data/b.csv";
+            long mtime = 1000L;
+            DatasetAggregateKey key = DatasetAggregateKey.of(
+                "s3://bucket/data/*.csv",
+                new FileSetFingerprint(111, 222),
+                TestDatasetIdentities.identity("csv", "endpoint=a", Map.of())
+            );
+            service.registerPendingDatasetAggregate(
+                key,
+                Map.of(pathA, mtime, pathB, mtime),
+                2,
+                "fp",
+                Map.of(),
+                Map.of(pathA, "v1", pathB, "v1"),
+                "csv",
+                "s3://bucket/data/*.csv"
+            );
+
+            service.reconcileSourceStatsFromContributions(
+                Map.of(
+                    pathA,
+                    List.of(stamped(wholeFileStats(mtime, "fp", 20L), "endpoint=a", "v2")),
+                    pathB,
+                    List.of(stamped(wholeFileStats(mtime, "fp", 50L), "endpoint=a", "v2"))
+                )
+            );
+            assertNull(service.getDatasetAggregate(key));
+
+            List<Map<String, Object>> a = new ArrayList<>(
+                List.of(
+                    stamped(wholeFileStats(mtime, "fp", 10L), "endpoint=a", "v1"),
+                    stamped(wholeFileStats(mtime, "fp", 20L), "endpoint=a", "v2")
+                )
+            );
+            Collections.shuffle(a, random());
+            service.reconcileSourceStatsFromContributions(
+                Map.of(pathA, a, pathB, List.of(stamped(wholeFileStats(mtime, "fp", 5L), "endpoint=a", "v1")))
+            );
+            assertEquals(15L, ((Number) service.getDatasetAggregate(key).get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
+        }
+    }
+
+    /**
+     * Complementary stripes of two versions, committed by separate reconciles, do not complete a record that knows no
+     * version: the second version restarts the cover, which its own stripes then complete.
+     */
+    public void testStripesOfTwoVersionsDoNotCompleteAnUnversionedRecord() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey unversioned = storeKey(path, mtime, null, "endpoint=a");
+            seedSchemaCache(service, unversioned, path, "fp");
+
+            service.reconcileSourceStatsFromContributions(
+                Map.of(path, List.of(stamped(stripeFragment(mtime, "fp", 60L, 100L, 0, 0, 100, true, true, false), "endpoint=a", "v1")))
+            );
+            service.reconcileSourceStatsFromContributions(
+                Map.of(path, List.of(stamped(stripeFragment(mtime, "fp", 40L, 100L, 1, 100, 180, true, true, true), "endpoint=a", "v2")))
+            );
+            assertNull(warm(service, unversioned).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+
+            service.reconcileSourceStatsFromContributions(
+                Map.of(path, List.of(stamped(stripeFragment(mtime, "fp", 70L, 100L, 0, 0, 100, true, true, false), "endpoint=a", "v2")))
+            );
+            assertEquals(110L, warm(service, unversioned).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    private static SchemaCacheKey storeKey(String path, long mtime, @Nullable String version, String storageIdentity) {
+        return SchemaCacheKey.build(path, mtime, version, TestDatasetIdentities.identity(".ndjson", storageIdentity, Map.of()), false);
+    }
+
+    /** {@code raw} as a data node reading through {@code storageIdentity} stamps it; see {@link TestDatasetIdentities}. */
+    private static Map<String, Object> stamped(Map<String, Object> raw, String storageIdentity, @Nullable String version) {
+        raw.put(ExternalStats.SOURCE_IDENTITY_KEY, DatasetIdentity.producerOf(storageIdentity, ""));
+        if (version != null) {
+            raw.put(ExternalStats.OBJECT_VERSION_KEY, version);
+        }
+        return raw;
+    }
+
+    /** A single fragment covering the whole of a one-stripe file. */
+    private static Map<String, Object> eofStripe(long mtime, long rows) {
+        return stripeFragment(mtime, "fp", rows, 100L, 0, 0, 100, true, true, true);
     }
 
     /**
@@ -2634,6 +3176,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 2,
                 "fp",
                 Map.of(pathA, "config-own", pathB, "config-own"),
+                Map.of(),
                 "ndjson",
                 "file:///data/*.ndjson"
             );
@@ -2714,6 +3257,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 2,
                 "fp",
                 Map.of(pathA, "config-promised", pathB, "config-promised"),
+                Map.of(),
                 "ndjson",
                 "file:///data/*.ndjson"
             );
@@ -4693,7 +5237,16 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             for (int i = 0; i < overBudget; i++) {
                 paths.put("s3://bucket/data/f" + i + ".csv", (long) i);
             }
-            service.registerPendingDatasetAggregate(datasetKey(), paths, overBudget, "fp", Map.of(), "csv", "s3://bucket/data/*.csv");
+            service.registerPendingDatasetAggregate(
+                datasetKey(),
+                paths,
+                overBudget,
+                "fp",
+                Map.of(),
+                Map.of(),
+                "csv",
+                "s3://bucket/data/*.csv"
+            );
             assertEquals("an over-budget glob registers no promise", 0, service.usageStats().get("dataset_aggregate.pending"));
         }
     }
@@ -4714,7 +5267,16 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                     new FileSetFingerprint(g, g),
                     TestDatasetIdentities.identity("csv", "", Map.of("format", "csv"))
                 );
-                service.registerPendingDatasetAggregate(key, paths, pathsPerGlob, "fp", Map.of(), "csv", "s3://bucket/g" + g + "/*.csv");
+                service.registerPendingDatasetAggregate(
+                    key,
+                    paths,
+                    pathsPerGlob,
+                    "fp",
+                    Map.of(),
+                    Map.of(),
+                    "csv",
+                    "s3://bucket/g" + g + "/*.csv"
+                );
             }
             int pending = (Integer) service.usageStats().get("dataset_aggregate.pending");
             // Well under the count bound (64), so the path budget is what evicted, deterministically:
@@ -4769,6 +5331,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 2,
                 "fp",
                 Map.of(),
+                Map.of(),
                 "csv",
                 "s3://bucket/data/*.csv"
             );
@@ -4810,6 +5373,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 2,
                 "fp",
                 Map.of(),
+                Map.of(),
                 "ndjson",
                 "file:///data/*.ndjson"
             );
@@ -4846,6 +5410,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 2,
                 "fp",
                 Map.of(),
+                Map.of(),
                 "ndjson",
                 "file:///data/*.ndjson"
             );
@@ -4879,6 +5444,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 2,
                 "fp",
                 Map.of(),
+                Map.of(),
                 "csv",
                 "s3://bucket/data/*.csv"
             );
@@ -4906,6 +5472,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 2,
                 "fp",
                 Map.of(),
+                Map.of(),
                 "csv",
                 "s3://bucket/data/*.csv"
             );
@@ -4928,6 +5495,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 Map.of(pathA, 1000L, pathB, 2000L),
                 2,
                 "fp",
+                Map.of(),
                 Map.of(),
                 "csv",
                 "s3://bucket/data/*.csv"
@@ -4954,6 +5522,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 2,
                 "fp",
                 Map.of(),
+                Map.of(),
                 "csv",
                 "s3://bucket/data/*.csv"
             );
@@ -4976,14 +5545,14 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 new FileSetFingerprint(0, 0),
                 TestDatasetIdentities.identity("csv", "", Map.of())
             );
-            service.registerPendingDatasetAggregate(oldest, paths, 2, "fp", Map.of(), "csv", "g0");
+            service.registerPendingDatasetAggregate(oldest, paths, 2, "fp", Map.of(), Map.of(), "csv", "g0");
             for (int i = 1; i <= 64; i++) {
                 DatasetAggregateKey k = DatasetAggregateKey.of(
                     "g" + i,
                     new FileSetFingerprint(i, i),
                     TestDatasetIdentities.identity("csv", "", Map.of())
                 );
-                service.registerPendingDatasetAggregate(k, paths, 2, "fp", Map.of(), "csv", "g" + i);
+                service.registerPendingDatasetAggregate(k, paths, 2, "fp", Map.of(), Map.of(), "csv", "g" + i);
             }
 
             service.reconcileSourceStatsFromContributions(
@@ -5008,7 +5577,16 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
             String pathA = "s3://bucket/data/a.csv";
             DatasetAggregateKey key = datasetKey();
-            service.registerPendingDatasetAggregate(key, Map.of(pathA, 1000L), 1, "fp", Map.of(), "csv", "s3://bucket/data/*.csv");
+            service.registerPendingDatasetAggregate(
+                key,
+                Map.of(pathA, 1000L),
+                1,
+                "fp",
+                Map.of(),
+                Map.of(),
+                "csv",
+                "s3://bucket/data/*.csv"
+            );
             service.reconcileSourceStatsFromContributions(Map.of(pathA, List.of(wholeFileStats(1000L, "fp", 100L))));
             assertNull(service.getDatasetAggregate(key));
         }
@@ -5024,7 +5602,16 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             String pathB = "s3://bucket/data/b.csv";
             DatasetAggregateKey key = datasetKey();
             // 3 listed files (b.csv listed twice) but only 2 unique paths.
-            service.registerPendingDatasetAggregate(key, Map.of(pathA, 1000L, pathB, 2000L), 3, "fp", Map.of(), "csv", "dup-glob");
+            service.registerPendingDatasetAggregate(
+                key,
+                Map.of(pathA, 1000L, pathB, 2000L),
+                3,
+                "fp",
+                Map.of(),
+                Map.of(),
+                "csv",
+                "dup-glob"
+            );
 
             service.reconcileSourceStatsFromContributions(
                 Map.of(pathA, List.of(wholeFileStats(1000L, "fp", 100L)), pathB, List.of(wholeFileStats(2000L, "fp", 200L)))
@@ -5043,7 +5630,16 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             String pathA = "s3://bucket/data/a.csv";
             String pathB = "s3://bucket/data/b.csv";
             DatasetAggregateKey key = datasetKey();
-            service.registerPendingDatasetAggregate(key, Map.of(pathA, 1000L, pathB, 2000L), 2, "fp", Map.of(), "csv", "slow-scan-glob");
+            service.registerPendingDatasetAggregate(
+                key,
+                Map.of(pathA, 1000L, pathB, 2000L),
+                2,
+                "fp",
+                Map.of(),
+                Map.of(),
+                "csv",
+                "slow-scan-glob"
+            );
 
             Thread.sleep(200); // stand in for a multi-minute cold scan between register and fulfill
 
@@ -5874,5 +6470,984 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         // percent-decoding rather than the on-disk spelling a hand-built PartitionMetadata would carry.
         PartitionMetadata pm = HivePartitionDetector.INSTANCE.detect(entries, WarningSinks.FAILING);
         return GlobExpander.fileListOf(entries, "s3://bucket/data/*" + "*/*.parquet", pm);
+    }
+
+    public void testOccupancyAccessorsEnabledDisabledAndZeroBudget() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            assertTrue(service.listingBudgetBytes() > 0L);
+            assertTrue(service.schemaBudget() > 0L);
+            assertEquals(0L, service.listingWeightBytes());
+            assertEquals(0L, service.schemaWeightBytes());
+
+            ListingCacheKey listingKey = ListingCacheKey.build("s3", "bucket", "/data/*.parquet", "", "", Map.of(), "");
+            service.getOrComputeListing(listingKey, k -> testCompactFileList());
+            SchemaCacheKey schemaKey = SchemaCacheKey.build(
+                "s3://bucket/data/file.parquet",
+                1000L,
+                TestDatasetIdentities.identity(".parquet", "", Map.of()),
+                false
+            );
+            service.putSchema(schemaKey, testSchemaEntry());
+
+            assertTrue(service.listingWeightBytes() > 0L);
+            assertTrue(service.schemaWeightBytes() > 0L);
+
+            service.setEnabled(false);
+            assertEquals(0L, service.listingWeightBytes());
+            assertEquals(0L, service.listingBudgetBytes());
+            assertEquals(0L, service.schemaWeightBytes());
+            assertEquals(0L, service.schemaBudget());
+        }
+
+        Settings zeroBudget = Settings.builder().put("esql.external.cache.size", "0b").put("esql.external.cache.enabled", true).build();
+        try (ExternalSourceCacheService zero = new ExternalSourceCacheService(zeroBudget)) {
+            assertEquals(0L, zero.listingBudgetBytes());
+            assertEquals(0L, zero.listingWeightBytes());
+            assertEquals(0L, zero.schemaBudget());
+            assertEquals(0L, zero.schemaWeightBytes());
+        }
+    }
+
+    public void testGetListingIfMatchingReturnsNullWhenPromotedEntryExpiresDuringPredicate() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings settings = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "10mb")
+            .put("esql.external.cache.listing.ttl", "10s")
+            .build();
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(settings, clockNanos::get)) {
+            String pattern = "s3://bucket/expiring/*.parquet";
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/expiring/*.parquet", "ep1", "", Map.of(), "unbounded");
+            List<StorageEntry> p1 = List.of(new StorageEntry(StoragePath.of("s3://bucket/expiring/p=1/a.parquet"), 10, Instant.EPOCH));
+            List<StorageEntry> p2 = List.of(new StorageEntry(StoragePath.of("s3://bucket/expiring/p=2/b.parquet"), 10, Instant.EPOCH));
+
+            long gen = service.captureListingGeneration(key);
+            long chain = service.publishPrefixListingIfLonger(key, p1, "t1", 1, gen);
+            assertTrue(chain > 0);
+
+            clockNanos.set(TimeUnit.SECONDS.toNanos(7));
+            assertTrue(
+                service.promotePrefixToCompleteListing(
+                    key,
+                    "t1",
+                    p2,
+                    chain,
+                    2L,
+                    100,
+                    1000,
+                    entries -> GlobExpander.compactedListingOf(entries, pattern, HIVE_ON)
+                )
+            );
+            long hitsBefore = (Long) service.usageStats().get("listing_cache.hits");
+            AtomicBoolean predicateRan = new AtomicBoolean();
+            FileList result = service.getListingIfMatching(key, fileList -> {
+                predicateRan.set(true);
+                clockNanos.set(TimeUnit.SECONDS.toNanos(10));
+                return true;
+            });
+            assertTrue(predicateRan.get());
+            assertNull("entry whose inherited deadline elapsed during predicate must miss", result);
+            assertEquals(
+                "expired entry must not record a cache hit or touch LRU",
+                hitsBefore,
+                service.usageStats().get("listing_cache.hits")
+            );
+            assertNull(service.getListingIfPresent(key));
+        }
+    }
+
+    public void testGetListingIfMatchingReturnsNullWhenPromotedEntryExpiresDuringCacheGet() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        AtomicBoolean predicateRan = new AtomicBoolean();
+        AtomicLong postPredicateReads = new AtomicLong();
+        Settings settings = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "10mb")
+            .put("esql.external.cache.listing.ttl", "10s")
+            .build();
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(settings, () -> {
+            if (predicateRan.get() && postPredicateReads.incrementAndGet() >= 2L) {
+                return TimeUnit.SECONDS.toNanos(10);
+            }
+            return clockNanos.get();
+        })) {
+            String pattern = "s3://bucket/expiring-get/*.parquet";
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/expiring-get/*.parquet", "ep1", "", Map.of(), "unbounded");
+            List<StorageEntry> p1 = List.of(new StorageEntry(StoragePath.of("s3://bucket/expiring-get/p=1/a.parquet"), 10, Instant.EPOCH));
+            List<StorageEntry> p2 = List.of(new StorageEntry(StoragePath.of("s3://bucket/expiring-get/p=2/b.parquet"), 10, Instant.EPOCH));
+
+            long gen = service.captureListingGeneration(key);
+            long chain = service.publishPrefixListingIfLonger(key, p1, "t1", 1, gen);
+            assertTrue(chain > 0);
+
+            clockNanos.set(TimeUnit.SECONDS.toNanos(7));
+            assertTrue(
+                service.promotePrefixToCompleteListing(
+                    key,
+                    "t1",
+                    p2,
+                    chain,
+                    2L,
+                    100,
+                    1000,
+                    entries -> GlobExpander.compactedListingOf(entries, pattern, HIVE_ON)
+                )
+            );
+            FileList result = service.getListingIfMatching(key, fileList -> {
+                predicateRan.set(true);
+                return true;
+            });
+            assertTrue(predicateRan.get());
+            assertNull("entry whose inherited deadline elapsed during listingStore.get must miss", result);
+        }
+    }
+
+    // === Wave-3 PR4: SSD listing spill ===
+
+    private static DiskSlabByteCache newTestDiskCache(Path dir, AtomicLong clockNanos) throws IOException {
+        return newTestDiskCache(dir, clockNanos, 32L * 1024L * 1024L);
+    }
+
+    private static DiskSlabByteCache newTestDiskCache(Path dir, AtomicLong clockNanos, long maxPendingStreamingHeapBytes)
+        throws IOException {
+        DiskSlabByteCache.Layout layout = new DiskSlabByteCache.Layout(1024L * 1024L, 2, 1024L * 1024L, 2, 1024, 512);
+        return new DiskSlabByteCache(
+            dir,
+            layout,
+            512L * 1024L,
+            4L * 1024L * 1024L,
+            64,
+            DiskSlabByteCache.DataAdmission.ALWAYS,
+            16,
+            maxPendingStreamingHeapBytes,
+            TimeUnit.SECONDS.toNanos(1),
+            clockNanos::get,
+            Files::deleteIfExists,
+            path -> FileChannel.open(
+                path,
+                StandardOpenOption.CREATE,
+                StandardOpenOption.TRUNCATE_EXISTING,
+                StandardOpenOption.READ,
+                StandardOpenOption.WRITE
+            )
+        );
+    }
+
+    private static FileList makeCompactListing(String prefix, int fileCount) {
+        String pattern = "s3://bucket/" + prefix + "/*.parquet";
+        List<StorageEntry> entries = new ArrayList<>(fileCount);
+        for (int i = 0; i < fileCount; i++) {
+            entries.add(
+                new StorageEntry(
+                    StoragePath.of("s3://bucket/" + prefix + "/p=" + (i % 4) + "/part-" + i + ".parquet"),
+                    100L + i,
+                    Instant.ofEpochMilli(1_700_000_000L + i),
+                    String.format(java.util.Locale.ROOT, "%032x", i)
+                )
+            );
+        }
+        return GlobExpander.compactedListingOf(entries, pattern, HIVE_ON);
+    }
+
+    public void testSsdSpillOversizeBypassesHeapAndHitsSyncAndAsync() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings tinyHeap = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "64kb")
+            .put("esql.external.cache.listing.ttl", "60s")
+            .build();
+        try (
+            DiskSlabByteCache disk = newTestDiskCache(createTempDir(), clockNanos);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(tinyHeap, clockNanos::get, true)
+        ) {
+            service.attachDiskByteCache(disk, () -> 10_000);
+            FileList large = makeCompactListing("oversize", 400);
+            assertTrue(large.estimatedBytes() > service.listingMaxEntryBytes());
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/oversize/*.parquet", "ep1", "", Map.of(), "unbounded");
+
+            AtomicInteger originCalls = new AtomicInteger();
+            FileList cold = service.getOrComputeListing(key, k -> {
+                originCalls.incrementAndGet();
+                return large;
+            });
+            assertEquals(1, originCalls.get());
+            assertEquals(400, cold.fileCount());
+            assertNull("oversize listing must bypass heap", service.getListingIfPresent(key));
+            disk.awaitPendingWritesForTests(5_000);
+            assertEquals(1, disk.indexSize());
+
+            // Sync hit from SSD without invoking origin loader
+            FileList syncHit = service.getOrComputeListing(key, k -> {
+                originCalls.incrementAndGet();
+                return large;
+            });
+            assertEquals(1, originCalls.get());
+            assertEquals(400, syncHit.fileCount());
+            assertNull("oversize SSD hit must not be stuffed into heap", service.getListingIfPresent(key));
+
+            // Concurrent async callers coalesce onto one leader SSD decode (zero origin calls)
+            CountDownLatch leaderInDecode = new CountDownLatch(1);
+            CountDownLatch followerSubscribed = new CountDownLatch(1);
+            PlainActionFuture<FileList> f1 = new PlainActionFuture<>();
+            PlainActionFuture<FileList> f2 = new PlainActionFuture<>();
+            long hitsBefore = disk.hits();
+            service.setBeforeSsdDecodeHandoffForTests(() -> {
+                leaderInDecode.countDown();
+                try {
+                    assertTrue(followerSubscribed.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError("interrupted waiting for follower", e);
+                }
+            });
+            service.setOnListingWaiterSubscribedForTests(subscribedKey -> {
+                if (subscribedKey.equals(key)) {
+                    followerSubscribed.countDown();
+                }
+            });
+            try {
+                service.getOrComputeListingAsync(key, l -> {
+                    originCalls.incrementAndGet();
+                    l.onResponse(large);
+                }, f1);
+                assertTrue(leaderInDecode.await(5, TimeUnit.SECONDS));
+                service.getOrComputeListingAsync(key, l -> {
+                    originCalls.incrementAndGet();
+                    l.onResponse(large);
+                }, f2);
+                assertEquals(400, f1.get(5, TimeUnit.SECONDS).fileCount());
+                assertEquals(400, f2.get(5, TimeUnit.SECONDS).fileCount());
+            } finally {
+                service.setBeforeSsdDecodeHandoffForTests(null);
+                service.setOnListingWaiterSubscribedForTests(null);
+            }
+            assertEquals(1, originCalls.get());
+            assertEquals(hitsBefore + 1L, disk.hits());
+
+            // Cache-only lookup must stay heap-only (zero SSD reads)
+            long hitsAfter = disk.hits();
+            assertNull(service.getListingIfPresent(key));
+            assertNull(service.getListingIfMatching(key, fl -> true));
+            assertEquals(hitsAfter, disk.hits());
+        }
+    }
+
+    public void testSsdSpillOnHeapEvictionAndZeroIoOnHeapHit() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings smallHeap = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "64kb")
+            .put("esql.external.cache.listing.ttl", "60s")
+            .build();
+        try (
+            DiskSlabByteCache disk = newTestDiskCache(createTempDir(), clockNanos);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(smallHeap, clockNanos::get, true)
+        ) {
+            service.attachDiskByteCache(disk, () -> 10_000);
+            List<ListingCacheKey> keys = new ArrayList<>();
+            int perListing = 80;
+            FileList sample = makeCompactListing("evict-0", perListing);
+            assertTrue(sample.estimatedBytes() <= service.listingMaxEntryBytes());
+
+            // Insert enough entries to force capacity eviction from heap to SSD
+            int count = 6;
+            for (int i = 0; i < count; i++) {
+                ListingCacheKey k = ListingCacheKey.build("s3", "bucket", "/evict-" + i + "/*.parquet", "ep1", "", Map.of(), "unbounded");
+                keys.add(k);
+                FileList fl = makeCompactListing("evict-" + i, perListing);
+                service.getOrComputeListing(k, x -> fl);
+            }
+            disk.awaitPendingWritesForTests(5_000);
+            assertTrue("expected at least one evicted entry spilled to SSD", disk.indexSize() >= 1);
+
+            // Heap-hot last key performs zero SSD I/O
+            ListingCacheKey hotKey = keys.get(count - 1);
+            assertNotNull(service.getListingIfPresent(hotKey));
+            long hitsBefore = disk.hits();
+            long missesBefore = disk.misses();
+            FileList hot = service.getOrComputeListing(hotKey, x -> { throw new AssertionError("should hit heap"); });
+            assertEquals(perListing, hot.fileCount());
+            assertEquals(hitsBefore, disk.hits());
+            assertEquals(missesBefore, disk.misses());
+
+            // Evicted key served from SSD without invoking origin loader
+            ListingCacheKey evictedKey = null;
+            for (ListingCacheKey k : keys) {
+                if (service.getListingIfPresent(k) == null) {
+                    evictedKey = k;
+                    break;
+                }
+            }
+            assertNotNull(evictedKey);
+            AtomicInteger loaderCalls = new AtomicInteger();
+            FileList restored = service.getOrComputeListing(evictedKey, x -> {
+                loaderCalls.incrementAndGet();
+                return makeCompactListing("fallback", perListing);
+            });
+            assertEquals(0, loaderCalls.get());
+            assertEquals(perListing, restored.fileCount());
+        }
+    }
+
+    public void testPrefixWritesZeroSpillAndEofPromotionCarriesOriginalDeadline() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings tinyHeap = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "64kb")
+            .put("esql.external.cache.listing.ttl", "10s")
+            .build();
+        try (
+            DiskSlabByteCache disk = newTestDiskCache(createTempDir(), clockNanos);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(tinyHeap, clockNanos::get, true)
+        ) {
+            service.attachDiskByteCache(disk, () -> 10_000);
+            String pattern = "s3://bucket/promo/*.parquet";
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/promo/*.parquet", "ep1", "", Map.of(), "unbounded");
+            List<StorageEntry> p1 = new ArrayList<>();
+            List<StorageEntry> p2 = new ArrayList<>();
+            for (int i = 0; i < 10; i++) {
+                p1.add(new StorageEntry(StoragePath.of("s3://bucket/promo/p=1/a-" + i + ".parquet"), 10, Instant.EPOCH));
+            }
+            for (int i = 0; i < 390; i++) {
+                p2.add(new StorageEntry(StoragePath.of("s3://bucket/promo/p=2/b-" + i + ".parquet"), 10, Instant.EPOCH));
+            }
+            long gen = service.captureListingGeneration(key);
+            long chain = service.publishPrefixListingIfLonger(key, p1, "t1", 10, gen);
+            assertTrue(chain > 0);
+            disk.awaitPendingWritesForTests(5_000);
+            assertEquals("prefix write must never spill to SSD", 0L, disk.writes());
+
+            // Advance clock 5s, promote oversize prefix -> deadline remains t=10s (not t=15s!)
+            clockNanos.set(TimeUnit.SECONDS.toNanos(5));
+            boolean promoted = service.promotePrefixToCompleteListing(
+                key,
+                "t1",
+                p2,
+                chain,
+                400L,
+                10_000,
+                10_000,
+                entries -> GlobExpander.compactedListingOf(entries, pattern, HIVE_ON)
+            );
+            assertTrue(promoted);
+            assertNull("promoted oversize entry must retire exact prefix from heap", service.getPrefixListingIfPresent(key));
+            disk.awaitPendingWritesForTests(5_000);
+            assertEquals(1, disk.indexSize());
+
+            // Still valid at t=9s
+            clockNanos.set(TimeUnit.SECONDS.toNanos(9));
+            AtomicInteger loaderCalls = new AtomicInteger();
+            FileList hit = service.getOrComputeListing(key, k -> {
+                loaderCalls.incrementAndGet();
+                return makeCompactListing("reload", 1);
+            });
+            assertEquals(0, loaderCalls.get());
+            assertEquals(400, hit.fileCount());
+
+            // Expired at t=10s (original deadline, NOT renewed on read or promotion!)
+            clockNanos.set(TimeUnit.SECONDS.toNanos(10));
+            FileList reloaded = service.getOrComputeListing(key, k -> {
+                loaderCalls.incrementAndGet();
+                return makeCompactListing("reload", 1);
+            });
+            assertEquals(1, loaderCalls.get());
+            assertEquals(1, reloaded.fileCount());
+        }
+    }
+
+    public void testSsdDecodeFailureAndBudgetRefusalFallBackOnce() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings tinyHeap = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "64kb")
+            .put("esql.external.cache.listing.ttl", "60s")
+            .build();
+        try (
+            DiskSlabByteCache disk = newTestDiskCache(createTempDir(), clockNanos);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(tinyHeap, clockNanos::get, true)
+        ) {
+            service.attachDiskByteCache(disk, () -> 10_000);
+            service.setListingDecodeBudgetForTests(new CompactListingCodec.DecodeBudget(16L));
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/budget-miss/*.parquet", "ep1", "", Map.of(), "unbounded");
+            FileList large = makeCompactListing("budget-miss", 400);
+            AtomicInteger calls = new AtomicInteger();
+            service.getOrComputeListing(key, k -> {
+                calls.incrementAndGet();
+                return large;
+            });
+            disk.awaitPendingWritesForTests(5_000);
+            assertEquals(1, disk.indexSize());
+
+            // Decode budget refuses -> fails open to origin loader once
+            FileList fallback = service.getOrComputeListing(key, k -> {
+                calls.incrementAndGet();
+                return large;
+            });
+            assertEquals(2, calls.get());
+            assertEquals(400, fallback.fileCount());
+        }
+    }
+
+    public void testSsdInvalidationFencesHandoffAndScopesNamespace() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings tinyHeap = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "64kb")
+            .put("esql.external.cache.listing.ttl", "60s")
+            .build();
+        try (
+            DiskSlabByteCache disk = newTestDiskCache(createTempDir(), clockNanos);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(tinyHeap, clockNanos::get, true)
+        ) {
+            service.attachDiskByteCache(disk, () -> 10_000);
+            ListingCacheKey k1 = ListingCacheKey.build("s3", "bucket", "/ds/*.parquet", "ep1", "credA", Map.of(), "f1");
+            ListingCacheKey k1Alias = ListingCacheKey.build("s3", "bucket", "/ds/*.parquet", "ep1", "credB", Map.of(), "f2");
+            ListingCacheKey kOther = ListingCacheKey.build("s3", "bucket", "/ds/*.parquet", "ep2", "credA", Map.of(), "f1");
+
+            FileList fl1 = makeCompactListing("ds-a", 400);
+            FileList fl2 = makeCompactListing("ds-b", 400);
+            service.getOrComputeListing(k1, k -> fl1);
+            service.getOrComputeListing(k1Alias, k -> fl1);
+            service.getOrComputeListing(kOther, k -> fl2);
+            disk.awaitPendingWritesForTests(5_000);
+
+            // Place a non-listing sentinel key in the same shared ring
+            String footerKey = "unrelated-footer-sentinel";
+            assertTrue(disk.offerMetadataAsync(footerKey, new byte[] { 1, 2, 3 }, TimeUnit.SECONDS.toNanos(60), null, null));
+            disk.awaitPendingWritesForTests(5_000);
+            assertEquals(4, disk.indexSize());
+
+            // Dataset-wide invalidation removes k1 + k1Alias, keeps kOther and footer sentinel
+            service.invalidateListings(List.of(k1));
+            assertNull(disk.tryAcquireMetadataRead(ExternalSourceCacheService.listingDiskKeyForTests(k1)));
+            assertNull(disk.tryAcquireMetadataRead(ExternalSourceCacheService.listingDiskKeyForTests(k1Alias)));
+            try (
+                DiskSlabByteCache.ReadLease otherLease = disk.tryAcquireMetadataRead(
+                    ExternalSourceCacheService.listingDiskKeyForTests(kOther)
+                )
+            ) {
+                assertNotNull(otherLease);
+            }
+            try (DiskSlabByteCache.ReadLease footerLease = disk.tryAcquireMetadataRead(footerKey)) {
+                assertNotNull(footerLease);
+            }
+
+            // Latched invalidate between SSD decode and handoff must prevent both delivery and re-admission (async rail)
+            FileList flFreshAsync = makeCompactListing("ds-b-fresh-async", 405);
+            AtomicBoolean latchRan = new AtomicBoolean();
+            service.setBeforeSsdDecodeHandoffForTests(() -> {
+                if (latchRan.compareAndSet(false, true)) {
+                    service.invalidateListings(List.of(kOther));
+                }
+            });
+            PlainActionFuture<FileList> raced = new PlainActionFuture<>();
+            service.getOrComputeListingAsync(kOther, l -> l.onResponse(flFreshAsync), raced);
+            assertEquals(405, raced.get(5, TimeUnit.SECONDS).fileCount());
+            assertTrue(latchRan.get());
+            assertNull(service.getListingIfPresent(kOther));
+            assertNull(disk.tryAcquireMetadataRead(ExternalSourceCacheService.listingDiskKeyForTests(kOther)));
+
+            // Repopulate SSD for sync rail race check with a distinct origin result
+            service.setBeforeSsdDecodeHandoffForTests(null);
+            service.getOrComputeListing(kOther, k -> fl2);
+            disk.awaitPendingWritesForTests(5_000);
+            FileList flFreshSync = makeCompactListing("ds-b-fresh-sync", 407);
+            AtomicBoolean syncLatchRan = new AtomicBoolean();
+            service.setBeforeSsdDecodeHandoffForTests(() -> {
+                if (syncLatchRan.compareAndSet(false, true)) {
+                    service.invalidateListings(List.of(kOther));
+                }
+            });
+            FileList syncRaced = service.getOrComputeListing(kOther, k -> flFreshSync);
+            service.setBeforeSsdDecodeHandoffForTests(null);
+            assertEquals(407, syncRaced.fileCount());
+            assertTrue(syncLatchRan.get());
+            assertNull(service.getListingIfPresent(kOther));
+            assertNull(disk.tryAcquireMetadataRead(ExternalSourceCacheService.listingDiskKeyForTests(kOther)));
+
+            // clearAll drops all listings but preserves unrelated footer sentinel in the shared ring
+            service.clearAll();
+            try (DiskSlabByteCache.ReadLease footerLease = disk.tryAcquireMetadataRead(footerKey)) {
+                assertNotNull("clearAll must be namespace-scoped", footerLease);
+            }
+        }
+    }
+
+    public void testSsdExpiryDuringDecodeAndRealSlabReplacementCrcAndShutdown() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings tinyHeap = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "64kb")
+            .put("esql.external.cache.listing.ttl", "10s")
+            .build();
+        Path dir = createTempDir();
+        try (
+            DiskSlabByteCache disk = newTestDiskCache(dir, clockNanos);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(tinyHeap, clockNanos::get, true)
+        ) {
+            service.attachDiskByteCache(disk, () -> 10_000);
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/expire-decode/*.parquet", "ep1", "", Map.of(), "unbounded");
+            FileList fl1 = makeCompactListing("exp-a", 400);
+            FileList fl2 = makeCompactListing("exp-b", 401);
+            AtomicInteger calls = new AtomicInteger();
+            service.getOrComputeListing(key, k -> {
+                calls.incrementAndGet();
+                return fl1;
+            });
+            disk.awaitPendingWritesForTests(5_000);
+
+            // Advance clock past TTL during decode -> must fall back once to origin loader
+            service.setBeforeSsdDecodeHandoffForTests(() -> clockNanos.set(TimeUnit.SECONDS.toNanos(10)));
+            FileList reloaded = service.getOrComputeListing(key, k -> {
+                calls.incrementAndGet();
+                return fl2;
+            });
+            service.setBeforeSsdDecodeHandoffForTests(null);
+            assertEquals(2, calls.get());
+            assertEquals(401, reloaded.fileCount());
+            disk.awaitPendingWritesForTests(5_000);
+
+            // Stale older ticket must NOT overwrite newer slot (replacement fencing)
+            Object diskKey = ExternalSourceCacheService.listingDiskKeyForTests(key);
+            int len = CompactListingCodec.computeEncodedLength(fl1);
+            boolean queued = disk.offerStreamingAsync(
+                diskKey,
+                len,
+                fl1.estimatedBytes(),
+                true,
+                TimeUnit.SECONDS.toNanos(30),
+                1L, // strictly lower than newer ticket assigned above
+                null,
+                sink -> CompactListingCodec.writeTo(fl1, sink::write)
+            );
+            assertTrue(queued);
+            disk.awaitPendingWritesForTests(5_000);
+            FileList stillNew = service.getOrComputeListing(key, k -> { throw new AssertionError("expected newer SSD entry"); });
+            assertEquals(401, stillNew.fileCount());
+
+            // Corrupt slab file bytes on disk -> CRC mismatch fails closed, releases lease, falls back once
+            Path slabFile = dir.resolve("meta-slab-1.bin");
+            if (Files.exists(slabFile) == false) {
+                try (var stream = Files.list(dir)) {
+                    slabFile = stream.filter(p -> p.getFileName().toString().startsWith("meta-slab-")).findFirst().orElseThrow();
+                }
+            }
+            int fl1Len = CompactListingCodec.computeEncodedLength(fl1);
+            byte[] rawSlab = Files.readAllBytes(slabFile);
+            rawSlab[fl1Len + 16] = (byte) (rawSlab[fl1Len + 16] ^ 0xFF);
+            Files.write(slabFile, rawSlab);
+            FileList afterCorrupt = service.getOrComputeListing(key, k -> {
+                calls.incrementAndGet();
+                return fl1;
+            });
+            assertEquals(3, calls.get());
+            assertEquals(400, afterCorrupt.fileCount());
+            assertTrue(disk.corruptOrIoErrors() >= 1L);
+            disk.awaitPendingWritesForTests(5_000);
+        }
+
+        // Real default-layout smoke test + clean disable/shutdown
+        Settings realSettings = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "64kb")
+            .put("esql.external.cache.listing.ttl", "60s")
+            .build();
+        try (
+            DiskSlabByteCache realDisk = new DiskSlabByteCache(createTempDir(), 32L * 1024L * 1024L);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(realSettings)
+        ) {
+            service.attachDiskByteCache(realDisk, () -> 10_000);
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/smoke/*.parquet", "ep1", "", Map.of(), "unbounded");
+            FileList fl = makeCompactListing("smoke", 400);
+            service.getOrComputeListing(key, k -> fl);
+            realDisk.awaitPendingWritesForTests(5_000);
+            assertEquals(1, realDisk.indexSize());
+            service.setEnabled(false);
+            assertEquals(0, realDisk.indexSize());
+        }
+    }
+
+    /**
+     * P2-2 (PR4): a queued SSD listing read must abort cleanly on {@link DiskSlabByteCache#close()},
+     * releasing its {@link DiskSlabByteCache.ReadLease} and completing the in-flight future rather than stranding.
+     */
+    public void testQueuedSsdReadAbortedCleanlyOnClose() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings tinyHeap = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "64kb")
+            .put("esql.external.cache.listing.ttl", "60s")
+            .build();
+        int readThreads;
+        CountDownLatch releaseBlockers = new CountDownLatch(1);
+        try (
+            DiskSlabByteCache disk = newTestDiskCache(createTempDir(), clockNanos);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(tinyHeap, clockNanos::get, true)
+        ) {
+            service.attachDiskByteCache(disk, () -> 10_000);
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/close-queued/*.parquet", "ep1", "", Map.of(), "unbounded");
+            FileList fl = makeCompactListing("close-queued", 400);
+            service.getOrComputeListing(key, k -> fl);
+            disk.awaitPendingWritesForTests(5_000);
+            assertEquals(1, disk.indexSize());
+
+            readThreads = disk.readThreadsForTests();
+            CountDownLatch allBlocked = new CountDownLatch(readThreads);
+            for (int i = 0; i < readThreads; i++) {
+                disk.submitRead(new DiskSlabByteCache.ReadTask() {
+                    @Override
+                    public void run() {
+                        allBlocked.countDown();
+                        try {
+                            releaseBlockers.await(10, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+
+                    @Override
+                    public void abort() {}
+                });
+            }
+            assertTrue(allBlocked.await(5, TimeUnit.SECONDS));
+
+            PlainActionFuture<FileList> queuedRead = new PlainActionFuture<>();
+            service.getOrComputeListingAsync(key, l -> { throw new AssertionError("must not fall back on close"); }, queuedRead);
+            disk.close();
+
+            ExecutionException ex = expectThrows(ExecutionException.class, () -> queuedRead.get(5, TimeUnit.SECONDS));
+            assertTrue("expected IOException on close, got: " + ex.getCause(), ex.getCause() instanceof IOException);
+        } finally {
+            releaseBlockers.countDown();
+        }
+    }
+
+    public void testAsyncSsdFallbackRestoresOriginContext() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings tinyHeap = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "64kb")
+            .put("esql.external.cache.listing.ttl", "60s")
+            .build();
+        try (
+            DiskSlabByteCache disk = newTestDiskCache(createTempDir(), clockNanos);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(tinyHeap, clockNanos::get, true)
+        ) {
+            ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+            service.attachDiskByteCache(disk, () -> 10_000, threadContext);
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/fallback-ctx/*.parquet", "ep1", "", Map.of(), "unbounded");
+            FileList large = makeCompactListing("fallback-ctx", 400);
+            service.getOrComputeListing(key, k -> large);
+            disk.awaitPendingWritesForTests(5_000);
+            assertEquals(1, disk.indexSize());
+
+            // Force async SSD decode failure so the worker falls back to the origin compute lambda.
+            service.setListingDecodeBudgetForTests(new CompactListingCodec.DecodeBudget(16L));
+
+            ExternalPlanningIo io = new ExternalPlanningIo();
+            RowGroupIo lease = new RowGroupIo();
+            BooleanSupplier cancelled = () -> false;
+            CacheInsertionObserver observer = new CacheInsertionObserver() {
+                @Override
+                public void onListingInserted() {}
+
+                @Override
+                public void onSchemaInserted() {}
+
+                @Override
+                public void onFooterBytesInserted() {}
+
+                @Override
+                public void onParsedFooterInserted() {}
+            };
+            AtomicReference<ExternalPlanningIo> seenIo = new AtomicReference<>();
+            AtomicReference<RowGroupIo> seenLease = new AtomicReference<>();
+            AtomicReference<BooleanSupplier> seenCancelled = new AtomicReference<>();
+            AtomicReference<CacheInsertionObserver> seenObserver = new AtomicReference<>();
+            AtomicReference<String> seenOriginHeader = new AtomicReference<>();
+            AtomicReference<String> seenCompletionHeader = new AtomicReference<>();
+            PlainActionFuture<FileList> future = new PlainActionFuture<>();
+            ActionListener<FileList> listener = ActionListener.wrap(response -> {
+                seenCompletionHeader.set(threadContext.getHeader("x-query-id"));
+                future.onResponse(response);
+            }, failure -> {
+                seenCompletionHeader.set(threadContext.getHeader("x-query-id"));
+                future.onFailure(failure);
+            });
+
+            try (
+                ThreadContext.StoredContext ignoredTc = threadContext.stashContext();
+                Releasable ignoredIo = ExternalPlanningIo.activate(io);
+                StorageIoAffinity.Scope ignoredScope = StorageIoAffinity.open(lease, false);
+                Releasable ignoredObserver = CacheInsertionObserver.activate(observer)
+            ) {
+                threadContext.putHeader("x-query-id", "q-ssd-fallback");
+                StorageRetryCancellation.runWithCancellation(cancelled, () -> service.getOrComputeListingAsync(key, originListener -> {
+                    seenOriginHeader.set(threadContext.getHeader("x-query-id"));
+                    seenIo.set(ExternalPlanningIo.current());
+                    StorageIoAffinity.Scope scope = StorageIoAffinity.current();
+                    seenLease.set(scope == null ? null : scope.lease());
+                    seenCancelled.set(StorageRetryCancellation.current());
+                    seenObserver.set(CacheInsertionObserver.current());
+                    originListener.onResponse(large);
+                }, listener));
+            }
+
+            assertEquals(400, future.get(5, TimeUnit.SECONDS).fileCount());
+            assertEquals("q-ssd-fallback", seenOriginHeader.get());
+            assertEquals("q-ssd-fallback", seenCompletionHeader.get());
+            assertNull(threadContext.getHeader("x-query-id"));
+            assertSame(io, seenIo.get());
+            assertSame(lease, seenLease.get());
+            assertSame(cancelled, seenCancelled.get());
+            assertSame(observer, seenObserver.get());
+        }
+    }
+
+    public void testOversizeSpillAdmissionRetiresResidentPrefixAndRefusalKeepsIt() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings tinyHeap = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "64kb")
+            .put("esql.external.cache.listing.ttl", "60s")
+            .build();
+        List<StorageEntry> p1 = new ArrayList<>();
+        List<StorageEntry> p2 = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            p1.add(new StorageEntry(StoragePath.of("s3://bucket/prefix-retire/p=1/a-" + i + ".parquet"), 10, Instant.EPOCH));
+        }
+        for (int i = 0; i < 10; i++) {
+            p2.add(new StorageEntry(StoragePath.of("s3://bucket/prefix-retire/p=2/b-" + i + ".parquet"), 10, Instant.EPOCH));
+        }
+        FileList large = makeCompactListing("prefix-retire", 400);
+
+        // Accepted oversize spill must retire the resident prefix so the old token cannot promote.
+        try (
+            DiskSlabByteCache disk = newTestDiskCache(createTempDir(), clockNanos);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(tinyHeap, clockNanos::get, true)
+        ) {
+            service.attachDiskByteCache(disk, () -> 10_000);
+            assertTrue(large.estimatedBytes() > service.listingMaxEntryBytes());
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/prefix-retire/*.parquet", "ep1", "", Map.of(), "unbounded");
+            long gen = service.captureListingGeneration(key);
+            long chain = service.publishPrefixListingIfLonger(key, p1, "t1", 10, gen);
+            assertTrue(chain > 0L);
+            assertNotNull(service.getPrefixListingIfPresent(key));
+
+            assertEquals(400, service.getOrComputeListing(key, k -> large).fileCount());
+            assertNull("accepted oversize spill must retire resident prefix", service.getPrefixListingIfPresent(key));
+            assertFalse(service.promotePrefixToCompleteListing(key, "t1", p2, chain, 20L, 10_000, 10_000, entries -> large));
+            disk.awaitPendingWritesForTests(5_000);
+            assertEquals(1, disk.indexSize());
+        }
+
+        // Refused oversize spill must keep the resident prefix intact.
+        try (
+            DiskSlabByteCache disk = newTestDiskCache(createTempDir(), clockNanos, 100L);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(tinyHeap, clockNanos::get, true)
+        ) {
+            service.attachDiskByteCache(disk, () -> 10_000);
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/prefix-keep/*.parquet", "ep1", "", Map.of(), "unbounded");
+            long gen = service.captureListingGeneration(key);
+            long chain = service.publishPrefixListingIfLonger(key, p1, "t2", 10, gen);
+            assertTrue(chain > 0L);
+
+            assertEquals(400, service.getOrComputeListing(key, k -> large).fileCount());
+            ExternalSourceCacheService.PrefixListingEntry retained = service.getPrefixListingIfPresent(key);
+            assertNotNull("refused oversize spill must keep resident prefix", retained);
+            assertEquals(p1.size(), retained.entries().size());
+            disk.awaitPendingWritesForTests(5_000);
+            assertEquals(0, disk.indexSize());
+        }
+    }
+
+    public void testProducerBudgetChargesPartitionMetadataAndRefusesSpill() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings tinyHeap = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "64kb")
+            .put("esql.external.cache.listing.ttl", "60s")
+            .build();
+        String pattern = "s3://bucket/pm-budget/" + "**" + "/*.parquet";
+        List<StorageEntry> entries = new ArrayList<>(400);
+        for (int i = 0; i < 400; i++) {
+            String path = "s3://bucket/pm-budget/c0="
+                + i
+                + "/c1=v"
+                + (i % 7)
+                + "/c2=v"
+                + (i % 5)
+                + "/c3=v"
+                + (i % 3)
+                + "/c4=v"
+                + (i % 11)
+                + "/c5=v"
+                + (i % 13)
+                + "/c6=v"
+                + (i % 17)
+                + "/c7=v"
+                + (i % 19)
+                + "/part-"
+                + i
+                + ".parquet";
+            entries.add(new StorageEntry(StoragePath.of(path), 100L + i, Instant.ofEpochMilli(1_700_000_000L + i)));
+        }
+        FileList withMeta = GlobExpander.compactedListingOf(entries, pattern, HIVE_ON);
+        assertNotNull("expected partition metadata to be detected", withMeta.partitionMetadata());
+        long estimated = withMeta.estimatedBytes();
+        long planning = withMeta.planningBytes();
+        assertTrue("expected planningBytes > estimatedBytes, got " + planning + " <= " + estimated, planning > estimated);
+        long budgetBetween = estimated + (planning - estimated) / 2L;
+
+        try (
+            DiskSlabByteCache disk = newTestDiskCache(createTempDir(), clockNanos, budgetBetween);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(tinyHeap, clockNanos::get, true)
+        ) {
+            service.attachDiskByteCache(disk, () -> 10_000);
+            assertTrue(estimated > service.listingMaxEntryBytes());
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/pm-budget/*.parquet", "ep1", "", Map.of(), "unbounded");
+            assertEquals(400, service.getOrComputeListing(key, k -> withMeta).fileCount());
+            disk.awaitPendingWritesForTests(5_000);
+            assertEquals(0, disk.indexSize());
+            assertTrue("expected spill refused by producer budget", disk.drops() >= 1L);
+        }
+    }
+
+    public void testSsdRestoredEntrySkipsDuplicateEvictionSpillAndRespillsWhenMissing() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings smallHeap = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "64kb")
+            .put("esql.external.cache.listing.ttl", "60s")
+            .build();
+        try (
+            DiskSlabByteCache disk = newTestDiskCache(createTempDir(), clockNanos);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(smallHeap, clockNanos::get, true)
+        ) {
+            service.attachDiskByteCache(disk, () -> 10_000);
+            int perListing = 80;
+            FileList target = makeCompactListing("dedup-spill", perListing);
+            assertTrue(target.estimatedBytes() <= service.listingMaxEntryBytes());
+            ListingCacheKey targetKey = ListingCacheKey.build("s3", "bucket", "/dedup-spill/*.parquet", "ep1", "", Map.of(), "unbounded");
+            Object diskKey = ExternalSourceCacheService.listingDiskKeyForTests(targetKey);
+
+            // 1. Fresh compute -> heap -> prefix eviction spills once to SSD.
+            service.getOrComputeListing(targetKey, k -> target);
+            assertNotNull(service.getListingIfPresent(targetKey));
+            evictListingWithPrefixes(service, "r1", 20, 12);
+            disk.awaitPendingWritesForTests(5_000);
+            assertEquals(0L, disk.pendingWriteBytes());
+            assertEquals(0, disk.pendingStreamingProducers());
+            assertNull(service.getListingIfPresent(targetKey));
+            assertEquals(1L, service.listingSpillsQueuedForTests());
+            assertEquals(1L, disk.writes());
+            assertEquals(1, disk.indexSize());
+
+            // 2. SSD -> heap -> evict while original SSD slot is still live must skip re-encode and rewrite.
+            try (DiskSlabByteCache.ReadLease originalLease = disk.tryAcquireMetadataRead(diskKey)) {
+                assertNotNull(originalLease);
+                AtomicInteger loaderCalls = new AtomicInteger();
+                FileList restored = service.getOrComputeListing(targetKey, k -> {
+                    loaderCalls.incrementAndGet();
+                    return target;
+                });
+                assertEquals(0, loaderCalls.get());
+                assertEquals(perListing, restored.fileCount());
+                assertNotNull(service.getListingIfPresent(targetKey));
+
+                evictListingWithPrefixes(service, "r2", 20, 12);
+                disk.awaitPendingWritesForTests(5_000);
+                assertEquals(0L, disk.pendingWriteBytes());
+                assertEquals(0, disk.pendingStreamingProducers());
+                assertNull(service.getListingIfPresent(targetKey));
+                assertEquals(1L, service.listingSpillsQueuedForTests());
+                assertEquals(1L, disk.writes());
+                assertTrue("original SSD slot must remain live without rewrite", disk.isLeaseCurrent(originalLease));
+            }
+
+            // 3. SSD -> heap -> SSD slot removed while resident -> eviction must re-spill unexpired listing.
+            AtomicInteger loaderCalls = new AtomicInteger();
+            FileList restoredAgain = service.getOrComputeListing(targetKey, k -> {
+                loaderCalls.incrementAndGet();
+                return target;
+            });
+            assertEquals(0, loaderCalls.get());
+            assertEquals(perListing, restoredAgain.fileCount());
+            assertNotNull(service.getListingIfPresent(targetKey));
+
+            disk.invalidate(diskKey);
+            try (DiskSlabByteCache.ReadLease unexpected = disk.tryAcquireMetadataRead(diskKey)) {
+                assertNull(unexpected);
+            }
+
+            evictListingWithPrefixes(service, "r3", 20, 12);
+            disk.awaitPendingWritesForTests(5_000);
+            assertEquals(0L, disk.pendingWriteBytes());
+            assertEquals(0, disk.pendingStreamingProducers());
+            assertNull(service.getListingIfPresent(targetKey));
+            assertEquals(2L, service.listingSpillsQueuedForTests());
+            assertEquals(2L, disk.writes());
+            assertEquals(1, disk.indexSize());
+
+            // 4. Direct equal-ticket duplicate commit must be rejected by DiskSlabByteCache publish fence.
+            try (DiskSlabByteCache.ReadLease respilledLease = disk.tryAcquireMetadataRead(diskKey)) {
+                assertNotNull(respilledLease);
+                int encodedLen = CompactListingCodec.computeEncodedLength(target);
+                assertTrue(
+                    disk.offerStreamingAsync(
+                        diskKey,
+                        encodedLen,
+                        target.estimatedBytes(),
+                        true,
+                        clockNanos.get() + TimeUnit.SECONDS.toNanos(60),
+                        respilledLease.ticket(),
+                        null,
+                        sink -> CompactListingCodec.writeTo(target, sink::write)
+                    )
+                );
+                disk.awaitPendingWritesForTests(5_000);
+                assertEquals(0L, disk.pendingWriteBytes());
+                assertEquals(0, disk.pendingStreamingProducers());
+                assertEquals(2L, disk.writes());
+                assertTrue("equal-ticket duplicate must not replace live slot", disk.isLeaseCurrent(respilledLease));
+            }
+
+            // Final SSD read succeeds with zero origin calls.
+            AtomicInteger finalLoaderCalls = new AtomicInteger();
+            assertEquals(perListing, service.getOrComputeListing(targetKey, k -> {
+                finalLoaderCalls.incrementAndGet();
+                return target;
+            }).fileCount());
+            assertEquals(0, finalLoaderCalls.get());
+        }
+    }
+
+    private static void evictListingWithPrefixes(ExternalSourceCacheService service, String round, int keyCount, int entriesPerPrefix) {
+        for (int i = 0; i < keyCount; i++) {
+            ListingCacheKey pKey = ListingCacheKey.build(
+                "s3",
+                "bucket",
+                "/pfx-" + round + "-" + i + "/*.parquet",
+                "ep1",
+                "",
+                Map.of(),
+                "unbounded"
+            );
+            List<StorageEntry> entries = new ArrayList<>(entriesPerPrefix);
+            for (int j = 0; j < entriesPerPrefix; j++) {
+                entries.add(
+                    new StorageEntry(
+                        StoragePath.of("s3://bucket/pfx-" + round + "-" + i + "/part-" + j + ".parquet"),
+                        100L + j,
+                        Instant.EPOCH
+                    )
+                );
+            }
+            long gen = service.captureListingGeneration(pKey);
+            assertTrue(
+                "expected prefix filler admitted for " + round + "-" + i,
+                service.publishPrefixListingIfLonger(pKey, entries, "tok-" + round + "-" + i, entries.size(), gen) > 0L
+            );
+        }
     }
 }

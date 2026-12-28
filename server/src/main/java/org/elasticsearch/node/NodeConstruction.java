@@ -70,6 +70,7 @@ import org.elasticsearch.cluster.routing.allocation.DiskThresholdMonitor;
 import org.elasticsearch.cluster.routing.allocation.IndexBalanceMetricsTaskExecutor;
 import org.elasticsearch.cluster.routing.allocation.NodeCacheCommitmentMetrics;
 import org.elasticsearch.cluster.routing.allocation.RecoveryDirectCancellationService;
+import org.elasticsearch.cluster.routing.allocation.SearchLoadMetrics;
 import org.elasticsearch.cluster.routing.allocation.WriteLoadConstraintMonitor;
 import org.elasticsearch.cluster.routing.allocation.WriteLoadConstraintSettings;
 import org.elasticsearch.cluster.routing.allocation.WriteLoadForecaster;
@@ -149,6 +150,7 @@ import org.elasticsearch.index.mapper.MapperMetrics;
 import org.elasticsearch.index.mapper.RootObjectMapperNamespaceValidator;
 import org.elasticsearch.index.mapper.SourceFieldMetrics;
 import org.elasticsearch.index.search.stats.ShardSearchPhaseAPMMetrics;
+import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.SearchOperationListener;
 import org.elasticsearch.indices.ExecutorSelector;
 import org.elasticsearch.indices.IndicesModule;
@@ -916,6 +918,7 @@ class NodeConstruction {
         );
 
         clusterInfoService.addListener(new WriteLoadMetrics(telemetryProvider.getMeterRegistry(), clusterService)::onNewInfo);
+        clusterInfoService.addListener(new SearchLoadMetrics(telemetryProvider.getMeterRegistry(), clusterService)::onNewInfo);
         clusterInfoService.addListener(new NodeCacheCommitmentMetrics(telemetryProvider.getMeterRegistry(), clusterService)::onNewInfo);
 
         IndicesModule indicesModule = new IndicesModule(
@@ -1117,6 +1120,26 @@ class NodeConstruction {
         modules.bindToInstance(TimeSeriesEligibleWriteWindowLocator.class, timeSeriesEligibleWriteWindowLocator);
 
         final UsageService usageService = createUsageService();
+        AtomicReference<OnlinePrewarmingService> onlinePrewarmingServiceRef = new AtomicReference<>();
+        OnlinePrewarmingService pluginOnlinePrewarmingService = new OnlinePrewarmingService() {
+            private OnlinePrewarmingService delegate() {
+                OnlinePrewarmingService service = onlinePrewarmingServiceRef.get();
+                if (service == null) {
+                    throw new AssertionError("OnlinePrewarmingService is not initialized yet");
+                }
+                return service;
+            }
+
+            @Override
+            public void prewarm(IndexShard indexShard) {
+                delegate().prewarm(indexShard);
+            }
+
+            @Override
+            public void prewarmResource(String resourceType, String resourceId, Runnable trigger) {
+                delegate().prewarmResource(resourceType, resourceId, trigger);
+            }
+        };
 
         PluginServiceInstances pluginServices = new PluginServiceInstances(
             client,
@@ -1150,7 +1173,8 @@ class NodeConstruction {
             taskLifecycleManager,
             dlmErrorStore,
             ipLocationService,
-            usageService
+            usageService,
+            pluginOnlinePrewarmingService
         );
 
         Collection<?> pluginComponents = pluginsService.flatMap(plugin -> {
@@ -1397,6 +1421,7 @@ class NodeConstruction {
             OnlinePrewarmingServiceProvider.class,
             () -> OnlinePrewarmingServiceProvider.DEFAULT
         ).create(clusterService.getSettings(), threadPool, clusterService, telemetryProvider);
+        onlinePrewarmingServiceRef.set(onlinePrewarmingService);
         final SearchService searchService = serviceProvider.newSearchService(
             pluginsService,
             clusterService,
@@ -1480,6 +1505,7 @@ class NodeConstruction {
             resourcesToClose.add(throttlingRecoveryService);
             resourcesToClose.add(peerRecovery);
 
+            b.bind(RecoverySettings.class).toInstance(recoverySettings);
             b.bind(RecoveryMetricsCollector.class).toInstance(recoveryMetricsCollector);
             b.bind(CompositeRecoverySchedulingListener.class).toInstance(recoverySchedulingListeners);
             b.bind(RecoveryGateMonitor.class).toInstance(recoveryGateMonitor);

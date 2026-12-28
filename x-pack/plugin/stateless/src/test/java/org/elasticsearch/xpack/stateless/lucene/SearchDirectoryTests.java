@@ -93,6 +93,7 @@ import static org.elasticsearch.xpack.stateless.commits.BlobLocationTestUtils.cr
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
@@ -1082,6 +1083,107 @@ public class SearchDirectoryTests extends ESTestCase {
                 capturingPolicy.capturedTimestamps(metadataKey),
                 contains(SharedBlobCacheService.BACKFILL_IN_PROGRESS_TIMESTAMP)
             );
+        }
+    }
+
+    public void testBytesAccountingIsolatesWarmingFromCacheMissAndPrefetch() throws Exception {
+        final var regionSize = ByteSizeValue.ofBytes(SharedBytes.PAGE_SIZE);
+        final var cacheSize = ByteSizeValue.ofBytes(regionSize.getBytes() * 100L);
+
+        try (var node = new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry(), 1) {
+            @Override
+            protected Settings nodeSettings() {
+                return Settings.builder()
+                    .put(super.nodeSettings())
+                    .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), cacheSize)
+                    .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), regionSize)
+                    .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), regionSize)
+                    .build();
+            }
+
+            @Override
+            public BlobContainer wrapBlobContainer(BlobPath path, BlobContainer innerContainer) {
+                return FakeStatelessNode.syntheticBytesContainer(innerContainer);
+            }
+        }) {
+            final var searchDirectory = SearchDirectory.unwrapDirectory(node.searchStore.directory());
+            final long blobLen = regionSize.getBytes();
+            final var missLoc = createBlobLocation(1L, 1L, 0L, blobLen);
+            final var prefetchBlob = new BccBlob(BccBlob.blobNameFromGeneration(2L), new PrimaryTermAndGeneration(1L, 2L));
+            final var metaBlob = new BccBlob(BccBlob.blobNameFromGeneration(3L), new PrimaryTermAndGeneration(1L, 3L));
+            final var warmBlob = new BccBlob(BccBlob.blobNameFromGeneration(4L), new PrimaryTermAndGeneration(1L, 4L));
+            final var onlineWarmBlob = new BccBlob(BccBlob.blobNameFromGeneration(5L), new PrimaryTermAndGeneration(1L, 5L));
+
+            final String missFile = "miss-file";
+            searchDirectory.updateLatestUploadedBcc(new PrimaryTermAndGeneration(1L, 5L));
+            searchDirectory.mergeMetadata(Map.of(missFile, new BlobFileRanges(missLoc, null)), false);
+
+            // 1. CacheMiss read counts as read, not warmed or prefetched.
+            try (var input = searchDirectory.openInput(missFile, IOContext.DEFAULT)) {
+                input.readByte();
+            }
+            final long readAfterMiss = searchDirectory.totalBytesReadFromObjectStore();
+            assertThat(readAfterMiss, greaterThan(0L));
+            assertThat(searchDirectory.totalBytesWarmedFromObjectStore(), equalTo(0L));
+            assertThat(searchDirectory.totalBytesPrefetchedFromObjectStore(), equalTo(0L));
+
+            // 2. Commit prefetch reader counts as prefetched, not warmed or read.
+            final var prefetchReader = searchDirectory.getCacheBlobReaderForPreFetching(prefetchBlob, true);
+            final var prefetchDone = new PlainActionFuture<Void>();
+            prefetchReader.getRangeInputStream(0L, Math.toIntExact(blobLen), ActionListener.wrap(in -> {
+                try (in) {
+                    in.readAllBytes();
+                }
+                prefetchDone.onResponse(null);
+            }, prefetchDone::onFailure));
+            safeGet(prefetchDone);
+            final long prefetchedAfterCommitPrefetch = searchDirectory.totalBytesPrefetchedFromObjectStore();
+            assertThat(prefetchedAfterCommitPrefetch, greaterThan(0L));
+            assertThat(searchDirectory.totalBytesWarmedFromObjectStore(), equalTo(0L));
+            assertThat(searchDirectory.totalBytesReadFromObjectStore(), equalTo(readAfterMiss));
+
+            // 3. Metadata-read directory counts as warmed, not prefetched or read.
+            final var metaDir = searchDirectory.createMetadataReadDirectory(randomBoolean())
+                .createPerBccMetadataReadDirectory(
+                    Map.of(metaBlob.blobName(), new BlobFileRanges(new BlobLocation(metaBlob, 0L, blobLen), null)),
+                    blobLen
+                );
+            try (var input = metaDir.openInput(metaBlob.blobName(), IOContext.DEFAULT)) {
+                input.readByte();
+            }
+            final long warmedAfterMeta = searchDirectory.totalBytesWarmedFromObjectStore();
+            assertThat(warmedAfterMeta, greaterThan(0L));
+            assertThat(searchDirectory.totalBytesPrefetchedFromObjectStore(), equalTo(prefetchedAfterCommitPrefetch));
+            assertThat(searchDirectory.totalBytesReadFromObjectStore(), equalTo(readAfterMiss));
+
+            // 4. Offline warming reader counts as warmed.
+            final var warmDone = new PlainActionFuture<Void>();
+            node.threadPool.generic().execute(() -> {
+                final var warmReader = searchDirectory.getCacheBlobReaderForWarming(warmBlob);
+                warmReader.getRangeInputStream(0L, Math.toIntExact(blobLen), ActionListener.wrap(in -> {
+                    try (in) {
+                        in.readAllBytes();
+                    }
+                    warmDone.onResponse(null);
+                }, warmDone::onFailure));
+            });
+            safeGet(warmDone);
+            final long warmedAfterOfflineWarm = searchDirectory.totalBytesWarmedFromObjectStore();
+            assertThat(warmedAfterOfflineWarm, greaterThan(warmedAfterMeta));
+
+            // 5. Online prewarming reader counts as warmed.
+            final var onlineWarmDone = new PlainActionFuture<Void>();
+            final var onlineWarmReader = searchDirectory.getCacheBlobReaderForSearchOnlineWarming(onlineWarmBlob);
+            onlineWarmReader.getRangeInputStream(0L, Math.toIntExact(blobLen), ActionListener.wrap(in -> {
+                try (in) {
+                    in.readAllBytes();
+                }
+                onlineWarmDone.onResponse(null);
+            }, onlineWarmDone::onFailure));
+            safeGet(onlineWarmDone);
+            assertThat(searchDirectory.totalBytesWarmedFromObjectStore(), greaterThan(warmedAfterOfflineWarm));
+            assertThat(searchDirectory.totalBytesPrefetchedFromObjectStore(), equalTo(prefetchedAfterCommitPrefetch));
+            assertThat(searchDirectory.totalBytesReadFromObjectStore(), equalTo(readAfterMiss));
         }
     }
 

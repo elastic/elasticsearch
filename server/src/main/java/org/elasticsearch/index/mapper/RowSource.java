@@ -28,7 +28,8 @@ import java.util.Objects;
  * the schema and pulls values from the row, and the x-content bytes exist only once a caller asks
  * for them.
  *
- * <p>Borrows the row: it reads from the batch's buffers, so it stays valid while the batch stays open.
+ * <p>Borrows the row: it reads from the batch's buffers through the row cursor that handed the row out, so it stays valid only
+ * while the batch stays open and the cursor stays on the row.
  */
 public final class RowSource implements DocumentSource {
 

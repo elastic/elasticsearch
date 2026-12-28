@@ -1,8 +1,3 @@
-```yaml {applies_to}
-stack: preview 9.5
-serverless: preview
-```
-
 `TS_COLLAPSE` is a processing command that collapses the expanded, per-step output of a `PROMQL`
 command into one row per time series. The metric column and the `step` column become multi-valued
 fields; dimension columns remain single-valued.

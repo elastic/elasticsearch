@@ -23,13 +23,18 @@ import org.elasticsearch.action.search.SearchContextId;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.search.ShardSearchFailure;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.LimitedBreaker;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.query.BoolQueryBuilder;
+import org.elasticsearch.index.query.IdsQueryBuilder;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.RangeQueryBuilder;
@@ -37,6 +42,7 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchHits;
+import org.elasticsearch.search.SearchResponseUtils;
 import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.SearchSortValues;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
@@ -91,6 +97,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 import static java.util.Collections.emptyList;
@@ -107,6 +115,7 @@ import static org.elasticsearch.xpack.eql.EqlTestUtils.booleanArrayOf;
 import static org.elasticsearch.xpack.eql.EqlTestUtils.pitId;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
@@ -167,7 +176,7 @@ public class PITAwareQueryClientTests extends ESTestCase {
                     }
                 }
             };
-            BasicQueryClient queryClient = new BasicQueryClient(basicSession(esClient, ccsMinimizeRoundtrips, true));
+            BasicQueryClient queryClient = new BasicQueryClient(basicSession(esClient, ccsMinimizeRoundtrips, true, false));
             queryClient.query(() -> SearchSourceBuilder.searchSource().query(matchAllQuery()), ActionListener.noop());
             boolean single = captured[0].isCcsMinimizeRoundtrips();
             SearchRequest inner = new SearchRequest("remote1:logs");
@@ -185,6 +194,154 @@ public class PITAwareQueryClientTests extends ESTestCase {
         );
         assertTrue(searchLoadsSource(true, fetchHits));
         assertFalse(searchLoadsSource(false, fetchHits));
+    }
+
+    public void testFetchHitsHandsOverTheChargeOfTheHitsOfEveryIndex() {
+        CircuitBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(100));
+        AtomicLong charged = new AtomicLong();
+        try (var threadPool = createThreadPool()) {
+            BasicQueryClient queryClient = new BasicQueryClient(
+                basicSession(chargingClient(threadPool, breaker, charged), false, true, true)
+            );
+            fetchChargedHits(queryClient, List.of(List.of(new HitReference("test1", "1"), new HitReference("test2", "2"))));
+            assertThat(charged.get(), greaterThan(0L));
+            assertThat(breaker.getUsed(), equalTo(charged.get()));
+            Releasable charge = queryClient.takeFetchCharge();
+            assertNull(queryClient.takeFetchCharge());
+            charge.close();
+            assertThat(breaker.getUsed(), equalTo(0L));
+        }
+    }
+
+    public void testFetchHitsLeavesTheChargeWithTheSearchResponsesUnlessAskedToKeepIt() {
+        CircuitBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(100));
+        AtomicLong charged = new AtomicLong();
+        try (var threadPool = createThreadPool()) {
+            BasicQueryClient queryClient = new BasicQueryClient(
+                basicSession(chargingClient(threadPool, breaker, charged), false, true, false)
+            );
+            fetchChargedHits(queryClient, List.of(List.of(new HitReference("test1", "1"), new HitReference("test2", "2"))));
+            assertThat(charged.get(), greaterThan(0L));
+            assertNull(queryClient.takeFetchCharge());
+            assertThat(breaker.getUsed(), equalTo(0L));
+        }
+    }
+
+    public void testClosingTheClientReleasesAnUntakenFetchCharge() {
+        CircuitBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(100));
+        try (var threadPool = createThreadPool()) {
+            BasicQueryClient queryClient = new BasicQueryClient(
+                basicSession(chargingClient(threadPool, breaker, new AtomicLong()), false, true, true)
+            );
+            fetchChargedHits(queryClient, List.of(List.of(new HitReference("test1", "1"))));
+            assertThat(breaker.getUsed(), greaterThan(0L));
+            PlainActionFuture<Boolean> closed = new PlainActionFuture<>();
+            queryClient.close(closed);
+            assertFalse(safeGet(closed));
+            assertThat(breaker.getUsed(), equalTo(0L));
+        }
+    }
+
+    public void testClosingThePointInTimeClientReleasesAnUntakenFetchCharge() {
+        AtomicInteger released = new AtomicInteger();
+        try (var threadPool = createThreadPool()) {
+            PITAwareQueryClient queryClient = new PITAwareQueryClient(session(new PitClient(threadPool), false, null)) {
+                @Override
+                public Releasable takeFetchCharge() {
+                    return released::incrementAndGet;
+                }
+            };
+            queryClient.close(ActionListener.noop());
+            assertThat(released.get(), equalTo(1));
+        }
+    }
+
+    private static void fetchChargedHits(BasicQueryClient queryClient, List<List<HitReference>> refs) {
+        List<List<SearchHit>> rows = new ArrayList<>();
+        queryClient.fetchHits(refs, ActionListener.wrap(rows::addAll, e -> fail("the fetch failed: " + e)));
+        assertThat(rows, hasSize(refs.size()));
+        FetchedHits.releaseRows(rows);
+    }
+
+    private static NoOpClient chargingClient(ThreadPool threadPool, CircuitBreaker breaker, AtomicLong charged) {
+        return new NoOpClient(threadPool) {
+            @Override
+            @SuppressWarnings("unchecked")
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                List<SearchRequest> searches = ((MultiSearchRequest) request).requests();
+                MultiSearchResponse.Item[] items = new MultiSearchResponse.Item[searches.size()];
+                for (int i = 0; i < items.length; i++) {
+                    SearchRequest search = searches.get(i);
+                    String id = ((IdsQueryBuilder) search.source().query()).ids().iterator().next();
+                    long before = breaker.getUsed();
+                    items[i] = new MultiSearchResponse.Item(chargedResponse(breaker, search.indices()[0], id), null);
+                    charged.addAndGet(breaker.getUsed() - before);
+                }
+                ActionListener.respondAndRelease(listener, (Response) new MultiSearchResponse(items, 0));
+            }
+        };
+    }
+
+    private static SearchResponse chargedResponse(CircuitBreaker breaker, String index, String id) {
+        SearchHit hit = new SearchHit(1, id);
+        hit.shard(new SearchShardTarget("n1", new ShardId(index, "_na_", 0), null));
+        SearchHits searchHits = new SearchHits(new SearchHit[] { hit }, new TotalHits(1, TotalHits.Relation.EQUAL_TO), 1.0f);
+        SearchResponse response;
+        try {
+            response = SearchResponseUtils.successfulResponse(searchHits);
+        } finally {
+            searchHits.decRef();
+        }
+        response.chargeReadResponse(breaker, 0, "fetch");
+        return response;
+    }
+
+    public void testAnEventQueryHandsTheChargeOfItsHitsToThePayload() {
+        CircuitBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(100));
+        Payload payload = eventQueryPayload(breaker, true);
+        assertThat(breaker.getUsed(), greaterThan(0L));
+        payload.takeFetchCharge().close();
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    public void testAnEventQueryLeavesTheChargeWithTheSearchResponseUnlessAskedToKeepIt() {
+        CircuitBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(100));
+        Payload payload = eventQueryPayload(breaker, false);
+        assertNull(payload.takeFetchCharge());
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    private Payload eventQueryPayload(CircuitBreaker breaker, boolean keepFetchCharge) {
+        try (var threadPool = createThreadPool()) {
+            NoOpClient esClient = new NoOpClient(threadPool) {
+                @Override
+                @SuppressWarnings("unchecked")
+                protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                    ActionType<Response> action,
+                    Request request,
+                    ActionListener<Response> listener
+                ) {
+                    ActionListener.respondAndRelease(listener, (Response) chargedResponse(breaker, "test1", "1"));
+                }
+            };
+            EsField field = new EsField("@timestamp", DataTypes.DATETIME, emptyMap(), true);
+            FieldAttribute timestamp = new FieldAttribute(Source.EMPTY, field.getName(), field);
+            QueryContainer sorted = new QueryContainer().addSort(
+                timestamp.name(),
+                new AttributeSort(timestamp, Sort.Direction.ASC, Sort.Missing.LAST)
+            );
+            List<Payload> payloads = new ArrayList<>();
+            new EsQueryExec(Source.EMPTY, emptyList(), sorted).execute(
+                basicSession(esClient, false, true, keepFetchCharge),
+                wrap(payloads::add, e -> fail("the event query failed: " + e))
+            );
+            assertThat(payloads, hasSize(1));
+            return payloads.getFirst();
+        }
     }
 
     public void testEventQueryLoadsTheSourceOnlyWhenAsked() {
@@ -218,13 +375,13 @@ public class PITAwareQueryClientTests extends ESTestCase {
                     listener.onFailure(new IllegalStateException("stop"));
                 }
             };
-            search.accept(basicSession(esClient, false, fetchSource));
+            search.accept(basicSession(esClient, false, fetchSource, false));
             assertThat(captured, hasSize(1));
             return captured.get(0).source().fetchSource().fetchSource();
         }
     }
 
-    private static EqlSession basicSession(Client client, boolean ccsMinimizeRoundtrips, boolean fetchSource) {
+    private static EqlSession basicSession(Client client, boolean ccsMinimizeRoundtrips, boolean fetchSource, boolean keepFetchCharge) {
         EqlConfiguration eqlConfiguration = new EqlConfiguration(
             INDICES,
             INDICES,
@@ -259,6 +416,7 @@ public class PITAwareQueryClientTests extends ESTestCase {
             null,
             ccsMinimizeRoundtrips,
             fetchSource,
+            keepFetchCharge,
             null
         );
         return new EqlSession(
@@ -621,6 +779,7 @@ public class PITAwareQueryClientTests extends ESTestCase {
             null,
             ccsMinimizeRoundtrips,
             true,
+            false,
             external == null ? null : external.withIndices(resolvedIndices)
         );
         return new EqlSession(

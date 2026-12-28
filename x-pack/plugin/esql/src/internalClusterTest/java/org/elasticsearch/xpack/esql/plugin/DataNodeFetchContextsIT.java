@@ -168,7 +168,8 @@ public class DataNodeFetchContextsIT extends AbstractEsqlIntegTestCase {
             in.singleNodeOptimizations(),
             in.externalSplits(),
             in.requiredClusterStateVersion(),
-            keepAlive
+            keepAlive,
+            null
         );
         request.setParentTask(in.getParentTask());
         return request;

@@ -12,6 +12,7 @@ import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.inference.EndpointClusterState;
@@ -22,7 +23,9 @@ import org.elasticsearch.inference.SimilarityMeasure;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.plugins.SearchPlugin;
 import org.elasticsearch.test.AbstractQueryVectorBuilderTestCase;
+import org.elasticsearch.xcontent.XContentParseException;
 import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.core.inference.action.EmbeddingAction;
 import org.elasticsearch.xpack.core.inference.action.InferenceAction;
 import org.elasticsearch.xpack.core.inference.results.EmbeddingFloatResults;
@@ -38,6 +41,7 @@ import java.util.Map;
 import java.util.function.BiConsumer;
 
 import static org.elasticsearch.xpack.core.inference.action.BaseInferenceActionRequest.TIMEOUT_NOT_DETERMINED;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.core.IsInstanceOf.instanceOf;
 
@@ -99,6 +103,32 @@ public class EmbeddingQueryVectorBuilderTests extends AbstractQueryVectorBuilder
     @Override
     protected EmbeddingQueryVectorBuilder doParseInstance(XContentParser parser) throws IOException {
         return EmbeddingQueryVectorBuilder.fromXContent(parser);
+    }
+
+    /**
+     * An entry that is not an object, such as a string, must be rejected wherever it is in the array. In particular it must not be
+     * skipped when it is followed by an object.
+     */
+    public void testParser_withNonObjectEntryInInputArray_throws() throws IOException {
+        var nonObjectEntry = randomFrom("\"some text\"", "1", "true", "null", "[\"nested\"]");
+        var object = "{\"type\": \"text\", \"value\": \"some text\"}";
+        var input = randomFrom(
+            List.of(nonObjectEntry),
+            List.of(nonObjectEntry, object),
+            List.of(object, nonObjectEntry),
+            List.of(object, nonObjectEntry, object)
+        );
+        var requestJson = Strings.format("""
+            {
+                "inference_id": "my-endpoint",
+                "input": [%s]
+            }
+            """, String.join(", ", input));
+        try (var parser = createParser(JsonXContent.jsonXContent, requestJson)) {
+            var exception = expectThrows(XContentParseException.class, () -> EmbeddingQueryVectorBuilder.fromXContent(parser));
+            assertThat(exception.getMessage(), containsString("[embedding] failed to parse field [input]"));
+            assertThat(exception.getCause().getMessage(), containsString("Expected an object with [type] and [value] but found"));
+        }
     }
 
     /**

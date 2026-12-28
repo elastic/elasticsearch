@@ -589,7 +589,11 @@ public class TestAnalyzer {
 
     /** A resolved source over {@code schema} and {@code fileSet}, reporting {@code path} as its location. */
     private static ExternalSourceResolution.ResolvedSource source(String path, List<Attribute> schema, FileList fileSet) {
-        List<DatasetField> columns = ExternalSchema.fieldsOf(schema);
+        return sourceOfFields(path, ExternalSchema.fieldsOf(schema), fileSet);
+    }
+
+    /** A resolved source over {@code columns}, which may hold lists and structs, reporting {@code path} as its location. */
+    private static ExternalSourceResolution.ResolvedSource sourceOfFields(String path, List<DatasetField> columns, FileList fileSet) {
         var metadata = new ExternalSourceMetadata() {
             @Override
             public String location() {
@@ -623,11 +627,22 @@ public class TestAnalyzer {
     }
 
     /**
+     * As {@link #externalSourceUnresolved(ProjectMetadata, String, List)}, for a source whose columns are given as
+     * {@link DatasetField}s, so that they can be lists and structs.
+     */
+    public TestAnalyzer externalSourceUnresolvedFields(ProjectMetadata projectMetadata, String resource, List<DatasetField> columns) {
+        return externalSourceResolution(
+            EsqlTestUtils.externalResolutionFor(projectMetadata, Map.of(resource, sourceOfFields(resource, columns, FileList.UNRESOLVED)))
+        );
+    }
+
+    /**
      * Adds the standard set of inference resolutions used by many analyzer tests.
      */
     public TestAnalyzer addAnalysisTestsInferenceResolution() {
         addInferenceResolution("reranking-inference-id", TaskType.RERANK);
         addInferenceResolution("completion-inference-id", TaskType.COMPLETION);
+        addInferenceResolution("decision-inference-id", TaskType.DECISION);
         addInferenceResolution("text-embedding-inference-id", TaskType.TEXT_EMBEDDING);
         addInferenceResolution("embedding-inference-id", TaskType.EMBEDDING);
         addInferenceResolution("chat-completion-inference-id", TaskType.CHAT_COMPLETION);

@@ -1,0 +1,6 @@
+area: Search
+issues:
+ - 170726
+pr: 171186
+summary: Release aggregation context on request cache hits
+type: bug

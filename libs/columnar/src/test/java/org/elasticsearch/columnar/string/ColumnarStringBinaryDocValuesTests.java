@@ -174,6 +174,32 @@ public class ColumnarStringBinaryDocValuesTests extends ColumnarStringTestCase {
         });
     }
 
+    /** A scan holds at least the longest value, and a column that holds no bytes reports none. */
+    public void testBytesToChargeBoundsTheLongestValue() throws IOException {
+        final BytesRef[][] docSlots = new BytesRef[between(400, 1200)][];
+        int longest = 0;
+        for (int d = 0; d < docSlots.length; d++) {
+            final String value = randomBoolean() ? "term-" + (d % 3) : randomAlphaOfLengthBetween(1, 200);
+            longest = Math.max(longest, value.length());
+            docSlots[d] = new BytesRef[] { new BytesRef(value) };
+        }
+        final int longestValue = longest;
+        withColumn(docSlots, randomValidBlockSize(), randomChunkCodec(), randomTargetChunkBytes(), ROOMY, (metadata, reader) -> {
+            final ColumnarStringBinaryDocValues dv = new ColumnarStringBinaryDocValues(reader, reader.iterator(), false);
+            assertThat(dv.bytesToCharge(), greaterThanOrEqualTo((long) longestValue));
+        });
+        withColumn(
+            new BytesRef[][] { null, null },
+            randomValidBlockSize(),
+            randomChunkCodec(),
+            randomTargetChunkBytes(),
+            ROOMY,
+            (metadata, reader) -> {
+                assertEquals(0L, new ColumnarStringBinaryDocValues(reader, reader.iterator(), false).bytesToCharge());
+            }
+        );
+    }
+
     public void testCostIsTheNumberOfDocumentsWithAValue() throws IOException {
         final BytesRef[] docValues = sparse(between(100, 500));
         final int numDocsWithField = numDocsWithField(docValues);

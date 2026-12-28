@@ -138,6 +138,54 @@
   - match: { hits.total: 1 }
 
 ---
+"Scripted deletes honor external versioning":
+  - do:
+      index:
+        index: src
+        id: "older"
+        version: 2
+        version_type: external
+        body: { "company": "a" }
+  - do:
+      index:
+        index: src
+        id: "equal"
+        body: { "company": "b" }
+  - do:
+      index:
+        index: dest
+        id: "older"
+        body: { "company": "c" }
+  - do:
+      index:
+        index: dest
+        id: "equal"
+        body: { "company": "d" }
+  - do:
+      indices.refresh: {}
+
+  - do:
+      reindex:
+        refresh: true
+        body:
+          conflicts: proceed
+          source:
+            index: src
+          dest:
+            index: dest
+            version_type: external
+          script:
+            source: ctx.op = "delete"
+  - match: { deleted: 1 }
+  - match: { version_conflicts: 1 }
+
+  - do:
+      search:
+        index: dest
+  - length: { hits.hits: 1 }
+  - match: { hits.hits.0._id: "equal" }
+
+---
 "version_type=internal has overwrite semantics":
   - do:
       index:

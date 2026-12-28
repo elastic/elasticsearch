@@ -189,6 +189,31 @@ public class FlatBytesRefAccumulatorTests extends ESTestCase {
         assertEquals(payloadCap, flat.bytes().length);
     }
 
+    public void testZeroPayloadOffsetsOnlyBoundary() {
+        int maxValues = 4;
+        long offsetsBytes = (maxValues + 1L) * Integer.BYTES;
+        List<BytesRef> empty = List.of(new BytesRef(), new BytesRef(), new BytesRef(), new BytesRef());
+
+        // Below offsets-only budget: zero-payload flat storage still exceeds maxBytes, so fits(0) and build() reject it.
+        FlatBytesRefAccumulator below = new FlatBytesRefAccumulator(maxValues, offsetsBytes - Integer.BYTES);
+        assertFalse(below.fits(0));
+        assertEquals(0, below.clampToRemainingCap(64));
+        decodeAndCommit(below, empty);
+        assertEquals(0, below.length());
+        expectThrows(AssertionError.class, () -> below.build(blockFactory));
+
+        // At equality: zero payload fits within the exact offsets-only budget while any non-zero payload does not.
+        FlatBytesRefAccumulator exact = new FlatBytesRefAccumulator(maxValues, offsetsBytes);
+        assertTrue(exact.fits(0));
+        assertFalse(exact.fits(1));
+        assertEquals(0, exact.clampToRemainingCap(64));
+        decodeAndCommit(exact, empty);
+        assertEquals(0, exact.length());
+        try (BytesRefVector vector = exact.build(blockFactory)) {
+            assertValues(vector, empty);
+        }
+    }
+
     public void testAppendToBytesRefArray() {
         List<BytesRef> values = randomValues(randomIntBetween(1, 30));
         FlatBytesRefAccumulator flat = new FlatBytesRefAccumulator(values.size(), Long.MAX_VALUE);

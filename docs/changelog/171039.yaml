@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171039
+summary: "ESQL:DS: Push down and read struct fields with dotted names in Parquet"
+type: enhancement

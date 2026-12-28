@@ -1,0 +1,39 @@
+---
+version: ${xpack.oteldata.template.version}
+index_patterns: ["logs-rum.replay.otel-*"]
+priority: 130
+data_stream: {}
+allow_auto_create: true
+_meta:
+  description: OpenTelemetry RUM session replay logs sorted by service and session
+  managed: true
+composed_of:
+  # This template takes precedence over logs-otel@template, so we repeat its
+  # shared components in the same order to preserve the OTel logs defaults.
+  - logs@mappings
+  - logs@settings
+  - otel@mappings
+  - otel@settings
+  - logs-otel@mappings
+  - semconv-resource-to-ecs@mappings
+  # Put dataset defaults before @custom so users can override them.
+  # Replay shares the client session mappings and sort.
+  - otel-client-session@mappings
+  - otel-client-session@settings
+  - logs-rum.replay.otel@mappings
+  - logs-rum.replay.otel@settings
+  # Only the dataset's own @custom applies. Settings written for all logs, such as
+  # stored source in logs@custom or logs-otel@custom, are invalid in columnar modes and
+  # would block updates to those components.
+  - logs-rum.replay.otel@custom
+  # Dynamic templates use the first match, so keep the ECS fallback last.
+  - ecs@mappings
+ignore_missing_component_templates:
+  - logs-rum.replay.otel@custom
+# Inline values take precedence over @custom. Only the stream type is fixed here.
+template:
+  mappings:
+    properties:
+      data_stream.type:
+        type: constant_keyword
+        value: logs

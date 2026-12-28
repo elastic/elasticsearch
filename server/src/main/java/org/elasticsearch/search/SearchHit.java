@@ -425,7 +425,12 @@ public final class SearchHit implements Writeable, ToXContentObject, RefCounted 
         }
 
         try {
-            this.source = CompressorFactory.uncompressIfNeeded(this.source);
+            final BytesReference compressed = this.source;
+            this.source = CompressorFactory.uncompressIfNeeded(compressed);
+            if (this.source != compressed && compressed instanceof RefCounted releasable) {
+                // The uncompressed copy doesn't depend on the compressed bytes so release the reference
+                releasable.decRef();
+            }
             return this.source;
         } catch (IOException e) {
             throw new ElasticsearchParseException("failed to decompress source", e);

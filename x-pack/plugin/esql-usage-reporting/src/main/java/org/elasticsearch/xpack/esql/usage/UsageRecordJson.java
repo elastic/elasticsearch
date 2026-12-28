@@ -76,7 +76,7 @@ public final class UsageRecordJson {
         // The wire format of the Usage API needs the Cloud values; a local identity has none and goes to the store, never here.
         assert source.local() == false : "a local identity cannot be sent to the Usage API";
         builder.startObject("source");
-        // must agree with the prefix of the record id, which the builder derives from the same constant
+        // the source id is the node id with a prefix; the record id has the bare node id in its key
         builder.field("id", HostedUsageRecordBuilder.SOURCE_ID_PREFIX + source.nodeId());
         builder.field("instance_group_id", source.deploymentId());
         builder.field("instance_group_type", INSTANCE_GROUP_TYPE);

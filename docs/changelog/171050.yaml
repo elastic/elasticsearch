@@ -1,0 +1,5 @@
+area: PromQL
+issues: []
+pr: 171050
+summary: Return exemplar documents as `exemplar_source`
+type: enhancement

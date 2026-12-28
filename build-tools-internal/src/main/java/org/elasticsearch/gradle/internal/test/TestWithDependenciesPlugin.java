@@ -55,7 +55,11 @@ public class TestWithDependenciesPlugin implements Plugin<Project> {
     }
 
     private static void addPluginResources(final Project project, final ProjectDependency projectDependency) {
-        final File outputDir = new File(project.getBuildDir(), "/generated-test-resources/" + projectDependency.getName());
+        final File outputDir = project.getLayout()
+            .getBuildDirectory()
+            .dir("generated-test-resources/" + projectDependency.getName())
+            .get()
+            .getAsFile();
         String camelProjectName = stream(projectDependency.getName().split("-")).map(t -> StringUtils.capitalize(t))
             .collect(Collectors.joining());
         String taskName = "copy" + camelProjectName + "Metadata";

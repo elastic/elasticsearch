@@ -496,7 +496,8 @@ public class PlannerUtils {
             searchStats,
             formatReaderRegistry,
             List.of(),
-            planTimeProfile
+            planTimeProfile,
+            false
         );
     }
 
@@ -514,7 +515,8 @@ public class PlannerUtils {
         SearchStats searchStats,
         FormatReaderRegistry formatReaderRegistry,
         List<? extends ExternalSplit> externalSplits,
-        PlanTimeProfile planTimeProfile
+        PlanTimeProfile planTimeProfile,
+        boolean hasDynamicSplitSource
     ) {
         final var logicalOptimizer = new LocalLogicalPlanOptimizer(
             new LocalLogicalOptimizerContext(configuration, foldCtx, searchStats, flags)
@@ -526,7 +528,7 @@ public class PlannerUtils {
                 configuration,
                 foldCtx,
                 searchStats,
-                new ExternalOptimizerContext(formatReaderRegistry)
+                new ExternalOptimizerContext(formatReaderRegistry, hasDynamicSplitSource)
             )
         );
 
@@ -873,6 +875,7 @@ public class PlannerUtils {
             case BOOLEAN -> ElementType.BOOLEAN;
             case DOC_DATA_TYPE -> ElementType.DOC;
             case TSID_DATA_TYPE, TIME_SERIES_METADATA_DATA_TYPE -> ElementType.BYTES_REF;
+            case NESTED -> ElementType.NULL;
             case GEO_POINT, CARTESIAN_POINT -> fieldExtractPreference == DOC_VALUES ? ElementType.LONG : ElementType.BYTES_REF;
             case GEO_SHAPE, CARTESIAN_SHAPE -> switch (fieldExtractPreference) {
                 case EXTRACT_SPATIAL_BOUNDS -> ElementType.INT;

@@ -6535,9 +6535,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             if (hasNext() == false) {
                 throw new NoSuchElementException();
             }
-            // rowBudget bounds OUTPUT rows, not input rows. Only cap input batch when skip_row drops
-            // cannot shrink the batch (baseline constructor enforces hasRecordFilter == false).
-            int effectiveBatch = rowBudget != FormatReader.NO_LIMIT && rowDropHelper == null ? Math.min(batchSize, rowBudget) : batchSize;
+            // Cap input to remaining rowBudget on the baseline path so rows past LIMIT are neither
+            // decoded nor charged to skip_row error budgets (dropped rows only shrink output).
+            int effectiveBatch = rowBudget != FormatReader.NO_LIMIT ? Math.min(batchSize, rowBudget) : batchSize;
             int rowsToRead = (int) Math.min(effectiveBatch, rowsRemainingInGroup);
             // Pre-decrement snapshot of the in-block index of this batch's first row. Used to
             // synthesise the {@code _rowPosition} block when present in the projection. The
@@ -6644,19 +6644,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             }
             Page page = new Page(blocks);
             if (rowBudget != FormatReader.NO_LIMIT) {
-                if (producedRows > rowBudget) {
-                    Page truncated;
-                    try {
-                        truncated = page.slice(0, rowBudget);
-                    } finally {
-                        page.releaseBlocks();
-                    }
-                    page = truncated;
-                    producedRows = rowBudget;
-                    rowBudget = 0;
-                } else {
-                    rowBudget -= producedRows;
-                }
+                assert producedRows <= rowBudget : "baseline input cap must bound producedRows by rowBudget";
+                rowBudget -= producedRows;
             }
             if (counters != null) {
                 counters.addRowsEmitted(producedRows);

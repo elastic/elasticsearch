@@ -421,6 +421,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private final ParquetPushedExpressions pushedExpressions;
     private final List<EvalStage> evalStages;
     private final boolean stagedPredicateEval;
+    private final boolean hasFalliblePredicateCast;
     /**
      * The parquet-mr {@link FilterPredicate} resolved by {@code ParquetFormatReader} for this scan,
      * passed through unchanged so the trivially-passes check sees the same predicate that drove
@@ -661,6 +662,14 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             this.evalStages = List.of();
         }
         this.stagedPredicateEval = evalStages.size() > 1;
+        boolean fallibleCast = false;
+        for (int col = 0; col < columnInfos.length; col++) {
+            if (isPredicateColumn[col] && columnInfos[col] != null && needsCastOrWarn(columnInfos[col])) {
+                fallibleCast = true;
+                break;
+            }
+        }
+        this.hasFalliblePredicateCast = fallibleCast;
         this.unfilteredLimit = ParquetFormatReader.unfilteredLimit(
             rowBudget,
             survivingRowGroups != null,
@@ -4859,10 +4868,15 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             return nextTwoPhaseBatch(firstRowOfBatchInRG);
         }
         boolean useLateMaterialization = lateMaterialization && currentRowGroupTriviallyPasses == false;
-        // rowBudget bounds OUTPUT rows, not input rows. Only cap the input decode batch when every
-        // decoded row is guaranteed to emit 1:1 (no filter, no skip_row drops, no list expansion).
-        boolean exactInputOutput = useLateMaterialization == false && rowDropHelper == null && emitter == RowEmitter.AS_READ;
-        int effectiveBatch = exactInputOutput && rowBudget != FormatReader.NO_LIMIT ? Math.min(batchSize, rowBudget) : batchSize;
+        // rowBudget bounds OUTPUT rows, not input rows. Cap the input batch when input maps 1:1 to
+        // output, or when skip_row drops or fallible predicate casts must preserve the LIMIT
+        // boundary so rows past LIMIT are neither cast (STRICT) nor charged to error budgets.
+        // Side-effect-free filtered scans still decode full batchSize batches.
+        boolean exactInputOutput = useLateMaterialization == false && emitter == RowEmitter.AS_READ;
+        boolean hasErrorSideEffects = rowDropHelper != null || stagedPredicateEval || hasFalliblePredicateCast;
+        int effectiveBatch = (exactInputOutput || hasErrorSideEffects) && rowBudget != FormatReader.NO_LIMIT
+            ? Math.min(batchSize, rowBudget)
+            : batchSize;
         int rowsToRead = groupRows.nextBatch(effectiveBatch, rowsRemainingInGroup);
         // Captured before the row counts are subtracted: the in-block index of the first row this
         // batch is about to emit. The row-position injector uses it to compute file-global ids.
@@ -5250,7 +5264,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 survivorCount = result.finalCount();
                 positions = result.finalPositions();
                 rowsEliminatedByLateMaterialization += (rowsToRead - survivorCount);
-                capByBudget = emitter == RowEmitter.AS_READ && rowBudget != FormatReader.NO_LIMIT && rowBudget < survivorCount;
+                capByBudget = emitter == RowEmitter.AS_READ && rowBudget != FormatReader.NO_LIMIT && rowBudget <= survivorCount;
                 emitCount = capByBudget ? rowBudget : survivorCount;
                 if (capByBudget) {
                     for (int col = 0; col < columnInfos.length; col++) {
@@ -5302,7 +5316,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
                 survivorCount = count;
                 positions = pos;
-                capByBudget = emitter == RowEmitter.AS_READ && rowBudget != FormatReader.NO_LIMIT && rowBudget < survivorCount;
+                capByBudget = emitter == RowEmitter.AS_READ && rowBudget != FormatReader.NO_LIMIT && rowBudget <= survivorCount;
                 emitCount = capByBudget ? rowBudget : survivorCount;
                 if (pos != null) {
                     // Compact predicate blocks once directly to emitCount.

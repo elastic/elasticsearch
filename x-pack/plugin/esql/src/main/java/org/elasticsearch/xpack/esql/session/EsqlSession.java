@@ -4071,7 +4071,7 @@ public class EsqlSession {
         }
         // Across projects field caps reports the names for every query, see IndexResolver#resolveFlatIndicesVersioned.
         if (crossProjectModeDecider.crossProjectEnabled()
-            || PlanFetch.mayFetchFromARemoteCluster(parsed, flags.fetchPhaseMode(), configuration.pragmas().fetchPhase())) {
+            || PlanFetch.mayFetchFromARemoteCluster(parsed, flags.fetchPhaseMode(), configuration)) {
             preAnalysis = preAnalysis.withGrantedNames();
         }
         return preAnalysis;

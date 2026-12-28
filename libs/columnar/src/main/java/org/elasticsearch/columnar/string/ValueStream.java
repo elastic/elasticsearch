@@ -93,6 +93,12 @@ public final class ValueStream {
     /** Mean value length below which a block keeps its lengths inline rather than packed. */
     private static final int INLINE_MEAN_LENGTH = 32;
 
+    /** What a writer's block buffer starts at, and goes back to after an outlier block. */
+    private static final int INITIAL_BLOCK_BYTES = 1024;
+
+    /** The largest block buffer a writer keeps between blocks, the same bound a reader keeps for a span. */
+    static final int RETAINED_BLOCK_BYTES = ChunkedBytesReader.RETAINED_SPAN_BYTES;
+
     /**
      * What a written stream records about itself.
      *
@@ -158,7 +164,7 @@ public final class ValueStream {
         }
     }
 
-    /** Appends values in order, closing a chunk only on a block boundary so no block spans two chunks. */
+    /** Appends values in order, a block at a time. A chunk closes at its byte target, so a block can span chunks. */
     public static final class Writer {
 
         private final ChunkedBytesWriter chunks;
@@ -169,9 +175,9 @@ public final class ValueStream {
         // A block's lengths are written ahead of its bytes, so the block is buffered until it is full. It
         // holds valuesPerBlock values, which is bounded and independent of the column.
         private final int[] pending;
-        private byte[] pendingBytes = new byte[1024];
-        // Holds a block's length header, or one value's length as a vint, so neither is allocated per block.
-        private byte[] scratch = new byte[0];
+        private byte[] pendingBytes = new byte[INITIAL_BLOCK_BYTES];
+        // Holds a block's header, or a block of short values assembled inline, so neither is allocated per block.
+        private byte[] scratch = BytesRef.EMPTY_BYTES;
         // What stageRuns found, read by the sizing and the write that follow it.
         private int[] runStarts = new int[0];
         private int[] runLens = new int[0];
@@ -209,7 +215,7 @@ public final class ValueStream {
             }
         }
 
-        /** The chunk that holds the first byte of the block emitted last, which is all of it unless a value outgrows a chunk. */
+        /** The chunk that holds the first byte of the block emitted last; a block that outgrows a chunk continues in the next. */
         int lastBlockChunk() {
             return lastBlockChunk;
         }
@@ -240,8 +246,7 @@ public final class ValueStream {
             final int runCount = stageRuns();
             if (runsAreSmaller(runCount)) {
                 writeRuns(runCount);
-                pendingCount = 0;
-                pendingLength = 0;
+                endBlock();
                 return;
             }
             // Which layout is smaller is decided after compression, so an uncompressed byte count cannot
@@ -260,8 +265,28 @@ public final class ValueStream {
             } else {
                 writePacked(ByteArrayInts.bitsRequired(max));
             }
+            endBlock();
+        }
+
+        /**
+         * Starts the next block, letting go of buffers that grew too large for outlier values. The block buffer stays while
+         * blocks keep filling more than half of it, so a column of large values does not regrow it for every block.
+         */
+        private void endBlock() {
+            final int blockBytes = pendingLength;
             pendingCount = 0;
             pendingLength = 0;
+            if (pendingBytes.length > RETAINED_BLOCK_BYTES && blockBytes <= pendingBytes.length / 2) {
+                pendingBytes = new byte[INITIAL_BLOCK_BYTES];
+            }
+            if (scratch.length > RETAINED_BLOCK_BYTES) {
+                scratch = BytesRef.EMPTY_BYTES;
+            }
+        }
+
+        /** The bytes this writer holds on to between blocks. */
+        long retainedBytes() {
+            return pendingBytes.length + scratch.length + 3L * Integer.BYTES * runStarts.length;
         }
 
         private void writePacked(int bits) throws IOException {
@@ -320,7 +345,7 @@ public final class ValueStream {
 
         /** Each distinct value once, preceded by its length and how many documents in a row hold it. */
         private void writeRuns(int runCount) throws IOException {
-            scratch = ArrayUtil.growNoCopy(scratch, 1 + 2 * runCount * ByteArrayInts.MAX_VINT_BYTES + pendingLength);
+            scratch = ArrayUtil.growNoCopy(scratch, 1 + (1 + 2 * runCount) * ByteArrayInts.MAX_VINT_BYTES);
             scratch[0] = BlockLayout.RUNS.id;
             int header = 1;
             header += ByteArrayInts.writeVInt(runCount, scratch, header);
@@ -328,12 +353,11 @@ public final class ValueStream {
                 header += ByteArrayInts.writeVInt(runLens[r], scratch, header);
                 header += ByteArrayInts.writeVInt(runReps[r], scratch, header);
             }
-            // The header is sized before the bytes are known, so the values are laid down after it.
-            for (int r = 0; r < runCount; r++) {
-                System.arraycopy(pendingBytes, runStarts[r], scratch, header, runLens[r]);
-                header += runLens[r];
-            }
             chunks.append(scratch, 0, header);
+            // Values go straight from the block buffer, so the block is not copied a second time.
+            for (int r = 0; r < runCount; r++) {
+                chunks.append(pendingBytes, runStarts[r], runLens[r]);
+            }
         }
 
         private void writeInline() throws IOException {
@@ -344,6 +368,8 @@ public final class ValueStream {
             //
             // The block is assembled whole and handed over once. Appending a length and then a value for
             // every one of them costs two calls and two bounds checks per value, to move a handful of bytes.
+            // Only a block of short values is written this way, so the copy is small whatever the column holds.
+            assert pendingLength < pendingCount * INLINE_MEAN_LENGTH : "inline block of " + pendingLength + " bytes";
             scratch = ArrayUtil.growNoCopy(scratch, 1 + pendingCount * ByteArrayInts.MAX_VINT_BYTES + pendingLength);
             scratch[0] = BlockLayout.INLINE.id;
             int at = 1;

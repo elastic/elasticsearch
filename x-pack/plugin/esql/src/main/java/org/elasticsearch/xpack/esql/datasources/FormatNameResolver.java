@@ -414,7 +414,7 @@ public final class FormatNameResolver {
     }
 
     @Nullable
-    static String explicitFormatName(Map<String, Object> config) {
+    public static String explicitFormatName(@Nullable Map<String, Object> config) {
         if (config == null) {
             return null;
         }

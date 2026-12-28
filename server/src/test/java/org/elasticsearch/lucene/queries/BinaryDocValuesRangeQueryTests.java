@@ -16,6 +16,8 @@ import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.ScoreMode;
+import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.util.BytesRef;
@@ -159,6 +161,18 @@ public class BinaryDocValuesRangeQueryTests extends ESTestCase {
                     searcher.setCircuitBreaker(breaker);
                     searcher.count(rangeType.dvRangeQuery("absent", INTERSECTS, 0L, 5L, true, true));
                     assertEquals(0L, breaker.peak());
+                }
+
+                // Outside a search the leaf is not released, so this uses a breaker of its own.
+                TrackingCircuitBreaker unreleased = new TrackingCircuitBreaker();
+                try (ContextIndexSearcher searcher = searcherWith(reader, unreleased)) {
+                    Query range = rangeType.dvRangeQuery(fieldName, INTERSECTS, 0L, 5L, true, true);
+                    ScorerSupplier supplier = searcher.createWeight(searcher.rewrite(range), ScoreMode.COMPLETE_NO_SCORES, 1f)
+                        .scorerSupplier(reader.leaves().get(0));
+                    assertNotNull(supplier);
+                    assertEquals("making the supplier reserves nothing", 0L, unreleased.peak());
+                    supplier.get(Long.MAX_VALUE);
+                    assertEquals("using it reserves the estimate", expected, unreleased.peak());
                 }
             }
         }

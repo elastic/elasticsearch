@@ -9,6 +9,7 @@ package org.elasticsearch.compute.data;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.util.ByteUtils;
+import org.elasticsearch.simdjson.SimdJsonUtf8Validator;
 
 import java.util.Arrays;
 
@@ -41,6 +42,14 @@ public final class Utf8Sanitizer {
 
     /** ASCII skip block: eight little-endian {@code long} loads, one mask test. */
     private static final int ASCII_BLOCK_BYTES = 64;
+
+    /** Minimum payload size for {@code simdjson::validate_utf8} on packed chunks. */
+    private static final int SIMDJSON_PACKED_THRESHOLD = 64;
+
+    /** Minimum payload size for {@code simdjson::validate_utf8} on single values (~ASCII crossover). */
+    private static final int SIMDJSON_THRESHOLD = 512;
+
+    private static final boolean USE_SIMDJSON = SimdJsonUtf8Validator.isSupported();
 
     /**
      * Advances {@code i} past consecutive 64-byte all-ASCII blocks. On the first block that contains a
@@ -92,6 +101,19 @@ public final class Utf8Sanitizer {
      * or CJK text.
      */
     public static boolean isWellFormed(byte[] bytes, int off, int len) {
+        if (USE_SIMDJSON && len >= SIMDJSON_THRESHOLD) {
+            return SimdJsonUtf8Validator.isWellFormed(bytes, off, len);
+        }
+        return isWellFormedScalar(bytes, off, len);
+    }
+
+    /** Package-private for tests pinning native dispatch vs scalar fallback. */
+    static boolean isUsingSimdJson() {
+        return USE_SIMDJSON;
+    }
+
+    /** Package-private pure-Java scalar UTF-8 validator, exercised directly by fallback tests. */
+    static boolean isWellFormedScalar(byte[] bytes, int off, int len) {
         int i = off;
         int end = off + len;
         int wordEnd = end - Long.BYTES + 1;
@@ -224,7 +246,13 @@ public final class Utf8Sanitizer {
         if (len == 0) {
             return true;
         }
-        if (isWellFormed(packed, off, len) == false) {
+        return isPackedWellFormed(packed, off, len, exclusiveEnds, count, USE_SIMDJSON && len >= SIMDJSON_PACKED_THRESHOLD);
+    }
+
+    /** Package-private so tests can pin both native dispatch and scalar fallback explicitly. */
+    static boolean isPackedWellFormed(byte[] packed, int off, int len, int[] exclusiveEnds, int count, boolean useSimdJson) {
+        boolean wellFormed = useSimdJson ? SimdJsonUtf8Validator.isWellFormed(packed, off, len) : isWellFormedScalar(packed, off, len);
+        if (wellFormed == false) {
             return false;
         }
         int start = off;

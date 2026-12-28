@@ -11,9 +11,9 @@ apply plugin: 'elasticsearch.internal-cluster-test'
 
 esplugin {
   name = 'esql-usage-reporting'
-  description = 'Reports ES|QL Data Federation usage to the Elastic Usage API on hosted deployments'
+  description = 'Reports ES|QL Data Federation usage to the Elastic Usage API on hosted deployments, or to the usage store of the cluster on self-managed ones'
   classname = 'org.elasticsearch.xpack.esql.usage.EsqlUsageReportingPlugin'
-  extendedPlugins = ['x-pack-esql', 'x-pack-core']
+  extendedPlugins = ['x-pack-esql', 'x-pack-core', 'x-pack-metering-usage-store']
   // Serverless has its own collector: running both would meter the same queries twice.
   deploymentTarget = 'STATEFUL_ONLY'
 }
@@ -25,8 +25,15 @@ base {
 dependencies {
   compileOnly project(':server')
   compileOnly project(path: xpackModule('core'))
+  // The on-prem usage store: its action is the sink on self-managed nodes. A hard dependency by design (Core/Infra).
+  compileOnly project(xpackModule('metering-usage-store'))
 
   testImplementation project(':test:framework')
   // LocalStateCompositeXPackPlugin: a node of a test cluster has no shared SSL service of x-pack-core, see EsqlUsageReportingPlugin#getSslService
   testImplementation(testArtifact(project(xpackModule('core'))))
+}
+
+tasks.named('internalClusterTest') {
+  // the usage store registers nothing while its feature flag is off, as in release builds
+  systemProperty 'es.metering_usage_store_feature_flag_enabled', 'true'
 }

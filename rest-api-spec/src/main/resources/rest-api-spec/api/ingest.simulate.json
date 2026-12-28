@@ -1,7 +1,7 @@
 {
   "ingest.simulate": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ingest-simulate",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-ingest-simulate",
       "description": "Simulate a pipeline"
     },
     "stability": "stable",

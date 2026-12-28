@@ -14,8 +14,10 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.datasources.ExternalSliceQueue;
+import org.elasticsearch.xpack.esql.datasources.RendezvousSplitAssigner;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 
+import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
@@ -34,13 +36,38 @@ final class ExternalSplitBroker implements Releasable {
     private final ExternalSliceQueue queue;
     private final int workerCount;
     private final BooleanSupplier queryCancelled;
+    private final boolean affinityEnabled;
+    private final String[] candidateNodeIds;
+    private final long[] candidateNodeHashes;
     private final Set<ActionListener<NextExternalSplitsResponse>> waitingPulls = new LinkedHashSet<>();
     private volatile boolean closed;
 
     ExternalSplitBroker(ExternalSliceQueue queue, int workerCount, BooleanSupplier queryCancelled) {
+        this(queue, workerCount, queryCancelled, List.of(), false);
+    }
+
+    ExternalSplitBroker(
+        ExternalSliceQueue queue,
+        int workerCount,
+        BooleanSupplier queryCancelled,
+        List<String> candidateNodeIds,
+        boolean affinityEnabled
+    ) {
         this.queue = Objects.requireNonNull(queue);
         this.workerCount = Math.max(1, workerCount);
         this.queryCancelled = Objects.requireNonNull(queryCancelled);
+        this.affinityEnabled = affinityEnabled;
+        String[] sortedIds = Objects.requireNonNull(candidateNodeIds).toArray(String[]::new);
+        Arrays.sort(sortedIds);
+        this.candidateNodeIds = sortedIds;
+        this.candidateNodeHashes = new long[sortedIds.length];
+        for (int i = 0; i < sortedIds.length; i++) {
+            this.candidateNodeHashes[i] = RendezvousSplitAssigner.nodeHash(sortedIds[i]);
+        }
+        if (affinityEnabled) {
+            // Keep refill-page coalescing aligned with the broker's HRW owner set.
+            this.queue.setAffinityNodeIds(List.of(this.candidateNodeIds));
+        }
     }
 
     ExternalSliceQueue queue() {
@@ -60,12 +87,22 @@ final class ExternalSplitBroker implements Releasable {
     }
 
     void nextSplits(int maxSplits, @Nullable CancellableTask task, ActionListener<NextExternalSplitsResponse> outListener) {
+        nextSplits(maxSplits, null, task, outListener);
+    }
+
+    void nextSplits(
+        int maxSplits,
+        @Nullable String pullerNodeId,
+        @Nullable CancellableTask task,
+        ActionListener<NextExternalSplitsResponse> outListener
+    ) {
         ActionListener<NextExternalSplitsResponse> listener = ActionListener.notifyOnce(outListener);
-        tryServeOrWait(maxSplits, task, new AtomicBoolean(), listener);
+        tryServeOrWait(maxSplits, pullerNodeId, task, new AtomicBoolean(), listener);
     }
 
     private void tryServeOrWait(
         int maxSplits,
+        @Nullable String pullerNodeId,
         @Nullable CancellableTask task,
         AtomicBoolean taskListenerRegistered,
         ActionListener<NextExternalSplitsResponse> listener
@@ -89,7 +126,21 @@ final class ExternalSplitBroker implements Releasable {
                     ExternalSliceQueue.ListingState state = queue.listingState();
                     if (state.remaining() > 0) {
                         int batch = computeBatchSize(state.remaining(), maxSplits, workerCount);
-                        List<ExternalSplit> taken = queue.nextSplitsForBroker(batch);
+                        final List<ExternalSplit> taken;
+                        int targetIdx = affinityEnabled && pullerNodeId != null ? Arrays.binarySearch(candidateNodeIds, pullerNodeId) : -1;
+                        if (targetIdx >= 0) {
+                            int window = (int) Math.min((long) workerCount * batch, Integer.MAX_VALUE);
+                            long[] hashes = candidateNodeHashes;
+                            taken = queue.nextSplitsForBrokerPreferring(
+                                batch,
+                                split -> RendezvousSplitAssigner.isPreferredOwner(split, targetIdx, hashes),
+                                window,
+                                workerCount
+                            );
+                        } else {
+                            // Unknown pullers (or affinity disabled) take plain FIFO without mutating candidates.
+                            taken = queue.nextSplitsForBroker(batch);
+                        }
                         if (taken.isEmpty() == false) {
                             immediateResponse = new NextExternalSplitsResponse(taken, false, queue.takePageWarnings());
                             immediateFailure = null;
@@ -139,6 +190,7 @@ final class ExternalSplitBroker implements Releasable {
                         : new TaskCancelledException("cancelled");
                 } else {
                     waitingPulls.add(listener);
+                    queue.recordEmptyWait();
                 }
             }
             if (parkedReject != null) {
@@ -150,7 +202,7 @@ final class ExternalSplitBroker implements Releasable {
             }
             waitListener.addListener(ActionListener.wrap(v -> {
                 removeWaiting(listener);
-                tryServeOrWait(maxSplits, task, taskListenerRegistered, listener);
+                tryServeOrWait(maxSplits, pullerNodeId, task, taskListenerRegistered, listener);
             }, e -> {
                 removeWaiting(listener);
                 listener.onFailure(e);

@@ -457,6 +457,23 @@ f1         | a              | 1      | a         | 1
 f2         | c              | 1      | c         | 0
 ;
 
+// The grouping has the name of the map that it reads from
+inlineStatsByAGroupingWithTheNameOfTheMap
+required_capability: flattened_key_reads
+required_capability: inline_stats_fix_grouping_named_like_a_column_it_reads
+
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| INLINE STATS c = COUNT(*) BY a = a.host
+| KEEP id, a, c
+| SORT id
+;
+
+id:keyword | a:keyword | c:long
+f1         | a         | 1
+f2         | c         | 1
+;
+
 inlineStatsOverChildrenWithoutAGrouping
 required_capability: flattened_keys
 required_capability: flattened_key_reads

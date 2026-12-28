@@ -1,7 +1,7 @@
 {
   "watcher.query_watches": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-watcher-query-watches",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-watcher-query-watches",
       "description": "Query watches"
     },
     "stability": "stable",

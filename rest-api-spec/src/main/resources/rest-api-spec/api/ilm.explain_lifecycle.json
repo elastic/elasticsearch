@@ -1,7 +1,7 @@
 {
   "ilm.explain_lifecycle": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ilm-explain-lifecycle",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-ilm-explain-lifecycle",
       "description": "Explain the lifecycle state"
     },
     "stability": "stable",

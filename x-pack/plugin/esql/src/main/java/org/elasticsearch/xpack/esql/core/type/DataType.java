@@ -462,14 +462,14 @@ public enum DataType implements Writeable {
         builder().typeName("_tsmd").estimatedSize(1024).underConstruction(TransportVersion.fromName("tsmd_data_type"))
     ),
     /**
-     * The parent of a mapped {@code nested} object, as a column. It stands for the nested documents of a row and holds no value yet,
-     * so {@code NESTED_EXPAND} and {@code NESTED_ANY} read the collection through it and nothing else may read it. It is a column of
-     * nulls in execution, and the result shows it as an {@link #UNSUPPORTED} one.
+     * The parent of a mapped {@code nested} object, or a dataset's list of structs, as a column. It stands for the nested documents,
+     * or the elements, of a row and holds no value yet, so {@code NESTED_EXPAND} and {@code NESTED_ANY} read the collection through it
+     * and nothing else may read it. It is a column of nulls in execution, and the result shows it as an {@link #UNSUPPORTED} one.
      */
     NESTED(
         builder().esType("nested")
             .estimatedSize(0)
-            .underFeatureFlag(() -> EsqlPlugin.NESTED_FEATURE_FLAG, TransportVersion.fromName("esql_nested_data_type"))
+            .underFeatureFlag(() -> EsqlPlugin.NESTED_FEATURE_FLAG, DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE)
     ),
     PARTIAL_AGG(
         builder().esType("partial_agg")
@@ -1463,5 +1463,11 @@ public enum DataType implements Writeable {
         public static final TransportVersion ESQL_DOUBLE_RANGE_UNDER_CONSTRUCTION = TransportVersion.fromName(
             "esql_double_range_tech_preview"
         );
+
+        /**
+         * Development version for the {@link #NESTED} type. {@code NESTED_EXPAND} and {@code NESTED_ANY} over an index require it on
+         * every node, as they find the collection through its column of this type.
+         */
+        public static final TransportVersion ESQL_NESTED_DATA_TYPE = TransportVersion.fromName("esql_nested_data_type");
     }
 }

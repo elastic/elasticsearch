@@ -627,105 +627,119 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
                 newShardResponseReservation(getName(), ShardResponseReservation.BREAKER_LABEL)
             );
             searchTransportService.transportService()
-                .sendChildRequest(connection, NODE_SEARCH_ACTION_NAME, wrapper, task, new TransportResponseHandler<NodeQueryResponse>() {
-                    @Override
-                    public NodeQueryResponse read(StreamInput in) throws IOException {
-                        return nodeQueryReader.read(in);
-                    }
-
-                    @Override
-                    public Executor executor() {
-                        return EsExecutors.DIRECT_EXECUTOR_SERVICE;
-                    }
-
-                    @Override
-                    public Releasable reserveResponseBytes(int bytes) {
-                        return reservation == null ? NO_RESERVATION : reservation.reserve(bytes);
-                    }
-
-                    @Override
-                    public void handleResponse(NodeQueryResponse response) {
-                        getSearchTransport().takeFailedLoad(getTask());
-                        if (results instanceof QueryPhaseResultConsumer queryPhaseResultConsumer) {
-                            Exception reductionFailure = response.getReductionFailure();
-                            if (reductionFailure != null) {
-                                queryPhaseResultConsumer.setFailure(reductionFailure);
-                            } else {
-                                queryPhaseResultConsumer.addBatchedPartialResult(response.topDocsStats, response.takeMergeResult());
-                            }
+                .sendChildRequest(
+                    connection,
+                    NODE_SEARCH_ACTION_NAME,
+                    wrapper,
+                    task,
+                    searchTransportService.queryRequestOptions(task),
+                    new TransportResponseHandler<NodeQueryResponse>() {
+                        @Override
+                        public NodeQueryResponse read(StreamInput in) throws IOException {
+                            return nodeQueryReader.read(in);
                         }
-                        SearchPhaseResult lastResult = null;
-                        for (int i = 0; i < response.results.length; i++) {
-                            var s = request.shards.get(i);
-                            int shardIdx = s.shardIndex;
-                            final SearchShardTarget target = new SearchShardTarget(routing.nodeId(), s.shardId, routing.clusterAlias());
-                            switch (response.results[i]) {
-                                case Exception e -> onShardFailure(shardIdx, target, shardIterators[shardIdx], e);
-                                case SearchPhaseResult q -> {
-                                    lastResult = q;
-                                    q.setShardIndex(shardIdx);
-                                    q.setSearchShardTarget(target);
-                                    onShardResult(q);
-                                }
-                                case null, default -> {
-                                    var e = new IllegalStateException("data node returned unexpected result for shard [" + s.shardId + "]");
-                                    logger.error(
-                                        "data node produced unexpected result[" + response.results[i] + "] for shard [" + s.shardId + "]",
-                                        e
-                                    );
-                                    onShardFailure(shardIdx, target, shardIterators[shardIdx], e);
-                                }
-                            }
-                        }
-                        if (statsCollector != null && lastResult != null) {
-                            // The last result is the most likely to give us the most recent picture of queue size, as shards queries are
-                            // invoked in the same order as the response's results array.
-                            // The service time may vary across shards so the last result is simply an arbitrary choice.
-                            statsCollector.onResponse(lastResult);
-                        }
-                    }
 
-                    @Override
-                    public void handleException(TransportException e) {
-                        getSearchTransport().takeFailedLoad(getTask());
-                        if (reservation != null && reservation.reportTrip()) {
-                            // The search has failed. On an older node, bwcHandleException would fail it a second time.
-                            return;
+                        @Override
+                        public Executor executor() {
+                            return EsExecutors.DIRECT_EXECUTOR_SERVICE;
                         }
-                        if (connection.getTransportVersion().supports(BATCHED_RESPONSE_MIGHT_INCLUDE_REDUCTION_FAILURE) == false) {
-                            bwcHandleException(e);
-                            return;
-                        }
-                        Exception cause = (Exception) ExceptionsHelper.unwrapCause(e);
-                        logger.debug("handling node search exception coming from [" + nodeId + "]", cause);
-                        onNodeQueryFailure(e, request, routing);
-                    }
 
-                    /**
-                     * This code is strictly for _snapshot_ backwards compatibility. The feature flag guarding batched execution
-                     * was not turned on when the transport version
-                     * {@link SearchQueryThenFetchAsyncAction#BATCHED_RESPONSE_MIGHT_INCLUDE_REDUCTION_FAILURE} was introduced.
-                     */
-                    private void bwcHandleException(TransportException e) {
-                        Exception cause = (Exception) ExceptionsHelper.unwrapCause(e);
-                        logger.debug("handling node search exception coming from [" + nodeId + "]", cause);
-                        if (e instanceof SendRequestTransportException || cause instanceof TaskCancelledException) {
-                            // two possible special cases here where we do not want to fail the phase:
-                            // failure to send out the request -> handle things the same way a shard would fail with unbatched execution
-                            // as this could be a transient failure and partial results we may have are still valid
-                            // cancellation of the whole batched request on the remote -> maybe we timed out or so, partial results may
-                            // still be valid
-                            onNodeQueryFailure(e, request, routing);
-                        } else {
-                            // Remote failure that wasn't due to networking or cancellation means that the data node was unable to reduce
-                            // its local results. Failure to reduce always fails the phase without exception so we fail the phase here.
+                        @Override
+                        public Releasable reserveResponseBytes(int bytes) {
+                            return reservation == null ? NO_RESERVATION : reservation.reserve(bytes);
+                        }
+
+                        @Override
+                        public void handleResponse(NodeQueryResponse response) {
+                            getSearchTransport().takeFailedLoad(getTask());
                             if (results instanceof QueryPhaseResultConsumer queryPhaseResultConsumer) {
-                                queryPhaseResultConsumer.setFailure(cause);
+                                Exception reductionFailure = response.getReductionFailure();
+                                if (reductionFailure != null) {
+                                    queryPhaseResultConsumer.setFailure(reductionFailure);
+                                } else {
+                                    queryPhaseResultConsumer.addBatchedPartialResult(response.topDocsStats, response.takeMergeResult());
+                                }
                             }
-                            onPhaseFailure(getName(), "", cause);
+                            SearchPhaseResult lastResult = null;
+                            for (int i = 0; i < response.results.length; i++) {
+                                var s = request.shards.get(i);
+                                int shardIdx = s.shardIndex;
+                                final SearchShardTarget target = new SearchShardTarget(routing.nodeId(), s.shardId, routing.clusterAlias());
+                                switch (response.results[i]) {
+                                    case Exception e -> onShardFailure(shardIdx, target, shardIterators[shardIdx], e);
+                                    case SearchPhaseResult q -> {
+                                        lastResult = q;
+                                        q.setShardIndex(shardIdx);
+                                        q.setSearchShardTarget(target);
+                                        onShardResult(q);
+                                    }
+                                    case null, default -> {
+                                        var e = new IllegalStateException(
+                                            "data node returned unexpected result for shard [" + s.shardId + "]"
+                                        );
+                                        logger.error(
+                                            "data node produced unexpected result["
+                                                + response.results[i]
+                                                + "] for shard ["
+                                                + s.shardId
+                                                + "]",
+                                            e
+                                        );
+                                        onShardFailure(shardIdx, target, shardIterators[shardIdx], e);
+                                    }
+                                }
+                            }
+                            if (statsCollector != null && lastResult != null) {
+                                // The last result is the most likely to give us the most recent picture of queue size, as shards
+                                // queries are invoked in the same order as the response's results array.
+                                // The service time may vary across shards so the last result is simply an arbitrary choice.
+                                statsCollector.onResponse(lastResult);
+                            }
+                        }
+
+                        @Override
+                        public void handleException(TransportException e) {
+                            getSearchTransport().takeFailedLoad(getTask());
+                            if (reservation != null && reservation.reportTrip(e)) {
+                                // The search has failed. On an older node, bwcHandleException would fail it a second time.
+                                return;
+                            }
+                            if (connection.getTransportVersion().supports(BATCHED_RESPONSE_MIGHT_INCLUDE_REDUCTION_FAILURE) == false) {
+                                bwcHandleException(e);
+                                return;
+                            }
+                            Exception cause = (Exception) ExceptionsHelper.unwrapCause(e);
+                            logger.debug("handling node search exception coming from [" + nodeId + "]", cause);
+                            onNodeQueryFailure(e, request, routing);
+                        }
+
+                        /**
+                         * This code is strictly for _snapshot_ backwards compatibility. The feature flag guarding batched execution
+                         * was not turned on when the transport version
+                         * {@link SearchQueryThenFetchAsyncAction#BATCHED_RESPONSE_MIGHT_INCLUDE_REDUCTION_FAILURE} was introduced.
+                         */
+                        private void bwcHandleException(TransportException e) {
+                            Exception cause = (Exception) ExceptionsHelper.unwrapCause(e);
+                            logger.debug("handling node search exception coming from [" + nodeId + "]", cause);
+                            if (e instanceof SendRequestTransportException || cause instanceof TaskCancelledException) {
+                                // two possible special cases here where we do not want to fail the phase:
+                                // failure to send out the request -> handle things the same way a shard would fail with unbatched execution
+                                // as this could be a transient failure and partial results we may have are still valid
+                                // cancellation of the whole batched request on the remote -> maybe we timed out or so, partial results may
+                                // still be valid
+                                onNodeQueryFailure(e, request, routing);
+                            } else {
+                                // Remote failure that wasn't due to networking or cancellation means that the data node was unable
+                                // to reduce its local results. Failure to reduce always fails the phase without exception so we fail
+                                // the phase here.
+                                if (results instanceof QueryPhaseResultConsumer queryPhaseResultConsumer) {
+                                    queryPhaseResultConsumer.setFailure(cause);
+                                }
+                                onPhaseFailure(getName(), "", cause);
+                            }
                         }
                     }
-                });
+                );
         });
     }
 

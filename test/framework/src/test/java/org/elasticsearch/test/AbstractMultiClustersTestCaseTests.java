@@ -81,7 +81,7 @@ public class AbstractMultiClustersTestCaseTests extends AbstractMultiClustersTes
         AtomicBoolean lastClosed = new AtomicBoolean();
         List<Closeable> closeables = List.of(() -> { throw new AssertionError("node did not close"); }, () -> lastClosed.set(true));
 
-        AssertionError e = expectThrows(AssertionError.class, () -> ClusterGroup.closeAll(closeables));
+        AssertionError e = expectThrows(AssertionError.class, () -> CloseableTestClusterWrapper.closeAll(closeables));
         assertThat(e.getMessage(), equalTo("node did not close"));
         assertThat(e.getSuppressed(), emptyArray());
         assertTrue(lastClosed.get());
@@ -93,7 +93,7 @@ public class AbstractMultiClustersTestCaseTests extends AbstractMultiClustersTes
             throw new AssertionError("node did not close");
         }, () -> lastClosed.set(true));
 
-        IllegalStateException e = expectThrows(IllegalStateException.class, () -> ClusterGroup.closeAll(closeables));
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> CloseableTestClusterWrapper.closeAll(closeables));
         assertThat(e.getMessage(), equalTo("shards still open"));
         assertThat(e.getSuppressed(), arrayWithSize(1));
         assertThat(e.getSuppressed()[0], instanceOf(AssertionError.class));

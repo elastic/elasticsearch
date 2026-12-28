@@ -388,7 +388,7 @@ public class SearchContextStats implements SearchStats {
     }
 
     /** The type ES|QL reads a field of {@code fieldType} as. A key of a {@code flattened} field is a {@code keyword}. */
-    private static DataType dataType(MappedFieldType fieldType) {
+    public static DataType dataType(MappedFieldType fieldType) {
         if (fieldType instanceof FlattenedFieldMapper.KeyedFlattenedFieldType) {
             return DataType.KEYWORD;
         }

@@ -48,8 +48,8 @@ import java.util.function.Function;
  * <p>The schema is the field-caps mapping the analyzer resolved for the target indices (one typed column per
  * mapped, ES|QL-convertible field), plus, for sequence and sample queries, three prepended synthetics:
  * {@code _sequence} (long — which match a row belongs to), {@code _sequence_stage} (int — stage index within
- * the match) and {@code join_keys} (keyword — the match's join keys). Columns are emitted in schema order and
- * dispatched by attribute class, not by name; a mapped field literally named {@code _sequence}/{@code join_keys}
+ * the match) and {@code _join_keys} (keyword — the match's join keys). Columns are emitted in schema order and
+ * dispatched by attribute class, not by name; a mapped field literally named {@code _sequence}/{@code _join_keys}
  * is shadowed by the synthetic and dropped upstream at analysis (see {@code Analyzer.ResolveEqlRelation}).
  *
  * <p>Field values come from the EQL response's fields API ({@link Event#fetchFields()}); the request asks for

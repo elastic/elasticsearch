@@ -18,7 +18,7 @@ import org.elasticsearch.gradle.testclusters.TestClustersAware
 if (buildParams.inFipsJvm) {
   allprojects {
     String javaSecurityFilename = buildParams.runtimeJavaDetails.get().toLowerCase().contains('oracle') ? 'fips_java_oracle.security' : 'fips_java.security'
-    File fipsResourcesDir = new File(project.buildDir, 'fips-resources')
+    File fipsResourcesDir = layout.buildDirectory.dir('fips-resources').get().asFile
     File fipsSecurity = new File(fipsResourcesDir, javaSecurityFilename)
     File fipsTrustStore = new File(fipsResourcesDir, 'cacerts.bcfks')
 

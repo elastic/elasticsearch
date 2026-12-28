@@ -11400,6 +11400,32 @@ public class GlobExpanderTests extends ESTestCase {
         assertFalse(GlobExpander.matchesFixedNonEmptyTemplate("s3://bucket/p/????/{wanted,other}/*.csv", withLiteral));
     }
 
+    public void testWalkPageEvidenceMergeSkipsUntrackedColumns() {
+        HivePartitionDetector.TypeEvidence trackedEvidence = new HivePartitionDetector.TypeEvidence();
+        trackedEvidence.observe("2025");
+        HivePartitionDetector.TypeEvidence untrackedEvidence = new HivePartitionDetector.TypeEvidence();
+        untrackedEvidence.observe("");
+        HivePartitionDetector.KeyShape shape = new HivePartitionDetector.KeyShape();
+        LinkedHashMap<String, String> scratch = new LinkedHashMap<>();
+        shape.observe(StoragePath.of("s3://bucket/logs/year=2025/extra=1/a.csv"), scratch);
+
+        GlobExpander.WalkPageEvidence page = new GlobExpander.WalkPageEvidence(
+            Map.of("year", trackedEvidence, "extra", untrackedEvidence),
+            shape
+        );
+        GlobExpander.WalkPageEvidence accumulated = GlobExpander.WalkPageEvidence.empty();
+        accumulated.merge(page, Map.of("year", DataType.INTEGER));
+
+        assertEquals(Set.of("year"), accumulated.types().keySet());
+        assertNotNull(accumulated.hiveShape());
+        assertTrue(accumulated.hiveShape().isConsistent());
+
+        HivePartitionDetector.KeyShape differentShape = new HivePartitionDetector.KeyShape();
+        differentShape.observe(StoragePath.of("s3://bucket/logs/year=2025/b.csv"), scratch);
+        accumulated.merge(new GlobExpander.WalkPageEvidence(Map.of(), differentShape), Map.of("year", DataType.INTEGER));
+        assertFalse(accumulated.hiveShape().isConsistent());
+    }
+
     /** Counts what the drain actually pulled, which is what separates a saved request from a filtered key. */
     private static class CountingStubProvider extends StubProvider {
         private int keysPulled;

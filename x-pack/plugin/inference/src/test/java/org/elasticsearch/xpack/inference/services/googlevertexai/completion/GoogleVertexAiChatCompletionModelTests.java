@@ -262,16 +262,6 @@ public class GoogleVertexAiChatCompletionModelTests extends ESTestCase {
         testModelCreation(nonStreamingUri, streamingUri, nonStreamingUri, streamingUri, GoogleModelGardenProvider.GOOGLE);
     }
 
-    public void testModelCreationForGoogleOnlyNonStreamingUrl() throws URISyntaxException {
-        var nonStreamingUri = new URI(TEST_NON_STREAMING_URL);
-        testModelCreation(nonStreamingUri, null, nonStreamingUri, nonStreamingUri, GoogleModelGardenProvider.GOOGLE);
-    }
-
-    public void testModelCreationForGoogleOnlyStreamingUrl() throws URISyntaxException {
-        var streamingUri = new URI(TEST_STREAMING_URL);
-        testModelCreation(null, streamingUri, streamingUri, streamingUri, GoogleModelGardenProvider.GOOGLE);
-    }
-
     /**
      * Provided URLs take precedence over the URLs built from project_id, location and model_id, so that Google Vertex AI
      * endpoints which can't be built (e.g. multi-region endpoints) can be targeted.

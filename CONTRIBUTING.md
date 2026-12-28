@@ -895,10 +895,11 @@ time in these cases.
 
 We normally immediately reject isolated PRs which only perform simple
 refactorings, "tidy up" certain aspects of the code, or which otherwise have low
-practical benefit to the system. We find the benefits of this kind of change to
-be very small, and in our experience it is not worth investing the substantial
-effort needed to review them. This especially includes changes suggested by
-tools.
+practical benefit to the system. This includes fixes for low-priority issues,
+unless we've indicated that we're wanting you to contribute such a fix. We find
+the benefits of this kind of change to be very small, and in our experience it
+is not worth investing the substantial effort needed to review them. This
+especially includes changes suggested by tools.
 
 We normally immediately reject PRs which target platforms or system
 configurations that are not in the [official support

@@ -426,16 +426,15 @@ public final class IntoPageWriter {
     // The factory's counters are query-wide, so only one driver reports them; the merge step sums every driver's row.
     private final boolean reportsStats;
 
-    // The page that is split to ranges of about the target size, and the position of its next range. Guarded by splitLock.
-    private final Object splitLock = new Object();
+    // The page that is split to ranges of about the target size, and the position of its next range. The driver thread slices and
+    // releases it, as the blocks belong to the driver's breaker, so the thread that wakes the writer only reads whether it is held.
     @Nullable
     private volatile Page splitting;
     private int nextPosition;
     private int rowsPerRange;
-    private boolean splittingNow;
 
     // Set by finish(), which completes once the page being split has been added, as its rows are sent through the producer.
-    private volatile boolean finishing;
+    private boolean finishing;
     private boolean finished;
     // Set by an async STOP, on the thread that stops the query, and read by the driver.
     private volatile boolean stopped;
@@ -544,42 +543,29 @@ public final class IntoPageWriter {
 
     /**
      * Holds {@code page} and adds its ranges while the producer has capacity, so that a large page does not queue all its rows ahead
-     * of the bulks in flight. The rest goes on when the writer wakes this one, which {@link #isBlocked()} waits for.
+     * of the bulks in flight. The driver goes on with the rest when {@link #isBlocked()} is done.
      */
     private void split(Page page, int rows) {
-        synchronized (splitLock) {
-            splitting = page;
-            nextPosition = 0;
-            rowsPerRange = rows;
-        }
-        try {
-            addRanges();
-        } catch (RuntimeException e) {
-            releaseSplitting();
-            throw e;
-        }
+        splitting = page;
+        nextPosition = 0;
+        rowsPerRange = rows;
+        addRanges();
     }
 
     private void addRanges() {
-        synchronized (splitLock) {
-            // a range that completes a bulk can wake this writer from inside the add, and the loop below goes on
-            if (splittingNow) {
-                return;
-            }
-            splittingNow = true;
-            try {
-                while (splitting != null) {
-                    if (stopped || sink.failure.get() != null) {
-                        releaseSplitting();
-                    } else if (producer.hasCapacity()) {
-                        addNextRange();
-                    } else {
-                        return;
-                    }
+        try {
+            while (splitting != null) {
+                if (stopped || sink.failure.get() != null) {
+                    releaseSplitting();
+                } else if (producer.hasCapacity()) {
+                    addNextRange();
+                } else {
+                    return;
                 }
-            } finally {
-                splittingNow = false;
             }
+        } catch (RuntimeException e) {
+            releaseSplitting();
+            throw e;
         }
     }
 
@@ -599,12 +585,10 @@ public final class IntoPageWriter {
     }
 
     private void releaseSplitting() {
-        synchronized (splitLock) {
-            Page page = splitting;
-            if (page != null) {
-                splitting = null;
-                page.releaseBlocks();
-            }
+        Page page = splitting;
+        if (page != null) {
+            splitting = null;
+            page.releaseBlocks();
         }
     }
 
@@ -727,7 +711,18 @@ public final class IntoPageWriter {
 
     public void finish() {
         finishing = true;
-        wake();
+        advance();
+    }
+
+    /** Adds the ranges of the held page that the producer has room for, and finishes once it has none. Runs on the driver thread. */
+    private void advance() {
+        addRanges();
+        if (finishing && splitting == null) {
+            closeProducer();
+            synchronized (this) {
+                finished = true;
+            }
+        }
     }
 
     public void close() {
@@ -765,22 +760,8 @@ public final class IntoPageWriter {
     }
 
     private void wake() {
-        if (splitting != null) {
-            try {
-                addRanges();
-            } catch (RuntimeException e) {
-                // the driver finds the failure on its next page, as it would for a bulk that fails
-                sink.failure.compareAndSet(null, e);
-                releaseSplitting();
-            }
-        }
-        boolean finish = finishing && splitting == null;
-        if (finish) {
-            closeProducer();
-        }
         SubscribableListener<Void> release = null;
         synchronized (this) {
-            finished |= finish;
             if (mayContinue()) {
                 release = waiting;
                 waiting = null;
@@ -791,14 +772,24 @@ public final class IntoPageWriter {
         }
     }
 
-    public synchronized IsBlockedResult isBlocked() {
-        if (mayContinue()) {
-            return Operator.NOT_BLOCKED;
+    /** Continues the held page, so it runs on the driver thread. It is blocked until the page is added and the writer may go on. */
+    public IsBlockedResult isBlocked() {
+        while (true) {
+            advance();
+            synchronized (this) {
+                if (splitting != null && mayContinue()) {
+                    // the capacity came back after the ranges were added
+                    continue;
+                }
+                if (mayContinue()) {
+                    return Operator.NOT_BLOCKED;
+                }
+                if (waiting == null) {
+                    waiting = new SubscribableListener<>();
+                }
+                return new IsBlockedResult(waiting, "INTO " + sink.destination);
+            }
         }
-        if (waiting == null) {
-            waiting = new SubscribableListener<>();
-        }
-        return new IsBlockedResult(waiting, "INTO " + sink.destination);
     }
 
     private boolean mayContinue() {
@@ -808,8 +799,8 @@ public final class IntoPageWriter {
         if (producer == null) {
             return true;
         }
-        if (splitting != null && stopped == false) {
-            return false;
+        if (splitting != null) {
+            return stopped || sink.failure.get() != null || producer.hasCapacity();
         }
         return finished ? sink.settled : stopped || producer.hasCapacity();
     }

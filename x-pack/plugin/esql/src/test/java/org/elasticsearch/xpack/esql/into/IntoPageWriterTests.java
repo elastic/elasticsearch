@@ -29,6 +29,7 @@ import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.LocalCircuitBreaker;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
@@ -67,6 +68,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 
 import static org.elasticsearch.xpack.esql.into.IntoPageWriter.Factory.Indexing.INDEX;
@@ -1193,6 +1195,8 @@ public class IntoPageWriterTests extends ComputeTestCase {
             IntoTestUtils.Outcome[] created = new IntoTestUtils.Outcome[bulk.numberOfActions()];
             Arrays.fill(created, CREATED);
             client.answer(created);
+            // the driver goes on with the page it holds
+            writer.isBlocked();
         }
         return new Delivered(hosts, largest, bulks);
     }
@@ -1280,6 +1284,62 @@ public class IntoPageWriterTests extends ComputeTestCase {
         assertTrue(writer.isFinished());
         writer.close();
         assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+    }
+
+    /**
+     * The blocks of a page belong to the breaker of its driver, which one thread at a time may use. The bulks settle on other
+     * threads, which must not slice or release what the driver holds.
+     */
+    public void testTheRestOfASplitPageIsSlicedAndReleasedOnTheDriverThread() throws Exception {
+        try (
+            LocalCircuitBreaker local = new LocalCircuitBreaker(
+                factory.breaker(),
+                ByteSizeValue.ofKb(16).getBytes(),
+                ByteSizeValue.ofKb(64).getBytes()
+            )
+        ) {
+            writer.close();
+            CircuitBreaker queryBreaker = factory.breaker();
+            factory = factory.newChildFactory(local);
+            driverContext = new DriverContext(mockBigArrays(), factory, null);
+            // the writer charges the query's breaker, which the bulks release from other threads
+            sink = newSink(queryBreaker);
+            writer = sink.create(driverContext);
+            assertTrue(local.assertBeginRunLoop());
+            String[] hosts = hostsOfPages(12, 20, between(2000, (int) (sink.pageBytes() / 10)));
+            writer.consume(page(hosts));
+            writer.finish();
+            List<String> delivered = new ArrayList<>();
+            while (writer.isFinished() == false) {
+                BulkRequest bulk = client.bulks.getFirst();
+                for (Map<String, Object> source : sources(bulk)) {
+                    delivered.add((String) source.get("host"));
+                }
+                IntoTestUtils.Outcome[] created = new IntoTestUtils.Outcome[bulk.numberOfActions()];
+                Arrays.fill(created, CREATED);
+                onAnotherThread(() -> client.answer(created));
+                writer.isBlocked();
+            }
+            assertThat(delivered, equalTo(Arrays.asList(hosts)));
+            writer.close();
+            assertTrue(local.assertEndRunLoop());
+        }
+    }
+
+    private static void onAnotherThread(Runnable action) throws InterruptedException {
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread thread = new Thread(() -> {
+            try {
+                action.run();
+            } catch (Throwable t) {
+                failure.set(t);
+            }
+        });
+        thread.start();
+        thread.join();
+        if (failure.get() != null) {
+            throw new AssertionError("the other thread failed", failure.get());
+        }
     }
 
     public void testTheRestOfASplitPageIsReleasedOnceWhateverEndsTheWrite() {

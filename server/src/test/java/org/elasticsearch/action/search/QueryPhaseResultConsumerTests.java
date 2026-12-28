@@ -800,46 +800,50 @@ public class QueryPhaseResultConsumerTests extends ESTestCase {
     }
 
     /**
-     * The docs each shard matched weigh the merge, until a shard runs with hit counting disabled, as later shards of a sorted
-     * search do once enough hits are counted: from then on every consumed shard counts as one result.
+     * The docs a shard matched weigh a merge once the merge takes its result in, not when the result is consumed, and the final
+     * reduce takes in the results that are left. Once a shard runs with hit counting disabled, as later shards of a sorted search do
+     * once enough hits are counted, every merged shard counts as one result.
      */
-    public void testDocsMatchedAreUnknownOnceAShardDoesNotCountHits() {
+    public void testDocsMatchedAreRecordedWhenAMergeTakesTheResultIn() throws Exception {
         SearchRequest searchRequest = new SearchRequest("index");
         searchRequest.source(new SearchSourceBuilder().aggregation(new SumAggregationBuilder("test")));
-        int shards = between(2, 5);
+        searchRequest.setBatchedReduceSize(2);
+        boolean uncounted = randomBoolean();
         try (
             QueryPhaseResultConsumer consumer = new QueryPhaseResultConsumer(
                 searchRequest,
                 executor,
                 newLimitedBreaker(ByteSizeValue.ofMb(64)),
-                searchPhaseController,
+                reducingController(() -> {}),
                 () -> false,
                 SearchProgressListener.NOOP,
-                shards + 1,
+                4,
                 e -> {
                     throw new AssertionError("unexpected partial merge failure", e);
                 }
             )
         ) {
             consumer.mergeLoad(new QueryLoad().charging((nanos, cpuNanos, finishNanos) -> {}));
-            long[] counts = new long[shards];
-            for (int i = 0; i < shards; i++) {
-                counts[i] = randomLongBetween(0, 1000);
-                QuerySearchResult result = queryResultWithAggs(i, new TotalHits(counts[i], TotalHits.Relation.EQUAL_TO));
-                consumer.consumeResult(result, () -> {});
+            long[] counts = new long[3];
+            CountDownLatch merged = new CountDownLatch(1);
+            for (int i = 0; i < 3; i++) {
+                counts[i] = randomLongBetween(1, 1000);
+                TotalHits totalHits = uncounted && i == 1
+                    ? Lucene.TOTAL_HITS_GREATER_OR_EQUAL_TO_ZERO
+                    : new TotalHits(counts[i], TotalHits.Relation.EQUAL_TO);
+                QuerySearchResult result = queryResultWithAggs(i, totalHits);
+                // the third result forks a merge of the first two, whose completion runs the callback of the third
+                consumer.consumeResult(result, i == 2 ? merged::countDown : () -> {});
                 result.decRef();
             }
-            for (int i = 0; i < shards; i++) {
-                assertThat(consumer.docsMatched(new ShardId("index", "uuid", i)), equalTo(counts[i]));
-            }
+            assertTrue(merged.await(10, TimeUnit.SECONDS));
+            ShardId buffered = new ShardId("index", "uuid", 2);
+            assertThat("buffered, no merge took it in", consumer.docsMatched(buffered), equalTo(0L));
+            assertThat(consumer.docsMatched(new ShardId("index", "uuid", 0)), equalTo(uncounted ? 1L : counts[0]));
+            assertThat(consumer.docsMatched(new ShardId("index", "uuid", 1)), equalTo(uncounted ? 1L : counts[1]));
 
-            QuerySearchResult uncounted = queryResultWithAggs(shards, Lucene.TOTAL_HITS_GREATER_OR_EQUAL_TO_ZERO);
-            consumer.consumeResult(uncounted, () -> {});
-            uncounted.decRef();
-            for (int i = 0; i <= shards; i++) {
-                assertThat(consumer.docsMatched(new ShardId("index", "uuid", i)), equalTo(1L));
-            }
-            assertThat("not consumed yet", consumer.docsMatched(new ShardId("index", "uuid", shards + 1)), equalTo(0L));
+            consumer.reduce();
+            assertThat("the final reduce took it in", consumer.docsMatched(buffered), equalTo(uncounted ? 1L : counts[2]));
         }
     }
 

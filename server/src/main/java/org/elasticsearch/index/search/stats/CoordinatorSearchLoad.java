@@ -79,6 +79,13 @@ public final class CoordinatorSearchLoad {
     }
 
     /**
+     * Charges the time a query waited while its coordination work was queued to the work that no index took.
+     */
+    public void chargeUnattributedWaiting(long waitedInNanos, long nowInNanos) {
+        unattributed.waiting.addIncrement(waitedInNanos, nowInNanos);
+    }
+
+    /**
      * The recent coordinator rates of each index with coordination work, except those that decayed to nothing.
      */
     public Map<Index, SearchStats.Stats> stats() {

@@ -135,6 +135,14 @@ public class CoordinatorQueryLoadTests extends ESTestCase {
         assertThat(node.stats().keySet(), equalTo(Set.of(B)));
     }
 
+    public void testWaitingOfAQueryThatReadsNoIndexIsUnattributed() {
+        CoordinatorQueryLoad load = new CoordinatorQueryLoad(node);
+        load.chargeWaiting(seconds(1), clock.get());
+        load.complete(clock.get());
+        assertThat(node.stats().isEmpty(), equalTo(true));
+        assertThat(node.unattributed().getCoordinatorWaitingRate(), greaterThan(0.0));
+    }
+
     public void testWorkOfAQueryThatReadsNoIndexIsUnattributed() {
         CoordinatorQueryLoad load = new CoordinatorQueryLoad(node);
         load.charge(seconds(2), seconds(1), clock.get());

@@ -2405,9 +2405,11 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             SearchResponse.Clusters clusters,
             Map<String, Object> searchRequestAttributes
         ) {
-            // the shards that can_match skips are not read
-            task.coordinatorLoadIfUnset(() -> new CoordinatorQueryLoad(searchService.coordinatorSearchLoad()))
-                .setShards(coordinatorShards(shardIterators, searchRequest.getLocalClusterAlias()));
+            // system searches have no attributes and are not measured. The shards that can_match skips are not read
+            if (searchRequestAttributes != null) {
+                task.coordinatorLoadIfUnset(() -> new CoordinatorQueryLoad(searchService.coordinatorSearchLoad()))
+                    .setShards(coordinatorShards(shardIterators, searchRequest.getLocalClusterAlias()));
+            }
             if (preFilter) {
                 // only for aggs we need to contact shards even if there are no matches
                 boolean requireAtLeastOneMatch = searchRequest.source() != null && searchRequest.source().aggregations() != null;
@@ -2460,9 +2462,10 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 task.setProgressListener(new CCSSingleCoordinatorSearchProgressListener());
             }
             // the time the query waits for its coordination tasks goes to its indices
-            final Executor coordinatorExecutor = task.coordinatorLoad() == null
+            final CoordinatorQueryLoad coordinatorLoad = task.coordinatorLoad();
+            final Executor coordinatorExecutor = coordinatorLoad == null
                 ? executor
-                : searchService.coordinatorExecutor(task, executor, task.coordinatorLoad());
+                : searchService.coordinatorExecutor(task, executor, coordinatorLoad);
             // the results charge the query's breaker. A multi-search keeps the results it buffers charged after the search
             // completes, on the node's breaker, so they charge that breaker from the start.
             final SearchPhaseResults<SearchPhaseResult> queryResultConsumer = searchPhaseController.newSearchPhaseResults(
@@ -2474,8 +2477,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 shardIterators.size(),
                 exc -> searchTransportService.cancelSearchTask(task, "failed to merge result [" + exc.getMessage() + "]")
             );
-            if (queryResultConsumer instanceof QueryPhaseResultConsumer consumer && task.coordinatorLoad() != null) {
-                consumer.coordinatorLoad(task.coordinatorLoad());
+            if (queryResultConsumer instanceof QueryPhaseResultConsumer consumer && coordinatorLoad != null) {
+                consumer.coordinatorLoad(coordinatorLoad);
             }
             boolean success = false;
             try {

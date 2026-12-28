@@ -83,9 +83,11 @@ public class QueryPhaseResultConsumer extends ArraySearchPhaseResults<SearchPhas
     private volatile CoordinatorQueryLoad coordinatorLoad;
     /** Charges a merge of shard results to the indices of those results, when {@link #coordinatorLoad} is set. */
     private volatile TaskLoadAttribution.Target coordinatorMerge;
-    /** The results consumed from each index, counted while {@link #coordinatorLoad} is set. */
-    private final Map<Index, LongAdder> resultsConsumed = new ConcurrentHashMap<>();
-    /** The docs each shard matched, recorded only while {@link #mergeLoad} is set. */
+    /** The results merged from each index, counted while {@link #coordinatorLoad} is set. */
+    private final Map<Index, LongAdder> resultsMerged = new ConcurrentHashMap<>();
+    /** Whether results of shards, rather than partial results of data nodes, were consumed. */
+    private volatile boolean shardResultsConsumed;
+    /** The docs each shard matched, recorded as its result is merged and only while {@link #mergeLoad} is set. */
     private final Map<ShardId, Long> docsMatched = new ConcurrentHashMap<>();
     /** Whether a shard did not count the docs it matched, so that every shard counts as one result instead. */
     private volatile boolean docsMatchedUnknown;
@@ -176,14 +178,14 @@ public class QueryPhaseResultConsumer extends ArraySearchPhaseResults<SearchPhas
     public void coordinatorLoad(CoordinatorQueryLoad coordinatorLoad) {
         this.coordinatorLoad = coordinatorLoad;
         this.coordinatorMerge = coordinatorLoad.mergeOf(index -> {
-            LongAdder consumed = resultsConsumed.get(index);
-            return consumed == null ? 0L : consumed.sum();
+            LongAdder merged = resultsMerged.get(index);
+            return merged == null ? 0L : merged.sum();
         });
     }
 
     /**
-     * The total hits of the result of {@code shardId}, or {@code 0} before it is consumed. Once a shard did not count its hits,
-     * every consumed shard counts as {@code 1}.
+     * The total hits of the result of {@code shardId}, or {@code 0} before it is merged. Once a shard did not count its hits,
+     * every merged shard counts as {@code 1}.
      */
     public long docsMatched(ShardId shardId) {
         Long docs = docsMatched.get(shardId);
@@ -271,15 +273,35 @@ public class QueryPhaseResultConsumer extends ArraySearchPhaseResults<SearchPhas
         super.consumeResult(result, () -> {});
         QuerySearchResult querySearchResult = result.queryResult();
         progressListener.notifyQueryResult(querySearchResult.getShardIndex(), querySearchResult);
-        TotalHits totalHits = querySearchResult.getTotalHits();
-        if (mergeLoad != null && totalHits != null && querySearchResult.getSearchShardTarget() != null) {
-            if (totalHits.value() == 0 && totalHits.relation() == TotalHits.Relation.GREATER_THAN_OR_EQUAL_TO) {
-                // the shard ran with hit counting disabled
-                docsMatchedUnknown = true;
-            }
-            docsMatched.put(querySearchResult.getSearchShardTarget().getShardId(), totalHits.value());
-        }
         consume(querySearchResult, next);
+    }
+
+    /**
+     * Records the results a merge takes in, which weigh what the merge is charged.
+     */
+    private void merged(List<QuerySearchResult> results) {
+        if (mergeLoad == null && coordinatorLoad == null) {
+            return;
+        }
+        for (QuerySearchResult result : results) {
+            SearchShardTarget target = result.getSearchShardTarget();
+            if (target == null) {
+                continue;
+            }
+            if (mergeLoad != null) {
+                TotalHits totalHits = result.getTotalHits();
+                if (totalHits != null) {
+                    if (totalHits.value() == 0 && totalHits.relation() == TotalHits.Relation.GREATER_THAN_OR_EQUAL_TO) {
+                        // the shard ran with hit counting disabled
+                        docsMatchedUnknown = true;
+                    }
+                    docsMatched.put(target.getShardId(), totalHits.value());
+                }
+            }
+            if (coordinatorLoad != null) {
+                resultsMerged.computeIfAbsent(target.getShardId().getIndex(), ignored -> new LongAdder()).increment();
+            }
+        }
     }
 
     private final ArrayDeque<Tuple<TopDocsStats, MergeResult>> batchedResults = new ArrayDeque<>();
@@ -337,6 +359,7 @@ public class QueryPhaseResultConsumer extends ArraySearchPhaseResults<SearchPhas
         }
         // ensure consistent ordering
         buffer.sort(RESULT_COMPARATOR);
+        merged(buffer);
         final TopDocsStats topDocsStats = this.topDocsStats;
         var mergeResult = this.mergeResult;
         final ArrayDeque<Tuple<TopDocsStats, MergeResult>> batchedResults;
@@ -479,6 +502,7 @@ public class QueryPhaseResultConsumer extends ArraySearchPhaseResults<SearchPhas
     ) {
         // ensure consistent ordering
         toConsume.sort(RESULT_COMPARATOR);
+        merged(toConsume);
 
         final TopDocs newTopDocs;
         final int resultSetSize = toConsume.size() + (lastMerge != null ? 1 : 0);
@@ -668,9 +692,8 @@ public class QueryPhaseResultConsumer extends ArraySearchPhaseResults<SearchPhas
             next.run();
         } else {
             final long aggsSize = ramBytesUsedQueryResult(result);
-            if (coordinatorLoad != null && result.getSearchShardTarget() != null) {
-                resultsConsumed.computeIfAbsent(result.getSearchShardTarget().getShardId().getIndex(), ignored -> new LongAdder())
-                    .increment();
+            if (coordinatorLoad != null) {
+                shardResultsConsumed = true;
             }
             boolean executeNextImmediately = true;
             boolean discarded = false;
@@ -867,10 +890,10 @@ public class QueryPhaseResultConsumer extends ArraySearchPhaseResults<SearchPhas
                 } else if (coordinatorLoad != null) {
                     // the merge of shard results is charged to the indices of those results, that of the partial results of data
                     // nodes to the indices of the search
-                    if (resultsConsumed.isEmpty()) {
-                        coordinatorLoad.attribute();
-                    } else {
+                    if (shardResultsConsumed) {
                         TaskLoadAttribution.attribute(coordinatorMerge);
+                    } else {
+                        coordinatorLoad.attribute();
                     }
                 }
                 MergeTask mergeTask = task;

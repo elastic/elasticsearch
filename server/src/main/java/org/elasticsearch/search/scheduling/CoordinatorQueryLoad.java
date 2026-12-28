@@ -179,6 +179,10 @@ public final class CoordinatorQueryLoad implements TaskLoadAttribution.Target {
     }
 
     private void splitWaiting(long waitedInNanos, long nowInNanos) {
+        if (shards.isEmpty()) {
+            node.chargeUnattributedWaiting(waitedInNanos, nowInNanos);
+            return;
+        }
         for (Index index : shards.keySet()) {
             node.chargeWaiting(index, waitedInNanos, nowInNanos);
         }

@@ -43,6 +43,7 @@ import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver.ResolvedExpression;
+import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
@@ -547,7 +548,7 @@ public class IndicesService extends AbstractLifecycleComponent
 
     /**
      * The stats of an index that are not those of its shards: its mappings on this node, and the coordination load of the queries
-     * this node coordinates for it, whether or not this node holds a shard of the index.
+     * this node coordinates for it, whether or not this node holds a shard of the index, while the cluster state has the index.
      */
     static Map<Index, CommonStats> statsByIndex(
         final IndicesService indicesService,
@@ -571,7 +572,12 @@ public class IndicesService extends AbstractLifecycleComponent
             }
         }
         if (coordinatorLoad) {
+            Metadata metadata = indicesService.clusterService.state().metadata();
             for (var entry : coordinatorSearchLoad.stats().entrySet()) {
+                if (metadata.findIndex(entry.getKey()).isEmpty()) {
+                    // charged by a search that completed after the index was deleted
+                    continue;
+                }
                 CommonStats commonStats = statsByIndex.computeIfAbsent(entry.getKey(), ignored -> new CommonStats(CommonStatsFlags.NONE));
                 commonStats.search = new SearchStats(entry.getValue(), 0, null);
             }

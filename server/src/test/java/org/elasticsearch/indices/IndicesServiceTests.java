@@ -432,6 +432,12 @@ public class IndicesServiceTests extends ESSingleNodeTestCase {
             .charge(existing, TimeUnit.SECONDS.toNanos(1), TimeUnit.SECONDS.toNanos(1), System.nanoTime());
         indicesService.coordinatorSearchLoad().charge(gone, TimeUnit.SECONDS.toNanos(1), TimeUnit.SECONDS.toNanos(1), System.nanoTime());
         assertThat(indicesService.coordinatorSearchLoad().stats().keySet(), equalTo(Set.of(existing, gone)));
+        CommonStatsFlags search = new CommonStatsFlags().clear().set(CommonStatsFlags.Flag.Search, true);
+        assertThat(
+            "not reported while the cluster state does not have it",
+            IndicesService.statsByIndex(indicesService, indicesService.coordinatorSearchLoad(), search).keySet(),
+            equalTo(Set.of(existing))
+        );
 
         createIndex("other", indexSettings(1, 0).build());
         assertThat(indicesService.coordinatorSearchLoad().stats().keySet(), equalTo(Set.of(existing)));
@@ -775,7 +781,7 @@ public class IndicesServiceTests extends ESSingleNodeTestCase {
     public void testNodeStatsReportCoordinatorLoadPerIndexAndInTotal() {
         IndicesService indicesService = getInstanceFromNode(IndicesService.class);
         CoordinatorSearchLoad coordinatorLoad = indicesService.coordinatorSearchLoad();
-        Index index = new Index("coordinated", randomUUID());
+        Index index = createIndex("coordinated", indexSettings(1, 0).build()).index();
         long now = System.nanoTime();
         coordinatorLoad.charge(index, TimeUnit.SECONDS.toNanos(3), TimeUnit.SECONDS.toNanos(2), now);
         coordinatorLoad.chargeUnattributed(TimeUnit.SECONDS.toNanos(1), TimeUnit.SECONDS.toNanos(1), now);

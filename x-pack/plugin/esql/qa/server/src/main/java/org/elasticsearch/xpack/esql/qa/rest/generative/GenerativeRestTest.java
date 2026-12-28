@@ -153,7 +153,10 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
             // CHANGE_POINT + STATS + INLINE STATS causes the physical plan optimizer to lose the
             // $$field$converted_to$type reference that ExternalSourceResolver introduces when merging
             // schemas across heterogeneous sources (external parquet dataset + ES index).
-            ".*Plan \\[AggregateExec\\[.*optimized incorrectly due to missing references.*\\$\\$.*\\$converted_to\\$.*"
+            ".*Plan \\[AggregateExec\\[.*optimized incorrectly due to missing references.*\\$\\$.*\\$converted_to\\$.*",
+            // A LOOKUP JOIN on a dataset can't find its lookup index once a subquery reads an index
+            // https://github.com/elastic/elasticsearch/issues/171753
+            "Unknown index \\[.*\\]"
         ),
         GenerativeFeature.EQL,
         Set.of(
@@ -256,6 +259,9 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
 
         // TS-command tests (acceptable errors)
         "time-series.*the first aggregation.*is not allowed",
+        // A JOIN on a subquery can read the TS or PROMQL index with FROM. That isn't supported, but fails with a 500:
+        // https://github.com/elastic/elasticsearch/issues/171752
+        "index pattern '.*' found with different index mode",
         "count_star .* can't be used with TS command",
         "time_series aggregate.* can only be used with the TS command",
         "implicit time-series aggregation function",

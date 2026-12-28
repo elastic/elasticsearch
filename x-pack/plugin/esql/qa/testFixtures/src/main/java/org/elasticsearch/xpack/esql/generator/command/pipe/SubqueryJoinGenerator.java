@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.generator.QueryExecutor;
 import org.elasticsearch.xpack.esql.generator.SubqueryGenerator;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator;
 import org.elasticsearch.xpack.esql.generator.command.source.FromGenerator;
+import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
 
 import java.util.ArrayList;
@@ -173,10 +174,14 @@ public class SubqueryJoinGenerator implements CommandGenerator {
         }
         List<String> actual = columns.stream().map(Column::name).toList();
         List<?> expected = (List<?>) command.context().get(EXPECTED_COLUMNS);
+        // The JOIN may move the _unmapped_fields column of SET unmapped_fields="load_all", so only its presence is checked.
+        String unmapped = UnmappedFieldsAttribute.ATTRIBUTE_NAME;
+        List<?> expectedOrder = expected.stream().filter(name -> unmapped.equals(name) == false).toList();
         List<String> compared = actual.stream()
+            .filter(name -> unmapped.equals(name) == false)
             .filter(name -> expected.contains(name) || isLeakedFlattenedSubField(name, previousColumns) == false)
             .toList();
-        if (expected.equals(compared) == false) {
+        if (expectedOrder.equals(compared) == false || expected.contains(unmapped) != actual.contains(unmapped)) {
             return new ValidationResult(false, "Expected JOIN columns " + expected + ", got " + actual);
         }
         // Row counts can change between executions, but a null key can never match.

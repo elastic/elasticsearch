@@ -82,6 +82,7 @@ public class RefreshDuringPrimaryRelocationIT extends AbstractStatelessPluginInt
         updateIndexSettings(Settings.builder().put("index.routing.allocation.exclude._name", sourceNode), indexName);
         ensureGreen(indexName);
         assertThat(findIndexShard(indexName).routingEntry().currentNodeId(), equalTo(getNodeId(targetNode)));
+        assertFalse(refreshFuture.isDone());
 
         releaseRefresh.countDown();
         final var refreshResponse = safeGet(refreshFuture);

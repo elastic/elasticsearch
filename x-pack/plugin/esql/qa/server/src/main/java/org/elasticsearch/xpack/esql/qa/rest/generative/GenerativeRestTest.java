@@ -18,7 +18,6 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.rest.ESRestTestCase;
 import org.elasticsearch.xpack.esql.AssertWarnings;
 import org.elasticsearch.xpack.esql.CsvTestsDataLoader;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.approximation.ApproximationColumns;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.BackendFixture;
@@ -520,9 +519,6 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
     }
 
     public void test() throws IOException {
-        if (isFeatureEnabled(GenerativeFeature.EQL)) {
-            assumeTrue("the EQL command is snapshot-only", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
-        }
         List<String> indices = availableIndices();
         List<LookupIdx> lookupIndices = lookupIndices();
         Collection<CsvTestsDataLoader.EnrichConfig> policies = ENRICH_POLICIES.values();

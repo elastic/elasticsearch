@@ -231,11 +231,15 @@ public abstract class VectorSimilarityFunction extends BinaryScalarFunction
             return null;
         }
 
-        // a vector of one dimension is a single value, not a list
-        if (literal.value() instanceof List<?> == false) {
+        List<?> vectorList;
+        if (literal.value() instanceof List<?> list) {
+            vectorList = list;
+        } else if (literal.value() instanceof Number number) {
+            // A one-element vector reaches us as a single number, so wrap it back into a list
+            vectorList = List.of(number);
+        } else {
             return null;
         }
-        List<?> vectorList = (List<?>) literal.value();
         float[] floatVector = new float[vectorList.size()];
         byte[] byteVector = new byte[vectorList.size()];
         boolean bytesOnly = true;

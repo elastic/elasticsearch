@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.esql.fetch;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
-import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -341,21 +340,15 @@ public final class FetchOperator implements Operator {
         @Override
         protected void performAsync(Page node, ActionListener<NodeResponse> listener) {
             FetchBatchPlanner.NodeBatch request = batch.nodes().get(node.<IntBlock>getBlock(0).getInt(0));
-            DiscoveryNode target;
-            try {
-                target = client.node(new FetchNode(request.clusterAlias(), request.nodeId()));
-            } catch (Exception e) {
-                listener.onFailure(e);
-                return;
-            }
-            long sentNanos = System.nanoTime();
-            client.fetch(target, request.shards(), attributes, listener.delegateFailureAndWrap((l, response) -> {
+            FetchNode target = new FetchNode(request.clusterAlias(), request.nodeId());
+            client.fetch(target, request.shards(), attributes, listener.delegateFailureAndWrap((l, fetched) -> {
+                FetchResponse response = fetched.response();
                 nodeStats.add(
                     new NodeFetchStats(
-                        target.getName(),
+                        fetched.nodeName(),
                         request.shards().size(),
                         request.docCount(),
-                        System.nanoTime() - sentNanos,
+                        fetched.requestNanos(),
                         response.tookNanos(),
                         response.setupNanos()
                     )

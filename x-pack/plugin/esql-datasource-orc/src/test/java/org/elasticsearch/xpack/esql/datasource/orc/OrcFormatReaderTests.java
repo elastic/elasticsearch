@@ -28,6 +28,7 @@ import org.apache.orc.OrcFile;
 import org.apache.orc.TypeDescription;
 import org.apache.orc.Writer;
 import org.apache.orc.impl.OrcTail;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
@@ -48,6 +49,7 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.CheckedConsumer;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
@@ -56,11 +58,14 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
+import org.elasticsearch.xpack.esql.datasources.QueryBudgetTestSupport;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalByteCache;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
+import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
+import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
@@ -97,6 +102,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
@@ -4006,5 +4012,160 @@ public class OrcFormatReaderTests extends ESTestCase {
                 return StoragePath.of("memory://test.orc");
             }
         };
+    }
+
+    /**
+     * Request-counting test verifying that reading a multi-stripe, multi-column ORC file
+     * performs no eager whole-file {@code newStream()} or ranged {@code newStream(pos, len)}
+     * calls, and instead routes positional reads through {@code startReadBytesAsync}.
+     */
+    public void testMultiStripeReadUsesAsyncReadsNotStreams() throws Exception {
+        byte[] orcData = createMultiStripeThreeColumnOrc(3, 5);
+        AtomicInteger wholeFileStreams = new AtomicInteger();
+        AtomicInteger rangedStreams = new AtomicInteger();
+        AtomicInteger asyncReads = new AtomicInteger();
+        StorageObject delegate = createStorageObject(orcData);
+        StorageObject counting = new StorageObject() {
+            @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {
+                delegate.attachMetrics(metrics, scheme);
+            }
+
+            @Override
+            public String version() {
+                return delegate.version();
+            }
+
+            @Override
+            public StorageIdentity storageIdentity() {
+                return delegate.storageIdentity();
+            }
+
+            @Override
+            public InputStream newStream() throws IOException {
+                wholeFileStreams.incrementAndGet();
+                return delegate.newStream();
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) throws IOException {
+                rangedStreams.incrementAndGet();
+                return delegate.newStream(position, length);
+            }
+
+            @Override
+            public int readBytes(long position, ByteBuffer destination) throws IOException {
+                int pos = (int) position;
+                int len = Math.min(destination.remaining(), orcData.length - pos);
+                if (len <= 0) {
+                    return -1;
+                }
+                destination.put(orcData, pos, len);
+                return len;
+            }
+
+            @Override
+            public Releasable startReadBytesAsync(
+                long position,
+                long length,
+                DirectBufferFactory factory,
+                Executor executor,
+                ActionListener<DirectReadBuffer> listener
+            ) {
+                asyncReads.incrementAndGet();
+                return delegate.startReadBytesAsync(position, length, factory, executor, listener);
+            }
+
+            @Override
+            public boolean readBytesAsyncReleasesExecutor() {
+                return false;
+            }
+
+            @Override
+            public long length() throws IOException {
+                return delegate.length();
+            }
+
+            @Override
+            public Instant lastModified() throws IOException {
+                return delegate.lastModified();
+            }
+
+            @Override
+            public boolean exists() throws IOException {
+                return delegate.exists();
+            }
+
+            @Override
+            public StoragePath path() {
+                return delegate.path();
+            }
+        };
+
+        OrcFormatReader reader = new OrcFormatReader(blockFactory);
+        long totalRows = 0;
+        try (CloseableIterator<Page> it = reader.read(counting, FormatReadContext.of(List.of("id", "val", "tag"), 100))) {
+            while (it.hasNext()) {
+                Page page = it.next();
+                try {
+                    totalRows += page.getPositionCount();
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        assertEquals(15L, totalRows);
+        assertEquals("ORC must not open an eager whole-file stream", 0, wholeFileStreams.get());
+        assertEquals("ORC positional reads must not use ranged newStream(pos, len)", 0, rangedStreams.get());
+        assertThat("ORC positional reads must route through startReadBytesAsync", asyncReads.get(), greaterThan(0));
+    }
+
+    /**
+     * Regression test for the S3A permit self-deadlock using the real {@code QueryConcurrencyBudget}
+     * and {@code QueryBudgetedStorageObject} via {@link QueryBudgetTestSupport}. With {@code maxPermits = 1}
+     * and an eager {@code newStream()} inside {@code StorageObjectInputStream}, opening a split
+     * self-deadlocks as soon as ORC reads the footer or stripe footer via {@code readFully}.
+     */
+    public void testMultiStripeReadWithSinglePermitDoesNotSelfDeadlock() throws Exception {
+        byte[] orcData = createMultiStripeThreeColumnOrc(3, 4);
+        StorageObject delegate = createStorageObject(orcData);
+        try (QueryBudgetTestSupport budgeted = QueryBudgetTestSupport.wrap(delegate, 1, 200L)) {
+            OrcFormatReader reader = new OrcFormatReader(blockFactory);
+            long totalRows = 0;
+            try (CloseableIterator<Page> it = reader.read(budgeted.object(), FormatReadContext.of(List.of("id", "val", "tag"), 100))) {
+                while (it.hasNext()) {
+                    Page page = it.next();
+                    try {
+                        totalRows += page.getPositionCount();
+                    } finally {
+                        page.releaseBlocks();
+                    }
+                }
+            }
+            assertEquals(12L, totalRows);
+            assertEquals("permit must not leak after close", 0, budgeted.inFlight());
+        }
+    }
+
+    private byte[] createMultiStripeThreeColumnOrc(int stripeCount, int rowsPerStripe) throws IOException {
+        TypeDescription schema = TypeDescription.createStruct()
+            .addField("id", TypeDescription.createLong())
+            .addField("val", TypeDescription.createDouble())
+            .addField("tag", TypeDescription.createString());
+        return createMultiStripeOrcFile(schema, stripeCount, s -> {
+            VectorizedRowBatch batch = schema.createRowBatch(rowsPerStripe);
+            batch.size = rowsPerStripe;
+            LongColumnVector ids = (LongColumnVector) batch.cols[0];
+            DoubleColumnVector vals = (DoubleColumnVector) batch.cols[1];
+            BytesColumnVector tags = (BytesColumnVector) batch.cols[2];
+            for (int i = 0; i < rowsPerStripe; i++) {
+                long rowId = (long) s * rowsPerStripe + i;
+                ids.vector[i] = rowId;
+                vals.vector[i] = rowId * 1.5;
+                byte[] tagBytes = ("tag-" + rowId).getBytes(StandardCharsets.UTF_8);
+                tags.setRef(i, tagBytes, 0, tagBytes.length);
+            }
+            return batch;
+        });
     }
 }

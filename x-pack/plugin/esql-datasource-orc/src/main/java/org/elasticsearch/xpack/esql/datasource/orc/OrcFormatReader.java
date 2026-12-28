@@ -38,8 +38,12 @@ import org.apache.orc.TypeDescription;
 import org.apache.orc.impl.BufferChunk;
 import org.apache.orc.impl.OrcTail;
 import org.apache.orc.impl.ReaderImpl;
+import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.time.DateFormatter;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.ElementType;
@@ -70,6 +74,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThresholdAware;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadCounters;
@@ -421,7 +426,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
 
     @Override
     public SourceMetadata metadata(StorageObject object) throws IOException {
-        OrcStorageObjectAdapter fs = new OrcStorageObjectAdapter(object, footerBytes);
+        OrcStorageObjectAdapter fs = new OrcStorageObjectAdapter(object, footerBytes, blockFactory.breaker());
         Path path = new Path(object.path().toString());
         try (Reader reader = openReaderCached(fs, path)) {
             TypeDescription schema = reader.getSchema();
@@ -527,9 +532,29 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
             try {
                 re = ParsedFooterCache.rethrowStructural(e);
             } catch (IOException io) {
+                rethrowTypedCause(io);
                 throw new IOException("Failed to parse ORC tail for [" + path.getName() + "]: " + io.getClass().getSimpleName());
             }
+            rethrowTypedCause(re);
             throw new IOException("Failed to parse ORC tail for [" + path.getName() + "]: " + re.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * ORC's {@code ReaderImpl.extractFileTail} catches {@code Throwable} and wraps non-I/O
+     * failures (including {@link CircuitBreakingException} from async buffer allocation and
+     * {@link EsRejectedExecutionException} from concurrency budgets) in {@link IOException}.
+     * Re-surface those typed failures detached from any storage-path-bearing wrapper.
+     */
+    private static void rethrowTypedCause(Throwable t) {
+        if (ExceptionsHelper.unwrap(t, CircuitBreakingException.class) instanceof CircuitBreakingException cbe) {
+            throw new CircuitBreakingException(cbe.getMessage(), cbe.getBytesWanted(), cbe.getByteLimit(), cbe.getDurability());
+        }
+        if (ExceptionsHelper.unwrap(t, ElasticsearchException.class) instanceof ElasticsearchException ese) {
+            throw ExternalFailures.detach(ese);
+        }
+        if (ExceptionsHelper.unwrap(t, EsRejectedExecutionException.class) instanceof EsRejectedExecutionException rejected) {
+            throw ExternalFailures.detach(rejected);
         }
     }
 
@@ -689,7 +714,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         int rowLimit = context.rowLimit();
         OrcReaderCounters counters = context.readCounters() instanceof OrcReaderCounters c ? c : null;
 
-        OrcStorageObjectAdapter fs = new OrcStorageObjectAdapter(object, footerBytes);
+        OrcStorageObjectAdapter fs = new OrcStorageObjectAdapter(object, footerBytes, blockFactory.breaker());
         Path path = new Path(object.path().toString());
         long footerStartNanos = System.nanoTime();
         Reader reader = openReaderCached(fs, path, counters);
@@ -755,7 +780,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
 
     @Override
     public List<SplitRange> discoverSplitRanges(StorageObject object) throws IOException {
-        OrcStorageObjectAdapter fs = new OrcStorageObjectAdapter(object, footerBytes);
+        OrcStorageObjectAdapter fs = new OrcStorageObjectAdapter(object, footerBytes, blockFactory.breaker());
         Path path = new Path(object.path().toString());
         try (Reader reader = openReaderCached(fs, path)) {
             List<StripeInformation> stripes = reader.getStripes();
@@ -838,7 +863,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         if (rangeEnd <= rangeStart) {
             throw new IllegalArgumentException("rangeEnd [" + rangeEnd + "] must be greater than rangeStart [" + rangeStart + "]");
         }
-        OrcStorageObjectAdapter fs = new OrcStorageObjectAdapter(object, footerBytes);
+        OrcStorageObjectAdapter fs = new OrcStorageObjectAdapter(object, footerBytes, blockFactory.breaker());
         Path path = new Path(object.path().toString());
         // Tail resolution order, mirroring the parquet reader:
         // 1. context.fileContext() — per-producer fast path, single-writer/single-reader, no map

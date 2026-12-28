@@ -350,8 +350,6 @@ public final class IntoPageWriter {
          */
         public static void requireBatchDestinationUnchanged(boolean batchIndexingSupported, ProjectMetadata project, String target) {
             requireBatchIndexing(batchIndexingSupported, target);
-            // A destination that was deleted since the coordinator checked it is not noticed here, since a node cannot tell it from a
-            // cluster state that it has not applied yet. The bulk does not create the destination, so it fails the write instead.
             try {
                 requireEligibleDestination(project, target);
             } catch (ElasticsearchStatusException e) {

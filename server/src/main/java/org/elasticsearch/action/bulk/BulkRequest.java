@@ -457,10 +457,8 @@ public class BulkRequest extends UntypedActionRequest
     }
 
     /**
-     * Whether a target that does not exist is created by this request, which it is by default. Internal callers that resolved the
-     * target before sending the request turn this off, so that a target deleted in the meantime fails the item with an
-     * {@link org.elasticsearch.index.IndexNotFoundException} instead of being created again with whatever the template gives it.
-     * This is not a REST parameter. It only governs the targets that would be created, not the backing indices of an existing data stream.
+     * Whether a missing target is created by this request. Internal callers that already resolved the target turn this off, so that one
+     * deleted in the meantime fails the write instead of being created again.
      */
     public boolean createMissingTargets() {
         return createMissingTargets;

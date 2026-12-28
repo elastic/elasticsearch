@@ -34,10 +34,6 @@ import java.util.function.Consumer;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.hamcrest.Matchers.equalTo;
 
-/**
- * A destination that is deleted after the query planned its write, and before the first bulk reaches it, is not created again by that
- * bulk: the query fails instead, see https://github.com/elastic/elasticsearch/issues/167559.
- */
 public class IntoDeletedDestinationIT extends AbstractEsqlIntegTestCase {
 
     private static final String DESTINATION = "dest-into-deleted";

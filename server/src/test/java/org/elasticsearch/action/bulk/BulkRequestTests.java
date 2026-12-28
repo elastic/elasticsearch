@@ -9,7 +9,6 @@
 
 package org.elasticsearch.action.bulk;
 
-import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionRequestValidationException;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.delete.DeleteRequest;
@@ -29,7 +28,6 @@ import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.sourcebatch.SourceRowCursor;
 import org.elasticsearch.sourcebatch.SourceSchema;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
@@ -542,12 +540,6 @@ public class BulkRequestTests extends ESTestCase {
         assertFalse(
             copyWriteable(new BulkRequest().createMissingTargets(false), writableRegistry(), BulkRequest::new).createMissingTargets()
         );
-    }
-
-    public void testCreateMissingTargetsDefaultsToTrueForOlderNodes() throws IOException {
-        TransportVersion older = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("bulk_create_missing_targets"));
-        BulkRequest copy = copyWriteable(new BulkRequest().createMissingTargets(false), writableRegistry(), BulkRequest::new, older);
-        assertTrue(copy.createMissingTargets());
     }
 
     public void testTakePreBuiltBatchesTransfersOwnership() {

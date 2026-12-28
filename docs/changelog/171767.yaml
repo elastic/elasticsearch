@@ -2,5 +2,5 @@ area: ES|QL
 issues:
  - 171753
 pr: 171767
-summary: Scope LOOKUP JOIN after a dataset locally
+summary: Fix `LOOKUP JOIN` after a dataset failing with `Unknown index` when the query also reads an index
 type: bug

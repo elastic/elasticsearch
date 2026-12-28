@@ -10,6 +10,7 @@
 package org.elasticsearch.monitor.metrics;
 
 import org.apache.lucene.analysis.TokenStream;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
@@ -779,10 +780,11 @@ public class NodeIndexingMetricsIT extends ESIntegTestCase {
         );
 
         PlainActionFuture<BulkResponse> future = new PlainActionFuture<>();
-        handler.lastItems(List.of(indexRequest), refCounted::decRef, future);
+        handler.lastItems(List.of(indexRequest), refCounted::decRef, retaining(future));
 
         BulkResponse bulkResponse = safeGet(future);
         assertNoFailures(bulkResponse);
+        bulkResponse.decRef();
         assertFalse(refCounted.hasReferences());
     }
 
@@ -893,9 +895,10 @@ public class NodeIndexingMetricsIT extends ESIntegTestCase {
         for (IncrementalBulkService.Handler h : handlers) {
             refCounted.incRef();
             PlainActionFuture<BulkResponse> future = new PlainActionFuture<>();
-            h.lastItems(List.of(indexRequest(index)), refCounted::decRef, future);
+            h.lastItems(List.of(indexRequest(index)), refCounted::decRef, retaining(future));
             BulkResponse bulkResponse = safeGet(future);
             assertNoFailures(bulkResponse);
+            bulkResponse.decRef();
         }
 
         assertBusy(() -> assertThat(indexingPressure.stats().getCurrentCombinedCoordinatingAndPrimaryBytes(), equalTo(0L)));
@@ -963,5 +966,16 @@ public class NodeIndexingMetricsIT extends ESIntegTestCase {
             threadPool.executor(ThreadPool.Names.WRITE_COORDINATION).execute(blockingTask);
         }
         safeAwait(startBarrier);
+    }
+
+    /**
+     * Acquires a reference to the response, which the caller must release once it is done with it. The response is otherwise only
+     * valid while the listener is called, since the handler releases its own reference afterwards, and it must not be read after that.
+     */
+    private static ActionListener<BulkResponse> retaining(ActionListener<BulkResponse> listener) {
+        return listener.map(response -> {
+            response.mustIncRef();
+            return response;
+        });
     }
 }

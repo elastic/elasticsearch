@@ -25,6 +25,7 @@ import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.http.RetainedResponses;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.rest.RestChannel;
@@ -507,6 +508,7 @@ public class RestBulkActionTests extends ESTestCase {
                 null,
                 LongHistogram.NOOP,
                 emptySet(),
+                RetainedResponses.unlimited(),
                 new TaskManager(Settings.EMPTY, threadPool, Task.HEADERS_TO_COPY),
                 threadPool
             ) {

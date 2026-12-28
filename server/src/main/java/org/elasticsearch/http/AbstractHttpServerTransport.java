@@ -95,6 +95,7 @@ public abstract class AbstractHttpServerTransport extends AbstractLifecycleCompo
 
     private volatile BoundTransportAddress boundAddress;
     private final AtomicLong totalChannelsAccepted = new AtomicLong();
+    private final AtomicLong totalChannelsClosedForRetainedResponses = new AtomicLong();
     private final Map<HttpChannel, RequestTrackingHttpChannel> httpChannels = new ConcurrentHashMap<>();
     private final PlainActionFuture<Void> allClientsClosedListener = new PlainActionFuture<>();
     private final RefCounted refCounted = AbstractRefCounted.of(() -> allClientsClosedListener.onResponse(null));
@@ -112,6 +113,7 @@ public abstract class AbstractHttpServerTransport extends AbstractLifecycleCompo
     private final ReadWriteLock shuttingDownRWLock = new StampedLock().asReadWriteLock();
 
     private volatile long slowLogThresholdMs;
+    private volatile long maxRetainedResponseBytes;
 
     protected AbstractHttpServerTransport(
         Settings settings,
@@ -155,6 +157,10 @@ public abstract class AbstractHttpServerTransport extends AbstractLifecycleCompo
             slowLogThreshold -> this.slowLogThresholdMs = slowLogThreshold.getMillis()
         );
         slowLogThresholdMs = TransportSettings.SLOW_OPERATION_THRESHOLD_SETTING.get(settings).getMillis();
+        clusterSettings.initializeAndWatch(
+            HttpTransportSettings.SETTING_HTTP_MAX_RETAINED_RESPONSE_SIZE,
+            maxRetainedResponseSize -> this.maxRetainedResponseBytes = maxRetainedResponseSize.getBytes()
+        );
         httpClientStatsTracker = new HttpClientStatsTracker(settings, clusterSettings, threadPool);
         shutdownGracePeriodMillis = SETTING_HTTP_SERVER_SHUTDOWN_GRACE_PERIOD.get(settings).getMillis();
         shutdownPollPeriodMillis = SETTING_HTTP_SERVER_SHUTDOWN_POLL_PERIOD.get(settings).getMillis();
@@ -259,6 +265,14 @@ public abstract class AbstractHttpServerTransport extends AbstractLifecycleCompo
                 "number of inbound HTTP connections currently open",
                 "count",
                 httpChannels::size
+            )
+        );
+        metricsToClose.add(
+            meterRegistry.registerLongAsyncCounter(
+                "es.http.connections.closed_for_retained_responses.total",
+                "total number of inbound HTTP connections closed because they did not read the responses that they retain memory for",
+                "count",
+                totalChannelsClosedForRetainedResponses::get
             )
         );
         startInternal();
@@ -459,7 +473,17 @@ public abstract class AbstractHttpServerTransport extends AbstractLifecycleCompo
             if (shuttingDown) {
                 throw new IllegalStateException("Server cannot accept new channel while shutting down");
             }
-            RequestTrackingHttpChannel trackingChannel = httpChannels.putIfAbsent(httpChannel, new RequestTrackingHttpChannel(httpChannel));
+            RequestTrackingHttpChannel trackingChannel = httpChannels.putIfAbsent(
+                httpChannel,
+                new RequestTrackingHttpChannel(
+                    httpChannel,
+                    new RetainedResponses(
+                        httpChannel,
+                        () -> maxRetainedResponseBytes,
+                        totalChannelsClosedForRetainedResponses::incrementAndGet
+                    )
+                )
+            );
             assert trackingChannel == null : "Channel should only be added to http channel set once";
         } finally {
             rlock.unlock();
@@ -679,9 +703,16 @@ public abstract class AbstractHttpServerTransport extends AbstractLifecycleCompo
         final RefCounted refCounted = AbstractRefCounted.of(closeOnce);
 
         final HttpChannel inner;
+        private final RetainedResponses retainedResponses;
 
-        RequestTrackingHttpChannel(HttpChannel inner) {
+        RequestTrackingHttpChannel(HttpChannel inner, RetainedResponses retainedResponses) {
             this.inner = inner;
+            this.retainedResponses = retainedResponses;
+        }
+
+        @Override
+        public RetainedResponses retainedResponses() {
+            return retainedResponses;
         }
 
         public void incomingRequest() throws IllegalStateException {

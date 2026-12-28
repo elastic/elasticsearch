@@ -105,6 +105,18 @@ public final class HttpTransportSettings {
         ByteSizeValue.ofBytes(Integer.MAX_VALUE),
         Property.NodeScope
     );
+    /**
+     * The most that the responses to the requests of one connection may retain on the heap while the client has not read them yet, see
+     * {@link RetainedResponses}. A connection that exceeds it is closed. {@code -1} means no limit.
+     */
+    public static final Setting<ByteSizeValue> SETTING_HTTP_MAX_RETAINED_RESPONSE_SIZE = Setting.byteSizeSetting(
+        "http.max_retained_response_size",
+        ByteSizeValue.of(64, ByteSizeUnit.MB),
+        ByteSizeValue.MINUS_ONE,
+        ByteSizeValue.ofBytes(Long.MAX_VALUE),
+        Property.NodeScope,
+        Property.Dynamic
+    );
     public static final Setting<ByteSizeValue> SETTING_HTTP_MAX_PROTOBUF_CONTENT_LENGTH = Setting.byteSizeSetting(
         "http.max_protobuf_content_length",
         ByteSizeValue.of(8, ByteSizeUnit.MB),

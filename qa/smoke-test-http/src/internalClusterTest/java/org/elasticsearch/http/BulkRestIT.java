@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.rest.RestStatus.BAD_REQUEST;
+import static org.elasticsearch.rest.RestStatus.CONFLICT;
 import static org.elasticsearch.rest.RestStatus.OK;
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -120,6 +121,57 @@ public class BulkRestIT extends HttpSmokeTestCase {
         assertThat(indexSuccessFul.getStatusLine().getStatusCode(), equalTo(OK.getStatus()));
 
         sendLargeBulk();
+    }
+
+    /**
+     * Item failures are retained in their serialized form until the response has been written. Checks that they are rendered like any
+     * other failure.
+     */
+    public void testBulkRequestWithVersionConflicts() throws Exception {
+        final String index = "version_conflicts";
+        final int docs = between(10, 500);
+        final StringBuilder bulkBody = new StringBuilder();
+        for (int i = 0; i < docs; i++) {
+            bulkBody.append("{\"create\":{\"_index\":\"").append(index).append("\",\"_id\":\"").append(i).append("\"}}\n");
+            bulkBody.append("{\"field\":1}\n");
+        }
+
+        Request firstBulkRequest = new Request("POST", "/_bulk");
+        firstBulkRequest.setJsonEntity(bulkBody.toString());
+        Map<String, Object> firstResponse = XContentHelper.convertToMap(
+            JsonXContent.jsonXContent,
+            getRestClient().performRequest(firstBulkRequest).getEntity().getContent(),
+            true
+        );
+        assertFalse((Boolean) firstResponse.get("errors"));
+
+        Request secondBulkRequest = new Request("POST", "/_bulk");
+        if (randomBoolean()) {
+            // only applies to a request that fails as a whole: the stack trace of an item failure is never rendered, so not retained
+            secondBulkRequest.addParameter("error_trace", "true");
+        }
+        secondBulkRequest.setJsonEntity(bulkBody.toString());
+        Map<String, Object> secondResponse = XContentHelper.convertToMap(
+            JsonXContent.jsonXContent,
+            getRestClient().performRequest(secondBulkRequest).getEntity().getContent(),
+            true
+        );
+        assertTrue((Boolean) secondResponse.get("errors"));
+        @SuppressWarnings("unchecked")
+        List<Map<String, Map<String, Object>>> items = (List<Map<String, Map<String, Object>>>) secondResponse.get("items");
+        assertThat(items.size(), equalTo(docs));
+        for (int i = 0; i < docs; i++) {
+            Map<String, Object> item = items.get(i).get("create");
+            assertThat(item.get("_index"), equalTo(index));
+            assertThat(item.get("_id"), equalTo(Integer.toString(i)));
+            assertThat(item.get("status"), equalTo(CONFLICT.getStatus()));
+            @SuppressWarnings("unchecked")
+            Map<String, Object> error = (Map<String, Object>) item.get("error");
+            assertThat(error.get("type"), equalTo("version_conflict_engine_exception"));
+            assertFalse(error.containsKey("stack_trace"));
+            assertThat(error.get("index"), equalTo(index));
+            assertThat((String) error.get("reason"), containsString("[" + i + "]: version conflict, document already exists"));
+        }
     }
 
     public void testBulkWithIncrementalDisabled() throws IOException {

@@ -20,6 +20,7 @@ import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexTemplateMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
@@ -1160,6 +1161,141 @@ public class IntoPageWriterTests extends ComputeTestCase {
         while (client.bulks.isEmpty() == false) {
             client.answer(CREATED);
         }
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+    }
+
+    /** {@code count} host values of {@code width} bytes each, that start with their position. */
+    private static String[] hosts(int count, int width) {
+        String[] hosts = new String[count];
+        for (int i = 0; i < count; i++) {
+            hosts[i] = Strings.format("%08d", i) + "x".repeat(width - 8);
+        }
+        return hosts;
+    }
+
+    /** The hosts of the bulks the writer sent, which are answered as they come, until it has nothing more to send. */
+    private record Delivered(List<String> hosts, long largestBulkHostBytes, int bulks) {}
+
+    private Delivered answerEveryBulk() throws IOException {
+        List<String> hosts = new ArrayList<>();
+        long largest = 0;
+        int bulks = 0;
+        while (client.bulks.isEmpty() == false) {
+            BulkRequest bulk = client.bulks.getFirst();
+            long bulkHostBytes = 0;
+            for (Map<String, Object> source : sources(bulk)) {
+                String host = (String) source.get("host");
+                hosts.add(host);
+                bulkHostBytes += host.length();
+            }
+            largest = Math.max(largest, bulkHostBytes);
+            bulks++;
+            IntoTestUtils.Outcome[] created = new IntoTestUtils.Outcome[bulk.numberOfActions()];
+            Arrays.fill(created, CREATED);
+            client.answer(created);
+        }
+        return new Delivered(hosts, largest, bulks);
+    }
+
+    /** Rows of {@code width} bytes that make a page of between {@code min} and {@code max} normal pages. */
+    private String[] hostsOfPages(double min, double max, int width) {
+        long pageBytes = sink.pageBytes();
+        return hosts(between((int) (min * pageBytes / width), (int) (max * pageBytes / width)), width);
+    }
+
+    public void testLargePagesAreSplitToAboutAPage() throws IOException {
+        long pageBytes = sink.pageBytes();
+        int width = between(2000, (int) (pageBytes / 10));
+        String[] hosts = hostsOfPages(12, 20, width);
+        Page page = page(hosts);
+        long bytes = page.ramBytesUsedByBlocks();
+        assertThat(bytes, greaterThan(2 * pageBytes));
+        writer.consume(page);
+        // the writer holds the rest of the page until its bulks settle, so it does not queue the whole page
+        assertThat(client.bulks, hasSize(IN_FLIGHT));
+        assertThat(driverContext.breaker().getUsed() - bytes, lessThanOrEqualTo(IN_FLIGHT * 2 * pageBytes));
+        assertFalse(writer.isBlocked().listener().isDone());
+        Delivered delivered = answerEveryBulk();
+        writer.finish();
+        assertTrue(writer.isFinished());
+        assertThat(delivered.hosts(), equalTo(Arrays.asList(hosts)));
+        // A range is about a page of rows and a bulk takes ranges until it holds the target, a page in these tests, so a bulk is
+        // a range or a little more: the slack is the rows that are rounded up to fill a range. Without the split it holds the
+        // whole page.
+        assertThat(delivered.largestBulkHostBytes(), lessThanOrEqualTo(pageBytes * 3 / 2));
+        assertThat(delivered.bulks(), greaterThan(2));
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testAPageNotMuchLargerThanAPageIsNotSplit() throws IOException {
+        long pageBytes = sink.pageBytes();
+        int width = between(2000, (int) (pageBytes / 10));
+        String[] hosts = hostsOfPages(0.1, 1.8, width);
+        Page page = page(hosts);
+        assertThat(page.ramBytesUsedByBlocks(), lessThanOrEqualTo(2 * pageBytes));
+        writer.consume(page);
+        assertThat(client.bulks, hasSize(1));
+        assertThat(client.bulks.getFirst().numberOfActions(), equalTo(hosts.length));
+        Delivered delivered = answerEveryBulk();
+        writer.finish();
+        assertTrue(writer.isFinished());
+        assertThat(delivered.hosts(), equalTo(Arrays.asList(hosts)));
+    }
+
+    public void testARowLargerThanAPageGoesThroughWithItsNeighbours() throws IOException {
+        long pageBytes = sink.pageBytes();
+        String[] hosts = hostsOfPages(3, 6, between(2000, (int) (pageBytes / 20)));
+        int huge = between(0, hosts.length - 1);
+        hosts[huge] = Strings.format("%08d", huge) + "x".repeat((int) (pageBytes * between(2, 4)));
+        writer.consume(page(hosts));
+        Delivered delivered = answerEveryBulk();
+        writer.finish();
+        assertTrue(writer.isFinished());
+        assertThat(delivered.hosts(), equalTo(Arrays.asList(hosts)));
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testFinishingWhileAPageIsSplitWaitsForItsLastRange() throws IOException {
+        String[] hosts = hostsOfPages(12, 20, between(2000, (int) (sink.pageBytes() / 10)));
+        writer.consume(page(hosts));
+        assertThat(client.bulks, hasSize(IN_FLIGHT));
+        // the driver has no more pages, but the writer has not sent the whole of this one
+        writer.finish();
+        assertFalse(writer.isFinished());
+        assertFalse(writer.isBlocked().listener().isDone());
+        Delivered delivered = answerEveryBulk();
+        assertTrue(writer.isFinished());
+        assertThat(writer.isBlocked(), equalTo(Operator.NOT_BLOCKED));
+        assertThat(delivered.hosts(), equalTo(Arrays.asList(hosts)));
+        writer.close();
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testFinishingWhileAPageIsSplitStillEndsWhenTheWriteIsStopped() throws IOException {
+        writer.consume(page(hostsOfPages(12, 20, between(2000, (int) (sink.pageBytes() / 10)))));
+        writer.finish();
+        assertFalse(writer.isFinished());
+        assertTrue(driverContext.runStopHooks());
+        answerEveryBulk();
+        assertTrue(writer.isFinished());
+        writer.close();
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testTheRestOfASplitPageIsReleasedOnceWhateverEndsTheWrite() {
+        writer.consume(page(hostsOfPages(12, 20, between(2000, (int) (sink.pageBytes() / 10)))));
+        assertThat(client.bulks, hasSize(IN_FLIGHT));
+        switch (between(0, 2)) {
+            case 0 -> writer.close();
+            case 1 -> assertTrue(driverContext.runStopHooks());
+            case 2 -> client.fail(new IllegalStateException("boom"));
+            default -> throw new AssertionError();
+        }
+        while (client.bulks.isEmpty() == false) {
+            client.fail(new EsRejectedExecutionException("settled"));
+        }
+        writer.close();
+        // the page, its ranges and what the writer held are all given back, once
         assertThat(driverContext.breaker().getUsed(), equalTo(0L));
     }
 

@@ -42,6 +42,16 @@ describe("stats", () => {
     expect(JSON.stringify(jobFilter({ ...jobs, builds: ["197107", "197162"] }))).toContain('"build.values.Job Number.keyword":["197107","197162"]');
   });
 
+  test("a scope replaces the pull request pipeline and branch clauses", () => {
+    const scope = [{ term: { "build.values.Pipeline.keyword": "other-pipeline" } }];
+    const filter = JSON.stringify(jobFilter({ ...jobs, scope }));
+    expect(filter).toContain('"build.values.Pipeline.keyword":"other-pipeline"');
+    expect(filter).not.toContain("elasticsearch-pull-request");
+    expect(filter).not.toContain("PR Target Branch");
+    expect(filter).toContain('"build.values.Job Name.keyword":"part-[0-9]+"');
+    expect(filter).toContain('"must_not":[{"term":{"build.tags.keyword":"RETRY"}}]');
+  });
+
   test("task rows read the median executed duration and run count of each path and type", async () => {
     const client = fakeClient([[{ key: { p: ":x:test", t: "org.gradle.api.tasks.testing.Test" }, doc_count: 3, d: { values: { "50.0": 1500 } } }]]);
     expect(await taskRows(client, jobs)).toEqual([{ path: ":x:test", type: "org.gradle.api.tasks.testing.Test", p50Ms: 1500, runs: 3 }]);

@@ -158,7 +158,7 @@ public class RestBulkAction extends BaseRestHandler {
                     timeout,
                     refreshPolicy,
                     request.params().keySet(),
-                    request.getHttpChannel().retainedResponses()
+                    request.getHttpChannel()
                 )
             );
         }

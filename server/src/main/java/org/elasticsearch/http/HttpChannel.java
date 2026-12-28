@@ -41,12 +41,4 @@ public interface HttpChannel extends CloseableChannel {
      */
     InetSocketAddress getRemoteAddress();
 
-    /**
-     * Accounts for what the responses sent to this channel retain on the heap until the client has read them, and closes the channel if
-     * that grows too much. By default nothing is bounded, which is for channels that do not belong to an HTTP transport.
-     */
-    default RetainedResponses retainedResponses() {
-        return RetainedResponses.unlimited();
-    }
-
 }

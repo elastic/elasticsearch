@@ -65,7 +65,6 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.http.HttpBodyTracer;
 import org.elasticsearch.http.HttpServerTransport;
-import org.elasticsearch.http.HttpTransportSettings;
 import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.Plugin;
@@ -775,7 +774,7 @@ public class Netty4IncrementalRequestHandlingIT extends ESNetty4IntegTestCase {
 
     /**
      * Verifies that a connection whose streamed bulk request has accumulated more failed items than the limit on what the responses of
-     * a connection may retain, {@link HttpTransportSettings#SETTING_HTTP_MAX_RETAINED_RESPONSE_SIZE}, is closed by the server. A client
+     * a connection may retain, {@link IncrementalBulkService#MAX_RETAINED_RESPONSE_SIZE}, is closed by the server. A client
      * cannot read the response before the request is complete, so these are retained for as long as it keeps the request open. The limit
      * is changed on the running node, as it is dynamic.
      */
@@ -803,7 +802,7 @@ public class Netty4IncrementalRequestHandlingIT extends ESNetty4IntegTestCase {
                 """, index, i));
         }
 
-        updateClusterSettings(Settings.builder().put(HttpTransportSettings.SETTING_HTTP_MAX_RETAINED_RESPONSE_SIZE.getKey(), "1b"));
+        updateClusterSettings(Settings.builder().put(IncrementalBulkService.MAX_RETAINED_RESPONSE_SIZE.getKey(), "1b"));
         try (var clientContext = newClientContext(nodeName, cause -> ExceptionsHelper.maybeDieOnAnotherThread(new AssertionError(cause)))) {
             final var request = new DefaultHttpRequest(HTTP_1_1, POST, "/_bulk");
             request.headers().add(CONTENT_TYPE, APPLICATION_JSON);
@@ -816,7 +815,7 @@ public class Netty4IncrementalRequestHandlingIT extends ESNetty4IntegTestCase {
 
             assertBusy(() -> assertFalse("the server must close a connection that retains too much", channel.isOpen()));
         } finally {
-            updateClusterSettings(Settings.builder().putNull(HttpTransportSettings.SETTING_HTTP_MAX_RETAINED_RESPONSE_SIZE.getKey()));
+            updateClusterSettings(Settings.builder().putNull(IncrementalBulkService.MAX_RETAINED_RESPONSE_SIZE.getKey()));
         }
     }
 

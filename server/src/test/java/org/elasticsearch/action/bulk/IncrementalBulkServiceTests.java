@@ -29,7 +29,6 @@ import org.elasticsearch.common.xcontent.ChunkedToXContent;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.http.HttpChannel;
-import org.elasticsearch.http.RetainedResponses;
 import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.index.mapper.DocumentParsingException;
@@ -51,7 +50,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.Collections.emptySet;
@@ -107,6 +105,26 @@ public class IncrementalBulkServiceTests extends ESTestCase {
         IndexingPressure indexingPressure,
         Client client
     ) {
+        Settings.Builder settings = Settings.builder();
+        if (requestTimeout != null) {
+            settings.put(IncrementalBulkService.REQUEST_TIMEOUT.getKey(), requestTimeout);
+        }
+        return newService(
+            taskManager,
+            indexingPressure,
+            client,
+            threadPool,
+            ClusterSettings.createBuiltInClusterSettings(settings.build())
+        );
+    }
+
+    private static IncrementalBulkService newService(
+        TaskManager taskManager,
+        IndexingPressure indexingPressure,
+        Client client,
+        ThreadPool threadPool,
+        ClusterSettings clusterSettings
+    ) {
         CancellableTask task = new CancellableTask(
             1L,
             IncrementalBulkService.BULK_SESSION_TASK_TYPE,
@@ -117,12 +135,6 @@ public class IncrementalBulkServiceTests extends ESTestCase {
         );
         when(taskManager.register(anyString(), anyString(), any())).thenReturn(task);
         when(taskManager.getNodeId()).thenReturn("test-node");
-
-        Settings.Builder settings = Settings.builder();
-        if (requestTimeout != null) {
-            settings.put(IncrementalBulkService.REQUEST_TIMEOUT.getKey(), requestTimeout);
-        }
-        ClusterSettings clusterSettings = ClusterSettings.createBuiltInClusterSettings(settings.build());
 
         return new IncrementalBulkService(client, indexingPressure, MeterRegistry.NOOP, taskManager, threadPool, clusterSettings);
     }
@@ -367,7 +379,7 @@ public class IncrementalBulkServiceTests extends ESTestCase {
     public void testFailuresAreSerializedAndAccountedForUntilResponseIsReleased() {
         DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
         Client client = mock(Client.class);
-        RetainedResponses retainedResponses = RetainedResponses.unlimited();
+        HttpChannel channel = new FakeRestRequest.FakeHttpChannel(null);
         IncrementalBulkService service = new IncrementalBulkService(
             client,
             new IndexingPressure(Settings.EMPTY),
@@ -388,7 +400,7 @@ public class IncrementalBulkServiceTests extends ESTestCase {
 
         // retains the response beyond the call to the listener, as the REST layer does while it writes the response to the channel
         final AtomicReference<BulkResponse> retained = new AtomicReference<>();
-        try (var handler = service.newBulkRequest(null, null, null, emptySet(), retainedResponses)) {
+        try (var handler = service.newBulkRequest(null, null, null, emptySet(), channel)) {
             handler.lastItems(randomRequests(itemCount, 0), () -> {}, ActionTestUtils.assertNoFailureListener(response -> {
                 response.mustIncRef();
                 retained.set(response);
@@ -397,7 +409,7 @@ public class IncrementalBulkServiceTests extends ESTestCase {
 
         final BulkResponse response = retained.get();
         assertTrue(response.hasReferences());
-        assertThat("failures must stay accounted for after the handler is closed", retainedResponses.retainedBytes(), greaterThan(0L));
+        assertThat("failures must stay accounted for after the handler is closed", service.retainedBytes(channel), greaterThan(0L));
 
         assertTrue(response.hasFailures());
         assertThat(Strings.toString(ChunkedToXContent.wrapAsToXContent(response)), equalTo(expectedBody));
@@ -433,7 +445,8 @@ public class IncrementalBulkServiceTests extends ESTestCase {
         assertThat(i, equalTo(itemCount));
 
         assertTrue(response.decRef());
-        assertThat(retainedResponses.retainedBytes(), equalTo(0L));
+        assertThat(service.retainedBytes(channel), equalTo(0L));
+        assertThat("a connection that retains nothing is not tracked", service.channelsWithRetainedResponses(), equalTo(0));
     }
 
     /**
@@ -462,14 +475,14 @@ public class IncrementalBulkServiceTests extends ESTestCase {
         }).when(client).bulk(any(), any());
 
         final boolean complete = randomBoolean();
-        final RetainedResponses retainedResponses = RetainedResponses.unlimited();
+        final HttpChannel channel = new FakeRestRequest.FakeHttpChannel(null);
         final AtomicReference<BulkResponse> retained = new AtomicReference<>();
-        try (var handler = service.newBulkRequest(null, null, null, emptySet(), retainedResponses)) {
+        try (var handler = service.newBulkRequest(null, null, null, emptySet(), channel)) {
             long previous = 0;
             final int chunkCount = between(2, 5);
             for (int chunk = 0; chunk < chunkCount; chunk++) {
                 handler.addItems(randomRequests(itemsPerChunk, chunk * itemsPerChunk), () -> {}, () -> {});
-                final long current = retainedResponses.retainedBytes();
+                final long current = service.retainedBytes(channel);
                 assertThat("each chunk's failures must be accounted for", current, greaterThan(previous));
                 previous = current;
             }
@@ -482,13 +495,13 @@ public class IncrementalBulkServiceTests extends ESTestCase {
                         retained.set(response);
                     })
                 );
-                assertThat(retainedResponses.retainedBytes(), greaterThan(previous));
+                assertThat(service.retainedBytes(channel), greaterThan(previous));
             }
         }
 
         if (complete) {
             final BulkResponse response = retained.get();
-            assertThat(retainedResponses.retainedBytes(), greaterThan(0L));
+            assertThat(service.retainedBytes(channel), greaterThan(0L));
             final BulkItemResponse[] items = response.getItems();
             assertThat(items.length, equalTo(chunks.get() * itemsPerChunk));
             for (int i = 0; i < items.length; i++) {
@@ -496,7 +509,7 @@ public class IncrementalBulkServiceTests extends ESTestCase {
             }
             assertTrue(response.decRef());
         }
-        assertThat(retainedResponses.retainedBytes(), equalTo(0L));
+        assertThat(service.retainedBytes(channel), equalTo(0L));
     }
 
     /**
@@ -514,7 +527,16 @@ public class IncrementalBulkServiceTests extends ESTestCase {
                 .build()
         );
         // the TaskManager is mocked for the reason given on newService: closing the handler early cancels its task
-        IncrementalBulkService service = newService(taskQueue.getThreadPool(), null, mock(TaskManager.class), indexingPressure, client);
+        ClusterSettings clusterSettings = ClusterSettings.createBuiltInClusterSettings(
+            Settings.builder().put(IncrementalBulkService.MAX_RETAINED_RESPONSE_SIZE.getKey(), "-1").build()
+        );
+        IncrementalBulkService service = newService(
+            mock(TaskManager.class),
+            indexingPressure,
+            client,
+            taskQueue.getThreadPool(),
+            clusterSettings
+        );
 
         final int itemsPerChunk = between(2, 20);
         final AtomicInteger chunks = new AtomicInteger();
@@ -531,25 +553,99 @@ public class IncrementalBulkServiceTests extends ESTestCase {
                 channelCloses.incrementAndGet();
             }
         };
-        final AtomicLong limit = new AtomicLong(-1);
-        final RetainedResponses retainedResponses = new RetainedResponses(channel, limit::get, () -> {});
 
-        try (var handler = service.newBulkRequest(null, null, null, emptySet(), retainedResponses)) {
+        try (var handler = service.newBulkRequest(null, null, null, emptySet(), channel)) {
             handler.addItems(randomRequests(itemsPerChunk, 0), () -> {}, () -> {});
-            final long retainedByFirstChunk = retainedResponses.retainedBytes();
+            final long retainedByFirstChunk = service.retainedBytes(channel);
             assertThat(retainedByFirstChunk, greaterThan(0L));
             assertThat("without a limit nothing is closed", channelCloses.get(), equalTo(0));
 
-            // what has been retained so far is within the limit, and what the next chunk retains is not
-            limit.set(retainedByFirstChunk);
+            // what has been retained so far is within the limit, and what the next chunk retains is not. The limit is dynamic.
+            clusterSettings.applySettings(
+                Settings.builder()
+                    .put(IncrementalBulkService.MAX_RETAINED_RESPONSE_SIZE.getKey(), ByteSizeValue.ofBytes(retainedByFirstChunk))
+                    .build()
+            );
             handler.addItems(randomRequests(itemsPerChunk, itemsPerChunk), () -> {}, () -> {});
             assertThat(channelCloses.get(), equalTo(1));
-            assertThat(retainedResponses.retainedBytes(), greaterThan(retainedByFirstChunk));
+            assertThat(service.retainedBytes(channel), greaterThan(retainedByFirstChunk));
 
             handler.addItems(randomRequests(itemsPerChunk, 2 * itemsPerChunk), () -> {}, () -> {});
             assertThat("the connection is only closed once", channelCloses.get(), equalTo(1));
         }
-        assertThat("what the request retained is released once it ends", retainedResponses.retainedBytes(), equalTo(0L));
+        assertThat("what the request retained is released once it ends", service.retainedBytes(channel), equalTo(0L));
+        assertThat("a connection that retains nothing is not tracked", service.channelsWithRetainedResponses(), equalTo(0));
+    }
+
+    /**
+     * The limit is per connection: what one connection retains neither counts against another one, nor closes it.
+     */
+    public void testRetainedResponsesAreAccountedPerConnection() {
+        DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        Client client = mock(Client.class);
+        IndexingPressure indexingPressure = new IndexingPressure(
+            Settings.builder()
+                .put(IndexingPressure.SPLIT_BULK_LOW_WATERMARK.getKey(), "1b")
+                .put(IndexingPressure.SPLIT_BULK_LOW_WATERMARK_SIZE.getKey(), "1b")
+                .build()
+        );
+        ClusterSettings clusterSettings = ClusterSettings.createBuiltInClusterSettings(
+            Settings.builder().put(IncrementalBulkService.MAX_RETAINED_RESPONSE_SIZE.getKey(), "-1").build()
+        );
+        IncrementalBulkService service = newService(
+            mock(TaskManager.class),
+            indexingPressure,
+            client,
+            taskQueue.getThreadPool(),
+            clusterSettings
+        );
+        // every chunk gets the same response, so that every chunk retains the same
+        final int itemsPerChunk = between(2, 20);
+        final BulkResponse chunkResponse = new BulkResponse(randomItems(itemsPerChunk, 0), 1L);
+        doAnswer(invocation -> {
+            ActionListener<BulkResponse> listener = invocation.getArgument(1);
+            listener.onResponse(chunkResponse);
+            return null;
+        }).when(client).bulk(any(), any());
+
+        final AtomicInteger firstCloses = new AtomicInteger();
+        final HttpChannel first = new FakeRestRequest.FakeHttpChannel(null) {
+            @Override
+            public void close() {
+                firstCloses.incrementAndGet();
+            }
+        };
+        final AtomicInteger secondCloses = new AtomicInteger();
+        final HttpChannel second = new FakeRestRequest.FakeHttpChannel(null) {
+            @Override
+            public void close() {
+                secondCloses.incrementAndGet();
+            }
+        };
+
+        try (
+            var firstHandler = service.newBulkRequest(null, null, null, emptySet(), first);
+            var secondHandler = service.newBulkRequest(null, null, null, emptySet(), second)
+        ) {
+            firstHandler.addItems(randomRequests(itemsPerChunk, 0), () -> {}, () -> {});
+            secondHandler.addItems(randomRequests(itemsPerChunk, 0), () -> {}, () -> {});
+            assertThat(service.channelsWithRetainedResponses(), equalTo(2));
+            final long chunkBytes = service.retainedBytes(first);
+            assertThat(chunkBytes, greaterThan(0L));
+            assertThat(service.retainedBytes(second), equalTo(chunkBytes));
+
+            // a limit that one chunk is within, and two of them are not, and that the two connections together are over
+            clusterSettings.applySettings(
+                Settings.builder()
+                    .put(IncrementalBulkService.MAX_RETAINED_RESPONSE_SIZE.getKey(), ByteSizeValue.ofBytes(chunkBytes))
+                    .build()
+            );
+
+            firstHandler.addItems(randomRequests(itemsPerChunk, 0), () -> {}, () -> {});
+            assertThat(firstCloses.get(), equalTo(1));
+            assertThat(secondCloses.get(), equalTo(0));
+        }
+        assertThat(service.channelsWithRetainedResponses(), equalTo(0));
     }
 
     /**

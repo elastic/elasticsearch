@@ -20,12 +20,14 @@ import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.FilteredExpression;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToLong;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Add;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Div;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
@@ -58,13 +60,17 @@ import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsConstant;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.in;
+import static org.hamcrest.Matchers.instanceOf;
 
 public class InSubqueryParserTests extends AbstractStatementParserTests {
 
@@ -329,6 +335,154 @@ public class InSubqueryParserTests extends AbstractStatementParserTests {
         assertEquals(3, in.list().size());
         UnresolvedRelation mainRelation = as(filter.child(), UnresolvedRelation.class);
         assertEquals("main_index", mainRelation.indexPattern().indexPattern());
+    }
+
+    /*
+     * A value list whose first value is a field starting with, or named like, a source command keyword.
+     *
+     * Filter[In[?x, [?ts_start, 2]]] (a single value parses as Equals[?x, ?ts_start])
+     * \_UnresolvedRelation[main_index]
+     */
+    public void testWhereInValueListStartingWithSourceCommandKeyword() {
+        for (String keyword : startKeywords(EsqlBaseParser.RULE_sourceCommand)) {
+            for (String field : List.of(
+                keyword,
+                keyword + "_start",
+                keyword + "2",
+                keyword + ".ip",
+                keyword.toUpperCase(Locale.ROOT) + "_START"
+            )) {
+                for (String before : List.of("", " ", "/* c */ ", "\n")) {
+                    for (String after : List.of(")", " )", "\r\n)", ", 2)", " , 2)", "\t, 2)")) {
+                        String query = "FROM main_index | WHERE x IN (" + before + field + after;
+                        Filter filter = as(query(query), Filter.class);
+                        if (after.contains(",")) {
+                            In in = as(filter.condition(), In.class);
+                            assertEquals(query, "x", as(in.value(), UnresolvedAttribute.class).name());
+                            assertEquals(query, field, as(in.list().getFirst(), UnresolvedAttribute.class).name());
+                            assertEquals(query, 2, in.list().size());
+                        } else {
+                            Equals equals = as(filter.condition(), Equals.class);
+                            assertEquals(query, "x", as(equals.left(), UnresolvedAttribute.class).name());
+                            assertEquals(query, field, as(equals.right(), UnresolvedAttribute.class).name());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    public void testWhereNotInValueListStartingWithSourceCommandKeyword() {
+        LogicalPlan plan = query("FROM main_index | WHERE x NOT IN (ts_start, 2)");
+        Filter filter = as(plan, Filter.class);
+        Not not = as(filter.condition(), Not.class);
+        In in = as(not.field(), In.class);
+        assertEquals("ts_start", as(in.list().getFirst(), UnresolvedAttribute.class).name());
+    }
+
+    public void testWhereInValueListStartingWithCastOfSourceCommandKeyword() {
+        LogicalPlan plan = query("FROM main_index | WHERE x IN (ts::long, 2)");
+        Filter filter = as(plan, Filter.class);
+        In in = as(filter.condition(), In.class);
+        ToLong toLong = as(in.list().getFirst(), ToLong.class);
+        assertEquals("ts", as(toLong.field(), UnresolvedAttribute.class).name());
+    }
+
+    public void testWhereInValueListStartingWithDivisionOfSourceCommandKeyword() {
+        LogicalPlan plan = query("FROM main_index | WHERE x IN (ts/2, 1)");
+        Filter filter = as(plan, Filter.class);
+        In in = as(filter.condition(), In.class);
+        Div div = as(in.list().getFirst(), Div.class);
+        assertEquals("ts", as(div.left(), UnresolvedAttribute.class).name());
+    }
+
+    /*
+     * Filter[InSubquery[?x, Keep[[?y]] \_Filter[In[?y, [?ts_start, 2]]] \_UnresolvedRelation[sub_index]]]
+     * \_UnresolvedRelation[main_index]
+     */
+    public void testValueListStartingWithSourceCommandKeywordInsideInSubquery() {
+        LogicalPlan plan = query("FROM main_index | WHERE x IN (FROM sub_index | WHERE y IN (ts_start, 2) | KEEP y)");
+        Filter filter = as(plan, Filter.class);
+        InSubquery inSubquery = as(filter.condition(), InSubquery.class);
+        Keep keep = as(inSubquery.subquery(), Keep.class);
+        Filter subqueryFilter = as(keep.child(), Filter.class);
+        In in = as(subqueryFilter.condition(), In.class);
+        assertEquals("ts_start", as(in.list().getFirst(), UnresolvedAttribute.class).name());
+    }
+
+    public void testEvalWithValueListStartingWithSourceCommandKeyword() {
+        LogicalPlan plan = query("FROM main_index | EVAL b = x IN (promql_host, 2)");
+        Eval eval = as(plan, Eval.class);
+        In in = as(eval.fields().getFirst().child(), In.class);
+        assertEquals("promql_host", as(in.list().getFirst(), UnresolvedAttribute.class).name());
+    }
+
+    public void testWhereInSubqueryWithEverySeparatorAfterSourceCommand() {
+        Map<String, Class<? extends LogicalPlan>> sources = Map.ofEntries(
+            Map.entry("FROM sub_index", UnresolvedRelation.class),
+            Map.entry("ROW a = 1", Row.class),
+            Map.entry("TS sub_index", UnresolvedRelation.class)
+        );
+        Set<String> sampled = new TreeSet<>();
+        for (String source : sources.keySet()) {
+            sampled.add(source.split(" ", 2)[0].toLowerCase(Locale.ROOT));
+        }
+        assertEquals("add a sample for every subquery source command", startKeywords(EsqlBaseParser.RULE_subquerySourceCommand), sampled);
+        for (var source : sources.entrySet()) {
+            String[] keywordAndRest = source.getKey().split(" ", 2);
+            for (String separator : List.of(" ", "\t", "\r", "\r\n", "\n", "/* c */", "// c\n")) {
+                String query = "FROM main_index | WHERE x IN (" + keywordAndRest[0] + separator + keywordAndRest[1] + ")";
+                Filter filter = as(query(query), Filter.class);
+                InSubquery inSubquery = as(filter.condition(), InSubquery.class);
+                assertThat(query, inSubquery.subquery(), instanceOf(source.getValue()));
+            }
+        }
+    }
+
+    private static Set<String> startKeywords(int rule) {
+        Set<String> keywords = new TreeSet<>();
+        for (int tokenType : EsqlBaseParser._ATN.nextTokens(EsqlBaseParser._ATN.ruleToStartState[rule]).toList()) {
+            String literal = EsqlBaseParser.VOCABULARY.getLiteralName(tokenType);
+            // ANTLR drops the literal of a lexer rule with a predicate, as for DEV_EXPLAIN
+            keywords.add(
+                literal != null
+                    ? literal.substring(1, literal.length() - 1)
+                    : EsqlBaseParser.VOCABULARY.getSymbolicName(tokenType).replaceFirst("^DEV_", "").toLowerCase(Locale.ROOT)
+            );
+        }
+        return keywords;
+    }
+
+    public void testWhereInSubqueryWithBracketAfterSourceCommand() {
+        Map<String, Class<? extends LogicalPlan>> subqueries = Map.ofEntries(
+            Map.entry("FROM(FROM sub_index) | KEEP y", Keep.class),
+            Map.entry("ROW(1)", Row.class),
+            Map.entry("ROW[1, 2]", Row.class)
+        );
+        for (var subquery : subqueries.entrySet()) {
+            String query = "FROM main_index | WHERE x IN (" + subquery.getKey() + ")";
+            Filter filter = as(query(query), Filter.class);
+            InSubquery inSubquery = as(filter.condition(), InSubquery.class);
+            assertThat(query, inSubquery.subquery(), instanceOf(subquery.getValue()));
+        }
+    }
+
+    public void testValueListStartingWithBareSourceCommandKeywordIsReadAsSubquery() {
+        var e1 = expectThrows(ParsingException.class, () -> query("FROM main_index | WHERE x IN (ts + 1, 2)"));
+        assertThat(e1.getMessage(), containsString("mismatched input '1' expecting {'|', ')'}"));
+        var e2 = expectThrows(ParsingException.class, () -> query("FROM main_index | WHERE x IN (ts /* c */, 2)"));
+        assertThat(e2.getMessage(), containsString("extraneous input ',' expecting {QUOTED_STRING, '(', UNQUOTED_SOURCE}"));
+    }
+
+    public void testValueListStartingWithQuotedSourceCommandKeyword() {
+        Filter filter = as(query("FROM main_index | WHERE x IN (`ts` + 1, 2)"), Filter.class);
+        In in = as(filter.condition(), In.class);
+        Add add = as(in.list().getFirst(), Add.class);
+        assertEquals("ts", as(add.left(), UnresolvedAttribute.class).name());
+
+        filter = as(query("FROM main_index | WHERE x IN (`ts` /* c */, 2)"), Filter.class);
+        in = as(filter.condition(), In.class);
+        assertEquals("ts", as(in.list().getFirst(), UnresolvedAttribute.class).name());
     }
 
     /*

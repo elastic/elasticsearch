@@ -596,19 +596,30 @@ public class HasChildQueryBuilderTests extends AbstractQueryTestCase<HasChildQue
         return RamUsageTester.ramUsed(join, new RamUsageTester.Accumulator() {
             @Override
             public long accumulateObject(Object o, long shallowSize, Map<Field, Object> fieldValues, Collection<Object> queue) {
-                for (Object value : fieldValues.values()) {
-                    // skip the shared ScoreMode constant, which RamUsageTester sizes without asking this accumulator
-                    if (value != null
-                        && value instanceof Enum<?> == false
-                        && (value.getClass().isArray()
-                            || value instanceof LongBitSet
-                            || value.getClass().getPackageName().equals("org.apache.lucene.search.join"))) {
-                        queue.add(value);
-                    }
-                }
+                enqueueJoinState(fieldValues.values(), queue);
+                return 0;
+            }
+
+            @Override
+            public long accumulateArray(Object array, long shallowSize, List<Object> values, Collection<Object> queue) {
+                // the default would queue every element, including JDK internals such as the locks held by the collector managers
+                enqueueJoinState(values, queue);
                 return 0;
             }
         });
+    }
+
+    private static void enqueueJoinState(Collection<Object> values, Collection<Object> queue) {
+        for (Object value : values) {
+            // skip the shared ScoreMode constant, which RamUsageTester sizes without asking the accumulator
+            if (value != null
+                && value instanceof Enum<?> == false
+                && (value.getClass().isArray()
+                    || value instanceof LongBitSet
+                    || value.getClass().getPackageName().equals("org.apache.lucene.search.join"))) {
+                queue.add(value);
+            }
+        }
     }
 
     static void withParentsAndChildren(int parents, CheckedConsumer<IndexSearcher, IOException> test) throws IOException {

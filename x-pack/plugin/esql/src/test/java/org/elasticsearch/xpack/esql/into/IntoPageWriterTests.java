@@ -73,6 +73,7 @@ import static org.elasticsearch.xpack.esql.into.IntoTestUtils.DEST;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.IN_FLIGHT;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.CONFLICT;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.CREATED;
+import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.DESTINATION_MISSING;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.FAILED;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.FORBIDDEN;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.MAPPER_REJECTED;
@@ -518,6 +519,19 @@ public class IntoPageWriterTests extends ComputeTestCase {
 
         ElasticsearchStatusException failure = asInstanceOf(ElasticsearchStatusException.class, sink.failure());
         assertThat(failure.status(), equalTo(RestStatus.FORBIDDEN));
+        assertThat(writer.stats().failures(), equalTo(0L));
+    }
+
+    /** A destination that was deleted after planning must not be created again by the bulk, whatever {@code keep_going} says. */
+    public void testKeepGoingStillFailsWhenTheDestinationWasDeleted() {
+        keepGoingSink();
+        writer.consume(page("h1"));
+        assertFalse(client.bulks.getFirst().createMissingTargets());
+        client.answer(DESTINATION_MISSING);
+        writer.finish();
+
+        ElasticsearchStatusException failure = asInstanceOf(ElasticsearchStatusException.class, sink.failure());
+        assertThat(failure.status(), equalTo(RestStatus.NOT_FOUND));
         assertThat(writer.stats().failures(), equalTo(0L));
     }
 

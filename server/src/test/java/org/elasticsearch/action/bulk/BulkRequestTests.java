@@ -9,6 +9,7 @@
 
 package org.elasticsearch.action.bulk;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionRequestValidationException;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.delete.DeleteRequest;
@@ -28,6 +29,7 @@ import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.sourcebatch.SourceRowCursor;
 import org.elasticsearch.sourcebatch.SourceSchema;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
@@ -523,6 +525,7 @@ public class BulkRequestTests extends ESTestCase {
         bulkRequest.routing(randomBoolean() ? null : randomAlphaOfLength(10));
         bulkRequest.requireAlias(randomBoolean());
         bulkRequest.requireDataStream(randomBoolean());
+        bulkRequest.createMissingTargets(randomBoolean());
         BulkRequest shallowCopy = bulkRequest.shallowClone();
         assertThat(shallowCopy.requests, equalTo(List.of()));
         assertThat(shallowCopy.getRefreshPolicy(), equalTo(bulkRequest.getRefreshPolicy()));
@@ -532,6 +535,18 @@ public class BulkRequestTests extends ESTestCase {
         assertThat(shallowCopy.routing(), equalTo(bulkRequest.routing()));
         assertThat(shallowCopy.requireAlias(), equalTo(bulkRequest.requireAlias()));
         assertThat(shallowCopy.requireDataStream(), equalTo(bulkRequest.requireDataStream()));
+        assertThat(shallowCopy.createMissingTargets(), equalTo(bulkRequest.createMissingTargets()));
+    }
+
+    public void testCreateMissingTargetsIsSerialized() throws IOException {
+        BulkRequest request = new BulkRequest().createMissingTargets(false);
+        assertFalse(copyWriteable(request, writableRegistry(), BulkRequest::new).createMissingTargets());
+    }
+
+    public void testCreateMissingTargetsDefaultsToTrueForOlderNodes() throws IOException {
+        BulkRequest request = new BulkRequest().createMissingTargets(false);
+        TransportVersion older = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("bulk_create_missing_targets"));
+        assertTrue(copyWriteable(request, writableRegistry(), BulkRequest::new, older).createMissingTargets());
     }
 
     public void testTakePreBuiltBatchesTransfersOwnership() {

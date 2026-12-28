@@ -49,6 +49,7 @@ public final class EscfBulkService {
      * from several threads, so it must be thread-safe.
      *
      * @param client     sends the bulks; one that sets the task as their parent cancels them with the task
+     * @param createMissingIndex whether a bulk creates {@code index} when it does not exist, see {@link BulkRequest#createMissingTargets()}
      * @param onResponse reads the response of each bulk, such as {@link EscfBulkWriter.ResponseHandler#FAIL_ON_FAILED_ITEM}
      * @param onCapacity called from the executor when {@link EscfBulkWriter.Producer#hasCapacity()} may have turned true; it may
      *                   not be called once the executor is shut down, and may still be called after the writer finished
@@ -57,11 +58,12 @@ public final class EscfBulkService {
         Client client,
         CircuitBreaker breaker,
         String index,
+        boolean createMissingIndex,
         EscfBulkWriter.Policy policy,
         EscfBulkWriter.ResponseHandler onResponse,
         Runnable onCapacity
     ) {
-        return new EscfBulkWriter(this, client, breaker, recycler, index, policy, onResponse, onCapacity);
+        return new EscfBulkWriter(this, client, breaker, recycler, index, createMissingIndex, policy, onResponse, onCapacity);
     }
 
     IndexingPressure indexingPressure() {

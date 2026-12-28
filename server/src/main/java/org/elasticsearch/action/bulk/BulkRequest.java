@@ -74,6 +74,8 @@ public class BulkRequest extends UntypedActionRequest
         "streams_endpoint_param_restrictions"
     );
 
+    private static final TransportVersion BULK_CREATE_MISSING_TARGETS = TransportVersion.fromName("bulk_create_missing_targets");
+
     private static final long SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(BulkRequest.class);
 
     private static final int REQUEST_OVERHEAD = 50;
@@ -96,6 +98,7 @@ public class BulkRequest extends UntypedActionRequest
     private Boolean globalRequireAlias;
     private Boolean globalRequireDatsStream;
     private boolean includeSourceOnError = true;
+    private boolean createMissingTargets = true;
     private Set<String> paramsUsed = emptySet();
     private Map<String, SourceBatch> preBuiltBatches = Map.of();
 
@@ -116,6 +119,9 @@ public class BulkRequest extends UntypedActionRequest
         includeSourceOnError = in.readBoolean();
         if (in.getTransportVersion().supports(STREAMS_ENDPOINT_PARAM_RESTRICTIONS)) {
             paramsUsed = in.readCollectionAsImmutableSet(StreamInput::readString);
+        }
+        if (in.getTransportVersion().supports(BULK_CREATE_MISSING_TARGETS)) {
+            createMissingTargets = in.readBoolean();
         }
     }
 
@@ -451,6 +457,21 @@ public class BulkRequest extends UntypedActionRequest
     }
 
     /**
+     * Whether a target that does not exist is created by this request, which it is by default. Internal callers that resolved the
+     * target before sending the request turn this off, so that a target deleted in the meantime fails the item with an
+     * {@link org.elasticsearch.index.IndexNotFoundException} instead of being created again with whatever the template gives it.
+     * This is not a REST parameter. It only governs the targets that would be created, not the backing indices of an existing data stream.
+     */
+    public boolean createMissingTargets() {
+        return createMissingTargets;
+    }
+
+    public BulkRequest createMissingTargets(boolean createMissingTargets) {
+        this.createMissingTargets = createMissingTargets;
+        return this;
+    }
+
+    /**
      * Note for internal callers (NOT high level rest client),
      * the global parameter setting is ignored when used with:
      *
@@ -552,6 +573,9 @@ public class BulkRequest extends UntypedActionRequest
         if (out.getTransportVersion().supports(STREAMS_ENDPOINT_PARAM_RESTRICTIONS)) {
             out.writeCollection(paramsUsed, StreamOutput::writeString);
         }
+        if (out.getTransportVersion().supports(BULK_CREATE_MISSING_TARGETS)) {
+            out.writeBoolean(createMissingTargets);
+        }
     }
 
     @Override
@@ -645,6 +669,7 @@ public class BulkRequest extends UntypedActionRequest
         bulkRequest.requireAlias(requireAlias());
         bulkRequest.requireDataStream(requireDataStream());
         bulkRequest.requestParamsUsed(requestParamsUsed());
+        bulkRequest.createMissingTargets(createMissingTargets());
         bulkRequest.preBuiltBatches = preBuiltBatches;
         return bulkRequest;
     }

@@ -494,7 +494,6 @@ public class IncludeExcludeTests extends ESTestCase {
      * {@code equals} compares the pattern text, so only the filters show whether a deserialized pattern compiles with the
      * same flags as the parsed one, that is whether {@code ~} is the complement operator on both sides of the wire.
      */
-    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/162974): unmute when ~(X) complement is restored.
     public void testComplementOperatorSurvivesSerialization() throws IOException {
         IncludeExclude original = new IncludeExclude("a.*&~(.*e)", null, null, null);
         IncludeExclude copy = copyWriteable(original, writableRegistry(), IncludeExclude::new);
@@ -816,7 +815,6 @@ public class IncludeExcludeTests extends ESTestCase {
     }
 
     /** An intersection with a complement written inside one include is a product too, and is charged the same way. */
-    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/162974): unmute when ~(X) complement is restored.
     public void testIntersectionWithComplementInOnePatternIsCharged() {
         IncludeExclude inexcl = new IncludeExclude("[ab]{200}&~((a|b)*b(a|b){10})", null, null, null);
         CircuitBreaker small = newLimitedBreaker(ByteSizeValue.ofMb(2));
@@ -855,6 +853,8 @@ public class IncludeExcludeTests extends ESTestCase {
         assertDeepNestingRejected(() -> inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, Integer.MAX_VALUE, BREAKER, DO_NOTHING));
         IncludeExclude excl = new IncludeExclude("a", regex, null, null);
         assertDeepNestingRejected(() -> excl.convertToStringFilter(DocValueFormat.RAW, Integer.MAX_VALUE, BREAKER));
+        IncludeExclude chain = new IncludeExclude("~".repeat(depth) + "a", null, null, null);
+        assertDeepNestingRejected(() -> chain.convertToStringFilter(DocValueFormat.RAW, Integer.MAX_VALUE, BREAKER));
     }
 
     /**

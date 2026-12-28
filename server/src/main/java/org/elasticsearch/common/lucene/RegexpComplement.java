@@ -14,6 +14,7 @@ import org.apache.lucene.util.automaton.AutomatonProvider;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
 
 import java.util.ArrayList;
@@ -53,7 +54,7 @@ public final class RegexpComplement {
     public static final int ALL = RegExp.ALL | COMPLEMENT;
 
     /** Determinize work limit for each complement, fixed as on Lucene 10, where it was deliberately not configurable. */
-    private static final int COMPLEMENT_DETERMINIZE_WORK_LIMIT = Operations.DEFAULT_DETERMINIZE_WORK_LIMIT;
+    public static final int COMPLEMENT_DETERMINIZE_WORK_LIMIT = Operations.DEFAULT_DETERMINIZE_WORK_LIMIT;
 
     private RegexpComplement() {}
 
@@ -68,12 +69,8 @@ public final class RegexpComplement {
      */
     @SuppressForbidden(reason = "TODO: replace with manual depth tracking before the overflow occurs")
     public static Automaton toAutomaton(String pattern, int syntaxFlags, int matchFlags) {
-        int luceneSyntaxFlags = syntaxFlags & ~COMPLEMENT;
         try {
-            if ((syntaxFlags & COMPLEMENT) == 0 || pattern.indexOf('~') < 0) {
-                return new RegExp(pattern, luceneSyntaxFlags, matchFlags).toAutomaton();
-            }
-            return Rewritten.of(pattern, luceneSyntaxFlags, matchFlags).toAutomaton();
+            return parse(pattern, syntaxFlags, matchFlags).toAutomaton();
         } catch (StackOverflowError e) { // TODO: unsafe - replace with manual depth tracking
             // Both this class and Lucene's parser recurse on each nested item, and patterns can come from users, such as
             // role index patterns, so a deep pattern is a client error, not an Error that can stop the node
@@ -82,28 +79,50 @@ public final class RegexpComplement {
     }
 
     /**
-     * A pattern with each top-level {@code ~X} replaced by a named automaton and parsed by Lucene, and the operands those
-     * names stand for. Every part is parsed before anything is built, so syntax errors win over determinize errors, as
-     * on Lucene 10.
+     * Parses {@code pattern} as {@link #toAutomaton} does, without building anything, for callers that build the automaton
+     * themselves, such as {@link org.elasticsearch.lucene.util.automaton.CircuitBreakingRegExp}, which charges each step to a
+     * circuit breaker. A pattern nested too deeply throws {@link StackOverflowError}, as Lucene's parser does.
+     * {@link #toAutomaton} turns it into an {@link IllegalArgumentException}.
+     *
+     * @param syntaxFlags Lucene {@link RegExp} syntax flags, optionally with {@link #COMPLEMENT}
+     * @param matchFlags Lucene {@link RegExp} match flags, such as {@link RegExp#CASE_INSENSITIVE}
+     * @throws IllegalArgumentException if the pattern is not valid
      */
-    private static final class Rewritten implements AutomatonProvider {
-        private final RegExp regExp;
-        private final Map<String, Rewritten> operands;
+    public static Parsed parse(String pattern, int syntaxFlags, int matchFlags) {
+        int luceneSyntaxFlags = syntaxFlags & ~COMPLEMENT;
+        if ((syntaxFlags & COMPLEMENT) == 0 || pattern.indexOf('~') < 0) {
+            return new Parsed(new RegExp(pattern, luceneSyntaxFlags, matchFlags), Map.of());
+        }
+        return Parsed.of(pattern, luceneSyntaxFlags, matchFlags);
+    }
 
-        private Rewritten(RegExp regExp, Map<String, Rewritten> operands) {
+    /**
+     * A parsed pattern: Lucene's parse tree with each top-level {@code ~X} replaced by a named automaton, and the operands
+     * those names stand for, each parsed the same way. Every part is parsed before anything is built, so syntax errors win
+     * over determinize errors, as on Lucene 10.
+     * <p>
+     * A caller that walks the tree itself must build each named automaton that has a {@link #complementOperand} as the
+     * complement of that operand, with a determinize work limit of {@link #COMPLEMENT_DETERMINIZE_WORK_LIMIT}, which is what
+     * {@link #toAutomaton()} does.
+     */
+    public static final class Parsed implements AutomatonProvider {
+        private final RegExp regExp;
+        private final Map<String, Parsed> operands;
+
+        private Parsed(RegExp regExp, Map<String, Parsed> operands) {
             this.regExp = regExp;
             this.operands = operands;
         }
 
-        static Rewritten of(String pattern, int luceneSyntaxFlags, int matchFlags) {
+        private static Parsed of(String pattern, int luceneSyntaxFlags, int matchFlags) {
             Scanner scanner = new Scanner(pattern, luceneSyntaxFlags, matchFlags);
             scanner.scan();
             if (scanner.complements.isEmpty()) {
-                return new Rewritten(new RegExp(pattern, luceneSyntaxFlags, matchFlags), Map.of());
+                return new Parsed(new RegExp(pattern, luceneSyntaxFlags, matchFlags), Map.of());
             }
             String prefix = scanner.placeholderPrefix();
             StringBuilder rewritten = new StringBuilder(pattern.length());
-            Map<String, Rewritten> operands = new HashMap<>();
+            Map<String, Parsed> operands = new HashMap<>();
             int copied = 0;
             for (Complement complement : scanner.complements) {
                 copy(pattern, copied, complement.start(), scanner.lessThanToEscape, rewritten);
@@ -114,7 +133,21 @@ public final class RegexpComplement {
             }
             copy(pattern, copied, pattern.length(), scanner.lessThanToEscape, rewritten);
             // Placeholders are named automata, so the rewritten pattern needs AUTOMATON
-            return new Rewritten(new RegExp(rewritten.toString(), luceneSyntaxFlags | RegExp.AUTOMATON, matchFlags), operands);
+            return new Parsed(new RegExp(rewritten.toString(), luceneSyntaxFlags | RegExp.AUTOMATON, matchFlags), operands);
+        }
+
+        /** The parse tree, with a {@link RegExp.Kind#REGEXP_AUTOMATON} node in place of each top-level {@code ~X}. */
+        public RegExp regExp() {
+            return regExp;
+        }
+
+        /**
+         * The operand of the complement that the named automaton {@code name} stands for, or {@code null} if {@code name}
+         * is one the user wrote, which is not found, as on Lucene 10.
+         */
+        @Nullable
+        public Parsed complementOperand(String name) {
+            return operands.get(name);
         }
 
         /** Copies {@code pattern[from, to)}, putting a backslash before each {@code <} that must stay a plain character. */
@@ -129,7 +162,11 @@ public final class RegexpComplement {
             out.append(pattern, copied, to);
         }
 
-        Automaton toAutomaton() {
+        /**
+         * Builds the automaton with Lucene, as {@link RegexpComplement#toAutomaton} does, but without turning a
+         * {@link StackOverflowError} into an {@link IllegalArgumentException}.
+         */
+        public Automaton toAutomaton() {
             return operands.isEmpty() ? regExp.toAutomaton() : regExp.toAutomaton(this);
         }
 
@@ -139,7 +176,7 @@ public final class RegexpComplement {
          */
         @Override
         public Automaton getAutomaton(String name) {
-            Rewritten operand = operands.get(name);
+            Parsed operand = operands.get(name);
             if (operand == null) {
                 return null;
             }

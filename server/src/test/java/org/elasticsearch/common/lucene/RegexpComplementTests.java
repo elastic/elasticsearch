@@ -12,7 +12,10 @@ package org.elasticsearch.common.lucene;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.RegExp;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.lucene.util.automaton.CircuitBreakingRegExp;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.json.JsonXContent;
 
@@ -39,6 +42,30 @@ public class RegexpComplementTests extends ESTestCase {
      * message. Other patterns are parsed by Lucene 11 alone, whose messages are its own.
      */
     public void testMatchesLucene10() throws IOException {
+        assertMatchesLucene10(RegexpComplement::toAutomaton);
+    }
+
+    /**
+     * The breaker-charged build, which the terms aggregation's include and exclude use, reads {@code ~} the same way and
+     * matches the same Lucene 10 data.
+     */
+    public void testCircuitBreakingRegExpMatchesLucene10() throws IOException {
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofGb(1));
+        assertMatchesLucene10((pattern, syntaxFlags, matchFlags) -> {
+            try {
+                return new CircuitBreakingRegExp(pattern, syntaxFlags, matchFlags).toAutomaton(breaker, "test");
+            } finally {
+                assertEquals("everything charged while building [" + pattern + "] is released", 0L, breaker.getUsed());
+            }
+        });
+    }
+
+    @FunctionalInterface
+    private interface Compiler {
+        Automaton compile(String pattern, int syntaxFlags, int matchFlags);
+    }
+
+    private static void assertMatchesLucene10(Compiler compiler) throws IOException {
         List<String> differences = new ArrayList<>();
         int cases = 0;
         int inputs = 0;
@@ -60,7 +87,7 @@ public class RegexpComplementTests extends ESTestCase {
                 Automaton automaton = null;
                 String actual;
                 try {
-                    automaton = RegexpComplement.toAutomaton(pattern, syntaxFlags, matchFlags);
+                    automaton = compiler.compile(pattern, syntaxFlags, matchFlags);
                     actual = "ok";
                 } catch (TooComplexToDeterminizeException e) {
                     actual = "too_complex";

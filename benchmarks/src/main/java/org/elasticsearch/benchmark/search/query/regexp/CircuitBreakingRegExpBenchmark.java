@@ -10,8 +10,8 @@
 package org.elasticsearch.benchmark.search.query.regexp;
 
 import org.apache.lucene.util.automaton.Automaton;
-import org.apache.lucene.util.automaton.RegExp;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.common.lucene.RegexpComplement;
 import org.elasticsearch.lucene.util.automaton.CircuitBreakingRegExp;
 import org.openjdk.jmh.annotations.AuxCounters;
 import org.openjdk.jmh.annotations.Benchmark;
@@ -30,7 +30,8 @@ import org.openjdk.jmh.annotations.Warmup;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Compares {@link CircuitBreakingRegExp#toAutomaton} with Lucene's {@link RegExp#toAutomaton()} on the same parsed pattern:
+ * Compares {@link CircuitBreakingRegExp#toAutomaton} with Lucene's build of the same parsed pattern
+ * ({@link RegexpComplement.Parsed#toAutomaton()}, which reads {@code ~} as a complement):
  * the time of the charged build against the plain one, and the peak it reserves on the breaker against the retained size of
  * what it builds.
  * <p>
@@ -48,8 +49,7 @@ import java.util.concurrent.TimeUnit;
 @SuppressWarnings("unused") // invoked by JMH
 public class CircuitBreakingRegExpBenchmark {
 
-    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/162974): was RegExp.ALL | RegExp.DEPRECATED_COMPLEMENT
-    private static final int FLAGS = RegExp.ALL;
+    private static final int FLAGS = RegexpComplement.ALL;
 
     /**
      * Patterns covering the node kinds the build dispatches on and the shapes its bounds model. Sizes are kept small enough
@@ -73,8 +73,6 @@ public class CircuitBreakingRegExpBenchmark {
         // a class of separate ranges carries one transition per range on each state
         DENSE_CLASS_REPEAT("[acegikmoqsuwy]{2000}"),
         INTERSECTION("[a-z]{5,10}&.{7}"),
-        // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/162974): ~ is a literal until complement is restored; this is not
-        // a product with ~(X)
         INTERSECTION_WITH_COMPLEMENT("[ab]{50}&~((a|b)*b(a|b){8})"),
         MIXED("(ab|cd){2000}(ef)?[0-9]{50}");
 
@@ -88,7 +86,7 @@ public class CircuitBreakingRegExpBenchmark {
     @Param
     public RegexPattern regex;
 
-    private RegExp lucene;
+    private RegexpComplement.Parsed lucene;
     private CircuitBreakingRegExp charged;
     private long precomputedPeak;
     private long precomputedBuilt;
@@ -103,7 +101,7 @@ public class CircuitBreakingRegExpBenchmark {
 
     @Setup(Level.Trial)
     public void setupTrial() {
-        lucene = new RegExp(regex.pattern, FLAGS, 0);
+        lucene = RegexpComplement.parse(regex.pattern, FLAGS, 0);
         charged = new CircuitBreakingRegExp(regex.pattern, FLAGS, 0);
         PeakTrackingBreaker breaker = new PeakTrackingBreaker();
         precomputedBuilt = charged.toAutomaton(breaker, "benchmark").ramBytesUsed();

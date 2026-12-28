@@ -15,8 +15,10 @@ import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.lucene.RegexpComplement;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.lucene.util.automaton.CircuitBreakingRegExp.Cost;
@@ -33,8 +35,7 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class CircuitBreakingRegExpTests extends ESTestCase {
 
-    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/162974): was RegExp.ALL | RegExp.DEPRECATED_COMPLEMENT
-    private static final int FLAGS = RegExp.ALL;
+    private static final int FLAGS = RegexpComplement.ALL;
 
     /** One pattern per kind of parse-tree node, and the combinations whose sizes the costs model. */
     public void testSameLanguageAsLuceneForEveryKind() {
@@ -50,8 +51,6 @@ public class CircuitBreakingRegExpTests extends ESTestCase {
             "a{0,3}",
             "a{1,3}",
             "a{3}",
-            // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/162974): this was DEPRECATED_COMPLEMENT coverage, not a
-            // literal tilde
             "~(ab)",
             "[^a-c]",
             "x",
@@ -102,9 +101,9 @@ public class CircuitBreakingRegExpTests extends ESTestCase {
      * whose parsed kind is not the intended one is skipped rather than counted.
      */
     public void testSameLanguageAsLuceneOnComposedRegexps() {
-        // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/162974): restore DEPRECATED_COMPLEMENT / "~" + left
         for (RegExp.Kind kind : List.of(
             RegExp.Kind.REGEXP_INTERSECTION,
+            RegExp.Kind.REGEXP_AUTOMATON,
             RegExp.Kind.REGEXP_REPEAT_MINMAX,
             RegExp.Kind.REGEXP_REPEAT_MIN,
             RegExp.Kind.REGEXP_UNION,
@@ -126,6 +125,8 @@ public class CircuitBreakingRegExpTests extends ESTestCase {
         int min = between(0, 3);
         return switch (kind) {
             case REGEXP_INTERSECTION -> left + "&" + right;
+            // a ~X parses to a named automaton that stands for X
+            case REGEXP_AUTOMATON -> "~" + left;
             case REGEXP_REPEAT_MINMAX -> left + "{" + min + "," + (min + between(0, 3)) + "}";
             case REGEXP_REPEAT_MIN -> left + "{" + min + ",}";
             case REGEXP_UNION -> left + "|" + right;
@@ -141,13 +142,13 @@ public class CircuitBreakingRegExpTests extends ESTestCase {
      */
     private static boolean sameLanguageAsLuceneIfBuildable(String pattern, RegExp.Kind expectedKind) {
         int matchFlags = randomBoolean() ? 0 : RegExp.CASE_INSENSITIVE;
-        RegExp lucene;
+        RegexpComplement.Parsed lucene;
         try {
-            lucene = new RegExp(pattern, FLAGS, matchFlags);
+            lucene = RegexpComplement.parse(pattern, FLAGS, matchFlags);
         } catch (IllegalArgumentException e) {
             return false;
         }
-        if (expectedKind != null && lucene.kind != expectedKind) {
+        if (expectedKind != null && lucene.regExp().kind != expectedKind) {
             return false;
         }
         Automaton expected;
@@ -245,7 +246,6 @@ public class CircuitBreakingRegExpTests extends ESTestCase {
     }
 
     /** An intersection with a complement written inside one pattern is a product, charged as it grows. */
-    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/162974): unmute when ~(X) complement is restored.
     public void testIntersectionWithComplementIsCharged() {
         assertTripsSmallAndReleases("[ab]{200}&~((a|b)*b(a|b){10})", ByteSizeValue.ofMb(2));
     }
@@ -314,7 +314,6 @@ public class CircuitBreakingRegExpTests extends ESTestCase {
      * by the work left. The operand is parenthesised because {@code ~} binds tighter than a repeat: {@code ~x{2}} is
      * {@code (~x){2}}.
      */
-    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/162974): unmute when ~(X) complement is restored.
     public void testNestedComplementsAreBoundedByTheWorkLeft() {
         String operand = "((a{100}){100})";
         CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofGb(1));
@@ -429,9 +428,54 @@ public class CircuitBreakingRegExpTests extends ESTestCase {
         assertEquals("'foo' not found", e.getMessage());
     }
 
+    /**
+     * A name the user wrote is not found, even when a {@code ~X} in the same pattern would get that name, and the complement
+     * built before the failure is released.
+     */
+    public void testUserNamedAutomatonNextToComplementIsRejected() {
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> new CircuitBreakingRegExp("~a<complement0>", FLAGS, 0).toAutomaton(breaker, "test")
+        );
+        assertEquals("'complement0' not found", e.getMessage());
+        assertEquals("the complement built before the failure is released", 0L, breaker.getUsed());
+    }
+
+    /** Without the complement flag, {@code ~} is a plain character. */
+    public void testTildeIsLiteralWithoutTheComplementFlag() {
+        Automaton built = new CircuitBreakingRegExp("~(ab)", RegExp.ALL, 0).toAutomaton(newLimitedBreaker(ByteSizeValue.ofMb(1)), "test");
+        Automaton dfa = Operations.determinize(built, Operations.DEFAULT_DETERMINIZE_WORK_LIMIT);
+        assertTrue(Operations.run(dfa, "~ab"));
+        assertFalse(Operations.run(dfa, "b"));
+    }
+
+    /**
+     * A pattern refused for its work gets Lucene's exception, whose type name is what REST responses and other nodes see, and a
+     * pattern without {@code ~} is named in the message as written.
+     */
+    public void testTooComplexKeepsLuceneType() {
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofGb(1));
+        String plain = "(x?){100}&(x?){100}";
+        for (String pattern : List.of("~".repeat(20) + "((a{100}){100})", plain)) {
+            TooComplexToDeterminizeException e = expectThrows(
+                TooComplexToDeterminizeException.class,
+                () -> new CircuitBreakingRegExp(pattern, FLAGS, 0).toAutomaton(breaker, "test", 10_000_000)
+            );
+            assertEquals(10_000_000, e.getDeterminizeWorkLimit());
+            assertEquals("too_complex_to_determinize_exception", ElasticsearchException.getExceptionName(e));
+        }
+        TooComplexToDeterminizeException e = expectThrows(
+            TooComplexToDeterminizeException.class,
+            () -> new CircuitBreakingRegExp(plain, FLAGS, 0).toAutomaton(breaker, "test", 10_000_000)
+        );
+        assertEquals("Determinizing " + plain + " would require more than 10000000 effort.", e.getMessage());
+        assertEquals(0L, breaker.getUsed());
+    }
+
     private static void assertSameLanguageAsLucene(String pattern, int syntaxFlags, int matchFlags) {
         Automaton expected = Operations.determinize(
-            new RegExp(pattern, syntaxFlags, matchFlags).toAutomaton(),
+            RegexpComplement.toAutomaton(pattern, syntaxFlags, matchFlags),
             Operations.DEFAULT_DETERMINIZE_WORK_LIMIT
         );
         CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofGb(1));

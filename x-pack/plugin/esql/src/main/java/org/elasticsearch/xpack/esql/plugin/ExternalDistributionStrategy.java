@@ -8,12 +8,14 @@
 package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
+import org.elasticsearch.xpack.esql.plan.physical.IntoExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitByExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.TopNByExec;
@@ -33,7 +35,8 @@ public interface ExternalDistributionStrategy {
      * Whether the plan contains an operator that cannot simply be replicated across parallel scan drivers, because
      * each driver would run it over its own slice of the input and emit its own result: an aggregation would produce
      * one row per driver instead of one merged row, and a {@code TopN} / {@code TopNBy} / {@code LimitBy} its own
-     * slice per driver. Such a plan needs a gather boundary above the scan.
+     * slice per driver. So would an {@code INTO}, whose drivers each write their slice and report it in a row of statistics
+     * that one driver has to merge. Such a plan needs a gather boundary above the scan.
      *
      * <p>Looks at both physical nodes and the logical plan inside a {@link FragmentExec}: a UNION leaf still holds
      * a pushed-down aggregation as a logical {@link Aggregate} in the fragment, and collapsing that leaf's exchange
@@ -62,13 +65,21 @@ public interface ExternalDistributionStrategy {
      * <p>A plain {@code Limit} is absent on purpose: it does reduce rows, but a limit-only read is
      * cheapest where the limit is applied once, and the shared {@code Limiter} already makes a local
      * collapse correct.
+     *
+     * <p>An {@code INTO} counts here too, because it needs the gather. So a read that only a {@code LIMIT} bounds is planned as a
+     * reducing one when it is written with {@code INTO}: its listing is not paged, and every split is listed before the first one
+     * is read. Telling the two apart for {@code INTO} is left for when that cost matters.
      */
     static boolean hasReducingOperator(PhysicalPlan plan) {
         return needsGatherBoundary(plan);
     }
 
     private static boolean isPerDriverUnsafePhysical(PhysicalPlan node) {
-        return node instanceof AggregateExec || node instanceof TopNExec || node instanceof TopNByExec || node instanceof LimitByExec;
+        return node instanceof AggregateExec
+            || node instanceof TopNExec
+            || node instanceof TopNByExec
+            || node instanceof LimitByExec
+            || node instanceof IntoExec;
     }
 
     private static boolean fragmentHoldsPerDriverUnsafeLogical(FragmentExec fragment) {
@@ -76,6 +87,10 @@ public interface ExternalDistributionStrategy {
     }
 
     private static boolean isPerDriverUnsafeLogical(LogicalPlan node) {
-        return node instanceof Aggregate || node instanceof TopN || node instanceof TopNBy || node instanceof LimitBy;
+        return node instanceof Aggregate
+            || node instanceof TopN
+            || node instanceof TopNBy
+            || node instanceof LimitBy
+            || node instanceof Into;
     }
 }

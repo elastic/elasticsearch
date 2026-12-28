@@ -258,6 +258,8 @@ public final class QuerySnapshots {
             .keepAlive(keepAlive)
             .allowPartialSearchResults(allowPartialResults);
         request.indexFilter(filter);
+        // no limit: a query opens a reader on each of its shards anyway, and in batches a remote cluster costs a round trip for each
+        request.maxConcurrentShardRequests(Integer.MAX_VALUE);
         return request;
     }
 

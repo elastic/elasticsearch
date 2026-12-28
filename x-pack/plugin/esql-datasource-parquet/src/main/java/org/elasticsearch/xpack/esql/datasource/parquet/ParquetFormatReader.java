@@ -1567,6 +1567,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             footerBytes.put(cacheKey, availableTail);
         } else if (exactLen <= maxEntry) {
             footerBytes.put(cacheKey, Arrays.copyOfRange(availableTail, availableTail.length - exactLen, availableTail.length));
+        } else {
+            footerBytes.recordBytesFromSource(cacheKey, exactLen);
         }
     }
 

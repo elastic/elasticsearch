@@ -19,8 +19,10 @@ import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.Maps;
@@ -67,7 +69,9 @@ import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.transport.TransportActionProxy;
+import org.elasticsearch.transport.TransportException;
 import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
@@ -91,6 +95,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
@@ -233,13 +238,46 @@ public final class FetchService {
                 request,
                 parentTask,
                 TransportRequestOptions.EMPTY,
-                new ActionListenerResponseHandler<>(
+                new FetchResponseHandler(
                     l,
                     in -> readResponse(in, queryBlockFactory, transportService.getThreadPool().getThreadContext()),
                     transportService.getThreadPool().executor(ThreadPool.Names.SEARCH)
                 )
             );
         });
+    }
+
+    /**
+     * Fails with the {@link CircuitBreakingException} itself when this node runs out of memory for the response. The transport wraps it
+     * in a {@link RemoteTransportException}, like a failure that the other node sent. But this one is no reason to skip the cluster of
+     * that node, see {@link FetchFailures}.
+     */
+    private static final class FetchResponseHandler extends ActionListenerResponseHandler<FetchResponse> {
+        // the transport reads the response and reports the failure on the same thread
+        private CircuitBreakingException trippedOnThisNode;
+
+        FetchResponseHandler(ActionListener<FetchResponse> listener, Writeable.Reader<FetchResponse> reader, Executor executor) {
+            super(listener, reader, executor);
+        }
+
+        @Override
+        public FetchResponse read(StreamInput in) throws IOException {
+            try {
+                return super.read(in);
+            } catch (CircuitBreakingException e) {
+                trippedOnThisNode = e;
+                throw e;
+            }
+        }
+
+        @Override
+        public void handleException(TransportException e) {
+            if (trippedOnThisNode != null) {
+                listener.onFailure(trippedOnThisNode);
+            } else {
+                super.handleException(e);
+            }
+        }
     }
 
     private static FetchResponse readResponse(StreamInput in, BlockFactory blockFactory, ThreadContext threadContext) throws IOException {

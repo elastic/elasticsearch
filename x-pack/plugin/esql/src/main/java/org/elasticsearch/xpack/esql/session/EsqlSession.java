@@ -157,6 +157,7 @@ import org.elasticsearch.xpack.esql.optimizer.LogicalPostOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPreOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalPlanOptimizer;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch.PlanFetch;
 import org.elasticsearch.xpack.esql.parser.EsqlParser;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
@@ -1162,7 +1163,7 @@ public class EsqlSession {
             return;
         }
         // without the names, a user whose privileges come through an alias is denied
-        assert askedForGrantedNames : "no command is marked with MayNeedSnapshot in [" + request.query() + "]";
+        assert askedForGrantedNames : "the resolution of the indices didn't ask for the granted names of [" + request.query() + "]";
         OpenPointInTimeRequest openRequest = QuerySnapshots.openRequest(
             plan,
             flags,
@@ -1871,7 +1872,9 @@ public class EsqlSession {
         LogicalPlan plan = next != null ? next.plan() : subPlans.mainPlan();
         if (ApproximationPlan.is(plan)) {
             if (approximation.get() == null) {
-                approximation.set(ApproximationDriver.create(plan, QuerySettings.APPROXIMATION.get(configuration.resolvedSettings())));
+                approximation.set(
+                    ApproximationDriver.create(subPlans.query(), QuerySettings.APPROXIMATION.get(configuration.resolvedSettings()))
+                );
             }
             LogicalPlan subPlan = approximation.get().firstSubPlan();
             if (subPlan != null) {
@@ -2477,11 +2480,7 @@ public class EsqlSession {
         LogicalPlan parsed = scopeEqlIndexPatterns(rewritten, requestFilter, queryTimeFilters.keySet());
         TimeSpanMarker preAnalysisProfile = executionInfo.queryProfile().preAnalysis();
         preAnalysisProfile.start();
-        PreAnalyzer.PreAnalysis parsedPreAnalysis = preAnalyzer.preAnalyze(parsed);
-        // column_metadata reports the field semantics of every column.
-        PreAnalyzer.PreAnalysis preAnalysis = QuerySettings.COLUMN_METADATA.get(configuration.resolvedSettings())
-            ? parsedPreAnalysis.withFieldSemantics()
-            : parsedPreAnalysis;
+        PreAnalyzer.PreAnalysis preAnalysis = preAnalyze(parsed, configuration);
         askedForGrantedNames = preAnalysis.needsGrantedNames();
         preAnalysisProfile.stop();
         // Initialize the PreAnalysisResult with the local cluster's minimum transport version, so our planning will be correct also
@@ -3014,6 +3013,9 @@ public class EsqlSession {
         // resolver to selective eager stats: only the listed specs read every file's footer at
         // planning time; the rest defer (see ExternalStatsRequirementExtractor).
         Set<ExternalSourceSpec> specsRequiringStats = ExternalStatsRequirementExtractor.specsRequiringEagerStats(plan);
+        // Preserve unbounded listing warming and cache reuse for ungrouped aggregates whose eager footer stats are
+        // deferred (such as SUM and AVG).
+        Set<ExternalSourceSpec> specsRequiringUnboundedListing = ExternalStatsRequirementExtractor.specsRequiringUnboundedListing(plan);
 
         // Always non-null (empty when every relation is read for its rows). A spec in this set is one whose rows
         // the query all discards, so its resolution owes a schema and nothing else and may stop listing as soon
@@ -3026,6 +3028,7 @@ public class EsqlSession {
             filterHints.isEmpty() ? null : filterHints,
             declaredMappings.isEmpty() ? null : declaredMappings,
             specsRequiringStats,
+            specsRequiringUnboundedListing,
             specsReadingNoRows,
             folderRanges.isEmpty() ? null : folderRanges,
             configuration.pragmas().externalPagedReducers(),
@@ -4055,6 +4058,23 @@ public class EsqlSession {
         // physical plan we built.
         planSnapshot = planSnapshot.withPhysical(physicalPlan);
         return physicalPlan;
+    }
+
+    /**
+     * What {@code parsed} needs from the resolution of its indices, with what the settings and pragmas of the query add.
+     */
+    private PreAnalyzer.PreAnalysis preAnalyze(LogicalPlan parsed, Configuration configuration) {
+        PreAnalyzer.PreAnalysis preAnalysis = preAnalyzer.preAnalyze(parsed);
+        if (QuerySettings.COLUMN_METADATA.get(configuration.resolvedSettings())) {
+            // column_metadata reports the field semantics of every column.
+            preAnalysis = preAnalysis.withFieldSemantics();
+        }
+        // Across projects field caps reports the names for every query, see IndexResolver#resolveFlatIndicesVersioned.
+        if (crossProjectModeDecider.crossProjectEnabled()
+            || PlanFetch.mayFetchFromARemoteCluster(parsed, flags.fetchPhaseMode(), configuration.pragmas().fetchPhase())) {
+            preAnalysis = preAnalysis.withGrantedNames();
+        }
+        return preAnalysis;
     }
 
     /**

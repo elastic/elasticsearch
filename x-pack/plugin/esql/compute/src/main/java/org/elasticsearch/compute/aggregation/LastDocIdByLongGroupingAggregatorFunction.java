@@ -146,8 +146,8 @@ public final class LastDocIdByLongGroupingAggregatorFunction implements Grouping
 
     private void collect(int group, int position, DocVector docs, LongBlock sort) {
         boolean sortPresent = sort.isNull(position) == false;
-        long sortValue = sortPresent ? sortValue(position, sort) : 0L;
-        if (wins(group, sortPresent, sortValue) == false) {
+        long sortValue = sortPresent ? AbstractAllByLongGroupingState.dominantLastKey(position, sort) : 0L;
+        if (state.lastReplacesGroup(group, sortPresent, sortValue) == false) {
             return;
         }
         int shard = docs.shards().getInt(position);
@@ -157,26 +157,6 @@ public final class LastDocIdByLongGroupingAggregatorFunction implements Grouping
             refCounted.mustIncRef();
             contextRefs.put(shard, refCounted);
         }
-    }
-
-    /**
-     * Whether a row replaces the document kept for {@code group}, as {@code AllLastBytesRefByLongAggregator.GroupingState}
-     * decides it: a group not collected yet, a non-null sort value against a null one, or a greater sort value. Ties keep
-     * the row seen first.
-     */
-    private boolean wins(int group, boolean sortPresent, long sortValue) {
-        return state.collected(group) == false || (sortPresent && state.nullKey(group)) || (sortPresent && sortValue > state.key(group));
-    }
-
-    /** The sort value of a row: {@code LAST} sorts a multi-valued sort by its greatest value. */
-    private static long sortValue(int position, LongBlock sort) {
-        int first = sort.getFirstValueIndex(position);
-        int end = first + sort.getValueCount(position);
-        long max = sort.getLong(first);
-        for (int i = first + 1; i < end; i++) {
-            max = Math.max(max, sort.getLong(i));
-        }
-        return max;
     }
 
     @Override
@@ -291,7 +271,6 @@ public final class LastDocIdByLongGroupingAggregatorFunction implements Grouping
      */
     private static final class DocState extends AbstractAllByLongGroupingState {
         private IntArray docs;
-        private int maxGroupId = -1;
 
         DocState(BigArrays bigArrays) {
             super(bigArrays);
@@ -307,10 +286,7 @@ public final class LastDocIdByLongGroupingAggregatorFunction implements Grouping
         }
 
         void collect(int group, boolean sortPresent, long sortValue, int shard, int segment, int doc) {
-            if (group > maxGroupId) {
-                grow(group);
-                maxGroupId = group;
-            }
+            ensureGroupCapacity(group);
             if (sortPresent) {
                 clearNullKey(group);
             } else {
@@ -321,10 +297,6 @@ public final class LastDocIdByLongGroupingAggregatorFunction implements Grouping
             docs.set(3L * group + 1, segment);
             docs.set(3L * group + 2, doc);
             trackGroupId(group);
-        }
-
-        boolean collected(int group) {
-            return group <= maxGroupId && hasValue(group);
         }
 
         int shard(int group) {

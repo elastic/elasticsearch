@@ -17,6 +17,7 @@ import org.elasticsearch.action.admin.cluster.node.tasks.list.ListTasksResponse;
 import org.elasticsearch.action.admin.indices.alias.IndicesAliasesRequest;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.index.IndexRequestBuilder;
+import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchTransportService;
 import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
 import org.elasticsearch.action.support.WriteRequest;
@@ -272,6 +273,44 @@ public class QuerySnapshotExecutionsIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
+     * The snapshot asks a node for all its readers at once. In batches, a query on a remote cluster would wait a round trip for
+     * each.
+     */
+    public void testOpensTheReadersOfANodeAtOnce() throws Exception {
+        int shards = SearchRequest.DEFAULT_MAX_CONCURRENT_SHARD_REQUESTS + between(1, 5);
+        String node = internalCluster().startDataOnlyNode();
+        assertAcked(
+            prepareCreate("one-node").setSettings(indexSettings(shards, 0).put("index.routing.allocation.require._name", node))
+                .setMapping("v", "type=long")
+        );
+        // every shard holds a document, so none is left out of the snapshot
+        List<IndexRequestBuilder> docs = new ArrayList<>();
+        for (int shard = 0; shard < shards; shard++) {
+            docs.add(prepareIndex("one-node").setRouting(routingKeyForShard("one-node", shard)).setSource("v", shard));
+        }
+        indexRandom(true, false, docs);
+        ensureGreen("one-node");
+        HeldRequests opens = holdRequests(TransportOpenPointInTimeAction.OPEN_SHARD_READER_CONTEXT_NAME);
+        try {
+            ActionFuture<EsqlQueryResponse> query = client().execute(
+                EsqlQueryAction.INSTANCE,
+                syncEsqlQueryRequest("FROM one-node | INLINE STATS c = COUNT(*) | STATS rows = COUNT(*), c = MAX(c)")
+            );
+            try {
+                assertBusy(() -> assertThat("readers that open at once", opens.count(), equalTo(shards)));
+            } finally {
+                opens.release();
+            }
+            try (var response = query.actionGet(30, TimeUnit.SECONDS)) {
+                assertThat(EsqlTestUtils.getValuesList(response), equalTo(List.of(List.of((long) shards, (long) shards))));
+            }
+        } finally {
+            clearRules();
+        }
+        assertNoSnapshotLeft();
+    }
+
+    /**
      * A query that fails in a later execution still frees its snapshot.
      */
     public void testFailedQueryFreesItsSnapshot() {
@@ -313,7 +352,7 @@ public class QuerySnapshotExecutionsIT extends AbstractEsqlIntegTestCase {
                     handler.messageReceived(request, channel, task);
                 });
         }
-        HeldBans bans = holdBans();
+        HeldRequests bans = holdBans();
         List<ActionFuture<ListTasksResponse>> cancels = new ArrayList<>();
         try {
             // a reader that is gone fails the query rather than leaving its shard out
@@ -542,11 +581,21 @@ public class QuerySnapshotExecutionsIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * A {@code FORK} that fetches runs each branch as an execution of its own, and loads the columns of its rows after the
-     * merge. The branches and the fetch read one version, also when a write that updates, deletes and adds rows becomes
-     * visible between two branches.
+     * A {@code FORK} runs each branch as an execution of its own. The branches read one version, also when a write that updates,
+     * deletes and adds rows becomes visible between two of them.
+     */
+    public void testForkReadsOneVersion() {
+        assertForkReadsOneVersion(false);
+    }
+
+    /**
+     * A {@code FORK} that fetches loads the columns of its rows after the merge, from the version the branches read.
      */
     public void testForkThatFetchesReadsOneVersion() {
+        assertForkReadsOneVersion(true);
+    }
+
+    private void assertForkReadsOneVersion(boolean fetchPhase) {
         assumeTrue("the fetch_phase pragma needs a snapshot build", canUseQueryPragmas());
         createForkIndex();
         AtomicInteger executions = beforeSecondExecution(() -> {
@@ -556,7 +605,7 @@ public class QuerySnapshotExecutionsIT extends AbstractEsqlIntegTestCase {
             indicesAdmin().prepareRefresh(FORKED).get();
         });
         try {
-            assertThat(forkRows("FROM " + FORKED + FORK_BRANCHES, true, 1), equalTo(FORK_ROWS));
+            assertThat(forkRows("FROM " + FORKED + FORK_BRANCHES, fetchPhase, 1), equalTo(FORK_ROWS));
         } finally {
             clearRules();
         }
@@ -565,21 +614,20 @@ public class QuerySnapshotExecutionsIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * Only a {@code FORK} that fetches takes a snapshot. A {@code FORK} that loads every column eagerly, and the fetch after
-     * a plain {@code TopN}, take none.
+     * A {@code FORK} takes one snapshot, whether or not it fetches. The fetch after a plain {@code TopN} takes none.
      */
-    public void testOnlyAForkThatFetchesTakesASnapshot() {
+    public void testAForkTakesASnapshot() {
         assumeTrue("the fetch_phase pragma needs a snapshot build", canUseQueryPragmas());
         createForkIndex();
         AtomicInteger opens = countPointInTimeOpens();
         try {
-            assertThat(forkRows("FROM " + FORKED + FORK_BRANCHES, false, 2), equalTo(FORK_ROWS));
-            assertThat(opens.get(), equalTo(0));
             List<List<Object>> topN = forkRows("FROM " + FORKED + " | SORT v DESC | LIMIT 2 | KEEP v, p", true, 2);
             assertThat(topN, equalTo(List.of(List.of(19L, "p-19"), List.of(18L, "p-18"))));
             assertThat(opens.get(), equalTo(0));
-            assertThat(forkRows("FROM " + FORKED + FORK_BRANCHES, true, 2), equalTo(FORK_ROWS));
+            assertThat(forkRows("FROM " + FORKED + FORK_BRANCHES, false, 2), equalTo(FORK_ROWS));
             assertThat("a reader of the snapshot for the only shard", opens.get(), equalTo(1));
+            assertThat(forkRows("FROM " + FORKED + FORK_BRANCHES, true, 2), equalTo(FORK_ROWS));
+            assertThat("another one for the second query", opens.get(), equalTo(2));
         } finally {
             clearRules();
         }
@@ -619,7 +667,7 @@ public class QuerySnapshotExecutionsIT extends AbstractEsqlIntegTestCase {
         } finally {
             clearRules();
         }
-        assertThat("a reader of the snapshot for the shard of each index", opens.get(), equalTo(2));
+        assertThat("each query opens a reader of its snapshot for the shard of each index", opens.get(), equalTo(4));
         assertNoSnapshotLeft();
     }
 
@@ -834,46 +882,54 @@ public class QuerySnapshotExecutionsIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * Holds the bans of every cancel on every node, so the data nodes don't know about a cancel until {@link HeldBans#release}.
+     * Holds the bans of every cancel on every node, so the data nodes don't know about a cancel until {@link HeldRequests#release}.
      */
-    private HeldBans holdBans() {
-        HeldBans bans = new HeldBans();
+    private HeldRequests holdBans() {
+        return holdRequests(TaskCancellationService.BAN_PARENT_ACTION_NAME);
+    }
+
+    private HeldRequests holdRequests(String action) {
+        HeldRequests held = new HeldRequests();
         for (String node : internalCluster().getNodeNames()) {
             MockTransportService.getInstance(node)
                 .addRequestHandlingBehavior(
-                    TaskCancellationService.BAN_PARENT_ACTION_NAME,
-                    (handler, request, channel, task) -> bans.handle(() -> handler.messageReceived(request, channel, task))
+                    action,
+                    (handler, request, channel, task) -> held.handle(() -> handler.messageReceived(request, channel, task))
                 );
         }
-        return bans;
+        return held;
     }
 
     /**
-     * The bans held until released. Bans, and the unbans of the same action, pass once released.
+     * The requests of an action, held until released. Later ones pass once released.
      */
-    private static final class HeldBans {
+    private static final class HeldRequests {
         private final List<CheckedRunnable<Exception>> held = new ArrayList<>();
         private boolean released;
 
-        void handle(CheckedRunnable<Exception> ban) throws Exception {
+        void handle(CheckedRunnable<Exception> request) throws Exception {
             synchronized (this) {
                 if (released == false) {
-                    held.add(ban);
+                    held.add(request);
                     return;
                 }
             }
-            ban.run();
+            request.run();
+        }
+
+        synchronized int count() {
+            return held.size();
         }
 
         void release() throws Exception {
-            List<CheckedRunnable<Exception>> bans;
+            List<CheckedRunnable<Exception>> requests;
             synchronized (this) {
                 released = true;
-                bans = new ArrayList<>(held);
+                requests = new ArrayList<>(held);
                 held.clear();
             }
-            for (CheckedRunnable<Exception> ban : bans) {
-                ban.run();
+            for (CheckedRunnable<Exception> request : requests) {
+                request.run();
             }
         }
     }

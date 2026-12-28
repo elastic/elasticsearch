@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.wildcard.search;
 
 import org.apache.lucene.index.Term;
 import org.apache.lucene.util.automaton.ByteRunAutomaton;
+import org.apache.lucene.util.automaton.RegExp;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.lucene.search.AutomatonQueries;
@@ -104,7 +105,9 @@ public class WildcardAutomatonBreakerIT extends ESIntegTestCase {
             AutomatonQueries.toRegexpByteRunAutomaton(
                 "wildcard",
                 regexpPattern,
-                RegexpQueryBuilder.DEFAULT_FLAGS_VALUE,
+                // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/162974): use RegexpQueryBuilder.DEFAULT_FLAGS_VALUE once
+                // RegexpQueryBuilder keeps the complement bit; until then it masks the flags to RegExp.ALL before calling the field
+                RegExp.ALL,
                 0,
                 RegexpQueryBuilder.DEFAULT_MAX_DETERMINIZED_STATES,
                 NoopCircuitBreaker.INSTANCE

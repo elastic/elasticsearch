@@ -226,6 +226,26 @@ public class ExternalFailuresTests extends ESTestCase {
         assertThat(classified.getMessage(), not(containsString("s3://")));
     }
 
+    public void testIoWrappingCircuitBreakingPreserves429AndDetails() {
+        CircuitBreakingException breaking = new CircuitBreakingException(
+            "[request] Data too large, data for [<esql_block_factory>] would be [20/20b], limit [10/10b]; for more information, see "
+                + ReferenceDocs.CIRCUIT_BREAKER_ERRORS,
+            20,
+            10,
+            CircuitBreaker.Durability.TRANSIENT
+        );
+        IOException orcWrapper = new IOException("Problem opening stripe 0 in s3://bucket/orc/hits.orc", breaking);
+        RuntimeException classified = ExternalFailures.classify(orcWrapper);
+        assertThat(classified, instanceOf(CircuitBreakingException.class));
+        assertEquals(RestStatus.TOO_MANY_REQUESTS, ExceptionsHelper.status(classified));
+        CircuitBreakingException result = (CircuitBreakingException) classified;
+        assertEquals(20, result.getBytesWanted());
+        assertEquals(10, result.getByteLimit());
+        assertEquals(CircuitBreaker.Durability.TRANSIENT, result.getDurability());
+        assertEquals(breaking.getMessage(), result.getMessage());
+        assertNull(result.getCause());
+    }
+
     public void testIoWrappingRejectedExecutionSanitizesInnerUnsafeMessage() {
         EsRejectedExecutionException leaky = new EsRejectedExecutionException(
             "Rejected fetching https://bucket.s3.amazonaws.com/key?X-Amz-Signature=deadbeef",
@@ -260,6 +280,15 @@ public class ExternalFailuresTests extends ESTestCase {
         RuntimeException classifiedRejected = ExternalFailures.classify(new IOException("wrapper", barrierRejected));
         assertThat(classifiedRejected, instanceOf(ExternalClientException.class));
         assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(classifiedRejected));
+
+        ElasticsearchStatusException barrierBreaking = new ElasticsearchStatusException(
+            "bad request",
+            RestStatus.BAD_REQUEST,
+            new CircuitBreakingException("over", 10, 5, CircuitBreaker.Durability.TRANSIENT)
+        );
+        RuntimeException classifiedBreaking = ExternalFailures.classify(new IOException("wrapper", barrierBreaking));
+        assertThat(classifiedBreaking, instanceOf(ExternalClientException.class));
+        assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(classifiedBreaking));
     }
 
     public void testCauseUnwrapRespectsDepthLimitAndCycles() {

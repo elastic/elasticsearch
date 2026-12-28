@@ -64,13 +64,16 @@ import java.util.regex.Pattern;
  *     decoding exceptions in {@link #MALFORMED_DATA_EXCEPTIONS}, means we could not read or interpret
  *     the resource — a client-class {@link ExternalClientException} (400). Retryable transport failures
  *     never reach here as plain I/O errors: the storage layer raises them as {@link ExternalException}
- *     (503) first.</li>
+ *     (503) first. When the cause chain wraps an {@link ExternalException}, a
+ *     {@link CircuitBreakingException}, or an {@link EsRejectedExecutionException}, that cause is
+ *     unwrapped and keeps its own status (detached/sanitized); a wrapped {@link TimeoutException} is
+ *     unwrapped and mapped to {@link ExternalUnavailableException} (503). Any other
+ *     {@link ElasticsearchException} in the chain acts as a status barrier and stops unwrapping deeper
+ *     causes.</li>
  *     <li>Anything else ({@link IllegalStateException}, {@link NullPointerException}, an unrecognized
  *     {@link RuntimeException}, or a bare {@link TimeoutException} not wrapped in an I/O failure) indicates a
  *     broken invariant in our own code rather than bad input,
- *     so it surfaces as an {@link ExternalServerException} (500) to keep the bug visible. By contrast, a
- *     {@link TimeoutException} wrapped inside an {@link IOException}/{@link UncheckedIOException} is unwrapped
- *     and mapped to {@link ExternalUnavailableException} (503). It is not chained:
+ *     so it surfaces as an {@link ExternalServerException} (500) to keep the bug visible. It is not chained:
  *     unchecked storage-client failures (e.g. AWS {@code SdkClientException}) land here too.</li>
  * </ul>
  * A {@code TaskCancelledException} anywhere in the chain is returned as the cancellation, whatever wraps it: the
@@ -318,6 +321,11 @@ public final class ExternalFailures {
                 ExternalException detached = detach(ee, failureLevel);
                 assert noStoragePathLeaked(detached) : "storage path leaked in ExternalException: " + detached.getMessage();
                 return detached;
+            }
+            if (wrappedTyped instanceof CircuitBreakingException cbe) {
+                logger.debug("Circuit breaking failure unwrapped from I/O wrapper (cause logged, not forwarded)", t);
+                // Breaker messages legitimately carry the reference-docs URL; see the direct ElasticsearchException branch above.
+                return detach(cbe, failureLevel);
             }
             if (wrappedTyped instanceof EsRejectedExecutionException rejected) {
                 logger.debug("Rejected execution unwrapped from I/O wrapper (cause logged, not forwarded)", t);
@@ -602,6 +610,7 @@ public final class ExternalFailures {
         Throwable current = t.getCause();
         for (int depth = 0; current != null && depth < MAX_CAUSE_DEPTH; depth++) {
             if (current instanceof ExternalException
+                || current instanceof CircuitBreakingException
                 || current instanceof EsRejectedExecutionException
                 || current instanceof TimeoutException) {
                 return current;

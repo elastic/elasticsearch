@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.esql;
 
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils.PathAndName;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 
 import java.io.IOException;
 import java.net.URL;
@@ -264,7 +263,6 @@ public class EsqlTestUtilsTests extends ESTestCase {
     }
 
     public void testEqlQueryWithPipes() {
-        assumeTrue("EQL command is snapshot-only", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         assertThat(
             EsqlTestUtils.addRemoteIndices("EQL eql_test \"process where true | head 6\" WITH {\"size\": 10} | KEEP name", Set.of(), false),
             equalTo("EQL *:eql_test,eql_test \"process where true | head 6\" WITH {\"size\": 10} | KEEP name")
@@ -272,7 +270,6 @@ public class EsqlTestUtilsTests extends ESTestCase {
     }
 
     public void testEqlSeveralIndices() {
-        assumeTrue("EQL command is snapshot-only", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         assertThat(
             EsqlTestUtils.addRemoteIndices("eql sample1, \"sample2\",sample3 \"any where true\"", Set.of(), true),
             equalTo("eql *:sample1, \"*:sample2\",*:sample3 \"any where true\"")
@@ -280,7 +277,6 @@ public class EsqlTestUtilsTests extends ESTestCase {
     }
 
     public void testEqlWithSet() {
-        assumeTrue("EQL command is snapshot-only", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         assertThat(EsqlTestUtils.addRemoteIndices("""
             SET unmapped_fields="nullify";
             EQL eql_test "any where true"
@@ -291,7 +287,6 @@ public class EsqlTestUtilsTests extends ESTestCase {
     }
 
     public void testEqlAlreadyConverted() {
-        assumeTrue("EQL command is snapshot-only", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         assertThat(
             EsqlTestUtils.addRemoteIndices("EQL *:eql_test,eql_test \"any where true\"", Set.of(), false),
             equalTo("EQL *:eql_test,eql_test \"any where true\"")
@@ -299,7 +294,6 @@ public class EsqlTestUtilsTests extends ESTestCase {
     }
 
     public void testEqlOnAnIndexInBothClustersUsesOnlyRemotes() {
-        assumeTrue("EQL command is snapshot-only", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         assertThat(
             EsqlTestUtils.addRemoteIndices("EQL languages_lookup \"any where true\"", Set.of("languages_lookup"), false),
             equalTo("EQL *:languages_lookup \"any where true\"")

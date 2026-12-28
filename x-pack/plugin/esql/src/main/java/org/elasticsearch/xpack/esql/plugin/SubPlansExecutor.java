@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.action.ActionListener;
-import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.RunOnce;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.EmptyIndexedByShardId;
@@ -24,6 +23,7 @@ import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.QueryCpuCap;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.fetch.FetchFailures;
 import org.elasticsearch.xpack.esql.fetch.QueryFetchContexts;
 import org.elasticsearch.xpack.esql.fetch.QueryFetchScope;
 import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
@@ -36,6 +36,7 @@ import org.elasticsearch.xpack.esql.planner.SubPlan;
 import org.elasticsearch.xpack.esql.plugin.ComputeContext.CpuCap;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.Result;
+import org.elasticsearch.xpack.esql.session.SubPlanResultLimit;
 import org.elasticsearch.xpack.esql.streaming.PageStreamPublisher;
 
 import java.util.ArrayList;
@@ -102,6 +103,7 @@ final class SubPlansExecutor {
     private final Configuration configuration;
     private final FoldContext foldContext;
     private final EsqlExecutionInfo execInfo;
+    private final FetchFailures fetchFailures;
     private final Map<String, EsqlExecutionInfo.Cluster.Status> initialClusterStatuses;
     private final Runnable warnIndexCoordinatorOnce;
     private final QueryPragmas queryPragmas;
@@ -121,8 +123,8 @@ final class SubPlansExecutor {
     private final ExecutionMerge rootExecution;
 
     /**
-     * @param maxResultSize limit on the root's collected result pages, or {@code null} for no limit, see
-     *                      {@link BoundedPageCollector}
+     * @param resultLimit limit on the root's collected result pages, or {@code null} for no limit, see
+     *                    {@link BoundedPageCollector}
      */
     SubPlansExecutor(
         ComputeService computeService,
@@ -137,7 +139,7 @@ final class SubPlansExecutor {
         Runnable warnIndexCoordinatorOnce,
         PlanTimeProfile planTimeProfile,
         SubPlan.Merge rootPlan,
-        @Nullable ByteSizeValue maxResultSize,
+        @Nullable SubPlanResultLimit resultLimit,
         ActionListener<Result> listener
     ) {
         this.computeService = computeService;
@@ -147,18 +149,20 @@ final class SubPlansExecutor {
         this.configuration = configuration;
         this.foldContext = foldContext;
         this.execInfo = execInfo;
+        this.fetchFailures = FetchFailures.of(execInfo);
         this.initialClusterStatuses = initialClusterStatuses;
         this.warnIndexCoordinatorOnce = warnIndexCoordinatorOnce;
         this.queryPragmas = configuration.pragmas();
         this.executionPermits = new AtomicInteger(queryPragmas.branchParallelDegree());
         this.cancelOnFailure = new RunOnce(computeService.cancelQueryOnFailure(rootTask));
         this.rootPlanTimeProfile = planTimeProfile;
-        final BoundedPageCollector pageCollector = new BoundedPageCollector(maxResultSize);
+        final BoundedPageCollector pageCollector = new BoundedPageCollector(resultLimit);
         final List<Page> collectedPages = pageCollector.pages();
         final PageStreamPublisher streamPublisher = rootPlan.plan() instanceof StreamingOutputExec streaming
             ? streaming.pageStream()
             : null;
         final ActionListener<DriverCompletionInfo> outerListener = ActionListener.wrap(info -> {
+            fetchFailures.applyTo(execInfo);
             // For a plan with merge branches this must run only after the root merge has combined every branch's shard accounting, not at
             // the end of each branch (executePlan), which shares the same EsqlExecutionInfo, and would otherwise treat the first all-failed
             // leaf as "all query targets failed". Streaming roots never fill collectedPages; skip the check if rows already went out.
@@ -370,7 +374,8 @@ final class SubPlansExecutor {
                             childSessionId,
                             configuration,
                             computeListener::acquireCompute,
-                            QueryFetchContexts.QUERY_SNAPSHOT
+                            QueryFetchContexts.QUERY_SNAPSHOT,
+                            fetchFailures
                         )
                     );
                 } else {

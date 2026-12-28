@@ -35,7 +35,6 @@ import org.elasticsearch.xpack.esql.plan.SettingsValidationContext;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlQueryStatus;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
-import org.elasticsearch.xpack.esql.telemetry.DirectClient;
 import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 
 import java.io.IOException;
@@ -54,7 +53,6 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
     public static TimeValue DEFAULT_WAIT_FOR_COMPLETION = TimeValue.timeValueSeconds(1);
 
     private boolean async;
-    private DirectClient directClient = DirectClient.NONE;
 
     private String query;
     private boolean columnar;
@@ -123,7 +121,6 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
      */
     EsqlQueryRequest(EsqlQueryRequest source) {
         this.async = source.async;
-        this.directClient = source.directClient;
         this.query = source.query;
         this.columnar = source.columnar;
         this.profile = source.profile;
@@ -231,22 +228,6 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
 
     public boolean async() {
         return async;
-    }
-
-    /**
-     * The client that sent this query, for usage telemetry. It is not serialized.
-     */
-    public DirectClient directClient() {
-        return directClient;
-    }
-
-    /**
-     * Sets the client that sent this query. It is not serialized, so only the REST handlers set it; any other request keeps
-     * {@link DirectClient#NONE}.
-     */
-    public EsqlQueryRequest setDirectClient(DirectClient directClient) {
-        this.directClient = Objects.requireNonNull(directClient);
-        return this;
     }
 
     /**

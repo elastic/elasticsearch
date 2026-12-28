@@ -31,6 +31,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.EscfBatchBuilder;
 import org.elasticsearch.escf.EscfRowBuffer;
 import org.elasticsearch.index.engine.DocumentMissingException;
+import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -86,8 +87,13 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
  */
 public class SystemIndexStreamWriter {
 
-    // align the number of retries async does in updateExpirationTime
-    static final int FINAL_STATUS_RETRIES_ON_CONFLICT = 5;
+    /**
+     * Retries of the final status update after a conflict. A read with {@code keep_alive} updates the same document, and a stream whose
+     * final status is not stored stays {@code RUNNING}, so this is twice the 5 retries async has in {@code updateExpirationTime}.
+     * A retry is a read and a write on the primary, and each conflict needs another update to land between the two. A final status
+     * that runs out of retries is reported to {@code onFailure}, which logs it.
+     */
+    static final int FINAL_STATUS_RETRIES_ON_CONFLICT = 10;
 
     private final Client client;
 
@@ -308,6 +314,45 @@ public class SystemIndexStreamWriter {
                     .detectNoop(false)
                     .doc(StreamMetadataDocument.finalStatusUpdate(finalMetadata))
                     .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE),
+                l.map(response -> response)
+            )
+        );
+    }
+
+    /**
+     * Changes when a stored stream expires, and nothing else of its metadata, for a read with a {@code keep_alive}. The update has no
+     * upsert and is conditional on the version the caller read, so it neither creates the metadata of a deleted stream nor replaces
+     * an expiration time that another write stored since that read, such as the tombstone of a delete. It does not look at the clock:
+     * a stream whose expiration time passed since that read without a write is kept.
+     *
+     * @param client   scoped to the project that owns the stream and the ESQL origin
+     * @param listener gets {@code true} once the expiration time is stored and {@code false} if the stream has no metadata. It fails
+     *                 with a {@link VersionConflictEngineException} if the metadata changed since it was read
+     */
+    public static void updateExpiration(
+        Client client,
+        String streamId,
+        Instant expiration,
+        long ifSeqNo,
+        long ifPrimaryTerm,
+        ActionListener<Boolean> listener
+    ) {
+        ActionListener<DocWriteResponse> afterUpdate = ActionListener.wrap(response -> listener.onResponse(true), e -> {
+            if (ExceptionsHelper.unwrapCause(e) instanceof DocumentMissingException) {
+                listener.onResponse(false);
+            } else {
+                listener.onFailure(e);
+            }
+        });
+        ActionListener.run(
+            afterUpdate,
+            l -> client.update(
+                new UpdateRequest(INDEX, streamId).routing(streamId)
+                    .setIfSeqNo(ifSeqNo)
+                    .setIfPrimaryTerm(ifPrimaryTerm)
+                    // an update that is sent again must wait for the replica too, and a no-op does not
+                    .detectNoop(false)
+                    .doc(StreamMetadataDocument.expirationUpdate(expiration)),
                 l.map(response -> response)
             )
         );

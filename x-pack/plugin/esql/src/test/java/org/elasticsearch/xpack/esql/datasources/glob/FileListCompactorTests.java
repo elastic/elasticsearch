@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources.glob;
 
+import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.HivePartitionDetector;
@@ -21,6 +22,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.function.Consumer;
 
@@ -601,5 +603,195 @@ public class FileListCompactorTests extends ESTestCase {
         assertSame("a truncated listing must not be compacted", truncated, FileListCompactor.compact("s3://b/", truncated));
         assertTrue(FileListCompactor.compact("s3://b/", truncated).isTruncated());
         assertFalse("the same listing untruncated is the control", FileListCompactor.compact("s3://b/", complete).isTruncated());
+    }
+
+    // ------------------------------------------------------------------
+    // Compact binary MD5 versions (ListingVersions)
+    // ------------------------------------------------------------------
+
+    private static List<String> allVersionEdgeCases() {
+        return List.of(
+            "0123456789abcdef0123456789abcdef", // lowercase unquoted
+            "\"0123456789abcdef0123456789abcdef\"", // lowercase quoted
+            "0123456789ABCDEF0123456789ABCDEF", // uppercase unquoted
+            "\"0123456789ABCDEF0123456789ABCDEF\"", // uppercase quoted
+            "AbCdEf0123456789aBcDeF0123456789", // mixed-case unquoted (bit 0 upper)
+            "\"aBcDeF01234567890123456789abcdeF\"", // mixed-case quoted (bit 31 upper)
+            "00000000000000000000000000000000", // all-zero unquoted
+            "\"12345678901234567890123456789012\"", // digits-only quoted
+            "", // empty string
+            "0123456789abcdef0123456789abcdef-5", // S3 multipart unquoted
+            "\"0123456789abcdef0123456789abcdef-5\"", // S3 multipart quoted
+            "W/\"0123456789abcdef0123456789abcdef\"", // weak ETag
+            "1B2M2Y8AsgTpgAmY7PhCfg==", // base64 ETag
+            "1700000000000123", // GCS decimal generation
+            "\"0x8DC123456789ABC\"", // Azure quoted hex ETag
+            "\"0123456789abcdef0123456789abcdef", // mismatched leading quote
+            "0123456789abcdef0123456789abcdef\"", // mismatched trailing quote
+            "0123456789abcdef0123456789abcde\uFF41", // fullwidth 'ａ' lookalike
+            "0123456789abcdef0123456789abcde\uFF10", // fullwidth '０' lookalike
+            "0123456789abcdef0123456789abcde\uFF21", // fullwidth 'Ａ' lookalike
+            "0123456789abcdef0123456789abcde\u0660" // Arabic-Indic '٠' lookalike
+        );
+    }
+
+    private static List<StorageEntry> entriesWithVersions(String base, boolean partitioned, List<String> versions) {
+        Instant mtime = Instant.ofEpochMilli(1_700_000_000_000L);
+        List<StorageEntry> entries = new ArrayList<>(versions.size());
+        for (int i = 0; i < versions.size(); i++) {
+            String path = partitioned
+                ? base + "year=2024/month=0" + (1 + (i % 2)) + "/part-" + i + ".parquet"
+                : base + "year=2024/month=" + (1 + (i / 1)) + "/day=" + (1 + (i % 28)) + "/data.parquet";
+            entries.add(new StorageEntry(StoragePath.of(path), 100L + i, mtime, versions.get(i)));
+        }
+        return entries;
+    }
+
+    public void testAllVersionSpellingsRoundTripInBothCompactEncodings() {
+        List<String> versions = new ArrayList<>();
+        versions.add(null);
+        versions.addAll(allVersionEdgeCases());
+        // Pad with dense lowercase MD5 entries so the packed layout wins over raw String[].
+        for (int i = 0; i < 64; i++) {
+            versions.add(String.format(Locale.ROOT, "%032x", i + 1));
+        }
+
+        String base = "s3://b/data/";
+        // 1. Directory-grouped encoding
+        List<StorageEntry> groupedEntries = entriesWithVersions(base, true, versions);
+        PartitionMetadata groupedPm = HivePartitionDetector.INSTANCE.detect(groupedEntries, WarningSinks.FAILING);
+        GenericFileList groupedRaw = new GenericFileList(groupedEntries, base + "**/*.parquet", groupedPm);
+        FileList grouped = assertRoundTrip(base, groupedRaw);
+        assertThat(grouped, Matchers.instanceOf(DirectoryGroupedFileList.class));
+        assertEquals(groupedRaw.fileSetFingerprint(), grouped.fileSetFingerprint());
+
+        // 2. Dictionary encoding (one file per unique directory)
+        List<StorageEntry> dictEntries = entriesWithVersions(base, false, versions);
+        PartitionMetadata dictPm = HivePartitionDetector.INSTANCE.detect(dictEntries, WarningSinks.FAILING);
+        GenericFileList dictRaw = new GenericFileList(dictEntries, base + "**/*.parquet", dictPm);
+        FileList dict = assertRoundTrip(base, dictRaw);
+        assertThat(dict, Matchers.instanceOf(DictionaryFileList.class));
+        assertEquals(dictRaw.fileSetFingerprint(), dict.fileSetFingerprint());
+
+        // Packed layout should activate for both and allocate fresh strings (never memoized/interned).
+        ListingVersions lv = ListingVersions.from(groupedEntries);
+        assertNotNull(lv);
+        assertTrue(lv.isPacked());
+        assertTrue(lv.hasOpaqueExceptions());
+        assertTrue(lv.hasMixedCaseExceptions());
+        assertTrue(lv.matches(groupedEntries));
+        assertNotSame(lv.version(1), lv.version(1));
+        assertEquals(versions.get(1), lv.version(1));
+        // Null stays null.
+        assertNull(lv.version(0));
+        // Verify exact packed weight including sparse opaque and mixed-case arrays.
+        long expectedOpaqueStrBytes = 0;
+        for (int i = 0; i < lv.opaqueCount(); i++) {
+            expectedOpaqueStrBytes += RamUsageEstimator.sizeOf(lv.opaqueValueAt(i));
+        }
+        int n = versions.size();
+        long expectedPacked = RamUsageEstimator.shallowSizeOfInstance(ListingVersions.class) + RamUsageEstimator.alignObjectSize(
+            RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) n
+        ) + RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) n * ListingVersions.MD5_BYTES)
+            + RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) lv.opaqueCount() * Integer.BYTES)
+            + RamUsageEstimator.alignObjectSize(
+                RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) lv.opaqueCount() * RamUsageEstimator.NUM_BYTES_OBJECT_REF
+            ) + expectedOpaqueStrBytes + RamUsageEstimator.alignObjectSize(
+                RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) lv.mixedCount() * Integer.BYTES
+            ) + RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) lv.mixedCount() * Integer.BYTES);
+        assertEquals(expectedPacked, lv.ramBytesUsed());
+    }
+
+    public void testDense100kMd5SizingAndPlanningBytes() {
+        int count = 100_000;
+        String base = "s3://b/data/";
+        Instant mtime = Instant.ofEpochMilli(1_700_000_000_000L);
+        List<StorageEntry> versionedEntries = new ArrayList<>(count);
+        List<StorageEntry> unversionedEntries = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            String path = base + "year=2024/month=0" + (1 + (i % 9)) + "/part-" + i + ".parquet";
+            String etag = String.format(Locale.ROOT, "%032x", i);
+            versionedEntries.add(new StorageEntry(StoragePath.of(path), 100L + i, mtime, etag));
+            unversionedEntries.add(new StorageEntry(StoragePath.of(path), 100L + i, mtime, null));
+        }
+
+        ListingVersions packed = ListingVersions.from(versionedEntries);
+        assertNotNull(packed);
+        assertTrue(packed.isPacked());
+        assertFalse(packed.hasOpaqueExceptions());
+        assertFalse(packed.hasMixedCaseExceptions());
+        long expectedArrays = RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) count) + RamUsageEstimator
+            .alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) count * ListingVersions.MD5_BYTES);
+        long expectedTotal = RamUsageEstimator.shallowSizeOfInstance(ListingVersions.class) + expectedArrays;
+        assertEquals(expectedTotal, packed.ramBytesUsed());
+        // Verify spot round-trip including non-interned reconstruction.
+        for (int idx : new int[] { 0, 1, 42, 50_000, count - 1 }) {
+            String expected = versionedEntries.get(idx).version();
+            String first = packed.version(idx);
+            String second = packed.version(idx);
+            assertEquals(expected, first);
+            assertEquals(expected, second);
+            assertNotSame(first, second);
+        }
+
+        // All-null versions produce null helper and zero version weight.
+        assertNull(ListingVersions.from(unversionedEntries));
+
+        PartitionMetadata pm = HivePartitionDetector.INSTANCE.detect(versionedEntries, WarningSinks.FAILING);
+        GenericFileList rawVersioned = new GenericFileList(versionedEntries, base + "**/*.parquet", pm);
+        GenericFileList rawUnversioned = new GenericFileList(unversionedEntries, base + "**/*.parquet", pm);
+        FileList compactVersioned = FileListCompactor.compact(base, rawVersioned);
+        FileList compactUnversioned = FileListCompactor.compact(base, rawUnversioned);
+        assertThat(compactVersioned, Matchers.instanceOf(DirectoryGroupedFileList.class));
+        assertThat(compactUnversioned, Matchers.instanceOf(DirectoryGroupedFileList.class));
+        assertEquals(compactUnversioned.fileSetFingerprint(), compactVersioned.fileSetFingerprint());
+        assertEquals(packed.ramBytesUsed(), compactVersioned.estimatedBytes() - compactUnversioned.estimatedBytes());
+        assertEquals(
+            compactVersioned.partitionMetadata().planningBytes(),
+            compactVersioned.planningBytes() - compactVersioned.estimatedBytes()
+        );
+        // Resolver planning floor charge matches raw listing per-entry floor and dominates compact planningBytes.
+        long floorCharge = count * FileList.LISTING_BYTES_PER_ENTRY;
+        assertEquals(floorCharge, Math.max(floorCharge, compactVersioned.planningBytes()));
+        assertEquals(rawVersioned.estimatedBytes(), floorCharge + 64L);
+    }
+
+    public void testOpaqueDominatedAndAllOpaqueFallBackToRaw() {
+        String base = "s3://b/data/";
+        List<String> allOpaque = new ArrayList<>();
+        for (int i = 0; i < 64; i++) {
+            allOpaque.add("1700000000000" + i);
+        }
+        List<StorageEntry> allOpaqueEntries = entriesWithVersions(base, true, allOpaque);
+        ListingVersions rawAllOpaque = ListingVersions.from(allOpaqueEntries);
+        assertNotNull(rawAllOpaque);
+        assertFalse("all-opaque must fall back to raw String[]", rawAllOpaque.isPacked());
+        assertTrue(rawAllOpaque.matches(allOpaqueEntries));
+        long expectedRawAllOpaque = RamUsageEstimator.shallowSizeOfInstance(ListingVersions.class) + RamUsageEstimator.alignObjectSize(
+            RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) allOpaque.size() * RamUsageEstimator.NUM_BYTES_OBJECT_REF
+        );
+        for (String s : allOpaque) {
+            expectedRawAllOpaque += RamUsageEstimator.sizeOf(s);
+        }
+        assertEquals(expectedRawAllOpaque, rawAllOpaque.ramBytesUsed());
+        for (int i = 0; i < allOpaque.size(); i++) {
+            assertEquals(allOpaque.get(i), rawAllOpaque.version(i));
+        }
+
+        // Opaque-dominated mix (90% multipart opaque, 10% MD5) must also fall back to raw String[].
+        List<String> mostlyOpaque = new ArrayList<>();
+        for (int i = 0; i < 90; i++) {
+            mostlyOpaque.add(String.format(Locale.ROOT, "%032x-%d", i, i));
+        }
+        for (int i = 0; i < 10; i++) {
+            mostlyOpaque.add(String.format(Locale.ROOT, "%032x", i));
+        }
+        List<StorageEntry> mostlyOpaqueEntries = entriesWithVersions(base, true, mostlyOpaque);
+        ListingVersions rawMostlyOpaque = ListingVersions.from(mostlyOpaqueEntries);
+        assertNotNull(rawMostlyOpaque);
+        assertFalse("opaque-dominated mix must fall back to raw String[]", rawMostlyOpaque.isPacked());
+        for (int i = 0; i < mostlyOpaque.size(); i++) {
+            assertEquals(mostlyOpaque.get(i), rawMostlyOpaque.version(i));
+        }
     }
 }

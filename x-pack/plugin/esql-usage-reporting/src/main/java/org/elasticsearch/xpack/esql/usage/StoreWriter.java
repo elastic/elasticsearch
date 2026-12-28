@@ -14,15 +14,14 @@ import java.util.List;
 
 /**
  * The seam between {@link StoreUsagePublisher} and the on-prem usage store of Core/Infra. The store contract is a local-only transport
- * action in x-pack-core; the publisher is written and tested against this interface so that it does not depend on the action.
+ * action of the x-pack-metering-usage-store plugin; the publisher is written and tested against this interface so that it does not
+ * depend on the action ({@link ActionStoreWriter} is the implementation that calls it).
  * An implementation that calls the action must set the metering origin, or the call is denied for a scheduler thread.
  */
 interface StoreWriter {
 
-    /**
-     * A record in the shape of the store's contract. The instance group id is null: the store stamps the cluster's own UUID.
-     */
-    record StoreRecord(String type, String id, Instant usageTimestamp, long quantityMillis, String instanceGroupId) {}
+    /** A record in the shape of the store's contract; the store stamps the cluster's own UUID, so there is no instance group. */
+    record StoreRecord(String type, String id, Instant usageTimestamp, long quantityMillis) {}
 
     /** What the store said about a whole batch. */
     enum Outcome {

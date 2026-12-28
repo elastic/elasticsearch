@@ -692,14 +692,16 @@ public class InferenceBaseRestTest extends ESRestTestCase {
         return bodyBuilder.toString();
     }
 
-    protected Map<String, Object> decisionInfer(String modelId, String input) throws IOException {
+    protected Map<String, Object> decisionInfer(String modelId, Object input) throws IOException {
         return decisionInfer(modelId, input, null);
     }
 
     /**
+     * @param input        The {@code input} of the request in any of its forms: a string, or a map for a content object or for several
+     *                     parts
      * @param taskSettings The {@code task_settings} of the request, or {@code null} to omit them
      */
-    protected Map<String, Object> decisionInfer(String modelId, String input, @Nullable Map<String, Object> taskSettings)
+    protected Map<String, Object> decisionInfer(String modelId, Object input, @Nullable Map<String, Object> taskSettings)
         throws IOException {
         var endpoint = Strings.format("_inference/decision/%s", modelId);
         var request = new Request("POST", endpoint);

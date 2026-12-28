@@ -640,7 +640,7 @@ public class DenseVectorFieldMapperColumnarCompatibilityTests extends AbstractCo
                 // as TransportShardBulkAction#sourceToParse does for the row path: the row is parsed in place, while the batch is open
                 final RowSource row = new RowSource(
                     SourceRowXContentParser.buildSchemaTree(batch.schema()),
-                    batch.row(0),
+                    batch.rowCursor().advanceTo(0),
                     XContentType.JSON
                 );
                 final ParsedDocument doc = mapper.parse(

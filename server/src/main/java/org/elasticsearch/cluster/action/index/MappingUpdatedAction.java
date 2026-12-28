@@ -15,16 +15,19 @@ import org.elasticsearch.action.admin.indices.mapping.put.TransportAutoPutMappin
 import org.elasticsearch.action.support.master.MasterNodeRequest;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.IndicesAdminClient;
+import org.elasticsearch.cluster.service.MasterService;
 import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.AdjustableSemaphore;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.RunOnce;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.injection.guice.Inject;
+import org.elasticsearch.threadpool.ThreadPool;
 
 /**
  * Called by shards in the cluster when their mapping was dynamically updated and it needs to be updated
@@ -79,6 +82,12 @@ public class MappingUpdatedAction {
      * potentially waiting for a master node to be available.
      */
     public void updateMappingOnMaster(Index index, CompressedXContent mappingUpdate, ActionListener<Void> listener) {
+        // we must not be in the management thread pool, because the responses from the master are handled by the management thread pool,
+        // so acquiring an inflight mapping-update permit can deadlock
+        assert ThreadPool.Names.MANAGEMENT.equals(EsExecutors.executorName(Thread.currentThread())) == false
+            : "must not wait for a mapping update permit on [" + Thread.currentThread().getName() + "]";
+        // nor on the master service thread, which can handle the response when this node is the master
+        assert MasterService.assertNotMasterUpdateThread("must not wait for a mapping update permit");
         final RunOnce release = new RunOnce(semaphore::release);
         try {
             semaphore.acquire();
@@ -99,7 +108,7 @@ public class MappingUpdatedAction {
     }
 
     // used by tests
-    int blockedThreads() {
+    public int blockedThreads() {
         return semaphore.getQueueLength();
     }
 

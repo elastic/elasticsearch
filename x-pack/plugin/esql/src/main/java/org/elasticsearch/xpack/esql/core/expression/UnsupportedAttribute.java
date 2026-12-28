@@ -210,6 +210,7 @@ public final class UnsupportedAttribute extends FieldAttribute implements Unreso
      * is {@code false} by default. Only analysis on the coordinator reads it, so it is not serialized and a deserialized attribute is
      * never marked.
      */
+    @Override
     public boolean isAlwaysNull() {
         return alwaysNull;
     }

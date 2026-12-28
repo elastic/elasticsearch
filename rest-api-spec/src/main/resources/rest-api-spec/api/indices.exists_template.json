@@ -1,7 +1,7 @@
 {
   "indices.exists_template": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-exists-template",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-exists-template",
       "description": "Check existence of index templates"
     },
     "stability": "stable",

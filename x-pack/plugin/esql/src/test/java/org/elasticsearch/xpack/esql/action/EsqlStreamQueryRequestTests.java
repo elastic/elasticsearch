@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.esql.action;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.compute.data.Page;
-import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
@@ -44,7 +43,7 @@ public class EsqlStreamQueryRequestTests extends ESTestCase {
         public void onComplete(StreamFooter footer) {}
 
         @Override
-        public void onError(StreamFooter footer, Throwable throwable) {}
+        public void onError(StreamFooter footer, Exception e) {}
     };
 
     public void testDropNullColumnsStoredOnRequest() {

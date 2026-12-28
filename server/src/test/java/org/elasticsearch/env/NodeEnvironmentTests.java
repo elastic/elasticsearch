@@ -12,6 +12,8 @@ import org.apache.logging.log4j.Level;
 import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.util.SetOnce;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
@@ -53,6 +55,7 @@ import static org.hamcrest.Matchers.arrayWithSize;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.matchesPattern;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.startsWith;
 
 @LuceneTestCase.SuppressFileSystems("ExtrasFS") // TODO: fix test to allow extras
@@ -108,6 +111,43 @@ public class NodeEnvironmentTests extends ESTestCase {
 
     // using a literal string here because the logger is mentioned in the docs, and therefore must only be changed with care
     private static final String NODE_ENVIRONMENT_LOGGER_NAME = "org.elasticsearch.env.NodeEnvironment";
+
+    /// A waiter for the shard lock keeps its shared internal lock alive when the holder closes its instance, so that the waiter gets
+    /// the same internal lock. Updating the details through the closed instance must then not change the details of the waiter's.
+    public void testClosedShardLockDoesNotChangeTheDetailsOfTheNextHolder() throws Exception {
+        final ShardId shardId = new ShardId(new Index("foo", "fooUUID"), 0);
+        try (NodeEnvironment env = newNodeEnvironment()) {
+            final ShardLock first = env.shardLock(shardId, "first");
+            final PlainActionFuture<ShardLock> second = new PlainActionFuture<>();
+            final Thread waiter = new Thread(
+                () -> ActionListener.run(second, l -> l.onResponse(env.shardLock(shardId, "second", 60_000L)))
+            );
+            waiter.start();
+            try {
+                // the waiter is counted as a user of the shared lock before it blocks, so it gets that lock when the first holder closes
+                assertBusy(() -> assertThat(waiter.getState(), equalTo(Thread.State.TIMED_WAITING)));
+                first.close();
+                final ShardLock secondLock = safeGet(second);
+                try {
+                    first.setDetails(() -> "stale details from the first holder");
+                    first.setDetails("more stale details");
+                    final var e = expectThrows(ShardLockObtainFailedException.class, () -> env.shardLock(shardId, "third"));
+                    assertThat(e.getMessage(), containsString("in state [second]"));
+                    assertThat(e.getMessage(), not(containsString("stale")));
+
+                    secondLock.setDetails(() -> "live details from the second holder");
+                    assertThat(
+                        expectThrows(ShardLockObtainFailedException.class, () -> env.shardLock(shardId, "third")).getMessage(),
+                        containsString("in state [live details from the second holder]")
+                    );
+                } finally {
+                    secondLock.close();
+                }
+            } finally {
+                waiter.join();
+            }
+        }
+    }
 
     @TestLogging(reason = "test includes assertions about DEBUG logging", value = NODE_ENVIRONMENT_LOGGER_NAME + ":DEBUG")
     public void testShardLock() throws Exception {

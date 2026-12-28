@@ -1,7 +1,7 @@
 {
   "snapshot.repository_verify_integrity": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-repository-verify-integrity",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-snapshot-repository-verify-integrity",
       "description": "Verify the repository integrity"
     },
     "stability": "experimental",

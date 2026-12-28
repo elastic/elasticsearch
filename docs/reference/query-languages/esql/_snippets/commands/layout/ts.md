@@ -213,7 +213,7 @@ TS metrics-cpu
 | STATS AVG(cpu_time) BY attributes.cpu
 ```
 
-| @timestamp:date | metric_name:keyword | value:double | trace_id:keyword | span_id:keyword | _source |
+| @timestamp:date | metric_name:keyword | value:double | trace_id:keyword | span_id:keyword | exemplar_source |
 | --- | --- | --- | --- | --- | --- |
 | 2024-05-10T00:02:20.000Z | cpu_time | 2.9 | trace-idle-cpu1-cpu | span-5 | `{"@timestamp": ..., "attributes": {"cpu": "cpu1", "state": "idle"}, ...}` |
 | 2024-05-10T00:00:10.000Z | cpu_time | 1.7 | trace-idle-cpu0-cpu | span-1 | `{"@timestamp": ..., "attributes": {"cpu": "cpu0", "state": "idle"}, ...}` |
@@ -263,7 +263,7 @@ The result contains the following columns:
 | `trace_id` | The trace the exemplar was recorded in |
 | `span_id` | The span the exemplar was recorded in |
 | `_timeseries` | Only with `include_timeseries`. The dimensions of the time series the exemplar belongs to, as a JSON string |
-| `_source` | The full exemplar document, including the additional labels recorded with it |
+| `exemplar_source` | The full exemplar document, including the additional labels recorded with it |
 
 The most recent exemplars are returned first. Unless you configure a `limit`, the
 [default result set size](/reference/query-languages/esql/limitations.md#esql-max-rows) of a query applies.

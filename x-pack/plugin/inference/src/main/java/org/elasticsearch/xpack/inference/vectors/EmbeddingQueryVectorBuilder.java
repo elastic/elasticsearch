@@ -84,7 +84,8 @@ public class EmbeddingQueryVectorBuilder implements QueryVectorBuilder {
         } else if (token == XContentParser.Token.START_ARRAY) {
             List<InferenceString> inferenceStrings = new ArrayList<>();
             while (parser.nextToken() != XContentParser.Token.END_ARRAY) {
-                inferenceStrings.add(InferenceString.PARSER.apply(parser, null));
+                // Not InferenceString.PARSER, which silently drops an entry that is not an object when it is followed by one
+                inferenceStrings.add(InferenceString.parseObject(parser));
             }
 
             if (inferenceStrings.isEmpty()) {

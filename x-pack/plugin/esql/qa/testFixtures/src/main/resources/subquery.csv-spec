@@ -2513,3 +2513,24 @@ c:long | _fork:keyword
 3      | fork1
 4      | fork2
 ;
+
+// The grouping has the name of the column that it reads, and another type.
+subqueryInFromWithInlineStatsGroupingOfAnotherTypeThanTheColumnItReads
+required_capability: subquery_in_from_command
+required_capability: inline_stats_fix_grouping_named_like_a_column_it_reads
+
+FROM employees, (FROM employees
+                 | WHERE emp_no <= 10002
+                 | INLINE STATS c = COUNT(*) BY first_name = LENGTH(first_name)
+                 | RENAME first_name AS len)
+| WHERE emp_no <= 10002
+| KEEP emp_no, first_name, len, c
+| SORT emp_no, len
+;
+
+emp_no:integer | first_name:keyword | len:integer | c:long
+10001          | null               | 6           | 1
+10001          | Georgi             | null        | null
+10002          | null               | 7           | 1
+10002          | Bezalel            | null        | null
+;

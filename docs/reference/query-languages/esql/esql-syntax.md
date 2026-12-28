@@ -122,14 +122,22 @@ FROM index
 | WHERE first_name == "Georgi"
 ```
 
-If the literal string itself contains quotes, these need to be escaped (`\"`). {{esql}} also supports the triple-quotes (`"""`) delimiter, for convenience:
+If the literal string itself contains quotes, these need to be escaped (`\"`). In a string delimited by single double quotes, the special characters CR, LF and TAB can be provided with the usual escaping: `\r`, `\n`, `\t`, respectively. Such a string cannot contain a raw line break.
+
+{{esql}} also supports the triple-quotes (`"""`) delimiter, for convenience:
 
 ```esql
 ROW name = """Indiana "Indy" Jones"""
 ```
 
-The special characters CR, LF and TAB can be provided with the usual escaping: `\r`, `\n`, `\t`, respectively.
+Triple-quoted strings are raw: backslashes are not interpreted as escapes, so `\n` stays a backslash followed by an `n`.
 
+{applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` They can span several lines, and the line breaks become part of the string. This is convenient for multi-line patterns, scripts or prompts.
+
+```esql
+ROW pattern = """first line
+second line"""
+```
 
 #### Numerical literals [esql-numeric-literals]
 

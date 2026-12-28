@@ -40,4 +40,20 @@ public interface FetchOperatorProvider {
     FetchOperatorProvider UNSUPPORTED = (exec, docChannel) -> {
         throw new IllegalStateException("this planner can't plan the fetch phase");
     };
+
+    /**
+     * For the plan of a {@code FORK} branch whose documents the fetch after the merge loads. Its cuts keep documents that
+     * left their nodes, and it fetches nothing itself.
+     */
+    FetchOperatorProvider DETACHED_DOCUMENTS = new FetchOperatorProvider() {
+        @Override
+        public Operator.OperatorFactory fetchOperator(FetchExec exec, int docChannel) {
+            throw new IllegalStateException("the fetch of a [FORK] runs after the merge, not in a branch");
+        }
+
+        @Override
+        public boolean receivesDetachedDocuments() {
+            return true;
+        }
+    };
 }

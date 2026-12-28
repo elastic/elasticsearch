@@ -23,6 +23,9 @@ import java.io.IOException;
 public record DynamicSplitSourceRef(String sessionId, String coordinatorNodeId, int batchSize) implements Writeable {
 
     public static final TransportVersion ESQL_EXTERNAL_SPLIT_BROKER = TransportVersion.fromName("esql_external_split_broker");
+    public static final TransportVersion ESQL_EXTERNAL_SPLIT_BROKER_RANKED_PULL = TransportVersion.fromName(
+        "esql_external_split_broker_ranked_pull"
+    );
 
     public DynamicSplitSourceRef {
         if (sessionId == null || sessionId.isEmpty()) {

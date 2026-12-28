@@ -24,6 +24,10 @@ import java.util.SortedMap;
  * field it was made from, as a {@link FieldAttribute} holds its field, so that what is below the column can be read from the
  * attribute.
  * <p>
+ * A dataset's own list of structs is a column of the type {@link DataType#NESTED}, as an index's nested parent is, where every
+ * node knows that type; elsewhere, and below an element, a list or a map has the type of its field. The field keeps the type the
+ * source gives it, which is what a reader reads.
+ * <p>
  * It is written as the {@link ReferenceAttribute} it extends: a plan read back from the wire has that attribute, without
  * the field.
  */
@@ -42,18 +46,44 @@ public final class DatasetNestedAttribute extends ReferenceAttribute implements 
         @Nullable NameId id,
         boolean synthetic
     ) {
-        super(source, qualifier, name, field.dataType(), nullability, id, synthetic);
+        this(source, qualifier, name, field, fieldPath, false, nullability, id, synthetic);
+    }
+
+    /**
+     * The column of {@code field}, which is a {@link DataType#NESTED} column if {@code nestedType} and the field is a collection,
+     * a list of structs, and has the type of its field otherwise.
+     */
+    public DatasetNestedAttribute(
+        Source source,
+        @Nullable String qualifier,
+        String name,
+        DatasetField field,
+        String fieldPath,
+        boolean nestedType,
+        Nullability nullability,
+        @Nullable NameId id,
+        boolean synthetic
+    ) {
+        super(source, qualifier, name, nestedType && field.isCollection() ? DataType.NESTED : field.dataType(), nullability, id, synthetic);
         this.field = field;
         this.fieldPath = fieldPath;
         assert field.kind() == DatasetField.Kind.LIST || field.kind() == DatasetField.Kind.MAP : field;
     }
 
     /**
-     * The column a query plans with for a field of a dataset's schema. A list or a map carries its field. It is not synthetic:
-     * a dataset's columns are user-addressable, and name resolution skips synthetic attributes.
+     * The column a query plans with for a field of a dataset's schema, with the type the field has. A list or a map carries its
+     * field. It is not synthetic: a dataset's columns are user-addressable, and name resolution skips synthetic attributes.
      */
     public static ReferenceAttribute column(Source source, DatasetField field) {
-        return column(source, field, field.name(), field.name());
+        return column(source, field, false);
+    }
+
+    /**
+     * {@link #column(Source, DatasetField)}, where a list of structs is a {@link DataType#NESTED} column if {@code nestedType}, which
+     * is whether every node of the cluster knows that type.
+     */
+    public static ReferenceAttribute column(Source source, DatasetField field, boolean nestedType) {
+        return column(source, field, field.name(), field.name(), nestedType);
     }
 
     /** The nullability of the column {@link #column} builds for a field. */
@@ -61,15 +91,22 @@ public final class DatasetNestedAttribute extends ReferenceAttribute implements 
         return field.nullable() ? Nullability.TRUE : Nullability.FALSE;
     }
 
-    private static ReferenceAttribute column(Source source, DatasetField field, String name, String fieldPath) {
-        return column(source, field, name, fieldPath, nullability(field));
+    private static ReferenceAttribute column(Source source, DatasetField field, String name, String fieldPath, boolean nestedType) {
+        return column(source, field, name, fieldPath, nestedType, nullability(field));
     }
 
     /** As above, for a column whose nullability is not the field's, so that the field stays as the dataset gives it. */
-    private static ReferenceAttribute column(Source source, DatasetField field, String name, String fieldPath, Nullability nullability) {
+    private static ReferenceAttribute column(
+        Source source,
+        DatasetField field,
+        String name,
+        String fieldPath,
+        boolean nestedType,
+        Nullability nullability
+    ) {
         return switch (field.kind()) {
             case VALUE, STRUCT -> new ReferenceAttribute(source, null, name, field.dataType(), nullability, null, false);
-            case LIST, MAP -> new DatasetNestedAttribute(source, null, name, field, fieldPath, nullability, null, false);
+            case LIST, MAP -> new DatasetNestedAttribute(source, null, name, field, fieldPath, nestedType, nullability, null, false);
         };
     }
 
@@ -90,12 +127,13 @@ public final class DatasetNestedAttribute extends ReferenceAttribute implements 
 
     /**
      * The column {@link #column} builds for the field: a plain reference for a value, and a {@link DatasetNestedAttribute} for a
-     * list or a map. The column is nullable whatever the field says, because a row whose list has no elements has no value for
-     * it, and the field it carries keeps the nullability the dataset gives it.
+     * list or a map. A list of structs is a {@link DataType#NESTED} column where this one is, as the nested type is known
+     * there, and every other column has the type its field has. The column is nullable whatever the field says, because a row whose
+     * list has no elements has no value for it, and the field it carries keeps the nullability the dataset gives it.
      */
     @Override
     public Attribute attributeOf(Source source, String name, String path, DatasetField child) {
-        return column(source, child, name, fieldPath + "." + path, Nullability.TRUE);
+        return column(source, child, name, fieldPath + "." + path, dataType() == DataType.NESTED, Nullability.TRUE);
     }
 
     /** The field keeps its own name when the attribute is renamed. */
@@ -109,10 +147,19 @@ public final class DatasetNestedAttribute extends ReferenceAttribute implements 
         return fieldPath;
     }
 
-    /** The field's answer, from the child fields this attribute keeps: the field is a record and walks its schema on each call. */
+    /**
+     * The field's answer, from the child fields this attribute keeps: the field is a record and walks its schema on each call. A
+     * list of structs is {@link DataType#NESTED} where this column is, as {@link #attributeOf} makes it.
+     */
     @Override
     public ChildTypes childTypes() {
-        return path -> DatasetField.childType(childFields(), path);
+        return path -> {
+            List<DatasetField> fields = childFields().get(path);
+            if (dataType() == DataType.NESTED && fields != null && fields.size() == 1 && fields.getFirst().isCollection()) {
+                return DataType.NESTED;
+            }
+            return DatasetField.childType(childFields(), path);
+        };
     }
 
     @Override
@@ -146,11 +193,32 @@ public final class DatasetNestedAttribute extends ReferenceAttribute implements 
         NameId id,
         boolean synthetic
     ) {
-        return new DatasetNestedAttribute(source, qualifier, name, field(), fieldPath(), nullability, id, synthetic);
+        return new DatasetNestedAttribute(
+            source,
+            qualifier,
+            name,
+            field(),
+            fieldPath(),
+            dataType == DataType.NESTED,
+            nullability,
+            id,
+            synthetic
+        );
     }
 
     @Override
     protected NodeInfo<ReferenceAttribute> info() {
-        return NodeInfo.create(this, DatasetNestedAttribute::new, qualifier(), name(), field(), fieldPath(), nullable(), id(), synthetic());
+        return NodeInfo.create(
+            this,
+            DatasetNestedAttribute::new,
+            qualifier(),
+            name(),
+            field(),
+            fieldPath(),
+            dataType() == DataType.NESTED,
+            nullable(),
+            id(),
+            synthetic()
+        );
     }
 }

@@ -1,5 +1,0 @@
-area: Authentication
-issues: []
-pr: 169909
-summary: Release native memory of `Inflater` and `Deflater` promptly in SAML redirect handling
-type: bug

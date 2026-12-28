@@ -144,6 +144,26 @@ public class KeywordFieldTypeTests extends FieldTypeTestCase {
         assertTermQueryWithBinaryDocValues(ft);
     }
 
+    public void testCaseInsensitivePrefixQueryOnBinaryDocValuesChargesTheQueryBeforeItRuns() {
+        KeywordFieldMapper.Builder builder = new KeywordFieldMapper.Builder("field", defaultIndexSettings());
+        builder.docValues(FieldMapper.DocValuesParameter.Values.Cardinality.HIGH);
+        MappedFieldType ft = new KeywordFieldType(
+            "field",
+            IndexType.docValuesOnly(),
+            TextSearchInfo.SIMPLE_MATCH_ONLY,
+            null,
+            builder,
+            true
+        );
+        SearchExecutionContext context = mock(SearchExecutionContext.class);
+        doReturn(true).when(context).allowExpensiveQueries();
+
+        Query query = ft.prefixQuery(randomAlphaOfLength(500), null, true, context);
+
+        verify(context).addCircuitBreakerMemory(((Accountable) query).ramBytesUsed(), ChildMemoryCircuitBreaker.CATEGORY_WILDCARD);
+        verify(context).markQueryMemoryPreCharged(query);
+    }
+
     public void testTermQueryHighCardinality() {
         KeywordFieldMapper.Builder builder = new KeywordFieldMapper.Builder("field", defaultIndexSettings());
         builder.docValues(FieldMapper.DocValuesParameter.Values.Cardinality.HIGH);

@@ -59,10 +59,8 @@ public class DataSourceTestConnectionFeatureFlagOffRestIT extends ESRestTestCase
         assertThat(ex.getResponse().getStatusLine().getStatusCode(), equalTo(405));
         assertThat(body, containsString("Incorrect HTTP method"));
         assertThat(body, containsString("allowed: [GET, PUT, DELETE]"));
-        // Must not look like a probe result (tri-state status values from the _test API).
-        assertThat(body, not(containsString("\"status\":\"success\"")));
-        assertThat(body, not(containsString("\"status\":\"failure\"")));
-        assertThat(body, not(containsString("\"status\":\"untestable\"")));
+        // A successful probe would be an empty object; the 405 error must not be mistaken for one.
+        assertThat(body, not(equalTo("{}")));
     }
 
     public void testTestConnectionCapabilityNotAdvertised() throws IOException {

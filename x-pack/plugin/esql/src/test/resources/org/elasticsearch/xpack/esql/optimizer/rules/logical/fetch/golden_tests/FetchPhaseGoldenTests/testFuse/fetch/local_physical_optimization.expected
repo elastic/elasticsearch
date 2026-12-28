@@ -1,0 +1,47 @@
+ProjectExec[[first_name{r}#0, last_name{r}#1, _score{r}#2]]
+\_FetchExec[_doc{r}#3,[first_name{f}#0, last_name{f}#1],employees,[],null]
+  \_TopNExec[[Order[_score{r}#2,DESC,FIRST]],10[INTEGER],null]
+    \_AggregateExec[[_id{r}#4, _index{r}#5],[FIRSTDOCID(_doc{f}#6,true[BOOLEAN],PT0S[TIME_DURATION]) AS _doc#3, SUM(_score{m}#7,true[BOOLEAN],PT0S[TIME_DURATION],compensated[KEYWORD],long_overflow_warn[KEYWORD]) AS _score#2],SINGLE,[_id{r}#4, _index{r}#5, $$_doc$_doc{r}#8, $$_score$value{r}#9, $$_score$delta{r}#10, $$_score$seen{r}#11],null]
+      \_EvalExec[[null[NULL] AS $$$FIRST$0#12]]
+        \_FuseScoreEvalExec[_score{m}#7,_fork{r}#13,RrfConfig[rankConstant=60.0, weights={}]]
+          \_MergeExec[[_doc{f}#6, _id{r}#4, _index{r}#5, _score{m}#7, _fork{r}#13],FORK]
+            |_ProjectExec[[_doc{f}#14, _id{m}#15, _index{m}#16, _score{m}#17, _fork{r}#18]]
+            | \_EvalExec[[fork1[KEYWORD] AS _fork#18]]
+            |   \_TopNExec[[Order[hire_date{f}#19,DESC,FIRST]],20[INTEGER],null]
+            |     \_ExchangeExec[[_doc{f}#14, hire_date{f}#19, _id{m}#15, _index{m}#16, _score{m}#17],false]
+            |       \_ProjectExec[[_doc{f}#14, hire_date{f}#19, _id{m}#15, _index{m}#16, _score{m}#17]]
+            |         \_FieldExtractExec[[hire_date{f}#19, _id{m}#15, _index{m}#16]<[],[],[]>,_doc{f}#14]
+            |           \_EsQueryExec[employees], indexMode[standard], [_doc{f}#14, _score{m}#17], limit[20], sort[[FieldSort[field=hire_date{f}#19, direction=DESC, nulls=FIRST]]] estimatedRowSize[124] queryBuilderAndTags [[QueryBuilderAndTags[query={
+  "esql_single_value" : {
+    "field" : "salary",
+    "next" : {
+      "range" : {
+        "salary" : {
+          "gt" : 50000,
+          "boost" : 0.0
+        }
+      }
+    },
+    "source" : "salary > 50000@2:16"
+  }
+}, tags=[]]]]
+            \_ProjectExec[[_doc{f}#20, _id{m}#21, _index{m}#22, _score{m}#23, _fork{r}#24]]
+              \_EvalExec[[fork2[KEYWORD] AS _fork#24]]
+                \_TopNExec[[Order[hire_date{f}#25,DESC,FIRST]],20[INTEGER],null]
+                  \_ExchangeExec[[_doc{f}#20, hire_date{f}#25, _id{m}#21, _index{m}#22, _score{m}#23],false]
+                    \_ProjectExec[[_doc{f}#20, hire_date{f}#25, _id{m}#21, _index{m}#22, _score{m}#23]]
+                      \_FieldExtractExec[[hire_date{f}#25, _id{m}#21, _index{m}#22]<[],[],[]>,_doc{f}#20]
+                        \_EsQueryExec[employees], indexMode[standard], [_doc{f}#20, _score{m}#23], limit[20], sort[[FieldSort[field=hire_date{f}#25, direction=DESC, nulls=FIRST]]] estimatedRowSize[124] queryBuilderAndTags [[QueryBuilderAndTags[query={
+  "esql_single_value" : {
+    "field" : "languages",
+    "next" : {
+      "range" : {
+        "languages" : {
+          "gt" : 2,
+          "boost" : 0.0
+        }
+      }
+    },
+    "source" : "languages > 2@3:16"
+  }
+}, tags=[]]]]

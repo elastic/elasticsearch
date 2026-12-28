@@ -8,9 +8,12 @@
 package org.elasticsearch.xpack.esql.datasources.spi;
 
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Nullable;
 
 import java.io.IOException;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -37,8 +40,10 @@ public interface StorageProviderFactory {
 
     /**
      * Tests whether the storage backend described by {@code config} is reachable. The default implementation
-     * throws {@link TestConnectionNotSupportedException}; storage backends that support a lightweight probe (e.g. a
-     * bucket HEAD or a service-account ping) should override this.
+     * does nothing (the type has no probe, so the test succeeds); storage backends that support a lightweight
+     * probe (e.g. a caller-identity call or a service-account ping) should override this. Configurations the
+     * probe cannot meaningfully verify (anonymous access, credentials scoped narrower than the probe) must return
+     * normally rather than throw.
      *
      * <p>Called from {@code DataSourceModule.testConnection} on a GENERIC thread — blocking I/O is allowed.
      *
@@ -47,9 +52,7 @@ public interface StorageProviderFactory {
      * @throws IOException if the probe fails due to a network or I/O error
      * @throws RuntimeException if the probe fails due to authentication or permission errors
      */
-    default void testConnection(Map<String, Object> config) throws IOException {
-        throw new TestConnectionNotSupportedException("data source type does not support connection testing");
-    }
+    default void testConnection(Map<String, Object> config) throws IOException {}
 
     /**
      * Per-query overload that takes a configuration map.
@@ -71,6 +74,25 @@ public interface StorageProviderFactory {
     Configured<StorageProvider> createTrackingConsumedKeys(Settings settings, Map<String, Object> config);
 
     /**
+     * Configuration keys owned by this storage provider factory, or {@code null} when undeclared.
+     * <ul>
+     *   <li>{@code null} (the default for unmigrated/undeclared configurable factories): the registry
+     *       must use the full effective config for both {@code StorageProviderCache.CacheKey} and
+     *       factory construction without stripping any format or non-storage keys.
+     *   <li>{@link Set#of()} (used by {@link #noConfigKeys(Supplier)}): explicitly config-free; all
+     *       non-storage/format keys are stripped for both cache key and factory construction.
+     *   <li>Non-empty {@link Set}: declared owned keys; any key in this set is authoritative for
+     *       provider identity and never stripped even if a {@link FormatSpec} declares the same key,
+     *       while non-storage/format keys outside this set are stripped from both cache key and
+     *       factory input.
+     * </ul>
+     */
+    @Nullable
+    default Set<String> configKeys() {
+        return null;
+    }
+
+    /**
      * Builds a {@link StorageProviderFactory} for providers that have no per-query configuration
      * keys. Both {@link #create(Settings)} and {@link #createTrackingConsumedKeys(Settings, Map)}
      * delegate to {@code provider}; the tracking variant returns {@link Configured#empty} so
@@ -87,6 +109,11 @@ public interface StorageProviderFactory {
             public Configured<StorageProvider> createTrackingConsumedKeys(Settings settings, Map<String, Object> config) {
                 return Configured.empty(provider.get());
             }
+
+            @Override
+            public Set<String> configKeys() {
+                return Set.of();
+            }
         };
     }
 
@@ -96,11 +123,33 @@ public interface StorageProviderFactory {
      * resolves a configuration via {@code configFactory}, threads its consumed-keys set through, and
      * constructs a provider from the resolved configuration via {@code providerCtor}. Replaces the
      * anonymous-class boilerplate that otherwise repeats per scheme.
+     * <p>
+     * Factories built with this overload leave {@link #configKeys()} undeclared ({@code null}) so no
+     * non-framework keys are stripped from {@code StorageProviderCache.CacheKey}. Prefer
+     * {@link #of(Supplier, Function, Function, Set)} when the provider's config keys are known.
      */
     static <C, P extends StorageProvider> StorageProviderFactory of(
         Supplier<P> defaultProvider,
         Function<Map<String, Object>, Configured<C>> configFactory,
         Function<C, P> providerCtor
+    ) {
+        return ofInternal(defaultProvider, configFactory, providerCtor, null);
+    }
+
+    static <C, P extends StorageProvider> StorageProviderFactory of(
+        Supplier<P> defaultProvider,
+        Function<Map<String, Object>, Configured<C>> configFactory,
+        Function<C, P> providerCtor,
+        Set<String> configKeys
+    ) {
+        return ofInternal(defaultProvider, configFactory, providerCtor, Set.copyOf(Objects.requireNonNull(configKeys, "configKeys")));
+    }
+
+    private static <C, P extends StorageProvider> StorageProviderFactory ofInternal(
+        Supplier<P> defaultProvider,
+        Function<Map<String, Object>, Configured<C>> configFactory,
+        Function<C, P> providerCtor,
+        @Nullable Set<String> ownedKeys
     ) {
         return new StorageProviderFactory() {
             @Override
@@ -116,6 +165,12 @@ public interface StorageProviderFactory {
                 Configured<C> resolved = configFactory.apply(config);
                 StorageProvider provider = resolved.value() != null ? providerCtor.apply(resolved.value()) : defaultProvider.get();
                 return new Configured<>(provider, resolved.consumedKeys(), resolved.identity(), resolved.secretIdentity());
+            }
+
+            @Override
+            @Nullable
+            public Set<String> configKeys() {
+                return ownedKeys;
             }
         };
     }
@@ -133,10 +188,23 @@ public interface StorageProviderFactory {
         Function<C, P> providerCtor,
         CredentialPolicy credentialPolicy
     ) {
+        return ofInternal(defaultProvider, configFactory, cfg -> {
+            credentialPolicy.check(cfg);
+            return providerCtor.apply(cfg);
+        }, null);
+    }
+
+    static <C extends FileDataSourceConfiguration, P extends StorageProvider> StorageProviderFactory of(
+        Supplier<P> defaultProvider,
+        Function<Map<String, Object>, Configured<C>> configFactory,
+        Function<C, P> providerCtor,
+        CredentialPolicy credentialPolicy,
+        Set<String> configKeys
+    ) {
         return of(defaultProvider, configFactory, cfg -> {
             credentialPolicy.check(cfg);
             return providerCtor.apply(cfg);
-        });
+        }, configKeys);
     }
 
     /**
@@ -149,7 +217,7 @@ public interface StorageProviderFactory {
 
     /**
      * Returns a factory that delegates all methods to {@code base} but overrides
-     * {@link #testConnection(Map)} to call {@code probe} instead of throwing {@link TestConnectionNotSupportedException}.
+     * {@link #testConnection(Map)} to call {@code probe}.
      */
     static StorageProviderFactory withTestConnection(StorageProviderFactory base, TestProbe probe) {
         return new StorageProviderFactory() {
@@ -166,6 +234,12 @@ public interface StorageProviderFactory {
             @Override
             public void testConnection(Map<String, Object> config) throws IOException {
                 probe.test(config);
+            }
+
+            @Override
+            @Nullable
+            public Set<String> configKeys() {
+                return base.configKeys();
             }
         };
     }

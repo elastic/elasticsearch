@@ -7,6 +7,9 @@
 
 package org.elasticsearch.xpack.esql.datasources.spi;
 
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
+
 /**
  * Thread-local row-group lease for the calling thread of a storage GET. The query-budget wrapper
  * reads {@link #current()} on {@code startReadBytesAsync} / {@code readBytes} before handing off
@@ -62,6 +65,16 @@ public final class StorageIoAffinity {
         Scope scope = new Scope(lease, countGets, previous);
         CURRENT.set(scope);
         return scope;
+    }
+
+    /**
+     * Replaces the current thread's affinity with {@code scope} (clearing it when {@code null})
+     * and returns a handle that restores the previous affinity on close.
+     */
+    public static Releasable activate(@Nullable Scope scope) {
+        Scope previous = CURRENT.get();
+        restore(scope);
+        return () -> restore(previous);
     }
 
     /**

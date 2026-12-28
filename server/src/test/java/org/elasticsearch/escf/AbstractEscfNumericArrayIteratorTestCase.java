@@ -169,7 +169,9 @@ public abstract class AbstractEscfNumericArrayIteratorTestCase extends ESTestCas
         try {
             iterator = iterator(column, Unsupported::new);
         } catch (Unsupported e) {
-            rows.add(new Row(column.presentDocs().nextDoc(), List.of(), true));
+            final EscfColumnCursor present = column.cursor();
+            present.nextPresent();
+            rows.add(new Row(present.row(), List.of(), true));
             return rows;
         }
         List<Long> values = new ArrayList<>();

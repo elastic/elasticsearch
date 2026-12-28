@@ -140,6 +140,7 @@ import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
 import org.elasticsearch.xpack.esql.expression.function.grouping.BucketColumnMetadata;
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.index.EsIndex;
+import org.elasticsearch.xpack.esql.index.GrantedNames;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.inference.InferenceResolution;
@@ -156,6 +157,7 @@ import org.elasticsearch.xpack.esql.optimizer.LogicalPostOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPreOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalPlanOptimizer;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch.PlanFetch;
 import org.elasticsearch.xpack.esql.parser.EsqlParser;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
@@ -235,6 +237,7 @@ import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.LongFunction;
+import java.util.stream.Stream;
 
 import static java.util.stream.Collectors.toSet;
 import static org.elasticsearch.xpack.esql.session.SessionUtils.checkPagesBelowSize;
@@ -465,6 +468,16 @@ public class EsqlSession {
     }
 
     private volatile PlanSnapshot planSnapshot = PlanSnapshot.EMPTY;
+
+    /**
+     * The names under which the query may read the indices of each of its patterns, by {@link EsRelation#indexPattern()}.
+     */
+    private volatile Map<String, GrantedNames> grantedNames = Map.of();
+
+    /**
+     * Whether the resolution of the indices asked for {@link #grantedNames}.
+     */
+    private volatile boolean askedForGrantedNames;
 
     public PlanSnapshot planSnapshot() {
         return planSnapshot;
@@ -1149,13 +1162,16 @@ public class EsqlSession {
             execution.accept(listener);
             return;
         }
+        // without the names, a user whose privileges come through an alias is denied
+        assert askedForGrantedNames : "the resolution of the indices didn't ask for the granted names of [" + request.query() + "]";
         OpenPointInTimeRequest openRequest = QuerySnapshots.openRequest(
             plan,
             flags,
             configuration,
             minimumVersion,
             request.filter(),
-            QuerySnapshots.keepAlive(services.clusterService().getClusterSettings())
+            QuerySnapshots.keepAlive(services.clusterService().getClusterSettings()),
+            grantedNames
         );
         ActionListener<QuerySnapshot> opened = listener.delegateFailure((l, snapshot) -> {
             Exception denied = snapshot.skippedClusters().values().stream().filter(QuerySnapshots::unauthorized).findFirst().orElse(null);
@@ -1856,7 +1872,9 @@ public class EsqlSession {
         LogicalPlan plan = next != null ? next.plan() : subPlans.mainPlan();
         if (ApproximationPlan.is(plan)) {
             if (approximation.get() == null) {
-                approximation.set(ApproximationDriver.create(plan, QuerySettings.APPROXIMATION.get(configuration.resolvedSettings())));
+                approximation.set(
+                    ApproximationDriver.create(subPlans.query(), QuerySettings.APPROXIMATION.get(configuration.resolvedSettings()))
+                );
             }
             LogicalPlan subPlan = approximation.get().firstSubPlan();
             if (subPlan != null) {
@@ -2447,7 +2465,9 @@ public class EsqlSession {
         assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.SEARCH);
         assert planningCpu.isMeteringCurrentThread() : "analyzedPlanAfterDatasetResolution reached on an unmetered thread";
         // Classified here, where views and datasets are resolved but PROMQL is not yet translated into the same plan as TS.
-        planTelemetry.sourceCommand(QuerySourceCommand.of(rewritten));
+        QuerySourceCommand sourceCommand = QuerySourceCommand.of(rewritten);
+        planTelemetry.sourceCommand(sourceCommand);
+        executionInfo.sourceCommand(sourceCommand);
         // The time range that the query itself restricts each index pattern to prunes index resolution like the request filter
         // does, and next to it: both must match, and the query is often narrower than the time picker.
         Map<IndexPattern, QueryBuilder> queryTimeFilters = queryTimeFilters(
@@ -2460,11 +2480,8 @@ public class EsqlSession {
         LogicalPlan parsed = scopeEqlIndexPatterns(rewritten, requestFilter, queryTimeFilters.keySet());
         TimeSpanMarker preAnalysisProfile = executionInfo.queryProfile().preAnalysis();
         preAnalysisProfile.start();
-        PreAnalyzer.PreAnalysis parsedPreAnalysis = preAnalyzer.preAnalyze(parsed);
-        // column_metadata reports the field semantics of every column.
-        PreAnalyzer.PreAnalysis preAnalysis = QuerySettings.COLUMN_METADATA.get(configuration.resolvedSettings())
-            ? parsedPreAnalysis.withFieldSemantics()
-            : parsedPreAnalysis;
+        PreAnalyzer.PreAnalysis preAnalysis = preAnalyze(parsed, configuration);
+        askedForGrantedNames = preAnalysis.needsGrantedNames();
         preAnalysisProfile.stop();
         // Initialize the PreAnalysisResult with the local cluster's minimum transport version, so our planning will be correct also
         // in case of ROW queries. ROW queries can still require inter-node communication (for ENRICH and LOOKUP JOIN execution) with
@@ -2996,6 +3013,9 @@ public class EsqlSession {
         // resolver to selective eager stats: only the listed specs read every file's footer at
         // planning time; the rest defer (see ExternalStatsRequirementExtractor).
         Set<ExternalSourceSpec> specsRequiringStats = ExternalStatsRequirementExtractor.specsRequiringEagerStats(plan);
+        // Preserve unbounded listing warming and cache reuse for ungrouped aggregates whose eager footer stats are
+        // deferred (such as SUM and AVG).
+        Set<ExternalSourceSpec> specsRequiringUnboundedListing = ExternalStatsRequirementExtractor.specsRequiringUnboundedListing(plan);
 
         // Always non-null (empty when every relation is read for its rows). A spec in this set is one whose rows
         // the query all discards, so its resolution owes a schema and nothing else and may stop listing as soon
@@ -3008,6 +3028,7 @@ public class EsqlSession {
             filterHints.isEmpty() ? null : filterHints,
             declaredMappings.isEmpty() ? null : declaredMappings,
             specsRequiringStats,
+            specsRequiringUnboundedListing,
             specsReadingNoRows,
             folderRanges.isEmpty() ? null : folderRanges,
             configuration.pragmas().externalPagedReducers(),
@@ -3564,6 +3585,7 @@ public class EsqlSession {
                 preAnalysis.hasTimeSeriesAggregation(),
                 preAnalysis.needsAnalyzerGroups(),
                 preAnalysis.needsFieldSemantics(),
+                preAnalysis.needsGrantedNames(),
                 trackUnmappedFieldIndices,
                 namedFields,
                 indicesExpressionGrouper,
@@ -3584,6 +3606,7 @@ public class EsqlSession {
                             false,
                             preAnalysis.needsAnalyzerGroups(),
                             preAnalysis.needsFieldSemantics(),
+                            preAnalysis.needsGrantedNames(),
                             trackUnmappedFieldIndices,
                             namedFields,
                             indicesExpressionGrouper,
@@ -4037,6 +4060,43 @@ public class EsqlSession {
         return physicalPlan;
     }
 
+    /**
+     * What {@code parsed} needs from the resolution of its indices, with what the settings and pragmas of the query add.
+     */
+    private PreAnalyzer.PreAnalysis preAnalyze(LogicalPlan parsed, Configuration configuration) {
+        PreAnalyzer.PreAnalysis preAnalysis = preAnalyzer.preAnalyze(parsed);
+        if (QuerySettings.COLUMN_METADATA.get(configuration.resolvedSettings())) {
+            // column_metadata reports the field semantics of every column.
+            preAnalysis = preAnalysis.withFieldSemantics();
+        }
+        // Across projects field caps reports the names for every query, see IndexResolver#resolveFlatIndicesVersioned.
+        if (crossProjectModeDecider.crossProjectEnabled()
+            || PlanFetch.mayFetchFromARemoteCluster(parsed, flags.fetchPhaseMode(), configuration.pragmas().fetchPhase())) {
+            preAnalysis = preAnalysis.withGrantedNames();
+        }
+        return preAnalysis;
+    }
+
+    /**
+     * {@code known} with the names of every pattern that {@code main} and {@code linked} resolved. A query whose analysis fails with
+     * its filter is analyzed again without it. The later names replace the ones of the same pattern, since its plan reads the
+     * indices of the later resolution. A pattern the later one lacks keeps its names.
+     */
+    static Map<String, GrantedNames> withGrantedNames(
+        Map<String, GrantedNames> known,
+        Collection<IndexResolution> main,
+        Collection<IndexResolution> linked
+    ) {
+        Map<String, GrantedNames> names = new HashMap<>();
+        Stream.concat(main.stream(), linked.stream())
+            .filter(IndexResolution::isValid)
+            .map(IndexResolution::get)
+            .forEach(index -> names.putIfAbsent(index.name(), index.grantedNames()));
+        Map<String, GrantedNames> all = new HashMap<>(known);
+        all.putAll(names);
+        return all;
+    }
+
     private LogicalPlan analyzedPlan(
         LogicalPlan parsed,
         UnmappedResolution unmappedResolution,
@@ -4052,6 +4112,7 @@ public class EsqlSession {
             indexResolutions.add(r.exemplarsResolution());
         }
         handleFieldCapsFailures(configuration.allowPartialResults(), executionInfo, indexResolutions);
+        grantedNames = withGrantedNames(grantedNames, indexResolutions, r.linkedResolution().values());
         AnalyzerContext analyzerContext = new AnalyzerContext(
             configuration,
             functionRegistry,

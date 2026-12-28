@@ -93,6 +93,7 @@ import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.querylog.EsqlCaptureContext;
 import org.elasticsearch.xpack.esql.querylog.EsqlCaptureContextBuilder;
 import org.elasticsearch.xpack.esql.querylog.EsqlLogProducer;
+import org.elasticsearch.xpack.esql.querylog.EsqlQueryMetricsSink;
 import org.elasticsearch.xpack.esql.session.EsqlSession.PlanRunner;
 import org.elasticsearch.xpack.esql.session.Result;
 import org.elasticsearch.xpack.esql.session.Versioned;
@@ -292,7 +293,12 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
             fieldProvider,
             indexNameExpressionResolver.getSystemNamePredicate()
         );
-        this.queryInterceptor = querySinkRegistry.createInterceptor(queryLogger);
+        this.queryInterceptor = querySinkRegistry.createInterceptor(
+            List.of(
+                queryLogger,
+                new EsqlQueryMetricsSink(planExecutor.planTelemetryManager(), indexNameExpressionResolver.getSystemNamePredicate())
+            )
+        );
 
         defaultAllowPartialResults = EsqlPlugin.QUERY_ALLOW_PARTIAL_RESULTS.get(clusterService.getSettings());
         clusterService.getClusterSettings()

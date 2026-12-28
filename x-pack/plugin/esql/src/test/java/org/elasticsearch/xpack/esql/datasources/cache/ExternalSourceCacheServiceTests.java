@@ -7312,4 +7312,142 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             assertTrue("expected spill refused by producer budget", disk.drops() >= 1L);
         }
     }
+
+    public void testSsdRestoredEntrySkipsDuplicateEvictionSpillAndRespillsWhenMissing() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings smallHeap = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "64kb")
+            .put("esql.external.cache.listing.ttl", "60s")
+            .build();
+        try (
+            DiskSlabByteCache disk = newTestDiskCache(createTempDir(), clockNanos);
+            ExternalSourceCacheService service = new ExternalSourceCacheService(smallHeap, clockNanos::get, true)
+        ) {
+            service.attachDiskByteCache(disk, () -> 10_000);
+            int perListing = 80;
+            FileList target = makeCompactListing("dedup-spill", perListing);
+            assertTrue(target.estimatedBytes() <= service.listingMaxEntryBytes());
+            ListingCacheKey targetKey = ListingCacheKey.build("s3", "bucket", "/dedup-spill/*.parquet", "ep1", "", Map.of(), "unbounded");
+            Object diskKey = ExternalSourceCacheService.listingDiskKeyForTests(targetKey);
+
+            // 1. Fresh compute -> heap -> prefix eviction spills once to SSD.
+            service.getOrComputeListing(targetKey, k -> target);
+            assertNotNull(service.getListingIfPresent(targetKey));
+            evictListingWithPrefixes(service, "r1", 20, 12);
+            disk.awaitPendingWritesForTests(5_000);
+            assertEquals(0L, disk.pendingWriteBytes());
+            assertEquals(0, disk.pendingStreamingProducers());
+            assertNull(service.getListingIfPresent(targetKey));
+            assertEquals(1L, service.listingSpillsQueuedForTests());
+            assertEquals(1L, disk.writes());
+            assertEquals(1, disk.indexSize());
+
+            // 2. SSD -> heap -> evict while original SSD slot is still live must skip re-encode and rewrite.
+            try (DiskSlabByteCache.ReadLease originalLease = disk.tryAcquireMetadataRead(diskKey)) {
+                assertNotNull(originalLease);
+                AtomicInteger loaderCalls = new AtomicInteger();
+                FileList restored = service.getOrComputeListing(targetKey, k -> {
+                    loaderCalls.incrementAndGet();
+                    return target;
+                });
+                assertEquals(0, loaderCalls.get());
+                assertEquals(perListing, restored.fileCount());
+                assertNotNull(service.getListingIfPresent(targetKey));
+
+                evictListingWithPrefixes(service, "r2", 20, 12);
+                disk.awaitPendingWritesForTests(5_000);
+                assertEquals(0L, disk.pendingWriteBytes());
+                assertEquals(0, disk.pendingStreamingProducers());
+                assertNull(service.getListingIfPresent(targetKey));
+                assertEquals(1L, service.listingSpillsQueuedForTests());
+                assertEquals(1L, disk.writes());
+                assertTrue("original SSD slot must remain live without rewrite", disk.isLeaseCurrent(originalLease));
+            }
+
+            // 3. SSD -> heap -> SSD slot removed while resident -> eviction must re-spill unexpired listing.
+            AtomicInteger loaderCalls = new AtomicInteger();
+            FileList restoredAgain = service.getOrComputeListing(targetKey, k -> {
+                loaderCalls.incrementAndGet();
+                return target;
+            });
+            assertEquals(0, loaderCalls.get());
+            assertEquals(perListing, restoredAgain.fileCount());
+            assertNotNull(service.getListingIfPresent(targetKey));
+
+            disk.invalidate(diskKey);
+            try (DiskSlabByteCache.ReadLease unexpected = disk.tryAcquireMetadataRead(diskKey)) {
+                assertNull(unexpected);
+            }
+
+            evictListingWithPrefixes(service, "r3", 20, 12);
+            disk.awaitPendingWritesForTests(5_000);
+            assertEquals(0L, disk.pendingWriteBytes());
+            assertEquals(0, disk.pendingStreamingProducers());
+            assertNull(service.getListingIfPresent(targetKey));
+            assertEquals(2L, service.listingSpillsQueuedForTests());
+            assertEquals(2L, disk.writes());
+            assertEquals(1, disk.indexSize());
+
+            // 4. Direct equal-ticket duplicate commit must be rejected by DiskSlabByteCache publish fence.
+            try (DiskSlabByteCache.ReadLease respilledLease = disk.tryAcquireMetadataRead(diskKey)) {
+                assertNotNull(respilledLease);
+                int encodedLen = CompactListingCodec.computeEncodedLength(target);
+                assertTrue(
+                    disk.offerStreamingAsync(
+                        diskKey,
+                        encodedLen,
+                        target.estimatedBytes(),
+                        true,
+                        clockNanos.get() + TimeUnit.SECONDS.toNanos(60),
+                        respilledLease.ticket(),
+                        null,
+                        sink -> CompactListingCodec.writeTo(target, sink::write)
+                    )
+                );
+                disk.awaitPendingWritesForTests(5_000);
+                assertEquals(0L, disk.pendingWriteBytes());
+                assertEquals(0, disk.pendingStreamingProducers());
+                assertEquals(2L, disk.writes());
+                assertTrue("equal-ticket duplicate must not replace live slot", disk.isLeaseCurrent(respilledLease));
+            }
+
+            // Final SSD read succeeds with zero origin calls.
+            AtomicInteger finalLoaderCalls = new AtomicInteger();
+            assertEquals(perListing, service.getOrComputeListing(targetKey, k -> {
+                finalLoaderCalls.incrementAndGet();
+                return target;
+            }).fileCount());
+            assertEquals(0, finalLoaderCalls.get());
+        }
+    }
+
+    private static void evictListingWithPrefixes(ExternalSourceCacheService service, String round, int keyCount, int entriesPerPrefix) {
+        for (int i = 0; i < keyCount; i++) {
+            ListingCacheKey pKey = ListingCacheKey.build(
+                "s3",
+                "bucket",
+                "/pfx-" + round + "-" + i + "/*.parquet",
+                "ep1",
+                "",
+                Map.of(),
+                "unbounded"
+            );
+            List<StorageEntry> entries = new ArrayList<>(entriesPerPrefix);
+            for (int j = 0; j < entriesPerPrefix; j++) {
+                entries.add(
+                    new StorageEntry(
+                        StoragePath.of("s3://bucket/pfx-" + round + "-" + i + "/part-" + j + ".parquet"),
+                        100L + j,
+                        Instant.EPOCH
+                    )
+                );
+            }
+            long gen = service.captureListingGeneration(pKey);
+            assertTrue(
+                "expected prefix filler admitted for " + round + "-" + i,
+                service.publishPrefixListingIfLonger(pKey, entries, "tok-" + round + "-" + i, entries.size(), gen) > 0L
+            );
+        }
+    }
 }

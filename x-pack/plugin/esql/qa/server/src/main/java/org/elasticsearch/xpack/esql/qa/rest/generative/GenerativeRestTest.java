@@ -18,7 +18,6 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.rest.ESRestTestCase;
 import org.elasticsearch.xpack.esql.AssertWarnings;
 import org.elasticsearch.xpack.esql.CsvTestsDataLoader;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.approximation.ApproximationColumns;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.BackendFixture;
@@ -520,9 +519,6 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
     }
 
     public void test() throws IOException {
-        if (isFeatureEnabled(GenerativeFeature.EQL)) {
-            assumeTrue("the EQL command is snapshot-only", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
-        }
         List<String> indices = availableIndices();
         List<LookupIdx> lookupIndices = lookupIndices();
         Collection<CsvTestsDataLoader.EnrichConfig> policies = ENRICH_POLICIES.values();
@@ -1817,6 +1813,18 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
             return false;
         }
         return isAllowedFailure(new FailureContext(result.exception().getMessage(), result.query(), previousCommands, currentSchema));
+    }
+
+    /** Lets {@link IntoRoundTrip}, which is not a test, create the index an {@code INTO} writes to. */
+    void createIntoTarget(String name, Settings settings, String mapping) throws IOException {
+        createIndex(name, settings, mapping);
+        // The target is read back right after the write, by a search. On serverless a search runs on the replica, so the target
+        // keeps the default replica and is waited for; on a single node that replica stays unassigned, hence not green.
+        ensureYellowAndNoInitializingShards(name, "70s");
+    }
+
+    void deleteIntoTarget(String name) throws IOException {
+        deleteIndex(name);
     }
 
     @Override

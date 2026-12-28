@@ -113,6 +113,7 @@ public class AbstractSearchAsyncActionTests extends ESTestCase {
     private RecordingMeterRegistry meterRegistry;
     /** The attributes the actions created by {@code createAction} record their search response metrics with. */
     private Map<String, Object> searchRequestAttributes = Map.of();
+    private SearchResponseMetrics searchResponseMetrics;
     /** The cluster state the actions under test are created with; tests that need restores in it replace it. */
     private ClusterState clusterState = ClusterState.EMPTY_STATE;
 
@@ -232,7 +233,7 @@ public class AbstractSearchAsyncActionTests extends ESTestCase {
         SearchTransportService searchTransportService = new SearchTransportService(mockTransportService, null, null);
 
         this.meterRegistry = new RecordingMeterRegistry();
-        SearchResponseMetrics searchResponseMetrics = new SearchResponseMetrics(meterRegistry);
+        this.searchResponseMetrics = new SearchResponseMetrics(meterRegistry);
 
         return new AbstractSearchAsyncAction<>(
             "query",
@@ -1173,7 +1174,7 @@ public class AbstractSearchAsyncActionTests extends ESTestCase {
                 expectedBytesRead += shardBytes;
                 action.accumulateDirectoryMetrics(storeMetrics(shardBytes));
             }
-            action.recordStoreMetrics(action.getMergedDirectoryMetrics());
+            searchResponseMetrics.recordDirectoryMetrics(action.getMergedDirectoryMetrics(), searchRequestAttributes);
             List<Measurement> measurements = meterRegistry.getRecorder()
                 .getMeasurements(InstrumentType.LONG_HISTOGRAM, STORE_BYTES_READ_HISTOGRAM_NAME);
             assertThat(measurements, hasSize(1));
@@ -1190,7 +1191,7 @@ public class AbstractSearchAsyncActionTests extends ESTestCase {
                 true,
                 new AtomicLong()
             );
-            action.recordStoreMetrics(DirectoryMetrics.EMPTY);
+            searchResponseMetrics.recordDirectoryMetrics(DirectoryMetrics.EMPTY, searchRequestAttributes);
             List<Measurement> measurements = meterRegistry.getRecorder()
                 .getMeasurements(InstrumentType.LONG_HISTOGRAM, STORE_BYTES_READ_HISTOGRAM_NAME);
             assertThat(measurements, empty());
@@ -1218,15 +1219,15 @@ public class AbstractSearchAsyncActionTests extends ESTestCase {
 
     public void testRecordStoreMetricsRecordsCacheMissWaitWithSearchRequestAttributes() {
         // the attributes the other search response metrics carry, so the wait can be broken down the same way
-        searchRequestAttributes = Map.of("query_type", "match_all", "target", "datastream");
+        searchRequestAttributes = Map.of("query_type", "hits_only", "target", "user");
         List<Measurement> measurements = recordCacheMissWait(cacheMissWait(1, 1_000_000));
         assertThat(measurements, hasSize(1));
         assertThat(measurements.get(0).attributes(), equalTo(searchRequestAttributes));
     }
 
     /**
-     * Runs {@code recordStoreMetrics} once for each of {@code calls}, and returns everything recorded to the cache miss wait
-     * histogram. A single action is used for all calls, because each {@code createAction} replaces the test's thread pool.
+     * Runs {@link SearchResponseMetrics#recordDirectoryMetrics} once for each of {@code calls}, and returns everything recorded to the
+     * cache miss wait histogram. A single action is used for all calls, because each {@code createAction} replaces the test's thread pool.
      */
     private List<Measurement> recordCacheMissWait(DirectoryMetrics... calls) {
         try (ArraySearchPhaseResults<SearchPhaseResult> results = new ArraySearchPhaseResults<>(1)) {
@@ -1238,7 +1239,7 @@ public class AbstractSearchAsyncActionTests extends ESTestCase {
                 new AtomicLong()
             );
             for (DirectoryMetrics directoryMetrics : calls) {
-                action.recordStoreMetrics(directoryMetrics);
+                searchResponseMetrics.recordDirectoryMetrics(directoryMetrics, searchRequestAttributes);
             }
             return meterRegistry.getRecorder().getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, CACHE_MISS_WAIT_HISTOGRAM_NAME);
         }

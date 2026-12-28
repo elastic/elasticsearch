@@ -37,6 +37,7 @@ class ClientHit implements PaginatedHitSource.Hit {
     private final BytesReference source;
     private final XContentType sourceType;
     private static final BytesReference YAML_MARKER = new BytesArray("---\n");
+    private static final int UTF8_BOM_LENGTH = 3;
 
     ClientHit(SearchHit delegate) {
         delegate.mustIncRef();
@@ -64,9 +65,17 @@ class ClientHit implements PaginatedHitSource.Hit {
     /**
      * Makes YAML recognisable by its first bytes. Nothing but the marker is added, so every value keeps the text it had. If the source
      * already has its own marker after some comments or blank lines, the lines before it are dropped instead: a second marker would
-     * start an empty document in front of the real one, and the source would no longer start with an object.
+     * start an empty document in front of the real one, and the source would no longer start with an object. A UTF-8 byte order mark
+     * is dropped too. It is not data, and left in front of the marker it would not be recognised, and left behind the marker it would
+     * become part of the first field name.
      */
     private static BytesReference withLeadingMarker(BytesReference source) {
+        if (source.length() >= UTF8_BOM_LENGTH
+            && source.get(0) == (byte) 0xEF
+            && source.get(1) == (byte) 0xBB
+            && source.get(2) == (byte) 0xBF) {
+            source = source.slice(UTF8_BOM_LENGTH, source.length() - UTF8_BOM_LENGTH);
+        }
         final int marker = documentMarkerOffset(source);
         return marker >= 0 ? source.slice(marker, source.length() - marker) : CompositeBytesReference.of(YAML_MARKER, source);
     }

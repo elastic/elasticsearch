@@ -147,6 +147,32 @@ public class ClientHitTests extends ESTestCase {
     }
 
     /**
+     * A byte order mark in front of markerless YAML is not data. Handing it on behind the marker would make it part of the first field
+     * name, and the destination would map {@code \uFEFFa} instead of {@code a}.
+     */
+    public void testByteOrderMarkInFrontOfYamlIsDropped() {
+        assertYamlSource("\uFEFFa: 1\n", "---\na: 1\n");
+        assertYamlSource("\uFEFF---\na: 1\n", "---\na: 1\n");
+        assertYamlSource("\uFEFF# note\n---\na: 1\n", "---\na: 1\n");
+        assertYamlSource("\uFEFF# note\na: 1\n", "---\n# note\na: 1\n");
+    }
+
+    private void assertYamlSource(String source, String expected) {
+        SearchHit searchHit = new SearchHit(randomInt(), randomAlphaOfLengthBetween(1, 20));
+        searchHit.sourceRef(new BytesArray(source));
+        ClientHit clientHit = new ClientHit(searchHit);
+        try {
+            assertThat(source, clientHit.getSource().utf8ToString(), equalTo(expected));
+            assertThat(source, clientHit.getXContentType(), equalTo(XContentType.YAML));
+            assertThat(source, XContentHelper.xContentType(clientHit.getSource()), equalTo(XContentType.YAML));
+            assertThat(source, XContentHelper.convertToMap(clientHit.getSource(), false, XContentType.YAML).v2(), equalTo(Map.of("a", 1)));
+        } finally {
+            clientHit.release();
+            searchHit.decRef();
+        }
+    }
+
+    /**
      * JSON that starts with a comment is the other source the primary rejects. It is handed on without the comment, and its numbers
      * keep the text they were written with, which a keyword field would index as it is.
      */

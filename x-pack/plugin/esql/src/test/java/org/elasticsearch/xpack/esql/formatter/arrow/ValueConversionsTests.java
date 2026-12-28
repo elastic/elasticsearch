@@ -61,6 +61,16 @@ public class ValueConversionsTests extends ESTestCase {
         assertEquals("{\"foo\":42}", bytes2.utf8ToString());
     }
 
+    public void testJsonSourceStartingWithACommentIsConvertedToPlainJson() {
+        // The raw fast path above must not hand a comment on: only the source that the sniff accepts as JSON is returned as it is.
+        for (String source : new String[] {
+            "/* note */ {\"foo\": 42, \"bar\": [true, null]}",
+            "// note\n{\"foo\": 42, \"bar\": [true, null]}" }) {
+            BytesRef json = ValueConversions.sourceToJson(new BytesRef(source), new BytesRef());
+            assertEquals(source, "{\"foo\":42,\"bar\":[true,null]}", json.utf8ToString());
+        }
+    }
+
     public void testSourceOfNoDetectableFormatIsNull() {
         BytesRef bytes = new BytesRef(new byte[] { 0x7f, 0x7f, 0x7f, 0x7f });
 

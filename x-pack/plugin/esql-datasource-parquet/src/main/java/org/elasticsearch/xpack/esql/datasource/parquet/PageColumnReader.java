@@ -36,6 +36,7 @@ import org.elasticsearch.compute.data.Utf8Sanitizer;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
@@ -134,6 +135,8 @@ final class PageColumnReader implements Releasable {
      */
     @Nullable
     private IntConsumer failedPositionSink;
+    @Nullable
+    private OptimizedParquetColumnIterator.DeferredStrictErrors deferredStrictErrors;
     private final int maxDefLevel;
     private final int maxRepLevel;
 
@@ -327,6 +330,45 @@ final class PageColumnReader implements Releasable {
         this.failedPositionSink = sink;
     }
 
+    void setDeferredStrictErrors(@Nullable OptimizedParquetColumnIterator.DeferredStrictErrors deferredStrictErrors) {
+        this.deferredStrictErrors = deferredStrictErrors;
+    }
+
+    private Block castBlockWithDeferredStrict(
+        Block physical,
+        DataType fileType,
+        DataType declared,
+        BlockFactory blockFactory,
+        @Nullable int[] sourcePositions
+    ) {
+        try {
+            return DeclaredTypeCoercions.castBlock(
+                physical,
+                fileType,
+                declared,
+                info.dateFormatter(),
+                blockFactory,
+                name,
+                coercionWarnings,
+                failedPositionSink
+            );
+        } catch (InvalidArgumentException e) {
+            if (deferredStrictErrors == null || failedPositionSink != null || coercionWarnings != null) {
+                throw e;
+            }
+            return deferredStrictErrors.recordAndCastValid(
+                physical,
+                fileType,
+                declared,
+                info.dateFormatter(),
+                blockFactory,
+                name,
+                sourcePositions,
+                e
+            );
+        }
+    }
+
     /**
      * Makes each batch of a dictionary-encoded chunk record its {@link IntegerDictionaryIds}, read back through
      * {@link #dictionaryIds}, when {@link #hasIntegerDictionaryIds} holds for the column.
@@ -358,6 +400,10 @@ final class PageColumnReader implements Releasable {
     }
 
     Block readBatch(int maxRows, BlockFactory blockFactory) {
+        return readBatch(maxRows, blockFactory, null);
+    }
+
+    private Block readBatch(int maxRows, BlockFactory blockFactory, @Nullable int[] sourcePositions) {
         // Declared-type coercion beyond the fused pairs: decode the column at the file's own type
         // with the arms below, then coerce the block to the declared type. Per-value failures
         // follow the read's error policy: a live coercionWarnings sink nulls the cell + emits a
@@ -367,16 +413,7 @@ final class PageColumnReader implements Releasable {
         if (ParquetColumnDecoding.needsBlockCast(fileType, declared, info.dateFormatter() != null)) {
             Block physical = decodeBatchAs(fileType, maxRows, blockFactory);
             try {
-                return DeclaredTypeCoercions.castBlock(
-                    physical,
-                    fileType,
-                    declared,
-                    info.dateFormatter(),
-                    blockFactory,
-                    name,
-                    coercionWarnings,
-                    failedPositionSink
-                );
+                return castBlockWithDeferredStrict(physical, fileType, declared, blockFactory, sourcePositions);
             } finally {
                 physical.close();
             }
@@ -686,16 +723,7 @@ final class PageColumnReader implements Releasable {
             return survivors;
         }
         try {
-            return DeclaredTypeCoercions.castBlock(
-                survivors,
-                fileType,
-                declared,
-                info.dateFormatter(),
-                blockFactory,
-                name,
-                coercionWarnings,
-                failedPositionSink
-            );
+            return castBlockWithDeferredStrict(survivors, fileType, declared, blockFactory, survivorPositions);
         } finally {
             survivors.close();
         }
@@ -741,7 +769,7 @@ final class PageColumnReader implements Releasable {
             if (leadingGap > 0) {
                 skipRows(leadingGap);
             }
-            Block result = readBatch(survivorCount, blockFactory);
+            Block result = readBatch(survivorCount, blockFactory, survivorPositions);
             int trailing = sourceRows - survivorPositions[survivorCount - 1] - 1;
             if (trailing > 0) {
                 try {
@@ -825,16 +853,7 @@ final class PageColumnReader implements Releasable {
             return joined;
         }
         try {
-            return DeclaredTypeCoercions.castBlock(
-                joined,
-                fileType,
-                declared,
-                info.dateFormatter(),
-                blockFactory,
-                name,
-                coercionWarnings,
-                failedPositionSink
-            );
+            return castBlockWithDeferredStrict(joined, fileType, declared, blockFactory, survivorPositions);
         } finally {
             joined.close();
         }

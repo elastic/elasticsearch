@@ -49,6 +49,7 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
@@ -74,6 +75,7 @@ import java.nio.ByteOrder;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -423,6 +425,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private final boolean stagedPredicateEval;
     private final boolean hasFalliblePredicateCast;
     /**
+     * Captures {@code STRICT} declared-type cast failures by source row position so filtered,
+     * staged, and list-expanding {@code LIMIT} scans can decode full batches and only throw when
+     * the earliest failing row lies at or before the {@code rowBudget}-th output row.
+     */
+    @Nullable
+    private final DeferredStrictErrors deferredStrictErrors;
+    /**
      * The parquet-mr {@link FilterPredicate} resolved by {@code ParquetFormatReader} for this scan,
      * passed through unchanged so the trivially-passes check sees the same predicate that drove
      * row-group pruning and ColumnIndex {@link RowRanges} computation. Translating again here
@@ -739,6 +748,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             );
         // That path does not give its rows to the emitter, so an expansion on it would emit rows as they were read.
         assert expansionPlan == null || useTwoPhase == false : "an expanding read must not take the two-phase path";
+        this.deferredStrictErrors = rowLimit != FormatReader.NO_LIMIT
+            && rowDropHelper == null
+            && coercionWarnings() == null
+            && useTwoPhase == false
+            && (emitter != RowEmitter.AS_READ || stagedPredicateEval || hasFalliblePredicateCast) ? new DeferredStrictErrors() : null;
         this.prefetchDepthFloor = computePrefetchDepthForPaths(reader.getRowGroups(), this.projectedColumnIndexPaths);
         this.prefetchDepth = this.prefetchDepthFloor;
 
@@ -3433,13 +3447,17 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
                 stageBlockMap.put(attributes.get(col).name(), b);
             }
-            WordMask stageMask = pushedExpressions.evaluateExpressions(
-                stage.expressions(),
-                stageBlockMap,
-                survivorCount,
-                survivorMask,
-                dictCache,
-                pushedPredicateWarningSink
+            WordMask stageMask = excludeDeferredCastFailures(
+                pushedExpressions.evaluateExpressions(
+                    stage.expressions(),
+                    stageBlockMap,
+                    survivorCount,
+                    survivorMask,
+                    dictCache,
+                    pushedPredicateWarningSink
+                ),
+                positions,
+                survivorCount
             );
             if (stageMask != null) {
                 int nextCount = stageMask.popCount();
@@ -4167,6 +4185,127 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             PageColumnReader r = pageColumnReaders[i];
             if (r != null) {
                 r.setFailedPositionSink(predicateOnly && isPredicateColumn[i] == false ? null : sink);
+                r.setDeferredStrictErrors(deferredStrictErrors);
+            }
+        }
+    }
+
+    @Nullable
+    private WordMask excludeDeferredCastFailures(@Nullable WordMask mask, @Nullable int[] currentPositions, int count) {
+        if (deferredStrictErrors == null || deferredStrictErrors.hasFailure() == false) {
+            return mask;
+        }
+        WordMask result = mask;
+        for (int i = 0; i < count; i++) {
+            int srcPos = currentPositions == null ? i : currentPositions[i];
+            if (deferredStrictErrors.isFailed(srcPos)) {
+                if (result == null) {
+                    result = survivorMask;
+                    result.setAll(count);
+                }
+                result.clear(i);
+            }
+        }
+        return result;
+    }
+
+    private static int failedCountUpTo(ColumnarRowDropHelper helper, int boundarySourceRow) {
+        int count = 0;
+        for (int i = 0; i <= boundarySourceRow; i++) {
+            if (helper.isFailed(i)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    static final class DeferredStrictErrors {
+        private final BitSet failed = new BitSet();
+        private final SkipWarnings swallowWarnings = new SkipWarnings("deferred", ignored -> {});
+        private int minFailedSourcePos = Integer.MAX_VALUE;
+        @Nullable
+        private InvalidArgumentException firstError;
+
+        void beginBatch(int rowsToRead) {
+            if (firstError != null || failed.isEmpty() == false) {
+                failed.clear();
+                minFailedSourcePos = Integer.MAX_VALUE;
+                firstError = null;
+            }
+        }
+
+        boolean hasFailure() {
+            return firstError != null;
+        }
+
+        int minFailedSourcePos() {
+            return minFailedSourcePos;
+        }
+
+        InvalidArgumentException firstError() {
+            return firstError;
+        }
+
+        boolean isFailed(int sourcePos) {
+            return failed.get(sourcePos);
+        }
+
+        Block recordAndCastValid(
+            Block physical,
+            DataType fileType,
+            DataType declared,
+            @Nullable DateFormatter dateFormatter,
+            BlockFactory blockFactory,
+            String name,
+            @Nullable int[] sourcePositions,
+            InvalidArgumentException original
+        ) {
+            boolean[] recordedAny = new boolean[1];
+            Block result = DeclaredTypeCoercions.castBlock(
+                physical,
+                fileType,
+                declared,
+                dateFormatter,
+                blockFactory,
+                name,
+                swallowWarnings,
+                localPos -> {
+                    recordedAny[0] = true;
+                    int srcPos = sourcePositions == null ? localPos : sourcePositions[localPos];
+                    failed.set(srcPos);
+                    if (srcPos < minFailedSourcePos) {
+                        minFailedSourcePos = srcPos;
+                        firstError = captureExactError(physical, localPos, fileType, declared, dateFormatter, blockFactory, name, original);
+                    }
+                }
+            );
+            if (recordedAny[0] == false) {
+                result.close();
+                throw original;
+            }
+            return result;
+        }
+
+        private static InvalidArgumentException captureExactError(
+            Block physical,
+            int localPos,
+            DataType fileType,
+            DataType declared,
+            @Nullable DateFormatter dateFormatter,
+            BlockFactory blockFactory,
+            String name,
+            InvalidArgumentException original
+        ) {
+            Block singleRow = PageColumnReader.filterBlockKeepSource(physical, new int[] { localPos }, 1, blockFactory);
+            try {
+                DeclaredTypeCoercions.castBlock(singleRow, fileType, declared, dateFormatter, blockFactory, name, null, null).close();
+                return original;
+            } catch (InvalidArgumentException exact) {
+                return exact;
+            } finally {
+                if (singleRow != physical) {
+                    singleRow.close();
+                }
             }
         }
     }
@@ -4868,14 +5007,12 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             return nextTwoPhaseBatch(firstRowOfBatchInRG);
         }
         boolean useLateMaterialization = lateMaterialization && currentRowGroupTriviallyPasses == false;
-        // rowBudget bounds OUTPUT rows, not input rows. Cap the input batch when input maps 1:1 to
-        // output, or when skip_row drops or fallible predicate casts must preserve the LIMIT
-        // boundary so rows past LIMIT are neither cast (STRICT) nor charged to error budgets.
-        // Side-effect-free filtered AS_READ scans still decode full batchSize batches.
-        boolean exactInputOutput = useLateMaterialization == false && emitter == RowEmitter.AS_READ;
-        boolean hasErrorSideEffects = rowDropHelper != null || stagedPredicateEval || hasFalliblePredicateCast;
-        boolean capInput = exactInputOutput || emitter != RowEmitter.AS_READ || hasErrorSideEffects;
-        int effectiveBatch = capInput && rowBudget != FormatReader.NO_LIMIT ? Math.min(batchSize, rowBudget) : batchSize;
+        // rowBudget bounds OUTPUT rows, not input rows. Only cap the input batch when input maps
+        // strictly 1:1 to output (unfiltered, non-expanding AS_READ without skip_row). Filtered,
+        // staged, fallible-cast, skip_row, and list-expanding scans decode full batchSize batches
+        // and enforce the LIMIT error boundary by source row position after the batch.
+        boolean exactInputOutput = useLateMaterialization == false && rowDropHelper == null && emitter == RowEmitter.AS_READ;
+        int effectiveBatch = exactInputOutput && rowBudget != FormatReader.NO_LIMIT ? Math.min(batchSize, rowBudget) : batchSize;
         int rowsToRead = groupRows.nextBatch(effectiveBatch, rowsRemainingInGroup);
         // Captured before the row counts are subtracted: the in-block index of the first row this
         // batch is about to emit. The row-position injector uses it to compute file-global ids.
@@ -4884,6 +5021,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         int firstRowOfBatchInRG = (int) (rowsInGroup - rowsRemainingInGroup);
 
         lastBatchTruncatedProjection = false;
+        if (deferredStrictErrors != null) {
+            deferredStrictErrors.beginBatch(rowsToRead);
+        }
         RowEmitter.Emitted emitted;
         if (groupRows.continuesLastRow()) {
             emitted = groupRows.restOfLastRow();
@@ -4893,8 +5033,23 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             emitted = nextStandard(rowsToRead, firstRowOfBatchInRG);
         }
         Page result = emitted.page();
+        if (deferredStrictErrors != null && deferredStrictErrors.hasFailure()) {
+            int boundary = emitted.boundarySourceRow();
+            if (boundary < 0 || deferredStrictErrors.minFailedSourcePos() <= boundary) {
+                result.releaseBlocks();
+                throw deferredStrictErrors.firstError();
+            }
+        }
+        int chargeRows = emitted.rows();
+        int chargeErrors = emitted.errors();
+        if (emitted.boundarySourceRow() >= 0 && rowDropHelper != null && rowDropHelper.hasFailures()) {
+            int boundary = emitted.boundarySourceRow();
+            chargeRows = boundary + 1;
+            int droppedAfterBoundary = rowDropHelper.failedCount() - failedCountUpTo(rowDropHelper, boundary);
+            chargeErrors = emitted.errors() - droppedAfterBoundary;
+        }
         try {
-            listCorruptionHandler.completeBatch(emitted.rows(), emitted.errors());
+            listCorruptionHandler.completeBatch(chargeRows, chargeErrors);
         } catch (RuntimeException e) {
             result.releaseBlocks();
             throw e;
@@ -5226,7 +5381,27 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     blocks[col] = blockFactory.newConstantNullBlock(producedRows);
                 }
             }
-            return groupRows.emit(blocks, new RowEmitter.ReadRows(rowsToRead, keptRows, producedRows, failedRows()));
+            RowEmitter.Emitted emitted = groupRows.emit(
+                blocks,
+                new RowEmitter.ReadRows(rowsToRead, keptRows, producedRows, failedRows()),
+                rowBudget
+            );
+            if (rowDropHelper != null
+                && rowDropHelper.hasFailures()
+                && emitter == RowEmitter.AS_READ
+                && rowBudget != FormatReader.NO_LIMIT
+                && producedRows >= rowBudget) {
+                int boundary = -1;
+                int seen = 0;
+                for (int i = 0; i < rowsToRead; i++) {
+                    if (rowDropHelper.isFailed(i) == false && ++seen == rowBudget) {
+                        boundary = i;
+                        break;
+                    }
+                }
+                return new RowEmitter.Emitted(emitted.page(), emitted.rows(), emitted.errors(), boundary);
+            }
+            return emitted;
         } catch (CircuitBreakingException | Error e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
             throw e;
@@ -5296,14 +5471,18 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 // is already known and the values can be filled in survivor order.
 
                 // Phase 2: evaluate filter
-                WordMask mask = excludeFailedRows(
-                    pushedExpressions.evaluateFilter(
-                        predicateBlockMap,
-                        rowsToRead,
-                        survivorMask,
-                        dictionaryBitmapsForCurrentRowGroup(),
-                        pushedPredicateWarningSink
+                WordMask mask = excludeDeferredCastFailures(
+                    excludeFailedRows(
+                        pushedExpressions.evaluateFilter(
+                            predicateBlockMap,
+                            rowsToRead,
+                            survivorMask,
+                            dictionaryBitmapsForCurrentRowGroup(),
+                            pushedPredicateWarningSink
+                        ),
+                        rowsToRead
                     ),
+                    null,
                     rowsToRead
                 );
 
@@ -5396,7 +5575,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
             }
 
-            return groupRows.emit(blocks, new RowEmitter.ReadRows(rowsToRead, positions, emitCount, failedRows()));
+            return groupRows.emit(blocks, new RowEmitter.ReadRows(rowsToRead, positions, emitCount, failedRows()), rowBudget);
         } catch (CircuitBreakingException | Error e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
             throw e;

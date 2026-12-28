@@ -493,6 +493,57 @@ public class ParquetListExpandTests extends ESTestCase {
     }
 
     /**
+     * List expansion with LIMIT 10 must decode full batchSize batches and still enforce the
+     * STRICT error boundary by source row position.
+     */
+    public void testListExpandRowLimitDecodesFullBatches() throws IOException {
+        int totalRows = 20_000;
+        int rowLimit = 10;
+        int batchSize = 4096;
+        int matchStart = 19_980;
+        int matchEnd = matchStart + rowLimit;
+        List<List<Elem>> rows = IntStream.range(0, totalRows).mapToObj(i -> List.of(new Elem((long) i, "ok"))).toList();
+        byte[] file = write("standard", rows, totalRows, totalRows, i -> i == matchEnd ? "bad_code" : "7");
+        List<DatasetField> declared = List.of(
+            DatasetField.value("id", DataType.LONG, false),
+            DatasetField.value("code", DataType.INTEGER, true),
+            DatasetField.value("items.x", DataType.LONG, true)
+        );
+        FormatReader reader = reader(X, S).withPushedFilter(new ParquetPushedExpressions(List.of(idIn(matchStart, matchEnd + 1))))
+            .withDeclaredTypeColumns(Set.of("code"));
+        FormatReadContext ctx = contextBuilder(List.of("id", "code", "items.x"), batchSize).readSchema(declared)
+            .errorPolicy(ErrorPolicy.STRICT)
+            .rowLimit(rowLimit)
+            .build();
+        int batches = 0;
+        List<String> out = new ArrayList<>();
+        try (CloseableIterator<Page> iter = reader.read(storage(file), ctx)) {
+            while (iter.hasNext()) {
+                batches++;
+                out.addAll(rowsOf(iter.next()));
+            }
+        }
+        assertEquals(rowLimit, out.size());
+        assertEquals(matchStart + ",7," + matchStart, out.getFirst());
+        assertEquals((matchEnd - 1) + ",7," + (matchEnd - 1), out.getLast());
+        // ListExpander also stops at the list column's Parquet page boundaries, so compare against
+        // the same scan without a row limit: LIMIT 10 must not shrink batches below page boundaries.
+        FormatReader noLimitReader = reader(X, S).withPushedFilter(new ParquetPushedExpressions(List.of(idIn(matchStart, matchEnd))))
+            .withDeclaredTypeColumns(Set.of("code"));
+        FormatReadContext noLimitCtx = contextBuilder(List.of("id", "code", "items.x"), batchSize).readSchema(declared)
+            .errorPolicy(ErrorPolicy.STRICT)
+            .build();
+        int noLimitBatches = 0;
+        try (CloseableIterator<Page> iter = noLimitReader.read(storage(file), noLimitCtx)) {
+            while (iter.hasNext()) {
+                noLimitBatches++;
+                iter.next().releaseBlocks();
+            }
+        }
+        assertEquals("list-expansion LIMIT must match un-limited batch count", noLimitBatches, batches);
+    }
+
+    /**
      * A pushed filter runs on file rows: batches without a survivor skip their elements, others filter them, a row group the
      * statistics exclude is never read, and one they prove matches keeps every row.
      */

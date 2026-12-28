@@ -51,6 +51,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.SharedErrorBudget;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
@@ -1519,6 +1520,293 @@ public class OptimizedParquetReaderTests extends ESTestCase {
 
         assertThat("breaker must return to 0 after close", breaker.getUsed(), equalTo(0L));
         assertThat(values, equalTo(List.of(1, 2, 3, 4, 5)));
+    }
+
+    public void testStagedPredicateRowLimitDecodesFullBatches() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("tag")
+            .named("test_schema");
+        int totalRows = 20_000;
+        int batchSize = 4096;
+        int rowLimit = 10;
+        int matchStart = 19_980;
+        int matchEnd = matchStart + rowLimit;
+        long needle = 999L;
+        int expectedBatches = (totalRows + batchSize - 1) / batchSize;
+
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            List<Group> groups = new ArrayList<>(totalRows);
+            for (int i = 0; i < totalRows; i++) {
+                Group g = factory.newGroup();
+                boolean inWindow = i >= matchStart && i <= matchEnd;
+                g.add("id", inWindow ? needle : (long) i);
+                g.add("tag", i == matchEnd ? "bad_tag" : "5");
+                groups.add(g);
+            }
+            return groups;
+        });
+
+        List<DatasetField> declared = List.of(
+            DatasetField.value("id", DataType.LONG, false),
+            DatasetField.value("tag", DataType.INTEGER, true)
+        );
+        Expression idEq = new Equals(
+            Source.EMPTY,
+            new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG),
+            new Literal(Source.EMPTY, needle, DataType.LONG),
+            null
+        );
+        Expression tagEq = new Equals(
+            Source.EMPTY,
+            new ReferenceAttribute(Source.EMPTY, "tag", DataType.INTEGER),
+            new Literal(Source.EMPTY, 5, DataType.INTEGER),
+            null
+        );
+        FormatReader reader = new ParquetFormatReader(blockFactory, true).withPushedFilter(
+            new ParquetPushedExpressions(List.of(idEq, tagEq))
+        ).withDeclaredTypeColumns(Set.of("tag"));
+
+        int batches = 0;
+        int rows = 0;
+        try (
+            CloseableIterator<Page> iter = reader.read(
+                createStorageObject(parquetData),
+                FormatReadContext.builder()
+                    .projectedColumns(List.of("id", "tag"))
+                    .readSchema(declared)
+                    .errorPolicy(ErrorPolicy.STRICT)
+                    .sharedErrorBudget(SharedErrorBudget.forPolicy(ErrorPolicy.STRICT, "staged_full_batch.parquet"))
+                    .batchSize(batchSize)
+                    .rowLimit(rowLimit)
+                    .build()
+            )
+        ) {
+            while (iter.hasNext()) {
+                Page page = iter.next();
+                try {
+                    batches++;
+                    rows += page.getPositionCount();
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        assertThat("emitted rowLimit", rows, equalTo(rowLimit));
+        assertThat("staged predicate LIMIT must decode full batchSize batches", batches, equalTo(expectedBatches));
+    }
+
+    public void testFallibleCastPredicateRowLimitDecodesFullBatches() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("tag")
+            .named("test_schema");
+        int totalRows = 20_000;
+        int batchSize = 4096;
+        int rowLimit = 10;
+        int matchStart = 19_980;
+        int matchEnd = matchStart + rowLimit;
+        int expectedBatches = (totalRows + batchSize - 1) / batchSize;
+
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            List<Group> groups = new ArrayList<>(totalRows);
+            for (int i = 0; i < totalRows; i++) {
+                Group g = factory.newGroup();
+                String tag = i == matchEnd ? "bad_tag" : (i >= matchStart && i < matchEnd ? "777" : "1");
+                g.add("tag", tag);
+                groups.add(g);
+            }
+            return groups;
+        });
+
+        List<DatasetField> declared = List.of(DatasetField.value("tag", DataType.INTEGER, true));
+        Expression tagEq = new Equals(
+            Source.EMPTY,
+            new ReferenceAttribute(Source.EMPTY, "tag", DataType.INTEGER),
+            new Literal(Source.EMPTY, 777, DataType.INTEGER),
+            null
+        );
+        FormatReader reader = new ParquetFormatReader(blockFactory, true).withPushedFilter(new ParquetPushedExpressions(List.of(tagEq)))
+            .withDeclaredTypeColumns(Set.of("tag"));
+
+        int batches = 0;
+        int rows = 0;
+        try (
+            CloseableIterator<Page> iter = reader.read(
+                createStorageObject(parquetData),
+                FormatReadContext.builder()
+                    .projectedColumns(List.of("tag"))
+                    .readSchema(declared)
+                    .errorPolicy(ErrorPolicy.STRICT)
+                    .sharedErrorBudget(SharedErrorBudget.forPolicy(ErrorPolicy.STRICT, "fallible_full_batch.parquet"))
+                    .batchSize(batchSize)
+                    .rowLimit(rowLimit)
+                    .build()
+            )
+        ) {
+            while (iter.hasNext()) {
+                Page page = iter.next();
+                try {
+                    batches++;
+                    rows += page.getPositionCount();
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        assertThat("emitted rowLimit", rows, equalTo(rowLimit));
+        assertThat("fallible-cast predicate LIMIT must decode full batchSize batches", batches, equalTo(expectedBatches));
+    }
+
+    public void testSkipRowRowLimitDecodesFullBatches() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("bad_int")
+            .named("test_schema");
+        int totalRows = 20_000;
+        int batchSize = 4096;
+        int rowLimit = 10;
+        int validStart = totalRows - rowLimit;
+        int expectedBatches = (totalRows + batchSize - 1) / batchSize;
+
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            List<Group> groups = new ArrayList<>(totalRows);
+            for (int i = 0; i < totalRows; i++) {
+                Group g = factory.newGroup();
+                g.add("id", (long) i);
+                g.add("bad_int", i >= validStart ? String.valueOf(i - validStart + 1) : "bad");
+                groups.add(g);
+            }
+            return groups;
+        });
+
+        List<DatasetField> declared = List.of(
+            DatasetField.value("id", DataType.LONG, false),
+            DatasetField.value("bad_int", DataType.INTEGER, true)
+        );
+        ErrorPolicy policy = new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, totalRows, 0.0, false);
+        FormatReader reader = new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(Set.of("bad_int"));
+
+        int batches = 0;
+        List<Integer> values = new ArrayList<>();
+        try (
+            CloseableIterator<Page> iter = reader.read(
+                createStorageObject(parquetData),
+                FormatReadContext.builder()
+                    .projectedColumns(List.of("id", "bad_int"))
+                    .readSchema(declared)
+                    .errorPolicy(policy)
+                    .sharedErrorBudget(SharedErrorBudget.forPolicy(policy, "skip_row_full_batch.parquet"))
+                    .informationalWarningSink(w -> {})
+                    .batchSize(batchSize)
+                    .rowLimit(rowLimit)
+                    .build()
+            )
+        ) {
+            while (iter.hasNext()) {
+                Page page = iter.next();
+                try {
+                    batches++;
+                    IntBlock badIntBlock = page.getBlock(1);
+                    for (int pos = 0; pos < page.getPositionCount(); pos++) {
+                        values.add(badIntBlock.getInt(pos));
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        assertThat(values, equalTo(List.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)));
+        assertThat("skip_row LIMIT must decode full batchSize batches", batches, equalTo(expectedBatches));
+    }
+
+    public void testLateMatStrictIsNullDoesNotMatchDeferredCastFailure() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("tag")
+            .named("test_schema");
+        int rowLimit = 10;
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            List<Group> groups = new ArrayList<>(12);
+            for (int i = 0; i < 12; i++) {
+                Group g = factory.newGroup();
+                if (i == rowLimit) {
+                    g.add("tag", "bad_tag");
+                }
+                groups.add(g);
+            }
+            return groups;
+        });
+
+        List<DatasetField> declared = List.of(DatasetField.value("tag", DataType.INTEGER, true));
+        Expression tagIsNull = new IsNull(Source.EMPTY, new ReferenceAttribute(Source.EMPTY, "tag", DataType.INTEGER));
+        FormatReader reader = new ParquetFormatReader(blockFactory, true).withPushedFilter(new ParquetPushedExpressions(List.of(tagIsNull)))
+            .withDeclaredTypeColumns(Set.of("tag"));
+
+        int rows = 0;
+        try (
+            CloseableIterator<Page> iter = reader.read(
+                createStorageObject(parquetData),
+                FormatReadContext.builder()
+                    .projectedColumns(List.of("tag"))
+                    .readSchema(declared)
+                    .errorPolicy(ErrorPolicy.STRICT)
+                    .sharedErrorBudget(SharedErrorBudget.forPolicy(ErrorPolicy.STRICT, "strict_is_null.parquet"))
+                    .batchSize(64)
+                    .rowLimit(rowLimit)
+                    .build()
+            )
+        ) {
+            while (iter.hasNext()) {
+                Page page = iter.next();
+                try {
+                    rows += page.getPositionCount();
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        assertThat(rows, equalTo(rowLimit));
+
+        // Same query with bad_tag at row 5 (before the 10th survivor) must still throw.
+        byte[] badBeforeLimit = createParquetFile(schema, factory -> {
+            List<Group> groups = new ArrayList<>(12);
+            for (int i = 0; i < 12; i++) {
+                Group g = factory.newGroup();
+                if (i == 5) {
+                    g.add("tag", "bad_tag");
+                }
+                groups.add(g);
+            }
+            return groups;
+        });
+        expectThrows(RuntimeException.class, () -> {
+            try (
+                CloseableIterator<Page> iter = reader.read(
+                    createStorageObject(badBeforeLimit),
+                    FormatReadContext.builder()
+                        .projectedColumns(List.of("tag"))
+                        .readSchema(declared)
+                        .errorPolicy(ErrorPolicy.STRICT)
+                        .sharedErrorBudget(SharedErrorBudget.forPolicy(ErrorPolicy.STRICT, "strict_is_null_fail.parquet"))
+                        .batchSize(64)
+                        .rowLimit(rowLimit)
+                        .build()
+                )
+            ) {
+                while (iter.hasNext()) {
+                    iter.next().releaseBlocks();
+                }
+            }
+        });
     }
 
     public void testBaselineSkipRowRowLimitTruncatesFullBatch() throws Exception {

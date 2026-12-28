@@ -14,6 +14,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 
 import java.util.HashMap;
@@ -197,6 +198,11 @@ final class RowExpansion implements RowEmitter {
         // row is one error when it is dropped or loses an element, however many elements and whichever batch they are in.
         @Override
         public Emitted emit(Block[] blocks, ReadRows rows) {
+            return emit(blocks, rows, FormatReader.NO_LIMIT);
+        }
+
+        @Override
+        public Emitted emit(Block[] blocks, ReadRows rows, int outputLimit) {
             assert expander.continuesRow() == false : "a batch that continues a row is the rest of that row";
             try (ListExpander.Expanded expanded = readChildren(() -> expander.read(rows.kept(), rows.keptCount(), blockFactory))) {
                 releaseHeldRow();
@@ -204,7 +210,13 @@ final class RowExpansion implements RowEmitter {
                     holdRow(blocks, rows.keptCount() - 1);
                 }
                 continuedRowIsError = expanded.lastRowGoesOn() && expanded.lastRowLosesElements();
-                return new Emitted(expand(blocks, expanded), rows.read(), rows.failed() + expanded.rowsLosingElements());
+                int[] expandedRows = expanded.rows();
+                int boundary = -1;
+                if (outputLimit != FormatReader.NO_LIMIT && expandedRows.length >= outputLimit) {
+                    int keptIdx = expandedRows[outputLimit - 1];
+                    boundary = rows.kept() == null ? keptIdx : rows.kept()[keptIdx];
+                }
+                return new Emitted(expand(blocks, expanded), rows.read(), rows.failed() + expanded.rowsLosingElements(), boundary);
             }
         }
 

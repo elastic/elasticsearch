@@ -22,6 +22,7 @@ import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.core.QlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
@@ -41,6 +42,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 
@@ -338,10 +340,36 @@ public class OrcStorageObjectAdapter extends FileSystem {
                         }
                     }
                 } catch (ExecutionException e) {
-                    if (e.getCause() instanceof CircuitBreakingException cbe) {
+                    Throwable cause = e.getCause();
+                    if (cause instanceof CircuitBreakingException cbe) {
                         throw cbe;
                     }
-                    logger.debug("footer cache load failed; retrying direct I/O", e.getCause());
+                    if (cause instanceof InterruptedIOException iioe) {
+                        throw iioe;
+                    }
+                    if (cause instanceof InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        InterruptedIOException iioe = new InterruptedIOException("Interrupted while reading external source");
+                        iioe.initCause(ie);
+                        throw iioe;
+                    }
+                    if (cause instanceof CancellationException ce) {
+                        throw ce;
+                    }
+                    if (cause instanceof TaskCancelledException tce) {
+                        throw tce;
+                    }
+                    if (cause instanceof Error err) {
+                        throw err;
+                    }
+                    if (Thread.currentThread().isInterrupted()) {
+                        InterruptedIOException iioe = new InterruptedIOException("Interrupted while reading external source");
+                        if (cause != null) {
+                            iioe.initCause(cause);
+                        }
+                        throw iioe;
+                    }
+                    logger.debug("footer cache load failed; retrying direct I/O", cause);
                 }
             }
 

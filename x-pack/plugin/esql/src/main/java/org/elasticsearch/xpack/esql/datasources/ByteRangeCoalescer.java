@@ -12,8 +12,9 @@ import java.util.Comparator;
 import java.util.List;
 
 /**
- * Pure byte-range coalescing logic shared by columnar format readers (Parquet, ORC) without
- * creating cross-dependencies between sibling format plugins.
+ * Pure byte-range coalescing logic for columnar format readers, placed in {@code esql} so
+ * sibling format plugins can share it without creating cross-plugin dependencies. Currently used
+ * by Parquet's {@code CoalescedRangeReader}.
  */
 public final class ByteRangeCoalescer {
 

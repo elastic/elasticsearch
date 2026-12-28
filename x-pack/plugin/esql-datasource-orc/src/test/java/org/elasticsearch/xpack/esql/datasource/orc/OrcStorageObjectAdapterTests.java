@@ -16,6 +16,7 @@ import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.QlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.datasources.DrainSimulatingStorageObject;
@@ -36,6 +37,7 @@ import java.io.InputStream;
 import java.io.InterruptedIOException;
 import java.nio.ByteBuffer;
 import java.time.Instant;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
@@ -586,6 +588,204 @@ public class OrcStorageObjectAdapterTests extends ESTestCase {
         savedListener.get().onResponse(late);
         assertEquals("breaker bytes must return to 0 after late response", 0L, breakerBytes.get());
         assertArrayEquals("late callback must not write into cancelled target buffer", new byte[16], target);
+    }
+
+    public void testColdFooterInterruptPropagatesWithoutSecondRead() throws Exception {
+        byte[] data = new byte[64];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = (byte) (i + 1);
+        }
+        int tailLen = 16;
+        int tailPos = data.length - tailLen;
+        AtomicLong breakerBytes = new AtomicLong();
+        CircuitBreaker trackingBreaker = trackingBreaker(breakerBytes);
+
+        AtomicInteger attempts = new AtomicInteger();
+        CountDownLatch started = new CountDownLatch(1);
+        AtomicBoolean cancelled = new AtomicBoolean();
+        AtomicReference<ActionListener<DirectReadBuffer>> savedListener = new AtomicReference<>();
+        AtomicReference<DirectBufferFactory> savedFactory = new AtomicReference<>();
+        StorageObject versioned = new StorageObject() {
+            @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+            @Override
+            public String version() {
+                return "v1";
+            }
+
+            @Override
+            public StorageIdentity storageIdentity() {
+                return NOOP_IDENTITY;
+            }
+
+            @Override
+            public InputStream newStream() {
+                throw new AssertionError("newStream() must not be called");
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) {
+                throw new AssertionError("newStream(pos, len) must not be called");
+            }
+
+            @Override
+            public Releasable startReadBytesAsync(
+                long position,
+                long length,
+                DirectBufferFactory factory,
+                Executor executor,
+                ActionListener<DirectReadBuffer> listener
+            ) {
+                int attempt = attempts.incrementAndGet();
+                if (attempt == 1) {
+                    savedFactory.set(factory);
+                    savedListener.set(listener);
+                    started.countDown();
+                    return () -> cancelled.set(true);
+                }
+                // Simulate an inline retry completion succeeding if the adapter erroneously falls through.
+                try {
+                    DirectReadBuffer drb = factory.allocateWritableWindow((int) length);
+                    drb.buffer().put(data, (int) position, (int) length).flip();
+                    listener.onResponse(drb);
+                } catch (Exception e) {
+                    listener.onFailure(e);
+                }
+                return () -> {};
+            }
+
+            @Override
+            public long length() {
+                return data.length;
+            }
+
+            @Override
+            public Instant lastModified() {
+                return Instant.now();
+            }
+
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public StoragePath path() {
+                return StoragePath.of("memory://cold-footer-interrupt.orc");
+            }
+        };
+
+        OrcStorageObjectAdapter adapter = new OrcStorageObjectAdapter(versioned, footerByteCache, trackingBreaker);
+        byte[] target = new byte[tailLen];
+        AtomicReference<Throwable> thrown = new AtomicReference<>();
+        AtomicBoolean interruptFlag = new AtomicBoolean();
+        Thread reader = new Thread(() -> {
+            try (FSDataInputStream stream = adapter.open(new Path("memory://cold-footer-interrupt.orc"))) {
+                stream.readFully(tailPos, target);
+            } catch (Throwable t) {
+                thrown.set(t);
+                interruptFlag.set(Thread.currentThread().isInterrupted());
+            }
+        });
+        reader.start();
+        assertTrue(started.await(5, TimeUnit.SECONDS));
+        reader.interrupt();
+        reader.join(5_000L);
+        assertFalse(reader.isAlive());
+        assertEquals("interrupted cold footer read must not start a second GET", 1, attempts.get());
+        assertTrue("handle must be cancelled on interrupt", cancelled.get());
+        assertTrue("interrupt status must be preserved", interruptFlag.get());
+        assertThat(thrown.get(), Matchers.instanceOf(InterruptedIOException.class));
+
+        DirectReadBuffer late = savedFactory.get().allocateWritableWindow(tailLen);
+        late.buffer().put(data, tailPos, tailLen).flip();
+        savedListener.get().onResponse(late);
+        assertEquals("breaker bytes must return to 0 after late response", 0L, breakerBytes.get());
+        assertArrayEquals("late callback must not write into cancelled target buffer", new byte[tailLen], target);
+    }
+
+    public void testColdFooterCancellationPropagatesWithoutSecondRead() throws Exception {
+        byte[] data = new byte[64];
+        int tailLen = 16;
+        int tailPos = data.length - tailLen;
+
+        for (Exception cancellation : new Exception[] { new TaskCancelledException("cancelled"), new CancellationException("cancelled") }) {
+            AtomicInteger attempts = new AtomicInteger();
+            StorageObject versioned = new StorageObject() {
+                @Override
+                public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+                @Override
+                public String version() {
+                    return "v-" + cancellation.getClass().getSimpleName();
+                }
+
+                @Override
+                public StorageIdentity storageIdentity() {
+                    return NOOP_IDENTITY;
+                }
+
+                @Override
+                public InputStream newStream() {
+                    throw new AssertionError("newStream() must not be called");
+                }
+
+                @Override
+                public InputStream newStream(long position, long length) {
+                    throw new AssertionError("newStream(pos, len) must not be called");
+                }
+
+                @Override
+                public Releasable startReadBytesAsync(
+                    long position,
+                    long length,
+                    DirectBufferFactory factory,
+                    Executor executor,
+                    ActionListener<DirectReadBuffer> listener
+                ) {
+                    if (attempts.incrementAndGet() == 1) {
+                        listener.onFailure(cancellation);
+                        return () -> {};
+                    }
+                    try {
+                        DirectReadBuffer drb = factory.allocateWritableWindow((int) length);
+                        drb.buffer().put(data, (int) position, (int) length).flip();
+                        listener.onResponse(drb);
+                    } catch (Exception e) {
+                        listener.onFailure(e);
+                    }
+                    return () -> {};
+                }
+
+                @Override
+                public long length() {
+                    return data.length;
+                }
+
+                @Override
+                public Instant lastModified() {
+                    return Instant.now();
+                }
+
+                @Override
+                public boolean exists() {
+                    return true;
+                }
+
+                @Override
+                public StoragePath path() {
+                    return StoragePath.of("memory://cold-footer-cancel-" + cancellation.getClass().getSimpleName() + ".orc");
+                }
+            };
+
+            OrcStorageObjectAdapter adapter = new OrcStorageObjectAdapter(versioned, footerByteCache, NoopCircuitBreaker.INSTANCE);
+            try (FSDataInputStream stream = adapter.open(new Path(versioned.path().toString()))) {
+                Exception thrown = expectThrows(cancellation.getClass(), () -> stream.readFully(tailPos, new byte[tailLen]));
+                assertSame(cancellation, thrown);
+            }
+            assertEquals("cancelled cold footer read must not start a second GET", 1, attempts.get());
+        }
     }
 
     public void testZeroLengthEofAndShortReadSemantics() throws IOException {

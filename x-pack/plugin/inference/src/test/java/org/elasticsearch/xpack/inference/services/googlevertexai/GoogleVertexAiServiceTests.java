@@ -1158,7 +1158,7 @@ public class GoogleVertexAiServiceTests extends InferenceServiceTestCase {
                                    "supported_task_types": ["text_embedding", "rerank", "completion", "chat_completion"]
                                },
                                "project_id": {
-                                   "description": "The GCP Project ID which has Vertex AI API(s) enabled. For more information on the URL, refer to the {geminiVertexAIDocs}.",
+                                   "description": "The GCP Project ID which has Vertex AI API(s) enabled. For more information on the URL, refer to the {geminiVertexAIDocs}. Ignored for completion and chat completion if a URL and streaming URL are provided.",
                                    "label": "GCP Project",
                                    "required": true,
                                    "sensitive": false,
@@ -1203,7 +1203,7 @@ public class GoogleVertexAiServiceTests extends InferenceServiceTestCase {
                                    "supported_task_types": ["completion", "chat_completion"]
                                },
                                "model_id": {
-                                   "description": "ID of the LLM you're using.",
+                                   "description": "ID of the LLM you're using. For completion and chat completion with a URL and streaming URL, set it to the model targeted by the URLs, as requests may only override the model with this value.",
                                    "label": "Model ID",
                                    "required": true,
                                    "sensitive": false,

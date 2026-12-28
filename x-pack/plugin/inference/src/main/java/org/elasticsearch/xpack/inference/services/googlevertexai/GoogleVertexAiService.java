@@ -354,7 +354,9 @@ public class GoogleVertexAiService extends SenderService<GoogleVertexAiModel> im
                 // For rerank it is optional, for text_embedding it is required
                 configurationMap.put(
                     MODEL_ID,
-                    new SettingsConfiguration.Builder(SUPPORTED_TASK_TYPES).setDescription("ID of the LLM you're using.")
+                    new SettingsConfiguration.Builder(SUPPORTED_TASK_TYPES).setDescription("""
+                        ID of the LLM you're using. For completion and chat completion with a URL and streaming URL, \
+                        set it to the model targeted by the URLs, as requests may only override the model with this value.""")
                         .setLabel("Model ID")
                         .setRequired(true)
                         .setSensitive(false)
@@ -382,7 +384,8 @@ public class GoogleVertexAiService extends SenderService<GoogleVertexAiModel> im
                     PROJECT_ID,
                     new SettingsConfiguration.Builder(SUPPORTED_TASK_TYPES).setDescription("""
                         The GCP Project ID which has Vertex AI API(s) enabled. For more information on the URL, \
-                        refer to the {geminiVertexAIDocs}.""")
+                        refer to the {geminiVertexAIDocs}. \
+                        Ignored for completion and chat completion if a URL and streaming URL are provided.""")
                         .setLabel("GCP Project")
                         .setRequired(true)
                         .setSensitive(false)

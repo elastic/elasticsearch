@@ -173,23 +173,9 @@ tests:
 - class: org.elasticsearch.upgrades.MlMappingsUpgradeIT
   method: testMappingsUpgrade {upgradedNodes=3}
   issue: https://github.com/elastic/elasticsearch/issues/159043
-# Lucene 11 ALL dropped DEPRECATED_COMPLEMENT (0x10000). Search/EQL/ES|QL still
-# serialize flags_value/syntaxFlags 65791; ~(X) in wildcard-field random regex
-# is the query path, not Automatons (https://github.com/elastic/elasticsearch/issues/162974).
-- class: org.elasticsearch.xpack.wildcard.mapper.WildcardFieldMapperTests
-  method: testSearchResultsVersusKeywordField
-  issue: https://github.com/elastic/elasticsearch/issues/162974
-- class: org.elasticsearch.xpack.eql.planner.QueryTranslatorSpecTests
-  methods:
-    - test {regexSingleArgInsensitive}
-    - test {regexMultiArgInsensitive}
-    - test {regexMultiMultiArgVariantInsensitive}
-  issue: https://github.com/elastic/elasticsearch/issues/162974
-- class: org.elasticsearch.xpack.esql.optimizer.PhysicalPlanOptimizerTests
-  methods:
-    - testPushDownLowerCaseChangeRLike
-    - testPushDownUpperCaseChangeRLike
-  issue: https://github.com/elastic/elasticsearch/issues/162974
+# The regexp query drops the complement flag (0x10000) until the field types use
+# RegexpComplement, so the wildcard field gets syntaxFlags 255, not 65791
+# (https://github.com/elastic/elasticsearch/issues/162974).
 - class: org.elasticsearch.xpack.esql.qa.single_node.PushQueriesStringIT
   methods:
     - testRLike {WILDCARD}

@@ -10,6 +10,7 @@ package org.elasticsearch.search.suggest.completion;
 
 import org.apache.lucene.search.suggest.document.CompletionQuery;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.lucene.RegexpComplement;
 import org.elasticsearch.common.unit.Fuzziness;
 import org.elasticsearch.index.mapper.CompletionFieldMapper;
 import org.elasticsearch.index.query.SearchExecutionContext;
@@ -85,7 +86,10 @@ public class CompletionSuggestionContext extends SuggestionSearchContext.Suggest
             if (regexOptions == null) {
                 regexOptions = RegexOptions.builder().build();
             }
-            query = fieldType.regexpQuery(getRegex(), regexOptions.getFlagsValue(), regexOptions.getMaxDeterminizedStates());
+            // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/162974): build the regexp with RegexpComplement
+            // instead of dropping COMPLEMENT, which Lucene 11 rejects as an unknown syntax flag; until then ~ is a literal here.
+            int flags = regexOptions.getFlagsValue() & ~RegexpComplement.COMPLEMENT;
+            query = fieldType.regexpQuery(getRegex(), flags, regexOptions.getMaxDeterminizedStates());
         } else if (getText() != null) {
             query = createCompletionQuery(getText(), fieldType);
         } else {

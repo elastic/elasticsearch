@@ -71,6 +71,7 @@ import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.lucene.RegexpComplement;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -462,9 +463,6 @@ public class WildcardFieldMapperTests extends MapperTestCase {
         assertThat(td.totalHits.value(), equalTo(count));
     }
 
-    // TODO: LUCENE11 ~ is a literal; the random regex generator can emit @&~(doesnotexist.+)
-    // (old complement). Unmute when ES restores ~(X) via Operations.complement or that
-    // generator branch is removed (https://github.com/elastic/elasticsearch/issues/162974).
     public void testSearchResultsVersusKeywordField() throws IOException {
         Directory dir = newDirectory();
         IndexWriterConfig iwc = newIndexWriterConfig(WildcardFieldMapper.WILDCARD_ANALYZER_7_10);
@@ -1975,8 +1973,10 @@ public class WildcardFieldMapperTests extends MapperTestCase {
         }
 
         // Assert our randomly generated regex actually matches the provided raw input.
-        RegExp regex = new RegExp(result.toString(), RegExp.ALL);
-        Automaton automaton = Operations.determinize(regex.toAutomaton(), Operations.DEFAULT_DETERMINIZE_WORK_LIMIT);
+        Automaton automaton = Operations.determinize(
+            RegexpComplement.toAutomaton(result.toString(), RegexpComplement.ALL, 0),
+            Operations.DEFAULT_DETERMINIZE_WORK_LIMIT
+        );
         ByteRunAutomaton bytesMatcher = new ByteRunAutomaton(automaton);
         BytesRef br = new BytesRef(randomValue);
         assertTrue(

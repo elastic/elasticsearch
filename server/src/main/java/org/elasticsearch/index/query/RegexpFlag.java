@@ -10,6 +10,7 @@ package org.elasticsearch.index.query;
 
 import org.apache.lucene.util.automaton.RegExp;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.lucene.RegexpComplement;
 import org.elasticsearch.core.UpdateForV10;
 
 import java.util.Locale;
@@ -37,13 +38,14 @@ public enum RegexpFlag {
     INTERSECTION(RegExp.INTERSECTION),
 
     /**
-     * Historical Lucene {@code ~&lt;expression&gt;} complement flag. Lucene 11 no longer
-     * supports that operator; the bit is kept so existing {@code flags} values still parse.
+     * Enables complement expression of the form: {@code ~&lt;expression&gt;}
+     * Lucene 11 removed the operator, so this is the bit Lucene 10 used for it, which keeps the flags
+     * sent between nodes of different versions the same. For now the regexp query and the completion
+     * suggester drop it, so {@code ~} is a literal there (see the TODOs at those call sites).
+     * https://github.com/elastic/elasticsearch/issues/162974
      */
-    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/162974):
-    // remove COMPLEMENT from the public regexp flags API
     @UpdateForV10(owner = UpdateForV10.Owner.SEARCH_FOUNDATIONS)
-    COMPLEMENT(0x0002),
+    COMPLEMENT(RegexpComplement.COMPLEMENT),
 
     /**
      * Enables empty language expression: {@code #}
@@ -68,7 +70,7 @@ public enum RegexpFlag {
     /**
      * Enables all available option flags
      */
-    ALL(RegExp.ALL);
+    ALL(RegexpComplement.ALL);
 
     final int value;
 

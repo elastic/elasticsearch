@@ -279,6 +279,8 @@ public class RegexpQueryBuilder extends LeafQueryBuilder<RegexpQueryBuilder> imp
 
         int matchFlagsValue = caseInsensitive ? RegExp.CASE_INSENSITIVE : 0;
         // For BWC we mask irrelevant bits (RegExp changed ALL from 0xffff to 0xff)
+        // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/162974): keep RegexpComplement.COMPLEMENT once
+        // the field types build regexps with RegexpComplement; until then ~ is a literal here.
         int sanitisedSyntaxFlag = syntaxFlagsValue & RegExp.ALL;
 
         MappedFieldType fieldType = context.getFieldType(fieldName);

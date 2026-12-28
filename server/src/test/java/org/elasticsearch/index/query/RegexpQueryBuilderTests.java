@@ -113,6 +113,15 @@ public class RegexpQueryBuilderTests extends AbstractQueryTestCase<RegexpQueryBu
         assertEquals(json, 20000, parsed.maxDeterminizedStates());
     }
 
+    public void testFlagValuesMatchLucene10() {
+        // nodes on Lucene 10 send and expect these values, so they must not change
+        assertEquals(0x10000, RegexpFlag.COMPLEMENT.value());
+        assertEquals(65791, RegexpFlag.ALL.value());
+        assertEquals(65791, RegexpQueryBuilder.DEFAULT_FLAGS_VALUE);
+        assertEquals(65791, RegexpFlag.resolveValue("ALL"));
+        assertEquals(0x10001, RegexpFlag.resolveValue("INTERSECTION|COMPLEMENT"));
+    }
+
     public void testNumeric() throws Exception {
         RegexpQueryBuilder query = new RegexpQueryBuilder(INT_FIELD_NAME, "12");
         SearchExecutionContext context = createSearchExecutionContext();

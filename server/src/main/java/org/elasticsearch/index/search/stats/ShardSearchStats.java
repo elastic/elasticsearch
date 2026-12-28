@@ -232,33 +232,14 @@ public final class ShardSearchStats implements SearchOperationListener {
      * {@code shards.size()} {@code weights}, or equally when they are all 0.
      */
     public static void charge(List<ShardSearchStats> shards, long[] weights, long nanos, long cpuNanos, long finishNanos) {
-        assert nanos >= 0 : nanos;
-        assert cpuNanos >= 0 && cpuNanos <= nanos : cpuNanos + " of " + nanos;
         assert weights.length >= shards.size() : weights.length + " < " + shards.size();
-        double totalWeight = 0.0;
-        for (int i = 0; i < shards.size(); i++) {
-            assert weights[i] >= 0 : weights[i];
-            totalWeight += weights[i];
-        }
-        if (totalWeight == 0.0) {
-            charge(shards, nanos, cpuNanos, finishNanos);
-            return;
-        }
-        // rounds the cumulative shares, so the shares add up to nanos and cpuNanos, but no shard gets more CPU time than time
-        double weightSoFar = 0.0;
-        long charged = 0;
-        long cpuCharged = 0;
-        for (int i = 0; i < shards.size(); i++) {
-            weightSoFar += weights[i];
-            double fraction = weightSoFar / totalWeight;
-            long upTo = Math.min(nanos, Math.round(nanos * fraction));
-            if (upTo > charged) {
-                long cpu = Math.min(Math.min(cpuNanos, Math.round(cpuNanos * fraction)) - cpuCharged, upTo - charged);
-                shards.get(i).accumulateSearchLoad(upTo - charged, cpu, finishNanos);
-                charged = upTo;
-                cpuCharged += cpu;
-            }
-        }
+        split(
+            shards.size(),
+            i -> weights[i],
+            nanos,
+            cpuNanos,
+            (i, shareNanos, shareCpuNanos) -> shards.get(i).accumulateSearchLoad(shareNanos, shareCpuNanos, finishNanos)
+        );
     }
 
     /**

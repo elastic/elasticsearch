@@ -100,11 +100,8 @@ public class IncrementalBulkService {
     /**
      * The most that the responses to the incremental bulk requests of one connection may retain on the heap while the client has not
      * read them yet. A response is held for as long as the client takes to read it, which for a client that does not is forever, and
-     * nothing else bounds it. A connection that exceeds this limit is closed, which fails the responses that it holds and so releases
-     * them. A negative value means no limit.
-     * <p>
-     * The limit is per connection, since a node cannot tell which client is behind a connection, for instance when there is a proxy in
-     * between. It counts what {@link Handler} accounts for, which is the serialized causes of failed items, see {@link SerializedException}.
+     * nothing else bounds it. A connection that exceeds this limit is closed, which drops the responses accumulated so far. A negative
+     * value means no limit.
      */
     public static final Setting<ByteSizeValue> MAX_RETAINED_RESPONSE_SIZE = Setting.byteSizeSetting(
         "rest.incremental_bulk.max_retained_response_size",

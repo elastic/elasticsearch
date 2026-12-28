@@ -1,7 +1,6 @@
 // Tests for the EQL source command, which delegates execution to the EQL engine and exposes the results as
 // typed columns (the target index's field-caps mapping, one column per field). Assertions pipe the EQL output
 // through downstream ES|QL (WHERE / STATS / KEEP / SORT) to show that EQL composes as a regular typed source.
-// The command is snapshot-only.
 
 eventQueryCountsMatchingEvents
 required_capability: eql_command
@@ -264,8 +263,8 @@ n:long | present:long
 
 // -----------------------------------------------------------------------------------------------------
 // EQL as a first-class source command in composition contexts: subquery, WHERE IN (subquery), FORK
-// upstream, and a view whose body is an EQL command. All snapshot-only. Mixed/multi-cluster specs skip
-// on the eql_in_subquery / views capabilities.
+// upstream, and a view whose body is an EQL command. Mixed/multi-cluster specs skip on the eql_in_subquery /
+// views capabilities.
 // -----------------------------------------------------------------------------------------------------
 
 subquerySourceIsEqlCommand
@@ -478,8 +477,8 @@ powershell.exe | 200      | French
 // as a typed long column (also indexed as _id) and aliases event.category -> event_type so bare
 // "process where ..." resolves under the EQL defaults. Order-independent cases SORT by serial_event_id;
 // order-sensitive ones (head/tail/sequence/sample) pass WITH {"tiebreaker_field": "serial_event_id"} and
-// assert the EQL engine's expected order verbatim. Snapshot-only (required_capability: eql_command); these
-// run in the live QA REST csv-spec suites, not the in-JVM CsvIT.
+// assert the EQL engine's expected order verbatim. These run in the live QA REST csv-spec suites, not the
+// in-JVM CsvIT.
 ///////////////////////////////////////////////////////////////////////////////////////////////////////
 
 eventQueryEqual
@@ -700,10 +699,12 @@ _sequence:long |id:long
 ;
 
 // EQL test_sample.toml: simpleIpAsKey -> [28, 31], join_keys ["10.0.0.1"] (sample2.ip joined to sample3.host_ip).
+// Unlike the toml, the first stage filters on host: events 28 and 29 both match [success where true] by ip and
+// a sample may pick either, depending on how the shards are laid out (https://github.com/elastic/elasticsearch/issues/167064).
 sampleSimpleIpAsKey
 required_capability: eql_command
 required_capability: eql_command_size_independent_of_limit
-EQL sample1,sample2,sample3 "sample [success where true] by ip [alert where startsWith~(os,\"win\")] by host_ip" METADATA _id | LIMIT 100 | EVAL id = TO_LONG(_id) | KEEP _sequence, id;
+EQL sample1,sample2,sample3 "sample [success where host == \"doom\"] by ip [alert where startsWith~(os,\"win\")] by host_ip" METADATA _id | LIMIT 100 | EVAL id = TO_LONG(_id) | KEEP _sequence, id;
 warning:Line 1:1: EQL query used the default size of [10] matches. Set WITH {\"size\": n} to return more.
 
 _sequence:long |id:long

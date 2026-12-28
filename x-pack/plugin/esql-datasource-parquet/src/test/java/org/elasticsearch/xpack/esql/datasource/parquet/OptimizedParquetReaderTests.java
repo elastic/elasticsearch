@@ -1662,6 +1662,103 @@ public class OptimizedParquetReaderTests extends ESTestCase {
         assertThat("fallible-cast predicate LIMIT must decode full batchSize batches", batches, equalTo(expectedBatches));
     }
 
+    public void testStrictKeywordDatetimePredicateDefersErrorPastLimit() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("ts")
+            .named("test_schema");
+        int totalRows = 20_000;
+        int batchSize = 4096;
+        int rowLimit = 10;
+        int matchStart = 19_980;
+        int matchEnd = matchStart + rowLimit;
+        int expectedBatches = (totalRows + batchSize - 1) / batchSize;
+
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            List<Group> groups = new ArrayList<>(totalRows);
+            for (int i = 0; i < totalRows; i++) {
+                Group g = factory.newGroup();
+                String ts = i == matchEnd
+                    ? "not-a-date"
+                    : (i >= matchStart && i < matchEnd ? "2021-01-01T00:00:00Z" : "2019-01-01T00:00:00Z");
+                g.add("ts", ts);
+                groups.add(g);
+            }
+            return groups;
+        });
+
+        List<DatasetField> declared = List.of(DatasetField.value("ts", DataType.DATETIME, true));
+        long thresholdMillis = Instant.parse("2020-01-01T00:00:00Z").toEpochMilli();
+        Expression tsGt = new GreaterThan(
+            Source.EMPTY,
+            new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME),
+            new Literal(Source.EMPTY, thresholdMillis, DataType.DATETIME),
+            null
+        );
+        FormatReader reader = new ParquetFormatReader(blockFactory, true).withPushedFilter(new ParquetPushedExpressions(List.of(tsGt)))
+            .withDeclaredTypeColumns(Set.of("ts"));
+
+        int batches = 0;
+        int rows = 0;
+        try (
+            CloseableIterator<Page> iter = reader.read(
+                createStorageObject(parquetData),
+                FormatReadContext.builder()
+                    .projectedColumns(List.of("ts"))
+                    .readSchema(declared)
+                    .errorPolicy(ErrorPolicy.STRICT)
+                    .sharedErrorBudget(SharedErrorBudget.forPolicy(ErrorPolicy.STRICT, "strict_datetime_limit.parquet"))
+                    .batchSize(batchSize)
+                    .rowLimit(rowLimit)
+                    .build()
+            )
+        ) {
+            while (iter.hasNext()) {
+                Page page = iter.next();
+                try {
+                    batches++;
+                    rows += page.getPositionCount();
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        assertThat("emitted rowLimit", rows, equalTo(rowLimit));
+        assertThat("keyword->datetime predicate LIMIT must decode full batchSize batches", batches, equalTo(expectedBatches));
+
+        // Bad date before the 10th match must still throw under STRICT.
+        byte[] badBeforeLimit = createParquetFile(schema, factory -> {
+            List<Group> groups = new ArrayList<>(20);
+            for (int i = 0; i < 20; i++) {
+                Group g = factory.newGroup();
+                String ts = i == 5 ? "not-a-date" : "2021-01-01T00:00:00Z";
+                g.add("ts", ts);
+                groups.add(g);
+            }
+            return groups;
+        });
+        expectThrows(RuntimeException.class, () -> {
+            try (
+                CloseableIterator<Page> iter = reader.read(
+                    createStorageObject(badBeforeLimit),
+                    FormatReadContext.builder()
+                        .projectedColumns(List.of("ts"))
+                        .readSchema(declared)
+                        .errorPolicy(ErrorPolicy.STRICT)
+                        .sharedErrorBudget(SharedErrorBudget.forPolicy(ErrorPolicy.STRICT, "strict_datetime_fail.parquet"))
+                        .batchSize(batchSize)
+                        .rowLimit(rowLimit)
+                        .build()
+                )
+            ) {
+                while (iter.hasNext()) {
+                    iter.next().releaseBlocks();
+                }
+            }
+        });
+    }
+
     public void testSkipRowRowLimitDecodesFullBatches() throws Exception {
         MessageType schema = Types.buildMessage()
             .required(PrimitiveType.PrimitiveTypeName.INT64)

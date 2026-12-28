@@ -53,14 +53,31 @@ final class ListExpander implements Releasable {
      * @param lastRowLosesElements whether the last kept row is one of those
      * @param rowsCharge    what {@code rows} is charged to the breaker, released with the batch
      */
+    private static final int[] NO_LOSING_ROWS = new int[0];
+
     record Expanded(
         Block[] children,
         int[] rows,
         boolean lastRowGoesOn,
-        int rowsLosingElements,
+        int[] losingKeptRows,
         boolean lastRowLosesElements,
         Releasable rowsCharge
     ) implements Releasable {
+        int rowsLosingElements() {
+            return losingKeptRows.length;
+        }
+
+        int rowsLosingElementsUpTo(int maxKeptRow) {
+            int count = 0;
+            for (int row : losingKeptRows) {
+                if (row > maxKeptRow) {
+                    break;
+                }
+                count++;
+            }
+            return count;
+        }
+
         @Override
         public void close() {
             Releasables.close(Releasables.wrap(children), rowsCharge);
@@ -576,13 +593,19 @@ final class ListExpander implements Releasable {
                 blocks[child.slot] = child.convert(inFile, blockFactory);
             }
             // Counted before the failed elements are taken out, while each still has its row.
+            int[] losingKeptRows = NO_LOSING_ROWS;
             int rowsLosingElements = 0;
             int lastLosingRow = -1;
-            for (int entry = failed.nextSetBit(0); entry >= 0; entry = failed.nextSetBit(entry + 1)) {
-                if (rowOf[entry] != lastLosingRow) {
-                    rowsLosingElements++;
-                    lastLosingRow = rowOf[entry];
+            if (failed.isEmpty() == false) {
+                int[] buf = new int[Math.min(failed.cardinality(), kept.count())];
+                for (int entry = failed.nextSetBit(0); entry >= 0; entry = failed.nextSetBit(entry + 1)) {
+                    int row = rowOf[entry];
+                    if (row != lastLosingRow) {
+                        buf[rowsLosingElements++] = row;
+                        lastLosingRow = row;
+                    }
                 }
+                losingKeptRows = rowsLosingElements == buf.length ? buf : Arrays.copyOf(buf, rowsLosingElements);
             }
             boolean lastRowLosesElements = rowsLosingElements > 0 && lastLosingRow == rowOf[kept.count() - 1];
             int length = dropFailedElements(blocks, kept.count(), rowOf, blockFactory);
@@ -601,7 +624,7 @@ final class ListExpander implements Releasable {
                 blocks,
                 outputRows,
                 rowMayContinue && lastRowKept,
-                rowsLosingElements,
+                losingKeptRows,
                 lastRowLosesElements,
                 rowsCharge
             );

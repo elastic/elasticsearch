@@ -69,6 +69,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.SharedErrorBudget;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.function.scalar.ip.CIDRMatch;
@@ -541,6 +542,41 @@ public class ParquetListExpandTests extends ESTestCase {
             }
         }
         assertEquals("list-expansion LIMIT must match un-limited batch count", noLimitBatches, batches);
+    }
+
+    /**
+     * Expansion with a STRICT declared-type list child must not fail on malformed elements past
+     * {@code rowLimit} (statically capped input batch).
+     */
+    public void testLimitWithDeclaredIntListChildDoesNotCastPastLimit() throws IOException {
+        int rowLimit = 5;
+        List<List<Elem>> rows = IntStream.range(0, 20).mapToObj(i -> List.of(new Elem((long) i, i < rowLimit ? "7" : "bad_elem"))).toList();
+        byte[] file = write("standard", rows, 20, 100, i -> "c");
+        FormatReader reader = reader(X, DatasetField.value("s", DataType.INTEGER, true)).withDeclaredTypeColumns(Set.of("items.s"));
+        FormatReadContext ctx = contextBuilder(List.of("items.x", "items.s"), 100).errorPolicy(ErrorPolicy.STRICT)
+            .rowLimit(rowLimit)
+            .build();
+        assertEquals(List.of("0,7", "1,7", "2,7", "3,7", "4,7"), read(reader, storage(file), ctx));
+    }
+
+    /**
+     * Under {@code skip_row}, list element losses on source rows past the {@code rowLimit}-th
+     * expanded output row must not be charged to {@code max_errors}.
+     */
+    public void testSkipRowExpansionDoesNotChargeElementLossPastLimit() throws IOException {
+        int rowLimit = 5;
+        List<List<Elem>> rows = List.of(
+            List.of(new Elem(0L, "1"), new Elem(1L, "2"), new Elem(2L, "3"), new Elem(3L, "4"), new Elem(4L, "5")),
+            List.of(new Elem(5L, "bad_elem"))
+        );
+        byte[] file = write("standard", rows, 20, 100, i -> "c");
+        FormatReader reader = reader(X, DatasetField.value("s", DataType.INTEGER, true)).withDeclaredTypeColumns(Set.of("items.s"));
+        ErrorPolicy policy = new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, 0L, 0.0, false);
+        FormatReadContext ctx = contextBuilder(List.of("items.x", "items.s"), 100).errorPolicy(policy)
+            .sharedErrorBudget(SharedErrorBudget.forPolicy(policy, "skip_row_expand_limit.parquet"))
+            .rowLimit(rowLimit)
+            .build();
+        assertEquals(List.of("0,1", "1,2", "2,3", "3,4", "4,5"), read(reader, storage(file), ctx));
     }
 
     /**

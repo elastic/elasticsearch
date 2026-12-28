@@ -212,11 +212,15 @@ final class RowExpansion implements RowEmitter {
                 continuedRowIsError = expanded.lastRowGoesOn() && expanded.lastRowLosesElements();
                 int[] expandedRows = expanded.rows();
                 int boundary = -1;
+                int elementErrors = expanded.rowsLosingElements();
                 if (outputLimit != FormatReader.NO_LIMIT && expandedRows.length >= outputLimit) {
                     int keptIdx = expandedRows[outputLimit - 1];
                     boundary = rows.kept() == null ? keptIdx : rows.kept()[keptIdx];
+                    if (elementErrors > 0) {
+                        elementErrors = expanded.rowsLosingElementsUpTo(keptIdx);
+                    }
                 }
-                return new Emitted(expand(blocks, expanded), rows.read(), rows.failed() + expanded.rowsLosingElements(), boundary);
+                return new Emitted(expand(blocks, expanded), rows.read(), rows.failed() + elementErrors, boundary);
             }
         }
 

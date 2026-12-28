@@ -29,7 +29,10 @@ public final class SubqueryGenerator {
 
     private SubqueryGenerator() {}
 
-    public record SubqueryResult(String queryText, List<Column> outputSchema) {}
+    /**
+     * @param commands the commands of the subquery, for the outer query to check what it may generate after them
+     */
+    public record SubqueryResult(String queryText, List<Column> outputSchema, List<CommandGenerator.CommandDescription> commands) {}
 
     /**
      * Returns a parenthesized subquery and its output schema.
@@ -52,7 +55,7 @@ public final class SubqueryGenerator {
             logger.warn(() -> "Subquery generation failed for inner query [" + last.query() + "]", last.exception());
             throw ExceptionsHelper.convertToRuntime(last.exception());
         }
-        return new SubqueryResult("(" + last.query() + ")", inner.currentSchema());
+        return new SubqueryResult("(" + last.query() + ")", inner.currentSchema(), List.copyOf(inner.previousCommands()));
     }
 
     /**

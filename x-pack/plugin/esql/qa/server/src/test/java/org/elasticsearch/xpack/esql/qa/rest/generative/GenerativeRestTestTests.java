@@ -14,8 +14,10 @@ import org.elasticsearch.xpack.esql.generator.GenerativeFeature;
 import org.elasticsearch.xpack.esql.generator.QueryExecuted;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.FillNullGenerator;
+import org.elasticsearch.xpack.esql.generator.command.source.FromGenerator;
 import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -508,7 +510,17 @@ public class GenerativeRestTestTests extends ESTestCase {
     }
 
     private static boolean allowsEqlFieldTypeError(Set<GenerativeFeature> features, String type) {
-        GenerativeRestTest runner = new GenerativeRestTest() {
+        String query = "EQL k8s \"any where true\" | KEEP event_location";
+        String error = "Found 1 problem\nline 1:33: EQL command does not yet support [" + type + "] fields";
+        return runner(features).isAllowedFailure(
+            new QueryExecuted(query, 0, null, null, new RuntimeException(error)),
+            List.of(),
+            List.of()
+        );
+    }
+
+    private static GenerativeRestTest runner(Set<GenerativeFeature> features) {
+        return new GenerativeRestTest() {
             @Override
             protected boolean supportsSourceFieldMapping() {
                 throw new AssertionError("no cluster is started for these tests");
@@ -519,8 +531,173 @@ public class GenerativeRestTestTests extends ESTestCase {
                 return features;
             }
         };
-        String query = "EQL k8s \"any where true\" | KEEP event_location";
-        String error = "Found 1 problem\nline 1:33: EQL command does not yet support [" + type + "] fields";
-        return runner.isAllowedFailure(new QueryExecuted(query, 0, null, null, new RuntimeException(error)), List.of(), List.of());
+    }
+
+    // Tolerance for a HIGHLIGHT without ON that misses fields, https://github.com/elastic/elasticsearch/issues/171764
+
+    private static final String HIGHLIGHT_NO_FIELDS = "HIGHLIGHT found no text or keyword fields to highlight; add an explicit ON clause";
+    private static final String HIGHLIGHT_FIELD_NOT_SEARCHABLE = "Invalid query [kql(\"host.name: data\")] in HIGHLIGHT: "
+        + "failed to create query: field [host.name] is not one of the searchable fields [language_name, details]";
+    private static final String HIGHLIGHT_NO_ON = " | HIGHLIGHT kql(\"host.name: data\") | keep highlight_id";
+
+    public void testHighlightNoOnAfterSubqueryWithStatsIsAllowed() {
+        String query = "from (from a | stats c = count() by x), b" + HIGHLIGHT_NO_ON;
+        assertTrue(allowsHighlightError(HIGHLIGHT_NO_FIELDS, query));
+        assertTrue(allowsHighlightError(HIGHLIGHT_FIELD_NOT_SEARCHABLE, query));
+    }
+
+    public void testHighlightNoOnAfterSubqueryWithKeepIsAllowed() {
+        // The parentheses and the quoted one inside the subquery must not end it early
+        String query = "from (from a | eval y = concat(x, \")\") | keep y), b" + HIGHLIGHT_NO_ON;
+        assertTrue(allowsHighlightError(HIGHLIGHT_NO_FIELDS, query));
+        assertTrue(allowsHighlightError(HIGHLIGHT_FIELD_NOT_SEARCHABLE, query));
+    }
+
+    public void testHighlightNoOnAfterStatsAndLookupJoinIsAllowed() {
+        String query = "row a = 1 | stats c = count(*) | rename c as k | lookup join lu on k" + HIGHLIGHT_NO_ON;
+        assertTrue(allowsHighlightError(HIGHLIGHT_NO_FIELDS, query));
+        assertTrue(allowsHighlightError(HIGHLIGHT_FIELD_NOT_SEARCHABLE, query));
+    }
+
+    public void testHighlightNoOnDoesNotAllowOtherErrors() {
+        String query = "from (from a | stats c = count() by x), b" + HIGHLIGHT_NO_ON;
+        assertFalse(allowsHighlightError("Unknown column [foo]", query));
+    }
+
+    public void testHighlightNoOnAfterSubqueryWithoutKeepOrStatsIsNotAllowed() {
+        String query = "from (from a | where x > 1 | inline stats c = count()), b" + HIGHLIGHT_NO_ON;
+        assertFalse(allowsHighlightError(HIGHLIGHT_NO_FIELDS, query));
+        assertFalse(allowsHighlightError(HIGHLIGHT_FIELD_NOT_SEARCHABLE, query));
+    }
+
+    public void testHighlightNoOnAfterLookupJoinWithoutKeepOrStatsIsNotAllowed() {
+        String query = "from a | lookup join lu on k" + HIGHLIGHT_NO_ON;
+        assertFalse(allowsHighlightError(HIGHLIGHT_NO_FIELDS, query));
+        assertFalse(allowsHighlightError(HIGHLIGHT_FIELD_NOT_SEARCHABLE, query));
+    }
+
+    public void testHighlightNoOnWithoutSubqueryOrLookupJoinIsNotAllowed() {
+        String query = "from a, b | keep x" + HIGHLIGHT_NO_ON;
+        assertFalse(allowsHighlightError(HIGHLIGHT_NO_FIELDS, query));
+        assertFalse(allowsHighlightError(HIGHLIGHT_FIELD_NOT_SEARCHABLE, query));
+    }
+
+    /** The failing HIGHLIGHT has an ON clause. The one without ON is inside the subquery, and is not the one that failed. */
+    public void testHighlightWithOnIsNotAllowed() {
+        String query = "from (from a | keep x | HIGHLIGHT \"hello\"), b | HIGHLIGHT kql(\"host.name: data\") ON details";
+        assertFalse(allowsHighlightError(HIGHLIGHT_NO_FIELDS, query));
+        assertFalse(allowsHighlightError(HIGHLIGHT_FIELD_NOT_SEARCHABLE, query));
+    }
+
+    public void testHighlightNoOnErrorIsAllowedForSubqueryTestsOnly() {
+        String query = "row a = 1 | stats c = count(*) | rename c as k | lookup join lu on k" + HIGHLIGHT_NO_ON;
+        String error = "Found 1 problem\nline 1:" + (query.lastIndexOf("HIGHLIGHT") + 1) + ": " + HIGHLIGHT_NO_FIELDS;
+        QueryExecuted failed = new QueryExecuted(query, 0, null, null, new RuntimeException(error));
+
+        assertTrue(runner(Set.of(GenerativeFeature.SUBQUERIES)).isAllowedFailure(failed, List.of(), List.of()));
+        assertFalse(runner(Set.of()).isAllowedFailure(failed, List.of(), List.of()));
+        assertFalse(runner(Set.of(GenerativeFeature.EQL)).isAllowedFailure(failed, List.of(), List.of()));
+    }
+
+    /** Whether the rule allows the error, reported at the position of the last HIGHLIGHT of the query. */
+    private static boolean allowsHighlightError(String error, String query) {
+        String message = "Found 1 problem\nline 1:" + (query.lastIndexOf("HIGHLIGHT") + 1) + ": " + error;
+        return GenerativeRestTest.isHighlightNoOnFieldPruningBug(message, query);
+    }
+
+    public void testSearchOfMergedTextColumnIsAllowedForSubqueryTestsOnly() {
+        String query = "from (from a | keep txt), b | where match_phrase(txt, \"fox search\")";
+        String error = "Found 1 problem\nline 1:36: [MATCH_PHRASE] function cannot search column [txt] after subqueries in FROM: "
+            + "the merged column is not index-backed, so its values are analyzed with the [standard] analyzer rather than the "
+            + "analyzer mapped for [txt]. Search [txt] in the subqueries instead.";
+        QueryExecuted failed = new QueryExecuted(query, 0, null, null, new RuntimeException(error));
+
+        assertTrue(runner(Set.of(GenerativeFeature.SUBQUERIES)).isAllowedFailure(failed, List.of(), List.of()));
+        assertFalse(runner(Set.of()).isAllowedFailure(failed, List.of(), List.of()));
+    }
+
+    // Column order check: a subquery column that is a subfield of a flattened column moves next to its parent once a command names it
+
+    private static final List<Column> COLUMNS_BEFORE = columns(
+        "attributes:flattened",
+        "resource:keyword",
+        "attributes.host:keyword",
+        "id:keyword"
+    );
+    private static final List<Column> COLUMNS_HOST_MOVED = columns(
+        "attributes:flattened",
+        "attributes.host:keyword",
+        "resource:keyword",
+        "id:keyword"
+    );
+
+    public void testFlattenedSubfieldFromSubqueryMayMove() {
+        assertTrue(sameColumns(Map.of("attributes.host", true, "id", true), COLUMNS_BEFORE, COLUMNS_HOST_MOVED));
+    }
+
+    public void testColumnOrderIsCheckedWithoutSubquery() {
+        assertFalse(sameColumns(null, COLUMNS_BEFORE, COLUMNS_HOST_MOVED));
+    }
+
+    public void testColumnOrderIsCheckedWhenColumnIsNotFromSubquery() {
+        assertFalse(sameColumns(Map.of("id", true), COLUMNS_BEFORE, COLUMNS_HOST_MOVED));
+    }
+
+    public void testColumnOrderIsCheckedWhenParentIsNotFlattened() {
+        List<Column> before = columns("attributes:keyword", "resource:keyword", "attributes.host:keyword", "id:keyword");
+        List<Column> after = columns("attributes:keyword", "attributes.host:keyword", "resource:keyword", "id:keyword");
+        assertFalse(sameColumns(Map.of("attributes.host", true), before, after));
+    }
+
+    public void testColumnOrderIsCheckedForOtherColumns() {
+        List<Column> after = columns("attributes:flattened", "attributes.host:keyword", "id:keyword", "resource:keyword");
+        assertFalse(sameColumns(Map.of("attributes.host", true, "id", true), COLUMNS_BEFORE, after));
+    }
+
+    public void testFlattenedSubfieldMayOnlyMoveNextToItsParent() {
+        List<Column> beforeParent = columns("attributes.host:keyword", "attributes:flattened", "resource:keyword", "id:keyword");
+        assertFalse(sameColumns(Map.of("attributes.host", true, "id", true), COLUMNS_BEFORE, beforeParent));
+        List<Column> atTheEnd = columns("attributes:flattened", "resource:keyword", "id:keyword", "attributes.host:keyword");
+        assertFalse(sameColumns(Map.of("attributes.host", true, "id", true), COLUMNS_BEFORE, atTheEnd));
+    }
+
+    public void testFlattenedSubfieldMayMoveAfterItsSiblings() {
+        List<Column> before = columns("attributes:flattened", "attributes.a:keyword", "resource:keyword", "attributes.host:keyword");
+        List<Column> after = columns("attributes:flattened", "attributes.a:keyword", "attributes.host:keyword", "resource:keyword");
+        assertTrue(sameColumns(Map.of("attributes.host", true), before, after));
+    }
+
+    /** A command that appends columns, such as URI_PARTS, accepts the same move, and only with a subquery. */
+    public void testAppendedColumnsAfterFlattenedSubfieldMoves() {
+        List<Column> after = new ArrayList<>(COLUMNS_HOST_MOVED);
+        after.add(new Column("p.domain", "keyword", List.of()));
+        assertTrue(appendedColumns(Map.of("attributes.host", true), COLUMNS_BEFORE, after));
+        assertFalse(appendedColumns(null, COLUMNS_BEFORE, after));
+        assertFalse(appendedColumns(Map.of("id", true), COLUMNS_BEFORE, after));
+    }
+
+    public void testColumnNamesMustMatchWhenFlattenedSubfieldMoves() {
+        List<Column> after = columns("attributes:flattened", "attributes.host:keyword", "resource:keyword", "other:keyword");
+        assertFalse(sameColumns(Map.of("attributes.host", true), COLUMNS_BEFORE, after));
+    }
+
+    /** Runs the column check for a query whose FROM has a subquery with the given columns, or no subquery when {@code null}. */
+    private static boolean sameColumns(Map<String, Boolean> subqueryColumns, List<Column> before, List<Column> after) {
+        return CommandGenerator.expectSameColumns(from(subqueryColumns), before, after).success();
+    }
+
+    /** Like {@link #sameColumns}, for a command that appends a {@code p.domain} column. */
+    private static boolean appendedColumns(Map<String, Boolean> subqueryColumns, List<Column> before, List<Column> after) {
+        return CommandGenerator.validateAppendedColumns(from(subqueryColumns), "URI_PARTS", "p", Map.of("domain", "keyword"), before, after)
+            .success();
+    }
+
+    private static List<CommandGenerator.CommandDescription> from(Map<String, Boolean> subqueryColumns) {
+        Map<String, Object> context = subqueryColumns == null ? Map.of() : Map.of(FromGenerator.SUBQUERY_COLUMNS, subqueryColumns);
+        return List.of(new CommandGenerator.CommandDescription("from", null, "from a", context));
+    }
+
+    private static List<Column> columns(String... namesAndTypes) {
+        return List.of(namesAndTypes).stream().map(s -> s.split(":")).map(p -> new Column(p[0], p[1], List.of())).toList();
     }
 }

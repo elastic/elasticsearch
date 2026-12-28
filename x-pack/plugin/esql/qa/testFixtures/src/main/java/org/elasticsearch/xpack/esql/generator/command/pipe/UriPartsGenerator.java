@@ -134,6 +134,7 @@ public class UriPartsGenerator implements CommandGenerator {
         }
 
         ValidationResult columnsResult = CommandGenerator.validateAppendedColumns(
+            previousCommands,
             "URI_PARTS",
             prefix,
             URI_PARTS_OUTPUT_FIELDS,

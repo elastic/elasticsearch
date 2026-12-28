@@ -128,6 +128,7 @@ public class UserAgentGenerator implements CommandGenerator {
         }
 
         ValidationResult columnsResult = CommandGenerator.validateAppendedColumns(
+            previousCommands,
             "USER_AGENT",
             prefix,
             USER_AGENT_DEFAULT_OUTPUT_FIELDS,

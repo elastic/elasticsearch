@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.generator.GenerativeFeature;
 import org.elasticsearch.xpack.esql.generator.QueryExecutor;
 import org.elasticsearch.xpack.esql.generator.SubqueryGenerator;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator;
+import org.elasticsearch.xpack.esql.generator.command.pipe.InlineStatsGenerator;
 
 import java.util.HashMap;
 import java.util.List;
@@ -49,6 +50,11 @@ public class FromGenerator implements CommandGenerator {
      * when at least one subquery was generated; absent when FROM references only plain index patterns.
      */
     public static final String SUBQUERY_COLUMNS = "subqueryColumns";
+
+    /**
+     * Context key set to {@code true} when a subquery in the FROM clause contains an {@code INLINE STATS}.
+     */
+    public static final String SUBQUERY_HAS_INLINE_STATS = "subqueryHasInlineStats";
 
     public static final String SET_UNMAPPED_FIELDS_PREFIX = "SET unmapped_fields=\"nullify\";";
 
@@ -136,6 +142,9 @@ public class FromGenerator implements CommandGenerator {
                 result.append(subResult.queryText());
                 for (Column col : subResult.outputSchema()) {
                     subqueryColumns.merge(col.name(), col.indexMapped(), Boolean::logicalAnd);
+                }
+                if (subResult.commands().stream().anyMatch(cmd -> InlineStatsGenerator.INLINE_STATS.equals(cmd.commandName()))) {
+                    commandContext.put(SUBQUERY_HAS_INLINE_STATS, true);
                 }
                 hasSubquery = true;
             } else {

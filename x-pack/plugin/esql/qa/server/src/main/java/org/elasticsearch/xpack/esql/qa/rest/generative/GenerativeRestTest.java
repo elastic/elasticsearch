@@ -113,7 +113,10 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
             // (EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND_UNION_TYPES_CONFLICT_RESOLUTION) treats cross-branch
             // type differences as a hard error instead of merging them via union types like plain "FROM a, b" would.
             // This message is "expected" here, as predicting type conflicts has to be implemented first
-            "has conflicting data types in subqueries"
+            "has conflicting data types in subqueries",
+            // A column merged from subqueries cannot be searched when a branch maps it as text: the merge drops the field's
+            // mapping analyzer, as it does after FORK
+            "(?:(?:\\[(?:MATCH|MATCH_PHRASE)] function)|(?:\\[:\\] operator)) cannot search column \\[.*\\] after subqueries in FROM"
         ),
         GenerativeFeature.UNMAPPED_FIELDS_LOAD,
         UNMAPPED_FIELDS_LOAD_ERRORS,
@@ -709,6 +712,10 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         }
         if ((isFeatureEnabled(GenerativeFeature.UNMAPPED_FIELDS_LOAD) || isFeatureEnabled(GenerativeFeature.UNMAPPED_FIELDS_LOAD_ALL))
             && isUnmappedFieldsLoadAllowedFailure(ctx)) {
+            return true;
+        }
+        // Tolerated for the subquery tests only, although their queries without a subquery can hit the bug through LOOKUP JOIN
+        if (isFeatureEnabled(GenerativeFeature.SUBQUERIES) && isHighlightNoOnFieldPruningBug(ctx.normalizedErrorMessage, ctx.query)) {
             return true;
         }
         return false;
@@ -1462,6 +1469,81 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
             return false;
         }
         return UNRESOLVED_OBJECT_PATTERN.matcher(errorMessage).matches() && KEEP_WILDCARD_COMMAND_PATTERN.matcher(query).find();
+    }
+
+    private static final Pattern HIGHLIGHT_MISSING_FIELDS_PATTERN = Pattern.compile(
+        "line 1:(\\d+): (?:HIGHLIGHT found no text or keyword fields to highlight; add an explicit ON clause"
+            + "|Invalid query \\[.*?\\] in HIGHLIGHT: failed to create query: field \\[.*?\\] is not one of the searchable fields)",
+        Pattern.DOTALL
+    );
+    private static final Pattern HIGHLIGHT_COMMAND_PATTERN = Pattern.compile("(?i)\\|\\s*HIGHLIGHT\\b[^|]*");
+    private static final Pattern ON_PATTERN = Pattern.compile("(?i)\\bON\\b");
+    private static final Pattern KEEP_OR_STATS_PATTERN = Pattern.compile("(?i)\\|\\s*(?:KEEP|STATS)\\b");
+    private static final Pattern LOOKUP_JOIN_AFTER_KEEP_OR_STATS_PATTERN = Pattern.compile(
+        "(?is)\\|\\s*(?:KEEP|STATS)\\b.*\\|\\s*LOOKUP\\s+JOIN\\b"
+    );
+
+    /**
+     * A {@code HIGHLIGHT} without {@code ON} loads only the fields the query names when a {@code KEEP} or {@code STATS} comes before
+     * it. The string fields that a {@code LOOKUP JOIN} after that command adds are then missing, and so are those of the other
+     * {@code FROM} sources when the command is inside a subquery. The {@code HIGHLIGHT} finds no fields, or its query names a field
+     * that was not loaded.
+     * TODO: remove this rule once https://github.com/elastic/elasticsearch/issues/171764 is fixed.
+     */
+    static boolean isHighlightNoOnFieldPruningBug(String errorMessage, String query) {
+        if (errorMessage == null || query == null) {
+            return false;
+        }
+        Matcher error = HIGHLIGHT_MISSING_FIELDS_PATTERN.matcher(errorMessage);
+        if (error.find() == false) {
+            return false;
+        }
+        // The error points at the HIGHLIGHT command, or at the query inside it
+        int errorOffset = Integer.parseInt(error.group(1)) - 1;
+        String failingHighlight = null;
+        int failingHighlightStart = -1;
+        Matcher highlight = HIGHLIGHT_COMMAND_PATTERN.matcher(query);
+        while (highlight.find() && highlight.start() <= errorOffset) {
+            failingHighlight = highlight.group();
+            failingHighlightStart = highlight.start();
+        }
+        if (failingHighlight == null || ON_PATTERN.matcher(failingHighlight).find()) {
+            return false;
+        }
+        String beforeHighlight = query.substring(0, failingHighlightStart);
+        return LOOKUP_JOIN_AFTER_KEEP_OR_STATS_PATTERN.matcher(beforeHighlight).find()
+            || subqueryBodies(beforeHighlight).stream().anyMatch(body -> KEEP_OR_STATS_PATTERN.matcher(body).find());
+    }
+
+    /** The text inside the parentheses of each subquery of a {@code FROM}. Nested subqueries are part of the outer one. */
+    static List<String> subqueryBodies(String query) {
+        List<String> bodies = new ArrayList<>();
+        Matcher subquery = SUBQUERY_IN_FROM_PATTERN.matcher(query);
+        int end = 0;
+        while (subquery.find(end)) {
+            int depth = 0;
+            boolean inString = false;
+            end = query.length();
+            for (int i = subquery.start(); i < query.length(); i++) {
+                char c = query.charAt(i);
+                if (inString) {
+                    if (c == '\\') {
+                        i++;
+                    } else if (c == '"') {
+                        inString = false;
+                    }
+                } else if (c == '"') {
+                    inString = true;
+                } else if (c == '(') {
+                    depth++;
+                } else if (c == ')' && --depth == 0) {
+                    end = i + 1;
+                    break;
+                }
+            }
+            bodies.add(query.substring(subquery.start(), end));
+        }
+        return bodies;
     }
 
     private static final Pattern OPTIMIZED_INCORRECTLY_PATTERN = Pattern.compile(

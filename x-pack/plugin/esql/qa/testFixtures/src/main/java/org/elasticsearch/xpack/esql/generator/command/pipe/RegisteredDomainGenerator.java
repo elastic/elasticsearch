@@ -115,6 +115,7 @@ public class RegisteredDomainGenerator implements CommandGenerator {
         }
 
         ValidationResult columnsResult = CommandGenerator.validateAppendedColumns(
+            previousCommands,
             "REGISTERED_DOMAIN",
             prefix,
             REGISTERED_DOMAIN_OUTPUT_FIELDS,

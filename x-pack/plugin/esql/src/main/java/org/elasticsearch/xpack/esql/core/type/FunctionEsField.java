@@ -21,7 +21,8 @@ import java.util.Objects;
  */
 public class FunctionEsField extends EsField {
 
-    // Not serialized as it will be created on the data node
+    // Not serialized here: most function fields are created on the data node.
+    // SemanticChunksEsField, which the analyzer creates, writes its own config.
     private final transient BlockLoaderFunctionConfig functionConfig;
 
     public FunctionEsField(EsField esField, DataType dataType, BlockLoaderFunctionConfig functionConfig) {

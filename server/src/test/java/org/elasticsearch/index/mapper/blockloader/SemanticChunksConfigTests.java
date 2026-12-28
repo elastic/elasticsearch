@@ -27,19 +27,19 @@ public class SemanticChunksConfigTests extends ESTestCase {
     private static final HighlightTags TAGS = new HighlightTags("<em>", "</em>", false);
 
     private static SemanticChunks config(QueryBuilder builder) {
-        return new SemanticChunks("field", 3, true, null, "query", builder, null);
+        return new SemanticChunks(3, true, null, "query", builder, null);
     }
 
     private static SemanticChunks tagged(HighlightTags tags) {
-        return new SemanticChunks("field", 3, true, tags, "query", null, null);
+        return new SemanticChunks(3, true, tags, "query", null, null);
     }
 
     public void testNullBuildersEqualByValue() {
         assertThat(config(null), equalTo(config(null)));
         assertThat(config(null).hashCode(), equalTo(config(null).hashCode()));
-        assertThat(config(null), not(equalTo(new SemanticChunks("field", 4, true, null, "query", null, null))));
-        assertThat(config(null), not(equalTo(new SemanticChunks("field", 3, true, null, "other", null, null))));
-        assertThat(config(null), not(equalTo(new SemanticChunks("field", 3, true, null, "query", null, "remote"))));
+        assertThat(config(null), not(equalTo(new SemanticChunks(4, true, null, "query", null, null))));
+        assertThat(config(null), not(equalTo(new SemanticChunks(3, true, null, "other", null, null))));
+        assertThat(config(null), not(equalTo(new SemanticChunks(3, true, null, "query", null, "remote"))));
     }
 
     public void testTagsEqualByValue() {
@@ -60,6 +60,25 @@ public class SemanticChunksConfigTests extends ESTestCase {
     public void testTagsAreRequired() {
         expectThrows(NullPointerException.class, () -> new HighlightTags(null, "</em>", false));
         expectThrows(NullPointerException.class, () -> new HighlightTags("<em>", null, false));
+    }
+
+    public void testNumChunksMustBePositive() {
+        Exception zero = expectThrows(IllegalArgumentException.class, () -> new SemanticChunks(0, true, null, "query", null, null));
+        assertThat(zero.getMessage(), equalTo("numChunks must be positive, got [0]"));
+        Exception negative = expectThrows(IllegalArgumentException.class, () -> new SemanticChunks(-2, true, null, "query", null, null));
+        assertThat(negative.getMessage(), equalTo("numChunks must be positive, got [-2]"));
+    }
+
+    /** A copy read after the builder is resolved has no query text, so only a config with neither is rejected. */
+    public void testQueryTextOrBuilderIsRequired() {
+        Exception e = expectThrows(IllegalArgumentException.class, () -> new SemanticChunks(3, true, null, null, null, null));
+        assertThat(e.getMessage(), equalTo("either the query text or its resolved builder is required"));
+
+        QueryBuilder builder = new MatchAllQueryBuilder();
+        SemanticChunks resolved = new SemanticChunks(3, true, null, null, builder, null);
+        SemanticChunks sameBuilder = new SemanticChunks(3, true, null, null, builder, null);
+        assertThat(resolved, equalTo(sameBuilder));
+        assertThat(resolved.hashCode(), equalTo(sameBuilder.hashCode()));
     }
 
     public void testSameBuilderInstanceEqual() {

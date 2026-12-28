@@ -11,6 +11,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Strings;
 import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig.SemanticChunks;
 import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig.SemanticChunks.HighlightTags;
 import org.elasticsearch.index.query.QueryBuilder;
@@ -20,11 +21,13 @@ import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 
 import java.io.IOException;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * The column that loads the best-matching stored chunks of a {@code semantic_text} field, as keywords.
  * Unlike other {@link FunctionEsField}s it is serialized, because the analyzer creates it on the coordinator and the
- * data nodes need its parameters and, once resolved, the {@link QueryBuilder} that carries the query embedding.
+ * data nodes need its parameters and, once resolved, the {@link QueryBuilder} that carries the query embedding. The query
+ * text is only written while the builder is unresolved, since only building the builder reads it.
  * <p>
  * Equality comes from the {@link SemanticChunks} config, so the query builder is compared by identity. The
  * {@code with...} methods preserve the builder unless {@link #withQueryBuilder} replaces it. The plan serializer caches
@@ -44,25 +47,23 @@ public class SemanticChunksEsField extends FunctionEsField {
         int numChunks,
         boolean scoreOrder,
         @Nullable HighlightTags tags,
-        String queryText,
+        @Nullable String queryText,
         @Nullable QueryBuilder queryBuilder,
         Source source
     ) {
-        super(esField, DataType.KEYWORD, new SemanticChunks(esField.getName(), numChunks, scoreOrder, tags, queryText, queryBuilder, null));
-        this.source = source;
+        super(esField, DataType.KEYWORD, new SemanticChunks(numChunks, scoreOrder, tags, queryText, queryBuilder, null));
+        this.source = Objects.requireNonNull(source, "source");
     }
 
     public static SemanticChunksEsField readField(StreamInput in) throws IOException {
         EsField field = new EsField(in);
-        return new SemanticChunksEsField(
-            field,
-            in.readVInt(),
-            in.readBoolean(),
-            in.readOptional(SemanticChunksEsField::readTags),
-            in.readString(),
-            in.readOptionalNamedWriteable(QueryBuilder.class),
-            Source.readFrom((PlanStreamInput) in)
-        );
+        int numChunks = in.readVInt();
+        boolean scoreOrder = in.readBoolean();
+        HighlightTags tags = in.readOptional(SemanticChunksEsField::readTags);
+        QueryBuilder queryBuilder = in.readOptionalNamedWriteable(QueryBuilder.class);
+        String queryText = queryBuilder == null ? in.readString() : null;
+        Source source = Source.readFrom((PlanStreamInput) in);
+        return new SemanticChunksEsField(field, numChunks, scoreOrder, tags, queryText, queryBuilder, source);
     }
 
     /**
@@ -86,8 +87,11 @@ public class SemanticChunksEsField extends FunctionEsField {
         out.writeVInt(numChunks());
         out.writeBoolean(scoreOrder());
         out.writeOptional(SemanticChunksEsField::writeTags, tags());
-        out.writeString(queryText());
-        out.writeOptionalNamedWriteable(queryBuilder());
+        QueryBuilder queryBuilder = queryBuilder();
+        out.writeOptionalNamedWriteable(queryBuilder);
+        if (queryBuilder == null) {
+            out.writeString(queryText());
+        }
         source.writeTo(out);
     }
 
@@ -120,6 +124,8 @@ public class SemanticChunksEsField extends FunctionEsField {
         return semanticChunks().tags();
     }
 
+    /** The query text, or {@code null} on a copy read after the builder was resolved. */
+    @Nullable
     public String queryText() {
         return semanticChunks().queryText();
     }
@@ -133,6 +139,10 @@ public class SemanticChunksEsField extends FunctionEsField {
         return source;
     }
 
+    /**
+     * A {@code null} builder is only valid while the field still has its query text: a copy read from the wire after
+     * resolution has no text, so clearing its builder throws {@link IllegalArgumentException}.
+     */
     public SemanticChunksEsField withQueryBuilder(@Nullable QueryBuilder newQueryBuilder) {
         return new SemanticChunksEsField(this, numChunks(), scoreOrder(), tags(), queryText(), newQueryBuilder, source);
     }
@@ -147,6 +157,22 @@ public class SemanticChunksEsField extends FunctionEsField {
     @Override
     public EsField withDataType(DataType esDataType) {
         return this;
+    }
+
+    /**
+     * Leaves out the query text, the builder's content, the tags and the call source: they come from the user's query, and a
+     * field's description can end up in logs and error messages. The builder's name shows whether the query was resolved.
+     */
+    @Override
+    public String toString() {
+        return Strings.format(
+            "%s (numChunks=%s, order=%s, highlight=%s, builder=%s)",
+            super.toString(),
+            numChunks(),
+            scoreOrder() ? "score" : "none",
+            tags() != null,
+            queryBuilder() == null ? "unresolved" : queryBuilder().getName()
+        );
     }
 
     private SemanticChunks semanticChunks() {

@@ -15,6 +15,7 @@ import org.elasticsearch.index.query.MatchQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
@@ -29,9 +30,12 @@ import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.configuration;
 import static org.elasticsearch.xpack.esql.type.EsFieldTestUtils.randomKeywordEsField;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
 public class SemanticChunksEsFieldTests extends AbstractEsFieldTypeTests<SemanticChunksEsField> {
@@ -91,14 +95,20 @@ public class SemanticChunksEsFieldTests extends AbstractEsFieldTypeTests<Semanti
         SemanticChunksEsField field = createTestInstance().withQueryBuilder(builder);
 
         SemanticChunksEsField copy = copyInstance(field, TransportVersion.current());
+        // A CCS remote writes the plan again, so a copy that already lost its text must round-trip too.
+        SemanticChunksEsField secondHop = copyInstance(copy, TransportVersion.current());
 
-        assertThat(copy.numChunks(), equalTo(field.numChunks()));
-        assertThat(copy.scoreOrder(), equalTo(field.scoreOrder()));
-        assertThat(copy.tags(), equalTo(field.tags()));
-        assertThat(copy.queryText(), equalTo(field.queryText()));
-        assertThat(copy.queryBuilder(), equalTo(builder));
-        assertThat(copy.queryBuilder(), not(sameInstance(builder)));
-        assertThat(copy.getDataType(), equalTo(DataType.KEYWORD));
+        assertThat("the coordinator keeps its text", field.queryText(), notNullValue());
+        for (SemanticChunksEsField read : List.of(copy, secondHop)) {
+            assertThat(read.numChunks(), equalTo(field.numChunks()));
+            assertThat(read.scoreOrder(), equalTo(field.scoreOrder()));
+            assertThat(read.tags(), equalTo(field.tags()));
+            assertThat("only the coordinator needs the text once the builder is resolved", read.queryText(), nullValue());
+            assertThat(read.queryBuilder(), equalTo(builder));
+            assertThat(read.queryBuilder(), not(sameInstance(builder)));
+            assertThat(read.getDataType(), equalTo(DataType.KEYWORD));
+        }
+        expectThrows(IllegalArgumentException.class, () -> copy.withQueryBuilder(null));
     }
 
     public void testRoundTripCarriesTheCallSource() throws IOException {
@@ -190,6 +200,55 @@ public class SemanticChunksEsFieldTests extends AbstractEsFieldTypeTests<Semanti
         assertThat(one, not(equalTo(two)));
         assertThat(one, equalTo(one.withQueryBuilder(one.queryBuilder())));
         assertThat(one, not(equalTo(base)));
+    }
+
+    /** A call in a view points into the view's query, so its source text must be read back from there and not from the main query. */
+    public void testRoundTripCarriesTheSourceOfACallInAView() throws IOException {
+        String view = "chunks_view";
+        Source inView = CALL_SOURCE.withViewName(view);
+        Configuration configuration = configuration("FROM " + view).withViewQueries(Map.of(view, config().query()));
+        SemanticChunksEsField field = new SemanticChunksEsField(randomKeywordEsField(0), 3, true, null, "dragons", null, inView);
+
+        FieldAttribute copy = roundTrip(new FieldAttribute(inView, null, null, "$$body$chunks$0", field, true), configuration);
+
+        assertThat("the attribute drops its source", copy.source(), sameInstance(Source.EMPTY));
+        Source source = ((SemanticChunksEsField) copy.field()).source();
+        assertThat(source, equalTo(inView));
+        assertThat(source.viewName(), equalTo(view));
+        assertThat(source.text(), equalTo(CALL));
+    }
+
+    private FieldAttribute roundTrip(FieldAttribute attribute, Configuration configuration) throws IOException {
+        try (BytesStreamOutput out = new BytesStreamOutput(); PlanStreamOutput planOut = new PlanStreamOutput(out, configuration)) {
+            attribute.writeTo(planOut);
+            try (PlanStreamInput in = new PlanStreamInput(out.bytes().streamInput(), getNamedWriteableRegistry(), configuration)) {
+                return FieldAttribute.readFrom(in);
+            }
+        }
+    }
+
+    /** The description can reach logs and error messages, so it tells columns apart without the query text or the tags. */
+    public void testToStringLeavesOutTheQueryTextAndTags() {
+        String queryText = "how do dragons fly";
+        HighlightTags tags = new HighlightTags("<mark>", "</mark>", false);
+        EsField esField = randomKeywordEsField(0);
+        SemanticChunksEsField plain = new SemanticChunksEsField(esField, 3, true, null, queryText, null, CALL_SOURCE);
+        SemanticChunksEsField highlighted = new SemanticChunksEsField(esField, 3, true, tags, queryText, null, CALL_SOURCE);
+        SemanticChunksEsField moreChunks = new SemanticChunksEsField(esField, 4, true, null, queryText, null, CALL_SOURCE);
+        SemanticChunksEsField docOrder = new SemanticChunksEsField(esField, 3, false, null, queryText, null, CALL_SOURCE);
+        SemanticChunksEsField resolved = highlighted.withQueryBuilder(new MatchQueryBuilder("field", queryText));
+
+        assertThat(highlighted.toString(), not(equalTo(plain.toString())));
+        assertThat(moreChunks.toString(), not(equalTo(plain.toString())));
+        assertThat(docOrder.toString(), not(equalTo(plain.toString())));
+        assertThat(plain.toString(), containsString("unresolved"));
+        assertThat(resolved.toString(), containsString(MatchQueryBuilder.NAME));
+        for (SemanticChunksEsField field : List.of(plain, highlighted, moreChunks, docOrder, resolved)) {
+            String described = field.toString();
+            assertThat(described, not(containsString(queryText)));
+            assertThat(described, not(containsString(tags.preTag())));
+            assertThat(described, not(containsString(tags.postTag())));
+        }
     }
 
     private static void assertSameValues(SemanticChunksEsField expected, SemanticChunksEsField actual) {

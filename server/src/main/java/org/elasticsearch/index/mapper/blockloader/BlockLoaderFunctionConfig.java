@@ -213,16 +213,30 @@ public interface BlockLoaderFunctionConfig {
      * transforms keep the old node when the new one is equal, so value equality could keep the rewrite from taking effect.
      * <p>
      * The {@code tags} are {@code null} unless the call asks for highlighting.
+     * <p>
+     * The {@code queryText} is only needed on the coordinator, to build the builder. It is not sent once the builder is
+     * resolved, so a copy read from the wire after resolution has a {@code null} text.
+     * <p>
+     * The constructor validates its arguments although the analyzer only passes validated {@code TOP_SNIPPETS} options:
+     * a violation is a bug, and it should fail where the config is made, not midway through reading a plan on a data node.
      */
     record SemanticChunks(
-        String fieldName,
         int numChunks,
         boolean scoreOrder,
         @Nullable HighlightTags tags,
-        String queryText,
+        @Nullable String queryText,
         @Nullable QueryBuilder queryBuilder,
         @Nullable String clusterAlias
     ) implements BlockLoaderFunctionConfig {
+        public SemanticChunks {
+            if (numChunks <= 0) {
+                throw new IllegalArgumentException("numChunks must be positive, got [" + numChunks + "]");
+            }
+            if (queryText == null && queryBuilder == null) {
+                throw new IllegalArgumentException("either the query text or its resolved builder is required");
+            }
+        }
+
         /**
          * The tags the loader wraps each whole chunk in. A stored chunk is picked by the field's embeddings, not by the words it
          * shares with the query, so there are no matched terms to mark. With {@code html} the chunk's text is escaped before it is
@@ -241,22 +255,21 @@ public interface BlockLoaderFunctionConfig {
         }
 
         public SemanticChunks withClusterAlias(String newClusterAlias) {
-            return new SemanticChunks(fieldName, numChunks, scoreOrder, tags, queryText, queryBuilder, newClusterAlias);
+            return new SemanticChunks(numChunks, scoreOrder, tags, queryText, queryBuilder, newClusterAlias);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(fieldName, numChunks, scoreOrder, tags, queryText, System.identityHashCode(queryBuilder), clusterAlias);
+            return Objects.hash(numChunks, scoreOrder, tags, queryText, System.identityHashCode(queryBuilder), clusterAlias);
         }
 
         @Override
         public boolean equals(Object o) {
             return o instanceof SemanticChunks other
-                && fieldName.equals(other.fieldName)
                 && numChunks == other.numChunks
                 && scoreOrder == other.scoreOrder
                 && Objects.equals(tags, other.tags)
-                && queryText.equals(other.queryText)
+                && Objects.equals(queryText, other.queryText)
                 && queryBuilder == other.queryBuilder
                 && Objects.equals(clusterAlias, other.clusterAlias);
         }

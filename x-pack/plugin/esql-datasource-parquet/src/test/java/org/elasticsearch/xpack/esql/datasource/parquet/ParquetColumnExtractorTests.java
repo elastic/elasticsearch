@@ -31,6 +31,7 @@ import org.apache.parquet.schema.Types;
 import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
@@ -61,6 +62,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
+import org.elasticsearch.xpack.esql.datasources.spi.RowGroupIo;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -2629,6 +2631,524 @@ public class ParquetColumnExtractorTests extends ESTestCase {
             )
         );
         assertEquals(0L, cancelledBreakerWatermark.used());
+    }
+
+    /**
+     * When {@link ParquetIoWatermark#tryAdmit} refuses because another reader holds the full node budget,
+     * {@link PreloadedRowGroupMetadata#preloadOffsetIndexes} must wait via {@code admitAsync} rather than
+     * silently falling back to a whole-chunk read.
+     */
+    public void testPreloadOffsetIndexesWaitsOnWatermarkContentionInsteadOfWholeChunkFallback() throws Exception {
+        MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("v").named("oi_contention");
+        int rows = 4000;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(inMemoryOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(64 * 1024 * 1024L)
+                .withPageRowCountLimit(500)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                Group g = factory.newGroup();
+                g.append("v", i * 11L);
+                writer.write(g);
+            }
+        }
+        byte[] data = out.toByteArray();
+        TrackingStorageObject so = new TrackingStorageObject(data);
+        ParquetMetadata footer = loadFooter(so);
+        ColumnChunkMetaData col = footer.getBlocks().get(0).getColumns().get(0);
+        assertNotNull(col.getOffsetIndexReference());
+        so.reads.clear();
+
+        ParquetIoWatermark watermark = new ParquetIoWatermark(1024L * 1024L);
+        RowGroupIo blockerLease = new RowGroupIo();
+        PlainActionFuture<ParquetIoWatermark.AdmitHold> blockerFuture = new PlainActionFuture<>();
+        watermark.admitAsync(watermark.limit() + 1L, blockerLease, () -> false, Runnable::run).addListener(blockerFuture);
+        ParquetIoWatermark.AdmitHold blocker = blockerFuture.actionGet();
+        assertNotNull(blocker);
+        assertTrue(watermark.used() > watermark.limit());
+        assertSame(blockerLease, watermark.overshootOwner());
+
+        AtomicBoolean done = new AtomicBoolean();
+        AtomicBoolean released = new AtomicBoolean();
+        AtomicBoolean sawWaiter = new AtomicBoolean();
+        Thread releaser = new Thread(() -> {
+            long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (done.get() == false && System.nanoTime() < deadlineNanos) {
+                if (watermark.waiterCount() > 0) {
+                    sawWaiter.set(true);
+                    if (released.compareAndSet(false, true)) {
+                        blocker.drop();
+                        blockerLease.finish();
+                        watermark.clearOwner(blockerLease);
+                    }
+                    return;
+                }
+                Thread.onSpinWait();
+            }
+            if (released.compareAndSet(false, true)) {
+                blocker.drop();
+                blockerLease.finish();
+                watermark.clearOwner(blockerLease);
+            }
+        }, "oi-watermark-releaser");
+        releaser.start();
+
+        TrackingCircuitBreaker breaker = new TrackingCircuitBreaker();
+        BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory).withIoWatermark(watermark);
+        try (ColumnExtractor extractor = new ParquetColumnExtractor(so, reader, footer, ErrorPolicy.PERMISSIVE)) {
+            try (LongBlock block = (LongBlock) extractor.extract("v", new long[] { 0, rows - 1 }, blockFactory)) {
+                assertEquals(0L, block.getLong(0));
+                assertEquals((rows - 1L) * 11L, block.getLong(1));
+            }
+        } finally {
+            done.set(true);
+            releaser.join(TimeUnit.SECONDS.toMillis(10));
+            if (released.compareAndSet(false, true)) {
+                blocker.drop();
+                blockerLease.finish();
+                watermark.clearOwner(blockerLease);
+            }
+        }
+
+        assertTrue("expected OffsetIndex preload to wait on watermark contention", sawWaiter.get());
+        long chunkBytesRead = sumOverlappingBytes(so.reads, col.getStartingPos(), col.getStartingPos() + col.getTotalSize());
+        assertTrue(
+            "expected page-level read via OffsetIndex after watermark release, but read "
+                + chunkBytesRead
+                + " of "
+                + col.getTotalSize()
+                + " chunk bytes",
+            chunkBytesRead < col.getTotalSize()
+        );
+        assertEquals(0L, watermark.used());
+        assertEquals(0, watermark.waiterCount());
+        assertNull(watermark.overshootOwner());
+    }
+
+    /**
+     * When {@link PreloadedRowGroupMetadata#preloadOffsetIndexes} times out waiting on
+     * {@link ParquetIoWatermark#admitAsync}, it must fall back cleanly ({@code null}) and leave
+     * no dangling waiter, owner, or leaked permit once the blocker drops.
+     */
+    public void testPreloadOffsetIndexesAdmitTimeoutFallsBackAndReleasesWaiter() throws Exception {
+        MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("v").named("oi_timeout");
+        int rows = 4000;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(inMemoryOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(64 * 1024 * 1024L)
+                .withPageRowCountLimit(500)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                Group g = factory.newGroup();
+                g.append("v", i * 11L);
+                writer.write(g);
+            }
+        }
+        byte[] data = out.toByteArray();
+        TrackingStorageObject so = new TrackingStorageObject(data);
+        ParquetMetadata footer = loadFooter(so);
+        assertNotNull(footer.getBlocks().get(0).getColumns().get(0).getOffsetIndexReference());
+        so.reads.clear();
+
+        ParquetIoWatermark watermark = new ParquetIoWatermark(1024L * 1024L);
+        RowGroupIo blockerLease = new RowGroupIo();
+        PlainActionFuture<ParquetIoWatermark.AdmitHold> blockerFuture = new PlainActionFuture<>();
+        watermark.admitAsync(watermark.limit() + 1L, blockerLease, () -> false, Runnable::run).addListener(blockerFuture);
+        ParquetIoWatermark.AdmitHold blocker = blockerFuture.actionGet();
+        assertNotNull(blocker);
+        assertSame(blockerLease, watermark.overshootOwner());
+        long heldBytes = watermark.used();
+        try {
+            PreloadedRowGroupMetadata result = PreloadedRowGroupMetadata.preloadOffsetIndexes(
+                footer,
+                Set.of(0),
+                Set.of("v"),
+                so,
+                new TrackingCircuitBreaker(),
+                watermark,
+                null,
+                100L
+            );
+            assertNull("timed-out watermark wait must fall back by returning null", result);
+            assertEquals("timeout must not issue any storage GET", 0, so.reads.size());
+            assertEquals(heldBytes, watermark.used());
+            assertEquals(0, watermark.waiterCount());
+            assertSame(blockerLease, watermark.overshootOwner());
+        } finally {
+            blocker.drop();
+            blockerLease.finish();
+            watermark.clearOwner(blockerLease);
+        }
+        assertEquals(0L, watermark.used());
+        assertEquals(0, watermark.waiterCount());
+        assertNull(watermark.overshootOwner());
+    }
+
+    /**
+     * Cancelling while {@link PreloadedRowGroupMetadata#preloadOffsetIndexes} waits on
+     * {@link ParquetIoWatermark#admitAsync} must throw {@link TaskCancelledException}, issue zero
+     * storage reads, and clear waiter/owner state without leaking permits.
+     */
+    public void testPreloadOffsetIndexesAdmitCancelPropagatesAndReleasesWaiter() throws Exception {
+        MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("v").named("oi_cancel");
+        int rows = 4000;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(inMemoryOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(64 * 1024 * 1024L)
+                .withPageRowCountLimit(500)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                Group g = factory.newGroup();
+                g.append("v", i * 11L);
+                writer.write(g);
+            }
+        }
+        byte[] data = out.toByteArray();
+        TrackingStorageObject so = new TrackingStorageObject(data);
+        ParquetMetadata footer = loadFooter(so);
+        assertNotNull(footer.getBlocks().get(0).getColumns().get(0).getOffsetIndexReference());
+        so.reads.clear();
+
+        ParquetIoWatermark watermark = new ParquetIoWatermark(1024L * 1024L);
+        RowGroupIo blockerLease = new RowGroupIo();
+        PlainActionFuture<ParquetIoWatermark.AdmitHold> blockerFuture = new PlainActionFuture<>();
+        watermark.admitAsync(watermark.limit() + 1L, blockerLease, () -> false, Runnable::run).addListener(blockerFuture);
+        ParquetIoWatermark.AdmitHold blocker = blockerFuture.actionGet();
+        assertNotNull(blocker);
+        assertSame(blockerLease, watermark.overshootOwner());
+        AtomicBoolean cancelled = new AtomicBoolean();
+        AtomicBoolean done = new AtomicBoolean();
+        AtomicBoolean sawWaiter = new AtomicBoolean();
+        Thread canceller = new Thread(() -> {
+            long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (done.get() == false && System.nanoTime() < deadlineNanos) {
+                if (watermark.waiterCount() > 0) {
+                    sawWaiter.set(true);
+                    cancelled.set(true);
+                    return;
+                }
+                Thread.onSpinWait();
+            }
+        }, "oi-watermark-canceller");
+        canceller.start();
+        try {
+            StorageRetryCancellation.runWithCancellation(
+                cancelled::get,
+                () -> expectThrows(
+                    TaskCancelledException.class,
+                    () -> PreloadedRowGroupMetadata.preloadOffsetIndexes(
+                        footer,
+                        Set.of(0),
+                        Set.of("v"),
+                        so,
+                        new TrackingCircuitBreaker(),
+                        watermark,
+                        null,
+                        10_000L
+                    )
+                )
+            );
+            assertTrue("expected OffsetIndex preload to wait on watermark before cancellation", sawWaiter.get());
+            assertEquals("cancelled watermark wait must not issue any storage GET", 0, so.reads.size());
+        } finally {
+            done.set(true);
+            canceller.join(TimeUnit.SECONDS.toMillis(10));
+            blocker.drop();
+            blockerLease.finish();
+            watermark.clearOwner(blockerLease);
+        }
+        assertEquals(0L, watermark.used());
+        assertEquals(0, watermark.waiterCount());
+        assertNull(watermark.overshootOwner());
+    }
+
+    /**
+     * When every OffsetIndex range is covered by heap-backed {@link FooterByteCache},
+     * {@link PreloadedRowGroupMetadata#preloadOffsetIndexes} must skip {@link ParquetIoWatermark}
+     * completely and return the parsed index with zero GETs even at 100% watermark saturation.
+     */
+    public void testPreloadOffsetIndexesSkipsWatermarkWhenCoveredByFooterCache() throws Exception {
+        MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("v").named("oi_cached");
+        int rows = 4000;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(inMemoryOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(64 * 1024 * 1024L)
+                .withPageRowCountLimit(500)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                Group g = factory.newGroup();
+                g.append("v", i * 11L);
+                writer.write(g);
+            }
+        }
+        byte[] data = out.toByteArray();
+        TrackingStorageObject so = new TrackingStorageObject(data, "v1");
+        ParquetMetadata footer = loadFooter(so);
+        ColumnChunkMetaData col = footer.getBlocks().get(0).getColumns().get(0);
+        assertNotNull(col.getOffsetIndexReference());
+        so.reads.clear();
+
+        FooterByteCache cache = FooterByteCache.fromSettings(Settings.EMPTY);
+        FooterByteCache.Key key = FooterByteCache.Key.keyFor(so);
+        assertNotNull(key);
+        cache.put(key, data);
+
+        ParquetIoWatermark watermark = new ParquetIoWatermark(1024L * 1024L);
+        RowGroupIo blockerLease = new RowGroupIo();
+        PlainActionFuture<ParquetIoWatermark.AdmitHold> blockerFuture = new PlainActionFuture<>();
+        watermark.admitAsync(watermark.limit() + 1L, blockerLease, () -> false, Runnable::run).addListener(blockerFuture);
+        ParquetIoWatermark.AdmitHold blocker = blockerFuture.actionGet();
+        assertNotNull(blocker);
+        assertSame(blockerLease, watermark.overshootOwner());
+        long heldBytes = watermark.used();
+        try {
+            PreloadedRowGroupMetadata result = PreloadedRowGroupMetadata.preloadOffsetIndexes(
+                footer,
+                Set.of(0),
+                Set.of("v"),
+                so,
+                new TrackingCircuitBreaker(),
+                watermark,
+                cache,
+                100L
+            );
+            assertNotNull("footer-cached OffsetIndex must succeed despite full watermark", result);
+            assertNotNull(result.getOffsetIndex(0, col.getPath()));
+            assertEquals("footer-cached OffsetIndex must issue zero storage GETs", 0, so.reads.size());
+            assertEquals(heldBytes, watermark.used());
+            assertEquals(0, watermark.waiterCount());
+            assertSame(blockerLease, watermark.overshootOwner());
+        } finally {
+            blocker.drop();
+            blockerLease.finish();
+            watermark.clearOwner(blockerLease);
+        }
+        assertEquals(0L, watermark.used());
+        assertEquals(0, watermark.waiterCount());
+        assertNull(watermark.overshootOwner());
+    }
+
+    /**
+     * Cancelling only the bound {@link RowGroupIo} lease (with no ambient
+     * {@link StorageRetryCancellation} signal) while {@link PreloadedRowGroupMetadata#preloadOffsetIndexes}
+     * waits on {@link ParquetIoWatermark#admitAsync} must propagate {@link TaskCancelledException}
+     * instead of returning {@code null} and falling back to a whole-chunk read.
+     */
+    public void testPreloadOffsetIndexesBoundLeaseCancelPropagatesWithoutFallback() throws Exception {
+        MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("v").named("oi_lease_cancel");
+        int rows = 4000;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(inMemoryOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(64 * 1024 * 1024L)
+                .withPageRowCountLimit(500)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                Group g = factory.newGroup();
+                g.append("v", i * 11L);
+                writer.write(g);
+            }
+        }
+        byte[] data = out.toByteArray();
+        AtomicReference<RowGroupIo> capturedLease = new AtomicReference<>();
+        TrackingStorageObject so = new TrackingStorageObject(data) {
+            @Override
+            public void bindRowGroup(RowGroupIo io) {
+                capturedLease.set(io);
+            }
+        };
+        ParquetMetadata footer = loadFooter(so);
+        assertNotNull(footer.getBlocks().get(0).getColumns().get(0).getOffsetIndexReference());
+        so.reads.clear();
+
+        ParquetIoWatermark watermark = new ParquetIoWatermark(1024L * 1024L);
+        RowGroupIo blockerLease = new RowGroupIo();
+        PlainActionFuture<ParquetIoWatermark.AdmitHold> blockerFuture = new PlainActionFuture<>();
+        watermark.admitAsync(watermark.limit() + 1L, blockerLease, () -> false, Runnable::run).addListener(blockerFuture);
+        ParquetIoWatermark.AdmitHold blocker = blockerFuture.actionGet();
+        assertNotNull(blocker);
+        assertSame(blockerLease, watermark.overshootOwner());
+        AtomicBoolean done = new AtomicBoolean();
+        AtomicBoolean sawWaiter = new AtomicBoolean();
+        Thread canceller = new Thread(() -> {
+            long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (done.get() == false && System.nanoTime() < deadlineNanos) {
+                RowGroupIo lease = capturedLease.get();
+                if (lease != null && watermark.waiterCount() > 0) {
+                    sawWaiter.set(true);
+                    lease.cancel();
+                    return;
+                }
+                Thread.onSpinWait();
+            }
+        }, "oi-lease-canceller");
+        canceller.start();
+        try {
+            StorageRetryCancellation.runWithCancellation(
+                () -> false,
+                () -> expectThrows(
+                    TaskCancelledException.class,
+                    () -> PreloadedRowGroupMetadata.preloadOffsetIndexes(
+                        footer,
+                        Set.of(0),
+                        Set.of("v"),
+                        so,
+                        new TrackingCircuitBreaker(),
+                        watermark,
+                        null,
+                        10_000L
+                    )
+                )
+            );
+            assertTrue("expected OffsetIndex preload to queue on watermark before lease cancel", sawWaiter.get());
+            assertEquals("bound lease cancellation must not issue any storage GET", 0, so.reads.size());
+        } finally {
+            done.set(true);
+            canceller.join(TimeUnit.SECONDS.toMillis(10));
+            blocker.drop();
+            blockerLease.finish();
+            watermark.clearOwner(blockerLease);
+        }
+        assertEquals(0L, watermark.used());
+        assertEquals(0, watermark.waiterCount());
+        assertNull(watermark.overshootOwner());
+    }
+
+    /**
+     * Racing watermark timeout against blocker release must never leak holds, waiters, or
+     * overshoot ownership.
+     */
+    public void testPreloadOffsetIndexesAdmitTimeoutReleaseRaceNeverLeaks() throws Exception {
+        MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("v").named("oi_race");
+        int rows = 4000;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(inMemoryOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(64 * 1024 * 1024L)
+                .withPageRowCountLimit(500)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                Group g = factory.newGroup();
+                g.append("v", i * 11L);
+                writer.write(g);
+            }
+        }
+        byte[] data = out.toByteArray();
+        TrackingStorageObject so = new TrackingStorageObject(data);
+        ParquetMetadata footer = loadFooter(so);
+        ColumnChunkMetaData col = footer.getBlocks().get(0).getColumns().get(0);
+        assertNotNull(col.getOffsetIndexReference());
+
+        for (int iter = 0; iter < 20; iter++) {
+            so.reads.clear();
+            ParquetIoWatermark watermark = new ParquetIoWatermark(1024L * 1024L);
+            RowGroupIo blockerLease = new RowGroupIo();
+            PlainActionFuture<ParquetIoWatermark.AdmitHold> blockerFuture = new PlainActionFuture<>();
+            watermark.admitAsync(watermark.limit() + 1L, blockerLease, () -> false, Runnable::run).addListener(blockerFuture);
+            ParquetIoWatermark.AdmitHold blocker = blockerFuture.actionGet();
+            AtomicBoolean released = new AtomicBoolean();
+            AtomicBoolean done = new AtomicBoolean();
+            long releaseDelayMs = iter % 3 == 0 ? 0L : (iter % 3 == 1 ? 10L : 20L);
+            Thread releaser = new Thread(() -> {
+                long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (done.get() == false && System.nanoTime() < deadlineNanos) {
+                    if (watermark.waiterCount() > 0) {
+                        if (releaseDelayMs > 0L) {
+                            try {
+                                Thread.sleep(releaseDelayMs);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                return;
+                            }
+                        }
+                        if (released.compareAndSet(false, true)) {
+                            blocker.drop();
+                            blockerLease.finish();
+                            watermark.clearOwner(blockerLease);
+                        }
+                        return;
+                    }
+                    Thread.onSpinWait();
+                }
+            }, "oi-race-releaser-" + iter);
+            releaser.start();
+            PreloadedRowGroupMetadata result;
+            try {
+                result = PreloadedRowGroupMetadata.preloadOffsetIndexes(
+                    footer,
+                    Set.of(0),
+                    Set.of("v"),
+                    so,
+                    new TrackingCircuitBreaker(),
+                    watermark,
+                    null,
+                    10L
+                );
+            } finally {
+                done.set(true);
+                releaser.join(TimeUnit.SECONDS.toMillis(5));
+                if (released.compareAndSet(false, true)) {
+                    blocker.drop();
+                    blockerLease.finish();
+                    watermark.clearOwner(blockerLease);
+                }
+            }
+            if (result == null) {
+                assertEquals("iteration " + iter + " timed-out race must issue 0 GETs", 0, so.reads.size());
+            } else {
+                assertNotNull(result.getOffsetIndex(0, col.getPath()));
+            }
+            assertEquals("iteration " + iter + " leaked watermark bytes", 0L, watermark.used());
+            assertEquals("iteration " + iter + " leaked watermark waiters", 0, watermark.waiterCount());
+            assertNull("iteration " + iter + " leaked overshoot owner", watermark.overshootOwner());
+        }
     }
 
     public void testPageFilteredExtractRejectsIncompleteMultiPageOffsetIndex() throws IOException {

@@ -2956,8 +2956,10 @@ public class EsqlSession {
      * relation - contributes the local cluster. The behavior is validated by
      * {@code CrossClusterInSubqueryIT.testMissingLookupIndexInsideWhereInSubquery} and
      * {@code CrossClusterSubqueryIT.testSubqueryWithRowAndLookupIndicesMissingOnClustersReferencedBySubquery}.
-     * An {@link UnresolvedExternalRelation} - a dataset or an EXTERNAL source - also contributes the local cluster: it carries no
-     * index relation, so without it a query that also reads an index elsewhere, e.g. in an IN subquery, would leave the scope empty.
+     * An {@link UnresolvedExternalRelation} - a dataset or an EXTERNAL source - is read on the local cluster only, so it also
+     * contributes the local cluster. Without it the scope is empty, which {@link EsqlCCSUtils#onlyRunning} masks only while no
+     * cluster is registered: once another part of the query, e.g. an IN subquery, reads an index, a LOOKUP JOIN after a dataset
+     * finds no lookup index. The behavior is validated by the {@code lookupJoinWithInSubqueryOverIndex} csv-spec.
      */
     private static void collectSourceClusterScope(LogicalPlan plan, Set<String> scope, Map<IndexPattern, IndexResolution> indexResolution) {
         switch (plan) {

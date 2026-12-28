@@ -193,7 +193,7 @@ public class FetchContextsIT extends AbstractEsqlIntegTestCase {
             ((MockTransportService) transportService).<FetchRequest>addRequestHandlingBehavior(
                 FetchService.FETCH_ACTION_NAME,
                 (handler, request, channel, task) -> {
-                    request.shards().forEach(shard -> fetched.add(shard.contextId()));
+                    request.shardDocs().forEach(shard -> fetched.add(shard.contextId()));
                     fetchArrived.countDown();
                     safeAwait(releaseFetches);
                     handler.messageReceived(request, channel, task);
@@ -230,7 +230,7 @@ public class FetchContextsIT extends AbstractEsqlIntegTestCase {
             ((MockTransportService) transportService).<FetchRequest>addRequestHandlingBehavior(
                 FetchService.FETCH_ACTION_NAME,
                 (handler, request, channel, task) -> {
-                    request.shards().forEach(shard -> fetched.add(shard.contextId()));
+                    request.shardDocs().forEach(shard -> fetched.add(shard.contextId()));
                     fetchArrived.countDown();
                     safeAwait(releaseFetches);
                     handler.messageReceived(request, channel, task);
@@ -270,7 +270,7 @@ public class FetchContextsIT extends AbstractEsqlIntegTestCase {
             ((MockTransportService) transportService).<FetchRequest>addRequestHandlingBehavior(
                 FetchService.FETCH_ACTION_NAME,
                 (handler, request, channel, task) -> {
-                    request.shards().forEach(shard -> fetched.add(shard.contextId()));
+                    request.shardDocs().forEach(shard -> fetched.add(shard.contextId()));
                     openWhileFetching.addAll(registeredIds);
                     handler.messageReceived(request, channel, task);
                 }
@@ -308,7 +308,7 @@ public class FetchContextsIT extends AbstractEsqlIntegTestCase {
             ((MockTransportService) transportService).<FetchRequest>addRequestHandlingBehavior(
                 FetchService.FETCH_ACTION_NAME,
                 (handler, request, channel, task) -> {
-                    request.shards().forEach(shard -> fetched.add(shard.contextId()));
+                    request.shardDocs().forEach(shard -> fetched.add(shard.contextId()));
                     openWhileFetching.addAll(registeredIds);
                     handler.messageReceived(request, channel, task);
                 }

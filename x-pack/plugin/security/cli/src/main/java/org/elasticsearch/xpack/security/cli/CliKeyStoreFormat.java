@@ -135,7 +135,8 @@ final class CliKeyStoreFormat {
     String passwordError(char[] password) {
         return switch (type) {
             case "PKCS12" -> CertificateTool.isAscii(password) ? null : description + " passwords must be plain ASCII";
-            // BC-FIPS enforces a 112 bit minimum for PBKDF2 in approved-only mode, but not for the keys that protect a BCFKS keystore
+            // BC-FIPS enforces a 112 bit minimum for PBKDF2 in approved-only mode, but BCFKS concatenates a fixed purpose string to the
+            // password before PBKDF2, so the minimum never rejects a BCFKS password and a short one only logs a warning
             case "BCFKS" -> null;
             default -> throw new IllegalStateException("unexpected keystore type [" + type + "]");
         };

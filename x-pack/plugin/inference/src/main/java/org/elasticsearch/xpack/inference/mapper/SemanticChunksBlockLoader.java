@@ -20,24 +20,26 @@ import org.apache.lucene.util.BitSet;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.IOFunction;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.fieldvisitor.StoredFieldLoader;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MappedFieldType.BlockLoaderContext;
 import org.elasticsearch.index.mapper.SourceFieldMetrics;
 import org.elasticsearch.index.mapper.SourceLoader;
+import org.elasticsearch.index.mapper.ValueFetcher;
 import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig.SemanticChunks;
 import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig.SemanticChunks.HighlightTags;
 import org.elasticsearch.index.mapper.blockloader.ConstantNull;
+import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
 import org.elasticsearch.inference.InferenceResults;
 import org.elasticsearch.search.fetch.StoredFieldsSpec;
 import org.elasticsearch.search.lookup.Source;
 import org.elasticsearch.search.lookup.SourceFilter;
 import org.elasticsearch.xpack.core.security.authz.accesscontrol.FieldSubsetReader;
 import org.elasticsearch.xpack.inference.common.chunks.ChunkScoringQueries;
-import org.elasticsearch.xpack.inference.common.chunks.SemanticTextChunkUtils;
+import org.elasticsearch.xpack.inference.common.chunks.LeafChunkScorer;
 import org.elasticsearch.xpack.inference.common.chunks.SemanticTextChunkUtils.OffsetAndScore;
 import org.elasticsearch.xpack.inference.mapper.SemanticTextFieldMapper.SemanticTextFieldType;
 import org.elasticsearch.xpack.inference.queries.SemanticMatchResults;
@@ -132,7 +134,19 @@ class SemanticChunksBlockLoader implements BlockLoader {
         if (parentBitSet == null) {
             return ConstantNull.ROW_READER;
         }
-        return new ChunkReader(breaker, leaf, parentBitSet, List.of(scoringQuery), hidden, fieldSubsetReader(leaf.reader()));
+        return new ChunkReader(
+            breaker,
+            leaf,
+            new LeafChunkScorer(
+                parentBitSet,
+                blContext.indexSettings().getIndexVersionCreated(),
+                leaf.reader(),
+                fieldType,
+                List.of(scoringQuery)
+            ),
+            hidden,
+            fieldSubsetReader(leaf.reader())
+        );
     }
 
     /** The reader that authorizes source paths, even when they have no field info of their own. */
@@ -299,36 +313,55 @@ class SemanticChunksBlockLoader implements BlockLoader {
         return "Chunk loading skipped chunks of [" + fieldType.name() + "] that the user is not allowed to read";
     }
 
+    /**
+     * Reads the rows of one segment for as long as ES|QL keeps it, which is one visit of a driver to the segment, or less: ES|QL builds
+     * a new reader when a page starts before the last document read, or on another thread. Setting up the scoring of a row cost more
+     * than scoring it, so the reader keeps that state from row to row: the {@link LeafChunkScorer} with its scorer and offsets, and the
+     * doc values that hold a semantic field's original values, opened on the first row that reads them, with their decode buffer charged
+     * to the breaker until {@link #close}. All of these only move forward.
+     * <p>
+     * Two rare paths still open readers for every row: the check whether a multi-field's parent kept its value in
+     * {@code _ignored_source}, which most rows never reach, and the source of a {@code copy_to} that has since been removed from the
+     * mapping, whose loader must not keep a decoded document for every segment visited.
+     */
     private class ChunkReader implements RowStrideReader {
         private final CircuitBreaker breaker;
         private final LeafReaderContext leaf;
-        private final BitSet parentBitSet;
-        private final List<Query> scoringQueries;
+        private final LeafChunkScorer chunkScorer;
         private final Set<String> hiddenSources;
         @Nullable
         private final FieldSubsetReader fieldSubsetReader;
-        private final IndexVersion indexVersionCreated = blContext.indexSettings().getIndexVersionCreated();
         private final boolean needsSource = needsSource();
         private final Thread creationThread = Thread.currentThread();
+        /** Doc-values fetchers this reader keeps open for its segment, by field. */
+        private final Map<String, ValueFetcher> docValuesFetchers = new HashMap<>();
+        /** The bytes charged for them, released in {@link #close}. */
+        private long docValuesBytes;
+        private int lastDocId = -1;
 
         ChunkReader(
             CircuitBreaker breaker,
             LeafReaderContext leaf,
-            BitSet parentBitSet,
-            List<Query> scoringQueries,
+            LeafChunkScorer chunkScorer,
             Set<String> hidden,
             @Nullable FieldSubsetReader fieldSubsetReader
         ) {
             this.breaker = breaker;
             this.leaf = leaf;
-            this.parentBitSet = parentBitSet;
-            this.scoringQueries = scoringQueries;
+            this.chunkScorer = chunkScorer;
             this.hiddenSources = hidden;
             this.fieldSubsetReader = fieldSubsetReader;
         }
 
         @Override
         public void read(int docId, StoredFields storedFields, Builder builder) throws IOException {
+            if (docId < lastDocId) {
+                // What the reader keeps can't go back; a wrong row would be worse than a failed query
+                throw new IllegalStateException(
+                    "[" + SemanticChunksBlockLoader.this + "] cannot read document [" + docId + "] after [" + lastDocId + "]"
+                );
+            }
+            lastDocId = docId;
             List<OffsetAndScore> topChunks = topChunks(docId);
             if (topChunks.isEmpty()) {
                 builder.appendNull();
@@ -356,18 +389,12 @@ class SemanticChunksBlockLoader implements BlockLoader {
          * are skipped, and the next best take their place.
          */
         private List<OffsetAndScore> topChunks(int docId) throws IOException {
-            List<OffsetAndScore> scored = SemanticTextChunkUtils.extractOffsetAndScores(
-                parentBitSet,
-                indexVersionCreated,
-                leaf.reader(),
-                fieldType,
-                docId,
-                scoringQueries
-            );
+            List<OffsetAndScore> scored = chunkScorer.scores(docId);
             if (scored.isEmpty()) {
-                // The helper returns an immutable list when the document has no chunks
                 return scored;
             }
+            // The scorer's list is its cache for a repeated document
+            scored = new ArrayList<>(scored);
             // The same comparator the highlighter uses; the sort is stable, so equal scores keep chunk order
             scored.sort(Comparator.comparingDouble(OffsetAndScore::score).reversed());
             List<OffsetAndScore> top = new ArrayList<>(Math.min(scored.size(), config.numChunks()));
@@ -528,7 +555,30 @@ class SemanticChunksBlockLoader implements BlockLoader {
             if (fieldSubsetReader != null && own == false) {
                 return SemanticFieldContent.loadFromSource(sourceType, blContext, leaf, source, docId);
             }
+            if (contentSource.fromSource() == false
+                && contentSource.fieldType() instanceof SemanticFieldMapper.SemanticFieldType semantic
+                && semantic.readsOriginalValuesFromDocValues(blContext)) {
+                return SemanticFieldContent.fetch(docValuesFetcher(semantic), source, docId);
+            }
             return contentSource.load(blContext, leaf, source, docId);
+        }
+
+        /**
+         * The fetcher of a semantic field's original values in doc values, opened on the first row that needs it and kept for the
+         * segment. Doc values decode into a buffer that lives as long as they do, so it is charged once, after they are opened and
+         * before the first decode allocates it. A trip leaves nothing charged and nothing kept.
+         */
+        private ValueFetcher docValuesFetcher(SemanticFieldMapper.SemanticFieldType type) throws IOException {
+            ValueFetcher fetcher = docValuesFetchers.get(type.name());
+            if (fetcher == null) {
+                fetcher = type.directValueFetcher(blContext);
+                fetcher.setNextReader(leaf);
+                long bytes = fetcher instanceof BytesChargeable chargeable ? chargeable.bytesToCharge() : 0;
+                breaker.addEstimateBytesAndMaybeBreak(bytes, TrackingBinaryDocValues.DECODE_BREAKER_LABEL);
+                docValuesBytes += bytes;
+                docValuesFetchers.put(type.name(), fetcher);
+            }
+            return fetcher;
         }
 
         private String failure(String what, OffsetAndScore chunk, int docId) {
@@ -549,11 +599,16 @@ class SemanticChunksBlockLoader implements BlockLoader {
 
         @Override
         public boolean canReuse(int startingDocID) {
-            return creationThread == Thread.currentThread();
+            // The scorer, the offset postings and the doc values only move forward; ES|QL builds a new reader when this says no
+            return creationThread == Thread.currentThread() && startingDocID >= lastDocId;
         }
 
         @Override
-        public void close() {}
+        public void close() {
+            breaker.addWithoutBreaking(-docValuesBytes);
+            docValuesBytes = 0;
+            docValuesFetchers.clear();
+        }
 
         @Override
         public String toString() {

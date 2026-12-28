@@ -33,10 +33,13 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.fielddata.ColumnarPayloadSortableBinaryDocValues;
+import org.elasticsearch.index.fielddata.MultiValuedSortableBinaryDocValues;
 import org.elasticsearch.index.fieldvisitor.StoredFieldLoader;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.BlockLoaderStoredFieldsFromLeafLoader;
 import org.elasticsearch.index.mapper.DummyBlockLoaderContext;
+import org.elasticsearch.index.mapper.IgnoredSourceFieldMapper;
 import org.elasticsearch.index.mapper.IgnoredSourceFieldMapper.IgnoredSourceFormat;
 import org.elasticsearch.index.mapper.InferenceMetadataFieldsMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
@@ -51,6 +54,7 @@ import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig.Sema
 import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig.SemanticChunks.HighlightTags;
 import org.elasticsearch.index.mapper.blockloader.ConstantNull;
 import org.elasticsearch.index.mapper.blockloader.Warnings;
+import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
 import org.elasticsearch.index.query.MatchQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.inference.InferenceResults;
@@ -84,6 +88,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -95,11 +100,13 @@ import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 
 import static java.util.stream.Collectors.joining;
+import static java.util.stream.Collectors.toSet;
 import static org.elasticsearch.transport.RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
 import static org.elasticsearch.xpack.core.ml.inference.trainedmodel.InferenceConfig.DEFAULT_RESULTS_FIELD;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
@@ -270,6 +277,113 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
             assertThat(inOrder, equalTo(dslRows(mapperService, indexed, FIELD, results, 2, true)));
             assertThat(inOrder.get(0), equalTo(List.of("one", "two")));
             assertThat(inOrder.get(1), equalTo(List.of("four", "three")));
+        });
+    }
+
+    /**
+     * A page can hold a document more than once, and a later page can start before the last document read. The reader serves a
+     * repeated document itself, and for an earlier one ES|QL builds a new reader, as {@link #readRows} does. Every row equals the DSL's,
+     * with the original values in {@code _source}, in doc values with a separate count and in TSDB binary doc values; neighbouring rows
+     * differ, so a row that took its neighbour's chunks shows.
+     */
+    public void testBackwardAndRepeatedReadsMatchTheDsl() throws IOException {
+        BytesReference first = copyToDoc();
+        BytesReference second = docWithSources(
+            Map.of("title", TITLE, FIELD, TEXT),
+            List.of(
+                Map.entry(FIELD, chunksWithBest(1)),
+                Map.entry(
+                    "title",
+                    String.join(",", chunk(0, 5, "[0, 1, 0, 0]"), chunk(6, 10, "[0, 0, 1, 0]"), chunk(11, 22, "[0.9, 0.1, 0, 0]"))
+                )
+            )
+        );
+        for (Settings settings : List.of(Settings.EMPTY, syntheticSource(), syntheticSourceWithDocValuesProvenance())) {
+            boolean storedSource = settings.isEmpty();
+            var mapperService = createMapperService(settings, copyToMapping(storedSource ? "text" : "keyword"));
+            assertBackwardAndRepeatedReadsMatchTheDsl(mapperService, storedSource, first, second);
+        }
+    }
+
+    /**
+     * {@link #testBackwardAndRepeatedReadsMatchTheDsl} in a ColumNAR index, which has no {@code copy_to}. The original values are a
+     * column the kept doc values read slot by slot, and a repeated document positions them on it again. The second document holds two
+     * values, so a slot left over from the read before shows.
+     */
+    public void testBackwardAndRepeatedReadsMatchTheDslWithColumnarOriginalValues() throws IOException {
+        var mapperService = createMapperService(
+            Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build(),
+            mapping(denseField("float", null))
+        );
+        BytesReference first = docWithSources(Map.of(FIELD, TEXT), List.of(Map.entry(FIELD, chunksWithBest(0))));
+        BytesReference second = docWithSources(
+            Map.of(FIELD, List.of("alpha beta", "gamma delta")),
+            List.of(
+                Map.entry(
+                    FIELD,
+                    String.join(",", chunk(0, 5, "[0, 1, 0, 0]"), chunk(6, 10, "[0, 0, 1, 0]"), chunk(11, 22, "[0.9, 0.1, 0, 0]"))
+                )
+            )
+        );
+        assertBackwardAndRepeatedReadsMatchTheDsl(mapperService, false, first, second);
+    }
+
+    /**
+     * Reads three segments of {@code first} and {@code second}, one parent deleted, with repeats and backward steps, through
+     * {@link #readRows}, and checks every row against the DSL's.
+     */
+    private void assertBackwardAndRepeatedReadsMatchTheDsl(
+        MapperService mapperService,
+        boolean storedSource,
+        BytesReference first,
+        BytesReference second
+    ) throws IOException {
+        var results = denseResults(1, 0, 0, 0);
+        boolean columnar = mapperService.getIndexSettings().getMode() == IndexMode.COLUMNAR;
+        // The fifth parent is deleted, so the first segment has five live parents
+        List<List<BytesReference>> segments = List.of(
+            List.of(first, second, first, second, second, first),
+            List.of(second, first),
+            List.of(second, first, second)
+        );
+        withSegments(mapperService, segments, Set.of(4), indexed -> {
+            List<ParentDoc> parents = indexed.parents();
+            LeafReader firstSegment = parents.getFirst().leaf().reader();
+            String originalValues = SemanticTextField.getOriginalValuesFieldName(FIELD);
+            assertThat(
+                "original values in doc values",
+                firstSegment.getFieldInfos().fieldInfo(originalValues) != null,
+                equalTo(storedSource == false)
+            );
+            if (columnar) {
+                assertNotNull(
+                    "the original values are read slot by slot from the column",
+                    ColumnarPayloadSortableBinaryDocValues.from(firstSegment, originalValues).columnSource()
+                );
+            }
+            List<List<String>> dsl = dslRows(mapperService, indexed, FIELD, results, 3, true);
+            for (int p = 1; p < parents.size(); p++) {
+                assertThat("neighbouring rows differ", dsl.get(p), not(equalTo(dsl.get(p - 1))));
+            }
+            List<ParentDoc> sequence = new ArrayList<>();
+            // Within the first segment: repeats, backward steps and a return to an earlier document
+            for (int p : new int[] { 0, 0, 2, 2, 2, 1, 3, 0, 3, 3 }) {
+                sequence.add(parents.get(p));
+            }
+            sequence.addAll(shuffledWithRepeats(parents));
+            List<String> warnings = new ArrayList<>();
+            BlockLoader loader = chunksLoader(mapperService, FIELD, results, 3, true, (t, m) -> warnings.add(m));
+
+            List<List<String>> rows = readRows(loader, mapperService, sequence, true);
+
+            for (int i = 0; i < sequence.size(); i++) {
+                assertThat(
+                    mapperService.getIndexSettings().getSettings() + " row " + i,
+                    rows.get(i),
+                    equalTo(dsl.get(parents.indexOf(sequence.get(i))))
+                );
+            }
+            assertThat(warnings, empty());
         });
     }
 
@@ -556,6 +670,49 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
         });
     }
 
+    /**
+     * Chunks whose offsets name the field, its {@code copy_to} source or both are scored by a {@link LeafChunkScorer} kept across the
+     * parents of a segment exactly as by the static helper, in every order. A parent with chunks of both reads the offsets of two terms.
+     */
+    public void testLeafScorerMatchesStaticWithCopyToSources() throws IOException {
+        var mapperService = createMapperService(false, copyToMapping("text"));
+        SemanticFieldType fieldType = semanticFieldType(mapperService, FIELD);
+        BytesReference ownOnly = docWithSources(Map.of(FIELD, TEXT), List.of(Map.entry(FIELD, copyToChunks())));
+        BytesReference titleOnly = docWithSources(Map.of("title", TITLE), List.of(Map.entry("title", titleChunks())));
+        BytesReference multiValued = docWithSources(
+            Map.of(FIELD, List.of("one two", "three four")),
+            List.of(
+                Map.entry(
+                    FIELD,
+                    String.join(
+                        ",",
+                        chunk(0, 3, "[0, 1, 0, 0]"),
+                        chunk(4, 7, "[1, 0, 0, 0]"),
+                        chunk(8, 13, "[0, 0, 1, 0]"),
+                        chunk(14, 18, "[0.5, 0.5, 0, 0]")
+                    )
+                )
+            )
+        );
+        // The second parent, with chunks of both fields, is deleted
+        List<List<BytesReference>> segments = List.of(
+            List.of(ownOnly, copyToDoc(), titleOnly, multiValued),
+            List.of(multiValued, copyToDoc(), titleOnly, ownOnly)
+        );
+
+        withSegments(mapperService, segments, Set.of(1), indexed -> {
+            List<Query> leafQueries = dslLeafQueries(indexed.context(), fieldType, denseResults(1, 0, 0, 0));
+            assertLeafScorerMatchesStaticInEveryOrder(indexed, fieldType, leafQueries, indexed.parents());
+
+            Set<Set<String>> sources = new HashSet<>();
+            for (ParentDoc parent : indexed.parents()) {
+                LeafChunkScorer scorer = newLeafChunkScorer(indexed, fieldType, leafQueries, parent.leaf());
+                sources.add(scorer.scores(parent.localDocId()).stream().map(chunk -> chunk.offset().field()).collect(toSet()));
+            }
+            assertThat(sources, equalTo(Set.of(Set.of(FIELD), Set.of("title"), Set.of(FIELD, "title"))));
+        });
+    }
+
     /** Offsets count across all the values of a field, with one character between them, for the field and for its sources alike. */
     public void testMultivaluedFieldAndCopyToSource() throws IOException {
         var mapperService = createMapperService(false, copyToMapping("text"));
@@ -787,6 +944,111 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
                 var fields = storedFields(mapperService, leaf, true);
                 fields.advanceTo(indexed.parents().getFirst().localDocId());
                 expectThrows(CircuitBreakingException.class, () -> reader.read(indexed.parents().getFirst().localDocId(), fields, builder));
+            }
+            assertThat(breaker.getUsed(), equalTo(0L));
+        });
+    }
+
+    /**
+     * The doc values that keep a field's original values are opened once per reader, on the first row that reads them, and the
+     * buffer they decode into is charged then, once, and given back when the reader closes. With the TSDB binary format that buffer
+     * is the segment's longest value, so it can be smaller than the default estimate. Nothing is charged when the values come from
+     * {@code _source}, nor when security hides the doc values, as their check comes before they are opened.
+     */
+    public void testDocValuesAreChargedOncePerReader() throws IOException {
+        for (Settings settings : List.of(syntheticSource(), syntheticSourceWithDocValuesProvenance())) {
+            var mapperService = createMapperService(settings, mapping(denseField("float", null)));
+            withIndexedDocs(mapperService, smallDoc("float", chunksWithBest(0)), CHARGED_ROWS, indexed -> {
+                var values = MultiValuedSortableBinaryDocValues.fromMultiValued(
+                    indexed.parents().getFirst().leaf().reader(),
+                    SemanticTextField.getOriginalValuesFieldName(FIELD)
+                );
+                assertNotNull("the original values are in doc values", values);
+                long decodeBuffer = values.bytesToCharge();
+                assertThat(decodeBuffer, greaterThan(0L));
+                if (IndexSettings.USE_TIME_SERIES_DOC_VALUES_FORMAT_SETTING.get(settings) == false) {
+                    assertThat(decodeBuffer, greaterThanOrEqualTo(TrackingBinaryDocValues.ESTIMATED_SIZE));
+                }
+                List<String> warnings = new ArrayList<>();
+                assertThat(
+                    readRowsCheckingTheCharge(mapperService, indexed, FIELD, warnings, decodeBuffer),
+                    equalTo(rows(CHARGED_ROWS, "one"))
+                );
+                assertThat(warnings, empty());
+            });
+        }
+
+        var storedSource = createMapperService(false, mapping(denseField("float", null)));
+        withIndexedDocs(storedSource, smallDoc("float", chunksWithBest(0)), CHARGED_ROWS, indexed -> {
+            List<String> warnings = new ArrayList<>();
+            assertThat(readRowsCheckingTheCharge(storedSource, indexed, FIELD, warnings, 0), equalTo(rows(CHARGED_ROWS, "one")));
+            assertThat(warnings, empty());
+        });
+
+        // A multi-field reads its input from doc values row by row, after the check that security lets the user read them
+        String multiField = "article.semantic";
+        withKeywordMultiField(syntheticSource(), grantAllBut(multiField + ".input"), (mapperService, indexed) -> {
+            List<String> warnings = new ArrayList<>();
+            assertThat(
+                readRowsCheckingTheCharge(mapperService, indexed, multiField, warnings, 0),
+                equalTo(Collections.nCopies(NUM_DOCS, null))
+            );
+            assertThat(
+                warnings,
+                equalTo(
+                    Collections.nCopies(
+                        NUM_DOCS,
+                        "Chunk loading returns null for ["
+                            + multiField
+                            + "]: the user is not allowed to read its chunks; reading them needs access to ["
+                            + multiField
+                            + ".*]"
+                    )
+                )
+            );
+        });
+    }
+
+    private static final int CHARGED_ROWS = 3;
+
+    /**
+     * Reads every parent of the only segment with one reader, the first chunk of each against {@code [1, 0, 0, 0]}, as ES|QL reads a
+     * page. The breaker holds nothing once the reader is built, exactly {@code charged} after each row, and nothing after the close.
+     */
+    private List<List<String>> readRowsCheckingTheCharge(
+        MapperService mapperService,
+        IndexedDocs indexed,
+        String fieldName,
+        List<String> warnings,
+        long charged
+    ) throws IOException {
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+        BlockLoader loader = chunksLoader(mapperService, fieldName, denseResults(1, 0, 0, 0), 1, true, (t, m) -> warnings.add(m));
+        LeafReaderContext leaf = indexed.parents().getFirst().leaf();
+        List<List<String>> rows = new ArrayList<>();
+        try (var reader = loader.rowStrideReader(breaker, leaf)) {
+            assertThat("building the reader charges nothing", breaker.getUsed(), equalTo(0L));
+            for (ParentDoc parent : indexed.parents()) {
+                assertThat(parent.leaf(), sameInstance(leaf));
+                rows.add(readRow(loader, reader, mapperService, parent));
+                assertThat("the reader's charge after row " + rows.size(), breaker.getUsed(), equalTo(charged));
+            }
+        }
+        assertThat("released when the reader closes", breaker.getUsed(), equalTo(0L));
+        return rows;
+    }
+
+    /** A breaker too small for the decode buffer trips when the doc values are opened, and nothing stays charged. */
+    public void testBreakerTripsOpeningDocValuesAndHoldsNothing() throws IOException {
+        var mapperService = createMapperService(syntheticSource(), mapping(denseField("float", null)));
+        withIndexedDocs(mapperService, smallDoc("float", chunksWithBest(0)), 1, indexed -> {
+            BlockLoader loader = chunksLoader(mapperService, FIELD, denseResults(1, 0, 0, 0), 1, true);
+            CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofKb(1));
+            ParentDoc parent = indexed.parents().getFirst();
+            try (var reader = loader.rowStrideReader(breaker, parent.leaf())) {
+                assertThat(breaker.getUsed(), equalTo(0L));
+                expectThrows(CircuitBreakingException.class, () -> readRow(loader, reader, mapperService, parent));
+                assertThat(breaker.getUsed(), equalTo(0L));
             }
             assertThat(breaker.getUsed(), equalTo(0L));
         });
@@ -1257,18 +1519,7 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
         CheckedBiConsumer<MapperService, IndexedDocs, IOException> test
     ) throws IOException {
         String multiField = "article.semantic";
-        var mapperService = createMapperService(
-            settings,
-            toJson(
-                Map.of(
-                    "_doc",
-                    Map.of(
-                        "properties",
-                        Map.of("article", Map.of("type", "keyword", "fields", Map.of("semantic", denseField("float", null))))
-                    )
-                )
-            )
-        );
+        var mapperService = createMapperService(settings, toJson(Map.of("_doc", Map.of("properties", keywordMultiFieldProperties()))));
         BytesReference document = docWithSources(
             multiField,
             Map.of("article", List.of("zebra", "apple", "zebra")),
@@ -1281,6 +1532,11 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
             permissions == null ? reader -> reader : secure(mapperService, permissions),
             indexed -> test.accept(mapperService, indexed)
         );
+    }
+
+    /** {@code article} is a keyword with the dense semantic multi-field {@code article.semantic}. */
+    private static Map<String, Object> keywordMultiFieldProperties() {
+        return Map.of("article", Map.of("type", "keyword", "fields", Map.of("semantic", denseField("float", null))));
     }
 
     private static String keywordChunks() {
@@ -1849,6 +2105,62 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
         });
     }
 
+    /**
+     * The scorer, the offsets and the doc values a reader keeps only move forward, so the reader can go on from the last document it
+     * read, which a page may start on again, or from any later one, but not from an earlier one.
+     */
+    public void testReaderIsReusedOnlyForward() throws IOException {
+        var mapperService = createMapperService(false, mapping(denseField("float", null)));
+
+        withIndexedDocs(mapperService, smallDoc("float", chunksWithBest(0)), 3, indexed -> {
+            BlockLoader loader = chunksLoader(mapperService, FIELD, denseResults(1, 0, 0, 0), 1, true);
+            ParentDoc previous = indexed.parents().get(0);
+            ParentDoc parent = indexed.parents().get(1);
+            int doc = parent.localDocId();
+            try (var reader = loader.rowStrideReader(newLimitedBreaker(ByteSizeValue.ofMb(1)), parent.leaf())) {
+                assertTrue("a fresh reader starts anywhere", reader.canReuse(0));
+                assertThat(readRow(loader, reader, mapperService, parent), equalTo(List.of("one")));
+                assertTrue(reader.canReuse(doc));
+                assertTrue(reader.canReuse(doc + 1));
+                assertFalse(reader.canReuse(doc - 1));
+                assertFalse(reader.canReuse(previous.localDocId()));
+            }
+        });
+    }
+
+    /** A reader asked for an earlier document, instead of being built again, fails rather than return a wrong row. */
+    public void testReadingBackwardWithoutANewReaderFails() throws IOException {
+        var mapperService = createMapperService(false, mapping(denseField("float", null)));
+
+        withIndexedDocs(mapperService, smallDoc("float", chunksWithBest(0)), 2, indexed -> {
+            BlockLoader loader = chunksLoader(mapperService, FIELD, denseResults(1, 0, 0, 0), 1, true);
+            ParentDoc first = indexed.parents().get(0);
+            ParentDoc second = indexed.parents().get(1);
+            try (var reader = loader.rowStrideReader(newLimitedBreaker(ByteSizeValue.ofMb(1)), second.leaf())) {
+                assertThat(readRow(loader, reader, mapperService, second), equalTo(List.of("one")));
+                var error = expectThrows(IllegalStateException.class, () -> readRow(loader, reader, mapperService, first));
+                assertThat(
+                    error.getMessage(),
+                    equalTo("[" + loader + "] cannot read document [" + first.localDocId() + "] after [" + second.localDocId() + "]")
+                );
+            }
+        });
+    }
+
+    /** Reads one row with the given reader, through stored fields of its own. */
+    private static List<String> readRow(
+        BlockLoader loader,
+        BlockLoader.RowStrideReader reader,
+        MapperService mapperService,
+        ParentDoc parent
+    ) throws IOException {
+        var fields = storedFields(mapperService, parent.leaf(), true);
+        fields.advanceTo(parent.localDocId());
+        BlockLoader.Builder builder = loader.builder(TestBlock.factory(), 1);
+        reader.read(parent.localDocId(), fields, builder);
+        return texts(((TestBlock) builder.build()).get(0));
+    }
+
     public void testLoaderDescription() throws IOException {
         var mapperService = createMapperService(false, mapping(denseField("float", null)));
         var results = denseResults(1, 0, 0, 0);
@@ -1899,106 +2211,205 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
 
     /**
      * Opt-in ({@code -Dtests.bench=true}): times the loader against the DSL highlighter's per-hit path over the same documents and
-     * logs the mean and median time per row, alternating which path runs first. The loader includes reader setup and writes a
-     * single page-sized TestBlock without decoding it. The DSL query is built before timing; query extraction, scoring, sorting,
-     * and content loading run per hit, with source cursors reused per leaf. Output equality and positive scores are checked before
+     * logs the mean and median nanoseconds per row of each, alternating which path runs first. The absolute loader numbers are what
+     * changes to the loader are judged by; the trailing {@code dsl/loader} ratios only relate them to a path that pays its per-hit
+     * setup on every row, so they cannot show a gain the two paths share. The loader includes reader setup and writes a single
+     * page-sized TestBlock without decoding it. The DSL query is built before timing; query extraction, scoring, sorting, and
+     * content loading run per hit, with source cursors reused per leaf. Output equality and positive scores are checked before
      * timing. TestBlock uses test lists and byte copies rather than the production compute block, so this is a wrapper-level
      * comparison, not an end-to-end ES|QL throughput measurement.
+     * <p>
+     * The stored-source cells have one word per chunk, so they time scoring. The synthetic-source cells read original values of
+     * about {@value #LOGSDB_WORDS_PER_CHUNK} words per chunk from TSDB binary doc values, as a logsdb index stores them. The
+     * multi-field cells add the per-row {@code _ignored_source} check for the parent's preserved value: one over a segment without
+     * {@code _ignored_source}, as with the keyword multi-field tests' mapping, and one where every document has an entry there.
      */
     public void testSemanticChunksLoaderBenchmark() throws IOException {
         assumeTrue("loader benchmark", Booleans.parseBoolean(System.getProperty("tests.bench"), false));
+        List<BenchmarkCell> cells = new ArrayList<>();
+        for (int chunksPerDoc : new int[] { 1, 10, 100 }) {
+            cells.add(denseCell(BenchmarkIndex.STORED, chunksPerDoc, 1, 1, 5));
+        }
+        for (int chunksPerDoc : new int[] { 1, 10, 100 }) {
+            cells.add(sparseCell(BenchmarkIndex.STORED, 10, chunksPerDoc, 1, 1, 5));
+        }
+        cells.add(sparseCell(BenchmarkIndex.STORED, 50, 10, 1, 1, 5));
+        cells.add(denseCell(BenchmarkIndex.SYNTHETIC_TSDB, 10, LOGSDB_WORDS_PER_CHUNK, 5));
+        cells.add(sparseCell(BenchmarkIndex.SYNTHETIC_TSDB, 50, 10, LOGSDB_WORDS_PER_CHUNK, 5));
+        cells.add(denseCell(BenchmarkIndex.MULTI_FIELD, 10, LOGSDB_WORDS_PER_CHUNK, 5));
+        cells.add(denseCell(BenchmarkIndex.MULTI_FIELD_WITH_IGNORED_SOURCE, 10, LOGSDB_WORDS_PER_CHUNK, 5));
         List<String> table = new ArrayList<>();
         table.add(
             Strings.format(
-                "%-9s %10s %10s %12s %12s %6s %12s %12s %6s",
+                BENCHMARK_HEADER_FORMAT,
                 "embedding",
+                "source",
+                "query tokens",
                 "chunks/doc",
                 "num_chunks",
                 "loader mean",
-                "dsl mean",
-                "ratio",
                 "loader med",
+                "dsl mean",
                 "dsl med",
-                "ratio"
+                "dsl/loader mean",
+                "dsl/loader med"
             )
         );
-        for (boolean dense : new boolean[] { true, false }) {
-            for (int chunksPerDoc : new int[] { 1, 10, 100 }) {
-                var mapperService = createMapperService(false, mapping(dense ? denseField("float", null) : sparseField()));
-                InferenceResults results = dense ? denseResults(1, 0.5, 0.25, 0.125) : sparseQuery();
-                withIndexedDocs(mapperService, benchmarkDoc(dense, chunksPerDoc), BENCHMARK_DOCS, indexed -> {
-                    assertThat(indexed.searcher().getIndexReader().leaves(), hasSize(1));
-                    var fieldType = semanticFieldType(mapperService, FIELD);
-                    Query query = indexed.context().toQuery(fieldType.semanticQuery(results, null, 1f, null)).query();
-                    ParentDoc parent = indexed.parents().getFirst();
-                    var scored = SemanticTextChunkUtils.extractOffsetAndScores(
-                        indexed.context(),
-                        parent.leaf().reader(),
-                        fieldType,
-                        parent.localDocId(),
-                        SemanticTextChunkUtils.extractQueries(
-                            fieldType.getEmbeddingsField(),
-                            fieldType.getModelSettings().taskType(),
-                            query
-                        )
-                    );
-                    assertThat(scored, hasSize(chunksPerDoc));
-                    assertTrue(
-                        "every benchmark chunk must match query tokens or the dense query",
-                        scored.stream().allMatch(chunk -> chunk.score() > 0)
-                    );
-                    for (int numChunks : new int[] { 1, 5 }) {
-                        CheckedSupplier<TestBlock, IOException> loader = () -> loadBenchmarkPage(
-                            mapperService,
-                            indexed,
-                            results,
-                            numChunks
-                        );
-                        CheckedSupplier<List<List<String>>, IOException> dsl = () -> dslRows(
-                            mapperService,
-                            indexed,
-                            FIELD,
-                            query,
-                            numChunks,
-                            true
-                        );
-                        List<List<String>> expected = dsl.get();
-                        assertThat(expected, hasSize(BENCHMARK_DOCS));
-                        try (TestBlock actual = loader.get()) {
-                            assertThat(actual.size(), equalTo(BENCHMARK_DOCS));
-                            for (int row = 0; row < BENCHMARK_DOCS; row++) {
-                                assertThat(expected.get(row), hasSize(Math.min(numChunks, chunksPerDoc)));
-                                assertThat(texts(actual.get(row)), equalTo(expected.get(row)));
-                            }
-                        }
-                        double[][] nanos = nanosPerRow(loader, dsl);
-                        table.add(
-                            Strings.format(
-                                "%-9s %10d %10d %12.0f %12.0f %6.2f %12.0f %12.0f %6.2f",
-                                dense ? "dense" : "sparse",
-                                chunksPerDoc,
-                                numChunks,
-                                nanos[0][0],
-                                nanos[1][0],
-                                nanos[0][0] / nanos[1][0],
-                                nanos[0][1],
-                                nanos[1][1],
-                                nanos[0][1] / nanos[1][1]
-                            )
-                        );
-                    }
-                });
-            }
+        for (BenchmarkCell cell : cells) {
+            runBenchmarkCell(cell, table);
         }
-        logger.info("Semantic chunks loader benchmark, {} documents per cell:\n{}", BENCHMARK_DOCS, String.join("\n", table));
+        logger.info("Semantic chunks loader benchmark, ns per row, {} documents per cell:\n{}", BENCHMARK_DOCS, String.join("\n", table));
     }
 
     private static final int BENCHMARK_DOCS = 1_000;
 
+    /** About the length of a chunk that the default chunking settings produce. */
+    private static final int LOGSDB_WORDS_PER_CHUNK = 200;
+
+    private static final String BENCHMARK_HEADER_FORMAT = "%-9s %-14s %12s %10s %10s %12s %12s %12s %12s %15s %14s";
+
+    private static final String BENCHMARK_ROW_FORMAT = "%-9s %-14s %12s %10d %10d %12.0f %12.0f %12.0f %12.0f %15.2f %14.2f";
+
+    /** The keyword parent of the multi-field cells and the field that a document of those cells keeps in {@code _ignored_source}. */
+    private static final String BENCHMARK_PARENT = "article";
+
+    private static final String BENCHMARK_PRESERVED = "labels";
+
+    /** How the benchmark's index keeps the original values that chunk offsets point into. */
+    private enum BenchmarkIndex {
+        /** Parsed from stored {@code _source}. */
+        STORED("stored", false, false),
+        /** The field's own {@code .input} TSDB binary doc values under synthetic {@code _source}, as in logsdb. */
+        SYNTHETIC_TSDB("synth-tsdb", false, false),
+        /** {@link #SYNTHETIC_TSDB} for a multi-field of a keyword, after a per-row {@code _ignored_source} check for the parent. */
+        MULTI_FIELD("synth-tsdb", true, false),
+        /** {@link #MULTI_FIELD} where every document keeps another field in {@code _ignored_source}, which the check decodes. */
+        MULTI_FIELD_WITH_IGNORED_SOURCE("synth-tsdb+ign", true, true);
+
+        private final String label;
+        private final boolean multiField;
+        private final boolean ignoredSource;
+
+        BenchmarkIndex(String label, boolean multiField, boolean ignoredSource) {
+            this.label = label;
+            this.multiField = multiField;
+            this.ignoredSource = ignoredSource;
+        }
+
+        Settings settings() {
+            return this == STORED ? Settings.EMPTY : syntheticSourceWithDocValuesProvenance();
+        }
+
+        String fieldName() {
+            return multiField ? BENCHMARK_PARENT + ".semantic" : FIELD;
+        }
+    }
+
+    /** One benchmark document layout and query, timed for each {@code num_chunks}; the multi-field layouts are dense only. */
+    private record BenchmarkCell(
+        BenchmarkIndex index,
+        boolean dense,
+        int queryTokens,
+        int chunksPerDoc,
+        int wordsPerChunk,
+        int[] numChunks
+    ) {
+        BenchmarkCell {
+            assert dense || index.multiField == false : "the multi-field benchmark mapping is dense";
+        }
+    }
+
+    private static BenchmarkCell denseCell(BenchmarkIndex index, int chunksPerDoc, int wordsPerChunk, int... numChunks) {
+        return new BenchmarkCell(index, true, 0, chunksPerDoc, wordsPerChunk, numChunks);
+    }
+
+    private static BenchmarkCell sparseCell(BenchmarkIndex index, int queryTokens, int chunksPerDoc, int wordsPerChunk, int... numChunks) {
+        return new BenchmarkCell(index, false, queryTokens, chunksPerDoc, wordsPerChunk, numChunks);
+    }
+
+    /** Checks the cell against the DSL without timing, then times both paths and adds a row per {@code num_chunks} to the table. */
+    private void runBenchmarkCell(BenchmarkCell cell, List<String> table) throws IOException {
+        String fieldName = cell.index().fieldName();
+        var mapperService = createMapperService(cell.index().settings(), benchmarkMapping(cell));
+        InferenceResults results = cell.dense() ? denseResults(1, 0.5, 0.25, 0.125) : sparseQuery(cell.queryTokens());
+        withIndexedDocs(mapperService, benchmarkDoc(cell), BENCHMARK_DOCS, indexed -> {
+            assertThat(indexed.searcher().getIndexReader().leaves(), hasSize(1));
+            ParentDoc parent = indexed.parents().getFirst();
+            if (cell.index().multiField) {
+                assertThat(
+                    "only the cell that keeps a field in _ignored_source has it in its segment",
+                    parent.leaf().reader().getFieldInfos().fieldInfo(IgnoredSourceFieldMapper.NAME) != null,
+                    equalTo(cell.index().ignoredSource)
+                );
+            }
+            var fieldType = semanticFieldType(mapperService, fieldName);
+            Query query = indexed.context().toQuery(fieldType.semanticQuery(results, null, 1f, null)).query();
+            var scored = SemanticTextChunkUtils.extractOffsetAndScores(
+                indexed.context(),
+                parent.leaf().reader(),
+                fieldType,
+                parent.localDocId(),
+                SemanticTextChunkUtils.extractQueries(fieldType.getEmbeddingsField(), fieldType.getModelSettings().taskType(), query)
+            );
+            assertThat(scored, hasSize(cell.chunksPerDoc()));
+            assertTrue("every benchmark chunk must match query tokens or the dense query", scored.stream().allMatch(c -> c.score() > 0));
+            for (int numChunks : cell.numChunks()) {
+                CheckedSupplier<TestBlock, IOException> loader = () -> loadBenchmarkPage(
+                    mapperService,
+                    indexed,
+                    fieldName,
+                    results,
+                    numChunks
+                );
+                CheckedSupplier<List<List<String>>, IOException> dsl = () -> dslRows(
+                    mapperService,
+                    indexed,
+                    fieldName,
+                    query,
+                    numChunks,
+                    true
+                );
+                List<List<String>> expected = dsl.get();
+                assertThat(expected, hasSize(BENCHMARK_DOCS));
+                try (TestBlock actual = loader.get()) {
+                    assertThat(actual.size(), equalTo(BENCHMARK_DOCS));
+                    for (int row = 0; row < BENCHMARK_DOCS; row++) {
+                        assertThat(expected.get(row), hasSize(Math.min(numChunks, cell.chunksPerDoc())));
+                        assertThat(texts(actual.get(row)), equalTo(expected.get(row)));
+                    }
+                }
+                table.add(benchmarkRow(cell, numChunks, nanosPerRow(loader, dsl)));
+            }
+        });
+    }
+
+    /** Absolute nanoseconds per row first: loader mean and median, then DSL mean and median, then the two {@code dsl/loader} ratios. */
+    private static String benchmarkRow(BenchmarkCell cell, int numChunks, double[][] nanos) {
+        return Strings.format(
+            BENCHMARK_ROW_FORMAT,
+            (cell.dense() ? "dense" : "sparse") + (cell.index().multiField ? "-mf" : ""),
+            cell.index().label,
+            cell.dense() ? "-" : Integer.toString(cell.queryTokens()),
+            cell.chunksPerDoc(),
+            numChunks,
+            nanos[0][0],
+            nanos[0][1],
+            nanos[1][0],
+            nanos[1][1],
+            nanos[1][0] / nanos[0][0],
+            nanos[1][1] / nanos[0][1]
+        );
+    }
+
     /** One page in the benchmark's single segment; bytes remain bytes until the untimed correctness check. */
-    private TestBlock loadBenchmarkPage(MapperService mapperService, IndexedDocs indexed, InferenceResults results, int numChunks)
-        throws IOException {
-        BlockLoader loader = chunksLoader(mapperService, FIELD, results, numChunks, true);
+    private TestBlock loadBenchmarkPage(
+        MapperService mapperService,
+        IndexedDocs indexed,
+        String fieldName,
+        InferenceResults results,
+        int numChunks
+    ) throws IOException {
+        BlockLoader loader = chunksLoader(mapperService, fieldName, results, numChunks, true);
         LeafReaderContext leaf = indexed.parents().getFirst().leaf();
         try (
             var reader = loader.rowStrideReader(newLimitedBreaker(ByteSizeValue.ofMb(100)), leaf);
@@ -2070,18 +2481,54 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
         );
     }
 
-    private static TextExpansionResults sparseQuery() {
-        List<WeightedToken> tokens = IntStream.range(0, 10).mapToObj(i -> new WeightedToken("t" + i, 1f - i / 10f)).toList();
-        return new TextExpansionResults(DEFAULT_RESULTS_FIELD, tokens, false);
+    /**
+     * The first {@code tokens} of the benchmark's 50 sparse tokens, {@code t0} first, with weights falling from 1 but staying above 0.
+     * Every benchmark chunk has {@code t0} and four more of them, so every chunk matches any of these queries.
+     */
+    private static TextExpansionResults sparseQuery(int tokens) {
+        List<WeightedToken> weighted = IntStream.range(0, tokens)
+            .mapToObj(i -> new WeightedToken("t" + i, 1f - i / (float) tokens))
+            .toList();
+        return new TextExpansionResults(DEFAULT_RESULTS_FIELD, weighted, false);
     }
 
-    /** A document of {@code chunks} one-word chunks with random embeddings: 4 dense dimensions, or 5 of 50 sparse tokens. */
-    private BytesReference benchmarkDoc(boolean dense, int chunks) {
+    private static String benchmarkMapping(BenchmarkCell cell) throws IOException {
+        if (cell.index().multiField == false) {
+            return mapping(cell.dense() ? denseField("float", null) : sparseField());
+        }
+        Map<String, Object> properties = new LinkedHashMap<>(keywordMultiFieldProperties());
+        if (cell.index().ignoredSource) {
+            properties.put(BENCHMARK_PRESERVED, Map.of("type", "keyword", "synthetic_source_keep", "all"));
+        }
+        return toJson(Map.of("_doc", Map.of("properties", properties)));
+    }
+
+    private BytesReference benchmarkDoc(BenchmarkCell cell) throws IOException {
+        String sourceField = cell.index().multiField ? BENCHMARK_PARENT : FIELD;
+        var doc = benchmarkDoc(sourceField, cell.index().fieldName(), cell.dense(), cell.chunksPerDoc(), cell.wordsPerChunk());
+        if (cell.index().ignoredSource == false) {
+            return doc;
+        }
+        Map<String, Object> withPreserved = new LinkedHashMap<>(XContentHelper.convertToMap(doc, false, XContentType.JSON).v2());
+        withPreserved.put(BENCHMARK_PRESERVED, "kept in _ignored_source");
+        return new BytesArray(toJson(withPreserved));
+    }
+
+    /**
+     * A document of {@code chunks} chunks of {@code wordsPerChunk} distinct words with random embeddings, 4 dense dimensions or 5 of
+     * 50 sparse tokens, with the text in {@code sourceField} and the chunks in {@code fieldName}.
+     */
+    private BytesReference benchmarkDoc(String sourceField, String fieldName, boolean dense, int chunks, int wordsPerChunk) {
         StringBuilder text = new StringBuilder();
         List<String> chunkJson = new ArrayList<>();
         for (int i = 0; i < chunks; i++) {
             int start = text.length();
-            text.append("word").append(i);
+            for (int word = 0; word < wordsPerChunk; word++) {
+                if (word > 0) {
+                    text.append(' ');
+                }
+                text.append("word").append(i * wordsPerChunk + word);
+            }
             String embeddings;
             if (dense) {
                 embeddings = Strings.format("[%f, %f, %f, 1]", random().nextFloat(), random().nextFloat(), random().nextFloat());
@@ -2098,7 +2545,7 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
         }
         String settings = dense ? denseModelSettings("float") : "{ \"task_type\": \"sparse_embedding\" }";
         String inferenceId = dense ? "float-endpoint" : ".elser-2-elasticsearch";
-        return doc(FIELD, FIELD, inferenceId, settings, String.join(",", chunkJson), text.toString().strip());
+        return doc(sourceField, fieldName, inferenceId, settings, String.join(",", chunkJson), text.toString().strip());
     }
 
     /** Compares the loader with the DSL for several {@code num_chunks} and both orders; {@code chunksPerDoc} guards against empty rows. */
@@ -2180,11 +2627,16 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
         try {
             for (ParentDoc parent : parents) {
                 LeafReaderContext leaf = parent.leaf();
+                // As ValuesSourceReaderOperator does: a reader that can't go on from this document is closed and built again
+                BlockLoader.RowStrideReader existing = readers.get(leaf);
+                if (existing != null && existing.canReuse(parent.localDocId()) == false) {
+                    readers.remove(leaf);
+                    existing.close();
+                }
                 if (readers.containsKey(leaf) == false) {
                     readers.put(leaf, loader.rowStrideReader(newLimitedBreaker(ByteSizeValue.ofMb(100)), leaf));
                 }
                 // The caller supplies fresh source cursors when moving backwards; native synthetic source iterators are forward-only.
-                // Keep the chunk reader itself to exercise its advertised reuse across backwards reads.
                 if (storedFields.containsKey(leaf) == false || parent.localDocId() < lastDocs.get(leaf)) {
                     storedFields.put(leaf, storedFields(mapperService, leaf, sourceAllowed));
                 }

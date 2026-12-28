@@ -11,14 +11,17 @@ import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.ReaderUtil;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.QueryCache;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.util.BitSet;
 import org.elasticsearch.cluster.ClusterChangedEvent;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -52,6 +55,7 @@ import org.elasticsearch.xpack.core.ml.inference.results.TextExpansionResults;
 import org.elasticsearch.xpack.diskbbq.TrialLicenseStateDiskBBQPlugin;
 import org.elasticsearch.xpack.inference.InferencePlugin;
 import org.elasticsearch.xpack.inference.Utils;
+import org.elasticsearch.xpack.inference.common.chunks.SemanticTextChunkUtils.OffsetAndScore;
 import org.elasticsearch.xpack.inference.mapper.SemanticFieldMapper.SemanticFieldType;
 import org.elasticsearch.xpack.inference.mapper.SemanticInferenceMetadataFieldsMapperTests;
 import org.elasticsearch.xpack.inference.registry.ModelRegistry;
@@ -61,6 +65,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -265,6 +270,109 @@ abstract class ChunkScoringTestCase extends MapperServiceTestCase {
                 test.accept(new IndexedDocs(searcher, parentDocs, createSearchExecutionContext(mapperService, searcher)));
             }
         }
+    }
+
+    /**
+     * {@link #assertLeafScorerMatchesStatic} for the parents in index order, with repeats, last to first and shuffled with repeats,
+     * with the test framework's query cache and then without one.
+     * <p>
+     * The scorer walks the chunks with the iterator of their nested filter, a term query. Outside tests nothing caches a term query,
+     * so the iterator reads postings, which move past the document they are on when asked to advance to it. The test framework
+     * caches queries at random, and a cached filter iterates over a bit set, which stays on that document. Only the run without a
+     * cache always checks that the scorer never asks that.
+     */
+    final void assertLeafScorerMatchesStaticInEveryOrder(
+        IndexedDocs indexed,
+        SemanticFieldType fieldType,
+        List<Query> leafQueries,
+        List<ParentDoc> parents
+    ) throws IOException {
+        assertLeafScorerMatchesStaticInSequences(indexed, fieldType, leafQueries, parents);
+        QueryCache testCache = IndexSearcher.getDefaultQueryCache();
+        IndexSearcher.setDefaultQueryCache(null);
+        try {
+            assertLeafScorerMatchesStaticInSequences(indexed, fieldType, leafQueries, parents);
+        } finally {
+            IndexSearcher.setDefaultQueryCache(testCache);
+        }
+    }
+
+    private void assertLeafScorerMatchesStaticInSequences(
+        IndexedDocs indexed,
+        SemanticFieldType fieldType,
+        List<Query> leafQueries,
+        List<ParentDoc> parents
+    ) throws IOException {
+        for (List<ParentDoc> sequence : List.of(parents, withRepeats(parents), parents.reversed(), shuffledWithRepeats(parents))) {
+            assertLeafScorerMatchesStatic(indexed, fieldType, leafQueries, sequence);
+        }
+    }
+
+    /**
+     * Scores the parents of {@code sequence} in its order with one {@link LeafChunkScorer} per segment, kept for the whole sequence as a
+     * chunk reader keeps it, and checks each result against the static helper, which builds everything anew for every parent: the same
+     * chunk indices, offsets and float scores.
+     */
+    private void assertLeafScorerMatchesStatic(
+        IndexedDocs indexed,
+        SemanticFieldType fieldType,
+        List<Query> leafQueries,
+        List<ParentDoc> sequence
+    ) throws IOException {
+        IndexVersion indexVersion = indexed.context().indexVersionCreated();
+        Map<LeafReaderContext, LeafChunkScorer> scorers = new IdentityHashMap<>();
+        for (ParentDoc parent : sequence) {
+            BitSet parents = indexed.context().bitsetFilter(fieldType.getChunksField().parentTypeFilter()).getBitSet(parent.leaf());
+            LeafReader reader = parent.leaf().reader();
+            LeafChunkScorer scorer = scorers.computeIfAbsent(
+                parent.leaf(),
+                leaf -> new LeafChunkScorer(parents, indexVersion, reader, fieldType, leafQueries)
+            );
+            List<OffsetAndScore> expected = SemanticTextChunkUtils.extractOffsetAndScores(
+                parents,
+                indexVersion,
+                reader,
+                fieldType,
+                parent.localDocId(),
+                leafQueries
+            );
+            assertThat(
+                "document [" + parent.localDocId() + "] of segment [" + parent.leaf().ord + "]",
+                scorer.scores(parent.localDocId()),
+                equalTo(expected)
+            );
+        }
+    }
+
+    static LeafChunkScorer newLeafChunkScorer(
+        IndexedDocs indexed,
+        SemanticFieldType fieldType,
+        List<Query> leafQueries,
+        LeafReaderContext leaf
+    ) throws IOException {
+        return new LeafChunkScorer(
+            indexed.context().bitsetFilter(fieldType.getChunksField().parentTypeFilter()).getBitSet(leaf),
+            indexed.context().indexVersionCreated(),
+            leaf.reader(),
+            fieldType,
+            leafQueries
+        );
+    }
+
+    /** Each parent one to three times in a row, in the given order, as when a page holds a document more than once. */
+    static List<ParentDoc> withRepeats(List<ParentDoc> parents) {
+        List<ParentDoc> repeated = new ArrayList<>();
+        for (ParentDoc parent : parents) {
+            repeated.addAll(Collections.nCopies(between(1, 3), parent));
+        }
+        return repeated;
+    }
+
+    /** The parents in random order, each one to three times in a row, so segments interleave and go back and forth. */
+    static List<ParentDoc> shuffledWithRepeats(List<ParentDoc> parents) {
+        List<ParentDoc> shuffled = new ArrayList<>(parents);
+        Collections.shuffle(shuffled, random());
+        return withRepeats(shuffled);
     }
 
     /**

@@ -454,3 +454,8 @@ tests:
   - :x-pack:plugin:security:qa:microsoft-graph-authz-tests:javaRestTest
   method: testAuthenticationSuccessful
   issue: https://github.com/elastic/elasticsearch/issues/171693
+- class: org.elasticsearch.datastreams.DataStreamsClientYamlTestSuiteIT
+  tasks:
+  - :modules:data-streams:yamlRestTest
+  method: test {yaml=data_stream/240_data_stream_settings/Test dry run}
+  issue: https://github.com/elastic/elasticsearch/issues/171715

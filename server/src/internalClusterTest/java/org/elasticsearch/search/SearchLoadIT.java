@@ -24,7 +24,10 @@ import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
 
+import java.util.Set;
+
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
+import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
@@ -91,6 +94,75 @@ public class SearchLoadIT extends ESIntegTestCase {
         assertThat(searchLoad("searched"), greaterThan(0.0));
         assertCpuIsPartOfTheLoad("searched");
         assertThat(searchLoad("other"), equalTo(0.0));
+    }
+
+    /**
+     * The merges and the final reduce of a search run on the node that coordinates it, which holds no shard of the indices. They are
+     * charged to the indices of the search on that node, and reported with its stats, and the node of the shards charges none.
+     */
+    public void testCoordinatorWorkChargesTheIndicesOfTheSearch() throws Exception {
+        assertCoordinatorWorkChargesTheIndicesOfTheSearch(true);
+    }
+
+    /**
+     * Without the batched query phase the coordinator merges the results of each shard, and charges each merge to the indices
+     * of the results it took in.
+     */
+    public void testCoordinatorMergesOfShardResultsChargeTheIndicesTheyTookIn() throws Exception {
+        assertCoordinatorWorkChargesTheIndicesOfTheSearch(false);
+    }
+
+    private void assertCoordinatorWorkChargesTheIndicesOfTheSearch(boolean batched) throws Exception {
+        // a short half-life, so the small time of a few merges is a rate that does not round to nothing
+        String dataNode = internalCluster().startNode(Settings.builder().put("thread_pool.search.size", 4));
+        String coordinator = internalCluster().startCoordinatingOnlyNode(
+            Settings.builder()
+                .put("indices.stats.recent_read_load.half_life", "1s")
+                .put(SearchService.BATCHED_QUERY_PHASE.getKey(), batched)
+                .build()
+        );
+        createIndex("searched", indexSettings(3, 0).build());
+        createIndex("other", indexSettings(1, 0).build());
+        BulkRequestBuilder bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        for (int i = 0; i < 1000; i++) {
+            bulk.add(prepareIndex(i % 2 == 0 ? "searched" : "other").setSource("k", "k" + (i % 10), "v", i));
+        }
+        assertNoFailures(bulk.get());
+
+        for (int i = 0; i < 200; i++) {
+            var response = client(coordinator).prepareSearch("searched", "other")
+                .setSize(10)
+                .setBatchedReduceSize(2)
+                .addAggregation(AggregationBuilders.terms("k").field("k.keyword"))
+                .get();
+            try {
+                assertNoFailures(response);
+            } finally {
+                response.decRef();
+            }
+        }
+
+        var coordinatorLoad = internalCluster().getInstance(IndicesService.class, coordinator).coordinatorSearchLoad();
+        var charged = coordinatorLoad.stats();
+        var searched = internalCluster().clusterService(coordinator).state().metadata().getProject().index("searched").getIndex();
+        var other = internalCluster().clusterService(coordinator).state().metadata().getProject().index("other").getIndex();
+        assertThat(charged.keySet(), equalTo(Set.of(searched, other)));
+        assertThat(charged.get(searched).getCoordinatorLoadRate(), greaterThan(0.0));
+        assertThat(charged.get(other).getCoordinatorLoadRate(), greaterThan(0.0));
+        if (batched) {
+            // the coordination work is split by shards: three and one
+            assertThat(charged.get(searched).getCoordinatorLoadRate() / charged.get(other).getCoordinatorLoadRate(), closeTo(3.0, 0.05));
+        }
+        assertThat(coordinatorLoad.unattributed().getCoordinatorLoadRate(), equalTo(0.0));
+        assertThat(
+            "the data node coordinates nothing",
+            internalCluster().getInstance(IndicesService.class, dataNode).coordinatorSearchLoad().stats().isEmpty(),
+            equalTo(true)
+        );
+
+        // reported with the stats of the node, in total and per index
+        var nodeStats = clusterAdmin().prepareNodesStats(coordinator).setIndices(true).get().getNodes().get(0).getIndices();
+        assertThat(nodeStats.getSearch().getTotal().getCoordinatorLoadRate(), greaterThan(0.0));
     }
 
     /**

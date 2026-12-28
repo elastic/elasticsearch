@@ -30,6 +30,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.Tuple;
+import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.search.SearchHits;
 import org.elasticsearch.search.SearchPhaseResult;
@@ -40,6 +41,7 @@ import org.elasticsearch.search.aggregations.InternalAggregations;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.query.QuerySearchResult;
 import org.elasticsearch.search.rank.context.QueryPhaseRankCoordinatorContext;
+import org.elasticsearch.search.scheduling.CoordinatorQueryLoad;
 import org.elasticsearch.search.scheduling.QueryLoad;
 
 import java.io.IOException;
@@ -55,6 +57,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -76,6 +79,12 @@ public class QueryPhaseResultConsumer extends ArraySearchPhaseResults<SearchPhas
     private final Executor executor;
     /** Where the time spent merging results is charged, or {@code null}. */
     private volatile QueryLoad.Charging mergeLoad;
+    /** Where the time spent merging results is charged when {@link #mergeLoad} is not set, or {@code null}. */
+    private volatile CoordinatorQueryLoad coordinatorLoad;
+    /** Charges a merge of shard results to the indices of those results, when {@link #coordinatorLoad} is set. */
+    private volatile TaskLoadAttribution.Target coordinatorMerge;
+    /** The results consumed from each index, counted while {@link #coordinatorLoad} is set. */
+    private final Map<Index, LongAdder> resultsConsumed = new ConcurrentHashMap<>();
     /** The docs each shard matched, recorded only while {@link #mergeLoad} is set. */
     private final Map<ShardId, Long> docsMatched = new ConcurrentHashMap<>();
     /** Whether a shard did not count the docs it matched, so that every shard counts as one result instead. */
@@ -159,6 +168,17 @@ public class QueryPhaseResultConsumer extends ArraySearchPhaseResults<SearchPhas
      */
     public void mergeLoad(QueryLoad.Charging mergeLoad) {
         this.mergeLoad = mergeLoad;
+    }
+
+    /**
+     * Charges the time spent merging results on the coordinator to the indices of the search.
+     */
+    public void coordinatorLoad(CoordinatorQueryLoad coordinatorLoad) {
+        this.coordinatorLoad = coordinatorLoad;
+        this.coordinatorMerge = coordinatorLoad.mergeOf(index -> {
+            LongAdder consumed = resultsConsumed.get(index);
+            return consumed == null ? 0L : consumed.sum();
+        });
     }
 
     /**
@@ -648,6 +668,10 @@ public class QueryPhaseResultConsumer extends ArraySearchPhaseResults<SearchPhas
             next.run();
         } else {
             final long aggsSize = ramBytesUsedQueryResult(result);
+            if (coordinatorLoad != null && result.getSearchShardTarget() != null) {
+                resultsConsumed.computeIfAbsent(result.getSearchShardTarget().getShardId().getIndex(), ignored -> new LongAdder())
+                    .increment();
+            }
             boolean executeNextImmediately = true;
             boolean discarded = false;
             synchronized (this) {
@@ -840,6 +864,14 @@ public class QueryPhaseResultConsumer extends ArraySearchPhaseResults<SearchPhas
                 QueryLoad.Charging load = mergeLoad;
                 if (load != null) {
                     TaskLoadAttribution.attribute(load);
+                } else if (coordinatorLoad != null) {
+                    // the merge of shard results is charged to the indices of those results, that of the partial results of data
+                    // nodes to the indices of the search
+                    if (resultsConsumed.isEmpty()) {
+                        coordinatorLoad.attribute();
+                    } else {
+                        TaskLoadAttribution.attribute(coordinatorMerge);
+                    }
                 }
                 MergeTask mergeTask = task;
                 while (mergeTask != null) {

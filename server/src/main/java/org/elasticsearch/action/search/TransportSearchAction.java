@@ -111,6 +111,7 @@ import org.elasticsearch.search.internal.SearchContext;
 import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.profile.SearchProfileResults;
 import org.elasticsearch.search.profile.SearchProfileShardResult;
+import org.elasticsearch.search.scheduling.CoordinatorQueryLoad;
 import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.search.scheduling.SearchMemoryMetrics;
 import org.elasticsearch.tasks.Task;
@@ -434,7 +435,10 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         var captureContextBuilder = new SearchCaptureContextBuilder(task, namedWriteableRegistry, searchRequest);
         QueryScheduler.QueryPart coordination = searchService.coordinate(task);
         // Close before the caller listener. A multi-search starts its next item from that listener.
-        var coordinatedListener = ActionListener.releaseBefore(coordination, listener);
+        var coordinatedListener = ActionListener.releaseBefore(
+            coordination,
+            ActionListener.runBefore(listener, ((SearchTask) task)::completeCoordinatorLoad)
+        );
         queryInterceptor.wrapAndRun(
             coordinatedListener,
             captureContextBuilder,
@@ -2401,6 +2405,9 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             SearchResponse.Clusters clusters,
             Map<String, Object> searchRequestAttributes
         ) {
+            // the shards that can_match skips are not read
+            task.coordinatorLoadIfUnset(() -> new CoordinatorQueryLoad(searchService.coordinatorSearchLoad()))
+                .setShards(coordinatorShards(shardIterators, searchRequest.getLocalClusterAlias()));
             if (preFilter) {
                 // only for aggs we need to contact shards even if there are no matches
                 boolean requireAtLeastOneMatch = searchRequest.source() != null && searchRequest.source().aggregations() != null;
@@ -2452,10 +2459,14 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 && task.getProgressListener() == SearchProgressListener.NOOP) {
                 task.setProgressListener(new CCSSingleCoordinatorSearchProgressListener());
             }
+            // the time the query waits for its coordination tasks goes to its indices
+            final Executor coordinatorExecutor = task.coordinatorLoad() == null
+                ? executor
+                : searchService.coordinatorExecutor(task, executor, task.coordinatorLoad());
             // the results charge the query's breaker. A multi-search keeps the results it buffers charged after the search
             // completes, on the node's breaker, so they charge that breaker from the start.
             final SearchPhaseResults<SearchPhaseResult> queryResultConsumer = searchPhaseController.newSearchPhaseResults(
-                executor,
+                coordinatorExecutor,
                 searchRequest.bufferSubSearchResponseForMultiSearch() ? circuitBreaker : coordination.breaker(),
                 task::isCancelled,
                 task.getProgressListener(),
@@ -2463,6 +2474,9 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 shardIterators.size(),
                 exc -> searchTransportService.cancelSearchTask(task, "failed to merge result [" + exc.getMessage() + "]")
             );
+            if (queryResultConsumer instanceof QueryPhaseResultConsumer consumer && task.coordinatorLoad() != null) {
+                consumer.coordinatorLoad(task.coordinatorLoad());
+            }
             boolean success = false;
             try {
                 final AbstractSearchAsyncAction<?> searchPhase;
@@ -2475,7 +2489,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                         connectionLookup,
                         aliasFilter,
                         concreteIndexBoosts,
-                        executor,
+                        coordinatorExecutor,
                         queryResultConsumer,
                         circuitBreaker,
                         searchRequest,
@@ -2501,7 +2515,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                         connectionLookup,
                         aliasFilter,
                         concreteIndexBoosts,
-                        executor,
+                        coordinatorExecutor,
                         queryResultConsumer,
                         circuitBreaker,
                         searchRequest,
@@ -2916,6 +2930,21 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         }
         // the returned list must support in-place sorting, so this is the most memory efficient we can do here
         return Arrays.asList(list);
+    }
+
+    /**
+     * The shards of this cluster that a search reads. A shard belongs to this cluster when it has no cluster alias, or the alias this
+     * cluster has in the search that sent it a sub-request.
+     */
+    static List<ShardId> coordinatorShards(List<SearchShardIterator> shardIterators, @Nullable String localClusterAlias) {
+        List<ShardId> shards = new ArrayList<>(shardIterators.size());
+        for (SearchShardIterator shardIterator : shardIterators) {
+            String clusterAlias = shardIterator.getClusterAlias();
+            if (shardIterator.skip() == false && (clusterAlias == null || clusterAlias.equals(localClusterAlias))) {
+                shards.add(shardIterator.shardId());
+            }
+        }
+        return shards;
     }
 
     /**

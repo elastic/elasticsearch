@@ -22,7 +22,9 @@ import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Types;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -39,9 +41,13 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.SharedErrorBudget;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -59,6 +65,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.hamcrest.Matchers.equalTo;
 
@@ -907,7 +914,468 @@ public class OptimizedParquetReaderTests extends ESTestCase {
         assertThat("missing predicate column evaluates under TVL to 0 survivors at the reader", rows, equalTo(0));
     }
 
+    public void testFilteredRowLimitDecodesFullBatches() throws Exception {
+        MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("id").named("test_schema");
+        int totalRows = 50_000;
+        long needle = 49_990L;
+        int matchCount = 4;
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            List<Group> groups = new ArrayList<>(totalRows);
+            for (int i = 0; i < totalRows; i++) {
+                Group g = factory.newGroup();
+                long id = (i >= needle && i < needle + matchCount) ? needle : i;
+                g.add("id", id);
+                groups.add(g);
+            }
+            return groups;
+        });
+
+        ReferenceAttribute idAttr = new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG);
+        Expression eqExpr = new Equals(Source.EMPTY, idAttr, new Literal(Source.EMPTY, needle, DataType.LONG), null);
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true).withPushedFilter(
+            new ParquetPushedExpressions(List.of(eqExpr))
+        );
+        int batchSize = 4096;
+        int expectedBatches = (totalRows + batchSize - 1) / batchSize;
+
+        List<Long> values = new ArrayList<>();
+        int batches = 0;
+        try (
+            CloseableIterator<Page> iter = reader.read(
+                createStorageObject(parquetData),
+                FormatReadContext.builder().projectedColumns(List.of("id")).batchSize(batchSize).rowLimit(10).build()
+            )
+        ) {
+            while (iter.hasNext()) {
+                Page page = iter.next();
+                try {
+                    batches++;
+                    LongBlock idBlock = page.getBlock(0);
+                    for (int pos = 0; pos < page.getPositionCount(); pos++) {
+                        values.add(idBlock.getLong(pos));
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+
+        assertThat("matching values", values, equalTo(List.of(needle, needle, needle, needle)));
+        // The iterator emits one page per decode batch, including empty pages.
+        assertThat("filtered LIMIT must decode full batchSize batches", batches, equalTo(expectedBatches));
+    }
+
+    public void testFilteredRowLimitTruncatesSingleBatchAndStops() throws Exception {
+        MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("id").named("test_schema");
+        int totalRows = 2_000;
+        long needle = 42L;
+        int matchesInBatch = 50;
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            List<Group> groups = new ArrayList<>(totalRows);
+            for (int i = 0; i < totalRows; i++) {
+                Group g = factory.newGroup();
+                g.add("id", i < matchesInBatch ? needle : i + 100L);
+                groups.add(g);
+            }
+            return groups;
+        });
+
+        LimitedBreaker breaker = new LimitedBreaker("filtered-limit-truncate", ByteSizeValue.ofMb(64));
+        BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        ReferenceAttribute idAttr = new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG);
+        Expression eqExpr = new Equals(Source.EMPTY, idAttr, new Literal(Source.EMPTY, needle, DataType.LONG), null);
+        ParquetFormatReader reader = new ParquetFormatReader(trackingFactory, true).withPushedFilter(
+            new ParquetPushedExpressions(List.of(eqExpr))
+        );
+        int rowLimit = 7;
+
+        List<Long> values = new ArrayList<>();
+        int batches = 0;
+        try (
+            CloseableIterator<Page> iter = reader.read(
+                createStorageObject(parquetData),
+                FormatReadContext.builder().projectedColumns(List.of("id")).batchSize(1024).rowLimit(rowLimit).build()
+            )
+        ) {
+            while (iter.hasNext()) {
+                Page page = iter.next();
+                try {
+                    batches++;
+                    LongBlock idBlock = page.getBlock(0);
+                    for (int pos = 0; pos < page.getPositionCount(); pos++) {
+                        values.add(idBlock.getLong(pos));
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+            assertFalse("iterator must terminate once budget reaches 0", iter.hasNext());
+        }
+
+        assertThat("breaker must return to 0 after close", breaker.getUsed(), equalTo(0L));
+        assertThat("truncated to rowLimit", values.size(), equalTo(rowLimit));
+        assertThat("single batch emitted", batches, equalTo(1));
+        for (Long v : values) {
+            assertThat(v, equalTo(needle));
+        }
+    }
+
+    public void testFilteredRowLimitAcrossRowGroups() throws Exception {
+        MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("id").named("test_schema");
+        int totalRows = 30_000;
+        long needle = 7L;
+        byte[] parquetData = createParquetFile(schema, 4096, factory -> {
+            List<Group> groups = new ArrayList<>(totalRows);
+            for (int i = 0; i < totalRows; i++) {
+                Group g = factory.newGroup();
+                // 1 match per 2,500 rows => 12 total matches across multiple row groups.
+                long id = (i % 2_500 == 1_000) ? needle : 100_000L + i;
+                g.add("id", id);
+                groups.add(g);
+            }
+            return groups;
+        });
+
+        ReferenceAttribute idAttr = new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG);
+        Expression eqExpr = new Equals(Source.EMPTY, idAttr, new Literal(Source.EMPTY, needle, DataType.LONG), null);
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true).withPushedFilter(
+            new ParquetPushedExpressions(List.of(eqExpr))
+        );
+        ParquetReaderCounters counters = (ParquetReaderCounters) reader.newReadCounters();
+        int rowLimit = 10;
+
+        List<Long> values = new ArrayList<>();
+        try (
+            CloseableIterator<Page> iter = reader.read(
+                createStorageObject(parquetData),
+                FormatReadContext.builder()
+                    .projectedColumns(List.of("id"))
+                    .batchSize(4096)
+                    .rowLimit(rowLimit)
+                    .readCounters(counters)
+                    .build()
+            )
+        ) {
+            while (iter.hasNext()) {
+                Page page = iter.next();
+                try {
+                    LongBlock idBlock = page.getBlock(0);
+                    for (int pos = 0; pos < page.getPositionCount(); pos++) {
+                        values.add(idBlock.getLong(pos));
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+
+        assertTrue("expected multiple row groups, got " + counters.snapshot().rowGroupsTotal(), counters.snapshot().rowGroupsTotal() > 1);
+        assertThat("exact rowLimit across row groups", values.size(), equalTo(rowLimit));
+        for (Long v : values) {
+            assertThat(v, equalTo(needle));
+        }
+    }
+
+    public void testLateMatDenseFilteredLimitCapsProjectionDecode() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("test_schema");
+        int rowLimit = 10;
+        int batchSize = 1024;
+
+        // Case 1: all rows in the first batch match (positions == null); final row forces
+        // currentRowGroupTriviallyPasses == false so late materialization runs.
+        // Without capping projection decode at emitCount (10), Phase 3 decodes row 10 and throws.
+        byte[] allMatchData = createParquetFile(schema, factory -> {
+            List<Group> groups = new ArrayList<>(batchSize + 1);
+            for (int i = 0; i < batchSize; i++) {
+                Group g = factory.newGroup();
+                g.add("id", 1L);
+                g.add("payload", i < rowLimit ? "7" : "not_an_int");
+                groups.add(g);
+            }
+            Group tail = factory.newGroup();
+            tail.add("id", 2L);
+            tail.add("payload", "7");
+            groups.add(tail);
+            return groups;
+        });
+
+        // Case 2: alternating survivors (positions = {0, 2, ..., 18}, projRows = 19).
+        // Without capping projection decode at positions[emitCount - 1] + 1, Phase 3 decodes
+        // row 19 ("not_an_int") and throws under ErrorPolicy.STRICT.
+        byte[] partialMatchData = createParquetFile(schema, factory -> {
+            List<Group> groups = new ArrayList<>(batchSize);
+            int cutoff = rowLimit * 2 - 1;
+            for (int i = 0; i < batchSize; i++) {
+                Group g = factory.newGroup();
+                boolean inHead = i < cutoff;
+                boolean matches = inHead == false || (i % 2 == 0);
+                g.add("id", matches ? 1L : 2L);
+                g.add("payload", inHead ? (matches ? "7" : "99") : "not_an_int");
+                groups.add(g);
+            }
+            return groups;
+        });
+
+        List<DatasetField> declared = List.of(
+            DatasetField.value("id", DataType.LONG, false),
+            DatasetField.value("payload", DataType.INTEGER, true)
+        );
+        for (byte[] parquetData : List.of(allMatchData, partialMatchData)) {
+            LimitedBreaker breaker = new LimitedBreaker("late-mat-dense-limit", ByteSizeValue.ofMb(64));
+            BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+            ReferenceAttribute idAttr = new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG);
+            Expression eqExpr = new Equals(Source.EMPTY, idAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null);
+            ParquetFormatReader baseReader = new ParquetFormatReader(trackingFactory, true).withPushedFilter(
+                new ParquetPushedExpressions(List.of(eqExpr))
+            );
+            ParquetReaderCounters counters = (ParquetReaderCounters) baseReader.newReadCounters();
+            FormatReader reader = baseReader.withDeclaredTypeColumns(Set.of("payload"));
+
+            List<Integer> payloads = new ArrayList<>();
+            try (
+                CloseableIterator<Page> iter = reader.read(
+                    createStorageObject(parquetData),
+                    FormatReadContext.builder()
+                        .projectedColumns(List.of("id", "payload"))
+                        .readSchema(declared)
+                        .errorPolicy(ErrorPolicy.STRICT)
+                        .sharedErrorBudget(SharedErrorBudget.forPolicy(ErrorPolicy.STRICT, "late_mat_limit.parquet"))
+                        .batchSize(batchSize)
+                        .rowLimit(rowLimit)
+                        .readCounters(counters)
+                        .build()
+                )
+            ) {
+                while (iter.hasNext()) {
+                    Page page = iter.next();
+                    try {
+                        LongBlock idBlock = page.getBlock(0);
+                        IntBlock payloadBlock = page.getBlock(1);
+                        for (int pos = 0; pos < page.getPositionCount(); pos++) {
+                            assertThat(idBlock.getLong(pos), equalTo(1L));
+                            payloads.add(payloadBlock.getInt(pos));
+                        }
+                    } finally {
+                        page.releaseBlocks();
+                    }
+                }
+                assertFalse("iterator must stop once rowLimit is reached", iter.hasNext());
+            }
+
+            assertThat("rowsEmitted counter matches rowLimit", counters.snapshot().rowsEmitted(), equalTo((long) rowLimit));
+            assertThat("breaker must return to 0 after close", breaker.getUsed(), equalTo(0L));
+            assertThat("exact rowLimit emitted", payloads.size(), equalTo(rowLimit));
+            for (Integer p : payloads) {
+                assertThat(p, equalTo(7));
+            }
+        }
+    }
+
+    public void testLateMatStagedFilteredLimitCapsProjectionDecode() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("tag")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("test_schema");
+        int rowLimit = 10;
+        int batchSize = 1024;
+        int cutoff = rowLimit * 2 - 1;
+
+        // Stage 0 filters id == 1L before stage 1 casts declared-integer column tag == 5.
+        // Rows failing stage 0 carry tag="bad_tag", proving staged predicate evaluation ran.
+        // Rows at and past cutoff (19) carry payload="not_an_int", proving projection decode
+        // stops at positions[emitCount - 1] + 1 under ErrorPolicy.STRICT.
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            List<Group> groups = new ArrayList<>(batchSize);
+            for (int i = 0; i < batchSize; i++) {
+                Group g = factory.newGroup();
+                boolean inHead = i < cutoff;
+                boolean matches = inHead == false || (i % 2 == 0);
+                g.add("id", matches ? 1L : 2L);
+                g.add("tag", matches ? "5" : "bad_tag");
+                g.add("payload", inHead ? (matches ? "7" : "99") : "not_an_int");
+                groups.add(g);
+            }
+            return groups;
+        });
+
+        List<DatasetField> declared = List.of(
+            DatasetField.value("id", DataType.LONG, false),
+            DatasetField.value("tag", DataType.INTEGER, true),
+            DatasetField.value("payload", DataType.INTEGER, true)
+        );
+        LimitedBreaker breaker = new LimitedBreaker("late-mat-staged-limit", ByteSizeValue.ofMb(64));
+        BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        Expression idEq = new Equals(
+            Source.EMPTY,
+            new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG),
+            new Literal(Source.EMPTY, 1L, DataType.LONG),
+            null
+        );
+        Expression tagEq = new Equals(
+            Source.EMPTY,
+            new ReferenceAttribute(Source.EMPTY, "tag", DataType.INTEGER),
+            new Literal(Source.EMPTY, 5, DataType.INTEGER),
+            null
+        );
+        ParquetFormatReader baseReader = new ParquetFormatReader(trackingFactory, true).withPushedFilter(
+            new ParquetPushedExpressions(List.of(idEq, tagEq))
+        );
+        ParquetReaderCounters counters = (ParquetReaderCounters) baseReader.newReadCounters();
+        FormatReader reader = baseReader.withDeclaredTypeColumns(Set.of("tag", "payload"));
+
+        List<Integer> payloads = new ArrayList<>();
+        try (
+            CloseableIterator<Page> iter = reader.read(
+                createStorageObject(parquetData),
+                FormatReadContext.builder()
+                    .projectedColumns(List.of("id", "tag", "payload"))
+                    .readSchema(declared)
+                    .errorPolicy(ErrorPolicy.STRICT)
+                    .sharedErrorBudget(SharedErrorBudget.forPolicy(ErrorPolicy.STRICT, "late_mat_staged_limit.parquet"))
+                    .batchSize(batchSize)
+                    .rowLimit(rowLimit)
+                    .readCounters(counters)
+                    .build()
+            )
+        ) {
+            while (iter.hasNext()) {
+                Page page = iter.next();
+                try {
+                    LongBlock idBlock = page.getBlock(0);
+                    IntBlock tagBlock = page.getBlock(1);
+                    IntBlock payloadBlock = page.getBlock(2);
+                    for (int pos = 0; pos < page.getPositionCount(); pos++) {
+                        assertThat(idBlock.getLong(pos), equalTo(1L));
+                        assertThat(tagBlock.getInt(pos), equalTo(5));
+                        payloads.add(payloadBlock.getInt(pos));
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+            assertFalse("iterator must stop once rowLimit is reached", iter.hasNext());
+        }
+
+        assertThat("rowsEmitted counter matches rowLimit", counters.snapshot().rowsEmitted(), equalTo((long) rowLimit));
+        assertThat("breaker must return to 0 after close", breaker.getUsed(), equalTo(0L));
+        assertThat("exact rowLimit emitted", payloads.size(), equalTo(rowLimit));
+        for (Integer p : payloads) {
+            assertThat(p, equalTo(7));
+        }
+    }
+
+    public void testBaselineSkipRowRowLimitTruncatesFullBatch() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("bad_int")
+            .named("test_schema");
+        int totalRows = 100;
+        int badPrefix = 3;
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            List<Group> groups = new ArrayList<>(totalRows);
+            for (int i = 0; i < totalRows; i++) {
+                Group g = factory.newGroup();
+                g.add("id", (long) i);
+                g.add("bad_int", i < badPrefix ? "not_a_number" : String.valueOf(i));
+                groups.add(g);
+            }
+            return groups;
+        });
+
+        List<DatasetField> declared = List.of(
+            DatasetField.value("id", DataType.LONG, false),
+            DatasetField.value("bad_int", DataType.INTEGER, true)
+        );
+        LimitedBreaker breaker = new LimitedBreaker("baseline-skip-row-limit", ByteSizeValue.ofMb(64));
+        BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        FormatReader reader = new ParquetFormatReader(trackingFactory, false).withDeclaredTypeColumns(Set.of("bad_int"));
+        int rowLimit = 5;
+
+        List<Long> ids = new ArrayList<>();
+        List<Integer> parsed = new ArrayList<>();
+        try (
+            CloseableIterator<Page> iter = reader.read(
+                createStorageObject(parquetData),
+                FormatReadContext.builder()
+                    .projectedColumns(List.of("id", "bad_int"))
+                    .readSchema(declared)
+                    .errorPolicy(ErrorPolicy.LENIENT)
+                    .sharedErrorBudget(SharedErrorBudget.forPolicy(ErrorPolicy.LENIENT, "skip_row_limit.parquet"))
+                    .informationalWarningSink(w -> {})
+                    .batchSize(64)
+                    .rowLimit(rowLimit)
+                    .build()
+            )
+        ) {
+            while (iter.hasNext()) {
+                Page page = iter.next();
+                try {
+                    LongBlock idBlock = page.getBlock(0);
+                    IntBlock badIntBlock = page.getBlock(1);
+                    for (int pos = 0; pos < page.getPositionCount(); pos++) {
+                        ids.add(idBlock.getLong(pos));
+                        parsed.add(badIntBlock.getInt(pos));
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+            assertFalse("iterator must stop once rowLimit is reached", iter.hasNext());
+        }
+
+        assertThat("breaker must return to 0 after close", breaker.getUsed(), equalTo(0L));
+        assertThat(ids, equalTo(List.of(3L, 4L, 5L, 6L, 7L)));
+        assertThat(parsed, equalTo(List.of(3, 4, 5, 6, 7)));
+    }
+
+    public void testFilteredRowLimitZeroReturnsEmpty() throws Exception {
+        MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("id").named("test_schema");
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            List<Group> groups = new ArrayList<>();
+            for (int i = 0; i < 100; i++) {
+                Group g = factory.newGroup();
+                g.add("id", 42L);
+                groups.add(g);
+            }
+            return groups;
+        });
+
+        ReferenceAttribute idAttr = new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG);
+        Expression eqExpr = new Equals(Source.EMPTY, idAttr, new Literal(Source.EMPTY, 42L, DataType.LONG), null);
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true).withPushedFilter(
+            new ParquetPushedExpressions(List.of(eqExpr))
+        );
+
+        try (
+            CloseableIterator<Page> iter = reader.read(
+                createStorageObject(parquetData),
+                FormatReadContext.builder().projectedColumns(List.of("id")).batchSize(64).rowLimit(0).build()
+            )
+        ) {
+            assertFalse("rowLimit=0 must emit no pages", iter.hasNext());
+        }
+    }
+
     private byte[] createParquetFile(MessageType schema, GroupCreator groupCreator) throws IOException {
+        return createParquetFile(schema, ParquetWriter.DEFAULT_BLOCK_SIZE, groupCreator);
+    }
+
+    private byte[] createParquetFile(MessageType schema, long rowGroupSize, GroupCreator groupCreator) throws IOException {
         ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
         OutputFile outputFile = createOutputFile(outputStream);
         SimpleGroupFactory groupFactory = new SimpleGroupFactory(schema);
@@ -918,6 +1386,7 @@ public class OptimizedParquetReaderTests extends ESTestCase {
                 .withCodecFactory(new PlainCompressionCodecFactory())
                 .withType(schema)
                 .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withRowGroupSize(rowGroupSize)
                 .build()
         ) {
             for (Group group : groups) {

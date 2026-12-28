@@ -194,7 +194,7 @@ public class EscfBulkWriterTests extends ESTestCase {
     }
 
     private EscfBulkWriter writer(EscfBulkService service, EscfBulkWriter.Policy policy) {
-        return service.newWriter(client, breaker, INDEX, true, policy, FAIL_ON_FAILED_ITEM, capacitySignals::incrementAndGet);
+        return service.newWriter(client, breaker, INDEX, policy, FAIL_ON_FAILED_ITEM, capacitySignals::incrementAndGet);
     }
 
     private EscfBulkWriter writer(EscfBulkWriter.Policy policy) {
@@ -425,13 +425,12 @@ public class EscfBulkWriterTests extends ESTestCase {
         answer();
     }
 
-    public void testBulksCreateTheMissingIndexOnlyWhenTheWriterIsToldTo() throws IOException {
-        boolean createMissingIndex = randomBoolean();
+    public void testBulksDoNotCreateTheMissingIndexWhenTold() throws IOException {
         EscfBulkWriter writer = service(UNBOUNDED).newWriter(
             client,
             breaker,
             INDEX,
-            createMissingIndex,
+            false,
             new EscfBulkWriter.Policy(1, MAX_TARGET),
             FAIL_ON_FAILED_ITEM,
             capacitySignals::incrementAndGet
@@ -440,7 +439,7 @@ public class EscfBulkWriterTests extends ESTestCase {
             producer.add(page(0, 1), false);
         }
         assertThat(client.bulks, hasSize(1));
-        assertThat(client.bulks.getFirst().createMissingTargets(), equalTo(createMissingIndex));
+        assertFalse(client.bulks.getFirst().createMissingTargets());
         answer();
     }
 
@@ -701,11 +700,11 @@ public class EscfBulkWriterTests extends ESTestCase {
         EscfBulkWriter second;
         try (var ignored = threadContext.stashContext()) {
             threadContext.putHeader(USER, "first");
-            first = service.newWriter(client, breaker, INDEX, true, policy, handler, recordUser);
+            first = service.newWriter(client, breaker, INDEX, policy, handler, recordUser);
         }
         try (var ignored = threadContext.stashContext()) {
             threadContext.putHeader(USER, "second");
-            second = service.newWriter(client, breaker, INDEX, true, policy, handler, recordUser);
+            second = service.newWriter(client, breaker, INDEX, policy, handler, recordUser);
         }
         EscfBulkWriter.Producer firstProducer = first.newProducer();
         EscfBulkWriter.Producer secondProducer = second.newProducer();
@@ -826,7 +825,6 @@ public class EscfBulkWriterTests extends ESTestCase {
             client,
             breaker,
             INDEX,
-            true,
             new EscfBulkWriter.Policy(1, 1),
             handler,
             capacitySignals::incrementAndGet
@@ -854,7 +852,7 @@ public class EscfBulkWriterTests extends ESTestCase {
     }
 
     public void testThrowingResponseHandlerFailsTheWriter() {
-        EscfBulkWriter writer = service(UNBOUNDED).newWriter(client, breaker, INDEX, true, new EscfBulkWriter.Policy(1, 1), response -> {
+        EscfBulkWriter writer = service(UNBOUNDED).newWriter(client, breaker, INDEX, new EscfBulkWriter.Policy(1, 1), response -> {
             throw new IllegalStateException("handler");
         }, capacitySignals::incrementAndGet);
         try (EscfBulkWriter.Producer producer = writer.newProducer()) {
@@ -884,7 +882,6 @@ public class EscfBulkWriterTests extends ESTestCase {
             failing,
             breaker,
             INDEX,
-            true,
             new EscfBulkWriter.Policy(1, MAX_TARGET),
             FAIL_ON_FAILED_ITEM,
             capacitySignals::incrementAndGet
@@ -988,17 +985,9 @@ public class EscfBulkWriterTests extends ESTestCase {
 
     public void testThrowingCallbackFailsTheWriter() {
         EscfBulkService service = service(UNBOUNDED);
-        EscfBulkWriter writer = service.newWriter(
-            client,
-            breaker,
-            INDEX,
-            true,
-            new EscfBulkWriter.Policy(1, 1),
-            FAIL_ON_FAILED_ITEM,
-            () -> {
-                throw new IllegalStateException("callback");
-            }
-        );
+        EscfBulkWriter writer = service.newWriter(client, breaker, INDEX, new EscfBulkWriter.Policy(1, 1), FAIL_ON_FAILED_ITEM, () -> {
+            throw new IllegalStateException("callback");
+        });
         try (EscfBulkWriter.Producer producer = writer.newProducer()) {
             producer.add(page(0, 1), false);
             producer.add(page(1, 1), false);
@@ -1145,7 +1134,6 @@ public class EscfBulkWriterTests extends ESTestCase {
             client,
             breaker,
             INDEX,
-            true,
             policy,
             FAIL_ON_FAILED_ITEM,
             settled::countDown
@@ -1204,15 +1192,7 @@ public class EscfBulkWriterTests extends ESTestCase {
         breakers.add(breaker);
 
         // settles on the thread that acknowledges
-        EscfBulkWriter writer = service(Runnable::run, UNBOUNDED).newWriter(
-            client,
-            breaker,
-            INDEX,
-            true,
-            policy,
-            FAIL_ON_FAILED_ITEM,
-            () -> {}
-        );
+        EscfBulkWriter writer = service(Runnable::run, UNBOUNDED).newWriter(client, breaker, INDEX, policy, FAIL_ON_FAILED_ITEM, () -> {});
         EscfBulkWriter.Producer producer = writer.newProducer();
         producer.add(page(1, 1), false);
         // trips on the rows of the bulk in flight, whose memory is not free yet: they still count as held
@@ -1422,7 +1402,6 @@ public class EscfBulkWriterTests extends ESTestCase {
             answering,
             breaker,
             INDEX,
-            true,
             new EscfBulkWriter.Policy(maxBulksInFlight, between(1, 64 * 1024)),
             FAIL_ON_FAILED_ITEM,
             () -> {

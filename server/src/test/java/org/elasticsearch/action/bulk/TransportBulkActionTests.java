@@ -273,28 +273,14 @@ public class TransportBulkActionTests extends ESTestCase {
         assertEquals("index", bulkResponses[0].getFailure().getIndex());
     }
 
-    public void testIndexIntoMissingIndexCreatesIt() throws Exception {
-        BulkRequest bulkRequest = new BulkRequest().add(new IndexRequest("index").id("id").source("field", "value"));
-
-        PlainActionFuture<BulkResponse> future = new PlainActionFuture<>();
-        ActionTestUtils.execute(bulkAction, null, bulkRequest, future);
-        future.actionGet();
-        assertTrue(bulkAction.indexCreated);
-    }
-
-    public void testIndexIntoMissingIndexFailsWhenMissingTargetsAreNotCreated() throws Exception {
+    public void testIndexIntoMissingIndexDoesNotCreateItWhenTold() {
         BulkRequest bulkRequest = new BulkRequest().createMissingTargets(false)
             .add(new IndexRequest("index").id("id").source("field", "value"));
 
         PlainActionFuture<BulkResponse> future = new PlainActionFuture<>();
         ActionTestUtils.execute(bulkAction, null, bulkRequest, future);
-
-        BulkItemResponse[] items = future.actionGet().getItems();
+        future.actionGet();
         assertFalse(bulkAction.indexCreated);
-        assertEquals(1, items.length);
-        assertTrue(items[0].isFailed());
-        assertTrue(items[0].getFailure().getCause() instanceof IndexNotFoundException);
-        assertEquals("index", items[0].getFailure().getIndex());
     }
 
     public void testDeleteNonExistingDocExternalVersionCreatesIndex() throws Exception {

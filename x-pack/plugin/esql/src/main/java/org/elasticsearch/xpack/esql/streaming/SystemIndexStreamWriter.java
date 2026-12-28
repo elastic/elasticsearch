@@ -128,7 +128,6 @@ public class SystemIndexStreamWriter {
             client,
             breaker,
             INDEX,
-            true,
             createPolicy(escfBulkService.defaultPolicy()),
             this::failure,
             this::wake

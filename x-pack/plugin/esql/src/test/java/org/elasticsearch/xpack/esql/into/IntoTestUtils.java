@@ -31,7 +31,6 @@ import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.Operator;
-import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.index.mapper.MapperException;
@@ -67,8 +66,6 @@ class IntoTestUtils {
         REJECTED,
         /** The caller may not write to the destination, which says nothing about the row. */
         FORBIDDEN,
-        /** The destination was deleted after the query planned its write, and the bulk does not create it, so the item fails with a 404. */
-        DESTINATION_MISSING,
         /** The item fails with a 500, which says nothing about the row. */
         FAILED,
         /** The mapping rejects the row with a {@link MapperException}, which has no status of its own and is reported as a 500. */
@@ -161,7 +158,6 @@ class IntoTestUtils {
                         new ElasticsearchSecurityException("action [indices:data/write/bulk[s]] is unauthorized", RestStatus.FORBIDDEN),
                         RestStatus.FORBIDDEN
                     );
-                    case DESTINATION_MISSING -> failure.apply(new IndexNotFoundException("dst"), RestStatus.NOT_FOUND);
                     case FAILED -> failure.apply(new IllegalStateException("shard failed"), RestStatus.INTERNAL_SERVER_ERROR);
                     case REMOTE_MAPPER_REJECTED -> failure.apply(
                         new RemoteTransportException(

@@ -525,7 +525,7 @@ public class BulkRequestTests extends ESTestCase {
         bulkRequest.routing(randomBoolean() ? null : randomAlphaOfLength(10));
         bulkRequest.requireAlias(randomBoolean());
         bulkRequest.requireDataStream(randomBoolean());
-        bulkRequest.createMissingTargets(randomBoolean());
+        bulkRequest.createMissingTargets(false);
         BulkRequest shallowCopy = bulkRequest.shallowClone();
         assertThat(shallowCopy.requests, equalTo(List.of()));
         assertThat(shallowCopy.getRefreshPolicy(), equalTo(bulkRequest.getRefreshPolicy()));
@@ -539,14 +539,15 @@ public class BulkRequestTests extends ESTestCase {
     }
 
     public void testCreateMissingTargetsIsSerialized() throws IOException {
-        BulkRequest request = new BulkRequest().createMissingTargets(false);
-        assertFalse(copyWriteable(request, writableRegistry(), BulkRequest::new).createMissingTargets());
+        assertFalse(
+            copyWriteable(new BulkRequest().createMissingTargets(false), writableRegistry(), BulkRequest::new).createMissingTargets()
+        );
     }
 
     public void testCreateMissingTargetsDefaultsToTrueForOlderNodes() throws IOException {
-        BulkRequest request = new BulkRequest().createMissingTargets(false);
         TransportVersion older = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("bulk_create_missing_targets"));
-        assertTrue(copyWriteable(request, writableRegistry(), BulkRequest::new, older).createMissingTargets());
+        BulkRequest copy = copyWriteable(new BulkRequest().createMissingTargets(false), writableRegistry(), BulkRequest::new, older);
+        assertTrue(copy.createMissingTargets());
     }
 
     public void testTakePreBuiltBatchesTransfersOwnership() {

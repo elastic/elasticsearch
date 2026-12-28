@@ -50,7 +50,7 @@ public class SubqueryJoinGenerator implements CommandGenerator {
     public static final String RIGHT_COLUMNS = "rightColumns";
     private static final String EXPECTED_COLUMNS = "expectedColumns";
     private static final String INNER_KEYS = "innerKeys";
-    private static final String FLATTENED_FIELDS = "flattenedFields";
+    public static final String FLATTENED_FIELDS = "flattenedFields";
     private static final String FLATTENED = "flattened";
 
     @Override
@@ -96,10 +96,10 @@ public class SubqueryJoinGenerator implements CommandGenerator {
 
     /**
      * The flattened fields of the indices that the left side reads: the query's source and the right side of every earlier
-     * JOIN. A sub-field that #170923 adds to one of them survives a DROP, RENAME or KEEP of its flattened field, so the field
-     * is looked up in those indices, not in the current columns.
+     * JOIN, including one in the branch that FORK keeps. A sub-field that #170923 adds to one of them survives a DROP, RENAME
+     * or KEEP of its flattened field, so the field is looked up in those indices, not in the current columns.
      */
-    private static List<String> leftFlattenedFields(List<CommandDescription> previousCommands, QueryExecutor executor) {
+    static List<String> leftFlattenedFields(List<CommandDescription> previousCommands, QueryExecutor executor) {
         if (previousCommands.isEmpty()) {
             return List.of();
         }
@@ -108,6 +108,11 @@ public class SubqueryJoinGenerator implements CommandGenerator {
         List<String> sourceFlattened = source.exception() == null ? flattenedFields(source.outputSchema()) : List.of();
         // Each earlier JOIN already holds the flattened fields of both of its sides.
         Stream<String> joinFlattened = previousCommands.stream()
+            .flatMap(
+                command -> ForkGenerator.FORK.equals(command.commandName())
+                    ? ForkGenerator.keptBranchCommands(command).stream()
+                    : Stream.of(command)
+            )
             .filter(command -> SUBQUERY_JOIN.equals(command.commandName()))
             .flatMap(command -> ((List<?>) command.context().get(FLATTENED_FIELDS)).stream().map(String.class::cast));
         return Stream.concat(sourceFlattened.stream(), joinFlattened).distinct().toList();

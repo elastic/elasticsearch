@@ -1258,14 +1258,17 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
                 }
             }
             case SubqueryJoinGenerator.SUBQUERY_JOIN -> {
-                // The right side is materialized, even when one of its columns shadows a mapped left column. Its columns come after
-                // the left side's, so everything from the first one on is marked. That includes a flattened sub-field that
-                // https://github.com/elastic/elasticsearch/issues/170923 adds to the right side, which isn't one of the right columns.
+                // The right side is materialized, even when one of its columns shadows a mapped left column.
                 if (command.context().get(SubqueryJoinGenerator.RIGHT_COLUMNS) instanceof List<?> rightColumns) {
                     rightColumns.forEach(name -> createdColumns.add((String) name));
+                }
+                // https://github.com/elastic/elasticsearch/issues/170923 adds a flattened sub-field to the right side too, where it
+                // replaces a left column of the same name, though it isn't one of the right columns. That happens even when every
+                // right column is a key, so every sub-field of a flattened field that the JOIN reads is marked.
+                if (command.context().get(SubqueryJoinGenerator.FLATTENED_FIELDS) instanceof List<?> flattened) {
                     newSchema.stream()
                         .map(Column::name)
-                        .dropWhile(name -> rightColumns.contains(name) == false)
+                        .filter(name -> flattened.stream().anyMatch(field -> name.startsWith(field + ".")))
                         .forEach(createdColumns::add);
                 }
             }

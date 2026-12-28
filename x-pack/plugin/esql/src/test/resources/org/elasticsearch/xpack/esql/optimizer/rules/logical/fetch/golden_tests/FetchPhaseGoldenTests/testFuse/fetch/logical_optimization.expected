@@ -1,5 +1,5 @@
 Project[[first_name{r}#0, last_name{r}#1, _score{r}#2]]
-\_Fetch[_doc{r}#3,[first_name{f}#0, last_name{f}#1],employees,[]]
+\_Fetch[_doc{r}#3,[first_name{f}#0, last_name{f}#1],employees,{=[]}]
   \_TopN[[Order[_score{r}#2,DESC,FIRST]],10[INTEGER],false]
     \_Aggregate[[_id{r}#4, _index{r}#5],[FIRSTDOCID(_doc{f}#6,true[BOOLEAN],PT0S[TIME_DURATION]) AS _doc#3, SUM(_score{m}#7,true[BOOLEAN],PT0S[TIME_DURATION],compensated[KEYWORD],long_overflow_warn[KEYWORD]) AS _score#2]]
       \_Eval[[null[NULL] AS $$$FIRST$0#8]]

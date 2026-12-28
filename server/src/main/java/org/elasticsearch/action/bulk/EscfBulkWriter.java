@@ -92,10 +92,10 @@ public final class EscfBulkWriter implements Releasable {
 
         /**
          * A policy for writers that do not need their rows in order. A writer slows down to one bulk once the node's usage reaches
-         * the low watermark, or half the coordinating limit if lower, so that other bulks keep the rest. Batches take
-         * at most an even share of that budget for the bulks in flight and the open batches of the producers, which are about as many,
-         * and at most {@link #MAX_TARGET_BULK_BYTES}. At most
-         * {@code maxBulksInFlight} bulks are in flight, which callers size to the threads that index them.
+         * the low watermark, or half the coordinating limit if lower, so that other bulks keep the rest. Batches take at most an
+         * even share of that budget for the bulks in flight and the open batches of the producers, which are about as many, and at
+         * most {@link #MAX_TARGET_BULK_BYTES}. At most {@code maxBulksInFlight} bulks are in flight, which callers size to the
+         * threads that index them.
          */
         public static Policy fromIndexingPressure(IndexingPressure indexingPressure, int maxBulksInFlight) {
             long maxNodeBytes = Math.max(1, Math.min(indexingPressure.splitBulkLowWatermark(), indexingPressure.coordinatingLimit() / 2));

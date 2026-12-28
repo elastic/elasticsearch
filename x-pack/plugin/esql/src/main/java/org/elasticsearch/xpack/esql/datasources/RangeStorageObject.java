@@ -12,6 +12,8 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
+import org.elasticsearch.xpack.esql.datasources.spi.DiskCacheStats;
+import org.elasticsearch.xpack.esql.datasources.spi.DiskCacheStatsCounters;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.RowGroupIo;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
@@ -240,6 +242,16 @@ class RangeStorageObject implements StorageObject, ResumeBypassingStorageObject 
     @Override
     public StorageObjectMetrics metrics() {
         return delegate.metrics();
+    }
+
+    @Override
+    public DiskCacheStats diskCacheStats() {
+        return delegate.diskCacheStats();
+    }
+
+    @Override
+    public boolean attachDiskCacheStats(DiskCacheStatsCounters target) {
+        return delegate.attachDiskCacheStats(target);
     }
 
     @Override

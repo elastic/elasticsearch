@@ -160,17 +160,19 @@ class DecisionRequestIterator implements BulkInferenceRequestItemIterator {
 
         @Override
         public String read(int position) {
-            boolean allNull = true;
-            for (InputTextReader reader : readers) {
-                allNull &= reader.isNull(position);
+            String[] values = new String[readers.length];
+            boolean empty = true;
+            for (int i = 0; i < readers.length; i++) {
+                values[i] = readers[i].readText(position);
+                empty &= Strings.isNullOrBlank(values[i]);
             }
-            if (allNull) {
+            if (empty) {
                 return null;
             }
             try (XContentBuilder builder = JsonXContent.contentBuilder()) {
                 builder.startObject();
                 for (int i = 0; i < readers.length; i++) {
-                    builder.field(names.get(i), readers[i].readText(position));
+                    builder.field(names.get(i), values[i]);
                 }
                 builder.endObject();
                 return Strings.toString(builder);

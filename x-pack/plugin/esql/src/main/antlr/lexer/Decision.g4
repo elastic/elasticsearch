@@ -9,4 +9,4 @@ lexer grammar Decision;
 //
 // DECISION command
 //
-DEV_DECISION : 'decision' {this.isDevVersion()}? -> pushMode(EXPRESSION_MODE);
+DECISION : 'decision' -> pushMode(EXPRESSION_MODE);

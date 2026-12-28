@@ -18,11 +18,14 @@ import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.ToXContentFragment;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
+import org.elasticsearch.xpack.esql.datasources.spi.DiskCacheStats;
+import org.elasticsearch.xpack.esql.datasources.spi.DiskCacheStatsCounters;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -65,6 +68,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
     public static final String EXTERNAL_LISTING_MODE = "external_listing_mode";
     public static final String EXTERNAL_LISTING_REFILL_PAGES = "external_listing_refill_pages";
     public static final String EXTERNAL_LISTING_EMPTY_WAITS = "external_listing_empty_waits";
+    public static final String CACHE = "cache";
 
     /**
      * Coordinator split-discovery listing mode selected for an external scan. When a query has
@@ -124,6 +128,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         )
         .optional(EXTERNAL_LISTING_REFILL_PAGES, ProfileSchema.integer())
         .optional(EXTERNAL_LISTING_EMPTY_WAITS, ProfileSchema.integer())
+        .optional(CACHE, ProfileSchema.dynamicObject(Map.of()))
         .build();
 
     /** Time elapsed since start of query till the final result rendering */
@@ -199,6 +204,10 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
     private final AtomicInteger externalListingRefillPages;
     /** Split claims that waited on an empty continuation queue during refill. */
     private final AtomicInteger externalListingEmptyWaits;
+    /** Per-query planning-time disk-cache stats accumulated locally. */
+    private final DiskCacheStatsCounters diskCacheStats = DiskCacheStatsCounters.root();
+    /** Generic cache map decoded from the wire; preserves unknown future keys across nodes. */
+    private final AtomicReference<Map<String, Object>> wireCache;
 
     private static final TransportVersion ESQL_QUERY_PLANNING_PROFILE = TransportVersion.fromName("esql_query_planning_profile");
     private static final TransportVersion ESQL_QUERY_PROFILE_VIEW_RESOLUTION = TransportVersion.fromName(
@@ -220,6 +229,8 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
     private static final TransportVersion ESQL_PAGED_LISTING_PROFILE = TransportVersion.fromName("esql_paged_listing_profile");
     // package-private for the BWC test
     static final TransportVersion ESQL_PLANNING_CPU_NANOS = TransportVersion.fromName("esql_planning_cpu_nanos");
+    // package-private for the BWC test
+    static final TransportVersion ESQL_EXTERNAL_DISK_CACHE_PROFILE = TransportVersion.fromName("esql_external_disk_cache_profile");
 
     public EsqlQueryProfile() {
         this(null, null, null, null, null, null, null, null, null, null, 0, 0, 0, 0L, UnmappedResolution.DEFAULT, 0, 0L, 0L);
@@ -464,6 +475,71 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         int externalListingRefillPages,
         int externalListingEmptyWaits
     ) {
+        this(
+            query,
+            planning,
+            parsing,
+            viewResolution,
+            datasetResolution,
+            preAnalysis,
+            indicesResolution,
+            enrichResolution,
+            inferenceResolution,
+            analysis,
+            fieldCapsCalls,
+            filesScanned,
+            splitsScanned,
+            bytesPlanned,
+            unmappedResolution,
+            externalWarmAggregates,
+            splitDiscoveryNanos,
+            splitDiscoveryCpuNanos,
+            externalPlanningBytesRead,
+            externalPlanningRequests,
+            externalResolutionBytesRead,
+            externalResolutionRequests,
+            splitDiscoveryProbes,
+            planningCpuNanos,
+            bytesScanned,
+            externalListingMode,
+            externalListingRefillPages,
+            externalListingEmptyWaits,
+            Map.of()
+        );
+    }
+
+    // For testing
+    public EsqlQueryProfile(
+        TimeSpan query,
+        TimeSpan planning,
+        TimeSpan parsing,
+        TimeSpan viewResolution,
+        TimeSpan datasetResolution,
+        TimeSpan preAnalysis,
+        TimeSpan indicesResolution,
+        TimeSpan enrichResolution,
+        TimeSpan inferenceResolution,
+        TimeSpan analysis,
+        int fieldCapsCalls,
+        int filesScanned,
+        int splitsScanned,
+        long bytesPlanned,
+        UnmappedResolution unmappedResolution,
+        int externalWarmAggregates,
+        long splitDiscoveryNanos,
+        long splitDiscoveryCpuNanos,
+        long externalPlanningBytesRead,
+        long externalPlanningRequests,
+        long externalResolutionBytesRead,
+        long externalResolutionRequests,
+        int splitDiscoveryProbes,
+        long planningCpuNanos,
+        long bytesScanned,
+        @Nullable ExternalListingMode externalListingMode,
+        int externalListingRefillPages,
+        int externalListingEmptyWaits,
+        Map<String, Object> cache
+    ) {
         this.totalMarker = new TimeSpanMarker(QUERY, true, query);
         this.planningMarker = new TimeSpanMarker(PLANNING, false, planning);
         this.parsingMarker = new TimeSpanMarker(PARSING, false, parsing);
@@ -484,6 +560,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         this.externalListingMode = new AtomicReference<>(externalListingMode);
         this.externalListingRefillPages = new AtomicInteger(externalListingRefillPages);
         this.externalListingEmptyWaits = new AtomicInteger(externalListingEmptyWaits);
+        this.wireCache = new AtomicReference<>(cache == null || cache.isEmpty() ? Map.of() : cache);
         this.splitDiscoveryNanos = new AtomicLong(splitDiscoveryNanos);
         this.splitDiscoveryCpuNanos = new AtomicLong(splitDiscoveryCpuNanos);
         this.planningCpuNanos = new AtomicLong(planningCpuNanos);
@@ -578,6 +655,11 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
             externalListingRefillPages = in.readVInt();
             externalListingEmptyWaits = in.readVInt();
         }
+        Map<String, Object> cache = Map.of();
+        if (in.getTransportVersion().supports(ESQL_EXTERNAL_DISK_CACHE_PROFILE)) {
+            Map<String, Object> readCache = in.readGenericMap();
+            cache = readCache == null || readCache.isEmpty() ? Map.of() : readCache;
+        }
         return new EsqlQueryProfile(
             query,
             planning,
@@ -606,7 +688,8 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
             bytesScanned,
             externalListingMode,
             externalListingRefillPages,
-            externalListingEmptyWaits
+            externalListingEmptyWaits,
+            cache
         );
     }
 
@@ -682,6 +765,9 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
             out.writeVInt(externalListingRefillPages.get());
             out.writeVInt(externalListingEmptyWaits.get());
         }
+        if (out.getTransportVersion().supports(ESQL_EXTERNAL_DISK_CACHE_PROFILE)) {
+            out.writeGenericMap(cache());
+        }
     }
 
     @Override
@@ -715,7 +801,8 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
             && planningCpuNanos.get() == that.planningCpuNanos.get()
             && externalListingMode.get() == that.externalListingMode.get()
             && externalListingRefillPages.get() == that.externalListingRefillPages.get()
-            && externalListingEmptyWaits.get() == that.externalListingEmptyWaits.get();
+            && externalListingEmptyWaits.get() == that.externalListingEmptyWaits.get()
+            && Objects.equals(cache(), that.cache());
     }
 
     @Override
@@ -748,7 +835,8 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
             planningCpuNanos.get(),
             externalListingMode.get(),
             externalListingRefillPages.get(),
-            externalListingEmptyWaits.get()
+            externalListingEmptyWaits.get(),
+            cache()
         );
     }
 
@@ -1081,6 +1169,59 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         }
     }
 
+    public void addDiskCacheStats(DiskCacheStats stats) {
+        diskCacheStats.add(stats);
+    }
+
+    public Map<String, Object> cache() {
+        Map<String, Object> wire = wireCache.get();
+        Map<String, Object> local = diskCacheStats.snapshot().toMap();
+        if (wire.isEmpty()) {
+            return local;
+        }
+        if (local.isEmpty()) {
+            return wire;
+        }
+        return mergeCacheMaps(wire, local);
+    }
+
+    private static Map<String, Object> mergeCacheMaps(Map<String, Object> base, Map<String, Object> local) {
+        Map<String, Object> merged = new LinkedHashMap<>(base);
+        for (Map.Entry<String, Object> entry : local.entrySet()) {
+            String key = entry.getKey();
+            Object localVal = entry.getValue();
+            Object baseVal = merged.get(key);
+            if (baseVal instanceof Map<?, ?> baseMap && localVal instanceof Map<?, ?> localMap) {
+                merged.put(key, mergeCacheSection(baseMap, localMap));
+            } else if (baseVal instanceof Number baseNum && localVal instanceof Number localNum) {
+                merged.put(key, baseNum.longValue() + localNum.longValue());
+            } else {
+                merged.put(key, localVal);
+            }
+        }
+        return merged;
+    }
+
+    private static Map<String, Object> mergeCacheSection(Map<?, ?> baseSection, Map<?, ?> localSection) {
+        Map<String, Object> merged = new LinkedHashMap<>();
+        for (Map.Entry<?, ?> entry : baseSection.entrySet()) {
+            merged.put(String.valueOf(entry.getKey()), entry.getValue());
+        }
+        for (Map.Entry<?, ?> entry : localSection.entrySet()) {
+            String key = String.valueOf(entry.getKey());
+            Object localVal = entry.getValue();
+            Object baseVal = merged.get(key);
+            if (baseVal instanceof Number baseNum && localVal instanceof Number localNum) {
+                merged.put(key, baseNum.longValue() + localNum.longValue());
+            } else if (baseVal instanceof Map<?, ?> baseMap && localVal instanceof Map<?, ?> localMap) {
+                merged.put(key, mergeCacheSection(baseMap, localMap));
+            } else {
+                merged.put(key, localVal);
+            }
+        }
+        return merged;
+    }
+
     /**
      * End-of-planning fold: records resolution I/O and adds the same snapshot to planning totals,
      * then resets the holder so later split-discovery probes do not double-count.
@@ -1092,6 +1233,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         long[] snap = reservation.planningIo().snapshotAndReset();
         addExternalResolutionIo(snap[0], snap[1]);
         addExternalPlanningIo(snap[0], snap[1]);
+        addDiskCacheStats(reservation.planningIo().snapshotAndResetDiskCacheStats());
     }
 
     /** Snapshots and folds query-scoped planning I/O from {@code reservation} into this profile. */
@@ -1101,6 +1243,7 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         }
         long[] snap = reservation.planningIo().snapshotAndReset();
         addExternalPlanningIo(snap[0], snap[1]);
+        addDiskCacheStats(reservation.planningIo().snapshotAndResetDiskCacheStats());
     }
 
     /**
@@ -1231,6 +1374,10 @@ public class EsqlQueryProfile implements Writeable, ToXContentFragment {
         int emptyWaits = profile.externalListingEmptyWaits.get();
         if (emptyWaits > 0) {
             builder.field(EXTERNAL_LISTING_EMPTY_WAITS, emptyWaits);
+        }
+        Map<String, Object> cache = profile.cache();
+        if (cache.isEmpty() == false) {
+            builder.field(CACHE, cache);
         }
         return builder;
     }

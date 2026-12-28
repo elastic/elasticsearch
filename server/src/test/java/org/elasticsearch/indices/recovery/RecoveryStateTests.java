@@ -14,6 +14,7 @@ import org.elasticsearch.cluster.routing.RecoverySource;
 import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.cluster.routing.TestShardRouting;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.recovery.RecoveryState.Stage;
@@ -27,6 +28,7 @@ import java.io.IOException;
 import java.util.Map;
 
 import static java.util.Collections.emptySet;
+import static org.elasticsearch.indices.recovery.RecoveryState.RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -65,15 +67,6 @@ public class RecoveryStateTests extends ESTestCase {
         assertThat(state.reset().getTimer().startTime(), equalTo(startTime));
     }
 
-    public void testReinitializingDoesNotResetLocalRetries() {
-        final var state = createRecoveryState(randomIntBetween(1, 10));
-        state.setStage(Stage.INIT);
-        state.setStage(Stage.INIT);
-
-        final var resetState = state.reset();
-        assertThat(resetState.getLocalRetries(), equalTo(state.getLocalRetries()));
-    }
-
     public void testQueuedRecoveryReportsZeroTimingsInXContent() throws IOException {
         final var state = createRecoveryState();
         assertThat(longField(state, "start_time_in_millis"), equalTo(0L));
@@ -97,26 +90,80 @@ public class RecoveryStateTests extends ESTestCase {
         );
     }
 
-    public void testLocalRetryCountOmittedForOldNodes() throws IOException {
-        final var localRetryCountVersion = TransportVersion.fromName("recovery_local_retry_count_in_recovery_state");
-        int localRetries = randomIntBetween(1, 10);
-        final var state = createRecoveryState(localRetries);
+    /**
+     * An older peer may still send a real local-retries value ahead of several other fields;
+     * verify it's discarded without corrupting the rest of the message.
+     */
+    public void testDiscardsLegacyLocalRetriesFromOlderNode() throws IOException {
+        final var state = createRecoveryState();
+        final var versionBeforeRemoval = TransportVersionUtils.getPreviousVersion(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION);
 
-        assertThat(
-            serializeDeserialize(state, TransportVersionUtils.getPreviousVersion(localRetryCountVersion)).getLocalRetries(),
-            equalTo(0) // should be omitted when sent to old node, and defaulted to 0 when received from old node
-        );
-        assertThat(
-            serializeDeserialize(state, TransportVersionUtils.randomVersionSupporting(localRetryCountVersion)).getLocalRetries(),
-            equalTo(localRetries)
-        );
+        final var out = new BytesStreamOutput();
+        out.setTransportVersion(versionBeforeRemoval);
+        state.getTimer().writeTo(out);
+        out.writeByte(state.getStage().id());
+        out.writeVInt(randomIntBetween(1, 10)); // a real legacy value, unlike the 0 our own writeTo would send
+        state.getShardId().writeTo(out);
+        state.getRecoverySource().writeTo(out);
+        state.getRecoveryPriority().writeTo(out);
+        state.getTargetNode().writeTo(out);
+        out.writeOptionalWriteable(state.getSourceNode());
+        state.getIndex().writeTo(out);
+        state.getTranslog().writeTo(out);
+        state.getVerifyIndex().writeTo(out);
+        out.writeBoolean(state.getPrimary());
+
+        final var in = out.bytes().streamInput();
+        in.setTransportVersion(versionBeforeRemoval);
+        final var copy = RecoveryState.readRecoveryState(in);
+        assertThat(copy.getTimer().startTime(), equalTo(state.getTimer().startTime()));
+        assertThat(copy.getTimer().stopTime(), equalTo(state.getTimer().stopTime()));
+        assertThat(copy.getTimer().time(), equalTo(state.getTimer().time()));
+        assertThat(copy.getStage(), equalTo(state.getStage()));
+        assertThat(copy.getLocalRetries(), equalTo(0));
+        assertThat(copy.getShardId(), equalTo(state.getShardId()));
+        assertThat(copy.getRecoverySource(), equalTo(state.getRecoverySource()));
+        assertThat(copy.getRecoveryPriority(), equalTo(state.getRecoveryPriority()));
+        assertThat(copy.getTargetNode(), equalTo(state.getTargetNode()));
+        assertThat(copy.getSourceNode(), equalTo(state.getSourceNode()));
+        assertThat(copy.getIndex().totalFileCount(), equalTo(state.getIndex().totalFileCount()));
+        assertThat(copy.getTranslog().totalOperations(), equalTo(state.getTranslog().totalOperations()));
+        assertThat(copy.getVerifyIndex().checkIndexTime(), equalTo(state.getVerifyIndex().checkIndexTime()));
+        assertThat(copy.getPrimary(), equalTo(state.getPrimary()));
+        assertThat(in.available(), equalTo(0));
+    }
+
+    /**
+     * Once both ends are new enough to no longer send this field at all ({@code recovery_local_retry_count_removed}),
+     * confirm nothing extra is written on the wire for it.
+     */
+    public void testWritesNothingForLocalRetriesOnceRemoved() throws IOException {
+        final var state = createRecoveryState();
+        final var versionAfterRemoval = RecoveryState.RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION;
+
+        final var out = new BytesStreamOutput();
+        out.setTransportVersion(versionAfterRemoval);
+        state.writeTo(out);
+
+        final var expected = new BytesStreamOutput();
+        expected.setTransportVersion(versionAfterRemoval);
+        state.getTimer().writeTo(expected);
+        expected.writeByte(state.getStage().id());
+        // no local-retries write at all once removed
+        state.getShardId().writeTo(expected);
+        state.getRecoverySource().writeTo(expected);
+        state.getRecoveryPriority().writeTo(expected);
+        state.getTargetNode().writeTo(expected);
+        expected.writeOptionalWriteable(state.getSourceNode());
+        state.getIndex().writeTo(expected);
+        state.getTranslog().writeTo(expected);
+        state.getVerifyIndex().writeTo(expected);
+        expected.writeBoolean(state.getPrimary());
+
+        assertThat(BytesReference.toBytes(out.bytes()), equalTo(BytesReference.toBytes(expected.bytes())));
     }
 
     private static RecoveryState createRecoveryState() {
-        return createRecoveryState(0);
-    }
-
-    private static RecoveryState createRecoveryState(int localRetries) {
         final var discoveryNode = DiscoveryNodeUtils.builder(randomUUID()).roles(emptySet()).build();
         final var shardRouting = TestShardRouting.newShardRouting(
             new ShardId(randomIndexName(), randomUUID(), 0),
@@ -127,8 +174,7 @@ public class RecoveryStateTests extends ESTestCase {
         final var state = new RecoveryState(
             shardRouting,
             discoveryNode,
-            shardRouting.recoverySource().getType() == RecoverySource.Type.PEER ? discoveryNode : null,
-            localRetries
+            shardRouting.recoverySource().getType() == RecoverySource.Type.PEER ? discoveryNode : null
         );
         assertThat(state.getStage(), equalTo(Stage.CREATED));
         return state;

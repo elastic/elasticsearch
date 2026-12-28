@@ -10,16 +10,7 @@ steps:
         matrix:
           setup:
             CHECK_TASK:
-              - checkPart1
-              - checkPart2
-              - checkPart3
-              - checkPart4
-              - checkPart5
-              - checkPart6
-              - checkPart7
-              - checkPart8
-              - checkPart9
-              - checkPart10
+              - $CHECK_PART_TASKS
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404

@@ -33,6 +33,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
 
+import static org.elasticsearch.sourcebatch.SliceTestUtils.slice;
 import static org.hamcrest.Matchers.greaterThan;
 
 public class EscfBatchScattererTests extends ESTestCase {
@@ -256,7 +257,7 @@ public class EscfBatchScattererTests extends ESTestCase {
             }
 
             // A slice that starts at the second document: its first array element is the third element of the child.
-            EscfBatch slice = (EscfBatch) source.slice(1, 4);
+            EscfBatch slice = (EscfBatch) slice(source, 1, 4);
             int[] sliceSelectors = { 1, 0, 1 };
             EscfBatch[] sliceParts = scatter(slice, sliceSelectors, 2);
             try {
@@ -659,7 +660,7 @@ public class EscfBatchScattererTests extends ESTestCase {
             assertEveryKind(source);
             int from = randomIntBetween(1, docs.size() - 2);
             int to = randomIntBetween(from + 1, docs.size());
-            EscfBatch slice = (EscfBatch) source.slice(from, to);
+            EscfBatch slice = (EscfBatch) slice(source, from, to);
             int partitionCount = randomIntBetween(1, 4);
             assertRoundTrip(slice, randomSelectors(slice.docCount(), partitionCount), partitionCount);
         }
@@ -688,7 +689,7 @@ public class EscfBatchScattererTests extends ESTestCase {
             assertRoundTrip(source, randomSelectors(source.docCount(), partitionCount), partitionCount);
 
             int from = randomIntBetween(1, docs.size() / 2);
-            EscfBatch slice = (EscfBatch) source.slice(from, docs.size());
+            EscfBatch slice = (EscfBatch) slice(source, from, docs.size());
             assertRoundTrip(slice, randomSelectors(slice.docCount(), partitionCount), partitionCount);
         }
     }

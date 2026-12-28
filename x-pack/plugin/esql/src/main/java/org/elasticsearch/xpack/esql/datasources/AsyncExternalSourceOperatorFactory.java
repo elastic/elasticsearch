@@ -3706,8 +3706,16 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * object (the file object is already tracked).
      */
     private static void foldObjectMetrics(AsyncExternalSourceBuffer buffer, StorageObject obj) {
+        if (obj == null) {
+            return;
+        }
         try {
-            StorageObjectMetrics metrics = obj == null ? null : obj.metrics();
+            buffer.addDiskCacheStats(obj.diskCacheStats());
+        } catch (Exception e) {
+            logger.trace(() -> "telemetry: foldObjectMetrics diskCacheStats failed for " + obj, e);
+        }
+        try {
+            StorageObjectMetrics metrics = obj.metrics();
             if (metrics == null) {
                 return;
             }

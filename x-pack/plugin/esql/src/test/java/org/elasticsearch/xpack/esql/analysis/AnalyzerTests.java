@@ -59,7 +59,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.IndexAnalyzerGroup;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
-import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
+import org.elasticsearch.xpack.esql.core.type.InvalidMappedRoleField;
 import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedSingleTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
@@ -3863,7 +3863,7 @@ public class AnalyzerTests extends AnalyzerTestCase {
 
     /**
      * When a TS source is followed by STATS, the time series merge is enforced and conflicting
-     * dimension/metric roles across indices produce an {@link InvalidMappedTsField}. Because
+     * dimension/metric roles across indices produce an {@link InvalidMappedRoleField}. Because
      * {@code mappingAsAttributes} converts it to an {@link UnsupportedAttribute} immediately,
      * any query that references the field is rejected with a clear error message.
      */
@@ -3876,11 +3876,14 @@ public class AnalyzerTests extends AnalyzerTestCase {
             false,
             (p, r) -> Map.of()
         );
-        assertThat(resolution.get().mapping().get("status"), instanceOf(InvalidMappedTsField.class));
+        assertThat(resolution.get().mapping().get("status"), instanceOf(InvalidMappedRoleField.class));
         analyzer().addIndex(resolution)
             .error(
                 "TS test | STATS avg(rate(bytes_in)) BY status",
-                containsString("Time Series Metadata conflict.  Cannot merge [METRIC] with [DIMENSION].")
+                allOf(
+                    containsString("Time Series Metadata conflict.  Cannot merge [METRIC] with [DIMENSION]."),
+                    not(containsString("Cannot use field"))
+                )
             );
     }
 
@@ -3918,7 +3921,7 @@ public class AnalyzerTests extends AnalyzerTestCase {
             false,
             (p, r) -> Map.of()
         );
-        assertThat(resolution.get().mapping().get("status"), instanceOf(InvalidMappedTsField.class));
+        assertThat(resolution.get().mapping().get("status"), instanceOf(InvalidMappedRoleField.class));
         var plan = analyzer().addIndex(resolution).query("""
             PROMQL index=test
                 step=5m start="2024-05-10T00:20:00.000Z" end="2024-05-10T00:25:00.000Z"
@@ -6250,8 +6253,8 @@ public class AnalyzerTests extends AnalyzerTestCase {
     }
 
     public void testTsRoleConflictedMultifieldIsCleanedAfterAnalysis() {
-        // InvalidMappedTsField is not a TypeConflictedField but also throws on transport, so it must be neutralized too.
-        EsField cleanedParent = assertConflictedMultifieldIsCleaned(new InvalidMappedTsField(CONFLICTED_SUBFIELD, "role conflict"));
+        // InvalidMappedRoleField is not a TypeConflictedField but also throws on transport, so it must be neutralized too.
+        EsField cleanedParent = assertConflictedMultifieldIsCleaned(new InvalidMappedRoleField(CONFLICTED_SUBFIELD, "role conflict"));
         // The rebuilt parent keeps its keyword type so exact-match/sort still work.
         assertThat(cleanedParent, instanceOf(KeywordEsField.class));
     }
@@ -6294,10 +6297,10 @@ public class AnalyzerTests extends AnalyzerTestCase {
         return cleanedParent;
     }
 
-    /** Asserts no coordinator-only conflict field ({@link TypeConflictedField} or {@link InvalidMappedTsField}) survives anywhere. */
+    /** Asserts no coordinator-only conflict field ({@link TypeConflictedField} or {@link InvalidMappedRoleField}) survives anywhere. */
     private static void assertNoConflicts(EsField field) {
         assertThat(field, not(instanceOf(TypeConflictedField.class)));
-        assertThat(field, not(instanceOf(InvalidMappedTsField.class)));
+        assertThat(field, not(instanceOf(InvalidMappedRoleField.class)));
         if (field.getProperties() != null) {
             field.getProperties().values().forEach(AnalyzerTests::assertNoConflicts);
         }

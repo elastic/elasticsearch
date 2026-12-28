@@ -546,6 +546,7 @@ public final class IntoPageWriter {
      * of the bulks in flight. The driver goes on with the rest when {@link #isBlocked()} is done.
      */
     private void split(Page page, int rows) {
+        assert splitting == null : "a page is held already";
         splitting = page;
         nextPosition = 0;
         rowsPerRange = rows;
@@ -777,11 +778,12 @@ public final class IntoPageWriter {
         while (true) {
             advance();
             synchronized (this) {
-                if (splitting != null && mayContinue()) {
+                boolean ready = mayContinue();
+                if (ready && splitting != null) {
                     // the capacity came back after the ranges were added
                     continue;
                 }
-                if (mayContinue()) {
+                if (ready) {
                     return Operator.NOT_BLOCKED;
                 }
                 if (waiting == null) {

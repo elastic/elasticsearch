@@ -501,16 +501,6 @@ tests:
   - :x-pack:plugin:security:internalClusterTest
   method: testAutoconfigSucceedsAfterPromotionFailure
   issue: https://github.com/elastic/elasticsearch/issues/171538
-- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testWarmAsyncPrefetchConsumeDropsIncomingSliceBeforeRetryReservation
-  issue: https://github.com/elastic/elasticsearch/issues/171572
-- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testPrefetchBreakerTripSkipsSpeculativePrefetchAndCompletesQuery
-  issue: https://github.com/elastic/elasticsearch/issues/171628
 - class: org.elasticsearch.xpack.esql.CsvLoadAllFromLoadIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest

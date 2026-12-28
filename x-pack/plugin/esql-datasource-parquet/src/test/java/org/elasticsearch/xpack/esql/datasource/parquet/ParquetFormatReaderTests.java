@@ -77,6 +77,9 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.telemetry.InstrumentType;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
@@ -96,6 +99,7 @@ import org.elasticsearch.xpack.esql.datasources.FormatNameResolver;
 import org.elasticsearch.xpack.esql.datasources.NodeByteBudgetService;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
+import org.elasticsearch.xpack.esql.datasources.cache.DiskSlabByteCache;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalByteCache;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
@@ -3474,6 +3478,95 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertEquals(first.size(), third.size());
         assertEquals("cold parsed cache must still hit SSD ExternalByteCache with zero storage reads", readsAfterFirst, streamReads.get());
         assertEquals(0L, secondReader.footerByteCacheForTests().weightBytes());
+    }
+
+    public void testOversizedFooterReadRecordsMetadataSourceBytes() throws Exception {
+        byte[] parquetData = createVpcFlowShapedParquet();
+        int trailerFooterLen = ByteBuffer.wrap(parquetData, parquetData.length - 8, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
+        int exactFooterRegion = trailerFooterLen + 8;
+        assertThat("fixture footer must exceed the 64-byte cap", exactFooterRegion, greaterThan(64));
+
+        StorageObject obj = vpcGlob(parquetData, 1).get(0);
+        Path oversizedDir = createTempDir("parquet-oversized-footer-apm");
+        Path cachedDir = createTempDir("parquet-cached-footer-apm");
+        RecordingMeterRegistry oversizedRegistry = new RecordingMeterRegistry();
+        RecordingMeterRegistry cachedRegistry = new RecordingMeterRegistry();
+        ExternalSourceMetrics oversizedMetrics = new ExternalSourceMetrics(oversizedRegistry);
+        ExternalSourceMetrics cachedMetrics = new ExternalSourceMetrics(cachedRegistry);
+
+        try (
+            DiskSlabByteCache oversizedDisk = new DiskSlabByteCache(oversizedDir, 64L * 1024L);
+            DiskSlabByteCache cachedDisk = new DiskSlabByteCache(cachedDir, 64L * 1024L)
+        ) {
+            oversizedDisk.attachMetrics(oversizedMetrics);
+            cachedDisk.attachMetrics(cachedMetrics);
+
+            // Force footerBytes.maxEntryBytes() below exactFooterRegion so ParquetFormatReader.putFooterBytes skips admission.
+            ExternalByteCache cappedStore = new ExternalByteCache() {
+                @Override
+                public byte[] get(FooterByteCache.Key k) {
+                    return oversizedDisk.get(k);
+                }
+
+                @Override
+                public void put(FooterByteCache.Key k, byte[] bytes) {
+                    oversizedDisk.put(k, bytes);
+                }
+
+                @Override
+                public boolean putWithResult(FooterByteCache.Key k, byte[] bytes) {
+                    return oversizedDisk.putWithResult(k, bytes);
+                }
+
+                @Override
+                public void recordMetadataBytesFromSource(@Nullable FooterByteCache.Key k, long bytes) {
+                    oversizedDisk.recordMetadataBytesFromSource(k, bytes);
+                }
+
+                @Override
+                public long maxEntryBytes() {
+                    return 64L;
+                }
+
+                @Override
+                public boolean isHeapBacked() {
+                    return false;
+                }
+            };
+
+            ParquetFormatReader oversizedReader = new ParquetFormatReader(Settings.EMPTY, blockFactory, null, cappedStore);
+            assertFalse(oversizedReader.discoverSplitRanges(obj).isEmpty());
+            assertEquals(1L, metadataCounterSum(oversizedRegistry, ExternalSourceMetrics.DISK_CACHE_MISSES_TOTAL));
+            assertEquals(0L, metadataCounterSum(oversizedRegistry, ExternalSourceMetrics.DISK_CACHE_WRITES_TOTAL));
+            assertEquals(
+                exactFooterRegion,
+                metadataCounterSum(oversizedRegistry, ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_SOURCE_TOTAL)
+            );
+
+            // Normal footer: cold load records source bytes once; second reader hitting disk cache adds zero source bytes.
+            ParquetFormatReader firstReader = new ParquetFormatReader(Settings.EMPTY, blockFactory, null, cachedDisk);
+            assertFalse(firstReader.discoverSplitRanges(obj).isEmpty());
+            assertBusy(() -> assertTrue(cachedDisk.writes() >= 1L));
+            long sourceBytesAfterCold = metadataCounterSum(cachedRegistry, ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_SOURCE_TOTAL);
+            assertThat(sourceBytesAfterCold, greaterThan(0L));
+
+            ParquetFormatReader secondReader = new ParquetFormatReader(Settings.EMPTY, blockFactory, null, cachedDisk);
+            assertFalse(secondReader.discoverSplitRanges(obj).isEmpty());
+            assertEquals(
+                sourceBytesAfterCold,
+                metadataCounterSum(cachedRegistry, ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_SOURCE_TOTAL)
+            );
+            assertEquals(1L, metadataCounterSum(cachedRegistry, ExternalSourceMetrics.DISK_CACHE_HITS_TOTAL));
+        }
+    }
+
+    private static long metadataCounterSum(RecordingMeterRegistry registry, String name) {
+        return registry.getRecorder()
+            .getMeasurements(InstrumentType.LONG_COUNTER, name)
+            .stream()
+            .filter(m -> ExternalSourceMetrics.CACHE_KIND_METADATA.equals(m.attributes().get(ExternalSourceMetrics.CACHE_KIND_ATTRIBUTE)))
+            .mapToLong(Measurement::getLong)
+            .sum();
     }
 
     /**

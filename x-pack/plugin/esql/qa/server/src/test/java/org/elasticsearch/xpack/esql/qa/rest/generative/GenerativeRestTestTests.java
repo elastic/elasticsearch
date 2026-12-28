@@ -589,6 +589,24 @@ public class GenerativeRestTestTests extends ESTestCase {
         assertFalse(allowsHighlightError(HIGHLIGHT_FIELD_NOT_SEARCHABLE, query));
     }
 
+    public void testHighlightNoOnAfterOuterKeepOrStatsIsNotAllowed() {
+        // The outer KEEP or STATS narrows all of the input of the HIGHLIGHT, so a missing field is not the bug
+        for (String outer : List.of(" | keep title", " | stats c = count() by title", " | lookup join lu on k | keep title")) {
+            String query = "from (from a | keep title), b" + outer + HIGHLIGHT_NO_ON;
+            assertFalse(query, allowsHighlightError(HIGHLIGHT_NO_FIELDS, query));
+            assertFalse(query, allowsHighlightError(HIGHLIGHT_FIELD_NOT_SEARCHABLE, query));
+        }
+    }
+
+    public void testHighlightNoOnAfterOuterInlineStatsOrLookupJoinIsAllowed() {
+        // Neither narrows the input: INLINE STATS keeps every column, and the LOOKUP JOIN adds fields after the KEEP
+        for (String outer : List.of(" | inline stats c = count() by title", " | keep k | lookup join lu on k")) {
+            String query = "from (from a | keep title), b" + outer + HIGHLIGHT_NO_ON;
+            assertTrue(query, allowsHighlightError(HIGHLIGHT_NO_FIELDS, query));
+            assertTrue(query, allowsHighlightError(HIGHLIGHT_FIELD_NOT_SEARCHABLE, query));
+        }
+    }
+
     public void testHighlightNoOnInsideSubqueryIsNotAllowed() {
         // The KEEP narrows all of the input of this HIGHLIGHT, so a missing field is not the bug
         String query = "from (from a | keep txt | HIGHLIGHT \"foo\"), b | keep highlight_txt";

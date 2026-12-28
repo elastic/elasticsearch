@@ -1479,9 +1479,7 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
     private static final Pattern HIGHLIGHT_COMMAND_PATTERN = Pattern.compile("(?i)\\|\\s*HIGHLIGHT\\b[^|]*");
     private static final Pattern ON_PATTERN = Pattern.compile("(?i)\\bON\\b");
     private static final Pattern KEEP_OR_STATS_PATTERN = Pattern.compile("(?i)\\|\\s*(?:KEEP|STATS)\\b");
-    private static final Pattern LOOKUP_JOIN_AFTER_KEEP_OR_STATS_PATTERN = Pattern.compile(
-        "(?is)\\|\\s*(?:KEEP|STATS)\\b.*\\|\\s*LOOKUP\\s+JOIN\\b"
-    );
+    private static final Pattern LOOKUP_JOIN_PATTERN = Pattern.compile("(?i)\\|\\s*LOOKUP\\s+JOIN\\b");
 
     /**
      * A {@code HIGHLIGHT} without {@code ON} loads only the fields the query names when a {@code KEEP} or {@code STATS} comes before
@@ -1511,8 +1509,21 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
             return false;
         }
         String beforeHighlight = query.substring(0, failingHighlightStart);
-        return LOOKUP_JOIN_AFTER_KEEP_OR_STATS_PATTERN.matcher(beforeHighlight).find()
-            || subqueryBodies(beforeHighlight).stream().anyMatch(body -> KEEP_OR_STATS_PATTERN.matcher(body).find());
+        List<String> subqueries = subqueryBodies(beforeHighlight);
+        String outer = beforeHighlight;
+        for (String subquery : subqueries) {
+            outer = outer.replace(subquery, "");
+        }
+        // A KEEP or STATS of the outer query does narrow the input of the HIGHLIGHT, unless a LOOKUP JOIN adds fields after it
+        int lastOuterKeepOrStats = -1;
+        Matcher outerKeepOrStats = KEEP_OR_STATS_PATTERN.matcher(outer);
+        while (outerKeepOrStats.find()) {
+            lastOuterKeepOrStats = outerKeepOrStats.end();
+        }
+        if (lastOuterKeepOrStats >= 0) {
+            return LOOKUP_JOIN_PATTERN.matcher(outer).find(lastOuterKeepOrStats);
+        }
+        return subqueries.stream().anyMatch(subquery -> KEEP_OR_STATS_PATTERN.matcher(subquery).find());
     }
 
     /** The text of each complete subquery of a {@code FROM}. Nested subqueries are part of the outer one. */

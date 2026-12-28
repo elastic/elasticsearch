@@ -43,12 +43,13 @@ final class CliKeyStoreFormat {
 
     /**
      * Why a BCFKS runtime refuses a PKCS#12 or JKS keystore as input. A JVM restricted to FIPS 140 approved algorithms cannot read
-     * PKCS#12, so the conversion has to happen in a JVM that is not.
+     * PKCS#12, so the conversion has to happen in a JVM that is not. By default, keytool preserves the source key password,
+     * but both cert and http use the destination keystore password to read the private key.
      */
     private static final String NOT_FIPS_APPROVED_KEYSTORE =
-        "PKCS#12 and JKS keystores are not accepted while the Bouncy Castle FIPS provider is registered, because they are not "
-            + "FIPS 140 approved. Provide the CA as PEM files, or convert it to BCFKS with keytool -importkeystore and the Bouncy "
-            + "Castle FIPS provider, in a JVM that is not restricted to FIPS 140 approved algorithms.";
+        "PKCS#12 and JKS are not FIPS 140 approved, so certutil rejects them when BCFIPS is registered. "
+            + "Provide the CA as PEM files or convert it to BCFKS with keytool -importkeystore and the Bouncy Castle FIPS provider "
+            + "in a JVM that allows non-FIPS algorithms. Use the same password for -destkeypass and -deststorepass.";
 
     private final String type;
     private final String description;

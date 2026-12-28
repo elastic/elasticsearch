@@ -1056,7 +1056,13 @@ public class CertificateToolTests extends ESTestCase {
      * approved, even though the JVM running this test can read it.
      */
     public void testBcfksFormatRefusesPkcs12CaBeforePrompting() throws Exception {
-        assertCaRefusedBeforePrompting(CliKeyStoreFormat.PKCS12, "ca.p12", CliKeyStoreFormatTests.bcfks(), "not FIPS 140 approved");
+        final MockTerminal terminal = assertCaRefusedBeforePrompting(
+            CliKeyStoreFormat.PKCS12,
+            "ca.p12",
+            CliKeyStoreFormatTests.bcfks(),
+            "not FIPS 140 approved"
+        );
+        assertThat(terminal.getOutput(), containsString("same password for -destkeypass and -deststorepass"));
     }
 
     /**
@@ -1071,8 +1077,12 @@ public class CertificateToolTests extends ESTestCase {
         );
     }
 
-    private void assertCaRefusedBeforePrompting(CliKeyStoreFormat caFormat, String caName, CliKeyStoreFormat format, String expectedReason)
-        throws Exception {
+    private MockTerminal assertCaRefusedBeforePrompting(
+        CliKeyStoreFormat caFormat,
+        String caName,
+        CliKeyStoreFormat format,
+        String expectedReason
+    ) throws Exception {
         final Path tempDir = initTempDir();
         final Environment env = TestEnvironment.newEnvironment(Settings.builder().put("path.home", tempDir).build());
         final ProcessInfo processInfo = new ProcessInfo(Map.of(), Map.of(), createTempDir());
@@ -1096,6 +1106,7 @@ public class CertificateToolTests extends ESTestCase {
         assertThat(e.getMessage(), containsString("Unsupported keystore type"));
         assertThat(terminal.getOutput(), containsString(expectedReason));
         assertThat(nodeFile, not(pathExists()));
+        return terminal;
     }
 
     /**

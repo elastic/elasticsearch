@@ -631,6 +631,7 @@ public class HttpCertificateCommandTests extends ESTestCase {
         final Path jks = createTempDir().resolve("ca.jks");
         Files.write(jks, new byte[] { 1, 2, 3 });
         final MockTerminal terminal = assertRejectsCaKeyStore(CliKeyStoreFormatTests.bcfks(), jks, "not FIPS 140 approved");
+        assertThat(terminal.getOutput(), containsString("same password for -destkeypass and -deststorepass"));
         assertThat(terminal.getOutput(), not(containsString(".bcfks extension")));
     }
 

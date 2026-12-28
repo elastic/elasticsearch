@@ -51,7 +51,10 @@ public class RefreshDuringPrimaryRelocationIT extends AbstractStatelessPluginInt
         assertFalse(refreshFuture.isDone());
 
         releaseRefresh.countDown();
-        assertNoFailures(safeGet(refreshFuture));
+        final var refreshResponse = safeGet(refreshFuture);
+        assertNoFailures(refreshResponse);
+        assertThat(refreshResponse.getSuccessfulShards(), equalTo(1));
+        assertThat(refreshResponse.getFailedShards(), equalTo(0));
         assertHitCount(prepareSearch(indexName).setTrackTotalHits(true), numDocs);
     }
 

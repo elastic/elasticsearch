@@ -10,6 +10,7 @@
 package org.elasticsearch.analysis.common;
 
 import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.synonym.SynonymMap;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -23,6 +24,7 @@ import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
+import org.elasticsearch.index.analysis.AnalyzerComponentsProvider;
 import org.elasticsearch.index.analysis.CustomAnalyzer;
 import org.elasticsearch.index.analysis.IndexAnalyzers;
 import org.elasticsearch.index.analysis.TokenFilterFactory;
@@ -224,11 +226,94 @@ public class SharingKeyTests extends ESTestCase {
         assertSame("solr is the default format", base, build(IndexVersion.current(), solr));
     }
 
-    /** The rules are fetched in one query sorted by rule id, so neither set order nor repeats change them. */
-    public void testSynonymsSetKeyIgnoresOrderAndRepeats() throws IOException {
-        Analyzer s1s2 = build(IndexVersion.current(), synonymChain("synonyms_set", List.of("s1", "s2"), true));
-        assertSame(s1s2, build(IndexVersion.current(), synonymChain("synonyms_set", List.of("s2", "s1", "s2"), true)));
-        assertNotSame(s1s2, build(IndexVersion.current(), synonymChain("synonyms_set", List.of("s1"), true)));
+    /**
+     * Each index loads and reloads the rules of an updateable filter on its own, so analyzers holding one are never shared. Their
+     * synonym maps are immutable and shared whenever the same rules are parsed the same way.
+     */
+    public void testUpdateableSynonymsShareMapNotAnalyzer() throws IOException {
+        Settings chain = synonymChain("synonyms", List.of("a, b"), true);
+        Analyzer first = build(IndexVersion.current(), chain);
+        Analyzer second = build(IndexVersion.current(), chain);
+        assertNotSame(first, second);
+        assertSame(synonymMap(first), synonymMap(second));
+        Settings fixed = Settings.builder().put(synonymChain("synonyms", List.of("a, b"), false)).put(lenient(true)).build();
+        assertSame(
+            "a fixed filter parsing the same rules uses the same map",
+            synonymMap(first),
+            synonymMap(build(IndexVersion.current(), fixed))
+        );
+    }
+
+    /** Every input to rule parsing must split the map: the parser options and the chain the rules are parsed through. */
+    public void testSynonymMapKey() throws IOException {
+        List<String> rules = List.of("A, b");
+        SynonymMap base = synonymMap(build(IndexVersion.current(), synonymChain("synonyms", rules, false)));
+        assertNotSame(base, synonymMap(build(IndexVersion.current(), synonymChain("synonyms", List.of("A, c"), false))));
+        Settings noExpand = Settings.builder()
+            .put(synonymChain("synonyms", rules, false))
+            .put("index.analysis.filter.syn.expand", false)
+            .build();
+        assertNotSame(base, synonymMap(build(IndexVersion.current(), noExpand)));
+        Settings lenient = Settings.builder().put(synonymChain("synonyms", rules, false)).put(lenient(true)).build();
+        assertNotSame(base, synonymMap(build(IndexVersion.current(), lenient)));
+        Settings lowercased = Settings.builder()
+            .put(synonymChain("synonyms", rules, false))
+            .putList("index.analysis.analyzer.a.filter", "lowercase", "syn")
+            .build();
+        assertNotSame(
+            "rules are parsed through the filters before the synonym filter",
+            base,
+            synonymMap(build(IndexVersion.current(), lowercased))
+        );
+    }
+
+    public void testSynonymMapSharesAcrossAsciiFoldingPreserveOriginalSettings() throws IOException {
+        Settings preserveOriginal = Settings.builder()
+            .put(synonymChain("synonyms", List.of("café => coffee"), true))
+            .putList("index.analysis.analyzer.a.filter", "folding", "syn")
+            .put("index.analysis.filter.folding.type", "asciifolding")
+            .put("index.analysis.filter.folding.preserve_original", true)
+            .build();
+        Analyzer first = build(IndexVersion.current(), preserveOriginal);
+        Analyzer second = build(IndexVersion.current(), preserveOriginal);
+        assertNotSame(first, second);
+        SynonymMap map = synonymMap(first);
+        assertNotNull(map.fst);
+        assertSame(map, synonymMap(second));
+
+        Settings foldOnly = Settings.builder().put(preserveOriginal).put("index.analysis.filter.folding.preserve_original", false).build();
+        assertSame(
+            "synonym parsing always folds without preserving the original",
+            map,
+            synonymMap(build(IndexVersion.current(), foldOnly))
+        );
+    }
+
+    /** An updateable file is read at every load, so indices share its map only while they read the same content. */
+    public void testUpdateableSynonymsFileSharesMapByContent() throws IOException {
+        writeConfigFile("one.txt", "a, b");
+        Settings chain = synonymChain("synonyms_path", "one.txt", true);
+        Analyzer first = build(IndexVersion.current(), chain);
+        Analyzer second = build(IndexVersion.current(), chain);
+        assertNotSame(first, second);
+        assertSame(synonymMap(first), synonymMap(second));
+
+        writeConfigFile("one.txt", "a, c");
+        assertNotSame(synonymMap(first), synonymMap(build(IndexVersion.current(), chain)));
+    }
+
+    private static Settings lenient(boolean lenient) {
+        return Settings.builder().put("index.analysis.filter.syn.lenient", lenient).build();
+    }
+
+    /** The map of the analyzer's synonym filter. */
+    private static SynonymMap synonymMap(Analyzer analyzer) {
+        for (TokenFilterFactory filter : ((AnalyzerComponentsProvider) analyzer).getComponents().getTokenFilters()) {
+            if (filter instanceof SynonymTokenFilterFactory.ChainedSynonymFilterFactory synonyms) {
+                return synonyms.synonyms();
+            }
+        }
+        throw new AssertionError("no synonym filter in " + analyzer);
     }
 
     /** Non-updateable file rules are read once at index creation, so the key is their content, not their path. */
@@ -246,18 +331,7 @@ public class SharingKeyTests extends ESTestCase {
         );
     }
 
-    /** Nothing reloads an updateable file on change, so a shared instance could serve rules the file no longer has. */
-    public void testUpdateableSynonymsFileNeverShares() throws IOException {
-        writeConfigFile("one.txt", "a, b");
-        Settings chain = synonymChain("synonyms_path", "one.txt", true);
-        assertNotSame(build(IndexVersion.current(), chain), build(IndexVersion.current(), chain));
-    }
-
-    /**
-     * A non-updateable synonyms file inside a chain that ANOTHER filter makes reloadable must not share:
-     * an in-place reload re-reads the file into the shared instance while its cache entry stays keyed on
-     * the original content, so a later index whose file matches that content would join the wrong rules.
-     */
+    /** A chain that another filter makes reloadable is reloaded per index, so it is not shared even if its file is fixed. */
     public void testFixedFileInReloadableChainDoesNotShare() throws IOException {
         writeConfigFile("fixed.txt", "a, b");
         Settings chain = Settings.builder()
@@ -350,12 +424,8 @@ public class SharingKeyTests extends ESTestCase {
         assertNotSame(pattern, build(IndexVersion.current(), keywordMarker().putList(KEYWORD_MARKER + "keywords", "fo+").build()));
     }
 
-    /**
-     * An updateable keyword_marker re-reads {@code keywords_path} on recovery and reload, so the content read
-     * at creation does not describe a shared instance for long. Those never share; inline keywords, which
-     * only change with the index settings, still do.
-     */
-    public void testUpdateableKeywordMarkerFromFileDoesNotShare() throws IOException {
+    /** An updateable keyword_marker makes its analyzer reloadable per index, so it never shares; a fixed one does. */
+    public void testUpdateableKeywordMarkerDoesNotShare() throws IOException {
         Files.writeString(configDir.resolve("keywords.txt"), "foo\n");
         Settings fromFile = keywordMarker().put(KEYWORD_MARKER + "keywords_path", "keywords.txt").build();
         Settings updateableFromFile = Settings.builder().put(fromFile).put(KEYWORD_MARKER + "updateable", true).build();
@@ -365,7 +435,7 @@ public class SharingKeyTests extends ESTestCase {
         Settings updateableInline = keywordMarker().putList(KEYWORD_MARKER + "keywords", "foo")
             .put(KEYWORD_MARKER + "updateable", true)
             .build();
-        assertSame(build(IndexVersion.current(), updateableInline), build(IndexVersion.current(), updateableInline));
+        assertNotSame(build(IndexVersion.current(), updateableInline), build(IndexVersion.current(), updateableInline));
     }
 
     private static final String KEYWORD_MARKER = "index.analysis.filter.k.";

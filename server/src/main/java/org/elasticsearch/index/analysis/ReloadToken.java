@@ -10,10 +10,10 @@
 package org.elasticsearch.index.analysis;
 
 /**
- * Opaque per-node, per-request marker used to deduplicate reloads of shared analyzers. A single
+ * Opaque per-node, per-request marker used to deduplicate reloads of an index's analyzers. A single
  * {@code _reload_search_analyzers} request creates one instance per node and passes it to every
- * shard operation on that node; the registry rebuilds an analyzer shared by several indices once
- * per request rather than once per index (see {@link ReloadableCustomAnalyzer#reload}).
+ * shard operation on that node; the registry rebuilds an analyzer shared by an index's shards once
+ * per request rather than once per shard (see {@link ReloadableCustomAnalyzer#reload}).
  *
  * <p>Compared by identity — each request gets a fresh instance — so it is deliberately a plain
  * class, not a record (whose no-field instances would all be {@code equals}). A {@code null} token

@@ -520,7 +520,7 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
 
         /**
          * Charges what {@link JoinUtil} keeps for a join over {@code valueCount} join values, and returns the searcher to run it with.
-         * Lucene allocates a bit per value up front. It also keeps a float score per value unless {@code scoreMode} is
+         * Lucene allocates a bit per value up front. It also keeps a double score per value unless {@code scoreMode} is
          * {@link ScoreMode#None}, and an int count per value for {@link ScoreMode#Avg} or bounded children, in blocks of 4096 values that
          * it allocates when it first collects a value of a block. Those blocks are charged as the inner query first reaches them, so a
          * join over a few parents is charged for a few blocks, however many children match.
@@ -537,7 +537,7 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
                 arrayBytes(LongBitSet.bits2words(valueCount), Long.BYTES) + (scores ? blockPointers : 0) + (counts ? blockPointers : 0),
                 breakerLabel
             );
-            long blockBytes = (scores ? arrayBytes(JOIN_BLOCK_SIZE, Float.BYTES) : 0) + (counts
+            long blockBytes = (scores ? arrayBytes(JOIN_BLOCK_SIZE, Double.BYTES) : 0) + (counts
                 ? arrayBytes(JOIN_BLOCK_SIZE, Integer.BYTES)
                 : 0);
             return blockBytes == 0

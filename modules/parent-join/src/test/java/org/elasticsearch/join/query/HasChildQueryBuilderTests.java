@@ -69,6 +69,7 @@ import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
+import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.util.Arrays;
 import java.util.Collection;
@@ -604,7 +605,9 @@ public class HasChildQueryBuilderTests extends AbstractQueryTestCase<HasChildQue
             public long accumulateArray(Object array, long shallowSize, List<Object> values, Collection<Object> queue) {
                 // the default would queue every element, including JDK internals such as the locks held by the collector managers
                 enqueueJoinState(values, queue);
-                return 0;
+                // the bits and the blocks, not the locks that guard them or the empty array of scores that a join without scores keeps
+                Class<?> element = array.getClass().getComponentType();
+                return (element.isPrimitive() || element.isArray()) && Array.getLength(array) > 0 ? shallowSize : 0;
             }
         });
     }

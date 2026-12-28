@@ -1509,7 +1509,10 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
             return false;
         }
         String beforeHighlight = query.substring(0, failingHighlightStart);
-        List<String> subqueries = subqueryBodies(beforeHighlight);
+        // A HIGHLIGHT inside a subquery only reads what that subquery has before it, not its sibling subqueries
+        beforeHighlight = beforeHighlight.substring(enclosingSubqueryStart(beforeHighlight));
+        // Skips the first character, the parenthesis of the enclosing subquery if there is one, to find the complete ones after it
+        List<String> subqueries = subqueryBodies(beforeHighlight.substring(1));
         String outer = beforeHighlight;
         for (String subquery : subqueries) {
             outer = outer.replace(subquery, "");
@@ -1524,6 +1527,34 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
             return LOOKUP_JOIN_PATTERN.matcher(outer).find(lastOuterKeepOrStats);
         }
         return subqueries.stream().anyMatch(subquery -> KEEP_OR_STATS_PATTERN.matcher(subquery).find());
+    }
+
+    /** Where the innermost subquery that {@code query} ends inside of starts, or 0 when it ends outside of any subquery. */
+    static int enclosingSubqueryStart(String query) {
+        Deque<Integer> open = new ArrayDeque<>();
+        boolean inString = false;
+        for (int i = 0; i < query.length(); i++) {
+            char c = query.charAt(i);
+            if (inString) {
+                if (c == '\\') {
+                    i++;
+                } else if (c == '"') {
+                    inString = false;
+                }
+            } else if (c == '"') {
+                inString = true;
+            } else if (c == '(') {
+                open.push(i);
+            } else if (c == ')' && open.isEmpty() == false) {
+                open.pop();
+            }
+        }
+        for (int start : open) {
+            if (SUBQUERY_IN_FROM_PATTERN.matcher(query).region(start, query.length()).lookingAt()) {
+                return start;
+            }
+        }
+        return 0;
     }
 
     /** The text of each complete subquery of a {@code FROM}. Nested subqueries are part of the outer one. */

@@ -612,6 +612,16 @@ public class GenerativeRestTestTests extends ESTestCase {
         String query = "from (from a | keep txt | HIGHLIGHT \"foo\"), b | keep highlight_txt";
         assertFalse(allowsHighlightError(HIGHLIGHT_NO_FIELDS, query));
         assertFalse(allowsHighlightError(HIGHLIGHT_FIELD_NOT_SEARCHABLE, query));
+
+        // The KEEP of a sibling subquery narrows nothing of what this HIGHLIGHT reads
+        query = "from (from a | keep txt), (from b | HIGHLIGHT \"foo\"), c | keep highlight_txt";
+        assertFalse(allowsHighlightError(HIGHLIGHT_NO_FIELDS, query));
+        assertFalse(allowsHighlightError(HIGHLIGHT_FIELD_NOT_SEARCHABLE, query));
+    }
+
+    public void testHighlightNoOnInsideSubqueryAfterNestedSubqueryIsAllowed() {
+        String query = "from (from (from a | stats c = count() by x), b | HIGHLIGHT \"foo\"), c | keep highlight_txt";
+        assertTrue(allowsHighlightError(HIGHLIGHT_NO_FIELDS, query));
     }
 
     public void testHighlightNoOnErrorIsAllowedForSubqueryTestsOnly() {

@@ -2152,9 +2152,19 @@ public class RBACEngineTests extends ESTestCase {
         }
     }
 
-    public void testEsqlStreamDeleteIsDenied() {
-        final Role reader = Role.builder(RESTRICTED_INDICES, "test-role").add(IndexPrivilege.ALL, "*").build();
-        for (Role role : List.of(Role.EMPTY, reader)) {
+    public void testEsqlStreamDeleteNeedsTheActionOnSomeIndexOrCancelTask() {
+        final Role reader = Role.builder(RESTRICTED_INDICES, "test-role").add(IndexPrivilege.READ, "some-index").build();
+        // no index privilege at all
+        final Role canceller = Role.builder(RESTRICTED_INDICES, "test-role").cluster(Set.of("cancel_task"), List.of()).build();
+        for (Role role : List.of(reader, canceller)) {
+            final IndexAuthorizationResult granted = authorizeEsqlStreamAction(role, EsqlStreamActionNames.ESQL_STREAM_DELETE_ACTION_NAME);
+            assertTrue(granted.isGranted());
+            assertThat(granted, sameInstance(IndexAuthorizationResult.ALLOW_NO_INDICES));
+        }
+
+        final Role writer = Role.builder(RESTRICTED_INDICES, "test-role").add(IndexPrivilege.WRITE, "some-index").build();
+        final Role monitor = Role.builder(RESTRICTED_INDICES, "test-role").cluster(Set.of("monitor"), List.of()).build();
+        for (Role role : List.of(Role.EMPTY, writer, monitor)) {
             final IndexAuthorizationResult denied = authorizeEsqlStreamAction(role, EsqlStreamActionNames.ESQL_STREAM_DELETE_ACTION_NAME);
             assertFalse(denied.isGranted());
             assertThat(denied, sameInstance(IndexAuthorizationResult.DENIED));

@@ -19,8 +19,8 @@ package org.elasticsearch.xpack.core.esql;
  * action it checks that the caller has it on some index, see {@code RBACEngine#isStreamRelatedAction}. That the caller owns the stream is
  * enforced by the transport action, with {@code StreamSearchSecurity}.
  * <p>
- * TODO (follow-up): RBACEngine does not know the stream delete action yet and fails it, so it does not work on a cluster with security.
- *  It has to be added to {@code RBACEngine#isStreamRelatedAction} together with its owner check. The delete action deletes nothing yet.
+ * The stream delete action has the same baseline, or the {@code cancel_task} cluster privilege instead: as in the async delete, the
+ * transport action deletes the stream for its owner or a user with {@code cancel_task}, who may have no index privilege.
  */
 public class EsqlStreamActionNames {
     public static final String ESQL_STREAM_GET_RESULT_ACTION_NAME = "indices:data/read/esql/stream/get";

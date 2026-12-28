@@ -183,7 +183,8 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
 
     /**
      * Ingest keys the chunks of a {@code semantic_text} multi-field by its parent's path in {@code _source}, not by the multi-field's own
-     * name, and a multi-field has no {@code copy_to}. They are still its own chunks.
+     * name. They are still its own chunks. A multi-field cannot declare {@code copy_to} itself; its parent can be a {@code copy_to}
+     * target, but is not one here.
      */
     public void testMultiFieldKeepsItsOwnChunks() throws IOException {
         String multiField = "article.semantic";
@@ -240,6 +241,54 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
                     equalTo(rows(NUM_DOCS, "one", "two"))
                 );
                 assertThat(dslRows(mapperService, indexed, FIELD, results, 2, true), equalTo(rows(NUM_DOCS, "one", "two")));
+            });
+        }
+    }
+
+    /**
+     * Copied chunks are skipped, and do not take a slot from the field's own chunks even when they score best. With synthetic source
+     * the loader reads no {@code _source} at all, which is only safe because copied chunks are skipped.
+     */
+    public void testCopiedChunksAreSkipped() throws IOException {
+        String mapping = toJson(
+            Map.of(
+                "_doc",
+                Map.of("properties", Map.of("title", Map.of("type", "text", "copy_to", FIELD), FIELD, denseField("float", null)))
+            )
+        );
+        BytesReference doc = new BytesArray(Strings.format("""
+            {
+              "title": "red green blue black",
+              "%s": "%s",
+              "_inference_fields": { "%s": { "inference": {
+                "inference_id": "float-endpoint",
+                "model_settings": %s,
+                "chunks": {
+                  "%s": [
+                    { "start_offset": 0, "end_offset": 3, "embeddings": [0, 1, 0, 0] },
+                    { "start_offset": 4, "end_offset": 7, "embeddings": [0.5, 0.5, 0, 0] }
+                  ],
+                  "title": [ { "start_offset": 10, "end_offset": 14, "embeddings": [1, 0, 0, 0] } ]
+                }
+              } } }
+            }""", FIELD, TEXT, FIELD, denseModelSettings("float"), FIELD));
+        Settings synthetic = Settings.builder()
+            .put(IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.getKey(), SourceFieldMapper.Mode.SYNTHETIC)
+            .build();
+        for (boolean syntheticSource : new boolean[] { false, true }) {
+            var mapperService = syntheticSource ? createMapperService(synthetic, mapping) : createMapperService(false, mapping);
+            withIndexedDocs(mapperService, doc, 1, indexed -> {
+                List<List<String>> rows = load(
+                    mapperService,
+                    indexed,
+                    FIELD,
+                    denseResults(1, 0, 0, 0),
+                    2,
+                    true,
+                    indexed.parents(),
+                    syntheticSource == false
+                );
+                assertThat("synthetic source=" + syntheticSource, rows, equalTo(rows(1, "two", "one")));
             });
         }
     }

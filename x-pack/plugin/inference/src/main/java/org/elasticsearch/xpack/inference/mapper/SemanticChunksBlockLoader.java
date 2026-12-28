@@ -55,7 +55,9 @@ class SemanticChunksBlockLoader implements BlockLoader {
         this.fieldType = fieldType;
         this.config = config;
         this.blContext = blContext;
-        // Ingest keys a multi-field's chunks by its parent's path, which is also where its direct value fetcher reads
+        // Ingest keys a multi-field's chunks by its parent's path, which its direct value fetcher reads unless the field keeps its original
+        // values in binary doc values for synthetic or columnar _source. That store also holds values copied into the parent, so this
+        // loader does not yet handle a multi-field whose parent is a copy_to target.
         String parentField = blContext.parentField(fieldType.name());
         this.ownSourcePath = parentField != null ? parentField : fieldType.name();
     }
@@ -107,7 +109,8 @@ class SemanticChunksBlockLoader implements BlockLoader {
      */
     @Nullable
     private Query scoringQuery(InferenceResults results, IndexReader topLevelReader) throws IOException {
-        // No locking: a loader belongs to one operator of one driver, which reads on one thread at a time
+        // No locking: a loader belongs to one operator of one driver, which reads on one thread at a time. The cached ScoringQuery is an
+        // immutable record, so a race would only build it twice.
         ScoringQuery built = builtScoringQuery;
         if (built == null || built.topLevelReader() != topLevelReader) {
             built = new ScoringQuery(topLevelReader, ChunkScoringQueries.build(fieldType, results, topLevelReader));

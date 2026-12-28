@@ -43,6 +43,7 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -1196,6 +1197,79 @@ public class CachingStorageObjectTests extends ESTestCase {
                 putFooter.length + loadedFooter.length,
                 apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_WRITTEN_TOTAL, "metadata")
             );
+        }
+    }
+
+    public void testOversizedFooterPutRecordsMetadataSourceBytes() throws Exception {
+        Path dir = createTempDir("caching-obj-oversized-footer-put");
+        StorageIdentity id = StorageIdentity.unique();
+        RecordingMeterRegistry registry = new RecordingMeterRegistry();
+        ExternalSourceMetrics metrics = new ExternalSourceMetrics(registry);
+        // Exceeds newApmTestCache's 1024-byte maxEntryBytes so FooterByteCache.put skips admission.
+        byte[] oversized = randomByteArrayOfLength(2048);
+
+        try (DiskSlabByteCache cache = newApmTestCache(dir, metrics)) {
+            FooterByteCache footerCache = FooterByteCache.fromSettings(Settings.EMPTY, cache);
+            FooterByteCache.Key key = new FooterByteCache.Key(id, "s3://bucket/oversized-footer.parquet", oversized.length, "v1");
+            assertNull(footerCache.get(key));
+            footerCache.put(key, oversized);
+            cache.awaitPendingWritesForTests(5000);
+
+            assertEquals(oversized.length, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_SOURCE_TOTAL, "metadata"));
+            assertEquals(0L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_WRITES_TOTAL, "metadata"));
+            assertEquals(1L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_MISSES_TOTAL, "metadata"));
+        }
+    }
+
+    public void testMetadataGetOrLoadWinnerRecheckCorruptSlotRecordsSingleMiss() throws Exception {
+        Path dir = createTempDir("caching-obj-meta-recheck-corrupt");
+        StorageIdentity id = StorageIdentity.unique();
+        RecordingMeterRegistry registry = new RecordingMeterRegistry();
+        ExternalSourceMetrics metrics = new ExternalSourceMetrics(registry);
+        byte[] badBytes = randomByteArrayOfLength(128);
+        byte[] freshFooter = randomByteArrayOfLength(160);
+
+        try (DiskSlabByteCache cache = newApmTestCache(dir, metrics)) {
+            FooterByteCache.Key key = new FooterByteCache.Key(id, "s3://bucket/recheck-corrupt.parquet", freshFooter.length, "v1");
+            AtomicBoolean raced = new AtomicBoolean();
+            cache.setBeforeFooterRecheckForTests(k -> {
+                if (k.equals(key) && raced.compareAndSet(false, true)) {
+                    assertTrue(cache.offerMetadataAsync(k, badBytes, 0L, null, null));
+                    try {
+                        cache.awaitPendingWritesForTests(5000);
+                        Path slab = cache.slabPathForTests(0);
+                        assertNotNull(slab);
+                        try (FileChannel ch = FileChannel.open(slab, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+                            ByteBuffer one = ByteBuffer.allocate(1);
+                            ch.read(one, ch.size() - 1);
+                            one.flip();
+                            one.put(0, (byte) (one.get(0) ^ 0xFF));
+                            ch.write(one, ch.size() - 1);
+                        }
+                    } catch (Exception e) {
+                        throw new AssertionError("failed to inject corrupt slot before recheck", e);
+                    }
+                }
+            });
+
+            ExternalPlanningIo io = new ExternalPlanningIo();
+            DiskCacheStatsCounters stats = io.diskCacheStats();
+            byte[] result;
+            try (Releasable ignored = ExternalPlanningIo.activate(io)) {
+                result = cache.getOrLoad(key, k -> freshFooter);
+            }
+            assertTrue("race hook must have run", raced.get());
+            assertArrayEquals(freshFooter, result);
+            assertEquals("corrupt slot must be detected and invalidated", 1L, cache.corruptOrIoErrors());
+            assertEquals(1L, cache.misses());
+            assertEquals(1L, stats.snapshot().metadataMisses());
+            assertEquals(1L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_MISSES_TOTAL, "metadata"));
+            assertEquals(freshFooter.length, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_SOURCE_TOTAL, "metadata"));
+
+            cache.awaitPendingWritesForTests(5000);
+            assertArrayEquals(freshFooter, cache.getOrLoad(key, k -> { throw new AssertionError("recovered footer must hit cache"); }));
+            assertEquals(1L, cache.misses());
+            assertEquals(1L, cache.hits());
         }
     }
 

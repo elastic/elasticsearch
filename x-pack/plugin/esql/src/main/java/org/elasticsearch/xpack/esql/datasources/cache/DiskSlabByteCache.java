@@ -55,6 +55,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import java.util.zip.CRC32C;
@@ -876,6 +877,8 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
     private final AtomicLong relocations = new AtomicLong();
     private final AtomicLong corruptOrIoErrors = new AtomicLong();
     private volatile ExternalSourceMetrics metrics = ExternalSourceMetrics.NOOP;
+    @Nullable
+    private volatile Consumer<FooterByteCache.Key> beforeFooterRecheckForTests;
 
     /**
      * Attaches the node-level {@link ExternalSourceMetrics} sink so all disk-cache hits, misses,
@@ -1330,7 +1333,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         }
         try {
             byte[] dst = new byte[lease.length()];
-            if (readInto(lease, ByteBuffer.wrap(dst), stats)) {
+            if (readInto(lease, ByteBuffer.wrap(dst), stats, recordMissOnAbsent)) {
                 return dst;
             }
             if (recordMissOnAbsent && stats != null) {
@@ -1383,6 +1386,10 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             return awaitFooter(existing);
         }
         try {
+            Consumer<FooterByteCache.Key> hook = beforeFooterRecheckForTests;
+            if (hook != null) {
+                hook.accept(key);
+            }
             byte[] rechecked = getMetadata(key, false);
             if (rechecked != null) {
                 created.complete(rechecked);
@@ -1586,6 +1593,14 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         }
     }
 
+    @Override
+    public void recordMetadataBytesFromSource(@Nullable FooterByteCache.Key key, long bytes) {
+        if (key == null || isLocalFileKey(key) || bytes <= 0L || closed.get()) {
+            return;
+        }
+        recordMetadataBytesFromSource(currentPlanningDiskCacheStats(), bytes);
+    }
+
     private void recordMetadataBytesFromSource(@Nullable DiskCacheStatsCounters stats, long bytes) {
         if (stats != null) {
             stats.recordMetadataBytesFromSource(bytes);
@@ -1730,6 +1745,10 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
      * and attributes the hit to {@code stats} when supplied.
      */
     public boolean readInto(ReadLease lease, ByteBuffer dst, @Nullable DiskCacheStatsCounters stats) {
+        return readInto(lease, dst, stats, true);
+    }
+
+    private boolean readInto(ReadLease lease, ByteBuffer dst, @Nullable DiskCacheStatsCounters stats, boolean recordMissOnFailure) {
         int startPos = dst.position();
         int expectedLen = lease.slot.length;
         if (dst.remaining() < expectedLen) {
@@ -1741,7 +1760,8 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         if (lease.slot.offset < 0 || expectedLen <= 0 || committed < expectedLen || lease.slot.offset > committed - expectedLen) {
             handleCorruptOrIoError(
                 lease,
-                "slot bounds [" + lease.slot.offset + "+" + expectedLen + "] exceed committed [" + committed + "]"
+                "slot bounds [" + lease.slot.offset + "+" + expectedLen + "] exceed committed [" + committed + "]",
+                recordMissOnFailure
             );
             return false;
         }
@@ -1751,7 +1771,11 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             long fileOffset = lease.slot.offset;
             int read = Channels.readFromFileChannel(lease.slab.channel, fileOffset, dst);
             if (read != expectedLen) {
-                handleCorruptOrIoError(lease, "short read at offset [" + fileOffset + "]: got " + read + " of " + expectedLen);
+                handleCorruptOrIoError(
+                    lease,
+                    "short read at offset [" + fileOffset + "]: got " + read + " of " + expectedLen,
+                    recordMissOnFailure
+                );
                 return false;
             }
             ByteBuffer readSlice = dst.duplicate();
@@ -1767,7 +1791,8 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
                         + "]: expected "
                         + lease.slot.crc32c
                         + ", actual "
-                        + actualCrc
+                        + actualCrc,
+                    recordMissOnFailure
                 );
                 return false;
             }
@@ -1776,7 +1801,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             recordHit(stats, lease.slot.kind, expectedLen);
             return true;
         } catch (IOException e) {
-            handleCorruptOrIoError(lease, e.getMessage());
+            handleCorruptOrIoError(lease, e.getMessage(), recordMissOnFailure);
             return false;
         } finally {
             dst.limit(savedLimit);
@@ -2141,10 +2166,16 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
     }
 
     private void handleCorruptOrIoError(ReadLease lease, @Nullable String reason) {
+        handleCorruptOrIoError(lease, reason, true);
+    }
+
+    private void handleCorruptOrIoError(ReadLease lease, @Nullable String reason, boolean recordMiss) {
         removeSlotExact(lease.key, lease.slot);
         corruptOrIoErrors.incrementAndGet();
-        misses.incrementAndGet();
-        metrics.recordDiskCacheMiss(lease.slot.kind == Kind.DATA);
+        if (recordMiss) {
+            misses.incrementAndGet();
+            metrics.recordDiskCacheMiss(lease.slot.kind == Kind.DATA);
+        }
         logger.debug("disk cache read failed open for key [{}]: [{}]", lease.key, reason);
     }
 
@@ -2921,5 +2952,9 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
 
     int dataRingMaxSlabsForTests() {
         return dataRing != null ? dataRing.maxSlabs : 0;
+    }
+
+    void setBeforeFooterRecheckForTests(@Nullable Consumer<FooterByteCache.Key> hook) {
+        this.beforeFooterRecheckForTests = hook;
     }
 }

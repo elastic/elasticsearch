@@ -470,6 +470,24 @@ public class InSubqueryParserTests extends AbstractStatementParserTests {
         }
     }
 
+    public void testValueListStartingWithBareSourceCommandKeywordIsReadAsSubquery() {
+        var e1 = expectThrows(ParsingException.class, () -> query("FROM main_index | WHERE x IN (ts + 1, 2)"));
+        assertThat(e1.getMessage(), containsString("mismatched input '1' expecting {'|', ')'}"));
+        var e2 = expectThrows(ParsingException.class, () -> query("FROM main_index | WHERE x IN (ts /* c */, 2)"));
+        assertThat(e2.getMessage(), containsString("extraneous input ',' expecting {QUOTED_STRING, '(', UNQUOTED_SOURCE}"));
+    }
+
+    public void testValueListStartingWithQuotedSourceCommandKeyword() {
+        Filter filter = as(query("FROM main_index | WHERE x IN (`ts` + 1, 2)"), Filter.class);
+        In in = as(filter.condition(), In.class);
+        Add add = as(in.list().getFirst(), Add.class);
+        assertEquals("ts", as(add.left(), UnresolvedAttribute.class).name());
+
+        filter = as(query("FROM main_index | WHERE x IN (`ts` /* c */, 2)"), Filter.class);
+        in = as(filter.condition(), In.class);
+        assertEquals("ts", as(in.list().getFirst(), UnresolvedAttribute.class).name());
+    }
+
     /*
      * IN value-list with a mix of constants and field references:
      * {@code WHERE x IN (1, y, "hello", z)}

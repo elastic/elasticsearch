@@ -23,7 +23,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.DataTypeConverter;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
-import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
+import org.elasticsearch.xpack.esql.core.type.InvalidMappedRoleField;
 import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
@@ -5997,7 +5997,6 @@ public class VerifierTests extends AnalyzerTestCase {
 
     public void testDedupIgnoresColumnEqlCannotExtract() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
-        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         Map<String, EsField> mapping = Map.of(
             "name",
             new EsField("name", KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE),
@@ -6148,7 +6147,7 @@ public class VerifierTests extends AnalyzerTestCase {
         );
         Map<String, EsField> roleConflict = Map.of(
             "x",
-            new InvalidMappedTsField("x", "Cannot use field [x], it is a dimension in [test1] and a metric in [test2]"),
+            new InvalidMappedRoleField("x", "Cannot use field [x], it is a dimension in [test1] and a metric in [test2]"),
             "name",
             name
         );

@@ -48,6 +48,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -645,6 +646,60 @@ public class IncrementalBulkServiceTests extends ESTestCase {
             assertThat(firstCloses.get(), equalTo(1));
             assertThat(secondCloses.get(), equalTo(0));
         }
+        assertThat(service.channelsWithRetainedResponses(), equalTo(0));
+    }
+
+    /**
+     * Adding to the accounting of a response while it is released must not lose what is added: whatever the interleaving, once every
+     * response has been released the connection retains nothing, and is no longer tracked.
+     */
+    public void testConcurrentAddAndReleaseOfRetainedResponsesLeavesNothingRetained() throws Exception {
+        DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        IncrementalBulkService service = newService(
+            mock(TaskManager.class),
+            new IndexingPressure(Settings.EMPTY),
+            mock(Client.class),
+            taskQueue.getThreadPool(),
+            ClusterSettings.createBuiltInClusterSettings(
+                Settings.builder().put(IncrementalBulkService.MAX_RETAINED_RESPONSE_SIZE.getKey(), "-1").build()
+            )
+        );
+        final HttpChannel channel = new FakeRestRequest.FakeHttpChannel(null);
+
+        final int threads = between(2, 8);
+        final int rounds = between(100, 1000);
+        final CyclicBarrier barrier = new CyclicBarrier(threads);
+        final List<Thread> workers = new ArrayList<>();
+        for (int t = 0; t < threads; t++) {
+            final Thread worker = new Thread(() -> {
+                safeAwait(barrier);
+                for (int round = 0; round < rounds; round++) {
+                    final IncrementalBulkService.ChannelRetainedResponse response = service.newRetainedResponse(channel);
+                    // adds and the release race with each other, as each is done on a thread of its own
+                    final Thread adder = new Thread(() -> {
+                        for (int i = 0; i < 3; i++) {
+                            response.add(10 + i);
+                        }
+                    });
+                    adder.start();
+                    response.close();
+                    try {
+                        adder.join();
+                    } catch (InterruptedException e) {
+                        throw new AssertionError(e);
+                    }
+                    // a release is idempotent
+                    response.close();
+                }
+            });
+            workers.add(worker);
+            worker.start();
+        }
+        for (Thread worker : workers) {
+            worker.join();
+        }
+
+        assertThat(service.retainedBytes(channel), equalTo(0L));
         assertThat(service.channelsWithRetainedResponses(), equalTo(0));
     }
 

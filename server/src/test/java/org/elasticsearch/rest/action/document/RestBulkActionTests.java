@@ -507,7 +507,7 @@ public class RestBulkActionTests extends ESTestCase {
                 null,
                 LongHistogram.NOOP,
                 emptySet(),
-                IncrementalBulkService.RetainedResponse.UNTRACKED,
+                null,
                 new TaskManager(Settings.EMPTY, threadPool, Task.HEADERS_TO_COPY),
                 threadPool
             ) {

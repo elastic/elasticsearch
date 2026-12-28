@@ -12,6 +12,7 @@ import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 
 import java.util.Set;
 
@@ -82,10 +83,16 @@ interface RowEmitter {
     /**
      * A batch as it is emitted.
      *
-     * @param rows   what the batch counts as in the error budget of the read
-     * @param errors how many of those were dropped for an error
+     * @param rows              what the batch counts as in the error budget of the read
+     * @param errors            how many of those were dropped for an error
+     * @param boundarySourceRow source position within the read batch of the row producing the {@code outputLimit}-th
+     *                          emitted row, or {@code -1} when the batch did not reach {@code outputLimit}
      */
-    record Emitted(Page page, int rows, int errors) {}
+    record Emitted(Page page, int rows, int errors, int boundarySourceRow) {
+        Emitted(Page page, int rows, int errors) {
+            this(page, rows, errors, -1);
+        }
+    }
 
     /**
      * The rows of one row group. For each batch: {@link #nextBatch}, and then either {@link #restOfLastRow}, when the batch
@@ -117,7 +124,16 @@ interface RowEmitter {
 
             @Override
             public Emitted emit(Block[] blocks, ReadRows rows) {
-                return new Emitted(new Page(rows.keptCount(), blocks), rows.read(), rows.failed());
+                return emit(blocks, rows, FormatReader.NO_LIMIT);
+            }
+
+            @Override
+            public Emitted emit(Block[] blocks, ReadRows rows, int outputLimit) {
+                int boundary = -1;
+                if (outputLimit != FormatReader.NO_LIMIT && rows.keptCount() >= outputLimit) {
+                    boundary = rows.kept() == null ? outputLimit - 1 : rows.kept()[outputLimit - 1];
+                }
+                return new Emitted(new Page(rows.keptCount(), blocks), rows.read(), rows.failed(), boundary);
             }
 
             @Override
@@ -146,5 +162,13 @@ interface RowEmitter {
          * closes when this fails.
          */
         Emitted emit(Block[] blocks, ReadRows rows);
+
+        /**
+         * Same as {@link #emit(Block[], ReadRows)}, also recording {@link Emitted#boundarySourceRow()} for
+         * {@code outputLimit} when the batch reaches it.
+         */
+        default Emitted emit(Block[] blocks, ReadRows rows, int outputLimit) {
+            return emit(blocks, rows);
+        }
     }
 }

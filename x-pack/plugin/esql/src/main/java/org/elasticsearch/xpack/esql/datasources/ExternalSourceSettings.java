@@ -893,11 +893,13 @@ public final class ExternalSourceSettings {
      * Enables coordinator-independent bounded-load Rendezvous Hashing (HRW) soft-affinity routing
      * for {@code adaptive} external split distribution and the paged-broker first page, plus
      * affinity-bucketed coalescing. Defaults to {@code true} when the ES|QL disk cache is
-     * configured ({@link ExternalSourceCacheSettings#DISK_CACHE_ENABLED} is {@code true} and
-     * {@link ExternalSourceCacheSettings#DISK_CACHE_MAX_SIZE} is positive), and {@code false}
-     * otherwise. The default is derived from the coordinator's own node settings (even when the
-     * coordinator hosts no local cache itself), so a coordinator without the disk cache configured
-     * keeps affinity off even if data nodes have it enabled. Heterogeneous clusters should set
+     * configured for split range reads ({@link ExternalSourceCacheSettings#DISK_CACHE_ENABLED} is
+     * {@code true}, {@link ExternalSourceCacheSettings#DISK_CACHE_MAX_SIZE} is positive, and
+     * {@link ExternalSourceCacheSettings#DISK_CACHE_RANGE_READS_ENABLED} is {@code true}), and
+     * {@code false} otherwise so footer-only mode does not change routing or coalescing. The
+     * default is derived from the coordinator's own node settings (even when the coordinator hosts
+     * no local cache itself), so a coordinator without disk range-read caching configured keeps
+     * affinity off even if data nodes have it enabled. Heterogeneous clusters should set
      * {@code esql.external.distribution.affinity.enabled} explicitly cluster-wide. Dynamic so
      * clusters can explicitly override or A/B toggle without restart.
      */
@@ -906,6 +908,7 @@ public final class ExternalSourceSettings {
         settings -> Boolean.toString(
             ExternalSourceCacheSettings.DISK_CACHE_ENABLED.get(settings)
                 && ExternalSourceCacheSettings.DISK_CACHE_MAX_SIZE.get(settings).getBytes() > 0
+                && ExternalSourceCacheSettings.DISK_CACHE_RANGE_READS_ENABLED.get(settings)
         ),
         Setting.Property.NodeScope,
         Setting.Property.Dynamic

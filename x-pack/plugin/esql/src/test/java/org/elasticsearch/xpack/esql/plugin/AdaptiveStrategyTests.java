@@ -612,6 +612,19 @@ public class AdaptiveStrategyTests extends ESTestCase {
         );
         assertFalse(uncachedStrategy.softAffinity());
 
+        Settings footerOnly = Settings.builder()
+            .put(ExternalSourceCacheSettings.DISK_CACHE_ENABLED.getKey(), true)
+            .put(ExternalSourceCacheSettings.DISK_CACHE_MAX_SIZE.getKey(), "1gb")
+            .put(ExternalSourceCacheSettings.DISK_CACHE_RANGE_READS_ENABLED.getKey(), false)
+            .build();
+        boolean footerOnlyDefault = ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(footerOnly);
+        assertFalse(ComputeService.useSoftAffinity(QueryPragmas.EMPTY, footerOnlyDefault));
+        AdaptiveStrategy footerOnlyStrategy = (AdaptiveStrategy) ComputeService.resolveExternalDistributionStrategy(
+            QueryPragmas.EMPTY,
+            footerOnlyDefault
+        );
+        assertFalse(footerOnlyStrategy.softAffinity());
+
         // Coordinator with disk cache configured and explicit non-adaptive pragma still disables soft affinity.
         QueryPragmas coordinatorOnly = new QueryPragmas(
             Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only").build()

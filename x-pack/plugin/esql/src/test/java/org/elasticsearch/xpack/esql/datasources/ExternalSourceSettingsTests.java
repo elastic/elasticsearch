@@ -499,12 +499,31 @@ public class ExternalSourceSettingsTests extends ESTestCase {
                     .build()
             )
         );
+        Settings footerOnly = Settings.builder()
+            .put(ExternalSourceCacheSettings.DISK_CACHE_ENABLED.getKey(), true)
+            .put(ExternalSourceCacheSettings.DISK_CACHE_MAX_SIZE.getKey(), "1gb")
+            .put(ExternalSourceCacheSettings.DISK_CACHE_RANGE_READS_ENABLED.getKey(), false)
+            .build();
+        assertFalse(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(footerOnly));
+        assertTrue(
+            ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(
+                Settings.builder().put(footerOnly).put(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.getKey(), true).build()
+            )
+        );
 
         Settings diskCacheConfigured = Settings.builder()
             .put(ExternalSourceCacheSettings.DISK_CACHE_ENABLED.getKey(), true)
             .put(ExternalSourceCacheSettings.DISK_CACHE_MAX_SIZE.getKey(), "1gb")
             .build();
         assertTrue(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(diskCacheConfigured));
+        assertTrue(
+            ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(
+                Settings.builder()
+                    .put(diskCacheConfigured)
+                    .put(ExternalSourceCacheSettings.DISK_CACHE_RANGE_READS_ENABLED.getKey(), true)
+                    .build()
+            )
+        );
         assertFalse(
             ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(
                 Settings.builder()
@@ -561,6 +580,28 @@ public class ExternalSourceSettingsTests extends ESTestCase {
         assertTrue(uncachedObserved.get());
         uncachedClusterSettings.applySettings(Settings.EMPTY);
         assertFalse(uncachedObserved.get());
+
+        Settings footerOnly = Settings.builder()
+            .put(ExternalSourceCacheSettings.DISK_CACHE_ENABLED.getKey(), true)
+            .put(ExternalSourceCacheSettings.DISK_CACHE_MAX_SIZE.getKey(), "1gb")
+            .put(ExternalSourceCacheSettings.DISK_CACHE_RANGE_READS_ENABLED.getKey(), false)
+            .build();
+        ClusterSettings footerOnlyClusterSettings = new ClusterSettings(
+            footerOnly,
+            Set.of(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED)
+        );
+        AtomicBoolean footerOnlyObserved = new AtomicBoolean(true);
+        footerOnlyClusterSettings.initializeAndWatchIfRegistered(
+            ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED,
+            footerOnlyObserved::set
+        );
+        assertFalse(footerOnlyObserved.get());
+        footerOnlyClusterSettings.applySettings(
+            Settings.builder().put(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.getKey(), true).build()
+        );
+        assertTrue(footerOnlyObserved.get());
+        footerOnlyClusterSettings.applySettings(Settings.EMPTY);
+        assertFalse(footerOnlyObserved.get());
     }
 
     /** Entries are matched against {@code host:port}, so one naming no port is refused at startup. */

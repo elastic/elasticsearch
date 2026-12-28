@@ -125,15 +125,23 @@ public class TopSnippetsTypeTests extends ESTestCase {
         assertTrue(snippets(options("analyzer", "english")).hasLexicalOnlyOptions());
     }
 
-    /** Older nodes reject the key, and the method is settled before a plan is serialized, so the key is dropped on the way out. */
+    /**
+     * Older nodes reject the key, and the method is settled before a plan is serialized, so the key is dropped on the way out. The
+     * receiving node falls back to the default: an explicit {@code lexical} arrives as {@code auto}. The {@code auto} assertions fail
+     * on purpose once {@code type} is sent to nodes that understand it.
+     */
     public void testTypeIsNotSerialized() {
         assumeSemanticChunksCapability();
-        for (String value : List.of("auto", "lexical")) {
-            assertThat(
-                roundTrip(snippets(options("num_snippets", 3, "type", value, "order", "none"))).options(),
-                equalTo(options("num_snippets", 3, "order", "none"))
-            );
-            assertThat(roundTrip(snippets(options("type", value))).options(), nullValue());
+        for (Type type : List.of(Type.AUTO, Type.LEXICAL)) {
+            String value = type.name().toLowerCase(Locale.ROOT);
+            TopSnippets original = snippets(options("num_snippets", 3, "type", value, "order", "none"));
+            TopSnippets received = roundTrip(original);
+            assertThat(received.options(), equalTo(options("num_snippets", 3, "order", "none")));
+            assertThat(original.type(), equalTo(type));
+            assertThat(received.type(), equalTo(Type.AUTO));
+            TopSnippets typeOnly = roundTrip(snippets(options("type", value)));
+            assertThat(typeOnly.options(), nullValue());
+            assertThat(typeOnly.type(), equalTo(Type.AUTO));
         }
     }
 

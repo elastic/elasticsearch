@@ -32,6 +32,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
@@ -78,8 +79,11 @@ public abstract class AbstractRemoteClusterSecurityEsqlFetchIT extends AbstractR
     /** On the querying cluster, with values below all others, so its rows lose the cut. */
     protected static final String SLOW_INDEX = "fetch-slow";
     private static final List<List<Object>> DOCS_OF_SLOW = List.of(List.of(1, "sales"), List.of(2, "engineering"));
-    /** Long enough to change a role on a slow machine before the fetch starts. */
-    private static final int STALL_SECONDS = 10;
+    /**
+     * Long enough to change a role on a slow machine before the fetch starts. The tests wait half of it at most for the remote query
+     * phase, so the other half is left for the change.
+     */
+    private static final int STALL_SECONDS = 60;
 
     private static final String QUERY_PHASE_ACTION = "indices:data/read/esql/data";
     private static final String FETCH_ACTION = "indices:data/read/esql/fetch";
@@ -120,7 +124,8 @@ public abstract class AbstractRemoteClusterSecurityEsqlFetchIT extends AbstractR
 
     /**
      * Gives {@link #FETCH_USER} the index privileges {@code indexPrivileges} on the indices of the fulfilling cluster, where
-     * the security model of the subclass reads them from, and read on {@link #SLOW_INDEX} of the querying cluster.
+     * the security model of the subclass reads them from, and the same ones on the querying cluster. So a query that reads
+     * {@link #SLOW_INDEX} needs them to name it.
      */
     protected abstract void putRole(String... indexPrivileges) throws IOException;
 
@@ -299,7 +304,7 @@ public abstract class AbstractRemoteClusterSecurityEsqlFetchIT extends AbstractR
         String id = startAsyncQueryWithStall(options, A_AND_SLOW);
         assertBusy(
             () -> assertThat(grantedIndicesOf(DATA_NODE_INDEX, QUERY_PHASE_ACTION, opaqueId), hasItem(INDEX_A)),
-            30,
+            STALL_SECONDS / 2,
             TimeUnit.SECONDS
         );
         assertThat("the fetch waits for the stall", grantedActionsOf(DATA_NODE_INDEX, opaqueId), not(hasItem(FETCH_ACTION)));
@@ -394,13 +399,18 @@ public abstract class AbstractRemoteClusterSecurityEsqlFetchIT extends AbstractR
         return (String) response.get("id");
     }
 
-    private Map<String, Object> awaitAsyncQuery(RequestOptions options, String id) throws IOException {
+    private Map<String, Object> awaitAsyncQuery(RequestOptions options, String id) throws Exception {
         Request request = new Request("GET", "/_query/async/" + id);
-        request.addParameter("wait_for_completion_timeout", (STALL_SECONDS * 3) + "s");
+        // asks several times, since the client gives up on a response that takes as long as the stall
+        request.addParameter("wait_for_completion_timeout", "10s");
         request.setOptions(options);
-        Map<String, Object> response = entityAsMap(client().performRequest(request));
-        assertThat(response.get("is_running"), equalTo(false));
-        return response;
+        AtomicReference<Map<String, Object>> completed = new AtomicReference<>();
+        assertBusy(() -> {
+            Map<String, Object> response = entityAsMap(client().performRequest(request));
+            assertThat(response.get("is_running"), equalTo(false));
+            completed.set(response);
+        }, STALL_SECONDS * 3, TimeUnit.SECONDS);
+        return completed.get();
     }
 
     /**

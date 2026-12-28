@@ -33,6 +33,9 @@ import java.util.function.Predicate;
  * A skipped cluster adds nothing to the result: the fetch drops all of its rows, also those of the nodes that answered. So the
  * response reports it like a cluster that was skipped before it returned a row.
  * <p>
+ * One execution runs at most one {@link FetchOperator}: the planner puts one fetch into a plan, above the merge of a
+ * {@code FORK}, and its driver has no copies. So no other fetch can skip a cluster whose rows this one already sent.
+ * <p>
  * Thread safe. The threads that receive the responses record the failures. The query reports them once it ended: until then the
  * response of a remote cluster to its query phase may still set the status of that cluster.
  */

@@ -83,14 +83,6 @@ public final class QuerySnapshots {
     static final TimeValue MIN_KEEP_ALIVE = TimeValue.timeValueSeconds(1);
 
     /**
-     * How many readers a snapshot opens on a node at once. The default of a point in time spares nodes that run a search per
-     * request, but opening a reader is cheap. A lower number costs a query on a remote cluster a round trip for every batch of
-     * shards. It's still bounded, so a query on thousands of shards doesn't flood the search queue of a node with shards that
-     * refresh first.
-     */
-    static final int MAX_CONCURRENT_READER_OPENS_PER_NODE = 100;
-
-    /**
      * The message of a shard that refuses a keep-alive above its {@link SearchService#MAX_KEEPALIVE_SETTING}, see
      * {@link #refusedCap}.
      */
@@ -257,7 +249,8 @@ public final class QuerySnapshots {
             .keepAlive(keepAlive)
             .allowPartialSearchResults(allowPartialResults);
         request.indexFilter(filter);
-        request.maxConcurrentShardRequests(MAX_CONCURRENT_READER_OPENS_PER_NODE);
+        // no limit: a query opens a reader on each of its shards anyway, and in batches a remote cluster costs a round trip for each
+        request.maxConcurrentShardRequests(Integer.MAX_VALUE);
         return request;
     }
 

@@ -1934,8 +1934,7 @@ public final class EsqlTestUtils {
     }
 
     private static boolean startsWithEql(String query) {
-        return EsqlCapabilities.Cap.EQL_COMMAND.isEnabled()
-            && startsWithCommandKeyword(query.substring(setStatementsLength(query)), EQL_COMMAND_PATTERN);
+        return startsWithCommandKeyword(query.substring(setStatementsLength(query)), EQL_COMMAND_PATTERN);
     }
 
     private static IndexPattern sourceIndexPattern(String sourceCommand) {

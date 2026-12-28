@@ -73,6 +73,7 @@ public final class FetchFailures {
     /**
      * Whether {@code e} fails the query whatever cluster it comes from: the query was cancelled, the user may not read the
      * documents, or this node ran out of memory for the response. A remote node that ran out of memory fails its cluster only.
+     * {@link FetchService#sendFetch} reports only that one inside a {@link RemoteTransportException}.
      */
     private static boolean isFatal(Exception e) {
         if (ExceptionsHelper.unwrap(e, TaskCancelledException.class, ElasticsearchSecurityException.class) != null) {

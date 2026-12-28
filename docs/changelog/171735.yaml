@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171735
+summary: Do not cap Parquet decode batch by LIMIT
+type: bug

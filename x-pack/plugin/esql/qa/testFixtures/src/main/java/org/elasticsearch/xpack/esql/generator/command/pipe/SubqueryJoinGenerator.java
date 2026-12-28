@@ -29,6 +29,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Predicate;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -49,6 +50,8 @@ public class SubqueryJoinGenerator implements CommandGenerator {
     public static final String RIGHT_COLUMNS = "rightColumns";
     private static final String EXPECTED_COLUMNS = "expectedColumns";
     private static final String INNER_KEYS = "innerKeys";
+    private static final String FLATTENED_FIELDS = "flattenedFields";
+    private static final String FLATTENED = "flattened";
 
     @Override
     public CommandDescription generate(
@@ -67,9 +70,10 @@ public class SubqueryJoinGenerator implements CommandGenerator {
             || previousOutput.stream().noneMatch(SubqueryJoinGenerator::usable)) {
             return EMPTY_DESCRIPTION;
         }
+        List<String> sourceFlattened = sourceFlattenedFields(previousCommands, executor);
         if (randomBoolean()) {
             var subquery = SubqueryGenerator.build(context, schema, executor);
-            return joinSubquery(previousOutput, subquery.queryText(), subquery.outputSchema());
+            return joinSubquery(previousOutput, subquery.queryText(), subquery.outputSchema(), sourceFlattened);
         }
         String index = previousCommands.isEmpty() == false
             && previousCommands.getFirst().context().get(FromGenerator.FIRST_INDEX) instanceof String first
@@ -83,12 +87,34 @@ public class SubqueryJoinGenerator implements CommandGenerator {
             throw ExceptionsHelper.convertToRuntime(probe.exception());
         }
         if (probe.outputSchema().stream().allMatch(SubqueryJoinGenerator::returnable)) {
-            return join(previousOutput, index, probe.outputSchema());
+            return join(previousOutput, index, probe.outputSchema(), sourceFlattened);
         }
-        return joinSubquery(previousOutput, "FROM " + index, probe.outputSchema());
+        return joinSubquery(previousOutput, "FROM " + index, probe.outputSchema(), sourceFlattened);
     }
 
-    private CommandDescription joinSubquery(List<Column> left, String query, List<Column> right) {
+    /**
+     * The flattened fields of the query's source. A sub-field that #170923 adds to the left side survives a DROP, RENAME or KEEP
+     * of its flattened field, so the field is looked up in the source, not in the current columns.
+     */
+    private static List<String> sourceFlattenedFields(List<CommandDescription> previousCommands, QueryExecutor executor) {
+        if (previousCommands.isEmpty()) {
+            return List.of();
+        }
+        QueryExecuted source = executor.execute(previousCommands.getFirst().commandString() + " | LIMIT 0", 0);
+        // The source already ran as the first step. If it fails here anyway, a sub-field leaked to the left fails the column check.
+        return source.exception() == null ? flattenedFields(source.outputSchema()) : List.of();
+    }
+
+    private static List<String> flattenedFields(List<Column> columns) {
+        return columns.stream()
+            .filter(
+                column -> FLATTENED.equals(column.type()) || (column.originalTypes() != null && column.originalTypes().contains(FLATTENED))
+            )
+            .map(Column::name)
+            .toList();
+    }
+
+    private CommandDescription joinSubquery(List<Column> left, String query, List<Column> right, List<String> sourceFlattened) {
         // Wildcard sources can be very wide and include columns a hash join cannot return, such as ranges.
         List<Column> projected = right.stream().filter(SubqueryJoinGenerator::returnable).toList();
         if (projected.isEmpty()) {
@@ -98,7 +124,7 @@ public class SubqueryJoinGenerator implements CommandGenerator {
             projected = randomSubsetOf(8, projected);
         }
         String keep = projected.stream().map(Column::name).map(EsqlQueryGenerator::quote).collect(Collectors.joining(", "));
-        return join(left, "(" + query + " | KEEP " + keep + " | LIMIT 100)", projected);
+        return join(left, "(" + query + " | KEEP " + keep + " | LIMIT 100)", projected, sourceFlattened);
     }
 
     /** Whether the column can be a JOIN key. */
@@ -125,7 +151,7 @@ public class SubqueryJoinGenerator implements CommandGenerator {
         return l.noText() == r.noText() || (l.isNumeric() && r.isNumeric());
     }
 
-    private CommandDescription join(List<Column> left, String target, List<Column> right) {
+    private CommandDescription join(List<Column> left, String target, List<Column> right, List<String> sourceFlattened) {
         List<Column> candidates = left.stream().filter(SubqueryJoinGenerator::usable).toList();
         Map<String, String> matches = new LinkedHashMap<>();
         for (Column column : right) {
@@ -162,23 +188,24 @@ public class SubqueryJoinGenerator implements CommandGenerator {
         List<String> payload = right.stream().map(Column::name).filter(name -> keys.contains(name) == false).toList();
         expected.removeAll(payload);
         expected.addAll(payload);
+        List<String> flattened = Stream.concat(sourceFlattened.stream(), flattenedFields(right).stream()).distinct().toList();
         return new CommandDescription(
             SUBQUERY_JOIN,
             this,
             command.toString(),
-            Map.of(RIGHT_COLUMNS, payload, EXPECTED_COLUMNS, expected, INNER_KEYS, inner ? keys : List.of())
+            Map.of(RIGHT_COLUMNS, payload, EXPECTED_COLUMNS, expected, INNER_KEYS, inner ? keys : List.of(), FLATTENED_FIELDS, flattened)
         );
     }
 
     /**
-     * A sub-field of a flattened column that the query names anywhere is added to every index with that flattened column, on
+     * A sub-field of a flattened field that the query names anywhere is added to every index with that flattened field, on
      * both sides of the JOIN. On the left it is an extra column. On the right it also replaces a left column of the same name,
-     * which moves that column to the end. Only names that appear in the query count, so other extra columns still fail the check.
+     * which moves that column to the end. Only names that the query writes out count, so other extra columns still fail the check.
      * Remove this once https://github.com/elastic/elasticsearch/issues/170923 is fixed.
      */
-    private static boolean isLeakedFlattenedSubField(String name, List<Column> columns, String query) {
-        return query.contains(name)
-            && columns.stream().anyMatch(column -> "flattened".equals(column.type()) && name.startsWith(column.name() + "."));
+    private static boolean isLeakedFlattenedSubField(String name, List<String> flattened, String query) {
+        return flattened.stream().anyMatch(field -> name.startsWith(field + "."))
+            && Pattern.compile("(?<![\\w.@])" + Pattern.quote(name) + "(?![\\w.])").matcher(query).find();
     }
 
     @Override
@@ -198,14 +225,18 @@ public class SubqueryJoinGenerator implements CommandGenerator {
         String query = Stream.concat(previousCommands.stream(), Stream.of(command))
             .map(CommandDescription::commandString)
             .collect(Collectors.joining());
-        List<Column> leftAndRight = Stream.concat(previousColumns.stream(), columns.stream()).toList();
+        List<String> flattened = ((List<?>) command.context().get(FLATTENED_FIELDS)).stream().map(String.class::cast).toList();
+        // The JOIN drops this placeholder: https://github.com/elastic/elasticsearch/issues/121741
+        Predicate<String> placeholder = ProjectAwayColumns.ALL_FIELDS_PROJECTED::equals;
         // The JOIN may move the _unmapped_fields column of SET unmapped_fields="load_all", so only its presence is checked.
         String unmapped = UnmappedFieldsAttribute.ATTRIBUTE_NAME;
         Predicate<String> compared = name -> unmapped.equals(name) == false
-            // The JOIN drops this placeholder: https://github.com/elastic/elasticsearch/issues/121741
-            && ProjectAwayColumns.ALL_FIELDS_PROJECTED.equals(name) == false
-            && isLeakedFlattenedSubField(name, leftAndRight, query) == false;
-        if (expected.stream().filter(compared).toList().equals(actual.stream().filter(compared).toList()) == false
+            && placeholder.test(name) == false
+            && isLeakedFlattenedSubField(name, flattened, query) == false;
+        // A leaked sub-field only adds or moves a column, so every expected column must still be there.
+        boolean missing = expected.stream().filter(placeholder.negate()).anyMatch(name -> actual.contains(name) == false);
+        if (missing
+            || expected.stream().filter(compared).toList().equals(actual.stream().filter(compared).toList()) == false
             || expected.contains(unmapped) != actual.contains(unmapped)) {
             return new ValidationResult(false, "Expected JOIN columns " + expected + ", got " + actual);
         }

@@ -309,6 +309,38 @@ public class GenerativeRestTestTests extends ESTestCase {
         assertNotNull(FullTextFunctionGenerator.fullTextFunction(mapped, List.of(from, join)));
     }
 
+    /**
+     * https://github.com/elastic/elasticsearch/issues/170923 adds {@code attributes.host}, which the query names, to the right side
+     * too. There it replaces the left column of the same name and comes after the right side's {@code attributes}, though it isn't
+     * one of the right columns. A full-text function on it is rejected, so it must not stay mapped.
+     */
+    public void testSubqueryJoinMarksASubFieldAddedToTheRightSideAsCreated() {
+        GenerativeRestTest harness = new GenerativeRestTest() {
+            @Override
+            protected boolean supportsSourceFieldMapping() {
+                return false;
+            }
+        };
+        var from = new CommandGenerator.CommandDescription("from", FromGenerator.INSTANCE, "FROM flattened_paths_mapped", Map.of());
+        var join = new CommandGenerator.CommandDescription(
+            SubqueryJoinGenerator.SUBQUERY_JOIN,
+            SubqueryJoinGenerator.INSTANCE,
+            " | JOIN flattened_paths_mapped ON id",
+            Map.of(SubqueryJoinGenerator.RIGHT_COLUMNS, List.of("attributes"))
+        );
+        var previous = List.of(new Column("id", "keyword", List.of()), new Column("attributes.host", "keyword", List.of()));
+        var response = List.of(
+            new Column("id", "keyword", List.of()),
+            new Column("attributes", "flattened", List.of()),
+            new Column("attributes.host", "keyword", List.of())
+        );
+        var mapped = harness.updateIndexMapped(response, previous, join);
+        assertTrue(mapped.get(0).indexMapped());
+        assertFalse(mapped.get(1).indexMapped());
+        assertFalse(mapped.get(2).indexMapped());
+        assertNull(FullTextFunctionGenerator.fullTextFunction(List.of(mapped.get(2)), List.of(from, join)));
+    }
+
     private static String noMatches(String query, String pattern) {
         return "line 1:" + (query.indexOf(pattern) + 1) + ": No matches found for pattern [" + pattern + "]";
     }

@@ -525,7 +525,7 @@ public class ComputeService {
             plannerSettings::get,
             (queryId, shards, load) -> new QueryDriverExecutor(searchService.queryScheduler(), computeExecutor, queryId, shards, load)
         );
-        this.fetchService.registerHandlers();
+        this.fetchService.registerHandlers(transportActionServices.namedWriteableRegistry());
         this.searchTransportService = searchTransportService;
         transportService.registerRequestHandler(
             NEXT_EXTERNAL_SPLITS_ACTION_NAME,

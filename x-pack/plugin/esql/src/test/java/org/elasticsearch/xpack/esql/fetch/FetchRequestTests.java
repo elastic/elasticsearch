@@ -81,7 +81,7 @@ public class FetchRequestTests extends AbstractWireSerializingTestCase<FetchRequ
     protected FetchRequest mutateInstance(FetchRequest instance) {
         String sessionId = instance.sessionId();
         String clusterAlias = instance.clusterAlias();
-        List<FetchRequest.ShardDocs> shards = instance.shards();
+        List<FetchRequest.ShardDocs> shards = instance.shardDocs();
         List<Attribute> attributes = instance.attributes();
         switch (between(0, 3)) {
             case 0 -> sessionId = randomValueOtherThan(sessionId, () -> randomAlphaOfLength(10));
@@ -100,6 +100,14 @@ public class FetchRequestTests extends AbstractWireSerializingTestCase<FetchRequ
         );
         mutated.setParentTask(instance.getParentTask());
         return mutated;
+    }
+
+    /**
+     * A remote cluster that authorizes the request by an API key checks each shard the request names, so it names every one.
+     */
+    public void testNamesEveryShardItReads() {
+        FetchRequest request = createTestInstance();
+        assertThat(request.shards(), equalTo(request.shardDocs().stream().map(FetchRequest.ShardDocs::shardId).toList()));
     }
 
     /**

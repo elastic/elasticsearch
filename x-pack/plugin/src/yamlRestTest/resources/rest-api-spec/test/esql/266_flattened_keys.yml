@@ -368,3 +368,74 @@ setup:
         body:
           query: 'FROM not_indexed METADATA _id | WHERE attrs.bar == "a" | KEEP _id | LIMIT 10'
   - match: { values: [ [ "n1" ] ] }
+
+---
+"a name under a column that is flattened in one subquery and a keyword in another":
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ flattened_key_reads_type_conflict, subquery_in_from_command ]
+      reason: "A name under a column with a type conflict is an error"
+  # The types of the column conflict, so the name is not read from it, not nullified and not loaded from _source
+  - do:
+      catch: '/Column \[a\] has conflicting data types in subqueries: \[keyword, flattened\]/'
+      esql.query:
+        body:
+          query: 'FROM (FROM kw | RENAME attrs AS a), (FROM flat | RENAME attrs AS a) | EVAL n = a.n | KEEP n | LIMIT 10'
+  - do:
+      catch: '/Column \[a\] has conflicting data types in subqueries: \[keyword, flattened\]/'
+      esql.query:
+        body:
+          query: 'SET unmapped_fields="nullify"; FROM (FROM kw | RENAME attrs AS a), (FROM flat | RENAME attrs AS a) | EVAL n = a.n | KEEP n | LIMIT 10'
+  - do:
+      catch: '/Column \[a\] has conflicting data types in subqueries: \[keyword, flattened\]/'
+      esql.query:
+        body:
+          query: 'SET unmapped_fields="load"; FROM (FROM kw | RENAME attrs AS a), (FROM flat | RENAME attrs AS a) | EVAL n = a.n | KEEP n | LIMIT 10'
+  - do:
+      catch: '/Column \[a\] has conflicting data types in subqueries: \[flattened, keyword\]/'
+      esql.query:
+        body:
+          query: 'SET unmapped_fields="nullify"; FROM (FROM flat | RENAME attrs AS a), (FROM kw | RENAME attrs AS a) | WHERE a.n == "1" | LIMIT 10'
+  # The column is not used, so its conflict does not matter
+  - do:
+      esql.query:
+        body:
+          query: 'FROM (FROM kw | RENAME attrs AS a), (FROM flat | RENAME attrs AS a) | STATS c = COUNT(*) | LIMIT 1'
+  - match: { values: [ [ 3 ] ] }
+
+---
+"a name under a field that is flattened in one index and a keyword in another":
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ flattened_key_reads_type_conflict ]
+      reason: "A name under a column with a type conflict is an error"
+  # The key is a column of the indices, and that column comes first
+  - do:
+      esql.query:
+        body:
+          query: 'FROM flat, kw METADATA _id | EVAL n = attrs.n | KEEP _id, n | SORT _id | LIMIT 10'
+  - match: { values: [ [ "f1", "1" ], [ "f2", "10" ], [ "k1", null ] ] }
+  # Without that column, the conflict of the field above it counts, in every mode of unmapped_fields
+  - do:
+      catch: '/Cannot use field \[attrs\] due to ambiguities being mapped as \[2\] incompatible types/'
+      esql.query:
+        body:
+          query: 'FROM flat, kw | KEEP attrs | EVAL n = attrs.n | LIMIT 10'
+  - do:
+      catch: '/Cannot use field \[attrs\] due to ambiguities being mapped as \[2\] incompatible types/'
+      esql.query:
+        body:
+          query: 'SET unmapped_fields="nullify"; FROM flat, kw | KEEP attrs | EVAL n = attrs.n | LIMIT 10'
+  - do:
+      catch: '/Cannot use field \[attrs\] due to ambiguities being mapped as \[2\] incompatible types/'
+      esql.query:
+        body:
+          query: 'SET unmapped_fields="load"; FROM flat, kw | KEEP attrs | EVAL n = attrs.n | LIMIT 10'

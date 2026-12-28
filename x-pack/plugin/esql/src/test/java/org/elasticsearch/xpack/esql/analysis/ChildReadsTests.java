@@ -8,6 +8,10 @@
 package org.elasticsearch.xpack.esql.analysis;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.fieldcaps.FieldCapabilitiesIndexResponse;
+import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
+import org.elasticsearch.action.fieldcaps.IndexFieldCapabilities;
+import org.elasticsearch.action.fieldcaps.IndexFieldCapabilitiesBuilder;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
@@ -20,8 +24,12 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.CompactInvalidMappedField;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
+import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedSingleTypeEsField;
+import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.map.ChildRead;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
@@ -31,11 +39,13 @@ import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.session.Configuration;
+import org.elasticsearch.xpack.esql.session.IndexResolver;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
 import static org.hamcrest.Matchers.allOf;
@@ -48,6 +58,7 @@ import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.startsWith;
 
 /**
  * What a name under a map-like column means, see {@link ChildReads}: the
@@ -55,7 +66,8 @@ import static org.hamcrest.Matchers.not;
  * else an unmapped name.
  * <p>
  * The indices: {@code flat} maps {@code attrs} as {@code flattened}, {@code plain} has no {@code attrs}, and the lookup index
- * {@code lk} maps {@code attrs} as {@code flattened}.
+ * {@code lk} maps {@code attrs} as {@code flattened}. {@code conflicted} stands for two indices, of which one maps {@code attrs}
+ * as {@code flattened} and the other as {@code keyword}.
  * <p>
  * {@code flat} has no column for a key of {@code attrs}, so a name under {@code attrs} is a child there. The index resolver gives
  * the index of a {@code FROM} a column for each key that the query names, which is what {@code keyed} looks like: there the
@@ -680,10 +692,335 @@ public class ChildReadsTests extends ESTestCase {
             .addIndex(flatIndex());
     }
 
+    /**
+     * A column that is a map in some indices and of another type in others is no map while its types conflict. It still answers a
+     * name under it, so that the name means the same once the column becomes a map: the name is as unusable as the column, in
+     * every mode of {@code unmapped_fields}. It is not nullified and not loaded from {@code _source}.
+     */
+    public void testANameUnderAMapWithATypeConflictIsAnError() {
+        for (String command : List.of(
+            "WHERE attrs.host == \"x\"",
+            "EVAL h = attrs.host",
+            "EVAL h = attrs.host::keyword",
+            "EVAL h = attrs.a.b",
+            "SORT attrs.host",
+            "STATS c = COUNT(*) BY attrs.host",
+            "STATS c = COUNT(*) BY h = attrs.host",
+            "STATS c = COUNT(attrs.host)",
+            "STATS c = COUNT(*) WHERE attrs.host == \"x\"",
+            "INLINE STATS c = COUNT(*) BY attrs.host",
+            "DISSECT attrs.host \"%{a}-%{b}\"",
+            "LIMIT 1 BY attrs.host",
+            "CHANGE_POINT id ON id BY attrs.host",
+            "FORK (WHERE attrs.host == \"x\") (WHERE true)",
+            "FORK (WHERE id > 1) (WHERE true) | EVAL h = attrs.host",
+            "WHERE id IN (FROM plain | KEEP id) AND attrs.host == \"x\""
+        )) {
+            assertTypeConflict("FROM conflicted | " + command, "attrs");
+        }
+        // The column is unmapped in a third index
+        assertTypeConflict("FROM conflicted_and_unmapped | EVAL h = attrs.host", "attrs");
+        // Every use of the name is the same use of the column, so the conflict is reported once
+        assertTypeConflict("FROM conflicted | WHERE attrs.host == \"x\" AND attrs.host != \"y\"", "attrs");
+        assertTypeConflict("FROM conflicted | EVAL h = attrs.host, g = attrs.host, z = attrs.zone", "attrs");
+        // The column is gone, and the conflicted column above it is not
+        assertTypeConflict("FROM conflicted_keyed | KEEP attrs | EVAL h = attrs.host", "attrs");
+        // Through a view
+        for (String set : MODES) {
+            flat().addView("v", "FROM conflicted")
+                .statementError(
+                    set + "FROM v | EVAL h = attrs.host",
+                    allOf(startsWith("Found 1 problem"), containsString(conflict("attrs")))
+                );
+        }
+    }
+
+    /**
+     * An aggregate that names a grouping waits for the grouping to resolve, which one under a type conflict never does. The name
+     * in the aggregate is reported as unknown next to the conflict, as it is for a grouping by an unsupported column. It is a
+     * child and no unmapped field, so this is the same in every mode of {@code unmapped_fields}.
+     */
+    public void testAnAggregateThatNamesAGroupingUnderATypeConflict() {
+        String stats = " | STATS c = COUNT(*), m = MAX(attrs.host) BY attrs.host";
+        for (String set : MODES) {
+            flat().statementError(
+                set + "FROM conflicted" + stats,
+                allOf(startsWith("Found 2 problems"), containsString(conflict("attrs")), containsString("Unknown column [attrs.host]"))
+            );
+        }
+        flat().error(
+            "FROM unsupported | STATS c = COUNT(*), m = MAX(attrs) BY attrs",
+            allOf(
+                startsWith("Found 2 problems"),
+                containsString("Cannot use field [attrs] with unsupported type [flattened]"),
+                containsString("Unknown column [attrs]")
+            )
+        );
+    }
+
+    /**
+     * The index resolver gives a name that the query uses under a {@code flattened} field a column, also in indices of which
+     * another maps the field as a {@code keyword}. That column comes first, and only where it is gone the conflict of the field
+     * above it counts.
+     */
+    public void testAKeyColumnOfTheIndexResolverComesBeforeATypeConflict() {
+        FieldCapabilitiesResponse caps = FieldCapabilitiesResponse.builder()
+            .withIndexResponses(List.of(indexWithAttrs("flat", "flattened"), indexWithAttrs("kw", "keyword")))
+            .build();
+        IndexResolution resolution = IndexResolver.mergedMappings(
+            "fk",
+            false,
+            new IndexResolver.FieldsInfo(
+                caps,
+                TransportVersion.current(),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                new IndexResolver.NamedFields(Set.of("attrs.bar"), Set.of()),
+                false
+            ),
+            false,
+            IndexResolver.DO_NOT_GROUP
+        );
+        assertThat(resolution.get().mapping().get("attrs"), instanceOf(CompactInvalidMappedField.class));
+        for (String set : MODES) {
+            LogicalPlan plan = flat().addIndex("fk", resolution).statement(set + "FROM fk | EVAL h = attrs.bar | KEEP h");
+            assertThat(set, EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.KEYWORD));
+            assertThat(set, reads(plan), empty());
+            flat().addIndex("fk", resolution)
+                .statementError(
+                    set + "FROM fk | KEEP attrs | EVAL h = attrs.bar",
+                    allOf(startsWith("Found 1 problem"), containsString(conflict("attrs")))
+                );
+        }
+    }
+
+    private static FieldCapabilitiesIndexResponse indexWithAttrs(String index, String type) {
+        Map<String, IndexFieldCapabilities> fields = Map.of("attrs", new IndexFieldCapabilitiesBuilder("attrs", type).build());
+        return new FieldCapabilitiesIndexResponse(index, index, fields, true, IndexMode.STANDARD, 1, 0, 1L, 1L, null);
+    }
+
+    /**
+     * A {@code FORK} whose branches give a column a map-like type and another fails with the conflict of its branches, unless
+     * the first branch has the other type and {@code unmapped_fields} is not set: then the column is no map.
+     */
+    public void testANameUnderAColumnWithATypeConflictAcrossForkBranches() {
+        String conflict = "Column [attrs] has conflicting data types in FORK branches";
+        for (String set : MODES) {
+            flat().statementError(
+                set + "FROM flat | FORK (WHERE true) (EVAL attrs = \"x\") | EVAL h = attrs.host",
+                allOf(startsWith("Found 1 problem"), containsString(conflict))
+            );
+        }
+        String otherTypeFirst = "FROM flat | FORK (EVAL attrs = \"x\") (WHERE true) | EVAL h = attrs.host";
+        flat().error(otherTypeFirst, allOf(startsWith("Found 1 problem"), containsString("Unknown column [attrs.host]")));
+        for (String mode : List.of("nullify", "load")) {
+            flat().statementError(
+                "SET unmapped_fields=\"" + mode + "\"; " + otherTypeFirst,
+                allOf(startsWith("Found 1 problem"), containsString(conflict))
+            );
+        }
+    }
+
+    /**
+     * A command that takes the name of a column takes no child, see {@link #testCommandsThatTakeColumnsDoNotTakeAChild}, also
+     * under a column with a type conflict. The name is a child there and no unmapped field, so it is an unknown column in every
+     * mode of {@code unmapped_fields}.
+     */
+    public void testANameInThePlaceOfAColumnUnderATypeConflictIsUnknown() {
+        for (String command : List.of(
+            "KEEP attrs.host",
+            "DROP attrs.host",
+            "RENAME attrs.host AS h",
+            "MV_EXPAND attrs.host",
+            "LOOKUP JOIN lk_host ON attrs.host",
+            "LOOKUP JOIN lk_name ON attrs.host == lname"
+        )) {
+            for (String set : MODES) {
+                flat().statementError(set + "FROM conflicted | " + command, containsString("Unknown column [attrs.host]"));
+            }
+        }
+        flat().error("FROM conflicted | KEEP attrs.*", containsString("No matches found for pattern [attrs.*]"));
+    }
+
+    /**
+     * Only the column in scope counts. Once a cast settled the type, or another column took the name, or the column is gone,
+     * there is no conflict and no map, and the name is unmapped.
+     */
+    public void testAColumnThatHidesATypeConflictIsNoMap() {
+        for (String before : List.of(
+            "EVAL attrs = attrs::keyword | EVAL h = attrs.host",
+            "EVAL attrs = \"x\" | EVAL h = attrs.host",
+            "EVAL attrs = \"x\", h = attrs.host",
+            "DROP attrs | EVAL h = attrs.host"
+        )) {
+            assertUnmapped("FROM conflicted | " + before + " | KEEP h", "attrs.host");
+        }
+        // A STATS and a KEEP leave nothing to load the name from
+        for (String set : MODES) {
+            flat().statementError(
+                set + "FROM conflicted | STATS attrs = COUNT(*) BY id | EVAL h = attrs.host",
+                containsString("Unknown column [attrs.host]")
+            );
+            flat().statementError(set + "FROM conflicted | KEEP id | EVAL h = attrs.host", containsString("Unknown column [attrs.host]"));
+        }
+        // The map of a lookup index takes the place of the conflicted column
+        for (String set : MODES) {
+            LogicalPlan plan = flat().statement(set + "FROM conflicted | LOOKUP JOIN lk ON id | EVAL h = attrs.host");
+            assertThat(set, mapOf(singleRead(plan)).dataType(), equalTo(DataType.FLATTENED));
+        }
+    }
+
+    /**
+     * A column of the name comes first, also under a column with a type conflict.
+     */
+    public void testAColumnOfThatNameComesBeforeATypeConflict() {
+        for (String set : MODES) {
+            for (String query : List.of(
+                "FROM conflicted_keyed | EVAL h = attrs.host | KEEP h",
+                "FROM conflicted | EVAL attrs.host = \"computed\" | EVAL h = attrs.host | KEEP h"
+            )) {
+                LogicalPlan plan = flat().statement(set + query);
+                assertThat(set + query, EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.KEYWORD));
+                assertThat(set + query, reads(plan), empty());
+            }
+        }
+        // Another name under the same column has no column
+        assertTypeConflict("FROM conflicted_keyed | EVAL z = attrs.zone", "attrs");
+    }
+
+    /**
+     * The most specific column answers, whether it is a map or has a type conflict.
+     */
+    public void testTheMostSpecificColumnAnswersWithATypeConflict() {
+        // a is a map, and a.b has a type conflict
+        assertTypeConflict("FROM mixed | EVAL h = a.b.c", "a.b");
+        // c has a type conflict, and c.d is a map
+        assertTypeConflict("FROM mixed | EVAL h = c.x", "c");
+        for (String set : MODES) {
+            ChildRead read = singleRead(flat().statement(set + "FROM mixed | EVAL h = a.x"));
+            assertThat(set, mapOf(read).name(), equalTo("a"));
+            read = singleRead(flat().statement(set + "FROM mixed | EVAL h = c.d.e"));
+            assertThat(set, mapOf(read).name(), equalTo("c.d"));
+        }
+    }
+
+    /**
+     * A conflict between types of which none is map-like has nothing to do with children: the name is unmapped. So is a name
+     * under a column of a single unsupported type, and under a column that is no map and unmapped in some indices.
+     */
+    public void testATypeConflictWithoutAMapIsNoMap() {
+        assertUnmapped("FROM conflicted_no_map | EVAL h = attrs.host | KEEP h", "attrs.host");
+        assertUnmapped("FROM unsupported | EVAL h = attrs.host | KEEP h", "attrs.host");
+        assertUnmapped("FROM partially_unmapped_long | EVAL h = a.x | KEEP h", "a.x");
+    }
+
+    /**
+     * A map that some indices do not map at all has no type conflict, and its child is read.
+     */
+    public void testAMapThatSomeIndicesDoNotMapIsAMap() {
+        for (String set : MODES) {
+            LogicalPlan plan = flat().statement(set + "FROM partially_unmapped | EVAL h = attrs.host");
+            assertThat(set, mapOf(singleRead(plan)).name(), equalTo("attrs"));
+        }
+    }
+
+    /**
+     * An unsupported column that is a map in some indices is a type conflict too, with the error of that column.
+     */
+    public void testANameUnderAnUnsupportedColumnThatIsAMapInSomeIndicesIsAnError() {
+        for (String set : MODES) {
+            flat().statementError(
+                set + "FROM unsupported_map | EVAL h = attrs.host",
+                allOf(startsWith("Found 1 problem"), containsString("Cannot use field [attrs] with unsupported type [flattened,keyword]"))
+            );
+        }
+    }
+
+    /**
+     * Subqueries whose types for a column conflict give the same error as a use of the column itself, whichever comes first.
+     */
+    public void testANameUnderAMapWithATypeConflictAcrossSubqueriesIsAnError() {
+        for (String from : List.of("FROM flat, (FROM plain | EVAL attrs = name)", "FROM (FROM plain | EVAL attrs = name), (FROM flat)")) {
+            for (String set : MODES) {
+                for (String command : List.of(" | EVAL h = attrs.host", " | EVAL h = attrs", " | WHERE id > 0 | EVAL h = attrs.host")) {
+                    flat().statementError(
+                        set + from + command,
+                        allOf(startsWith("Found 1 problem"), containsString("Column [attrs] has conflicting data types in subqueries"))
+                    );
+                }
+            }
+        }
+    }
+
+    /**
+     * A {@code PROMQL} command always runs with {@code nullify}. A label matcher on a name under a column with a type conflict is
+     * the error of the conflict and not an absent label. A label that is only grouped by is not read.
+     */
+    public void testALabelMatcherInPromqlUnderATypeConflictIsAnError() {
+        String promql = "SET unmapped_fields=\"nullify\"; PROMQL index=metrics_conflicted step=5m ";
+        for (String matcher : List.of("labels.zone=\"a\"", "labels.zone!=\"a\"", "labels.zone=~\"a.*\"", "labels.zone=\"\"")) {
+            flat().statementError(
+                promql + "cpu{" + matcher + "}",
+                allOf(startsWith("Found 1 problem"), containsString(conflict("labels")))
+            );
+        }
+        assertThat(Expressions.names(flat().statement(promql + "sum by (labels.zone) (cpu)").output()), hasItem("step"));
+        assertThat(Expressions.names(flat().statement(promql + "cpu").output()), hasItem("cpu"));
+    }
+
+    /**
+     * Without the setting a name under a column with a type conflict is unmapped like any other name.
+     */
+    public void testANameUnderAMapWithATypeConflictIsUnmappedWithoutTheSetting() {
+        TestAnalyzer off = indices(analyzer().minimumTransportVersion(TransportVersion.current()));
+        off.error("FROM conflicted | EVAL h = attrs.host", containsString("Unknown column [attrs.host]"));
+        LogicalPlan plan = off.statement("SET unmapped_fields=\"nullify\"; FROM conflicted | EVAL h = attrs.host | KEEP h");
+        assertThat(EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.NULL));
+        off.statementError(
+            "SET unmapped_fields=\"load\"; FROM conflicted | EVAL h = attrs.host | KEEP h",
+            containsString("Loading subfield [attrs.host] when parent [attrs] is of flattened field type is not supported")
+        );
+    }
+
+    /** The error of a use of the column {@code column}, whose types conflict. */
+    private static String conflict(String column) {
+        return "Cannot use field [" + column + "] due to ambiguities being mapped as";
+    }
+
+    /** {@code query} fails in every mode with only the error of the type conflict of {@code column}. */
+    private static void assertTypeConflict(String query, String column) {
+        for (String set : MODES) {
+            flat().statementError(set + query, allOf(startsWith("Found 1 problem"), containsString(conflict(column))));
+        }
+    }
+
+    /**
+     * {@code name} is unmapped in {@code query}, which keeps a single column computed from it: an unknown column, a {@code null}
+     * under {@code nullify}, and loaded as a {@code keyword} under {@code load}.
+     */
+    private static void assertUnmapped(String query, String name) {
+        flat().error(query, containsString("Unknown column [" + name + "]"));
+        LogicalPlan plan = flat().statement("SET unmapped_fields=\"nullify\"; " + query);
+        assertThat(query, EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.NULL));
+        assertThat(query, reads(plan), empty());
+        plan = flat().statement("SET unmapped_fields=\"load\"; " + query);
+        assertThat(query, EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.KEYWORD));
+        assertThat(query, reads(plan), empty());
+    }
+
     private static TestAnalyzer flat() {
-        return analyzer().configuration(EsqlTestUtils.TEST_CFG.withFlattenedKeys(true))
-            .minimumTransportVersion(TransportVersion.current())
-            .addIndex(flatIndex())
+        return indices(
+            analyzer().configuration(EsqlTestUtils.TEST_CFG.withFlattenedKeys(true)).minimumTransportVersion(TransportVersion.current())
+        );
+    }
+
+    private static TestAnalyzer indices(TestAnalyzer analyzer) {
+        return analyzer.addIndex(flatIndex())
             .addIndex(
                 index("plain", IndexMode.STANDARD, Map.of("id", field("id", DataType.INTEGER), "name", field("name", DataType.KEYWORD)))
             )
@@ -720,6 +1057,68 @@ public class ChildReadsTests extends ESTestCase {
                     )
                 )
             )
+            .addIndex(withId("conflicted", Map.of("attrs", conflicted("attrs", "flattened", "keyword"))))
+            .addIndex(
+                withId(
+                    "conflicted_keyed",
+                    Map.of("attrs", conflicted("attrs", "flattened", "keyword"), "attrs.host", field("attrs.host", DataType.KEYWORD))
+                )
+            )
+            .addIndex(
+                withId(
+                    "conflicted_and_unmapped",
+                    Map.of(
+                        "attrs",
+                        InvalidMappedField.potentiallyUnmapped("attrs", Map.of("flattened", Set.of("one"), "long", Set.of("other")))
+                    )
+                )
+            )
+            .addIndex(withId("conflicted_no_map", Map.of("attrs", conflicted("attrs", "long", "keyword"))))
+            .addIndex(
+                withId(
+                    "mixed",
+                    Map.of(
+                        "a",
+                        field("a", DataType.FLATTENED),
+                        "a.b",
+                        conflicted("a.b", "flattened", "keyword"),
+                        "c",
+                        conflicted("c", "flattened", "keyword"),
+                        "c.d",
+                        field("c.d", DataType.FLATTENED)
+                    )
+                )
+            )
+            .addIndex(
+                withId(
+                    "partially_unmapped",
+                    Map.of("attrs", new PotentiallyUnmappedSingleTypeEsField(field("attrs", DataType.FLATTENED), Set.of("one")))
+                )
+            )
+            .addIndex(
+                withId(
+                    "partially_unmapped_long",
+                    Map.of("a", new PotentiallyUnmappedSingleTypeEsField(field("a", DataType.LONG), Set.of("one")))
+                )
+            )
+            .addIndex(withId("unsupported", Map.of("attrs", new UnsupportedEsField("attrs", List.of("flattened")))))
+            .addIndex(withId("unsupported_map", Map.of("attrs", new UnsupportedEsField("attrs", List.of("flattened", "keyword")))))
+            .addIndex(
+                new EsIndex(
+                    "metrics_conflicted",
+                    Map.of(
+                        "@timestamp",
+                        field("@timestamp", DataType.DATETIME),
+                        "cpu",
+                        new EsField("cpu", DataType.DOUBLE, Map.of(), true, EsField.TimeSeriesFieldType.METRIC),
+                        "labels",
+                        conflicted("labels", "flattened", "keyword")
+                    ),
+                    Map.of("metrics_conflicted", new IndexProperties(IndexMode.TIME_SERIES, 0)),
+                    Map.of(),
+                    Map.of()
+                )
+            )
             .addLookupIndex(IndexResolution.valid(index("lk_name", IndexMode.LOOKUP, Map.of("lname", field("lname", DataType.KEYWORD)))))
             .addLookupIndex(
                 IndexResolution.valid(
@@ -733,6 +1132,18 @@ public class ChildReadsTests extends ESTestCase {
             .addLookupIndex(
                 IndexResolution.valid(index("lk_host", IndexMode.LOOKUP, Map.of("attrs.host", field("attrs.host", DataType.KEYWORD))))
             );
+    }
+
+    /** An index with an {@code id} and {@code fields}. */
+    private static EsIndex withId(String name, Map<String, EsField> fields) {
+        Map<String, EsField> all = new LinkedHashMap<>(fields);
+        all.put("id", field("id", DataType.INTEGER));
+        return index(name, IndexMode.STANDARD, all);
+    }
+
+    /** A field that one index maps as {@code oneType} and another as {@code otherType}. */
+    private static EsField conflicted(String name, String oneType, String otherType) {
+        return new InvalidMappedField(name, Map.of(oneType, Set.of("one"), otherType, Set.of("other")));
     }
 
     private static EsIndex flatIndex() {

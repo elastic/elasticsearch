@@ -1274,7 +1274,7 @@ class HttpCertificateCommand extends EnvironmentAwareCommand {
         }
     }
 
-    static FileType guessFileType(Path path, Terminal terminal) {
+    static FileType fileTypeFromExtension(Path path) {
         // trust the extension for some file-types rather than inspecting the contents
         // we don't rely on filename for PEM files because
         // (a) users have a tendency to get things mixed up (e.g. naming something "key.crt")
@@ -1289,6 +1289,14 @@ class HttpCertificateCommand extends EnvironmentAwareCommand {
         // BCFKS files have the same leading bytes as PKCS#12, so they can only be recognised by extension
         if (fileName.endsWith(".bcfks")) {
             return FileType.BCFKS;
+        }
+        return FileType.UNRECOGNIZED;
+    }
+
+    static FileType guessFileType(Path path, Terminal terminal) {
+        final FileType type = fileTypeFromExtension(path);
+        if (type != FileType.UNRECOGNIZED) {
+            return type;
         }
         // Sniff the file. We could just try loading them, but then we need to catch a variety of exceptions
         // and guess what they mean. For example, loading a PKCS#12 needs a password, so we would need to

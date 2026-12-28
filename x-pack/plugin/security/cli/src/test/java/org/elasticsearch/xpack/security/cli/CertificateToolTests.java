@@ -13,6 +13,7 @@ import joptsimple.OptionSpec;
 import com.google.common.jimfs.Configuration;
 import com.google.common.jimfs.Jimfs;
 
+import org.apache.lucene.tests.mockfile.FilterFileSystemProvider;
 import org.bouncycastle.asn1.ASN1ObjectIdentifier;
 import org.bouncycastle.asn1.ASN1Sequence;
 import org.bouncycastle.asn1.ASN1String;
@@ -70,6 +71,7 @@ import java.net.URISyntaxException;
 import java.nio.file.FileSystem;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
+import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.security.Key;
@@ -993,6 +995,60 @@ public class CertificateToolTests extends ESTestCase {
         nodeCert.verify(caCert.getPublicKey());
         assertThat(nodeKeyStore.getCertificate("ca"), equalTo(caCert));
         assertThat(nodeKeyStore.getCertificateChain("node01"), arrayContaining(nodeCert, caCert));
+    }
+
+    public void testPkcs12CaWithoutExtensionIsOpenedOnlyOnce() throws Exception {
+        final Path tempDir = createTempDir();
+        final Path caFile = Files.copy(getDataPath("ca.p12"), tempDir.resolve("stdin"));
+        final CAInfo ca = readCaOpenedOnlyOnce(caFile, CliKeyStoreFormat.PKCS12);
+        assertThat(ca.certAndKey.cert, equalTo(CertParsingUtils.readX509Certificate(getDataPath("ca.crt"))));
+    }
+
+    /**
+     * BCFKS cannot be told apart from PKCS#12 by its leading bytes, so a BCFKS CA without the .bcfks extension is loaded as the
+     * runtime's format rather than refused.
+     */
+    public void testBcfksCaWithoutExtensionIsOpenedOnlyOnce() throws Exception {
+        final CliKeyStoreFormat format = CliKeyStoreFormatTests.bcfks();
+        final Path tempDir = createTempDir();
+        final Path bcfksFile = tempDir.resolve("ca.bcfks");
+        final CertificateAuthorityCommand caCommand = new PathAwareCertificateAuthorityCommand(bcfksFile, format);
+        caCommand.execute(
+            MockTerminal.create(),
+            caCommand.getParser().parse("-ca-dn", "CN=Test CA", "-pass", "ca-password", "-out", "<ca>"),
+            TestEnvironment.newEnvironment(Settings.builder().put("path.home", tempDir).build()),
+            new ProcessInfo(Map.of(), Map.of(), createTempDir())
+        );
+        final Path caFile = Files.copy(bcfksFile, tempDir.resolve("stdin"));
+        final CAInfo ca = readCaOpenedOnlyOnce(caFile, format);
+        assertThat(ca.certAndKey.cert.getSubjectX500Principal().getName(), equalTo("CN=Test CA"));
+    }
+
+    /**
+     * Reads {@code caFile} with {@code cert --ca}, failing if it is opened more than once. A CA supplied via a pipe such as
+     * /dev/stdin cannot be reopened to recover bytes consumed by format detection.
+     */
+    private CAInfo readCaOpenedOnlyOnce(Path caFile, CliKeyStoreFormat format) throws Exception {
+        // Enforce a single open without depending on platform-specific pipe support.
+        final var provider = new FilterFileSystemProvider("single-open://", caFile.getFileSystem()) {
+            private boolean opened;
+
+            @Override
+            public InputStream newInputStream(Path path, OpenOption... options) throws IOException {
+                assertFalse("CA input was opened twice", opened);
+                opened = true;
+                return super.newInputStream(path, options);
+            }
+        };
+        final Path tempDir = caFile.getParent();
+        final GenerateCertificateCommand command = new PathAwareGenerateCertificateCommand(
+            Map.of("ca", provider.wrapPath(caFile)),
+            tempDir.resolve("node" + format.extension()),
+            format
+        );
+        final OptionSet options = command.getParser().parse("--ca", "<ca>", "--ca-pass", "ca-password");
+        final Environment env = TestEnvironment.newEnvironment(Settings.builder().put("path.home", tempDir).build());
+        return command.getCAInfo(MockTerminal.create(), options, env);
     }
 
     /**

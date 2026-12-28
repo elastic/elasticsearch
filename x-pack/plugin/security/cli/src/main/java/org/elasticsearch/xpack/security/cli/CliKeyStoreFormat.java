@@ -190,6 +190,15 @@ final class CliKeyStoreFormat {
     }
 
     /**
+     * Checks the keystore supplied to {@code cert --ca} before prompting for its password, by its extension alone. The contents are
+     * not inspected: reading ahead would consume bytes from pipes such as /dev/stdin, and BCFKS cannot be told apart from PKCS#12 by
+     * its leading bytes. A file without a recognised extension is loaded as this format.
+     */
+    void requireAccepted(Path path, Terminal terminal) throws UserException {
+        requireAccepted(path, HttpCertificateCommand.fileTypeFromExtension(path), terminal);
+    }
+
+    /**
      * Refuses a keystore that this format does not take as input, e.g. an existing CA, before any password is asked for.
      * <p>
      * A BCFKS runtime refuses PKCS#12 and JKS as a matter of policy, not because the JVM could not read them: with the Bouncy Castle
@@ -197,7 +206,7 @@ final class CliKeyStoreFormat {
      * FIPS 140 approved. A PKCS#12 runtime refuses BCFKS because it has no provider that can read it.
      *
      * @param path     the keystore file
-     * @param fileType the kind of file, as guessed by {@link HttpCertificateCommand#guessFileType}
+     * @param fileType the kind of file inferred from the extension or contents
      * @throws UserException if the keystore is not accepted
      */
     void requireAccepted(Path path, FileType fileType, Terminal terminal) throws UserException {
@@ -219,7 +228,7 @@ final class CliKeyStoreFormat {
             };
             case "BCFKS" -> switch (fileType) {
                 case BCFKS, PEM_CERT, PEM_KEY, PEM_CERT_CHAIN, UNRECOGNIZED -> null;
-                case PKCS12 -> NOT_FIPS_APPROVED_KEYSTORE + " A BCFKS keystore is only recognised by its .bcfks extension.";
+                case PKCS12 -> NOT_FIPS_APPROVED_KEYSTORE + " If the file is a BCFKS keystore, give it the .bcfks extension.";
                 case JKS -> NOT_FIPS_APPROVED_KEYSTORE;
             };
             default -> throw new IllegalStateException("unexpected keystore type [" + type + "]");

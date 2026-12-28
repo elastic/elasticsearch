@@ -1,0 +1,318 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.action;
+
+import org.elasticsearch.action.bulk.BulkRequestBuilder;
+import org.elasticsearch.action.bulk.BulkResponse;
+import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.support.WriteRequest;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.compute.lucene.query.LuceneSourceOperator;
+import org.elasticsearch.compute.operator.DriverProfile;
+import org.elasticsearch.compute.operator.OperatorStatus;
+import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.xpack.esql.planner.PlannerSettings;
+import org.elasticsearch.xpack.versionfield.VersionFieldPlugin;
+import org.junit.After;
+import org.junit.Before;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.lessThan;
+
+/**
+ * An {@code INNER JOIN} on a subquery drops the left rows whose key isn't in the subquery's result. When the left side reads an index
+ * and the subquery returns few keys, it pushes them to Lucene as a {@code terms} query, so only the left rows that can match are read.
+ * <p>
+ * Every query here reads {@code events}, whose {@code marker} runs from 0 to {@value #DOCS} - 1, and every subquery reads a few of its
+ * rows by {@code marker}. The rows the Lucene sources emit tell a filtered left side from a full one: fewer than {@value #DOCS} in total
+ * only when the left side was filtered.
+ */
+public class SubqueryInnerJoinKeyFilterIT extends AbstractEsqlIntegTestCase {
+
+    private static final int DOCS = 1_000;
+
+    @Override
+    protected Collection<Class<? extends Plugin>> nodePlugins() {
+        List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
+        plugins.add(VersionFieldPlugin.class);
+        return plugins;
+    }
+
+    /**
+     * Each {@code k_*} field holds a key of its type that is distinct for every document, except {@code k_boolean}, which is
+     * {@code true} for every tenth. {@code k_mv} is missing from every 50th document, starting at marker 7, and holds two values in every
+     * 40th, starting at marker 3.
+     */
+    @Before
+    public void createEvents() {
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareCreate("events")
+                .setSettings(Settings.builder().put("index.number_of_shards", randomIntBetween(1, 3)).put("index.number_of_replicas", 0))
+                .setMapping(
+                    "marker",
+                    "type=long",
+                    "k_keyword",
+                    "type=keyword",
+                    "k_integer",
+                    "type=integer",
+                    "k_long",
+                    "type=long",
+                    "k_double",
+                    "type=double",
+                    "k_ip",
+                    "type=ip",
+                    "k_version",
+                    "type=version",
+                    "k_boolean",
+                    "type=boolean",
+                    "k_date",
+                    "type=date",
+                    "k_mv",
+                    "type=keyword"
+                )
+        );
+        BulkRequestBuilder bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        for (int i = 0; i < DOCS; i++) {
+            Map<String, Object> source = new LinkedHashMap<>();
+            source.put("marker", i);
+            source.put("k_keyword", "k-" + i);
+            source.put("k_integer", i * 3);
+            source.put("k_long", 10_000_000_000L + i);
+            source.put("k_double", i + 0.5);
+            source.put("k_ip", "10.0." + (i / 256) + "." + (i % 256));
+            source.put("k_version", "1.0." + i);
+            source.put("k_boolean", i % 10 == 0);
+            source.put("k_date", Instant.parse("2026-01-01T00:00:00Z").plusSeconds(i).toString());
+            if (i % 50 != 7) {
+                source.put("k_mv", i % 40 == 3 ? List.of("m-" + i, "m-" + (i + 1)) : "m-" + i);
+            }
+            bulk.add(new IndexRequest("events").source(source));
+        }
+        BulkResponse response = bulk.get();
+        assertFalse(response.buildFailureMessage(), response.hasFailures());
+        ensureYellow("events");
+    }
+
+    @After
+    public void resetThreshold() {
+        updateClusterSettings(Settings.builder().putNull(PlannerSettings.IN_SUBQUERY_HASH_JOIN_THRESHOLD.getKey()));
+    }
+
+    public void testKeywordKey() {
+        QueryResult result = runProfiled("""
+            FROM events
+            | INNER JOIN (FROM events | WHERE marker < 3 | KEEP k_keyword) ON k_keyword
+            | STATS matches = COUNT(*), total = SUM(marker)
+            """);
+
+        assertThat(result.rows(), equalTo(List.of(List.of(3L, 3L))));
+        assertThat("only the matching left rows were read", result.rowsRead(), lessThan((long) DOCS));
+    }
+
+    public void testIntegerKey() {
+        QueryResult result = runProfiled("""
+            FROM events
+            | INNER JOIN (FROM events | WHERE marker < 3 | KEEP k_integer) ON k_integer
+            | STATS matches = COUNT(*), total = SUM(marker)
+            """);
+
+        assertThat(result.rows(), equalTo(List.of(List.of(3L, 3L))));
+        assertThat("only the matching left rows were read", result.rowsRead(), lessThan((long) DOCS));
+    }
+
+    public void testLongKey() {
+        QueryResult result = runProfiled("""
+            FROM events
+            | INNER JOIN (FROM events | WHERE marker < 3 | KEEP k_long) ON k_long
+            | STATS matches = COUNT(*), total = SUM(marker)
+            """);
+
+        assertThat(result.rows(), equalTo(List.of(List.of(3L, 3L))));
+        assertThat("only the matching left rows were read", result.rowsRead(), lessThan((long) DOCS));
+    }
+
+    public void testDoubleKey() {
+        QueryResult result = runProfiled("""
+            FROM events
+            | INNER JOIN (FROM events | WHERE marker < 3 | KEEP k_double) ON k_double
+            | STATS matches = COUNT(*), total = SUM(marker)
+            """);
+
+        assertThat(result.rows(), equalTo(List.of(List.of(3L, 3L))));
+        assertThat("only the matching left rows were read", result.rowsRead(), lessThan((long) DOCS));
+    }
+
+    public void testIpKey() {
+        QueryResult result = runProfiled("""
+            FROM events
+            | INNER JOIN (FROM events | WHERE marker < 3 | KEEP k_ip) ON k_ip
+            | STATS matches = COUNT(*), total = SUM(marker)
+            """);
+
+        assertThat(result.rows(), equalTo(List.of(List.of(3L, 3L))));
+        assertThat("only the matching left rows were read", result.rowsRead(), lessThan((long) DOCS));
+    }
+
+    public void testVersionKey() {
+        QueryResult result = runProfiled("""
+            FROM events
+            | INNER JOIN (FROM events | WHERE marker < 3 | KEEP k_version) ON k_version
+            | STATS matches = COUNT(*), total = SUM(marker)
+            """);
+
+        assertThat(result.rows(), equalTo(List.of(List.of(3L, 3L))));
+        assertThat("only the matching left rows were read", result.rowsRead(), lessThan((long) DOCS));
+    }
+
+    /**
+     * The subquery returns only {@code true}, so the left side reads the hundred documents whose {@code k_boolean} is {@code true}.
+     */
+    public void testBooleanKey() {
+        QueryResult result = runProfiled("""
+            FROM events
+            | INNER JOIN (FROM events | WHERE marker < 1 | KEEP k_boolean) ON k_boolean
+            | STATS matches = COUNT(*), total = SUM(marker)
+            """);
+
+        assertThat(result.rows(), equalTo(List.of(List.of(100L, 49_500L))));
+        assertThat("only the matching left rows were read", result.rowsRead(), lessThan((long) DOCS));
+    }
+
+    /**
+     * A date key isn't pushed: the shard parses a pushed date with the field's own format, which the coordinator can't see
+     * (https://github.com/elastic/elasticsearch/issues/166324).
+     */
+    public void testDateKeyReadsEveryRow() {
+        QueryResult result = runProfiled("""
+            FROM events
+            | INNER JOIN (FROM events | WHERE marker < 3 | KEEP k_date) ON k_date
+            | STATS matches = COUNT(*), total = SUM(marker)
+            """);
+
+        assertThat(result.rows(), equalTo(List.of(List.of(3L, 3L))));
+        assertThat(result.rowsRead(), greaterThanOrEqualTo((long) DOCS));
+    }
+
+    /**
+     * Each key of a join on two keys filters the left side on its own values.
+     */
+    public void testTwoKeys() {
+        QueryResult result = runProfiled("""
+            FROM events
+            | INNER JOIN (FROM events | WHERE marker < 3 | KEEP k_keyword, k_integer) ON k_keyword, k_integer
+            | STATS matches = COUNT(*), total = SUM(marker)
+            """);
+
+        assertThat(result.rows(), equalTo(List.of(List.of(3L, 3L))));
+        assertThat("only the matching left rows were read", result.rowsRead(), lessThan((long) DOCS));
+    }
+
+    /**
+     * The subquery returns the {@code k_mv} of markers 0 to 9: a NULL for marker 7, and two values, {@code m-3} and {@code m-4}, for
+     * marker 3. Neither matches, so the join matches markers 0, 1, 2, 4, 5, 6, 8 and 9. The left document of marker 3 holds the same
+     * two values, and a multi-valued key matches nothing either. The filter keeps that document, as it has values among the keys, and
+     * the join then drops it, so the rows are the same with the filter and without it.
+     */
+    public void testMultivaluedAndNullKeys() {
+        QueryResult filtered = runProfiled("""
+            FROM events
+            | INNER JOIN (FROM events | WHERE marker < 10 | KEEP k_mv) ON k_mv
+            | STATS matches = COUNT(*), total = SUM(marker)
+            """);
+
+        assertThat(filtered.rows(), equalTo(List.of(List.of(8L, 35L))));
+        assertThat("only the left rows with a key among the subquery's were read", filtered.rowsRead(), lessThan((long) DOCS));
+
+        updateClusterSettings(Settings.builder().put(PlannerSettings.IN_SUBQUERY_HASH_JOIN_THRESHOLD.getKey(), 0));
+        QueryResult unfiltered = runProfiled("""
+            FROM events
+            | INNER JOIN (FROM events | WHERE marker < 10 | KEEP k_mv) ON k_mv
+            | STATS matches = COUNT(*), total = SUM(marker)
+            """);
+
+        assertThat(unfiltered.rows(), equalTo(List.of(List.of(8L, 35L))));
+        assertThat("a threshold of 0 turns the filter off", unfiltered.rowsRead(), greaterThanOrEqualTo((long) DOCS));
+    }
+
+    /**
+     * A {@code LEFT OUTER JOIN} keeps every left row, so it reads them all.
+     */
+    public void testLeftOuterJoinReadsEveryRow() {
+        QueryResult result = runProfiled("""
+            FROM events
+            | LEFT OUTER JOIN (FROM events | WHERE marker < 3 | KEEP k_keyword, k_integer | RENAME k_integer AS matched) ON k_keyword
+            | STATS rows = COUNT(*), matches = COUNT(matched)
+            """);
+
+        assertThat(result.rows(), equalTo(List.of(List.of(1_000L, 3L))));
+        assertThat(result.rowsRead(), greaterThanOrEqualTo((long) DOCS));
+    }
+
+    /**
+     * The subquery returns 150 keys, more than the default threshold of 100, so the left side isn't filtered.
+     */
+    public void testMoreKeysThanTheThresholdReadEveryRow() {
+        QueryResult result = runProfiled("""
+            FROM events
+            | INNER JOIN (FROM events | WHERE marker < 150 | KEEP k_keyword) ON k_keyword
+            | STATS matches = COUNT(*), total = SUM(marker)
+            """);
+
+        assertThat(result.rows(), equalTo(List.of(List.of(150L, 11_175L))));
+        assertThat(result.rowsRead(), greaterThanOrEqualTo((long) DOCS));
+    }
+
+    /**
+     * With a threshold of {@code -1} the limit is the most terms the index accepts, so 150 keys filter the left side.
+     */
+    public void testCostBasedThresholdFiltersOnMoreKeys() {
+        updateClusterSettings(Settings.builder().put(PlannerSettings.IN_SUBQUERY_HASH_JOIN_THRESHOLD.getKey(), -1));
+        QueryResult result = runProfiled("""
+            FROM events
+            | INNER JOIN (FROM events | WHERE marker < 150 | KEEP k_keyword) ON k_keyword
+            | STATS matches = COUNT(*), total = SUM(marker)
+            """);
+
+        assertThat(result.rows(), equalTo(List.of(List.of(150L, 11_175L))));
+        assertThat("only the matching left rows were read", result.rowsRead(), lessThan((long) DOCS));
+    }
+
+    /**
+     * Runs a query with profiling, and sums the rows the Lucene sources emitted, the subquery's included.
+     */
+    private QueryResult runProfiled(String query) {
+        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(query);
+        request.profile(true);
+        request.pragmas(getPragmas());
+        try (EsqlQueryResponse response = run(request)) {
+            long rowsRead = 0;
+            for (DriverProfile driver : response.profile().drivers()) {
+                for (OperatorStatus operator : driver.operators()) {
+                    if (operator.status() instanceof LuceneSourceOperator.Status status) {
+                        rowsRead += status.rowsEmitted();
+                    }
+                }
+            }
+            return new QueryResult(getValuesList(response), rowsRead);
+        }
+    }
+
+    private record QueryResult(List<List<Object>> rows, long rowsRead) {}
+}

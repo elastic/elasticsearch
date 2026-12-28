@@ -11,6 +11,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
@@ -279,11 +280,15 @@ public class HashJoin extends Join implements SubPlanJoin, SortPreserving {
     }
 
     /**
-     * Replaces the right child with the materialized result of the right-side subquery.
+     * Replaces the right child with the materialized result of the right-side subquery. An ES|QL {@code INNER JOIN} may also filter
+     * its left side on the keys in the result (see {@link InnerJoinKeyFilter}).
+     *
+     * @param context {@code null} when nothing decides by the result, as in tests that only plan the join
      */
     @Override
-    public LogicalPlan withSubPlanResult(LocalRelation result, ResultContext context) {
-        return replaceRight(result);
+    public LogicalPlan withSubPlanResult(LocalRelation result, @Nullable ResultContext context) {
+        HashJoin join = replaceChildren(left(), result);
+        return context == null ? join : InnerJoinKeyFilter.addTo(join, result, context);
     }
 
     @Override

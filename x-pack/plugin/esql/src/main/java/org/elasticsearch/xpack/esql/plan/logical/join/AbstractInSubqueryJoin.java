@@ -19,6 +19,7 @@ import org.elasticsearch.compute.data.IntBigArrayBlock;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.Operator;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.capabilities.TranslationAware.Translatable;
@@ -219,7 +220,15 @@ public abstract class AbstractInSubqueryJoin extends Join
         int configuredThreshold,
         ToIntFunction<EsRelation> maxIndexedValues
     ) {
-        EsRelation source = join.indexedFilterSource();
+        return filterPathThreshold(join.indexedFilterSource(), configuredThreshold, maxIndexedValues);
+    }
+
+    /**
+     * As {@link #filterPathThreshold(AbstractInSubqueryJoin, int, ToIntFunction)}, for a list of values pushed to {@code source}'s
+     * indices, or evaluated per row when {@code source} is {@code null}. An INNER JOIN on a subquery uses it to decide whether to filter
+     * its left side on the subquery's keys (see {@link InnerJoinKeyFilter}).
+     */
+    static int filterPathThreshold(@Nullable EsRelation source, int configuredThreshold, ToIntFunction<EsRelation> maxIndexedValues) {
         int known = source == null ? 0 : maxIndexedValues.applyAsInt(source);
         if (configuredThreshold >= 0) {
             return known > 0 && known < DEFAULT_FILTER_PATH_MAX_VALUES ? Math.min(configuredThreshold, known) : configuredThreshold;

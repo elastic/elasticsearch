@@ -27,7 +27,9 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.elasticsearch.test.ESTestCase.randomBoolean;
 import static org.elasticsearch.test.ESTestCase.randomFrom;
@@ -168,13 +170,14 @@ public class SubqueryJoinGenerator implements CommandGenerator {
     }
 
     /**
-     * A sub-field of a flattened left column that the subquery names is also added to the left side, as an extra column.
-     * Only names that appear in the JOIN command count, so other extra columns still fail the check.
+     * A sub-field of a flattened column that the query names anywhere is added to every index with that flattened column, on
+     * both sides of the JOIN. On the left it is an extra column. On the right it also replaces a left column of the same name,
+     * which moves that column to the end. Only names that appear in the query count, so other extra columns still fail the check.
      * Remove this once https://github.com/elastic/elasticsearch/issues/170923 is fixed.
      */
-    private static boolean isLeakedFlattenedSubField(String name, List<Column> left, String join) {
-        return join.contains(name)
-            && left.stream().anyMatch(column -> "flattened".equals(column.type()) && name.startsWith(column.name() + "."));
+    private static boolean isLeakedFlattenedSubField(String name, List<Column> columns, String query) {
+        return query.contains(name)
+            && columns.stream().anyMatch(column -> "flattened".equals(column.type()) && name.startsWith(column.name() + "."));
     }
 
     @Override
@@ -190,15 +193,19 @@ public class SubqueryJoinGenerator implements CommandGenerator {
             return VALIDATION_OK;
         }
         List<String> actual = columns.stream().map(Column::name).toList();
-        List<?> expected = (List<?>) command.context().get(EXPECTED_COLUMNS);
+        List<String> expected = ((List<?>) command.context().get(EXPECTED_COLUMNS)).stream().map(String.class::cast).toList();
+        String query = Stream.concat(previousCommands.stream(), Stream.of(command))
+            .map(CommandDescription::commandString)
+            .collect(Collectors.joining());
+        List<Column> leftAndRight = Stream.concat(previousColumns.stream(), columns.stream()).toList();
         // The JOIN may move the _unmapped_fields column of SET unmapped_fields="load_all", so only its presence is checked.
         String unmapped = UnmappedFieldsAttribute.ATTRIBUTE_NAME;
-        List<?> expectedOrder = expected.stream().filter(name -> unmapped.equals(name) == false).toList();
-        List<String> compared = actual.stream()
-            .filter(name -> unmapped.equals(name) == false)
-            .filter(name -> expected.contains(name) || isLeakedFlattenedSubField(name, previousColumns, command.commandString()) == false)
-            .toList();
-        if (expectedOrder.equals(compared) == false || expected.contains(unmapped) != actual.contains(unmapped)) {
+        Predicate<String> compared = name -> unmapped.equals(name) == false
+            // The JOIN drops this placeholder: https://github.com/elastic/elasticsearch/issues/121741
+            && "<all-fields-projected>".equals(name) == false
+            && isLeakedFlattenedSubField(name, leftAndRight, query) == false;
+        if (expected.stream().filter(compared).toList().equals(actual.stream().filter(compared).toList()) == false
+            || expected.contains(unmapped) != actual.contains(unmapped)) {
             return new ValidationResult(false, "Expected JOIN columns " + expected + ", got " + actual);
         }
         // Row counts can change between executions, but a null key can never match.

@@ -106,12 +106,6 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
      */
     private static final Set<String> UNMAPPED_FIELDS_LOAD_ERRORS = Set.of();
 
-    /**
-     * A JOIN on a subquery can read the TS or PROMQL index with FROM. That isn't supported, but fails with a 500:
-     * https://github.com/elastic/elasticsearch/issues/171752
-     */
-    private static final Set<String> TIME_SERIES_JOIN_ERRORS = Set.of("index pattern '.*' found with different index mode");
-
     private static final Map<GenerativeFeature, Set<String>> FEATURE_ALLOWED_ERRORS = Map.of(
         GenerativeFeature.SUBQUERIES,
         Set.of(
@@ -166,9 +160,17 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
             "Unknown index \\[[^\\]]*_lookup\\]"
         ),
         GenerativeFeature.METRICS,
-        TIME_SERIES_JOIN_ERRORS,
+        Set.of(
+            // A JOIN on a subquery can read the TS index with FROM. That isn't supported, but fails with a 500:
+            // https://github.com/elastic/elasticsearch/issues/171752
+            "index pattern '.*' found with different index mode"
+        ),
         GenerativeFeature.PROMQL,
-        TIME_SERIES_JOIN_ERRORS,
+        Set.of(
+            // A JOIN on a subquery can read the PROMQL index with FROM. That isn't supported, but fails with a 500:
+            // https://github.com/elastic/elasticsearch/issues/171752
+            "index pattern '.*' found with different index mode"
+        ),
         GenerativeFeature.EQL,
         Set.of(
             // EQL source columns of a type the EQL page converter cannot extract are unsupported, unlike under FROM

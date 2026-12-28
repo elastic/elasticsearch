@@ -56,7 +56,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
@@ -81,7 +80,6 @@ public class WatcherService implements WatcherEventConsumer {
     private final Client client;
     private final TimeValue defaultSearchTimeout;
     private final AtomicLong processedClusterStateVersion = new AtomicLong(0);
-    private final AtomicBoolean triggeredWatchesPending = new AtomicBoolean(false);
     private final ExecutorService executor;
     private final Map<String, Watch> pendingWatches = new HashMap<>();
 
@@ -242,10 +240,6 @@ public class WatcherService implements WatcherEventConsumer {
         executionService.unPause();
         processedClusterStateVersion.updateAndGet(current -> Math.max(current, state.getVersion()));
         executor.execute(wrapWatcherService(() -> {
-            // Set the pending flag at the start of the lifecycle task, before any version guard
-            // This ensures that even if this start is superseded by a newer state,
-            // the requirement to load triggered watches is preserved for the subsequent reload.
-            triggeredWatchesPending.set(true);
             if (reloadInner(state, "starting", true)) {
                 postWatchesLoadedCallback.run();
             }
@@ -276,13 +270,9 @@ public class WatcherService implements WatcherEventConsumer {
             return false;
         }
 
-        // If triggered watches are pending from a previous superseded reload, load them now.
-        // This ensures that triggered watches are not lost when a reload is interrupted.
-        final boolean loadTriggeredWatchesActual = loadTriggeredWatches || triggeredWatchesPending.get();
-
         Collection<Watch> watches = loadWatches(state);
         Collection<TriggeredWatch> triggeredWatches = Collections.emptyList();
-        if (loadTriggeredWatchesActual) {
+        if (loadTriggeredWatches) {
             triggeredWatches = triggeredWatchStore.findTriggeredWatches(watches, state);
         }
 
@@ -294,8 +284,6 @@ public class WatcherService implements WatcherEventConsumer {
                 state.getVersion(),
                 processedClusterStateVersion.get()
             );
-            // Do not clear triggeredWatchesPending - the pending requirement is preserved
-            // for the subsequent reload with the newer version.
             return false;
         }
 
@@ -303,10 +291,6 @@ public class WatcherService implements WatcherEventConsumer {
         executionService.unPause();
         triggerService.start(watches);
         addPendingWatches(state);
-        // Clear the pending flag only after successfully applying the reload with triggered watches
-        if (loadTriggeredWatchesActual) {
-            triggeredWatchesPending.set(false);
-        }
         if (triggeredWatches.isEmpty() == false) {
             executionService.executeTriggeredWatches(triggeredWatches);
         }
@@ -330,9 +314,6 @@ public class WatcherService implements WatcherEventConsumer {
             if (processedClusterStateVersion.get() == invalidatingStateVersion) {
                 triggerService.pauseExecution();
                 int cancelledTaskCount = executionService.pause(() -> {});
-                // Re-arm triggeredWatchesPending so that a subsequent reload
-                // recovers triggered watches that were lost during the in-flight reload.
-                triggeredWatchesPending.set(true);
                 logger.info("paused watch execution, reason [{}], cancelled [{}] queued tasks", reason, cancelledTaskCount);
             } else {
                 logger.debug(

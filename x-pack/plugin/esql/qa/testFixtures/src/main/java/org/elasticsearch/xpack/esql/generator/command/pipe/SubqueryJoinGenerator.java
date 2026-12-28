@@ -70,10 +70,11 @@ public class SubqueryJoinGenerator implements CommandGenerator {
             || previousOutput.stream().noneMatch(SubqueryJoinGenerator::usable)) {
             return EMPTY_DESCRIPTION;
         }
-        List<String> sourceFlattened = sourceFlattenedFields(previousCommands, executor);
+        List<String> leftFlattened = leftFlattenedFields(previousCommands, executor);
         if (randomBoolean()) {
             var subquery = SubqueryGenerator.build(context, schema, executor);
-            return joinSubquery(previousOutput, subquery.queryText(), subquery.outputSchema(), sourceFlattened);
+            List<String> flattened = withFlattenedFields(leftFlattened, subquery.sourceSchema());
+            return joinSubquery(previousOutput, subquery.queryText(), subquery.outputSchema(), flattened);
         }
         String index = previousCommands.isEmpty() == false
             && previousCommands.getFirst().context().get(FromGenerator.FIRST_INDEX) instanceof String first
@@ -86,23 +87,37 @@ public class SubqueryJoinGenerator implements CommandGenerator {
             }
             throw ExceptionsHelper.convertToRuntime(probe.exception());
         }
+        List<String> flattened = withFlattenedFields(leftFlattened, probe.outputSchema());
         if (probe.outputSchema().stream().allMatch(SubqueryJoinGenerator::returnable)) {
-            return join(previousOutput, index, probe.outputSchema(), sourceFlattened);
+            return join(previousOutput, index, probe.outputSchema(), flattened);
         }
-        return joinSubquery(previousOutput, "FROM " + index, probe.outputSchema(), sourceFlattened);
+        return joinSubquery(previousOutput, "FROM " + index, probe.outputSchema(), flattened);
     }
 
     /**
-     * The flattened fields of the query's source. A sub-field that #170923 adds to the left side survives a DROP, RENAME or KEEP
-     * of its flattened field, so the field is looked up in the source, not in the current columns.
+     * The flattened fields of the indices that the left side reads: the query's source and the right side of every earlier
+     * JOIN. A sub-field that #170923 adds to one of them survives a DROP, RENAME or KEEP of its flattened field, so the field
+     * is looked up in those indices, not in the current columns.
      */
-    private static List<String> sourceFlattenedFields(List<CommandDescription> previousCommands, QueryExecutor executor) {
+    private static List<String> leftFlattenedFields(List<CommandDescription> previousCommands, QueryExecutor executor) {
         if (previousCommands.isEmpty()) {
             return List.of();
         }
         QueryExecuted source = executor.execute(previousCommands.getFirst().commandString() + " | LIMIT 0", 0);
         // The source already ran as the first step. If it fails here anyway, a sub-field leaked to the left fails the column check.
-        return source.exception() == null ? flattenedFields(source.outputSchema()) : List.of();
+        List<String> sourceFlattened = source.exception() == null ? flattenedFields(source.outputSchema()) : List.of();
+        // Each earlier JOIN already holds the flattened fields of both of its sides.
+        Stream<String> joinFlattened = previousCommands.stream()
+            .filter(command -> SUBQUERY_JOIN.equals(command.commandName()))
+            .flatMap(command -> ((List<?>) command.context().get(FLATTENED_FIELDS)).stream().map(String.class::cast));
+        return Stream.concat(sourceFlattened.stream(), joinFlattened).distinct().toList();
+    }
+
+    /**
+     * Adds the flattened fields of the right side's source, read before the right side drops or keeps any of its columns.
+     */
+    private static List<String> withFlattenedFields(List<String> leftFlattened, List<Column> rightSource) {
+        return Stream.concat(leftFlattened.stream(), flattenedFields(rightSource).stream()).distinct().toList();
     }
 
     private static List<String> flattenedFields(List<Column> columns) {
@@ -114,7 +129,7 @@ public class SubqueryJoinGenerator implements CommandGenerator {
             .toList();
     }
 
-    private CommandDescription joinSubquery(List<Column> left, String query, List<Column> right, List<String> sourceFlattened) {
+    private CommandDescription joinSubquery(List<Column> left, String query, List<Column> right, List<String> flattened) {
         // Wildcard sources can be very wide and include columns a hash join cannot return, such as ranges.
         List<Column> projected = right.stream().filter(SubqueryJoinGenerator::returnable).toList();
         if (projected.isEmpty()) {
@@ -124,7 +139,7 @@ public class SubqueryJoinGenerator implements CommandGenerator {
             projected = randomSubsetOf(8, projected);
         }
         String keep = projected.stream().map(Column::name).map(EsqlQueryGenerator::quote).collect(Collectors.joining(", "));
-        return join(left, "(" + query + " | KEEP " + keep + " | LIMIT 100)", projected, sourceFlattened);
+        return join(left, "(" + query + " | KEEP " + keep + " | LIMIT 100)", projected, flattened);
     }
 
     /** Whether the column can be a JOIN key. */
@@ -151,7 +166,7 @@ public class SubqueryJoinGenerator implements CommandGenerator {
         return l.noText() == r.noText() || (l.isNumeric() && r.isNumeric());
     }
 
-    private CommandDescription join(List<Column> left, String target, List<Column> right, List<String> sourceFlattened) {
+    private CommandDescription join(List<Column> left, String target, List<Column> right, List<String> flattened) {
         List<Column> candidates = left.stream().filter(SubqueryJoinGenerator::usable).toList();
         Map<String, String> matches = new LinkedHashMap<>();
         for (Column column : right) {
@@ -188,7 +203,6 @@ public class SubqueryJoinGenerator implements CommandGenerator {
         List<String> payload = right.stream().map(Column::name).filter(name -> keys.contains(name) == false).toList();
         expected.removeAll(payload);
         expected.addAll(payload);
-        List<String> flattened = Stream.concat(sourceFlattened.stream(), flattenedFields(right).stream()).distinct().toList();
         return new CommandDescription(
             SUBQUERY_JOIN,
             this,

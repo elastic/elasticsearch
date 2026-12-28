@@ -29,7 +29,10 @@ public final class SubqueryGenerator {
 
     private SubqueryGenerator() {}
 
-    public record SubqueryResult(String queryText, List<Column> outputSchema) {}
+    /**
+     * @param sourceSchema the output of the subquery's FROM, before its other commands drop or rename any column
+     */
+    public record SubqueryResult(String queryText, List<Column> outputSchema, List<Column> sourceSchema) {}
 
     /**
      * Returns the subquery body and its output schema so the caller can append a projection before enclosing it in parentheses.
@@ -52,7 +55,7 @@ public final class SubqueryGenerator {
             logger.warn(() -> "Subquery generation failed for inner query [" + last.query() + "]", last.exception());
             throw ExceptionsHelper.convertToRuntime(last.exception());
         }
-        return new SubqueryResult(last.query(), inner.currentSchema());
+        return new SubqueryResult(last.query(), inner.currentSchema(), inner.sourceSchema);
     }
 
     /**
@@ -64,6 +67,7 @@ public final class SubqueryGenerator {
         private final QueryExecutor queryExecutor;
         private final List<CommandGenerator.CommandDescription> previousCommands = new ArrayList<>();
         private List<Column> currentSchema = List.of();
+        private List<Column> sourceSchema = List.of();
         private QueryExecuted lastResult;
         private boolean continueExecuting = true;
 
@@ -87,6 +91,9 @@ public final class SubqueryGenerator {
                 currentSchema = List.of();
                 continueExecuting = false;
                 return;
+            }
+            if (previousCommands.isEmpty()) {
+                sourceSchema = result.outputSchema();
             }
             previousCommands.add(current);
             // Track indexMapped flags like the top-level generation loop, so full-text functions inside the subquery

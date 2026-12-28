@@ -55,11 +55,13 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.sameInstance;
 
 /**
@@ -73,6 +75,9 @@ public class QueryFetchClientTests extends ComputeTestCase {
      * {@link #NODE}, as the fetch operator names the node of a document.
      */
     private static final FetchNode FETCH_NODE = FetchNode.local("n1");
+    private static final FetchNodeDirectory.RemoteNodes NO_REMOTE_CLUSTER = (clusterAlias, listener) -> {
+        throw new AssertionError("the query reads no remote cluster");
+    };
     private static final FetchRequest.ShardDocs SHARD = new FetchRequest.ShardDocs(
         new ShardId("logs-1", "uuid", 0),
         new ShardSearchContextId("session", 7),
@@ -163,8 +168,8 @@ public class QueryFetchClientTests extends ComputeTestCase {
     public void testSendsTheRequestAsAChildOfTheQuery() {
         List<Sent> sent = new ArrayList<>();
         List<Attribute> attributes = List.of(new ReferenceAttribute(Source.EMPTY, "message", DataType.KEYWORD));
-        QueryFetchClient client = client((target, request, parentTask, listener) -> sent.add(new Sent(target, request, parentTask)));
-        client.fetch(NODE, List.of(SHARD), attributes, ActionListener.noop());
+        QueryFetchClient client = client((node, target, request, parentTask, listener) -> sent.add(new Sent(target, request, parentTask)));
+        client.fetch(FETCH_NODE, List.of(SHARD), attributes, ActionListener.noop());
 
         assertThat(client.threadContext(), sameInstance(threadContext));
         assertThat(sent.size(), equalTo(1));
@@ -175,7 +180,7 @@ public class QueryFetchClientTests extends ComputeTestCase {
         assertThat(request.clusterAlias(), equalTo(""));
         assertThat(request.indices(), equalTo(new String[] { "logs-*" }));
         assertThat(request.indicesOptions(), equalTo(SearchRequest.DEFAULT_INDICES_OPTIONS));
-        assertThat(request.shards(), equalTo(List.of(SHARD)));
+        assertThat(request.shardDocs(), equalTo(List.of(SHARD)));
         assertThat(request.attributes(), equalTo(attributes));
     }
 
@@ -186,13 +191,13 @@ public class QueryFetchClientTests extends ComputeTestCase {
         FetchResponse response = new FetchResponse(List.of(), FETCH_DRIVERS, 0, 0);
         try {
             List<FetchResponse> received = new ArrayList<>();
-            client((target, request, parentTask, listener) -> listener.onResponse(response)).fetch(
-                NODE,
+            client((node, target, request, parentTask, listener) -> listener.onResponse(response)).fetch(
+                FETCH_NODE,
                 List.of(SHARD),
                 List.of(),
                 ActionListener.assertOnce(ActionListener.wrap(r -> {
                     assertThat(drivers.completed, contains(FETCH_DRIVERS));
-                    received.add(r);
+                    received.add(r.response());
                 }, e -> { throw new AssertionError(e); }))
             );
             assertThat(received, contains(sameInstance(response)));
@@ -205,8 +210,8 @@ public class QueryFetchClientTests extends ComputeTestCase {
     public void testAFailedRequestCompletesItsDrivers() {
         List<Exception> failures = new ArrayList<>();
         IllegalStateException rejected = new IllegalStateException("rejected");
-        client((target, request, parentTask, listener) -> listener.onFailure(rejected)).fetch(
-            NODE,
+        client((node, target, request, parentTask, listener) -> listener.onFailure(rejected)).fetch(
+            FETCH_NODE,
             List.of(SHARD),
             List.of(),
             ActionListener.assertOnce(ActionListener.wrap(r -> fail("unexpected response"), e -> {
@@ -224,9 +229,11 @@ public class QueryFetchClientTests extends ComputeTestCase {
      */
     public void testARequestThatCannotBeSentCompletesItsDrivers() {
         List<Exception> failures = new ArrayList<>();
-        QueryFetchClient.Sender cannotSend = (target, request, parentTask, listener) -> { throw new IllegalStateException("not sent"); };
+        QueryFetchClient.Sender cannotSend = (node, target, request, parentTask, listener) -> {
+            throw new IllegalStateException("not sent");
+        };
         client(cannotSend).fetch(
-            NODE,
+            FETCH_NODE,
             List.of(SHARD),
             List.of(),
             ActionListener.assertOnce(ActionListener.wrap(r -> fail("unexpected response"), failures::add))
@@ -243,15 +250,15 @@ public class QueryFetchClientTests extends ComputeTestCase {
         FetchResponse response = new FetchResponse(List.of(), FETCH_DRIVERS, 0, 0);
         try {
             List<Exception> failures = new ArrayList<>();
-            client((target, request, parentTask, listener) -> {
+            client((node, target, request, parentTask, listener) -> {
                 try {
                     listener.onResponse(response);
                 } catch (Exception e) {
                     listener.onFailure(e);
                 }
-            }).fetch(NODE, List.of(SHARD), List.of(), new ActionListener<>() {
+            }).fetch(FETCH_NODE, List.of(SHARD), List.of(), new ActionListener<>() {
                 @Override
-                public void onResponse(FetchResponse fetchResponse) {
+                public void onResponse(QueryFetchClient.Fetched fetched) {
                     throw new IllegalStateException("can't read the response");
                 }
 
@@ -268,22 +275,73 @@ public class QueryFetchClientTests extends ComputeTestCase {
     }
 
     /**
-     * The client finds a node of the local cluster in its cluster state, and fails once the node left.
+     * A node that left fails its request, which completes its drivers like any request that failed.
      */
-    public void testFindsTheNodesOfTheLocalCluster() {
-        QueryFetchClient client = client((target, request, parentTask, listener) -> fail("nothing to send"));
-        assertThat(client.node(FETCH_NODE), sameInstance(NODE));
-        expectThrows(NoNodeAvailableException.class, () -> client.node(FetchNode.local("n2")));
+    public void testANodeThatLeftFailsItsRequest() {
+        List<Exception> failures = new ArrayList<>();
+        client((node, target, request, parentTask, listener) -> fail("nothing to send")).fetch(
+            FetchNode.local("n2"),
+            List.of(SHARD),
+            List.of(),
+            ActionListener.assertOnce(ActionListener.wrap(r -> fail("unexpected response"), failures::add))
+        );
+        assertThat(failures, contains(instanceOf(NoNodeAvailableException.class)));
+        assertThat(drivers.completed, contains(DriverCompletionInfo.EMPTY));
     }
 
     /**
-     * The fetch phase reads the local cluster only, so the client refuses a node of a remote cluster, even one with the id of
-     * a local node.
+     * A request to a node of a remote cluster carries the alias of that cluster and the expressions the query has for it, which
+     * that cluster authorizes. The id of the node may be the id of a local node.
      */
-    public void testRefusesTheNodesOfARemoteCluster() {
-        QueryFetchClient client = client((target, request, parentTask, listener) -> fail("nothing to send"));
-        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> client.node(new FetchNode("remote", "n1")));
-        assertThat(e.getMessage(), equalTo("the fetch phase reads the local cluster only, not node [n1] of [remote]"));
+    public void testARequestToARemoteClusterCarriesItsIndexExpressions() {
+        DiscoveryNode remoteNode = DiscoveryNodeUtils.create("remote-n1", "n1");
+        List<Sent> sent = new ArrayList<>();
+        QueryFetchClient client = client(
+            (node, target, request, parentTask, listener) -> sent.add(new Sent(target, request, parentTask)),
+            Map.of("", indices("logs-*"), "remote", indices("metrics-*")),
+            (clusterAlias, listener) -> listener.onResponse(Map.of("n1", remoteNode)::get)
+        );
+
+        client.fetch(new FetchNode("remote", "n1"), List.of(SHARD), List.of(), ActionListener.noop());
+
+        assertThat(sent.size(), equalTo(1));
+        assertThat(sent.getFirst().target(), sameInstance(remoteNode));
+        assertThat(sent.getFirst().request().clusterAlias(), equalTo("remote"));
+        assertThat(sent.getFirst().request().indices(), equalTo(new String[] { "metrics-*" }));
+    }
+
+    /**
+     * Finding a remote node can take a round trip. The request counts its drivers from the start, so a query that ends
+     * meanwhile waits for them.
+     */
+    public void testARequestCountsItsDriversWhileItFindsItsNode() {
+        List<ActionListener<Function<String, DiscoveryNode>>> collections = new ArrayList<>();
+        QueryFetchClient client = client(
+            (node, target, request, parentTask, listener) -> fail("nothing to send"),
+            Map.of("remote", indices("logs-*")),
+            (clusterAlias, listener) -> collections.add(listener)
+        );
+
+        client.fetch(new FetchNode("remote", "n1"), List.of(SHARD), List.of(), ActionListener.noop());
+        assertThat("the drivers of the request are registered", drivers.acquired, equalTo(1));
+        assertThat(drivers.completed, empty());
+
+        collections.getFirst().onFailure(new IllegalStateException("the remote cluster went away"));
+        assertThat(drivers.completed, contains(DriverCompletionInfo.EMPTY));
+    }
+
+    /**
+     * Without expressions for the cluster, there is nothing to authorize the request with.
+     */
+    public void testRefusesANodeOfAClusterTheQueryDoesNotRead() {
+        List<Exception> failures = new ArrayList<>();
+        client((node, target, request, parentTask, listener) -> fail("nothing to send")).fetch(
+            new FetchNode("remote", "n1"),
+            List.of(SHARD),
+            List.of(),
+            ActionListener.wrap(r -> fail("unexpected response"), failures::add)
+        );
+        assertThat(failures.getFirst().getMessage(), equalTo("the query reads no index of the cluster [remote] of [n1]"));
     }
 
     /**
@@ -291,7 +349,7 @@ public class QueryFetchClientTests extends ComputeTestCase {
      * row read, and the end of the fetch the one they read.
      */
     public void testTheEndsOfTheInputAndTheFetchReachTheTracker() {
-        QueryFetchClient client = client((target, request, parentTask, listener) -> fail("nothing to send"));
+        QueryFetchClient client = client((node, target, request, parentTask, listener) -> fail("nothing to send"));
         ShardSearchContextId read = new ShardSearchContextId("session", 1);
         ShardSearchContextId unread = new ShardSearchContextId("session", 2);
         arrived(read, unread);
@@ -310,12 +368,12 @@ public class QueryFetchClientTests extends ComputeTestCase {
     public void testTheTrackerLetsGoOfTheContextsTheNodeFreedAfterTheirLastFetch() {
         FetchResponse response = new FetchResponse(List.of(), FETCH_DRIVERS, 0, 0);
         try {
-            QueryFetchClient client = client((target, request, parentTask, listener) -> listener.onResponse(response));
+            QueryFetchClient client = client((node, target, request, parentTask, listener) -> listener.onResponse(response));
             FetchRequest.ShardDocs lastRead = freedAfterFetch(SHARD);
             ShardSearchContextId readAgain = new ShardSearchContextId("session", 8);
             arrived(lastRead.contextId(), readAgain);
 
-            client.fetch(NODE, List.of(lastRead), List.of(), ActionListener.noop());
+            client.fetch(FETCH_NODE, List.of(lastRead), List.of(), ActionListener.noop());
             client.fetchEnded();
 
             assertThat(freed, contains(readAgain));
@@ -330,12 +388,12 @@ public class QueryFetchClientTests extends ComputeTestCase {
      */
     public void testAFailedLastFetchLeavesItsContextsToTheTracker() {
         QueryFetchClient client = client(
-            (target, request, parentTask, listener) -> listener.onFailure(new IllegalStateException("not connected"))
+            (node, target, request, parentTask, listener) -> listener.onFailure(new IllegalStateException("not connected"))
         );
         FetchRequest.ShardDocs lastRead = freedAfterFetch(SHARD);
         arrived(lastRead.contextId());
 
-        client.fetch(NODE, List.of(lastRead), List.of(), ActionListener.noop());
+        client.fetch(FETCH_NODE, List.of(lastRead), List.of(), ActionListener.noop());
         client.fetchEnded();
 
         assertThat(freed, contains(lastRead.contextId()));
@@ -346,19 +404,19 @@ public class QueryFetchClientTests extends ComputeTestCase {
      * ends. So the requests don't ask the nodes to free them, and the ends of the input and of the fetch free nothing.
      */
     public void testTheReadersOfTheQuerySnapshotAreNeverFreed() {
-        assertTrue("an execution with fetch contexts frees them", client((t, r, p, l) -> {}).freeAfterFetch());
+        assertTrue("an execution with fetch contexts frees them", client((n, t, r, p, l) -> {}).freeAfterFetch());
         FetchResponse response = new FetchResponse(List.of(), FETCH_DRIVERS, 0, 0);
         try {
             QueryFetchClient client = new QueryFetchClient(
-                (target, request, parentTask, listener) -> listener.onResponse(response),
+                (node, target, request, parentTask, listener) -> listener.onResponse(response),
                 threadContext,
-                () -> DiscoveryNodes.builder().add(NODE).build(),
+                nodes(NO_REMOTE_CLUSTER),
                 new QueryFetchScope(rootTask, "query-session", EsqlTestUtils.TEST_CFG, drivers, QueryFetchContexts.QUERY_SNAPSHOT),
-                new OriginalIndices(new String[] { "logs-*" }, SearchRequest.DEFAULT_INDICES_OPTIONS)
+                Map.of("", indices("logs-*"))
             );
             assertFalse(client.freeAfterFetch());
 
-            client.fetch(NODE, List.of(SHARD), List.of(), ActionListener.noop());
+            client.fetch(FETCH_NODE, List.of(SHARD), List.of(), ActionListener.noop());
             client.inputEnded(Set.of(SHARD.contextId()));
             client.fetchEnded();
 
@@ -376,24 +434,39 @@ public class QueryFetchClientTests extends ComputeTestCase {
      * Without index expressions, security would authorize the request for every index the user may read.
      */
     public void testRefusesAFetchWithoutIndexExpressions() {
-        OriginalIndices none = new OriginalIndices(new String[0], SearchRequest.DEFAULT_INDICES_OPTIONS);
-        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> client((t, r, p, l) -> {}, none));
+        Map<String, OriginalIndices> noneForACluster = Map.of("", indices("logs-*"), "remote", indices());
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> client((n, t, r, p, l) -> {}, randomFrom(Map.of(), noneForACluster), NO_REMOTE_CLUSTER)
+        );
         assertThat(e.getMessage(), equalTo("a fetch needs the index expressions of its relation"));
     }
 
     private QueryFetchClient client(QueryFetchClient.Sender sender) {
         // the expressions of a FROM logs-* over the index of SHARD
-        return client(sender, new OriginalIndices(new String[] { "logs-*" }, SearchRequest.DEFAULT_INDICES_OPTIONS));
+        return client(sender, Map.of("", indices("logs-*")), NO_REMOTE_CLUSTER);
     }
 
-    private QueryFetchClient client(QueryFetchClient.Sender sender, OriginalIndices indices) {
+    private QueryFetchClient client(
+        QueryFetchClient.Sender sender,
+        Map<String, OriginalIndices> indicesByCluster,
+        FetchNodeDirectory.RemoteNodes remoteNodes
+    ) {
         return new QueryFetchClient(
             sender,
             threadContext,
-            () -> DiscoveryNodes.builder().add(NODE).build(),
+            nodes(remoteNodes),
             new QueryFetchScope(rootTask, "query-session", EsqlTestUtils.TEST_CFG, drivers, tracker),
-            indices
+            indicesByCluster
         );
+    }
+
+    private FetchNodeDirectory nodes(FetchNodeDirectory.RemoteNodes remoteNodes) {
+        return new FetchNodeDirectory(() -> DiscoveryNodes.builder().add(NODE).build(), remoteNodes, threadContext);
+    }
+
+    private static OriginalIndices indices(String... expressions) {
+        return new OriginalIndices(expressions, SearchRequest.DEFAULT_INDICES_OPTIONS);
     }
 
     /**
@@ -426,9 +499,11 @@ public class QueryFetchClientTests extends ComputeTestCase {
      */
     private static class QueryDrivers implements Supplier<ActionListener<DriverCompletionInfo>> {
         private final List<DriverCompletionInfo> completed = new ArrayList<>();
+        private int acquired;
 
         @Override
         public ActionListener<DriverCompletionInfo> get() {
+            acquired++;
             return ActionListener.assertOnce(ActionListener.wrap(completed::add, e -> { throw new AssertionError(e); }));
         }
     }

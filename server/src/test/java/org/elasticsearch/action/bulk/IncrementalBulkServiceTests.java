@@ -366,6 +366,13 @@ public class IncrementalBulkServiceTests extends ESTestCase {
     }
 
     /**
+     * What the responses of the channel retain. The reservation that is created to read it does not add anything.
+     */
+    private static long retainedBytes(IncrementalBulkService service, HttpChannel channel) {
+        return service.newRetainedResponse(channel).retainedBytes();
+    }
+
+    /**
      * Acquires a reference to the response, which the caller must release. A response is only valid while the listener is called, as
      * the handler releases its own reference afterwards, and it must not be read after that.
      */
@@ -414,7 +421,7 @@ public class IncrementalBulkServiceTests extends ESTestCase {
 
         final BulkResponse response = retained.get();
         assertTrue(response.hasReferences());
-        assertThat("failures must stay accounted for after the handler is closed", service.retainedBytes(channel), greaterThan(0L));
+        assertThat("failures must stay accounted for after the handler is closed", retainedBytes(service, channel), greaterThan(0L));
 
         assertTrue(response.hasFailures());
         assertThat(Strings.toString(ChunkedToXContent.wrapAsToXContent(response)), equalTo(expectedBody));
@@ -450,7 +457,7 @@ public class IncrementalBulkServiceTests extends ESTestCase {
         assertThat(i, equalTo(itemCount));
 
         assertTrue(response.decRef());
-        assertThat(service.retainedBytes(channel), equalTo(0L));
+        assertThat(retainedBytes(service, channel), equalTo(0L));
         assertThat("a connection that retains nothing is not tracked", service.channelsWithRetainedResponses(), equalTo(0));
     }
 
@@ -487,7 +494,7 @@ public class IncrementalBulkServiceTests extends ESTestCase {
             final int chunkCount = between(2, 5);
             for (int chunk = 0; chunk < chunkCount; chunk++) {
                 handler.addItems(randomRequests(itemsPerChunk, chunk * itemsPerChunk), () -> {}, () -> {});
-                final long current = service.retainedBytes(channel);
+                final long current = retainedBytes(service, channel);
                 assertThat("each chunk's failures must be accounted for", current, greaterThan(previous));
                 previous = current;
             }
@@ -500,13 +507,13 @@ public class IncrementalBulkServiceTests extends ESTestCase {
                         retained.set(response);
                     })
                 );
-                assertThat(service.retainedBytes(channel), greaterThan(previous));
+                assertThat(retainedBytes(service, channel), greaterThan(previous));
             }
         }
 
         if (complete) {
             final BulkResponse response = retained.get();
-            assertThat(service.retainedBytes(channel), greaterThan(0L));
+            assertThat(retainedBytes(service, channel), greaterThan(0L));
             final BulkItemResponse[] items = response.getItems();
             assertThat(items.length, equalTo(chunks.get() * itemsPerChunk));
             for (int i = 0; i < items.length; i++) {
@@ -514,7 +521,7 @@ public class IncrementalBulkServiceTests extends ESTestCase {
             }
             assertTrue(response.decRef());
         }
-        assertThat(service.retainedBytes(channel), equalTo(0L));
+        assertThat(retainedBytes(service, channel), equalTo(0L));
     }
 
     /**
@@ -561,7 +568,7 @@ public class IncrementalBulkServiceTests extends ESTestCase {
 
         try (var handler = service.newBulkRequest(null, null, null, emptySet(), channel)) {
             handler.addItems(randomRequests(itemsPerChunk, 0), () -> {}, () -> {});
-            final long retainedByFirstChunk = service.retainedBytes(channel);
+            final long retainedByFirstChunk = retainedBytes(service, channel);
             assertThat(retainedByFirstChunk, greaterThan(0L));
             assertThat("without a limit nothing is closed", channelCloses.get(), equalTo(0));
 
@@ -573,12 +580,12 @@ public class IncrementalBulkServiceTests extends ESTestCase {
             );
             handler.addItems(randomRequests(itemsPerChunk, itemsPerChunk), () -> {}, () -> {});
             assertThat(channelCloses.get(), equalTo(1));
-            assertThat(service.retainedBytes(channel), greaterThan(retainedByFirstChunk));
+            assertThat(retainedBytes(service, channel), greaterThan(retainedByFirstChunk));
 
             handler.addItems(randomRequests(itemsPerChunk, 2 * itemsPerChunk), () -> {}, () -> {});
             assertThat("the connection is only closed once", channelCloses.get(), equalTo(1));
         }
-        assertThat("what the request retained is released once it ends", service.retainedBytes(channel), equalTo(0L));
+        assertThat("what the request retained is released once it ends", retainedBytes(service, channel), equalTo(0L));
         assertThat("a connection that retains nothing is not tracked", service.channelsWithRetainedResponses(), equalTo(0));
     }
 
@@ -635,9 +642,9 @@ public class IncrementalBulkServiceTests extends ESTestCase {
             firstHandler.addItems(randomRequests(itemsPerChunk, 0), () -> {}, () -> {});
             secondHandler.addItems(randomRequests(itemsPerChunk, 0), () -> {}, () -> {});
             assertThat(service.channelsWithRetainedResponses(), equalTo(2));
-            final long chunkBytes = service.retainedBytes(first);
+            final long chunkBytes = retainedBytes(service, first);
             assertThat(chunkBytes, greaterThan(0L));
-            assertThat(service.retainedBytes(second), equalTo(chunkBytes));
+            assertThat(retainedBytes(service, second), equalTo(chunkBytes));
 
             // a limit that one chunk is within, and two of them are not, and that the two connections together are over
             clusterSettings.applySettings(
@@ -678,7 +685,7 @@ public class IncrementalBulkServiceTests extends ESTestCase {
             final Thread worker = new Thread(() -> {
                 safeAwait(barrier);
                 for (int round = 0; round < rounds; round++) {
-                    final IncrementalBulkService.ChannelRetainedResponse response = service.newRetainedResponse(channel);
+                    final IncrementalBulkService.RetainedResponseBytesPerRequest response = service.newRetainedResponse(channel);
                     // adds and the release race with each other, as each is done on a thread of its own
                     final Thread adder = new Thread(() -> {
                         for (int i = 0; i < 3; i++) {
@@ -703,7 +710,7 @@ public class IncrementalBulkServiceTests extends ESTestCase {
             worker.join();
         }
 
-        assertThat(service.retainedBytes(channel), equalTo(0L));
+        assertThat(retainedBytes(service, channel), equalTo(0L));
         assertThat(service.channelsWithRetainedResponses(), equalTo(0));
     }
 

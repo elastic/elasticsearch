@@ -119,7 +119,7 @@ public class IncrementalBulkService {
     private volatile long maxRetainedResponseBytes = MAX_RETAINED_RESPONSE_SIZE.getDefault(Settings.EMPTY).getBytes();
     // What the responses of each connection retain, for the connections that retain something: an entry is removed when its count
     // returns to zero. HttpChannel does not override equals and hashCode, so this is keyed by identity.
-    private final Map<HttpChannel, ChannelRetainedResponse.RetainedByChannel> retainedByChannel = new ConcurrentHashMap<>();
+    private final Map<HttpChannel, RetainedByChannel> retainedByChannel = new ConcurrentHashMap<>();
 
     /* Capture in milliseconds because the APM histogram only has a range of 100,000 */
     private final LongHistogram chunkWaitTimeMillisHistogram;
@@ -197,18 +197,18 @@ public class IncrementalBulkService {
     }
 
     /**
+     * What the responses of one connection retain. Mutated only while computing its entry in {@link #retainedByChannel}.
+     */
+    private static final class RetainedByChannel {
+        long bytes;
+        boolean closeRequested;
+    }
+
+    /**
      * What the response to one bulk sub-request retains on the heap, until it has been released (which is up to the time the client
      * takes to read it).
      */
-    static final class ChannelRetainedResponse implements Releasable {
-
-        /**
-         * What the responses of one connection retain. Mutated only while computing its entry in {@link #retainedByChannel}.
-         */
-        private static final class RetainedByChannel {
-            long bytes;
-            boolean closeRequested;
-        }
+    static final class RetainedResponseBytesPerRequest implements Releasable {
 
         private static final long CLOSED = -1;
 
@@ -219,29 +219,31 @@ public class IncrementalBulkService {
         private final AtomicLong bytes = new AtomicLong();
 
         /**
-         * @param channel                  the connection that the response is sent to
-         * @param retainedByChannel        what the responses of each connection retain, shared by all of them
-         * @param maxRetainedResponseBytes the limit on what the responses of a connection retain, which is read on every use as it can
-         *                                 change
+         * @param channel                          the connection that the response is sent to
+         * @param retainedByChannel                what the responses of each connection retain, shared by all of them
+         * @param maxRetainedResponseBytesSupplier the limit on what the responses of a connection retain, which is read on every use as
+         *                                         it can change
          */
-        ChannelRetainedResponse(
+        RetainedResponseBytesPerRequest(
             HttpChannel channel,
             Map<HttpChannel, RetainedByChannel> retainedByChannel,
-            LongSupplier maxRetainedResponseBytes
+            LongSupplier maxRetainedResponseBytesSupplier
         ) {
             this.channel = channel;
             this.retainedByChannel = retainedByChannel;
-            this.maxRetainedResponseBytes = maxRetainedResponseBytes;
+            this.maxRetainedResponseBytes = maxRetainedResponseBytesSupplier;
         }
 
         /**
-         * Accounts for more bytes retained, and closes the connection if what it retains has become too much. This must not be called
-         * while holding a lock that the release of the response needs, since closing a connection can release responses on the same
-         * thread.
+         * Accounts for more bytes retained, and closes the connection if what it retains has become too much. Closing the connection can
+         * release the response that is being added to, and with it this reservation, on the calling thread before this returns. The
+         * caller must therefore hold a reference that keeps the response from being released, and must not hold the lock that the
+         * release takes (the monitor of {@link BulkResponseBuilder}, which {@link BulkResponseBuilder#closeInternal} clears the
+         * responses under), since the release would run in the middle of what that lock protects.
          */
-        public void add(long added) {
-            assert added >= 0 : added;
-            if (added == 0) {
+        public void add(long newBytesRetained) {
+            assert newBytesRetained >= 0 : newBytesRetained;
+            if (newBytesRetained == 0) {
                 return;
             }
             // This is not expected to run concurrently with, or after, #close, since the response is not released while it is being added
@@ -254,7 +256,7 @@ public class IncrementalBulkService {
                 if (retained == null) {
                     retained = new RetainedByChannel();
                 }
-                retained.bytes += added;
+                retained.bytes += newBytesRetained;
                 total.set(retained.bytes);
                 final long limit = maxRetainedResponseBytes.getAsLong();
                 if (limit >= 0 && retained.bytes > limit && retained.closeRequested == false) {
@@ -264,8 +266,8 @@ public class IncrementalBulkService {
                 return retained;
             });
             // a released response is left as it is, so that adding to it again, or releasing it again, does not change anything
-            if (bytes.getAndUpdate(current -> current == CLOSED ? CLOSED : current + added) == CLOSED) {
-                release(added);
+            if (bytes.getAndUpdate(current -> current == CLOSED ? CLOSED : current + newBytesRetained) == CLOSED) {
+                release(newBytesRetained);
                 return;
             }
             if (closeChannel.get() && channel.isOpen()) {
@@ -292,6 +294,14 @@ public class IncrementalBulkService {
             }
         }
 
+        /**
+         * What all the responses of this connection retain, including the ones of other requests, for tests.
+         */
+        long retainedBytes() {
+            final RetainedByChannel retained = retainedByChannel.get(channel);
+            return retained == null ? 0 : retained.bytes;
+        }
+
         private void release(long released) {
             retainedByChannel.compute(channel, (ignored, retained) -> {
                 assert retained != null && retained.bytes >= released : "released more than was retained";
@@ -302,16 +312,8 @@ public class IncrementalBulkService {
     }
 
     // package private for tests
-    ChannelRetainedResponse newRetainedResponse(HttpChannel channel) {
-        return new ChannelRetainedResponse(channel, retainedByChannel, () -> maxRetainedResponseBytes);
-    }
-
-    /**
-     * What the responses of the given connection retain, for tests.
-     */
-    long retainedBytes(HttpChannel channel) {
-        final ChannelRetainedResponse.RetainedByChannel retained = retainedByChannel.get(channel);
-        return retained == null ? 0 : retained.bytes;
+    RetainedResponseBytesPerRequest newRetainedResponse(HttpChannel channel) {
+        return new RetainedResponseBytesPerRequest(channel, retainedByChannel, () -> maxRetainedResponseBytes);
     }
 
     /**
@@ -353,7 +355,7 @@ public class IncrementalBulkService {
      * Collects the responses to the sub-requests of one incremental bulk request. These are retained until the response to the whole
      * request has been written to the client, which takes as long as the client takes to read it, so the causes of their failed items,
      * which are most of what they take on the heap, are held serialized, see {@link SerializedException}, and accounted for in what the
-     * connection retains, see {@link ChannelRetainedResponse}. The connection is closed if that grows too much.
+     * connection retains, see {@link RetainedResponseBytesPerRequest}. The connection is closed if that grows too much.
      * <p>
      * The accounting is released when the last reference to this is released, and there are up to two:
      * <ul>
@@ -367,9 +369,9 @@ public class IncrementalBulkService {
     private static final class BulkResponseBuilder extends AbstractRefCounted {
 
         private final List<BulkResponse> accumulatedResponses = new ArrayList<>(2);
-        private final ChannelRetainedResponse reservation;
+        private final RetainedResponseBytesPerRequest reservation;
 
-        BulkResponseBuilder(ChannelRetainedResponse reservation) {
+        BulkResponseBuilder(RetainedResponseBytesPerRequest reservation) {
             this.reservation = reservation;
         }
 
@@ -589,7 +591,7 @@ public class IncrementalBulkService {
             @Nullable WriteRequest.RefreshPolicy refreshPolicy,
             LongHistogram chunkWaitTimeMillisHistogram,
             Set<String> paramsUsed,
-            ChannelRetainedResponse retainedResponse,
+            RetainedResponseBytesPerRequest retainedResponse,
             TaskManager taskManager,
             ThreadPool threadPool
         ) {

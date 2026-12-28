@@ -1585,9 +1585,6 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             if (readInto(lease, ByteBuffer.wrap(dst), stats, recordMissOnAbsent)) {
                 return dst;
             }
-            if (recordMissOnAbsent && stats != null) {
-                stats.recordMetadataMiss();
-            }
             return null;
         } finally {
             lease.close();

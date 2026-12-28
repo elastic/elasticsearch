@@ -2100,6 +2100,63 @@ public class CachingStorageObjectTests extends ESTestCase {
         }
     }
 
+    public void testInitialMetadataCorruptionCountsSingleMissAcrossGlobalApmAndProfile() throws Exception {
+        Path dir = createTempDir("caching-obj-meta-initial-corrupt");
+        StorageIdentity id = StorageIdentity.unique();
+        RecordingMeterRegistry registry = new RecordingMeterRegistry();
+        ExternalSourceMetrics metrics = new ExternalSourceMetrics(registry);
+        byte[] stored = randomByteArrayOfLength(128);
+        byte[] fresh = randomByteArrayOfLength(160);
+
+        try (DiskSlabByteCache cache = newApmTestCache(dir, metrics)) {
+            // Case 1: initial corrupt get(key) with active ExternalPlanningIo.
+            FooterByteCache.Key getKey = new FooterByteCache.Key(id, "s3://bucket/init-corrupt-get.parquet", stored.length, "v1");
+            assertTrue(cache.offerMetadataAsync(getKey, stored, 0L, null, null));
+            cache.awaitPendingWritesForTests(5000);
+            Path slab = cache.slabPathForTests(0);
+            assertNotNull(slab);
+            try (FileChannel ch = FileChannel.open(slab, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+                ByteBuffer one = ByteBuffer.allocate(1);
+                ch.read(one, ch.size() - 1);
+                one.flip();
+                one.put(0, (byte) (one.get(0) ^ 0xFF));
+                ch.write(one, ch.size() - 1);
+            }
+
+            ExternalPlanningIo getIo = new ExternalPlanningIo();
+            try (Releasable ignored = ExternalPlanningIo.activate(getIo)) {
+                assertNull(cache.get(getKey));
+            }
+            assertEquals(1L, cache.corruptOrIoErrors());
+            assertEquals(1L, cache.misses());
+            assertEquals(1L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_MISSES_TOTAL, "metadata"));
+            assertEquals(1L, getIo.diskCacheStats().snapshot().metadataMisses());
+
+            // Case 2: initial corrupt getOrLoad(key, loader) with active ExternalPlanningIo.
+            FooterByteCache.Key loadKey = new FooterByteCache.Key(id, "s3://bucket/init-corrupt-load.parquet", fresh.length, "v1");
+            assertTrue(cache.offerMetadataAsync(loadKey, stored, 0L, null, null));
+            cache.awaitPendingWritesForTests(5000);
+            try (FileChannel ch = FileChannel.open(slab, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+                ByteBuffer one = ByteBuffer.allocate(1);
+                ch.read(one, ch.size() - 1);
+                one.flip();
+                one.put(0, (byte) (one.get(0) ^ 0xFF));
+                ch.write(one, ch.size() - 1);
+            }
+
+            ExternalPlanningIo loadIo = new ExternalPlanningIo();
+            byte[] loaded;
+            try (Releasable ignored = ExternalPlanningIo.activate(loadIo)) {
+                loaded = cache.getOrLoad(loadKey, k -> fresh);
+            }
+            assertArrayEquals(fresh, loaded);
+            assertEquals(2L, cache.corruptOrIoErrors());
+            assertEquals(2L, cache.misses());
+            assertEquals(2L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_MISSES_TOTAL, "metadata"));
+            assertEquals(1L, loadIo.diskCacheStats().snapshot().metadataMisses());
+        }
+    }
+
     private static DiskSlabByteCache newApmTestCache(Path dir, ExternalSourceMetrics metrics) throws IOException {
         DiskSlabByteCache cache = new DiskSlabByteCache(
             dir,

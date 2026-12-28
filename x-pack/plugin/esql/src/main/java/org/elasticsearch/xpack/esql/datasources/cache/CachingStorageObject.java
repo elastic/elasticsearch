@@ -88,13 +88,13 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
 
     @Override
     public InputStream newStream() throws IOException {
-        recordBypassStream();
+        recordBypassStream(0L);
         return delegate.newStream();
     }
 
     @Override
     public InputStream newStream(long position, long length) throws IOException {
-        recordBypassStream();
+        recordBypassStream(length);
         return delegate.newStream(position, length);
     }
 
@@ -167,13 +167,13 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
 
     @Override
     public int readBytes(long position, ByteBuffer target) throws IOException {
-        recordBypassSync();
+        recordBypassSync(target != null ? target.remaining() : 0L);
         return delegate.readBytes(position, target);
     }
 
     @Override
     public void readBytesAsync(long position, ByteBuffer target, Executor executor, ActionListener<Integer> listener) {
-        recordBypassSync();
+        recordBypassSync(target != null ? target.remaining() : 0L);
         delegate.readBytesAsync(position, target, executor, listener);
     }
 
@@ -429,14 +429,14 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
         }
     }
 
-    private void recordBypassStream() {
+    private void recordBypassStream(long bytes) {
         diskCacheStats.recordDataBypassStream();
-        cache.recordDataBypass(ExternalSourceMetrics.CACHE_BYPASS_STREAM, 0L);
+        cache.recordDataBypass(ExternalSourceMetrics.CACHE_BYPASS_STREAM, bytes);
     }
 
-    private void recordBypassSync() {
+    private void recordBypassSync(long bytes) {
         diskCacheStats.recordDataBypassSync();
-        cache.recordDataBypass(ExternalSourceMetrics.CACHE_BYPASS_SYNC, 0L);
+        cache.recordDataBypass(ExternalSourceMetrics.CACHE_BYPASS_SYNC, bytes);
     }
 
     private void recordBypassOversized(long length) {
@@ -444,15 +444,15 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
         cache.recordDataBypass(ExternalSourceMetrics.CACHE_BYPASS_OVERSIZED, length);
     }
 
-    private void recordBypassOther() {
+    private void recordBypassOther(long bytes) {
         diskCacheStats.recordDataBypassOther();
-        cache.recordDataBypass(ExternalSourceMetrics.CACHE_BYPASS_OTHER, 0L);
+        cache.recordDataBypass(ExternalSourceMetrics.CACHE_BYPASS_OTHER, bytes);
     }
 
     @Nullable
     private DiskSlabByteCache.RangeKey tryBuildRangeKey(long position, long length) {
         if (position < 0 || length <= 0) {
-            recordBypassOther();
+            recordBypassOther(0L);
             return null;
         }
         if (length > cache.maxEntryBytes()) {
@@ -461,43 +461,43 @@ public final class CachingStorageObject implements StorageObject, ResumeBypassin
         }
         StoragePath path = delegate.path();
         if (path == null || "file".equalsIgnoreCase(path.scheme())) {
-            recordBypassOther();
+            recordBypassOther(length);
             return null;
         }
         String version = delegate.version();
         if (version == null) {
-            recordBypassOther();
+            recordBypassOther(length);
             return null;
         }
         StorageIdentity identity = delegate.storageIdentity();
         if (identity == null) {
-            recordBypassOther();
+            recordBypassOther(length);
             return null;
         }
         if (delegate.knownLength() <= 0) {
-            recordBypassOther();
+            recordBypassOther(length);
             return null;
         }
         final long fileLength;
         try {
             fileLength = delegate.lengthForFooterCacheKey();
         } catch (IOException e) {
-            recordBypassOther();
+            recordBypassOther(length);
             return null;
         }
         if (fileLength <= 0) {
-            recordBypassOther();
+            recordBypassOther(length);
             return null;
         }
         final long absOffset;
         try {
             absOffset = delegate.offsetForFooterCache(position);
         } catch (ArithmeticException e) {
-            recordBypassOther();
+            recordBypassOther(length);
             return null;
         }
         if (absOffset < 0) {
-            recordBypassOther();
+            recordBypassOther(length);
             return null;
         }
         return new DiskSlabByteCache.RangeKey(identity, path.toString(), version, fileLength, absOffset, (int) length);

@@ -183,7 +183,7 @@ public final class ExternalSourceMetrics {
     /** Disk-cache bypasses, dimensioned by {@link #CACHE_BYPASS_REASON_ATTRIBUTE}. */
     public static final String DISK_CACHE_BYPASS_TOTAL = "es.esql.datasources.cache.disk.bypass.total";
 
-    /** Requested bytes for bypassed disk-cache reads, dimensioned by {@link #CACHE_BYPASS_REASON_ATTRIBUTE}. */
+    /** Requested bytes for bypassed disk-cache reads where the length is known, dimensioned by {@link #CACHE_BYPASS_REASON_ATTRIBUTE}. */
     public static final String DISK_CACHE_BYPASS_BYTES_TOTAL = "es.esql.datasources.cache.disk.bypass_bytes.total";
 
     /** Disk-cache writes rejected by the admission doorkeeper, dimensioned by {@link #CACHE_KIND_ATTRIBUTE}. */
@@ -693,7 +693,7 @@ public final class ExternalSourceMetrics {
         );
         this.diskCacheBypassBytesTotal = meterRegistry.registerLongCounter(
             DISK_CACHE_BYPASS_BYTES_TOTAL,
-            "Requested bytes for bypassed ES|QL disk-cache reads, dimensioned by reason",
+            "Requested bytes for bypassed ES|QL disk-cache reads where the length is known, dimensioned by reason",
             "bytes"
         );
         this.diskCacheNotAdmittedTotal = meterRegistry.registerLongCounter(

@@ -1083,6 +1083,147 @@ public class CachingStorageObjectTests extends ESTestCase {
         }
     }
 
+    public void testMetadataGetOrLoadColdThenHitRecordsSingleMissAndHit() throws Exception {
+        Path dir = createTempDir("caching-obj-meta-getorload-miss");
+        StorageIdentity id = StorageIdentity.unique();
+        RecordingMeterRegistry registry = new RecordingMeterRegistry();
+        ExternalSourceMetrics metrics = new ExternalSourceMetrics(registry);
+        byte[] footer = randomByteArrayOfLength(128);
+
+        try (DiskSlabByteCache cache = newApmTestCache(dir, metrics)) {
+            FooterByteCache.Key key = new FooterByteCache.Key(id, "s3://bucket/cold-then-hit.parquet", footer.length, "v1");
+            assertArrayEquals(footer, cache.getOrLoad(key, k -> footer));
+            cache.awaitPendingWritesForTests(5000);
+            assertArrayEquals(footer, cache.getOrLoad(key, k -> { throw new AssertionError("warm getOrLoad must not invoke loader"); }));
+
+            assertEquals(1L, cache.misses());
+            assertEquals(1L, cache.hits());
+            assertEquals(1L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_MISSES_TOTAL, "metadata"));
+            assertEquals(1L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_HITS_TOTAL, "metadata"));
+            assertEquals(footer.length, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_SOURCE_TOTAL, "metadata"));
+            assertEquals(footer.length, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_CACHE_TOTAL, "metadata"));
+            assertEquals(1L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_WRITES_TOTAL, "metadata"));
+            assertEquals(footer.length, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_WRITTEN_TOTAL, "metadata"));
+        }
+    }
+
+    public void testBypassBytesRecordedForKnownRequestLengths() throws Exception {
+        Path dir = createTempDir("caching-obj-bypass-bytes");
+        byte[] content = randomByteArrayOfLength(4096);
+        StorageIdentity id = StorageIdentity.unique();
+        RecordingMeterRegistry registry = new RecordingMeterRegistry();
+        ExternalSourceMetrics metrics = new ExternalSourceMetrics(registry);
+
+        try (DiskSlabByteCache cache = newApmTestCache(dir, metrics)) {
+            FakeStorageObject delegate = new FakeStorageObject(id, "s3://bucket/bypass.parquet", content, "v1", content.length, 0L);
+            CachingStorageObject obj = new CachingStorageObject(delegate, cache);
+
+            assertEquals(16, obj.readBytes(0, ByteBuffer.allocate(16)));
+            CountDownLatch asyncDone = new CountDownLatch(1);
+            AtomicReference<Integer> asyncRead = new AtomicReference<>();
+            AtomicReference<Exception> asyncErr = new AtomicReference<>();
+            obj.readBytesAsync(0, ByteBuffer.allocate(24), Runnable::run, ActionListener.wrap(n -> {
+                asyncRead.set(n);
+                asyncDone.countDown();
+            }, e -> {
+                asyncErr.set(e);
+                asyncDone.countDown();
+            }));
+            assertTrue(asyncDone.await(5, TimeUnit.SECONDS));
+            assertNull(asyncErr.get());
+            assertEquals(Integer.valueOf(24), asyncRead.get());
+
+            try (InputStream ignored = obj.newStream(0, 32)) {
+                // ranged stream bypass with known length
+            }
+            try (InputStream ignored = obj.newStream()) {
+                // full-object stream bypass has no requested length
+            }
+
+            FakeStorageObject unversioned = new FakeStorageObject(id, "s3://bucket/no-ver.parquet", content, null, content.length, 0L);
+            CachingStorageObject unversionedObj = new CachingStorageObject(unversioned, cache);
+            assertArrayEquals(Arrays.copyOfRange(content, 0, 48), readAsync(unversionedObj, 0, 48, Runnable::run));
+            assertEquals(0, readAsync(obj, 0, 0, Runnable::run).length);
+            assertArrayEquals(Arrays.copyOfRange(content, 0, 2048), readAsync(obj, 0, 2048, Runnable::run));
+
+            assertEquals(2L, apmBypassSum(registry, ExternalSourceMetrics.DISK_CACHE_BYPASS_TOTAL, "sync"));
+            assertEquals(40L, apmBypassSum(registry, ExternalSourceMetrics.DISK_CACHE_BYPASS_BYTES_TOTAL, "sync"));
+            assertEquals(2L, apmBypassSum(registry, ExternalSourceMetrics.DISK_CACHE_BYPASS_TOTAL, "stream"));
+            assertEquals(32L, apmBypassSum(registry, ExternalSourceMetrics.DISK_CACHE_BYPASS_BYTES_TOTAL, "stream"));
+            assertEquals(2L, apmBypassSum(registry, ExternalSourceMetrics.DISK_CACHE_BYPASS_TOTAL, "other"));
+            assertEquals(48L, apmBypassSum(registry, ExternalSourceMetrics.DISK_CACHE_BYPASS_BYTES_TOTAL, "other"));
+            assertEquals(1L, apmBypassSum(registry, ExternalSourceMetrics.DISK_CACHE_BYPASS_TOTAL, "oversized"));
+            assertEquals(2048L, apmBypassSum(registry, ExternalSourceMetrics.DISK_CACHE_BYPASS_BYTES_TOTAL, "oversized"));
+        }
+    }
+
+    public void testMetadataGetPutRecordsSourceBytesWithoutDoubleCountingGetOrLoad() throws Exception {
+        Path dir = createTempDir("caching-obj-meta-get-put-source-bytes");
+        StorageIdentity id = StorageIdentity.unique();
+        RecordingMeterRegistry registry = new RecordingMeterRegistry();
+        ExternalSourceMetrics metrics = new ExternalSourceMetrics(registry);
+        byte[] putFooter = randomByteArrayOfLength(96);
+        byte[] loadedFooter = randomByteArrayOfLength(160);
+
+        try (DiskSlabByteCache cache = newApmTestCache(dir, metrics)) {
+            FooterByteCache footerCache = FooterByteCache.fromSettings(Settings.EMPTY, cache);
+            FooterByteCache.Key putKey = new FooterByteCache.Key(id, "s3://bucket/get-put.parquet", putFooter.length, "v1");
+            assertNull(footerCache.get(putKey));
+            footerCache.put(putKey, putFooter);
+            cache.awaitPendingWritesForTests(5000);
+            assertArrayEquals(putFooter, footerCache.get(putKey));
+
+            FooterByteCache.Key loadKey = new FooterByteCache.Key(id, "s3://bucket/get-or-load.parquet", loadedFooter.length, "v1");
+            assertArrayEquals(loadedFooter, footerCache.getOrLoad(loadKey, k -> loadedFooter));
+            cache.awaitPendingWritesForTests(5000);
+            assertArrayEquals(
+                loadedFooter,
+                footerCache.getOrLoad(loadKey, k -> { throw new AssertionError("warm getOrLoad must not invoke loader"); })
+            );
+
+            assertEquals(2L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_MISSES_TOTAL, "metadata"));
+            assertEquals(2L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_HITS_TOTAL, "metadata"));
+            assertEquals(
+                putFooter.length + loadedFooter.length,
+                apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_SOURCE_TOTAL, "metadata")
+            );
+            assertEquals(
+                putFooter.length + loadedFooter.length,
+                apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_CACHE_TOTAL, "metadata")
+            );
+            assertEquals(2L, apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_WRITES_TOTAL, "metadata"));
+            assertEquals(
+                putFooter.length + loadedFooter.length,
+                apmKindSum(registry, ExternalSourceMetrics.DISK_CACHE_BYTES_WRITTEN_TOTAL, "metadata")
+            );
+        }
+    }
+
+    private static DiskSlabByteCache newApmTestCache(Path dir, ExternalSourceMetrics metrics) throws IOException {
+        DiskSlabByteCache cache = new DiskSlabByteCache(
+            dir,
+            new DiskSlabByteCache.Layout(64 * 1024, 1, 8192, 2, 4096, 1024),
+            1024,
+            512 * 1024,
+            1024,
+            DiskSlabByteCache.DataAdmission.ALWAYS,
+            16,
+            32L * 1024L * 1024L,
+            TimeUnit.SECONDS.toNanos(5),
+            System::nanoTime,
+            Files::deleteIfExists,
+            path -> FileChannel.open(
+                path,
+                StandardOpenOption.CREATE,
+                StandardOpenOption.TRUNCATE_EXISTING,
+                StandardOpenOption.READ,
+                StandardOpenOption.WRITE
+            )
+        );
+        cache.attachMetrics(metrics);
+        return cache;
+    }
+
     private static long apmKindSum(RecordingMeterRegistry registry, String name, String kind) {
         return registry.getRecorder()
             .getMeasurements(InstrumentType.LONG_COUNTER, name)

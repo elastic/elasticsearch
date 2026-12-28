@@ -1318,8 +1318,13 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
     /** Reads a typed {@link Kind#METADATA} entry by key. */
     @Nullable
     public byte[] getMetadata(Object key) {
+        return getMetadata(key, true);
+    }
+
+    @Nullable
+    private byte[] getMetadata(Object key, boolean recordMissOnAbsent) {
         DiskCacheStatsCounters stats = currentPlanningDiskCacheStats();
-        ReadLease lease = tryAcquireReadInternal(key, Kind.METADATA, stats);
+        ReadLease lease = tryAcquireReadInternal(key, Kind.METADATA, stats, recordMissOnAbsent);
         if (lease == null) {
             return null;
         }
@@ -1328,7 +1333,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             if (readInto(lease, ByteBuffer.wrap(dst), stats)) {
                 return dst;
             }
-            if (stats != null) {
+            if (recordMissOnAbsent && stats != null) {
                 stats.recordMetadataMiss();
             }
             return null;
@@ -1339,24 +1344,15 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
 
     @Override
     public void put(FooterByteCache.Key key, byte[] bytes) {
-        if (key == null
-            || isLocalFileKey(key)
-            || bytes == null
-            || bytes.length == 0
-            || bytes.length > metaRing.maxEntryBytes
-            || closed.get()) {
+        if (key == null || isLocalFileKey(key) || bytes == null || bytes.length == 0 || closed.get()) {
             return;
         }
-        offerCopyAsync(
-            key,
-            Kind.METADATA,
-            ByteBuffer.wrap(bytes),
-            false,
-            0L,
-            null,
-            captureFooterInsertionCallback(),
-            currentPlanningDiskCacheStats()
-        );
+        DiskCacheStatsCounters stats = currentPlanningDiskCacheStats();
+        recordMetadataBytesFromSource(stats, bytes.length);
+        if (bytes.length > metaRing.maxEntryBytes) {
+            return;
+        }
+        offerCopyAsync(key, Kind.METADATA, ByteBuffer.wrap(bytes), false, 0L, null, captureFooterInsertionCallback(), stats);
     }
 
     /**
@@ -1387,7 +1383,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             return awaitFooter(existing);
         }
         try {
-            byte[] rechecked = get(key);
+            byte[] rechecked = getMetadata(key, false);
             if (rechecked != null) {
                 created.complete(rechecked);
                 return rechecked;
@@ -1397,10 +1393,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
                 throw new NullPointerException("loader returned null for key [" + key + "]");
             }
             DiskCacheStatsCounters stats = currentPlanningDiskCacheStats();
-            if (stats != null) {
-                stats.recordMetadataBytesFromSource(loaded.length);
-            }
-            metrics.recordDiskCacheBytesFromSource(false, loaded.length);
+            recordMetadataBytesFromSource(stats, loaded.length);
             if (loaded.length > 0 && loaded.length <= metaRing.maxEntryBytes && closed.get() == false) {
                 offerCopyAsync(key, Kind.METADATA, ByteBuffer.wrap(loaded), false, 0L, null, captureFooterInsertionCallback(), stats);
             }
@@ -1593,6 +1586,13 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         }
     }
 
+    private void recordMetadataBytesFromSource(@Nullable DiskCacheStatsCounters stats, long bytes) {
+        if (stats != null) {
+            stats.recordMetadataBytesFromSource(bytes);
+        }
+        metrics.recordDiskCacheBytesFromSource(false, bytes);
+    }
+
     private void recordMiss(@Nullable DiskCacheStatsCounters stats, Kind kind) {
         boolean isData = kind == Kind.DATA;
         metrics.recordDiskCacheMiss(isData);
@@ -1672,26 +1672,37 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
 
     @Nullable
     private ReadLease tryAcquireReadInternal(Object key, Kind kind, @Nullable DiskCacheStatsCounters stats) {
+        return tryAcquireReadInternal(key, kind, stats, true);
+    }
+
+    @Nullable
+    private ReadLease tryAcquireReadInternal(Object key, Kind kind, @Nullable DiskCacheStatsCounters stats, boolean recordMissOnAbsent) {
         if (key == null || closed.get()) {
             return null;
         }
         SlabSlot slot = index.get(key);
         if (slot == null) {
-            misses.incrementAndGet();
-            recordMiss(stats, kind);
+            if (recordMissOnAbsent) {
+                misses.incrementAndGet();
+                recordMiss(stats, kind);
+            }
             return null;
         }
         if (isExpired(slot)) {
             removeSlotExact(key, slot);
-            misses.incrementAndGet();
-            recordMiss(stats, kind);
+            if (recordMissOnAbsent) {
+                misses.incrementAndGet();
+                recordMiss(stats, kind);
+            }
             return null;
         }
         Slab slab = slabs.get(slot.slabId);
         if (slab == null || slab.tryIncRef() == false) {
             removeSlotExact(key, slot);
-            misses.incrementAndGet();
-            recordMiss(stats, kind);
+            if (recordMissOnAbsent) {
+                misses.incrementAndGet();
+                recordMiss(stats, kind);
+            }
             return null;
         }
         return new ReadLease(key, slot, slab, stats);

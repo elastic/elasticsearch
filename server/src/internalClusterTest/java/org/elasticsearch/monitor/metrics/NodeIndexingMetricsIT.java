@@ -42,6 +42,7 @@ import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.TestTelemetryPlugin;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.rest.FakeRestRequest;
 import org.elasticsearch.threadpool.ThreadPool;
 
 import java.util.ArrayList;
@@ -49,6 +50,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -721,7 +723,7 @@ public class NodeIndexingMetricsIT extends ESIntegTestCase {
             .orElseThrow();
         testTelemetryPlugin.resetMeter();
 
-        IncrementalBulkService.Handler handler = incrementalBulkService.newBulkRequest();
+        IncrementalBulkService.Handler handler = newBulkRequest(incrementalBulkService);
 
         AbstractRefCounted refCounted = AbstractRefCounted.of(() -> {});
         AtomicBoolean nextPage = new AtomicBoolean(false);
@@ -819,7 +821,7 @@ public class NodeIndexingMetricsIT extends ESIntegTestCase {
         for (int i = 0; i < 5; ++i) {
             ArrayList<DocWriteRequest<?>> requests = new ArrayList<>();
             add512BRequests(requests, index);
-            IncrementalBulkService.Handler handler = incrementalBulkService.newBulkRequest();
+            IncrementalBulkService.Handler handler = newBulkRequest(incrementalBulkService);
             handlers.add(handler);
             refCounted.incRef();
             handler.addItems(requests, refCounted::decRef, () -> nextPage.set(true));
@@ -830,7 +832,7 @@ public class NodeIndexingMetricsIT extends ESIntegTestCase {
         // Test that a request smaller than SPLIT_BULK_HIGH_WATERMARK_SIZE (1KB) is not throttled
         ArrayList<DocWriteRequest<?>> requestsNoThrottle = new ArrayList<>();
         add512BRequests(requestsNoThrottle, index);
-        IncrementalBulkService.Handler handlerNoThrottle = incrementalBulkService.newBulkRequest();
+        IncrementalBulkService.Handler handlerNoThrottle = newBulkRequest(incrementalBulkService);
         handlers.add(handlerNoThrottle);
         refCounted.incRef();
         handlerNoThrottle.addItems(requestsNoThrottle, refCounted::decRef, () -> nextPage.set(true));
@@ -863,7 +865,7 @@ public class NodeIndexingMetricsIT extends ESIntegTestCase {
 
         CountDownLatch finishLatch = new CountDownLatch(1);
         blockWriteCoordinationPool(threadPool, finishLatch);
-        IncrementalBulkService.Handler handlerThrottled = incrementalBulkService.newBulkRequest();
+        IncrementalBulkService.Handler handlerThrottled = newBulkRequest(incrementalBulkService);
         refCounted.incRef();
         handlerThrottled.addItems(requestsThrottle, refCounted::decRef, () -> nextPage.set(true));
         assertFalse(nextPage.get());
@@ -966,6 +968,10 @@ public class NodeIndexingMetricsIT extends ESIntegTestCase {
             threadPool.executor(ThreadPool.Names.WRITE_COORDINATION).execute(blockingTask);
         }
         safeAwait(startBarrier);
+    }
+
+    private static IncrementalBulkService.Handler newBulkRequest(IncrementalBulkService incrementalBulkService) {
+        return incrementalBulkService.newBulkRequest(null, null, null, Set.of(), new FakeRestRequest.FakeHttpChannel(null));
     }
 
     /**

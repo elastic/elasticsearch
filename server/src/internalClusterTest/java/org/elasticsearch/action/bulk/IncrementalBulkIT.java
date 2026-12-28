@@ -41,6 +41,7 @@ import org.elasticsearch.tasks.TaskCancellationService;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.rest.FakeRestRequest;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
@@ -51,6 +52,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
@@ -96,7 +98,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
 
         IncrementalBulkService incrementalBulkService = internalCluster().getInstance(IncrementalBulkService.class);
 
-        IncrementalBulkService.Handler handler = incrementalBulkService.newBulkRequest();
+        IncrementalBulkService.Handler handler = newBulkRequest(incrementalBulkService);
         IndexRequest indexRequest = indexRequest(index);
 
         PlainActionFuture<BulkResponse> future = new PlainActionFuture<>();
@@ -126,7 +128,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
         IncrementalBulkService incrementalBulkService = internalCluster().getInstance(IncrementalBulkService.class, nodeName);
         IndexingPressure indexingPressure = internalCluster().getInstance(IndexingPressure.class, nodeName);
 
-        IncrementalBulkService.Handler handler = incrementalBulkService.newBulkRequest();
+        IncrementalBulkService.Handler handler = newBulkRequest(incrementalBulkService);
         IndexRequest indexRequest = indexRequest(index);
 
         AbstractRefCounted refCounted = AbstractRefCounted.of(() -> {});
@@ -158,7 +160,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
         try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
             threadContext.putHeader("large-header", randomAlphaOfLength(2048));
             long contextBytes = threadContext.estimatedRequestContextBytes();
-            IncrementalBulkService.Handler handler = incrementalBulkService.newBulkRequest();
+            IncrementalBulkService.Handler handler = newBulkRequest(incrementalBulkService);
             assertThat(indexingPressure.stats().getCurrentCoordinatingBytes(), equalTo(contextBytes));
 
             // a single item above the watermark sizes is enough to split off a sub-bulk
@@ -192,7 +194,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
         IndexingPressure indexingPressure = internalCluster().getInstance(IndexingPressure.class, nodeName);
 
         try (Releasable r = indexingPressure.markCoordinatingOperationStarted(1, indexingPressure.stats().getMemoryLimit(), true)) {
-            IncrementalBulkService.Handler handler = incrementalBulkService.newBulkRequest();
+            IncrementalBulkService.Handler handler = newBulkRequest(incrementalBulkService);
             AbstractRefCounted refCounted = AbstractRefCounted.of(() -> {});
 
             if (randomBoolean()) {
@@ -231,7 +233,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
             long rejectionsBefore = indexingPressure.stats().getCoordinatingRejections();
 
             try (Releasable r = indexingPressure.markCoordinatingOperationStarted(1, reservedBytes, true)) {
-                expectThrows(EsRejectedExecutionException.class, incrementalBulkService::newBulkRequest);
+                expectThrows(EsRejectedExecutionException.class, () -> newBulkRequest(incrementalBulkService));
                 assertThat(indexingPressure.stats().getCoordinatingRejections(), equalTo(rejectionsBefore + 1));
                 assertThat(indexingPressure.stats().getCurrentCoordinatingBytes(), equalTo(reservedBytes));
             }
@@ -247,7 +249,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
         IncrementalBulkService incrementalBulkService = internalCluster().getInstance(IncrementalBulkService.class, nodeName);
         IndexingPressure indexingPressure = internalCluster().getInstance(IndexingPressure.class, nodeName);
 
-        IncrementalBulkService.Handler handler = incrementalBulkService.newBulkRequest();
+        IncrementalBulkService.Handler handler = newBulkRequest(incrementalBulkService);
 
         AbstractRefCounted refCounted = AbstractRefCounted.of(() -> {});
         AtomicBoolean nextPage = new AtomicBoolean(false);
@@ -301,7 +303,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
         for (int i = 0; i < 5; ++i) {
             ArrayList<DocWriteRequest<?>> requests = new ArrayList<>();
             add512BRequests(requests, index);
-            IncrementalBulkService.Handler handler = incrementalBulkService.newBulkRequest();
+            IncrementalBulkService.Handler handler = newBulkRequest(incrementalBulkService);
             handlers.add(handler);
             refCounted.incRef();
             handler.addItems(requests, refCounted::decRef, () -> nextPage.set(true));
@@ -312,7 +314,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
         // Test that a request smaller than SPLIT_BULK_HIGH_WATERMARK_SIZE (1KB) is not throttled
         ArrayList<DocWriteRequest<?>> requestsNoThrottle = new ArrayList<>();
         add512BRequests(requestsNoThrottle, index);
-        IncrementalBulkService.Handler handlerNoThrottle = incrementalBulkService.newBulkRequest();
+        IncrementalBulkService.Handler handlerNoThrottle = newBulkRequest(incrementalBulkService);
         handlers.add(handlerNoThrottle);
         refCounted.incRef();
         handlerNoThrottle.addItems(requestsNoThrottle, refCounted::decRef, () -> nextPage.set(true));
@@ -330,7 +332,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
 
         CountDownLatch finishLatch = new CountDownLatch(1);
         blockWriteCoordinationPool(threadPool, finishLatch);
-        IncrementalBulkService.Handler handlerThrottled = incrementalBulkService.newBulkRequest();
+        IncrementalBulkService.Handler handlerThrottled = newBulkRequest(incrementalBulkService);
         refCounted.incRef();
         handlerThrottled.addItems(requestsThrottle, refCounted::decRef, () -> nextPage.set(true));
         assertFalse(nextPage.get());
@@ -368,7 +370,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
             IncrementalBulkService incrementalBulkService = internalCluster().getInstance(IncrementalBulkService.class);
             long docs = randomIntBetween(200, 400);
 
-            IncrementalBulkService.Handler handler = incrementalBulkService.newBulkRequest();
+            IncrementalBulkService.Handler handler = newBulkRequest(incrementalBulkService);
 
             BulkResponse bulkResponse = executeBulk(docs, index, handler, executorService);
             assertNoFailures(bulkResponse);
@@ -399,7 +401,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
             blockWriteCoordinationPool(threadPool, blockingLatch);
             fillWriteCoordinationQueue(threadPool);
 
-            IncrementalBulkService.Handler handler = incrementalBulkService.newBulkRequest();
+            IncrementalBulkService.Handler handler = newBulkRequest(incrementalBulkService);
             if (randomBoolean()) {
                 expectThrows(
                     EsRejectedExecutionException.class,
@@ -426,7 +428,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
             String randomNodeName = internalCluster().getRandomNodeName();
             IncrementalBulkService incrementalBulkService = internalCluster().getInstance(IncrementalBulkService.class, randomNodeName);
             ThreadPool threadPool = internalCluster().getInstance(ThreadPool.class, randomNodeName);
-            IncrementalBulkService.Handler handler = incrementalBulkService.newBulkRequest();
+            IncrementalBulkService.Handler handler = newBulkRequest(incrementalBulkService);
             AbstractRefCounted refCounted = AbstractRefCounted.of(() -> {});
             PlainActionFuture<BulkResponse> future = new PlainActionFuture<>();
 
@@ -485,7 +487,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
 
         AbstractRefCounted refCounted = AbstractRefCounted.of(() -> {});
         IncrementalBulkService incrementalBulkService = internalCluster().getInstance(IncrementalBulkService.class, coordinatingOnlyNode);
-        IncrementalBulkService.Handler handler = incrementalBulkService.newBulkRequest();
+        IncrementalBulkService.Handler handler = newBulkRequest(incrementalBulkService);
 
         AtomicBoolean nextRequested = new AtomicBoolean(true);
         AtomicLong hits = new AtomicLong(0);
@@ -586,7 +588,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
 
         AbstractRefCounted refCounted = AbstractRefCounted.of(() -> {});
         IncrementalBulkService incrementalBulkService = internalCluster().getInstance(IncrementalBulkService.class, coordinatingOnlyNode);
-        IncrementalBulkService.Handler handler = incrementalBulkService.newBulkRequest();
+        IncrementalBulkService.Handler handler = newBulkRequest(incrementalBulkService);
 
         AtomicBoolean nextRequested = new AtomicBoolean(true);
         AtomicLong hits = new AtomicLong(0);
@@ -671,7 +673,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
             AbstractRefCounted refCounted = AbstractRefCounted.of(() -> {});
             PlainActionFuture<BulkResponse> future = new PlainActionFuture<>();
 
-            IncrementalBulkService.Handler handler = incrementalBulkService.newBulkRequest();
+            IncrementalBulkService.Handler handler = newBulkRequest(incrementalBulkService);
             assertThat(handler.getBulkSessionTask().getAction(), is("internal:bulk"));
             assertThat(handler.getBulkSessionTask().getType(), is("bulk"));
             handler.cancel("before-first-addItems()", () -> {});
@@ -717,7 +719,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
             final AtomicBoolean childTaskBanned = new AtomicBoolean(false);
             final AtomicBoolean banSentInUserlessContext = new AtomicBoolean(false);
 
-            IncrementalBulkService.Handler handler2 = incrementalBulkService.newBulkRequest();
+            IncrementalBulkService.Handler handler2 = newBulkRequest(incrementalBulkService);
 
             IndexRequest notCancelled = indexRequest(index).id("not-cancelled");
             IndexRequest cancelledFirstRequest = indexRequest(index).id("cancelled-first");
@@ -800,7 +802,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
             childTaskBanned.set(false);
             IndexRequest beforeTerminationRequest = indexRequest(index).id("before-termination");
             IndexRequest duringTerminationRequest = indexRequest(index).id("during-termination");
-            IncrementalBulkService.Handler handler3 = incrementalBulkService.newBulkRequest();
+            IncrementalBulkService.Handler handler3 = newBulkRequest(incrementalBulkService);
 
             refCounted.incRef();
             handler3.addItems(List.of(beforeTerminationRequest), refCounted::decRef, () -> {
@@ -851,7 +853,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
         TimeValue timeout = TimeValue.timeValueMillis(between(1, 50));
         try {
             updateClusterSettings(Settings.builder().put(IncrementalBulkService.REQUEST_TIMEOUT.getKey(), timeout));
-            try (var handler = service.newBulkRequest()) {
+            try (var handler = newBulkRequest(service)) {
                 // Wait for the scheduled timeout to cancel the session task before touching the handler.
                 assertBusy(() -> assertTrue(isSessionTaskCancelled(taskManager)));
 
@@ -907,7 +909,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
             TaskManager taskManager = internalCluster().getInstance(TransportService.class, nodeName).getTaskManager();
 
             AbstractRefCounted refCounted = AbstractRefCounted.of(() -> {});
-            try (var handler = service.newBulkRequest()) {
+            try (var handler = newBulkRequest(service)) {
                 // First chunk: the 1b watermarks force an immediate split, which submits the sub-request and
                 // sets incrementalRequestSubmitted = true. Wait until the sub-request fully completes so the
                 // doc is durable and will not be caught by descendant-cancellation when the timeout fires.
@@ -969,7 +971,7 @@ public class IncrementalBulkIT extends ESIntegTestCase {
                 IncrementalBulkService service = internalCluster().getInstance(IncrementalBulkService.class, nodeName);
                 TaskManager taskManager = internalCluster().getInstance(TransportService.class, nodeName).getTaskManager();
                 long docs = randomIntBetween(200, 400);
-                IncrementalBulkService.Handler handler = service.newBulkRequest();
+                IncrementalBulkService.Handler handler = newBulkRequest(service);
 
                 BulkResponse bulkResponse = executeBulk(docs, index, handler, executorService);
                 assertNoFailures(bulkResponse);
@@ -1122,6 +1124,10 @@ public class IncrementalBulkIT extends ESIntegTestCase {
             }
         }
         throw new AssertionError("IndexShard instance not found for shard " + new ShardId(index, shardId));
+    }
+
+    private static IncrementalBulkService.Handler newBulkRequest(IncrementalBulkService incrementalBulkService) {
+        return incrementalBulkService.newBulkRequest(null, null, null, Set.of(), new FakeRestRequest.FakeHttpChannel(null));
     }
 
     /**

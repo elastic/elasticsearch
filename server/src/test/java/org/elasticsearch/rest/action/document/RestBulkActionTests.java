@@ -13,6 +13,7 @@ import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.ElasticsearchParseException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.DocWriteRequest;
+import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.bulk.IncrementalBulkService;
@@ -24,14 +25,12 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.rest.RestChannel;
 import org.elasticsearch.rest.RestRequest;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskManager;
-import org.elasticsearch.telemetry.metric.LongHistogram;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.client.NoOpNodeClient;
@@ -59,6 +58,8 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.junit.Assert.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 
 /**
@@ -482,7 +483,6 @@ public class RestBulkActionTests extends ESTestCase {
 
     public void testIncrementalParsing() {
         ArrayList<DocWriteRequest<?>> docs = new ArrayList<>();
-        AtomicBoolean isLast = new AtomicBoolean(false);
         AtomicBoolean next = new AtomicBoolean(false);
 
         FakeRestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withPath("my_index/_bulk")
@@ -497,35 +497,33 @@ public class RestBulkActionTests extends ESTestCase {
             .build();
         FakeRestChannel channel = new FakeRestChannel(request, randomBoolean());
 
-        IndexingPressure indexingPressure = new IndexingPressure(Settings.EMPTY);
-        RestBulkAction.ChunkHandler chunkHandler = new RestBulkAction.ChunkHandler(true, request, () -> {
-            return new IncrementalBulkService.Handler(
-                null,
-                indexingPressure,
-                null,
-                null,
-                null,
-                LongHistogram.NOOP,
-                emptySet(),
-                null,
-                new TaskManager(Settings.EMPTY, threadPool, Task.HEADERS_TO_COPY),
-                threadPool
-            ) {
-
-                @Override
-                public void addItems(List<DocWriteRequest<?>> items, Releasable releasable, Runnable nextItems) {
-                    releasable.close();
-                    docs.addAll(items);
-                }
-
-                @Override
-                public void lastItems(List<DocWriteRequest<?>> items, Releasable releasable, ActionListener<BulkResponse> listener) {
-                    releasable.close();
-                    docs.addAll(items);
-                    isLast.set(true);
-                }
-            };
-        });
+        // every chunk that has complete items is split off and executed straight away, which collects the items
+        Client client = mock(Client.class);
+        doAnswer(invocation -> {
+            BulkRequest bulkRequest = invocation.getArgument(0);
+            docs.addAll(bulkRequest.requests());
+            ActionListener<BulkResponse> listener = invocation.getArgument(1);
+            listener.onResponse(new BulkResponse(new BulkItemResponse[0], 0L));
+            return null;
+        }).when(client).bulk(any(), any());
+        IndexingPressure indexingPressure = new IndexingPressure(
+            Settings.builder()
+                .put(IndexingPressure.SPLIT_BULK_LOW_WATERMARK.getKey(), "1b")
+                .put(IndexingPressure.SPLIT_BULK_LOW_WATERMARK_SIZE.getKey(), "1b")
+                .build()
+        );
+        IncrementalBulkService service = new IncrementalBulkService(
+            client,
+            indexingPressure,
+            MeterRegistry.NOOP,
+            new TaskManager(Settings.EMPTY, threadPool, Task.HEADERS_TO_COPY),
+            threadPool
+        );
+        RestBulkAction.ChunkHandler chunkHandler = new RestBulkAction.ChunkHandler(
+            true,
+            request,
+            () -> service.newBulkRequest(null, null, null, emptySet(), request.getHttpChannel())
+        );
 
         chunkHandler.accept(channel);
         ReleasableBytesReference r1 = new ReleasableBytesReference(new BytesArray("{\"index\":{\"_index\":\"index_name\"}}\n"), () -> {});
@@ -533,7 +531,7 @@ public class RestBulkActionTests extends ESTestCase {
         assertThat(docs, empty());
         assertTrue(next.get());
         next.set(false);
-        assertFalse(isLast.get());
+        assertThat(channel.responses().get(), equalTo(0));
         assertFalse(r1.hasReferences());
 
         ReleasableBytesReference r2 = new ReleasableBytesReference(new BytesArray("{\"field\":1}"), () -> {});
@@ -541,14 +539,16 @@ public class RestBulkActionTests extends ESTestCase {
         assertThat(docs, empty());
         assertTrue(next.get());
         next.set(false);
-        assertFalse(isLast.get());
+        assertThat(channel.responses().get(), equalTo(0));
         assertTrue(r2.hasReferences());
 
         ReleasableBytesReference r3 = new ReleasableBytesReference(new BytesArray("\n{\"delete\":"), () -> {});
         chunkHandler.handleChunk(channel, r3, false);
         assertThat(docs, hasSize(1));
-        assertFalse(next.get());
-        assertFalse(isLast.get());
+        // the items have been executed, so the next chunk is requested
+        assertTrue(next.get());
+        next.set(false);
+        assertThat(channel.responses().get(), equalTo(0));
         assertFalse(r1.hasReferences());
         assertFalse(r2.hasReferences());
         assertTrue(r3.hasReferences());
@@ -558,13 +558,13 @@ public class RestBulkActionTests extends ESTestCase {
         assertThat(docs, hasSize(1));
         assertTrue(next.get());
         next.set(false);
-        assertFalse(isLast.get());
+        assertThat(channel.responses().get(), equalTo(0));
 
         ReleasableBytesReference r5 = new ReleasableBytesReference(new BytesArray("\n"), () -> {});
         chunkHandler.handleChunk(channel, r5, true);
         assertThat(docs, hasSize(2));
         assertFalse(next.get());
-        assertTrue(isLast.get());
+        assertThat(channel.responses().get(), equalTo(1));
         assertFalse(r3.hasReferences());
         assertFalse(r4.hasReferences());
         assertFalse(r5.hasReferences());

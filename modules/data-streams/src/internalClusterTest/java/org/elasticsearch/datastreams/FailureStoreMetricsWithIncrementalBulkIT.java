@@ -42,6 +42,7 @@ import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.TestTelemetryPlugin;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.rest.FakeRestRequest;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
@@ -50,6 +51,7 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.elasticsearch.cluster.metadata.DataStreamTestHelper.backingIndexEqualTo;
@@ -92,7 +94,15 @@ public class FailureStoreMetricsWithIncrementalBulkIT extends ESIntegTestCase {
 
         AbstractRefCounted refCounted = AbstractRefCounted.of(() -> {});
         IncrementalBulkService incrementalBulkService = internalCluster().getInstance(IncrementalBulkService.class, coordinatingOnlyNode);
-        try (IncrementalBulkService.Handler handler = incrementalBulkService.newBulkRequest()) {
+        try (
+            IncrementalBulkService.Handler handler = incrementalBulkService.newBulkRequest(
+                null,
+                null,
+                null,
+                Set.of(),
+                new FakeRestRequest.FakeHttpChannel(null)
+            )
+        ) {
 
             AtomicBoolean nextRequested = new AtomicBoolean(true);
             int successfullyStored = 0;

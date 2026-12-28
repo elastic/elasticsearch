@@ -159,7 +159,7 @@ public class IncrementalBulkServiceTests extends ESTestCase {
         }).when(taskManager).cancelTaskAndDescendants(any(), startsWith("request timed out"), eq(false), any());
 
         IncrementalBulkService service = newService(threadPool, TimeValue.timeValueSeconds(30), taskManager);
-        try (var handler = service.newBulkRequest()) {
+        try (var handler = newBulkRequest(service)) {
             assertFalse("the request itself must not run as the system user", threadContext.isSystemContext());
 
             taskQueue.runAllTasksInTimeOrder();
@@ -174,7 +174,7 @@ public class IncrementalBulkServiceTests extends ESTestCase {
         TaskManager taskManager = mock(TaskManager.class);
         IncrementalBulkService service = newService(taskQueue.getThreadPool(), TimeValue.timeValueSeconds(30), taskManager);
 
-        try (var handler = service.newBulkRequest()) {
+        try (var handler = newBulkRequest(service)) {
             assertTrue("a timeout task should be scheduled", taskQueue.hasDeferredTasks());
 
             taskQueue.runAllTasksInTimeOrder();
@@ -190,7 +190,7 @@ public class IncrementalBulkServiceTests extends ESTestCase {
         // treated as disabled rather than scheduling a task that cancels the request immediately.
         for (TimeValue timeout : new TimeValue[] { null, TimeValue.MINUS_ONE, TimeValue.timeValueNanos(500_000) }) {
             IncrementalBulkService service = newService(taskQueue.getThreadPool(), timeout, mock(TaskManager.class));
-            try (var handler = service.newBulkRequest()) {
+            try (var handler = newBulkRequest(service)) {
                 assertFalse("no timeout task should be scheduled when disabled", taskQueue.hasDeferredTasks());
             }
         }
@@ -201,7 +201,7 @@ public class IncrementalBulkServiceTests extends ESTestCase {
         TaskManager taskManager = mock(TaskManager.class);
         IncrementalBulkService service = newService(taskQueue.getThreadPool(), TimeValue.timeValueSeconds(30), taskManager);
 
-        var handler = service.newBulkRequest();
+        var handler = newBulkRequest(service);
         assertTrue(taskQueue.hasDeferredTasks());
         handler.close();
 
@@ -235,7 +235,7 @@ public class IncrementalBulkServiceTests extends ESTestCase {
 
         // forceExecution so this operation itself is admitted, leaving the node over its coordinating limit
         try (Releasable ignored = indexingPressure.markCoordinatingOperationStarted(1, ByteSizeValue.ofKb(2).getBytes(), true)) {
-            expectThrows(EsRejectedExecutionException.class, service::newBulkRequest);
+            expectThrows(EsRejectedExecutionException.class, () -> newBulkRequest(service));
         }
 
         assertThat(taskManager.getTasks().values(), empty());
@@ -259,7 +259,7 @@ public class IncrementalBulkServiceTests extends ESTestCase {
             threadContext.putHeader("large-header", randomAlphaOfLengthBetween(1024, 8192));
             final long requestContextBytes = threadContext.estimatedRequestContextBytes();
             assertThat(requestContextBytes, greaterThan(0L));
-            try (IncrementalBulkService.Handler ignored2 = service.newBulkRequest()) {
+            try (IncrementalBulkService.Handler ignored2 = newBulkRequest(service)) {
                 assertThat(indexingPressure.stats().getCurrentCoordinatingBytes(), equalTo(requestContextBytes));
             }
         }
@@ -285,7 +285,7 @@ public class IncrementalBulkServiceTests extends ESTestCase {
 
         try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
             threadContext.putHeader("large-header", randomAlphaOfLength(Math.toIntExact(ByteSizeValue.ofKb(2).getBytes())));
-            expectThrows(EsRejectedExecutionException.class, service::newBulkRequest);
+            expectThrows(EsRejectedExecutionException.class, () -> newBulkRequest(service));
         }
         assertThat(indexingPressure.stats().getCoordinatingRejections(), equalTo(1L));
         assertThat(indexingPressure.stats().getCurrentCoordinatingBytes(), equalTo(0L));
@@ -337,7 +337,7 @@ public class IncrementalBulkServiceTests extends ESTestCase {
         }).when(client).bulk(any(), any());
 
         PlainActionFuture<BulkResponse> future = new PlainActionFuture<>();
-        try (var handler = service.newBulkRequest()) {
+        try (var handler = newBulkRequest(service)) {
             handler.addItems(List.of(new IndexRequest("index").id("1").source("{}", XContentType.JSON)), () -> {}, () -> {});
             handler.lastItems(
                 List.of(
@@ -359,6 +359,10 @@ public class IncrementalBulkServiceTests extends ESTestCase {
         assertThat(items[2].getFailure().getId(), equalTo("3"));
         assertThat(items[2].getFailure().getCause().getMessage(), containsString("bulk failed"));
         assertTrue(response.decRef());
+    }
+
+    private static IncrementalBulkService.Handler newBulkRequest(IncrementalBulkService service) {
+        return service.newBulkRequest(null, null, null, emptySet(), new FakeRestRequest.FakeHttpChannel(null));
     }
 
     /**

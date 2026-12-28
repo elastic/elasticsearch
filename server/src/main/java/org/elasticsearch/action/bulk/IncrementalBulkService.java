@@ -63,7 +63,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
-import static java.util.Collections.emptySet;
 import static org.elasticsearch.common.settings.Setting.boolSetting;
 
 public class IncrementalBulkService {
@@ -166,21 +165,16 @@ public class IncrementalBulkService {
         }
     }
 
-    public Handler newBulkRequest() {
-        ensureEnabled();
-        return newBulkRequest(null, null, null, emptySet(), null);
-    }
-
     /**
      * @param channel the connection that the request is received on, which is closed if what the responses to its requests retain grows
-     *                too much, see {@link #MAX_RETAINED_RESPONSE_SIZE}. If it is {@code null} then nothing is accounted for.
+     *                too much, see {@link #MAX_RETAINED_RESPONSE_SIZE}
      */
     public Handler newBulkRequest(
         @Nullable ActiveShardCount waitForActiveShards,
         @Nullable TimeValue timeout,
         @Nullable WriteRequest.RefreshPolicy refreshPolicy,
         Set<String> paramsUsed,
-        @Nullable HttpChannel channel
+        HttpChannel channel
     ) {
         ensureEnabled();
         Handler handler = new Handler(
@@ -191,7 +185,7 @@ public class IncrementalBulkService {
             refreshPolicy,
             chunkWaitTimeMillisHistogram,
             paramsUsed,
-            channel == null ? null : newRetainedResponse(channel),
+            newRetainedResponse(channel),
             taskManager,
             threadPool
         );
@@ -358,13 +352,9 @@ public class IncrementalBulkService {
     private static final class BulkResponseBuilder extends AbstractRefCounted {
 
         private final List<BulkResponse> accumulatedResponses = new ArrayList<>(2);
-        @Nullable
         private final ChannelRetainedResponse reservation;
 
-        /**
-         * @param reservation accounts for what is retained by the responses added, if they are to be accounted for
-         */
-        BulkResponseBuilder(@Nullable ChannelRetainedResponse reservation) {
+        BulkResponseBuilder(ChannelRetainedResponse reservation) {
             this.reservation = reservation;
         }
 
@@ -447,9 +437,7 @@ public class IncrementalBulkService {
                 }
             }
             // what the buffer has allocated, which the slices keep on the heap, and which is more than what has been written to it
-            if (reservation != null) {
-                reservation.add(serializedCauses.ramBytesUsed());
-            }
+            reservation.add(serializedCauses.ramBytesUsed());
             return new BulkResponse(compactItems, response.getTookInMillis(), response.getIngestTookInMillis());
         }
 
@@ -470,7 +458,7 @@ public class IncrementalBulkService {
         @Override
         protected synchronized void closeInternal() {
             accumulatedResponses.clear();
-            Releasables.close(reservation);
+            reservation.close();
         }
     }
 
@@ -586,7 +574,7 @@ public class IncrementalBulkService {
             @Nullable WriteRequest.RefreshPolicy refreshPolicy,
             LongHistogram chunkWaitTimeMillisHistogram,
             Set<String> paramsUsed,
-            @Nullable ChannelRetainedResponse retainedResponse,
+            ChannelRetainedResponse retainedResponse,
             TaskManager taskManager,
             ThreadPool threadPool
         ) {

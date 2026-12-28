@@ -74,6 +74,7 @@ final class FetchBatchPlanner {
             int leftOut = 0;
             for (int n = 0; n < nodes.size(); n++) {
                 NodeBatch node = nodes.get(n);
+                assert node.docCount() > 0 : "a node without documents starts at the response row of the next one";
                 firstRows[n] = firstRow;
                 shifts[n] = leftOut;
                 if (clusters.contains(node.clusterAlias())) {

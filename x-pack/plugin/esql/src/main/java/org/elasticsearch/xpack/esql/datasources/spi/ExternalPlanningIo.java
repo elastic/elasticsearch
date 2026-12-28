@@ -34,6 +34,7 @@ public final class ExternalPlanningIo {
     private final AtomicLong refillBytesPlanned = new AtomicLong();
     private final AtomicLong refillPages = new AtomicLong();
     private final AtomicLong refillEmptyWaits = new AtomicLong();
+    private final DiskCacheStatsCounters diskCacheStats = DiskCacheStatsCounters.root();
 
     /**
      * Post-prune, pre-coalesce external scan totals accumulated across appended refill pages.
@@ -207,6 +208,21 @@ public final class ExternalPlanningIo {
             return 0;
         }
         return value >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) value;
+    }
+
+    /**
+     * Returns the per-query disk-cache counter collector for this planning tally.
+     */
+    public DiskCacheStatsCounters diskCacheStats() {
+        return diskCacheStats;
+    }
+
+    /**
+     * Takes the current per-query disk-cache snapshot and zeros the adders so a later fold does
+     * not double-count.
+     */
+    public DiskCacheStats snapshotAndResetDiskCacheStats() {
+        return diskCacheStats.snapshotAndReset();
     }
 
     public long bytesRead() {

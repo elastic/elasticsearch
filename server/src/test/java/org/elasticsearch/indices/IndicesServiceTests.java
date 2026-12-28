@@ -74,6 +74,7 @@ import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.index.recovery.RecoveryStats;
+import org.elasticsearch.index.search.stats.CoordinatorSearchLoad;
 import org.elasticsearch.index.shard.IllegalIndexShardStateException;
 import org.elasticsearch.index.shard.IndexEventListener;
 import org.elasticsearch.index.shard.IndexShard;
@@ -106,6 +107,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -747,6 +749,26 @@ public class IndicesServiceTests extends ESSingleNodeTestCase {
         assertThat(sim, instanceOf(NonNegativeScoresSimilarity.class));
         sim = ((NonNegativeScoresSimilarity) sim).getDelegate();
         assertThat(sim, instanceOf(BM25Similarity.class));
+    }
+
+    /**
+     * The coordination work charged to an index is reported with that index, and the work that no index took only in the node total,
+     * so the total is the sum of both.
+     */
+    public void testNodeStatsReportCoordinatorLoadPerIndexAndInTotal() {
+        IndicesService indicesService = getInstanceFromNode(IndicesService.class);
+        CoordinatorSearchLoad coordinatorLoad = indicesService.coordinatorSearchLoad();
+        Index index = new Index("coordinated", randomUUID());
+        long now = System.nanoTime();
+        coordinatorLoad.charge(index, TimeUnit.SECONDS.toNanos(3), TimeUnit.SECONDS.toNanos(2), now);
+        coordinatorLoad.chargeUnattributed(TimeUnit.SECONDS.toNanos(1), TimeUnit.SECONDS.toNanos(1), now);
+
+        CommonStatsFlags flags = new CommonStatsFlags(CommonStatsFlags.Flag.Search);
+        double indexLoad = IndicesService.statsByIndex(indicesService, coordinatorLoad, flags).get(index).search.getTotal()
+            .getCoordinatorLoadRate();
+        double totalLoad = indicesService.stats(flags, false).getSearch().getTotal().getCoordinatorLoadRate();
+        assertThat(indexLoad, greaterThan(0.0));
+        assertThat(totalLoad, greaterThan(indexLoad));
     }
 
     public void testStatsByShardDoesNotDieFromExpectedExceptions() {

@@ -14,6 +14,7 @@ import org.apache.lucene.util.automaton.AutomatonProvider;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
+import org.elasticsearch.core.SuppressForbidden;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -62,15 +63,22 @@ public final class RegexpComplement {
      *
      * @param syntaxFlags Lucene {@link RegExp} syntax flags, optionally with {@link #COMPLEMENT}
      * @param matchFlags Lucene {@link RegExp} match flags, such as {@link RegExp#CASE_INSENSITIVE}
-     * @throws IllegalArgumentException if the pattern is not valid
+     * @throws IllegalArgumentException if the pattern is not valid or is too deeply nested
      * @throws TooComplexToDeterminizeException if a complement takes more than the fixed determinize work limit
      */
+    @SuppressForbidden(reason = "TODO: replace with manual depth tracking before the overflow occurs")
     public static Automaton toAutomaton(String pattern, int syntaxFlags, int matchFlags) {
         int luceneSyntaxFlags = syntaxFlags & ~COMPLEMENT;
-        if ((syntaxFlags & COMPLEMENT) == 0 || pattern.indexOf('~') < 0) {
-            return new RegExp(pattern, luceneSyntaxFlags, matchFlags).toAutomaton();
+        try {
+            if ((syntaxFlags & COMPLEMENT) == 0 || pattern.indexOf('~') < 0) {
+                return new RegExp(pattern, luceneSyntaxFlags, matchFlags).toAutomaton();
+            }
+            return Rewritten.of(pattern, luceneSyntaxFlags, matchFlags).toAutomaton();
+        } catch (StackOverflowError e) { // TODO: unsafe - replace with manual depth tracking
+            // Both this class and Lucene's parser recurse on each nested item, and patterns can come from users, such as
+            // role index patterns, so a deep pattern is a client error, not an Error that can stop the node
+            throw new IllegalArgumentException("regexp is too deeply nested");
         }
-        return Rewritten.of(pattern, luceneSyntaxFlags, matchFlags).toAutomaton();
     }
 
     /**

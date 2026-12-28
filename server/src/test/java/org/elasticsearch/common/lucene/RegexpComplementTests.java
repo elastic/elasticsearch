@@ -273,6 +273,18 @@ public class RegexpComplementTests extends ESTestCase {
         expectThrows(IllegalArgumentException.class, () -> RegexpComplement.toAutomaton("a~", RegexpComplement.ALL, 0));
     }
 
+    /**
+     * A pattern deep enough to overflow the stack, in this class or in Lucene's parser, is reported as a client error
+     * instead of a {@link StackOverflowError}, which can stop the node.
+     */
+    public void testTooDeeplyNested() {
+        int depth = 100_000;
+        assertError("~".repeat(depth) + "a", "regexp is too deeply nested");
+        assertError("~(".repeat(depth) + "a" + ")".repeat(depth), "regexp is too deeply nested");
+        // Without ~ the pattern goes straight to Lucene, which overflows on nested groups too
+        assertError("(".repeat(depth) + "a" + ")".repeat(depth), "regexp is too deeply nested");
+    }
+
     private static void assertError(String pattern, String message) {
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,

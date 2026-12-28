@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.generator.command.pipe;
 
 import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.generator.AllowedGeneratorFailureException;
 import org.elasticsearch.xpack.esql.generator.Column;
@@ -52,6 +53,10 @@ public class SubqueryJoinGenerator implements CommandGenerator {
         QueryExecutor executor,
         GenerationContext context
     ) {
+        // JOIN on a subquery is snapshot-only, and the bare JOIN and LEFT JOIN forms need their own capability.
+        if (EsqlCapabilities.Cap.JOIN_ON_SUBQUERY_SHORT_FORMS.isEnabled() == false) {
+            return EMPTY_DESCRIPTION;
+        }
         if (context.isWithinASubquery()
             || schema.baseIndices().isEmpty()
             || previousOutput.stream().noneMatch(SubqueryJoinGenerator::usable)) {
@@ -78,7 +83,7 @@ public class SubqueryJoinGenerator implements CommandGenerator {
         return joinSubquery(previousOutput, "FROM " + index, probe.outputSchema());
     }
 
-    CommandDescription joinSubquery(List<Column> left, String query, List<Column> right) {
+    private CommandDescription joinSubquery(List<Column> left, String query, List<Column> right) {
         // Wildcard sources can be very wide and include columns a hash join cannot return, such as ranges.
         List<Column> projected = right.stream().filter(SubqueryJoinGenerator::usable).toList();
         if (projected.isEmpty()) {
@@ -102,7 +107,7 @@ public class SubqueryJoinGenerator implements CommandGenerator {
         return l.noText() == r.noText() || (l.isNumeric() && r.isNumeric());
     }
 
-    CommandDescription join(List<Column> left, String target, List<Column> right) {
+    private CommandDescription join(List<Column> left, String target, List<Column> right) {
         List<Column> candidates = left.stream().filter(SubqueryJoinGenerator::usable).toList();
         Map<String, String> matches = new LinkedHashMap<>();
         for (Column column : right) {
@@ -146,6 +151,14 @@ public class SubqueryJoinGenerator implements CommandGenerator {
         );
     }
 
+    /**
+     * A sub-field of a flattened left column that the subquery names is also added to the left side, as an extra column.
+     * Remove this once https://github.com/elastic/elasticsearch/issues/170923 is fixed.
+     */
+    private static boolean isLeakedFlattenedSubField(String name, List<Column> left) {
+        return left.stream().anyMatch(column -> "flattened".equals(column.type()) && name.startsWith(column.name() + "."));
+    }
+
     @Override
     public ValidationResult validateOutput(
         List<CommandDescription> previousCommands,
@@ -160,7 +173,10 @@ public class SubqueryJoinGenerator implements CommandGenerator {
         }
         List<String> actual = columns.stream().map(Column::name).toList();
         List<?> expected = (List<?>) command.context().get(EXPECTED_COLUMNS);
-        if (expected.equals(actual) == false) {
+        List<String> compared = actual.stream()
+            .filter(name -> expected.contains(name) || isLeakedFlattenedSubField(name, previousColumns) == false)
+            .toList();
+        if (expected.equals(compared) == false) {
             return new ValidationResult(false, "Expected JOIN columns " + expected + ", got " + actual);
         }
         // Row counts can change between executions, but a null key can never match.

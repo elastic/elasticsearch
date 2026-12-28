@@ -136,6 +136,7 @@ public class EsqlQueryGenerator {
         SampleGenerator.INSTANCE,
         SortGenerator.INSTANCE,
         StatsGenerator.INSTANCE,
+        SubqueryJoinGenerator.INSTANCE,
         UriPartsGenerator.INSTANCE,
         UserAgentGenerator.INSTANCE,
         IpLocationGenerator.INSTANCE,
@@ -147,19 +148,6 @@ public class EsqlQueryGenerator {
         PIPE_COMMANDS.stream(),
         Stream.of(TimeSeriesStatsGenerator.INSTANCE)
     ).toList();
-
-    // Exercise key and payload transformations on both sides of a JOIN without introducing additional branches or joins.
-    private static final List<CommandGenerator> JOIN_PIPE_COMMANDS = List.of(
-        DropGenerator.INSTANCE,
-        EvalGenerator.INSTANCE,
-        KeepGenerator.INSTANCE,
-        LimitGenerator.INSTANCE,
-        MvExpandGenerator.INSTANCE,
-        RenameGenerator.INSTANCE,
-        SortGenerator.INSTANCE,
-        StatsGenerator.INSTANCE,
-        WhereGenerator.INSTANCE
-    );
 
     public static CommandGenerator sourceCommand() {
         return randomFrom(SOURCE_COMMANDS);
@@ -220,15 +208,7 @@ public class EsqlQueryGenerator {
             if (executor.currentSchema().isEmpty()) {
                 break;
             }
-            if (context.isFeatureEnabled(GenerativeFeature.SUBQUERY_JOIN)) {
-                commandGenerator = j == 0 && context.isWithinASubquery() == false
-                    ? SubqueryJoinGenerator.INSTANCE
-                    : randomFrom(JOIN_PIPE_COMMANDS);
-            } else {
-                commandGenerator = isTimeSeries && canGenerateTimeSeries
-                    ? randomMetricsPipeCommandGenerator()
-                    : randomPipeCommandGenerator();
-            }
+            commandGenerator = isTimeSeries && canGenerateTimeSeries ? randomMetricsPipeCommandGenerator() : randomPipeCommandGenerator();
             if (isTimeSeries) {
                 if (commandGenerator.equals(ForkGenerator.INSTANCE)) {
                     // don't fork with TS command until this is resolved: https://github.com/elastic/elasticsearch/issues/136927
@@ -248,10 +228,6 @@ public class EsqlQueryGenerator {
 
             desc = commandGenerator.generate(executor.previousCommands(), executor.currentSchema(), schema, queryExecutor, context);
             if (desc == CommandGenerator.EMPTY_DESCRIPTION) {
-                if (commandGenerator == SubqueryJoinGenerator.INSTANCE) {
-                    // With no compatible key this would just run another baseline pipeline.
-                    return;
-                }
                 continue;
             }
 

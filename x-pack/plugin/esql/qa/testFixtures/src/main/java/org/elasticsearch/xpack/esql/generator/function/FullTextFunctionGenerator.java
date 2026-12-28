@@ -78,6 +78,15 @@ public final class FullTextFunctionGenerator {
         return true;
     }
 
+    private static boolean isSubqueryJoin(CommandGenerator.CommandDescription command) {
+        return SubqueryJoinGenerator.SUBQUERY_JOIN.equals(command.commandName());
+    }
+
+    private static boolean forkKeepsSubqueryJoin(CommandGenerator.CommandDescription command) {
+        return ForkGenerator.FORK.equals(command.commandName())
+            && ForkGenerator.keptBranchCommands(command).stream().anyMatch(FullTextFunctionGenerator::isSubqueryJoin);
+    }
+
     private static boolean isQstrKqlAllowed(List<CommandGenerator.CommandDescription> previousCommands) {
         if (isFullTextAllowed(previousCommands) == false) {
             return false;
@@ -327,10 +336,16 @@ public final class FullTextFunctionGenerator {
         List<Supplier<String>> forms = new ArrayList<>();
         if (isMatchOnColumnsAllowed(previousCommands)) {
             // JOIN payload columns cannot be searched, even as runtime strings. Restrict the choice to mapped
-            // left fields since renames can hide the origin of a materialized column.
-            List<Column> searchable = previousCommands.stream().anyMatch(c -> SubqueryJoinGenerator.SUBQUERY_JOIN.equals(c.commandName()))
-                ? columns.stream().filter(Column::indexMapped).toList()
-                : columns;
+            // left fields since renames can hide the origin of a materialized column. FORK does not track which
+            // columns its kept branch replaces, so after a JOIN in that branch no column is known to be searchable.
+            List<Column> searchable;
+            if (previousCommands.stream().anyMatch(FullTextFunctionGenerator::forkKeepsSubqueryJoin)) {
+                searchable = List.of();
+            } else if (previousCommands.stream().anyMatch(FullTextFunctionGenerator::isSubqueryJoin)) {
+                searchable = columns.stream().filter(Column::indexMapped).toList();
+            } else {
+                searchable = columns;
+            }
             if (searchable.stream().anyMatch(FullTextFunctionGenerator::isMatchColumn)) {
                 forms.add(() -> matchFunction(searchable));
             }

@@ -143,7 +143,7 @@ public class FromGenerator implements CommandGenerator {
                 hasSubquery = true;
             } else {
                 String idxName = availableIndices.get(randomIntBetween(0, availableIndices.size() - 1));
-                if (i == 0 && context.isFeatureEnabled(GenerativeFeature.SUBQUERY_JOIN)) {
+                if (i == 0) {
                     commandContext.put(FIRST_INDEX, idxName);
                 }
                 String pattern = indexPattern(idxName);

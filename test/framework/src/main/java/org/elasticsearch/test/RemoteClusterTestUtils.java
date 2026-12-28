@@ -23,23 +23,32 @@ public final class RemoteClusterTestUtils {
      * This excludes the local match-none expression {@code *,-*}, which can retain a local group.
      */
     public static List<String[]> emptyRemoteIndexExpressions(Collection<String> knownClusters) {
+        var expressions = allClustersExcludedExpressions(knownClusters);
         String missing = "missing*";
-        var expressions = new ArrayList<String[]>();
         expressions.add(new String[] { missing + ":index" });
         expressions.add(new String[] { "-" + missing + ":*" });
-        expressions.add(new String[] { "*:*", "-*:*" });
+        addExclusions(expressions, missing);
+        return expressions;
+    }
 
-        var targets = new ArrayList<>(List.of(missing));
+    /**
+     * Returns a fresh, mutable list of expressions that exclude every selected cluster or project.
+     * Unlike CCS, CPS rejects project wildcards that match no project, even in exclusions.
+     */
+    public static List<String[]> allClustersExcludedExpressions(Collection<String> knownClusters) {
+        var expressions = new ArrayList<String[]>();
+        expressions.add(new String[] { "*:*", "-*:*" });
         if (knownClusters.isEmpty() == false) {
             String cluster = randomFrom(knownClusters);
-            targets.add(cluster);
-            targets.add(cluster.substring(0, Math.min(3, cluster.length())) + "*");
-        }
-        for (String target : targets) {
-            for (String index : List.of("*", "logs-1", "logs*")) {
-                expressions.add(new String[] { target + ":" + index, "-" + target + ":*" });
-            }
+            addExclusions(expressions, cluster);
+            addExclusions(expressions, cluster.substring(0, Math.min(3, cluster.length())) + "*");
         }
         return expressions;
+    }
+
+    private static void addExclusions(List<String[]> expressions, String target) {
+        for (String index : List.of("*", "logs-1", "logs*")) {
+            expressions.add(new String[] { target + ":" + index, "-" + target + ":*" });
+        }
     }
 }

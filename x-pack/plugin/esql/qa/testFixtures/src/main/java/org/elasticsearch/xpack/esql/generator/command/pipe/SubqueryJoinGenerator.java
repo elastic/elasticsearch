@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.generator.QueryExecutor;
 import org.elasticsearch.xpack.esql.generator.SubqueryGenerator;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator;
 import org.elasticsearch.xpack.esql.generator.command.source.FromGenerator;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.ProjectAwayColumns;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
@@ -202,7 +203,7 @@ public class SubqueryJoinGenerator implements CommandGenerator {
         String unmapped = UnmappedFieldsAttribute.ATTRIBUTE_NAME;
         Predicate<String> compared = name -> unmapped.equals(name) == false
             // The JOIN drops this placeholder: https://github.com/elastic/elasticsearch/issues/121741
-            && "<all-fields-projected>".equals(name) == false
+            && ProjectAwayColumns.ALL_FIELDS_PROJECTED.equals(name) == false
             && isLeakedFlattenedSubField(name, leftAndRight, query) == false;
         if (expected.stream().filter(compared).toList().equals(actual.stream().filter(compared).toList()) == false
             || expected.contains(unmapped) != actual.contains(unmapped)) {

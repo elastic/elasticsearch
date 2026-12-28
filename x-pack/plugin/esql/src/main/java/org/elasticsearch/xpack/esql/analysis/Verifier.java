@@ -30,6 +30,7 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.TypeResolutions;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedMetadataAttributeExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedTimestamp;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.function.Function;
@@ -546,7 +547,13 @@ public class Verifier {
             }
 
             if (p instanceof Unresolvable u) {
-                failures.add(fail(p, u.unresolvedMessage()));
+                String message = u.unresolvedMessage();
+                if (message != null) {
+                    failures.add(fail(p, message));
+                } else if (p.expressions().stream().noneMatch(UnresolvedMetadataAttributeExpression.class::isInstance)) {
+                    // Only unresolved metadata requests can rely entirely on the expression diagnostics below.
+                    failures.add(fail(p, "Unresolved plan [" + p.nodeName() + "]"));
+                }
             }
             // p is resolved, skip
             else if (p.resolved()) {

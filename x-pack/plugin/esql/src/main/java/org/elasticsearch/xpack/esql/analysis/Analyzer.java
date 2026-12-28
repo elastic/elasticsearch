@@ -284,6 +284,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.SequencedMap;
 import java.util.Set;
 import java.util.SortedMap;
@@ -763,20 +764,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             List<NamedExpression> metadata = resolveMetadata(requested, context);
             if (indexResolution == null || indexResolution.isValid() == false) {
                 String indexResolutionMessage = indexResolution == null ? "[none specified]" : indexResolution.toString();
-                if (plan.unresolvedMessage().equals(indexResolutionMessage)) {
-                    // The relation's own message already reports the index; carry the known names typed, so that only the
-                    // others are reported next to it.
-                    return requested.equals(plan.metadataFields())
-                        ? plan
-                        : new UnresolvedRelation(
-                            plan.source(),
-                            plan.indexPattern(),
-                            plan.frozen(),
-                            requested,
-                            plan.indexMode(),
-                            indexResolutionMessage,
-                            plan.telemetryLabel()
-                        );
+                // Preserve successful pattern expansions even if the index itself could not be resolved.
+                if (plan.unresolvedMessage().equals(indexResolutionMessage) && metadata.equals(plan.metadataFields())) {
+                    return plan;
                 }
                 return new UnresolvedRelation(
                     plan.source(),
@@ -803,23 +793,19 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 );
             }
 
-            if (metadata.stream().anyMatch(x -> x.resolved() == false)) {
-                return new UnresolvedRelation(
-                    plan.source(),
-                    plan.indexPattern(),
-                    plan.frozen(),
-                    metadata,
-                    plan.indexMode(),
-                    "unresolved metadata fields: " + metadata.stream().filter(x -> x.resolved() == false).toList(),
-                    plan.telemetryLabel()
-                );
-            }
-
             EsIndex esIndex = indexResolution.get();
+
+            if (metadata.stream().anyMatch(field -> field.resolved() == false)) {
+                // Only the metadata expressions need verification. Avoid flattening and sorting the mapping on this path.
+                return new UnresolvedMetadata(plan.source(), relation(plan, esIndex, NO_FIELDS), metadata);
+            }
 
             var attributes = mappingAsAttributes(plan.source(), esIndex.mapping());
             attributes.addAll(metadata.stream().map(NamedExpression::toAttribute).toList());
+            return relation(plan, esIndex, attributes.isEmpty() ? NO_FIELDS : attributes);
+        }
 
+        private static EsRelation relation(UnresolvedRelation plan, EsIndex esIndex, List<Attribute> attributes) {
             return new EsRelation(
                 plan.source(),
                 esIndex.name(),
@@ -827,7 +813,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 esIndex.originalIndices(),
                 esIndex.concreteIndices(),
                 esIndex.indexProperties(),
-                attributes.isEmpty() ? NO_FIELDS : attributes
+                attributes
             );
         }
 
@@ -982,7 +968,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 : new UnresolvedMetadata(unresolvedMetadata.source(), child, requested);
             List<NamedExpression> metadataFields = ResolveTable.resolveMetadata(requested, context);
             if (metadataFields.stream().anyMatch(f -> f.resolved() == false)) {
-                return typed; // unknown name or pattern (e.g. METADATA _bogus): left for the Verifier
+                // Keep successful expansions so the verifier reports only the remaining unknown names and patterns.
+                return new UnresolvedMetadata(unresolvedMetadata.source(), child, metadataFields);
             }
             List<NamedExpression> relationColumns = metadataFields.stream()
                 .filter(f -> MetadataAttribute.isRelationColumn(f.name()))
@@ -1274,7 +1261,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             // Validate METADATA against the fields the EQL response envelope can populate. "Unknown index" above keeps
             // precedence; metadata errors fail the query through the verifier, like FROM's unresolved-metadata path.
             String metadataError = validateEqlMetadata(requested);
-            if (metadataError != null) {
+            if (metadataError != null || requested.stream().anyMatch(field -> field.resolved() == false)) {
                 return unresolvedWith(plan, requested, metadataError);
             }
 
@@ -1325,7 +1312,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
          * (mirrors ResolveTable).
          */
         private static LogicalPlan unresolvedWith(UnresolvedEqlRelation plan, List<NamedExpression> metadata, String message) {
-            return plan.unresolvedMessage().equals(message) && metadata.equals(plan.metadataFields())
+            return Objects.equals(plan.unresolvedMessage(), message) && metadata.equals(plan.metadataFields())
                 ? plan
                 : new UnresolvedEqlRelation(
                     plan.source(),
@@ -1352,7 +1339,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         }
 
         /**
-         * Returns an error message if any declared METADATA field cannot be populated by the EQL delegate, else null.
+         * Returns an error message for known METADATA fields the EQL delegate cannot populate, else null.
          * The EQL response envelope carries only {@code _index}, {@code _id} and {@code _source} per event; FROM-known
          * fields outside that set (e.g. {@code _score}, {@code _version}) and unknown names/wildcards are rejected.
          */
@@ -1368,9 +1355,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                             errors.add("metadata field [" + ma.name() + "] is not supported by the EQL command; " + hint);
                         }
                     }
-                    // Left unresolved because no metadata name answers it: an unknown name or a wildcard (the EQL
-                    // delegate resolves no custom tags). Read pattern(), not name() — name() throws on an unresolved node.
-                    case UnresolvedMetadataAttributeExpression um -> errors.add("unknown metadata field [" + um.pattern() + "]; " + hint);
+                    case UnresolvedMetadataAttributeExpression ignored -> {
+                        // The verifier reports unknown names and patterns at their own source locations.
+                    }
                     default -> throw new IllegalStateException("Unexpected metadata type: " + metadata.getClass().getName());
                 }
             }

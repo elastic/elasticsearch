@@ -346,12 +346,23 @@ public class AnalyzerTests extends AnalyzerTestCase {
         analyzer().addIndex("missing", IndexResolution.notFound("missing"))
             .error(
                 "FROM missing METADATA _index, _bogus",
-                equalTo("Found 2 problems\nline 1:1: Unknown index [missing]\nline 1:31: Unresolved metadata pattern [_bogus]")
+                equalTo("Found 2 problems\nline 1:1: Unknown index [missing]\nline 1:31: Unknown metadata field [_bogus]")
             );
         analyzer().addIndex("missing", IndexResolution.notFound("missing"))
+            .error("FROM missing METADATA _ind*", equalTo("Found 1 problem\nline 1:1: Unknown index [missing]"));
+        analyzer().addIndex("missing", IndexResolution.notFound("missing"))
             .error(
-                "FROM missing METADATA _ind*",
-                equalTo("Found 2 problems\nline 1:1: Unknown index [missing]\nline 1:23: Unresolved metadata pattern [_ind*]")
+                "FROM missing METADATA _bad*",
+                equalTo("Found 2 problems\nline 1:1: Unknown index [missing]\nline 1:23: Unresolved metadata pattern [_bad*]")
+            );
+    }
+
+    /** Each invalid request gets one diagnostic at its own position, even alongside valid metadata. */
+    public void testInvalidMetadataFieldAndPattern() {
+        analyzer().addIndex(EsIndexGenerator.esIndex("index"))
+            .error(
+                "FROM index METADATA _index, _fake, _ttt*",
+                equalTo("Found 2 problems\nline 1:29: Unknown metadata field [_fake]\nline 1:36: Unresolved metadata pattern [_ttt*]")
             );
     }
 

@@ -31,50 +31,36 @@ public interface ExternalDistributionStrategy {
     ExternalDistributionPlan planDistribution(ExternalDistributionContext context);
 
     /**
+     * Whether the plan needs a gather boundary above the scan: it holds a {@link #hasReducingOperator reducing operator}, or an
+     * {@code INTO}, whose driver chains each report their own counts and so would return one row per driver if their exchange
+     * were collapsed. An {@code INTO} does not reduce rows, so it does not change where the scan is distributed.
+     */
+    static boolean needsGatherBoundary(PhysicalPlan plan) {
+        return hasReducingOperator(plan) || plan.anyMatch(IntoExec.class::isInstance);
+    }
+
+    /**
      * Whether the plan contains an operator that cannot simply be replicated across parallel scan drivers, because
      * each driver would run it over its own slice of the input and emit its own result: an aggregation would produce
      * one row per driver instead of one merged row, and a {@code TopN} / {@code TopNBy} / {@code LimitBy} its own
-     * slice per driver. An {@code INTO} does the same: every driver chain reports its own counts, which only a gather merges into
-     * one row. Such a plan needs a gather boundary above the scan.
+     * slice per driver. Distributing such a read has a data node reduce rows before shipping them back.
      *
      * <p>Looks at both physical nodes and the logical plan inside a {@link FragmentExec}: a UNION leaf still holds
-     * a pushed-down aggregation as a logical {@link Aggregate} in the fragment, and collapsing that leaf's exchange
-     * would drop the gather the same way collapsing an {@link AggregateExec} would.
+     * a pushed-down aggregation as a logical {@link Aggregate} in the fragment, so the physical tree alone would
+     * report no reduction.
      *
-     * <p>A plain {@code LIMIT} is deliberately not in this set: {@code LimitOperator.Factory} builds a single
-     * {@code Limiter} and hands that same instance to every driver it creates, so a limit is already enforced
-     * across all of them and stays correct without a gather.
-     *
-     * <p>{@link #hasReducingOperator(PhysicalPlan)} asks a different question (whether a hop pays) of the same
-     * operator set: a per-driver-unsafe operator both needs a gather when the scan stays local and is worth
-     * shipping after a remote reduce. The two methods must not diverge.
+     * <p>A plain {@code LIMIT} is absent on purpose: it does reduce rows, but a limit-only read is cheapest where the
+     * limit is applied once, and {@code LimitOperator.Factory} hands one {@code Limiter} to every driver it creates, so
+     * a collapsed scan stays correct without a gather.
      */
-    static boolean needsGatherBoundary(PhysicalPlan plan) {
+    static boolean hasReducingOperator(PhysicalPlan plan) {
         return plan.anyMatch(
             n -> isPerDriverUnsafePhysical(n) || (n instanceof FragmentExec fragment && fragmentHoldsPerDriverUnsafeLogical(fragment))
         );
     }
 
-    /**
-     * Whether distributing this read would have a data node reduce rows before shipping them back.
-     * Same operators as {@link #needsGatherBoundary}: a UNION child still holds its pushed-down
-     * aggregation as a logical {@link Aggregate} inside {@link FragmentExec}, so the physical tree
-     * alone would report no reduction.
-     *
-     * <p>A plain {@code Limit} is absent on purpose: it does reduce rows, but a limit-only read is
-     * cheapest where the limit is applied once, and the shared {@code Limiter} already makes a local
-     * collapse correct.
-     */
-    static boolean hasReducingOperator(PhysicalPlan plan) {
-        return needsGatherBoundary(plan);
-    }
-
     private static boolean isPerDriverUnsafePhysical(PhysicalPlan node) {
-        return node instanceof AggregateExec
-            || node instanceof IntoExec
-            || node instanceof TopNExec
-            || node instanceof TopNByExec
-            || node instanceof LimitByExec;
+        return node instanceof AggregateExec || node instanceof TopNExec || node instanceof TopNByExec || node instanceof LimitByExec;
     }
 
     private static boolean fragmentHoldsPerDriverUnsafeLogical(FragmentExec fragment) {

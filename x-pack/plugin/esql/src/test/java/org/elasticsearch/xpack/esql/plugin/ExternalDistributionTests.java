@@ -1407,15 +1407,24 @@ public class ExternalDistributionTests extends ESTestCase {
         assertTrue(ExternalDistributionStrategy.needsGatherBoundary(new FragmentExec(new LimitBy(SRC, limitExpr, external, List.of()))));
     }
 
-    /** An INTO reports counts per driver chain, like a partial aggregation, whether it writes in the fragment or after a LIMIT. */
-    public void testNeedsGatherBoundaryIncludesInto() {
+    /** An INTO needs a gather, but it does not reduce rows, so it leaves the distribution decisions of its source as they are. */
+    public void testIntoNeedsGatherBoundaryWithoutBeingReducing() {
         ExternalRelation external = createExternalRelation();
         LogicalPlan source = randomBoolean() ? external : new Limit(SRC, new Literal(SRC, 10, DataType.INTEGER), external);
         Into into = new Into(SRC, source, "dst", IntoOptions.DEFAULT);
 
         PhysicalPlan mapped = new Mapper().map(new Versioned<>(into, TransportVersion.current()));
         assertTrue(ExternalDistributionStrategy.needsGatherBoundary(mapped));
-        assertTrue(ExternalDistributionStrategy.hasReducingOperator(mapped));
+        assertFalse(ExternalDistributionStrategy.hasReducingOperator(mapped));
+    }
+
+    /** A LIMIT before an INTO keeps the limit-only path: no reducer, so the listing stays paged by the limit. */
+    public void testLimitBeforeIntoStaysLimitOnly() {
+        Limit limit = new Limit(SRC, new Literal(SRC, 10, DataType.INTEGER), createExternalRelation());
+        Into into = new Into(SRC, limit, "dst", IntoOptions.DEFAULT);
+
+        PhysicalPlan mapped = new Mapper().map(new Versioned<>(into, TransportVersion.current()));
+        assertTrue(AdaptiveStrategy.isLimitOnly(mapped));
     }
 
     public void testHasCollapsibleExternalExchangeFalseWithoutExchange() {

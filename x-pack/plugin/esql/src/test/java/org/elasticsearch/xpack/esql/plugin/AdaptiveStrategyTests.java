@@ -117,18 +117,25 @@ public class AdaptiveStrategyTests extends ESTestCase {
         assertFalse(AdaptiveStrategy.isLimitOnly(createPlanWithAggregation()));
     }
 
-    /** An INTO needs a gather, so a few splits already go to workers, which write in parallel. */
-    public void testIntoWithFewSplitsDistributes() {
-        PhysicalPlan planWithInto = intoPlan();
+    /** An INTO does not reduce rows, so a few splits stay local like they do for a plain scan. */
+    public void testIntoWithFewSplitsStaysLocal() {
         int nodes = randomIntBetween(2, 4);
-        int splits = randomIntBetween(2, nodes);
 
         ExternalDistributionPlan plan = strategy.planDistribution(
-            new ExternalDistributionContext(planWithInto, createSplits(splits), createNodes(nodes), QueryPragmas.EMPTY)
+            new ExternalDistributionContext(intoPlan(), createSplits(randomIntBetween(2, nodes)), createNodes(nodes), QueryPragmas.EMPTY)
+        );
+
+        assertFalse(plan.distributed());
+    }
+
+    public void testIntoWithManySplitsDistributes() {
+        int nodes = randomIntBetween(2, 4);
+
+        ExternalDistributionPlan plan = strategy.planDistribution(
+            new ExternalDistributionContext(intoPlan(), createSplits(nodes + 1), createNodes(nodes), QueryPragmas.EMPTY)
         );
 
         assertTrue(plan.distributed());
-        assertEquals(splits, totalAssigned(plan));
     }
 
     private static PhysicalPlan intoPlan() {
@@ -141,16 +148,6 @@ public class AdaptiveStrategyTests extends ESTestCase {
             List.of(),
             IntoExec.Mode.MERGE_STATS
         );
-    }
-
-    public void testIntoWithOneOrNoSplitsStaysLocal() {
-        PhysicalPlan planWithInto = intoPlan();
-
-        ExternalDistributionPlan plan = strategy.planDistribution(
-            new ExternalDistributionContext(planWithInto, createSplits(randomIntBetween(0, 1)), createNodes(3), QueryPragmas.EMPTY)
-        );
-
-        assertFalse(plan.distributed());
     }
 
     public void testTopNWithMultipleSplitsDistributes() {

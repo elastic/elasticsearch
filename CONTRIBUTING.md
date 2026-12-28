@@ -922,13 +922,14 @@ formatted correctly and does not include unnecessary extra changes.
 
 We typically reject PRs that appear to have come fairly directly from a LLM, or
 where any follow-up conversation appears to be copied fairly directly from a
-LLM. This includes cases where the PR description is overly verbose or otherwise
-hard to interpret, as seems to be common for LLM-driven contributions. This also
-includes cases where we see a pattern of contributions spread widely across the
-codebase. You may use LLMs to assist with your contributions, but you must add
-value to the contributions yourself too. We have access to LLMs ourselves, so
-there is little value in an external contributor acting as a simple proxy for
-one.
+LLM. This includes cases where the PR description is overly verbose or
+otherwise hard to interpret, as seems to be common for LLM-driven
+contributions. You may use LLMs to assist with your contributions, but you must
+add value to the contributions yourself too. We have access to LLMs ourselves,
+so there is little value in an external contributor acting as a simple proxy
+for one. We consider a pattern of many contributions spread widely across
+unrelated areas of the codebase as a sign that you are acting as a simple proxy
+to a LLM.
 
 We sometimes reject contributions if we find ourselves performing many review
 iterations without making enough progress. Some iteration is expected,

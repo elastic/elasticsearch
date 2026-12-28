@@ -2,7 +2,7 @@
   "esql.test_data_source_connection": {
     "documentation": {
       "url": "https://www.elastic.co/docs/reference/query-languages/esql/esql-data-federation-manage-data-sources",
-      "description": "Tests whether the supplied data source configuration can establish a live connection. The data source does not need to exist in cluster state — this endpoint is intended for validating a new configuration before saving it."
+      "description": "Tests whether the supplied data source configuration can establish a live connection. The data source does not need to exist in cluster state — this endpoint is intended for validating a new configuration before saving it. Returns an empty object on success and a 400 error carrying the failure reason otherwise."
     },
     "stability": "experimental",
     "visibility": "public",

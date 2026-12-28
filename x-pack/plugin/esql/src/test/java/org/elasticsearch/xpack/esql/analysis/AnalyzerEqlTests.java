@@ -557,6 +557,48 @@ public class AnalyzerEqlTests extends ESTestCase {
         assertThat(names(output), contains("@timestamp", "category", "ingested", "name", "pid"));
     }
 
+    public void testFullTextFunctionOnAnEqlColumnFails() {
+        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
+
+        for (String function : List.of("MATCH", "MATCH_PHRASE")) {
+            analyzer().addIndex(INDEX, "mapping-eql_test.json")
+                .error(
+                    "EQL eql_test \"process where true\" | WHERE " + function + "(name, \"cmd\")",
+                    containsString("[" + function + "] function cannot be used after EQL when it targets an indexed field")
+                );
+        }
+        analyzer().addIndex(INDEX, "mapping-eql_test.json")
+            .error(
+                "EQL eql_test \"process where true\" | WHERE name : \"cmd\"",
+                containsString("[:] operator cannot be used after EQL when it targets an indexed field")
+            );
+        for (String function : List.of("QSTR", "KQL")) {
+            analyzer().addIndex(INDEX, "mapping-eql_test.json")
+                .error(
+                    "EQL eql_test \"process where true\" | WHERE " + function + "(\"name:cmd\")",
+                    containsString("[" + function + "] function cannot be used after EQL")
+                );
+        }
+    }
+
+    public void testFullTextFunctionOnAnEqlColumnFailsInAnAggregateFilter() {
+        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
+
+        analyzer().addIndex(INDEX, "mapping-eql_test.json")
+            .error(
+                "EQL eql_test \"process where true\" | STATS c = COUNT(*) WHERE MATCH(name, \"cmd\")",
+                containsString("[MATCH] function cannot be used after EQL when it targets an indexed field")
+            );
+    }
+
+    public void testLoadAllNamesTheEqlCommand() {
+        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
+
+        analyzer().addIndex(INDEX, "mapping-eql_test.json")
+            .unmappedResolution(UnmappedResolution.LOAD_ALL)
+            .error("EQL eql_test \"process where true\"", containsString("; [EQL] is not supported yet"));
+    }
+
     private static LogicalPlan analyze(String query) {
         return analyzer().addIndex(INDEX, "mapping-eql_test.json").buildAnalyzer().analyze(TEST_PARSER.parseQuery(query));
     }

@@ -108,9 +108,11 @@ import static org.elasticsearch.xpack.esql.plugin.TransportEsqlQueryAction.getOr
  * Mirrors {@link TransportEsqlQueryAction} but delivers the schema and pages out-of-band
  * (via {@link EsqlStreamQueryRequest#streamSubscriber()}) before compute finishes, so the
  * transport task stays registered until the stream ends, which is after the consumer gets the footer, cancels or fails the stream,
- * or after the query fails. This keeps {@link org.elasticsearch.rest.action.RestCancellableNodeClient} working correctly: the task
- * remains in its close set until the stream ends, so a client disconnect issues a cancellation
- * and {@code ((CancellableTask) task)::isCancelled} flips as expected.
+ * or after the query fails. With {@code store: none} the REST layer runs it through
+ * {@link org.elasticsearch.rest.action.RestCancellableNodeClient}: the task remains in its close set until the stream ends, so a
+ * client disconnect issues a cancellation and {@code ((CancellableTask) task)::isCancelled} flips as expected. With the other modes
+ * a disconnect cancels the query only when the client cannot resume the stream, see
+ * {@link org.elasticsearch.xpack.esql.action.RestEsqlStreamQueryAction}.
  */
 public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQueryRequest, ActionResponse.Empty> {
 
@@ -281,8 +283,9 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         AtomicBoolean computeDone = new AtomicBoolean(false);
         publisher.addCloseListener(ActionListener.running(() -> {
             if (computeDone.get() == false) {
-                // The response was released while the query was still producing rows, for example because it ended at max_rows
-                // or max_bytes. The connection is still open, so nothing else would stop the query.
+                // The stream was stopped while the query was still producing rows: the response ended at max_rows or max_bytes and
+                // the rest is not stored, or the client went away. Nothing else would stop the query: after a limit the connection
+                // is still open, and a stored stream is not cancelled by the connection.
                 taskManager.cancelTaskAndDescendants(
                     (CancellableTask) task,
                     "the streaming response ended before the query finished",

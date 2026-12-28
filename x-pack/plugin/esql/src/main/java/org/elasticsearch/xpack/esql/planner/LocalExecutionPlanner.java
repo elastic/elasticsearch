@@ -205,6 +205,7 @@ import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.inference.InferenceService;
 import org.elasticsearch.xpack.esql.inference.InferenceSettings;
 import org.elasticsearch.xpack.esql.inference.completion.CompletionOperator;
+import org.elasticsearch.xpack.esql.inference.decision.DecisionOperator;
 import org.elasticsearch.xpack.esql.inference.embedding.EmbeddingOperator;
 import org.elasticsearch.xpack.esql.inference.rerank.RerankOperator;
 import org.elasticsearch.xpack.esql.inference.textembedding.TextEmbeddingOperator;
@@ -275,6 +276,7 @@ import org.elasticsearch.xpack.esql.plan.physical.UnpackDimsExec;
 import org.elasticsearch.xpack.esql.plan.physical.UriPartsExec;
 import org.elasticsearch.xpack.esql.plan.physical.UserAgentExec;
 import org.elasticsearch.xpack.esql.plan.physical.inference.CompletionExec;
+import org.elasticsearch.xpack.esql.plan.physical.inference.DecisionExec;
 import org.elasticsearch.xpack.esql.plan.physical.inference.DenseVectorExec;
 import org.elasticsearch.xpack.esql.plan.physical.inference.RerankExec;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders.ShardContext;
@@ -782,6 +784,8 @@ public class LocalExecutionPlanner {
             return planCompletion(completion, context);
         } else if (node instanceof DenseVectorExec denseVector) {
             return planDenseVector(denseVector, context);
+        } else if (node instanceof DecisionExec decision) {
+            return planDecision(decision, context);
         } else if (node instanceof SampleExec Sample) {
             return planSample(Sample, context);
         } else if (node instanceof IpLocationExec ipLoc) {
@@ -950,6 +954,31 @@ public class LocalExecutionPlanner {
 
         return source.with(
             new CompletionOperator.Factory(inferenceService, inferenceId, promptEvaluatorFactory, taskSettings, completion.timeout()),
+            outputLayout
+        );
+    }
+
+    private PhysicalOperation planDecision(DecisionExec decision, LocalExecutionPlannerContext context) {
+        PhysicalOperation source = plan(decision.child(), context);
+        String inferenceId = BytesRefs.toString(decision.inferenceId().fold(context.foldCtx()));
+        List<ExpressionEvaluator.Factory> inputEvaluators = decision.inputFields()
+            .stream()
+            .map(field -> EvalMapper.toEvaluator(context.foldCtx(), field.child(), source.layout, context.analysisRegistry()))
+            .toList();
+        assert decision.generatedAttributes().size() == decision.outputColumns().size() : "one attribute per generated column";
+        Layout outputLayout = source.layout.builder().append(decision.generatedAttributes()).build();
+        return source.with(
+            new DecisionOperator.Factory(
+                inferenceService,
+                inferenceId,
+                decision.inputFields().stream().map(Alias::name).toList(),
+                inputEvaluators,
+                decision.questions(),
+                decision.outputColumns(),
+                decision.timeout(),
+                decision.source(),
+                true
+            ),
             outputLayout
         );
     }

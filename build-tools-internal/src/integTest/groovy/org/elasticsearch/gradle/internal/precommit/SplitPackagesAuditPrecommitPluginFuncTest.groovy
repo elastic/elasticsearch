@@ -63,7 +63,7 @@ class SplitPackagesAuditPrecommitPluginFuncTest extends AbstractGradleInternalPl
 
     def "reports the owning project of a project dependency with isolated projects enabled (#buildDirLayout build dir, #libraryElements)"() {
         given:
-        applyProjectBuildDirsSettingsPlugin()
+        applyProjectDirectoriesSettingsPlugin()
         splitPackageProject("a", buildDirConfig)
         splitPackageProject("b", """
         configurations.compileClasspath.attributes {
@@ -117,7 +117,7 @@ class SplitPackagesAuditPrecommitPluginFuncTest extends AbstractGradleInternalPl
 
     def "reports the owning project of a file dependency into a project build directory"() {
         given:
-        applyProjectBuildDirsSettingsPlugin()
+        applyProjectDirectoriesSettingsPlugin()
         splitPackageProject("a")
         // a plain file dependency carries no component identity, so the owner can only be derived from the build
         // directory the classes live in
@@ -134,7 +134,7 @@ class SplitPackagesAuditPrecommitPluginFuncTest extends AbstractGradleInternalPl
 
     def "reports the classpath directory when no project owns it"() {
         given:
-        applyProjectBuildDirsSettingsPlugin()
+        applyProjectDirectoriesSettingsPlugin()
         // the "build" ancestor is not a project build directory, so it must not be used as the label either
         prebuiltClasses("vendor/build/checkout/classes")
         splitPackageProject("b", "dependencies { implementation files('../vendor/build/checkout/classes') }")
@@ -163,10 +163,10 @@ class SplitPackagesAuditPrecommitPluginFuncTest extends AbstractGradleInternalPl
         assertOutputMissing(result.output, "Build directory unknown to gradle")
     }
 
-    private void applyProjectBuildDirsSettingsPlugin() {
+    private void applyProjectDirectoriesSettingsPlugin() {
         settingsFile.text = settingsFile.text.replace(
             "id 'elasticsearch.java-toolchain'",
-            "id 'elasticsearch.java-toolchain'\n            id 'elasticsearch.project-build-dirs'"
+            "id 'elasticsearch.java-toolchain'\n            id 'elasticsearch.project-directories'"
         )
     }
 

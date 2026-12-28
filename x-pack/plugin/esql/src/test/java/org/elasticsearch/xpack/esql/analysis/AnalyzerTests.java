@@ -59,7 +59,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.IndexAnalyzerGroup;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
-import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
+import org.elasticsearch.xpack.esql.core.type.InvalidMappedRoleField;
 import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedSingleTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
@@ -149,6 +149,7 @@ import org.elasticsearch.xpack.esql.plan.logical.UriParts;
 import org.elasticsearch.xpack.esql.plan.logical.UserAgent;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.FuseScoreEval;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Completion;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Decision;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
 import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
@@ -3862,7 +3863,7 @@ public class AnalyzerTests extends AnalyzerTestCase {
 
     /**
      * When a TS source is followed by STATS, the time series merge is enforced and conflicting
-     * dimension/metric roles across indices produce an {@link InvalidMappedTsField}. Because
+     * dimension/metric roles across indices produce an {@link InvalidMappedRoleField}. Because
      * {@code mappingAsAttributes} converts it to an {@link UnsupportedAttribute} immediately,
      * any query that references the field is rejected with a clear error message.
      */
@@ -3875,11 +3876,14 @@ public class AnalyzerTests extends AnalyzerTestCase {
             false,
             (p, r) -> Map.of()
         );
-        assertThat(resolution.get().mapping().get("status"), instanceOf(InvalidMappedTsField.class));
+        assertThat(resolution.get().mapping().get("status"), instanceOf(InvalidMappedRoleField.class));
         analyzer().addIndex(resolution)
             .error(
                 "TS test | STATS avg(rate(bytes_in)) BY status",
-                containsString("Time Series Metadata conflict.  Cannot merge [METRIC] with [DIMENSION].")
+                allOf(
+                    containsString("Time Series Metadata conflict.  Cannot merge [METRIC] with [DIMENSION]."),
+                    not(containsString("Cannot use field"))
+                )
             );
     }
 
@@ -3917,7 +3921,7 @@ public class AnalyzerTests extends AnalyzerTestCase {
             false,
             (p, r) -> Map.of()
         );
-        assertThat(resolution.get().mapping().get("status"), instanceOf(InvalidMappedTsField.class));
+        assertThat(resolution.get().mapping().get("status"), instanceOf(InvalidMappedRoleField.class));
         var plan = analyzer().addIndex(resolution).query("""
             PROMQL index=test
                 step=5m start="2024-05-10T00:20:00.000Z" end="2024-05-10T00:25:00.000Z"
@@ -5335,6 +5339,80 @@ public class AnalyzerTests extends AnalyzerTestCase {
             """, containsString("query must be a valid string in RERANK, found [42]"));
     }
 
+    public void testResolveDecision() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        LogicalPlan plan = decisionBooks().query("""
+            FROM books
+            | DECISION fiction = PREDICATE("Is this fiction?"), era = CHOICE("Which era?", ["old", "new"])
+              ON title, year WITH { "inference_id" : "decision-inference-id", "confidence": true }
+            """);
+
+        Decision decision = as(as(plan, Limit.class).child(), Decision.class);
+        assertThat(decision.inferenceId(), equalTo(string("decision-inference-id")));
+        assertThat(decision.inputFields().stream().map(f -> f.child().dataType()).toList(), contains(DataType.TEXT, DataType.KEYWORD));
+        List<String> output = Expressions.names(decision.output());
+        assertThat(output.subList(output.size() - 3, output.size()), contains("fiction", "era", "era_confidence"));
+    }
+
+    public void testResolveDecisionNonStringInputsAreConvertedToString() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        for (String inputs : List.of("year", "title, year")) {
+            LogicalPlan plan = decisionBooks().query(
+                "FROM books | DECISION recent = PREDICATE(\"Is this recent?\") ON "
+                    + inputs
+                    + " WITH { \"inference_id\" : \"decision-inference-id\" }"
+            );
+
+            Decision decision = as(as(plan, Limit.class).child(), Decision.class);
+            as(decision.inputFields().getLast().child(), ToString.class);
+        }
+    }
+
+    public void testResolveDecisionInvalidTaskType() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        decisionBooks().error(
+            """
+                FROM books
+                | DECISION p = PREDICATE("P?") ON title WITH { "inference_id" : "completion-inference-id" }
+                """,
+            containsString("cannot use inference endpoint [completion-inference-id] with task type [completion] within a Decision command.")
+        );
+    }
+
+    public void testDecisionConfidenceColumnNameClash() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        String with = " WITH { \"inference_id\" : \"decision-inference-id\", \"confidence\" : true }";
+        decisionBooks().error(
+            "FROM books | DECISION era = CHOICE(\"Era?\", [\"old\", \"new\"]), era_confidence = PREDICATE(\"Sure?\") ON title" + with,
+            containsString("DECISION confidence column [era_confidence] has the same name as question [era_confidence]")
+        );
+        decisionBooks().error(
+            "FROM books | EVAL era_confidence = 1 | DECISION era = SCORE(\"Era?\", [\"old\", \"new\"]) ON title" + with,
+            containsString("DECISION confidence column [era_confidence] has the same name as an existing column; rename that column")
+        );
+        // Without the option there is no confidence column, so nothing clashes
+        decisionBooks().query("""
+            FROM books
+            | EVAL era_confidence = 1
+            | DECISION era = CHOICE("Era?", ["old", "new"]) ON title WITH { "inference_id" : "decision-inference-id" }
+            """);
+    }
+
+    /**
+     * A single input that only resolves after implicit casting is not converted to a string, so it is rejected.
+     */
+    public void testDecisionSingleInputMustBeString() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        decisionBooks().error("""
+            FROM books
+            | DECISION p = PREDICATE("P?") ON d = "2024-01-01" + 1 day WITH { "inference_id" : "decision-inference-id" }
+            """, containsString("DECISION input [d] must be a string, found [datetime]; use TO_STRING"));
+    }
+
+    private TestAnalyzer decisionBooks() {
+        return books().minimumTransportVersion(minimumVersionAtLeast(Decision.ESQL_DECISION_COMMAND));
+    }
+
     public void testResolveCompletionInferenceId() {
         LogicalPlan plan = books().query("""
             FROM books METADATA _score
@@ -6175,8 +6253,8 @@ public class AnalyzerTests extends AnalyzerTestCase {
     }
 
     public void testTsRoleConflictedMultifieldIsCleanedAfterAnalysis() {
-        // InvalidMappedTsField is not a TypeConflictedField but also throws on transport, so it must be neutralized too.
-        EsField cleanedParent = assertConflictedMultifieldIsCleaned(new InvalidMappedTsField(CONFLICTED_SUBFIELD, "role conflict"));
+        // InvalidMappedRoleField is not a TypeConflictedField but also throws on transport, so it must be neutralized too.
+        EsField cleanedParent = assertConflictedMultifieldIsCleaned(new InvalidMappedRoleField(CONFLICTED_SUBFIELD, "role conflict"));
         // The rebuilt parent keeps its keyword type so exact-match/sort still work.
         assertThat(cleanedParent, instanceOf(KeywordEsField.class));
     }
@@ -6219,10 +6297,10 @@ public class AnalyzerTests extends AnalyzerTestCase {
         return cleanedParent;
     }
 
-    /** Asserts no coordinator-only conflict field ({@link TypeConflictedField} or {@link InvalidMappedTsField}) survives anywhere. */
+    /** Asserts no coordinator-only conflict field ({@link TypeConflictedField} or {@link InvalidMappedRoleField}) survives anywhere. */
     private static void assertNoConflicts(EsField field) {
         assertThat(field, not(instanceOf(TypeConflictedField.class)));
-        assertThat(field, not(instanceOf(InvalidMappedTsField.class)));
+        assertThat(field, not(instanceOf(InvalidMappedRoleField.class)));
         if (field.getProperties() != null) {
             field.getProperties().values().forEach(AnalyzerTests::assertNoConflicts);
         }

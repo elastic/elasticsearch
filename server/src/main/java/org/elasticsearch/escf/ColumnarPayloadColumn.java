@@ -17,6 +17,7 @@ import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.ColumnarBinaryDocValuesField;
 import org.elasticsearch.sourcebatch.LuceneColumn;
+import org.elasticsearch.sourcebatch.Slicer;
 
 /**
  * The doc-values column of a field whose values the ColumNAR codec stores, for a batch in which some documents hold no value.
@@ -112,16 +113,20 @@ public final class ColumnarPayloadColumn extends LuceneBinaryColumn {
     }
 
     @Override
-    public ColumnarPayloadColumn slice(int from, int count) {
-        final EscfColumn sliced = data.sliceInternal(from, count);
-        return new ColumnarPayloadColumn(
-            sliced,
-            name(),
-            fieldType(),
-            densityOf(sliced),
-            EscfColumn.windowValidity(filter, from, count),
-            EscfColumn.windowValidity(valuelessDocs, from, count),
-            typeWhenValueless
-        );
+    public Slicer<ColumnarPayloadColumn> slicer() {
+        return new ColumnSlicer<>(data) {
+            @Override
+            ColumnarPayloadColumn wrap(int from, EscfColumn rows) {
+                return new ColumnarPayloadColumn(
+                    rows,
+                    name(),
+                    fieldType(),
+                    densityOf(rows),
+                    EscfColumn.windowValidity(filter, from, rows.docCount),
+                    EscfColumn.windowValidity(valuelessDocs, from, rows.docCount),
+                    typeWhenValueless
+                );
+            }
+        };
     }
 }

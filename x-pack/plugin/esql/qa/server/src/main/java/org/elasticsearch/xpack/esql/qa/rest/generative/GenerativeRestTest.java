@@ -1819,6 +1819,18 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         return isAllowedFailure(new FailureContext(result.exception().getMessage(), result.query(), previousCommands, currentSchema));
     }
 
+    /** Lets {@link IntoRoundTrip}, which is not a test, create the index an {@code INTO} writes to. */
+    void createIntoTarget(String name, Settings settings, String mapping) throws IOException {
+        createIndex(name, settings, mapping);
+        // The target is read back right after the write, by a search. On serverless a search runs on the replica, so the target
+        // keeps the default replica and is waited for; on a single node that replica stays unassigned, hence not green.
+        ensureYellowAndNoInitializingShards(name, "70s");
+    }
+
+    void deleteIntoTarget(String name) throws IOException {
+        deleteIndex(name);
+    }
+
     @Override
     @SuppressWarnings("unchecked")
     public QueryExecuted execute(String query, int depth) {

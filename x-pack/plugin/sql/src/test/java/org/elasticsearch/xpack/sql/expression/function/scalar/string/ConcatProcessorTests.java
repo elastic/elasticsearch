@@ -11,6 +11,7 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.Writeable.Reader;
 import org.elasticsearch.test.AbstractWireSerializingTestCase;
 import org.elasticsearch.xpack.ql.expression.gen.processor.ConstantProcessor;
+import org.elasticsearch.xpack.ql.expression.gen.processor.Processor;
 import org.elasticsearch.xpack.sql.SqlIllegalArgumentException;
 import org.elasticsearch.xpack.sql.expression.function.scalar.Processors;
 
@@ -31,7 +32,14 @@ public class ConcatProcessorTests extends AbstractWireSerializingTestCase<Concat
 
     @Override
     protected ConcatFunctionProcessor mutateInstance(ConcatFunctionProcessor instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        Processor left = instance.left();
+        Processor right = instance.right();
+        if (randomBoolean()) {
+            left = randomValueOtherThan(left, () -> new ConstantProcessor(randomRealisticUnicodeOfLengthBetween(0, 128)));
+        } else {
+            right = randomValueOtherThan(right, () -> new ConstantProcessor(randomRealisticUnicodeOfLengthBetween(0, 128)));
+        }
+        return new ConcatFunctionProcessor(left, right);
     }
 
     @Override

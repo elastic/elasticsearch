@@ -14,7 +14,6 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.test.ESTestCase;
 
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -137,7 +136,7 @@ public class CoordinatorSearchLoadTests extends ESTestCase {
 
         assertThat(load.stats().keySet(), equalTo(Set.of(B)));
         assertThat("reading does not forget", load.indices(), equalTo(2));
-        load.prune(List.of());
+        load.prune(index -> false);
         assertThat(load.indices(), equalTo(1));
         assertThat(load.stats().keySet(), equalTo(Set.of(B)));
     }
@@ -146,7 +145,7 @@ public class CoordinatorSearchLoadTests extends ESTestCase {
         clock.addAndGet(TimeUnit.HOURS.toNanos(1));
         load.charge(A, TimeUnit.SECONDS.toNanos(1), TimeUnit.SECONDS.toNanos(1), clock.get());
         load.charge(B, TimeUnit.SECONDS.toNanos(1), TimeUnit.SECONDS.toNanos(1), clock.get());
-        load.prune(List.of(A));
+        load.prune(A::equals);
         assertThat(load.stats().keySet(), equalTo(Set.of(B)));
         assertThat(load.indices(), equalTo(1));
     }

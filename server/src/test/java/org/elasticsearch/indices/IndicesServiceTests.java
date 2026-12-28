@@ -421,6 +421,23 @@ public class IndicesServiceTests extends ESSingleNodeTestCase {
     }
 
     /**
+     * A search that completes after its index was deleted charges it back. The next cluster state update drops it, as it is in no
+     * metadata.
+     */
+    public void testCoordinatorLoadOfAnIndexThatIsGoneIsPruned() {
+        IndicesService indicesService = getIndicesService();
+        Index existing = createIndex("existing", indexSettings(1, 0).build()).index();
+        Index gone = new Index("gone", "_na_");
+        indicesService.coordinatorSearchLoad()
+            .charge(existing, TimeUnit.SECONDS.toNanos(1), TimeUnit.SECONDS.toNanos(1), System.nanoTime());
+        indicesService.coordinatorSearchLoad().charge(gone, TimeUnit.SECONDS.toNanos(1), TimeUnit.SECONDS.toNanos(1), System.nanoTime());
+        assertThat(indicesService.coordinatorSearchLoad().stats().keySet(), equalTo(Set.of(existing, gone)));
+
+        createIndex("other", indexSettings(1, 0).build());
+        assertThat(indicesService.coordinatorSearchLoad().stats().keySet(), equalTo(Set.of(existing)));
+    }
+
+    /**
      * The search load of a task is charged to the shards on the node by how much their total grew since the previous task, so
      * that a shard is not charged again for results it returned before. Without growth it goes the same way as the previous task,
      * and equally until a total grows.

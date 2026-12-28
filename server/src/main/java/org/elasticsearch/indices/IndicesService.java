@@ -450,7 +450,7 @@ public class IndicesService extends AbstractLifecycleComponent
         this.indexStatsSettings = new IndexingStatsSettings(clusterService.getClusterSettings());
         this.searchStatsSettings = new SearchStatsSettings(clusterService.getClusterSettings());
         this.coordinatorSearchLoad = new CoordinatorSearchLoad(searchStatsSettings);
-        this.coordinatorLoadPruner = event -> coordinatorSearchLoad.prune(event.indicesDeleted());
+        this.coordinatorLoadPruner = event -> coordinatorSearchLoad.prune(index -> event.state().metadata().findIndex(index).isEmpty());
         this.storeMetricHolder = builder.storeMetricsHolder;
         this.directoryMetricHolderMap = builder.directoryMetricHolderMap;
         this.throttlingRecoveryService = builder.throttlingRecoveryService;

@@ -3477,10 +3477,10 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
 
     /**
      * An executor on {@code delegate} for the coordination work of the query of {@code task}. The time the query waits for it goes to
-     * {@code load}.
+     * {@code load}, and the shard tasks of the query on this node do not report it again.
      */
     public Executor coordinatorExecutor(Task task, Executor delegate, CoordinatorQueryLoad load) {
-        return queryScheduler.executor(new TaskId(clusterService.localNode().getId(), task.getId()), delegate, load, null);
+        return queryScheduler.executor(new TaskId(clusterService.localNode().getId(), task.getId()), delegate, load, new QueryLoad());
     }
 
     public CoordinatorSearchLoad coordinatorSearchLoad() {

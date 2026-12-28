@@ -10,6 +10,7 @@
 package org.elasticsearch.search.scheduling;
 
 import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.search.stats.CoordinatorSearchLoad;
 import org.elasticsearch.index.search.stats.ShardSearchStats;
@@ -22,12 +23,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.function.ToLongFunction;
+import java.util.concurrent.atomic.LongAdder;
 
 /**
- * Charges the coordination work of one query on this node to the indices it reads, split by their number of shards. Work of a query
- * that reads no index goes to {@link CoordinatorSearchLoad#chargeUnattributed}. The waiting goes to each index in full, as the
- * waiting of a shard goes to each shard with work queued.
+ * Charges the coordination work of one query on this node to the indices it reads, split by their number of shards. The share of the
+ * shards of other clusters, and the work of a query that reads no index, go to {@link CoordinatorSearchLoad#chargeUnattributed}. The
+ * waiting goes to each index in full, as the waiting of a shard goes to each shard with work queued.
  *
  * <p>What the tasks ran and waited adds up until the query is {@link #complete}, and is split once then. What is charged afterwards
  * is split as it comes. The merges of shard results are charged as they run, see {@link #mergeOf}.</p>
@@ -36,6 +37,7 @@ public final class CoordinatorQueryLoad implements TaskLoadAttribution.Target {
 
     private final CoordinatorSearchLoad node;
     private volatile Map<Index, Set<Integer>> shards = new ConcurrentHashMap<>();
+    private volatile int remoteShards;
     // guarded by this
     private long pendingNanos;
     private long pendingCpuNanos;
@@ -55,8 +57,12 @@ public final class CoordinatorQueryLoad implements TaskLoadAttribution.Target {
 
     /**
      * Replaces the shards the query reads, when it learns that some are not read after all.
+     *
+     * @param shardIds     the shards of this cluster
+     * @param remoteShards the number of shards of other clusters
      */
-    public void setShards(Collection<ShardId> shardIds) {
+    public void setShards(Collection<ShardId> shardIds, int remoteShards) {
+        this.remoteShards = remoteShards;
         Map<Index, Set<Integer>> replacement = new ConcurrentHashMap<>();
         for (ShardId shardId : shardIds) {
             replacement.computeIfAbsent(shardId.getIndex(), ignored -> ConcurrentHashMap.newKeySet()).add(shardId.id());
@@ -66,43 +72,59 @@ public final class CoordinatorQueryLoad implements TaskLoadAttribution.Target {
 
     /**
      * A target for the tasks that merge shard results. It charges each task right away to the indices whose results it took in, by how
-     * much their {@code consumed} count grew since the previous task. When none grew it splits as the previous task did, and by shards
-     * until one did.
-     *
-     * @param consumed the number of results consumed so far from each index
+     * much their number of merged results grew since the previous task, and to the work no index took for the results of other
+     * clusters. When none grew it splits as the previous task did, and by shards until one did.
      */
-    public TaskLoadAttribution.Target mergeOf(ToLongFunction<Index> consumed) {
-        Map<Index, Long> charged = new HashMap<>();
-        Map<Index, Long> weights = new HashMap<>();
-        return (nanos, cpuNanos, finishNanos) -> {
-            List<Index> indices = new ArrayList<>(shards.keySet());
-            if (indices.isEmpty()) {
-                node.chargeUnattributed(nanos, cpuNanos, finishNanos);
-                return;
+    public Merge mergeOf() {
+        return new Merge();
+    }
+
+    /**
+     * See {@link #mergeOf()}.
+     */
+    public final class Merge implements TaskLoadAttribution.Target {
+        private final Map<Index, LongAdder> merged = new ConcurrentHashMap<>();
+        private final LongAdder mergedRemote = new LongAdder();
+        // guarded by this
+        private final Map<Index, Long> charged = new HashMap<>();
+        private long chargedRemote;
+        private Map<Index, Long> weights;
+        private long remoteWeight;
+
+        /**
+         * Records that a task took in the result of {@code shardId}.
+         */
+        public void took(ShardId shardId) {
+            Set<Integer> read = shards.get(shardId.getIndex());
+            if (read != null && read.contains(shardId.id())) {
+                merged.computeIfAbsent(shardId.getIndex(), ignored -> new LongAdder()).increment();
+            } else {
+                mergedRemote.increment();
             }
-            synchronized (charged) {
-                boolean grew = false;
-                Map<Index, Long> grown = new HashMap<>();
-                for (Index index : indices) {
-                    long total = consumed.applyAsLong(index);
-                    long before = charged.getOrDefault(index, 0L);
-                    grew |= total > before;
-                    grown.put(index, Math.max(0L, total - before));
-                    charged.put(index, Math.max(before, total));
-                }
-                if (grew) {
-                    weights.clear();
-                    weights.putAll(grown);
-                }
-                ShardSearchStats.split(
-                    indices.size(),
-                    i -> weights.isEmpty() ? shards.get(indices.get(i)).size() : weights.getOrDefault(indices.get(i), 0L),
-                    nanos,
-                    cpuNanos,
-                    (i, shareNanos, shareCpuNanos) -> node.charge(indices.get(i), shareNanos, shareCpuNanos, finishNanos)
-                );
+        }
+
+        @Override
+        public synchronized void charge(long nanos, long cpuNanos, long finishNanos) {
+            boolean grew = false;
+            Map<Index, Long> grown = new HashMap<>();
+            for (Index index : shards.keySet()) {
+                LongAdder adder = merged.get(index);
+                long total = adder == null ? 0L : adder.sum();
+                long before = charged.getOrDefault(index, 0L);
+                grew |= total > before;
+                grown.put(index, Math.max(0L, total - before));
+                charged.put(index, Math.max(before, total));
             }
-        };
+            long remoteTotal = mergedRemote.sum();
+            grew |= remoteTotal > chargedRemote;
+            long remoteGrown = Math.max(0L, remoteTotal - chargedRemote);
+            chargedRemote = Math.max(chargedRemote, remoteTotal);
+            if (grew) {
+                weights = grown;
+                remoteWeight = remoteGrown;
+            }
+            split(nanos, cpuNanos, finishNanos, weights, remoteWeight);
+        }
     }
 
     /**
@@ -167,15 +189,33 @@ public final class CoordinatorQueryLoad implements TaskLoadAttribution.Target {
     }
 
     private void split(long nanos, long cpuNanos, long nowInNanos) {
+        split(nanos, cpuNanos, nowInNanos, null, 0L);
+    }
+
+    /**
+     * @param weights      the weight of each index, or {@code null} to weigh by shards
+     * @param remoteWeight the weight of the other clusters, when {@code weights} is set
+     */
+    private void split(long nanos, long cpuNanos, long nowInNanos, @Nullable Map<Index, Long> weights, long remoteWeight) {
         Map<Index, Set<Integer>> shards = this.shards;
         List<Index> indices = new ArrayList<>(shards.keySet());
-        if (indices.isEmpty()) {
-            node.chargeUnattributed(nanos, cpuNanos, nowInNanos);
-            return;
-        }
-        ShardSearchStats.split(indices.size(), i -> shards.get(indices.get(i)).size(), nanos, cpuNanos, (i, shareNanos, shareCpuNanos) -> {
-            node.charge(indices.get(i), shareNanos, shareCpuNanos, nowInNanos);
-        });
+        long remote = weights == null ? remoteShards : remoteWeight;
+        // the last part is the other clusters
+        ShardSearchStats.split(
+            indices.size() + 1,
+            i -> i == indices.size() ? remote
+                : weights == null ? shards.get(indices.get(i)).size()
+                : weights.getOrDefault(indices.get(i), 0L),
+            nanos,
+            cpuNanos,
+            (i, shareNanos, shareCpuNanos) -> {
+                if (i == indices.size()) {
+                    node.chargeUnattributed(shareNanos, shareCpuNanos, nowInNanos);
+                } else {
+                    node.charge(indices.get(i), shareNanos, shareCpuNanos, nowInNanos);
+                }
+            }
+        );
     }
 
     private void splitWaiting(long waitedInNanos, long nowInNanos) {

@@ -12,13 +12,13 @@ package org.elasticsearch.index.search.stats;
 import org.elasticsearch.common.metrics.ExponentiallyWeightedMovingRate;
 import org.elasticsearch.index.Index;
 
-import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 
 /**
  * The recent load, CPU and waiting of the coordination work of queries on this node, per index, as moving rates in threads with the
@@ -100,15 +100,12 @@ public final class CoordinatorSearchLoad {
     }
 
     /**
-     * Forgets the indices that are gone, and those whose rates decayed to nothing.
+     * Forgets the indices that are {@code gone}, and those whose rates decayed to nothing.
      */
-    public void prune(Collection<Index> deleted) {
+    public void prune(Predicate<Index> gone) {
         long now = nanoClock.getAsLong();
-        for (Index index : deleted) {
-            byIndex.remove(index);
-        }
         for (Index index : byIndex.keySet()) {
-            byIndex.computeIfPresent(index, (ignored, rates) -> rates.isNegligible(now) ? null : rates);
+            byIndex.computeIfPresent(index, (ignored, rates) -> gone.test(index) || rates.isNegligible(now) ? null : rates);
         }
     }
 

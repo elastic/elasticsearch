@@ -12,6 +12,7 @@ package org.elasticsearch.search;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.util.concurrent.TaskExecutionTimeTrackingEsThreadPoolExecutor;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexService;
@@ -19,11 +20,15 @@ import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.search.stats.SearchStats;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.indices.IndicesService;
+import org.elasticsearch.indices.TestSystemIndexDescriptor;
+import org.elasticsearch.indices.TestSystemIndexPlugin;
+import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.aggregations.AggregationBuilders;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
 
+import java.util.Collection;
 import java.util.Set;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
@@ -38,6 +43,11 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
  */
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 0)
 public class SearchLoadIT extends ESIntegTestCase {
+
+    @Override
+    protected Collection<Class<? extends Plugin>> nodePlugins() {
+        return CollectionUtils.appendToCopy(super.nodePlugins(), TestSystemIndexPlugin.class);
+    }
 
     public void testShardTasksChargeTheShardsTheySearch() throws Exception {
         String dataNode = internalCluster().startNode(
@@ -163,6 +173,35 @@ public class SearchLoadIT extends ESIntegTestCase {
         // reported with the stats of the node, in total and per index
         var nodeStats = clusterAdmin().prepareNodesStats(coordinator).setIndices(true).get().getNodes().get(0).getIndices();
         assertThat(nodeStats.getSearch().getTotal().getCoordinatorLoadRate(), greaterThan(0.0));
+    }
+
+    /**
+     * Searches on system indices are not measured.
+     */
+    public void testSearchesOnSystemIndicesAreNotMeasured() throws Exception {
+        internalCluster().startNode();
+        String coordinator = internalCluster().startCoordinatingOnlyNode(Settings.EMPTY);
+        assertThat(
+            prepareIndex(TestSystemIndexDescriptor.INDEX_NAME).setSource("k", "v")
+                .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+                .get()
+                .status()
+                .getStatus(),
+            equalTo(201)
+        );
+        ensureGreen();
+        for (int i = 0; i < 20; i++) {
+            var response = client(coordinator).prepareSearch(TestSystemIndexDescriptor.INDEX_NAME).get();
+            try {
+                assertNoFailures(response);
+                assertThat(response.getHits().getTotalHits().value(), equalTo(1L));
+            } finally {
+                response.decRef();
+            }
+        }
+        var coordinatorLoad = internalCluster().getInstance(IndicesService.class, coordinator).coordinatorSearchLoad();
+        assertThat(coordinatorLoad.stats().isEmpty(), equalTo(true));
+        assertThat(coordinatorLoad.totalChargedNanos(), equalTo(0L));
     }
 
     /**

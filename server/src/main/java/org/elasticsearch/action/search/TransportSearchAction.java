@@ -2407,8 +2407,9 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         ) {
             // system searches have no attributes and are not measured. The shards that can_match skips are not read
             if (searchRequestAttributes != null) {
+                List<ShardId> localShards = coordinatorShards(shardIterators, searchRequest.getLocalClusterAlias());
                 task.coordinatorLoadIfUnset(() -> new CoordinatorQueryLoad(searchService.coordinatorSearchLoad()))
-                    .setShards(coordinatorShards(shardIterators, searchRequest.getLocalClusterAlias()));
+                    .setShards(localShards, (int) shardIterators.stream().filter(it -> it.skip() == false).count() - localShards.size());
             }
             if (preFilter) {
                 // only for aggs we need to contact shards even if there are no matches

@@ -95,9 +95,7 @@ public class CoordinatorQueryLoadTests extends ESTestCase {
             load.addShard(new ShardId(A, i));
         }
         load.addShard(new ShardId(B, 0));
-        AtomicLong consumedA = new AtomicLong();
-        AtomicLong consumedB = new AtomicLong();
-        var merge = load.mergeOf(index -> index.equals(A) ? consumedA.get() : consumedB.get());
+        var merge = load.mergeOf();
 
         // nothing consumed yet: by shards, three to one
         merge.charge(seconds(4), seconds(4), clock.get());
@@ -105,7 +103,7 @@ public class CoordinatorQueryLoadTests extends ESTestCase {
         assertThat(ratio(), closeTo(3.0, 1e-9));
 
         // only B's results were taken in
-        consumedB.addAndGet(2);
+        took(merge, B, 2);
         merge.charge(seconds(2), seconds(2), clock.get());
         // A has 3s and B has 1s + 2s
         assertThat(ratio(), closeTo(1.0, 1e-9));
@@ -115,12 +113,53 @@ public class CoordinatorQueryLoadTests extends ESTestCase {
         assertThat(ratio(), closeTo(3.0 / 6.0, 1e-9));
 
         // both grew, by three and one
-        consumedA.addAndGet(3);
-        consumedB.addAndGet(1);
+        took(merge, A, 3);
+        took(merge, B, 1);
         merge.charge(seconds(4), seconds(4), clock.get());
         // A has 3s + 3s, B has 6s + 1s
         assertThat(ratio(), closeTo(6.0 / 7.0, 1e-9));
         assertThat(node.totalChargedNanos(), equalTo(seconds(13)));
+    }
+
+    private static void took(CoordinatorQueryLoad.Merge merge, Index index, int results) {
+        for (int i = 0; i < results; i++) {
+            merge.took(new ShardId(index, 0));
+        }
+    }
+
+    /**
+     * The shards of other clusters weigh as much as the others, and their share is not charged to any index.
+     */
+    public void testShardsOfOtherClustersAreUnattributed() {
+        CoordinatorQueryLoad load = new CoordinatorQueryLoad(node);
+        load.setShards(List.of(new ShardId(A, 0), new ShardId(B, 0)), 2);
+        load.charge(seconds(4), seconds(4), clock.get());
+        load.complete(clock.get());
+        assertThat(ratio(), closeTo(1.0, 1e-9));
+        assertThat(node.totalChargedNanos(), equalTo(seconds(4)));
+        // each index has a quarter, and the other clusters have the other half
+        double indexRate = node.stats().get(A).getCoordinatorLoadRate();
+        assertThat(node.unattributed().getCoordinatorLoadRate() / indexRate, closeTo(2.0, 1e-9));
+    }
+
+    /**
+     * A merge that took in results of other clusters only charges the work no index took.
+     */
+    public void testMergesOfResultsOfOtherClustersAreUnattributed() {
+        CoordinatorQueryLoad load = new CoordinatorQueryLoad(node);
+        load.setShards(List.of(new ShardId(A, 0)), 1);
+        var merge = load.mergeOf();
+        merge.took(new ShardId(new Index("remote", "remote-uuid"), 0));
+        merge.charge(seconds(2), seconds(2), clock.get());
+        assertThat(node.stats().isEmpty(), equalTo(true));
+        double unattributedRate = node.unattributed().getCoordinatorLoadRate();
+        assertThat(unattributedRate, greaterThan(0.0));
+
+        // then only a result of A
+        took(merge, A, 1);
+        merge.charge(seconds(2), seconds(2), clock.get());
+        assertThat(node.stats().get(A).getCoordinatorLoadRate(), equalTo(unattributedRate));
+        assertThat(node.unattributed().getCoordinatorLoadRate(), equalTo(unattributedRate));
     }
 
     public void testSetShardsReplacesTheShardsOfTheQuery() {
@@ -129,7 +168,7 @@ public class CoordinatorQueryLoadTests extends ESTestCase {
             load.addShard(new ShardId(A, i));
         }
         load.addShard(new ShardId(B, 0));
-        load.setShards(List.of(new ShardId(B, 0), new ShardId(B, 1)));
+        load.setShards(List.of(new ShardId(B, 0), new ShardId(B, 1)), 0);
         load.charge(seconds(2), seconds(1), clock.get());
         load.complete(clock.get());
         assertThat(node.stats().keySet(), equalTo(Set.of(B)));

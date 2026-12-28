@@ -15,6 +15,8 @@ import org.elasticsearch.test.AbstractWireSerializingTestCase;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 public class RetentionLeaseStatsWireSerializingTests extends AbstractWireSerializingTestCase<RetentionLeaseStats> {
 
@@ -41,7 +43,32 @@ public class RetentionLeaseStatsWireSerializingTests extends AbstractWireSeriali
 
     @Override
     protected RetentionLeaseStats mutateInstance(RetentionLeaseStats instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        RetentionLeases retentionLeases = instance.retentionLeases();
+        long primaryTerm = retentionLeases.primaryTerm();
+        long version = retentionLeases.version();
+        List<RetentionLease> leases = new ArrayList<>(retentionLeases.leases());
+        switch (between(0, 2)) {
+            case 0 -> primaryTerm = randomValueOtherThan(primaryTerm, () -> randomLongBetween(1, Long.MAX_VALUE));
+            case 1 -> version = randomValueOtherThan(version, () -> randomNonNegativeLong());
+            case 2 -> {
+                if (leases.isEmpty() || randomBoolean()) {
+                    Set<String> ids = leases.stream().map(RetentionLease::id).collect(Collectors.toSet());
+                    String id = randomValueOtherThanMany(ids::contains, () -> randomAlphaOfLength(8));
+                    leases.add(
+                        new RetentionLease(
+                            id,
+                            randomLongBetween(SequenceNumbers.NO_OPS_PERFORMED, Long.MAX_VALUE),
+                            randomNonNegativeLong(),
+                            randomAlphaOfLength(8)
+                        )
+                    );
+                } else {
+                    leases.remove(between(0, leases.size() - 1));
+                }
+            }
+            default -> throw new AssertionError("Illegal randomisation branch");
+        }
+        return new RetentionLeaseStats(new RetentionLeases(primaryTerm, version, leases));
     }
 
     @Override

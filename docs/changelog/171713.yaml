@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+  - 159952
+pr: 171713
+summary: Report each invalid `METADATA` request once
+type: bug

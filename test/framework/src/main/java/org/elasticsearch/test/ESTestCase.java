@@ -2870,6 +2870,8 @@ public abstract class ESTestCase extends LuceneTestCase {
         return secureRandomFips;
     }
 
+    public static final String TEST_TIMEOUT_SETTING = "tests.framework.timeout";
+
     /**
      * Various timeouts in various REST APIs default to 30s, and many tests do not care about such timeouts, but must specify some value
      * anyway when constructing the corresponding transport/action request instance since we would prefer to avoid having implicit defaults
@@ -2894,15 +2896,15 @@ public abstract class ESTestCase extends LuceneTestCase {
     public static final TimeValue SAFE_AWAIT_TIMEOUT = overridableTimeout(TimeValue.timeValueSeconds(10));
 
     /**
-     * Returns {@code defaultTimeout}, unless {@code tests.await_timeout} is set. The property value is a number of seconds, for example
-     * {@code -Dtests.await_timeout=3000}. It is read once, when this class is initialized.
+     * Returns {@code defaultTimeout}, unless {@code tests.framework.timeout} is set. The property value is a time value, for example
+     * {@code -Dtests.framework.timeout=3000s}.
      */
     static TimeValue overridableTimeout(TimeValue defaultTimeout) {
-        final String raw = System.getProperty("tests.await_timeout");
+        final String raw = System.getProperty(TEST_TIMEOUT_SETTING);
         if (raw == null || raw.isBlank()) {
             return defaultTimeout;
         }
-        return TimeValue.timeValueSeconds(Long.parseLong(raw.trim()));
+        return TimeValue.parseTimeValue(raw.trim(), TEST_TIMEOUT_SETTING);
     }
 
     /**

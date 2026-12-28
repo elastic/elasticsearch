@@ -459,3 +459,8 @@ tests:
   - :modules:data-streams:yamlRestTest
   method: test {yaml=data_stream/240_data_stream_settings/Test dry run}
   issue: https://github.com/elastic/elasticsearch/issues/171715
+- class: org.elasticsearch.datastreams.DataStreamsClientYamlTestSuiteIT
+  tasks:
+  - :modules:data-streams:yamlRestTest
+  method: test {yaml=data_stream/80_resolve_index_data_streams/Resolve index with indices, aliases, and data streams}
+  issue: https://github.com/elastic/elasticsearch/issues/171717

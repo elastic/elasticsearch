@@ -71,12 +71,14 @@ import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.Abs;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
+import org.elasticsearch.xpack.esql.into.IntoOptions;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
@@ -1402,6 +1404,27 @@ public class ExternalDistributionTests extends ESTestCase {
             ExternalDistributionStrategy.needsGatherBoundary(new FragmentExec(new TopNBy(SRC, external, List.of(), limitExpr, List.of())))
         );
         assertTrue(ExternalDistributionStrategy.needsGatherBoundary(new FragmentExec(new LimitBy(SRC, limitExpr, external, List.of()))));
+    }
+
+    /** An INTO that writes in the fragment reports counts per driver chain, like a partial aggregation. */
+    public void testNeedsGatherBoundaryIncludesIntoInFragment() {
+        ExternalRelation external = createExternalRelation();
+        Into into = new Into(SRC, external, "dst", IntoOptions.DEFAULT);
+        Mapper mapper = new Mapper();
+
+        PhysicalPlan mapped = mapper.map(new Versioned<>(into, TransportVersion.current()));
+        assertTrue(ExternalDistributionStrategy.needsGatherBoundary(mapped));
+        assertTrue(ExternalDistributionStrategy.hasReducingOperator(mapped));
+    }
+
+    /** After a LIMIT the write runs once on the coordinator, so the scan keeps its collapsed limit-only path. */
+    public void testNeedsGatherBoundaryExcludesIntoAfterLimit() {
+        ExternalRelation external = createExternalRelation();
+        Limit limit = new Limit(SRC, new Literal(SRC, 10, DataType.INTEGER), external);
+        Into into = new Into(SRC, limit, "dst", IntoOptions.DEFAULT);
+
+        PhysicalPlan mapped = new Mapper().map(new Versioned<>(into, TransportVersion.current()));
+        assertFalse(ExternalDistributionStrategy.needsGatherBoundary(mapped));
     }
 
     public void testHasCollapsibleExternalExchangeFalseWithoutExchange() {

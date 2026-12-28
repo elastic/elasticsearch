@@ -47,7 +47,9 @@ import static org.hamcrest.Matchers.equalTo;
 public class IntoExternalSourceIT extends AbstractExternalDataSourceIT {
 
     private static final String DESTINATION = "dest-into-external";
-    private static final List<String> DISTRIBUTION_MODES = List.of("round_robin", "adaptive");
+    private static final List<String> DISTRIBUTION_MODES = List.of("coordinator_only", "round_robin", "adaptive");
+
+    private final Map<String, Path> dirs = new HashMap<>();
 
     @Override
     protected Collection<Class<? extends Plugin>> formatPlugins() {
@@ -121,6 +123,42 @@ public class IntoExternalSourceIT extends AbstractExternalDataSourceIT {
         refresh(DESTINATION);
         try (var response = run(request("FROM " + DESTINATION + " | STATS c = COUNT(*), m = MIN(value)"))) {
             assertThat(singleValue(getValuesList(response)), equalTo(List.of(expected, 11)));
+        }
+    }
+
+    public void testLimitBeforeInto() throws Exception {
+        List<Integer> rowsPerFile = writeFiles("limited");
+        String dataset = registerDataset("into_limited", glob("limited"), Map.of());
+        long limit = randomLongBetween(1, total(rowsPerFile));
+
+        try (var response = run(request("FROM " + dataset + " | LIMIT " + limit + " | INTO " + DESTINATION))) {
+            assertStats(response, limit, limit);
+        }
+    }
+
+    /** More files than one page of the listing, so the scan continues past its first splits. */
+    public void testManyFilesAreAllWritten() throws Exception {
+        Path dir = dir("many");
+        dirs.put("many", dir);
+        Path template = writeParquet(dir.resolve("part_0.parquet"), 3, 1024);
+        int files = randomIntBetween(1_100, 1_300);
+        for (int f = 1; f < files; f++) {
+            Files.copy(template, dir.resolve("part_" + f + ".parquet"));
+        }
+        String dataset = registerDataset("into_many", glob("many"), Map.of());
+
+        try (var response = run(request("FROM " + dataset + " | INTO " + DESTINATION))) {
+            assertStats(response, 3L * files, 3L * files);
+        }
+    }
+
+    /** A scan that stays on the coordinator runs several drivers, whose counts are still gathered into the one result row. */
+    public void testCoordinatorOnlyReturnsOneRow() throws Exception {
+        List<Integer> rowsPerFile = writeFiles("coordinator_only");
+        String dataset = registerDataset("into_coordinator_only", glob("coordinator_only"), Map.of());
+
+        try (var response = run(request("FROM " + dataset + " | INTO " + DESTINATION, "coordinator_only"))) {
+            assertStats(response, total(rowsPerFile), total(rowsPerFile));
         }
     }
 
@@ -224,7 +262,10 @@ public class IntoExternalSourceIT extends AbstractExternalDataSourceIT {
     }
 
     private EsqlQueryRequest request(String query) {
-        String mode = randomFrom(DISTRIBUTION_MODES);
+        return request(query, randomFrom(DISTRIBUTION_MODES));
+    }
+
+    private EsqlQueryRequest request(String query, String mode) {
         Settings pragmas = Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), mode).build();
         var request = syncEsqlQueryRequest(query);
         request.pragmas(new QueryPragmas(pragmas));
@@ -238,17 +279,15 @@ public class IntoExternalSourceIT extends AbstractExternalDataSourceIT {
         return dir;
     }
 
-    private final Map<String, Path> dirs = new HashMap<>();
-
     private String glob(String name) {
         return StoragePath.fileUri(dirs.get(name)) + "/*.parquet";
     }
 
-    /** Writes at least two Parquet files with a random number of rows and returns the row count of each. */
+    /** Writes Parquet files with a random number of rows and returns the row count of each. */
     private List<Integer> writeFiles(String name) throws Exception {
         Path dir = dir(name);
         dirs.put(name, dir);
-        int files = randomIntBetween(2, 6);
+        int files = randomIntBetween(1, 6);
         List<Integer> rowsPerFile = new ArrayList<>();
         for (int f = 0; f < files; f++) {
             int rows = randomIntBetween(1, 400);

@@ -23,7 +23,9 @@ import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSetting
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.Order;
+import org.elasticsearch.xpack.esql.into.IntoOptions;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
@@ -113,6 +115,30 @@ public class AdaptiveStrategyTests extends ESTestCase {
         LogicalPlan limitInFragment = new Limit(Source.EMPTY, limitExpr, EsqlTestUtils.emptySource());
         assertFalse(AdaptiveStrategy.isLimitOnly(new FragmentExec(limitInFragment)));
         assertFalse(AdaptiveStrategy.isLimitOnly(createPlanWithAggregation()));
+    }
+
+    /** An INTO writes in the fragment, so a few splits already go to workers, which write in parallel. */
+    public void testIntoWithFewSplitsDistributes() {
+        PhysicalPlan planWithInto = new FragmentExec(new Into(Source.EMPTY, EsqlTestUtils.emptySource(), "dst", IntoOptions.DEFAULT));
+        int nodes = randomIntBetween(2, 4);
+        int splits = randomIntBetween(2, nodes);
+
+        ExternalDistributionPlan plan = strategy.planDistribution(
+            new ExternalDistributionContext(planWithInto, createSplits(splits), createNodes(nodes), QueryPragmas.EMPTY)
+        );
+
+        assertTrue(plan.distributed());
+        assertEquals(splits, totalAssigned(plan));
+    }
+
+    public void testIntoWithOneOrNoSplitsStaysLocal() {
+        PhysicalPlan planWithInto = new FragmentExec(new Into(Source.EMPTY, EsqlTestUtils.emptySource(), "dst", IntoOptions.DEFAULT));
+
+        ExternalDistributionPlan plan = strategy.planDistribution(
+            new ExternalDistributionContext(planWithInto, createSplits(randomIntBetween(0, 1)), createNodes(3), QueryPragmas.EMPTY)
+        );
+
+        assertFalse(plan.distributed());
     }
 
     public void testTopNWithMultipleSplitsDistributes() {

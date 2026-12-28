@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
@@ -33,7 +34,8 @@ public interface ExternalDistributionStrategy {
      * Whether the plan contains an operator that cannot simply be replicated across parallel scan drivers, because
      * each driver would run it over its own slice of the input and emit its own result: an aggregation would produce
      * one row per driver instead of one merged row, and a {@code TopN} / {@code TopNBy} / {@code LimitBy} its own
-     * slice per driver. Such a plan needs a gather boundary above the scan.
+     * slice per driver. An {@code INTO} that writes inside the fragment does the same: every driver chain reports its own
+     * counts, which only a gather merges into one row. Such a plan needs a gather boundary above the scan.
      *
      * <p>Looks at both physical nodes and the logical plan inside a {@link FragmentExec}: a UNION leaf still holds
      * a pushed-down aggregation as a logical {@link Aggregate} in the fragment, and collapsing that leaf's exchange
@@ -76,6 +78,10 @@ public interface ExternalDistributionStrategy {
     }
 
     private static boolean isPerDriverUnsafeLogical(LogicalPlan node) {
-        return node instanceof Aggregate || node instanceof TopN || node instanceof TopNBy || node instanceof LimitBy;
+        return node instanceof Aggregate
+            || node instanceof Into
+            || node instanceof TopN
+            || node instanceof TopNBy
+            || node instanceof LimitBy;
     }
 }

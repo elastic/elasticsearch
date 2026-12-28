@@ -4871,12 +4871,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         // rowBudget bounds OUTPUT rows, not input rows. Cap the input batch when input maps 1:1 to
         // output, or when skip_row drops or fallible predicate casts must preserve the LIMIT
         // boundary so rows past LIMIT are neither cast (STRICT) nor charged to error budgets.
-        // Side-effect-free filtered scans still decode full batchSize batches.
+        // Side-effect-free filtered AS_READ scans still decode full batchSize batches.
         boolean exactInputOutput = useLateMaterialization == false && emitter == RowEmitter.AS_READ;
         boolean hasErrorSideEffects = rowDropHelper != null || stagedPredicateEval || hasFalliblePredicateCast;
-        int effectiveBatch = (exactInputOutput || hasErrorSideEffects) && rowBudget != FormatReader.NO_LIMIT
-            ? Math.min(batchSize, rowBudget)
-            : batchSize;
+        boolean capInput = exactInputOutput || emitter != RowEmitter.AS_READ || hasErrorSideEffects;
+        int effectiveBatch = capInput && rowBudget != FormatReader.NO_LIMIT ? Math.min(batchSize, rowBudget) : batchSize;
         int rowsToRead = groupRows.nextBatch(effectiveBatch, rowsRemainingInGroup);
         // Captured before the row counts are subtracted: the in-block index of the first row this
         // batch is about to emit. The row-position injector uses it to compute file-global ids.
@@ -5264,7 +5263,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 survivorCount = result.finalCount();
                 positions = result.finalPositions();
                 rowsEliminatedByLateMaterialization += (rowsToRead - survivorCount);
-                capByBudget = emitter == RowEmitter.AS_READ && rowBudget != FormatReader.NO_LIMIT && rowBudget <= survivorCount;
+                capByBudget = emitter == RowEmitter.AS_READ
+                    && rowBudget != FormatReader.NO_LIMIT
+                    && rowBudget > 0
+                    && rowBudget <= survivorCount;
                 emitCount = capByBudget ? rowBudget : survivorCount;
                 if (capByBudget) {
                     for (int col = 0; col < columnInfos.length; col++) {
@@ -5316,7 +5318,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
                 survivorCount = count;
                 positions = pos;
-                capByBudget = emitter == RowEmitter.AS_READ && rowBudget != FormatReader.NO_LIMIT && rowBudget <= survivorCount;
+                capByBudget = emitter == RowEmitter.AS_READ
+                    && rowBudget != FormatReader.NO_LIMIT
+                    && rowBudget > 0
+                    && rowBudget <= survivorCount;
                 emitCount = capByBudget ? rowBudget : survivorCount;
                 if (pos != null) {
                     // Compact predicate blocks once directly to emitCount.

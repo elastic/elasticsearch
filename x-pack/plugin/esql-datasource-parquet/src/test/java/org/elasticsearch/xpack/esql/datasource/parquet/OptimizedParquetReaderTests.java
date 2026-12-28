@@ -66,6 +66,8 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.hamcrest.Matchers.equalTo;
 
@@ -1386,8 +1388,8 @@ public class OptimizedParquetReaderTests extends ESTestCase {
             return groups;
         });
 
-        java.util.concurrent.atomic.AtomicBoolean inNext = new java.util.concurrent.atomic.AtomicBoolean(false);
-        java.util.concurrent.atomic.AtomicLong chargedInNext = new java.util.concurrent.atomic.AtomicLong();
+        AtomicBoolean inNext = new AtomicBoolean(false);
+        AtomicLong chargedInNext = new AtomicLong();
         LimitedBreaker breaker = new LimitedBreaker("exact-budget-proj-cap", ByteSizeValue.ofMb(64)) {
             @Override
             public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
@@ -1442,6 +1444,7 @@ public class OptimizedParquetReaderTests extends ESTestCase {
         for (String p : payloads) {
             assertThat(p, equalTo("ok"));
         }
+        // 10 matching rows (<< 64 KiB) vs decoding all 1,024 rows (~1,014 * 200 B > 200 KiB).
         assertTrue(
             "expected projection decode capped at 10 rows, but charged " + chargedInNext.get() + " bytes",
             chargedInNext.get() < 64L * 1024L

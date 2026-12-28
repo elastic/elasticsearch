@@ -470,6 +470,29 @@ public class ParquetListExpandTests extends ESTestCase {
     }
 
     /**
+     * With a pushed filter and a LIMIT, expansion must not decode or cast scalar columns on
+     * source rows past the LIMIT under STRICT.
+     */
+    public void testLimitWithFilterDoesNotCastScalarPastLimit() throws IOException {
+        List<List<Elem>> rows = IntStream.range(0, 20).mapToObj(i -> List.of(new Elem((long) i, "ok"))).toList();
+        int rowLimit = 5;
+        byte[] file = write("standard", rows, 20, 100, i -> i < rowLimit ? "7" : "bad_code");
+        List<DatasetField> declared = List.of(
+            DatasetField.value("id", DataType.LONG, false),
+            DatasetField.value("code", DataType.INTEGER, true),
+            DatasetField.value("items.x", DataType.LONG, true)
+        );
+        FormatReader reader = reader(X, S).withPushedFilter(new ParquetPushedExpressions(List.of(idIn(0, 15))))
+            .withDeclaredTypeColumns(Set.of("code"));
+        FormatReadContext ctx = contextBuilder(List.of("id", "code", "items.x"), 100).readSchema(declared)
+            .errorPolicy(ErrorPolicy.STRICT)
+            .rowLimit(rowLimit)
+            .build();
+        List<String> out = read(reader, storage(file), ctx);
+        assertEquals(List.of("0,7,0", "1,7,1", "2,7,2", "3,7,3", "4,7,4"), out);
+    }
+
+    /**
      * A pushed filter runs on file rows: batches without a survivor skip their elements, others filter them, a row group the
      * statistics exclude is never read, and one they prove matches keeps every row.
      */

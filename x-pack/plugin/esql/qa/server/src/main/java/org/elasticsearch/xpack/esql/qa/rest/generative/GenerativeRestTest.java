@@ -1515,7 +1515,7 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
             || subqueryBodies(beforeHighlight).stream().anyMatch(body -> KEEP_OR_STATS_PATTERN.matcher(body).find());
     }
 
-    /** The text inside the parentheses of each subquery of a {@code FROM}. Nested subqueries are part of the outer one. */
+    /** The text of each complete subquery of a {@code FROM}. Nested subqueries are part of the outer one. */
     static List<String> subqueryBodies(String query) {
         List<String> bodies = new ArrayList<>();
         Matcher subquery = SUBQUERY_IN_FROM_PATTERN.matcher(query);
@@ -1523,6 +1523,7 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         while (subquery.find(end)) {
             int depth = 0;
             boolean inString = false;
+            boolean closed = false;
             end = query.length();
             for (int i = subquery.start(); i < query.length(); i++) {
                 char c = query.charAt(i);
@@ -1538,10 +1539,14 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
                     depth++;
                 } else if (c == ')' && --depth == 0) {
                     end = i + 1;
+                    closed = true;
                     break;
                 }
             }
-            bodies.add(query.substring(subquery.start(), end));
+            // A subquery that is cut before its closing parenthesis is not one the query went through
+            if (closed) {
+                bodies.add(query.substring(subquery.start(), end));
+            }
         }
         return bodies;
     }

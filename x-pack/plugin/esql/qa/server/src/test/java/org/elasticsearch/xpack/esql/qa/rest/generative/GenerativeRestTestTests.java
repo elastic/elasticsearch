@@ -589,6 +589,13 @@ public class GenerativeRestTestTests extends ESTestCase {
         assertFalse(allowsHighlightError(HIGHLIGHT_FIELD_NOT_SEARCHABLE, query));
     }
 
+    public void testHighlightNoOnInsideSubqueryIsNotAllowed() {
+        // The KEEP narrows all of the input of this HIGHLIGHT, so a missing field is not the bug
+        String query = "from (from a | keep txt | HIGHLIGHT \"foo\"), b | keep highlight_txt";
+        assertFalse(allowsHighlightError(HIGHLIGHT_NO_FIELDS, query));
+        assertFalse(allowsHighlightError(HIGHLIGHT_FIELD_NOT_SEARCHABLE, query));
+    }
+
     public void testHighlightNoOnErrorIsAllowedForSubqueryTestsOnly() {
         String query = "row a = 1 | stats c = count(*) | rename c as k | lookup join lu on k" + HIGHLIGHT_NO_ON;
         String error = "Found 1 problem\nline 1:" + (query.lastIndexOf("HIGHLIGHT") + 1) + ": " + HIGHLIGHT_NO_FIELDS;

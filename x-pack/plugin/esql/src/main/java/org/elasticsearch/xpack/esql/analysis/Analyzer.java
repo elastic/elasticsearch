@@ -157,6 +157,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToText;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToUnsignedLong;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvCount;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
 import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
 import org.elasticsearch.xpack.esql.expression.function.vector.VectorFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
@@ -1694,7 +1695,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                         failures,
                         context.maxBranchCountPerMerge(),
                         context.maxBranchCountPerMergeLimitSource(),
-                        PromqlCommand.enableTsMetaFunctions(context.minimumVersion())
+                        PromqlCommand.enableTsMetaFunctions(context.minimumVersion()),
+                        AbstractTimeSeriesMetadataFunction.roots(context.indexResolution().values())
                     );
                     if (failures.hasFailures()) {
                         throw new VerificationException(failures);

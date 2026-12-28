@@ -56,6 +56,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.stream.Stream;
 
 import static org.elasticsearch.xpack.esql.common.Failure.fail;
 
@@ -435,7 +436,11 @@ public class PromqlCommand extends UnaryPlan
             && minimumVersion.supports(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
     }
 
-    public void verify(Failures failures, int maxBranches, String limitSource, boolean enableTsMetaFunctions) {
+    /**
+     * Verifies the PromQL plan. {@code roots} are the passthrough objects of the queried indices, below which a label is also named
+     * by its path, see {@link AbstractTimeSeriesMetadataFunction#labelName}.
+     */
+    public void verify(Failures failures, int maxBranches, String limitSource, boolean enableTsMetaFunctions, List<String> roots) {
         LogicalPlan p = promqlPlan();
         boolean hasStep = step.value() != null;
         boolean hasRangeAndBuckets = start.value() != null && end.value() != null && buckets.value() != null;
@@ -597,12 +602,19 @@ public class PromqlCommand extends UnaryPlan
                         failures.add(fail(lp, "PromQL vector matching is not enabled in this build [{}]", lp.sourceText()));
                         return;
                     }
-                    if (matchesOnMetricName(binaryOperator.match())) {
+                    if (enableTsMetaFunctions && matchesOnMetricName(binaryOperator.match(), roots)) {
                         // Only an index that stores the metric name as a dimension, as Prometheus remote write does, holds
-                        // __name__ in a label set. Elsewhere it is null on both sides, so different metrics would match.
+                        // __name__ in its time series metadata. Elsewhere it is absent on both sides, so different metrics
+                        // would match.
                         failures.add(fail(lp, "vector matching on [__name__] is not supported [{}]", lp.sourceText()));
                         return;
                     }
+                    // The on(...) and group_x(...) labels surface as output columns.
+                    VectorMatch match = binaryOperator.match();
+                    Stream.concat(
+                        match.filter() == VectorMatch.Filter.ON ? match.filterLabels().stream() : Stream.of(),
+                        match.groupingLabels().stream()
+                    ).map(PromqlLabels::labelName).distinct().forEach(label -> checkBuiltInColumnCollision(lp, label, failures));
                     if (binaryOperator instanceof VectorBinarySet == false
                         && binaryOperator.hasMismatchedLabelSets()
                         && EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled() == false) {
@@ -1053,10 +1065,12 @@ public class PromqlCommand extends UnaryPlan
     /**
      * Whether a match pairs or copies series by the metric name: {@code on (...)}, {@code group_left (...)} or
      * {@code group_right (...)} listing {@code __name__}. {@code ignoring (__name__)} only drops it from the signature.
+     * A label may be written by its path below one of the {@code roots}, as the translation reads it.
      */
-    private static boolean matchesOnMetricName(VectorMatch match) {
-        return (match.filter() == VectorMatch.Filter.ON && match.filterLabels().contains(LabelMatcher.NAME))
-            || match.groupingLabels().contains(LabelMatcher.NAME);
+    private static boolean matchesOnMetricName(VectorMatch match, List<String> roots) {
+        Predicate<String> metricName = label -> LabelMatcher.NAME.equals(AbstractTimeSeriesMetadataFunction.labelName(label, roots));
+        return (match.filter() == VectorMatch.Filter.ON && match.filterLabels().stream().anyMatch(metricName))
+            || match.groupingLabels().stream().anyMatch(metricName);
     }
 
     private static boolean containsVectorMatch(LogicalPlan plan) {

@@ -1676,6 +1676,95 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    /**
+     * The labels of a matched vector, read back from columns, still match the typed labels another operand reads from the source,
+     * as does a label value a function generates, a string.
+     */
+    public void testPromqlMatchingOnMatchedOperand() {
+        assumeTrue(
+            "PromQL time series metadata functions are required",
+            EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()
+        );
+        String index = "promql-matching-on-matched-operand";
+        createPromqlMatchingIndex(index, "shard", "type=long,time_series_dimension=true");
+        indexPromqlSample(index, "cluster", "prod", "shard", 1, "tx", 3.0, "rx", 2.0);
+        indexPromqlSample(index, "cluster", "prod", "shard", 2, "tx", 5.0, "rx", 4.0);
+        refresh(index);
+        String matched = "(tx / on(shard) group_left sum by (shard) (rx))";
+        for (String expression : List.of(matched + " * on(shard) rx", matched + " * rx", "rx * on(shard) " + matched)) {
+            assertRowsAnyOrder(promqlQuery(index, expression) + " | KEEP result", List.of(List.of(3.0), List.of(5.0)));
+        }
+        String generated = "sum by (shard) (label_replace(tx, \"shard\", \"1\", \"\", \"\")) * on(shard) rx";
+        assertRowsAnyOrder(promqlQuery(index, generated) + " | KEEP result", List.of(List.of(16.0)));
+    }
+
+    /** {@code or} drops a series of its right side that a matched vector on its left already holds, whatever the label types. */
+    public void testPromqlUnionOfMatchedOperand() {
+        assumeTrue(
+            "PromQL time series metadata functions are required",
+            EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()
+        );
+        String index = "promql-union-of-matched-operand";
+        createPromqlMatchingIndex(index, "shard", "type=long,time_series_dimension=true");
+        indexPromqlSample(index, "cluster", "prod", "shard", 1, "tx", 3.0, "rx", 2.0);
+        indexPromqlSample(index, "cluster", "prod", "shard", 2, "tx", 5.0, "rx", 4.0);
+        refresh(index);
+        String expression = "(tx / on(shard) group_left sum by (shard) (rx)) or tx";
+        assertRowsAnyOrder(promqlQuery(index, expression) + " | KEEP result", List.of(List.of(1.5), List.of(1.25)));
+    }
+
+    /** A numeric label read back from a matched vector as text still matches the same label held by another operand as a number. */
+    public void testPromqlMatchingNumericLabelAcrossNestedJoins() {
+        assumeTrue(
+            "PromQL time series metadata functions are required",
+            EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()
+        );
+        String index = "promql-matching-across-nested-joins";
+        createPromqlMatchingIndex(index, "shard", "type=long,time_series_dimension=true", "cost", "type=double,time_series_metric=gauge");
+        indexPromqlSample(index, "cluster", "prod", "shard", 1, "tx", 2.0, "rx", 3.0, "cost", 4.0);
+        refresh(index);
+        String expression = "(tx + on(shard) rx) * on(shard) sum by (shard) (cost)";
+        assertRowsAnyOrder(promqlQuery(index, expression) + " | KEEP result", List.of(List.of(20.0)));
+    }
+
+    /** A {@code group_left} label the one side lacks is absent from the result, and leaves a label nested below its name alone. */
+    public void testPromqlGroupLeftOfAbsentLabelBesideNestedLabel() {
+        assumeTrue(
+            "PromQL time series metadata functions are required",
+            EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()
+        );
+        String index = "promql-group-left-absent-label";
+        createPromqlMatchingIndex(
+            index,
+            "host.name",
+            "type=keyword,time_series_dimension=true",
+            "info",
+            "type=double,time_series_metric=gauge"
+        );
+        indexPromqlSample(index, "cluster", "prod", "host.name", "p", "tx", 3.0);
+        indexPromqlSample(index, "cluster", "prod", "info", 2.0);
+        refresh(index);
+        String query = promqlQuery(index, "tx * on(cluster) group_left(host) info") + " | KEEP result, _timeseries";
+        assertRowsAnyOrder(query, List.of(List.of(6.0, "{\"host\":{\"name\":\"p\"}}")));
+    }
+
+    private void createPromqlMatchingIndex(String index, String... dimensions) {
+        List<String> mapping = new ArrayList<>(List.of("@timestamp", "type=date", "cluster", "type=keyword,time_series_dimension=true"));
+        mapping.addAll(List.of(dimensions));
+        mapping.addAll(List.of("tx", "type=double,time_series_metric=gauge", "rx", "type=double,time_series_metric=gauge"));
+        assertAcked(
+            indicesAdmin().prepareCreate(index)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.mode", "time_series")
+                        .putList("index.routing_path", "cluster")
+                        .put("index.time_series.start_time", "2024-05-10T00:00:00Z")
+                        .put("index.time_series.end_time", "2024-05-10T01:00:00Z")
+                )
+                .setMapping(mapping.toArray(String[]::new))
+        );
+    }
+
     /** A label {@code group_left} copies from the one side matches the same label read from the source, keyword or long. */
     public void testPromqlMatchingOnCopiedLabel() {
         assumeTrue(

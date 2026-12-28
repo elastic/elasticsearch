@@ -172,6 +172,10 @@ public class PromqlVectorMatchingIT extends RestEsqlTestCase {
             "PromQL time series metadata functions are required",
             hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.capabilityName()))
         );
+        assumeTrue(
+            "operands match on their time series metadata",
+            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.PROMQL_BINARY_INDEPENDENT_JOIN.capabilityName()))
+        );
         assertPromqlError("PROMQL index=k8s step=10m result=(network.eth0.tx * on (cluster) network.eth0.rx)", "found a duplicate row");
         assertPromqlError(
             "PROMQL index=k8s step=10m result=(sum without (pod) (network.eth0.tx * on (cluster) network.eth0.rx))",

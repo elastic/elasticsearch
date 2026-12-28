@@ -40,6 +40,7 @@ import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapFootprint;
 import org.elasticsearch.xpack.esql.datasources.spi.QueryAdmission;
+import org.elasticsearch.xpack.esql.datasources.spi.RowGroupIo;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 
 import java.io.ByteArrayInputStream;
@@ -60,6 +61,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 
 /**
  * Holds pre-fetched metadata for a Parquet file's row groups: column indexes, offset indexes, and
@@ -235,6 +237,42 @@ final class PreloadedRowGroupMetadata implements Releasable {
         @Nullable ParquetIoWatermark ioWatermark,
         @Nullable FooterByteCache footerBytes
     ) {
+        return preloadOffsetIndexes(
+            footer,
+            visitedRowGroups,
+            flatProjectedColumns,
+            storageObject,
+            breaker,
+            ioWatermark,
+            footerBytes,
+            QueryAdmission.DEFAULT_ACQUIRE_TIMEOUT_MS
+        );
+    }
+
+    /**
+     * Same as {@link #preloadOffsetIndexes(ParquetMetadata, Set, Set, StorageObject, CircuitBreaker,
+     * ParquetIoWatermark, FooterByteCache)} with an explicit watermark admission timeout for tests.
+     *
+     * <p>Callers must not hold {@link ParquetIoWatermark} permits when calling this method:
+     * {@code ParquetColumnExtractor.materialize} runs it before dispatching column prefetches.
+     * When all merged ranges are served from heap-backed {@link FooterByteCache}, the watermark is
+     * skipped completely. Otherwise, contention on {@link ParquetIoWatermark#tryAdmit} waits on
+     * {@link ParquetIoWatermark#admitAsync} (bounded by {@code admitTimeoutMs}, cancelled promptly
+     * on {@link StorageRetryCancellation} or bound {@link RowGroupIo} cancellation, and refused
+     * immediately when {@link InlineCompletionDrain#draining()} is true) instead of dropping back
+     * to much larger whole-chunk reads.
+     */
+    @Nullable
+    static PreloadedRowGroupMetadata preloadOffsetIndexes(
+        ParquetMetadata footer,
+        Set<Integer> visitedRowGroups,
+        Set<String> flatProjectedColumns,
+        @Nullable StorageObject storageObject,
+        CircuitBreaker breaker,
+        @Nullable ParquetIoWatermark ioWatermark,
+        @Nullable FooterByteCache footerBytes,
+        long admitTimeoutMs
+    ) {
         if (storageObject == null || visitedRowGroups.isEmpty() || flatProjectedColumns.isEmpty()) {
             return null;
         }
@@ -331,11 +369,44 @@ final class PreloadedRowGroupMetadata implements Releasable {
             return null;
         }
         ParquetIoWatermark.AdmitHold hold = null;
-        if (ioWatermark != null) {
+        RowGroupIo lease = null;
+        if (ioWatermark != null && allCoveredByFooterCache(storageObject, merged, footerBytes) == false) {
             hold = ioWatermark.tryAdmit(mergedBytes);
             if (hold == null) {
-                logger.debug("Deferred OffsetIndex preload [{}] bytes denied by IO watermark, falling back", mergedBytes);
-                return null;
+                lease = new RowGroupIo();
+                storageObject.bindRowGroup(lease);
+                try {
+                    hold = admitOffsetIndexHold(ioWatermark, mergedBytes, lease, admitTimeoutMs);
+                } catch (TaskCancelledException | CancellationException e) {
+                    dropHoldAndClearOwner(ioWatermark, null, lease);
+                    throw e;
+                } catch (ElasticsearchTimeoutException e) {
+                    boolean leaseCancelled = lease.isCancelled();
+                    dropHoldAndClearOwner(ioWatermark, null, lease);
+                    if (leaseCancelled || StorageRetryCancellation.isCancelled()) {
+                        throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+                    }
+                    if (InlineCompletionDrain.draining() || Thread.currentThread().isInterrupted()) {
+                        throw e;
+                    }
+                    logger.debug(
+                        "Deferred OffsetIndex preload [{}] bytes timed out waiting for IO watermark, falling back: {}",
+                        mergedBytes,
+                        e.getMessage()
+                    );
+                    return null;
+                } catch (Exception e) {
+                    boolean leaseCancelled = lease.isCancelled();
+                    dropHoldAndClearOwner(ioWatermark, null, lease);
+                    if (leaseCancelled || StorageRetryCancellation.isCancelled()) {
+                        throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+                    }
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw e;
+                    }
+                    logger.debug("Deferred OffsetIndex preload [{}] bytes failed IO watermark admission, falling back: {}", mergedBytes, e);
+                    return null;
+                }
             }
         }
         CoalescedRangeReader.CoalescedRangeResult fetched;
@@ -351,15 +422,15 @@ final class PreloadedRowGroupMetadata implements Releasable {
             );
             fetched = awaitCoalescedCancellable(started, QueryAdmission.DEFAULT_ACQUIRE_TIMEOUT_MS);
         } catch (TaskCancelledException | CancellationException e) {
-            if (hold != null) {
-                hold.drop();
-            }
+            dropHoldAndClearOwner(ioWatermark, hold, lease);
             throw e;
         } catch (Exception e) {
-            if (hold != null) {
-                hold.drop();
+            boolean leaseCancelled = lease != null && lease.isCancelled();
+            dropHoldAndClearOwner(ioWatermark, hold, lease);
+            if (leaseCancelled || StorageRetryCancellation.isCancelled()) {
+                throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
             }
-            if (Thread.currentThread().isInterrupted() || StorageRetryCancellation.isCancelled()) {
+            if (Thread.currentThread().isInterrupted()) {
                 throw e;
             }
             if (e instanceof ElasticsearchTimeoutException && InlineCompletionDrain.draining()) {
@@ -401,14 +472,133 @@ final class PreloadedRowGroupMetadata implements Releasable {
                 }
             }
         } finally {
-            if (hold != null) {
-                hold.drop();
-            }
+            dropHoldAndClearOwner(ioWatermark, hold, lease);
         }
         if (offsetIndexes.isEmpty()) {
             return null;
         }
         return new PreloadedRowGroupMetadata(Map.of(), offsetIndexes, footer.getFileMetaData().getSchema());
+    }
+
+    private static boolean allCoveredByFooterCache(
+        StorageObject storageObject,
+        List<CoalescedRangeReader.MergedRange> merged,
+        @Nullable FooterByteCache footerBytes
+    ) {
+        if (footerBytes == null || footerBytes.activeStore().isHeapBacked() == false) {
+            return false;
+        }
+        for (CoalescedRangeReader.MergedRange mr : merged) {
+            if (mr.length() <= 0L
+                || mr.length() > Integer.MAX_VALUE
+                || CoalescedRangeReader.isCoveredByFooterCache(storageObject, mr.offset(), (int) mr.length(), footerBytes) == false) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static ParquetIoWatermark.AdmitHold admitOffsetIndexHold(
+        ParquetIoWatermark ioWatermark,
+        long mergedBytes,
+        RowGroupIo lease,
+        long admitTimeoutMs
+    ) {
+        if (InlineCompletionDrain.draining()) {
+            throw new ElasticsearchTimeoutException("OffsetIndex watermark admission from a grant continuation; refusing to wait");
+        }
+        if (StorageRetryCancellation.isCancelled() || lease.isCancelled()) {
+            throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+        }
+        AtomicBoolean abandoned = new AtomicBoolean();
+        BooleanSupplier ambient = StorageRetryCancellation.current();
+        BooleanSupplier captured = ambient == null ? () -> false : ambient;
+        BooleanSupplier cancel = () -> abandoned.get() || captured.getAsBoolean() || lease.isCancelled();
+        CompletableFuture<ParquetIoWatermark.AdmitHold> future = new CompletableFuture<>();
+        ioWatermark.admitAsync(mergedBytes, lease, cancel, Runnable::run).addListener(ActionListener.wrap(granted -> {
+            if (abandoned.get()) {
+                dropHoldAndClearOwner(ioWatermark, granted, lease);
+                return;
+            }
+            if (future.complete(granted) == false) {
+                dropHoldAndClearOwner(ioWatermark, granted, lease);
+                return;
+            }
+            if (abandoned.get()) {
+                dropHoldAndClearOwner(ioWatermark, granted, lease);
+            }
+        }, future::completeExceptionally));
+        try {
+            long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(admitTimeoutMs);
+            while (true) {
+                if (StorageRetryCancellation.isCancelled() || lease.isCancelled()) {
+                    throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+                }
+                long remainingMs = remainingMs(deadlineNanos);
+                long waitMs = remainingMs <= 0L ? 0L : Math.min(50L, remainingMs);
+                try {
+                    return future.get(waitMs, TimeUnit.MILLISECONDS);
+                } catch (TimeoutException e) {
+                    if (remainingMs <= 0L) {
+                        throw new ElasticsearchTimeoutException(
+                            "timed out after [{}]ms waiting for OffsetIndex IO watermark admission of [{}] bytes",
+                            e,
+                            admitTimeoutMs,
+                            mergedBytes
+                        );
+                    }
+                } catch (CancellationException e) {
+                    throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+                } catch (ExecutionException e) {
+                    if (lease.isCancelled() || StorageRetryCancellation.isCancelled()) {
+                        throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
+                    }
+                    Throwable cause = e.getCause() == null ? e : e.getCause();
+                    if (cause instanceof RuntimeException runtime) {
+                        throw runtime;
+                    }
+                    throw new ElasticsearchException("OffsetIndex IO watermark admission failed", cause);
+                }
+            }
+        } catch (Throwable t) {
+            abandoned.set(true);
+            FutureUtils.cancel(future);
+            ioWatermark.nodeByteBudget().wakeWaiters();
+            ParquetIoWatermark.AdmitHold late = peekCompletedHold(future);
+            dropHoldAndClearOwner(ioWatermark, late, lease);
+            throw t;
+        }
+    }
+
+    @Nullable
+    private static ParquetIoWatermark.AdmitHold peekCompletedHold(CompletableFuture<ParquetIoWatermark.AdmitHold> future) {
+        if (future.isDone() && future.isCompletedExceptionally() == false && future.isCancelled() == false) {
+            try {
+                return future.getNow(null);
+            } catch (CancellationException | CompletionException ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static void dropHoldAndClearOwner(
+        @Nullable ParquetIoWatermark ioWatermark,
+        @Nullable ParquetIoWatermark.AdmitHold hold,
+        @Nullable RowGroupIo lease
+    ) {
+        if (hold != null) {
+            hold.drop();
+        }
+        if (lease != null) {
+            lease.finish();
+            if (ioWatermark != null) {
+                ioWatermark.clearOwner(lease);
+            }
+        }
     }
 
     /**

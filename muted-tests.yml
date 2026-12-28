@@ -449,3 +449,8 @@ tests:
   - :x-pack:plugin:ilm:javaRestTest
   method: testCcrAndIlmWithRollover {targetCluster=FOLLOWER}
   issue: https://github.com/elastic/elasticsearch/issues/171697
+- class: org.elasticsearch.xpack.security.authz.microsoft.MicrosoftGraphAuthzPluginIT
+  tasks:
+  - :x-pack:plugin:security:qa:microsoft-graph-authz-tests:javaRestTest
+  method: testAuthenticationSuccessful
+  issue: https://github.com/elastic/elasticsearch/issues/171693

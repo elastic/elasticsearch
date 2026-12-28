@@ -22,12 +22,10 @@ import org.elasticsearch.action.support.replication.TransportReplicationAction;
 import org.elasticsearch.cluster.action.shard.ShardStateAction;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.project.ProjectResolver;
-import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Tuple;
-import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndicesService;
@@ -111,8 +109,14 @@ public class TransportShardRefreshAction extends TransportReplicationAction<
             ShardRefreshReplicaRequest replicaRequest = new ShardRefreshReplicaRequest(shardRequest.shardId(), refreshResult);
             replicaRequest.setParentTask(shardRequest.getParentTask());
             logger.trace("{} refresh request executed on primary", primary.shardId());
-            final IndexShardRoutingTable routingTable = primary.getReplicationGroup().getRoutingTable();
-            return new UnpromotableRefreshPrimaryResult(replicaRequest, new ReplicationResponse(), routingTable, refreshResult);
+            final var unpromotableRequest = new UnpromotableShardRefreshRequest(
+                // built while we hold the primary permit because `getReplicationGroup` requires primary mode
+                primary.getReplicationGroup().getRoutingTable(),
+                refreshResult.primaryTerm(),
+                refreshResult.generation(),
+                false
+            );
+            return new UnpromotableRefreshPrimaryResult(replicaRequest, new ReplicationResponse(), unpromotableRequest);
         }));
     }
 
@@ -153,18 +157,15 @@ public class TransportShardRefreshAction extends TransportReplicationAction<
 
     // refreshes the search shards after the primary permit is released, so that waiting for them does not hold up a primary relocation
     private class UnpromotableRefreshPrimaryResult extends PrimaryResult<ShardRefreshReplicaRequest, ReplicationResponse> {
-        private final IndexShardRoutingTable routingTable;
-        private final Engine.RefreshResult refreshResult;
+        private final UnpromotableShardRefreshRequest unpromotableRequest;
 
         UnpromotableRefreshPrimaryResult(
             ShardRefreshReplicaRequest replicaRequest,
             ReplicationResponse response,
-            IndexShardRoutingTable routingTable,
-            Engine.RefreshResult refreshResult
+            UnpromotableShardRefreshRequest unpromotableRequest
         ) {
             super(replicaRequest, response);
-            this.routingTable = routingTable;
-            this.refreshResult = refreshResult;
+            this.unpromotableRequest = unpromotableRequest;
         }
 
         @Override
@@ -172,7 +173,7 @@ public class TransportShardRefreshAction extends TransportReplicationAction<
             transportService.sendRequest(
                 transportService.getLocalNode(),
                 TransportUnpromotableShardRefreshAction.NAME,
-                new UnpromotableShardRefreshRequest(routingTable, refreshResult.primaryTerm(), refreshResult.generation(), false),
+                unpromotableRequest,
                 new ActionListenerResponseHandler<>(ActionListener.wrap(r -> listener.onResponse(null), e -> {
                     addShardFailure(e);
                     listener.onResponse(null);
@@ -185,7 +186,7 @@ public class TransportShardRefreshAction extends TransportReplicationAction<
             final var shardInfo = replicationResponse.getShardInfo();
             final var failures = Arrays.copyOf(shardInfo.getFailures(), shardInfo.getFailures().length + 1);
             failures[failures.length - 1] = new ReplicationResponse.ShardInfo.Failure(
-                routingTable.shardId(),
+                unpromotableRequest.shardId(),
                 null,
                 e,
                 ExceptionsHelper.status(e),

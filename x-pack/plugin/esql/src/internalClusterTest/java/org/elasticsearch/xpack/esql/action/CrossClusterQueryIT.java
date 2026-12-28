@@ -148,7 +148,6 @@ public class CrossClusterQueryIT extends AbstractCrossClusterTestCase {
 
         var emptyExpressions = emptyIndexExpressions();
         emptyExpressions.add(new String[] { remoteIndex, "-" + REMOTE_CLUSTER_1 + ":*" });
-        emptyExpressions.add(new String[] { "missing*:index" });
         for (String[] expressions : emptyExpressions) {
             String query = "FROM " + Strings.arrayToCommaDelimitedString(expressions);
             try (var response = runQuery(query, true)) {

@@ -123,6 +123,7 @@ import static org.elasticsearch.action.ResolvedIndexExpression.LocalIndexResolut
 import static org.elasticsearch.action.ResolvedIndexExpression.LocalIndexResolutionResult.SUCCESS;
 import static org.elasticsearch.cluster.metadata.DataStreamTestHelper.newInstance;
 import static org.elasticsearch.test.ActionListenerUtils.anyActionListener;
+import static org.elasticsearch.test.RemoteClusterTestUtils.emptyRemoteIndexExpressions;
 import static org.elasticsearch.test.TestMatchers.throwableWithMessage;
 import static org.elasticsearch.xpack.core.security.authz.IndicesAndAliasesResolverField.NO_INDEX_PLACEHOLDER;
 import static org.elasticsearch.xpack.core.security.authz.IndicesAndAliasesResolverField.NO_INDICES_OR_ALIASES_ARRAY;
@@ -1369,11 +1370,8 @@ public class IndicesAndAliasesResolverTests extends ESTestCase {
 
     public void testSearchWithNoMatchingRemoteClusters() {
         var authorized = buildAuthorizedIndices(user, TransportSearchAction.TYPE.name());
-        for (String[] expressions : List.of(
-            new String[] { "remote:indexName", "-remote:*" },
-            new String[] { "missing*:indexName" },
-            new String[] { "-missing*:*" }
-        )) {
+        for (String[] expressions : emptyRemoteIndexExpressions(Set.of("remote", "other_remote"))) {
+            String pattern = String.join(",", expressions);
             for (boolean ignoreUnavailable : List.of(false, true)) {
                 var lenientOptions = IndicesOptions.fromOptions(ignoreUnavailable, true, true, false);
                 var allowed = new SearchRequest(expressions).indicesOptions(lenientOptions);
@@ -1381,8 +1379,8 @@ public class IndicesAndAliasesResolverTests extends ESTestCase {
 
                 var strictOptions = IndicesOptions.fromOptions(ignoreUnavailable, false, true, false);
                 var strict = new SearchRequest(expressions).indicesOptions(strictOptions);
-                var exception = expectThrows(IndexNotFoundException.class, () -> resolveIndices(strict, authorized));
-                assertEquals(RestStatus.NOT_FOUND, exception.status());
+                var exception = expectThrows(IndexNotFoundException.class, pattern, () -> resolveIndices(strict, authorized));
+                assertEquals(pattern, RestStatus.NOT_FOUND, exception.status());
             }
         }
     }

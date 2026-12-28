@@ -356,27 +356,8 @@ public abstract class AbstractMultiClustersTestCase extends ESTestCase {
 
     /** Returns a fresh, mutable list of expressions that select no CCS targets. */
     protected final List<String[]> emptyIndexExpressions() {
-        return emptyIndexExpressions(remoteClusterAlias());
-    }
-
-    protected static List<String[]> emptyIndexExpressions(List<String> knownClusters) {
-        var patterns = new ArrayList<>(List.of("*,-*", "*:*,-*:*"));
-
-        var clusters = new ArrayList<>(List.of("fake*"));
-
-        if (knownClusters.isEmpty() == false) {
-            String cluster = randomFrom(knownClusters);
-            clusters.add(cluster);
-            clusters.add(cluster.substring(0, Math.min(3, cluster.length())) + "*");
-        }
-
-        for (String target : clusters) {
-            String excludeTarget = ",-" + target + ":*";
-            for (String index : List.of("*", "logs-1", "logs*")) {
-                patterns.add(target + ":" + index + excludeTarget);
-            }
-        }
-
-        return patterns.stream().map(Strings::commaDelimitedListToStringArray).collect(Collectors.toCollection(ArrayList::new));
+        var expressions = RemoteClusterTestUtils.emptyRemoteIndexExpressions(remoteClusterAlias());
+        expressions.add(new String[] { "*", "-*" });
+        return expressions;
     }
 }

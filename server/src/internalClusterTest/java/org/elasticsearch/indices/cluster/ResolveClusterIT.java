@@ -600,7 +600,6 @@ public class ResolveClusterIT extends AbstractMultiClustersTestCase {
 
         var emptyExpressions = emptyIndexExpressions();
         emptyExpressions.add(new String[] { remoteIndex, "-" + REMOTE_CLUSTER_1 + ":*" });
-        emptyExpressions.add(new String[] { "no_matching_cluster*:foo" });
         var strict = IndicesOptions.fromOptions(randomBoolean(), false, true, false);
         for (String[] expressions : emptyExpressions) {
             String pattern = Strings.arrayToCommaDelimitedString(expressions);

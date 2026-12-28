@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.elasticsearch.test.RemoteClusterTestUtils.emptyRemoteIndexExpressions;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
@@ -215,14 +216,11 @@ public class RemoteClusterAwareTests extends ESTestCase {
     public void testGroupClusterIndicesAllRemoteExcluded() {
         RemoteClusterAwareTest remoteClusterAware = new RemoteClusterAwareTest();
         Set<String> remoteClusterNames = Set.of("cluster1", "cluster2", "some-cluster3");
-        for (String[] expressions : List.of(
-            new String[] { "cluster1:logs", "-cluster1:*" },
-            new String[] { "*:logs", "-some*:*", "-cluster*:*", "-cluster1:*" },
-            new String[] { "missing*:logs" },
-            new String[] { "-missing*:*" }
-        )) {
+        var emptyExpressions = emptyRemoteIndexExpressions(remoteClusterNames);
+        emptyExpressions.add(new String[] { "*:logs", "-some*:*", "-cluster*:*", "-cluster1:*" });
+        for (String[] expressions : emptyExpressions) {
             Map<String, List<String>> grouped = remoteClusterAware.groupClusterIndices(remoteClusterNames, expressions);
-            assertEquals(Map.of(), grouped);
+            assertEquals(String.join(",", expressions), Map.of(), grouped);
             // This is actually a check for mutability, this is what many code paths do even for empty map
             assertNull(grouped.remove(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY));
         }

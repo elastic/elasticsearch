@@ -118,8 +118,6 @@ public final class RemoteClusterService extends RemoteClusterAware
      * @param returnLocalAll whether to support the _all functionality needed by _search
      *        (See https://github.com/elastic/elasticsearch/pull/33899). If true, and no indices are specified,
      *        then a map containing only the local cluster with an empty index array is returned.
-     *        If false, omitted indices and the explicit match-none expression ({@code *,-*}) produce an empty map.
-     *        Match-none also produces an empty map if wildcard expansion is disabled and {@code allow_no_indices} is true.
      * @return a new mutable map from cluster alias to its {@link OriginalIndices} (can be empty)
      */
     Map<String, OriginalIndices> groupIndices(
@@ -135,6 +133,9 @@ public final class RemoteClusterService extends RemoteClusterAware
             }
             return originalIndicesMap;
         }
+        // Search & field-caps expect *,-* when returnLocalAll is true because this will throw IndexNotFoundException when
+        // allow_no_indices=false.
+        // If we returned empty here, it would pass the check which is incorrect, so we preserve none-expression for that case.
         if (IndexNameExpressionResolver.isNoneExpression(indices)
             && (returnLocalAll == false || (indicesOptions.expandWildcardExpressions() == false && indicesOptions.allowNoIndices()))) {
             // Security can rewrite a request to match none even when wildcard expansion is disabled.

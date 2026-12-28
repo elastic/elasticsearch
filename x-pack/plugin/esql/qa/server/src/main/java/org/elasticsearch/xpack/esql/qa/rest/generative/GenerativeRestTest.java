@@ -149,6 +149,9 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
             // form "[X] function/operator cannot be used after from <pattern>" (explicit index list) or
             // "cannot be used after FROM" (uppercase, when FROM * expands to include parquet indices).
             "(?:(?:\\[(?:KQL|QSTR|MATCH|MATCH_PHRASE|KNN)] function)|(?:\\[:\\] operator)) cannot be used after (?:FROM|from .+)",
+            // A FROM pattern that also matches datasets reads its columns from a union, so a search on a text column can't use
+            // the field's mapped analyzer and is rejected. The generator can't tell whether a wildcard matches datasets.
+            "(?:(?:\\[(?:MATCH|MATCH_PHRASE)] function)|(?:\\[:\\] operator)) cannot search column \\[.*\\] after subqueries in FROM",
             // https://github.com/elastic/elasticsearch/issues/159358
             // CHANGE_POINT + STATS + INLINE STATS causes the physical plan optimizer to lose the
             // $$field$converted_to$type reference that ExternalSourceResolver introduces when merging

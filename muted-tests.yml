@@ -329,11 +329,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testTripFailsQueryWithoutPartialResults
   issue: https://github.com/elastic/elasticsearch/issues/166996
-- class: org.elasticsearch.xpack.esql.qa.multi_node.EsqlSpecEqlIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:multi-node:csvSpecTests
-  method: test {csv-spec:eql.sampleSimpleIpAsKey}
-  issue: https://github.com/elastic/elasticsearch/issues/167064
 - class: org.elasticsearch.repositories.gcs.GoogleCloudStorageBlobContainerStatsTests
   tasks:
   - :modules:repository-gcs:test
@@ -526,3 +521,13 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: test {csv-spec:unmapped-type-conflicts.typeConflictPartiallyUnmappedTextFieldNotLoaded}
   issue: https://github.com/elastic/elasticsearch/issues/171652
+- class: org.elasticsearch.xpack.encryption.NodeWithoutPasswordIT
+  tasks:
+  - :x-pack:plugin:encryption:internalClusterTest
+  method: testMasterEligibleNodeAdmittedWithoutPasswordLeavesUntilItHasOne
+  issue: https://github.com/elastic/elasticsearch/issues/171720
+- class: org.elasticsearch.xpack.oteldata.otlp.OTLPMetricsEscfComparisonRestIT
+  tasks:
+  - :x-pack:plugin:otel-data:javaRestTest
+  method: testStoredSourceBypassesBatchIndexing
+  issue: https://github.com/elastic/elasticsearch/issues/171723

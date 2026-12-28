@@ -24,6 +24,7 @@ import org.elasticsearch.compute.operator.exchange.ExchangeSourceHandler;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
@@ -35,8 +36,10 @@ import org.elasticsearch.transport.TransportRequestHandler;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.datasources.ReceivedExternalPlans;
+import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.planner.FetchOperatorProvider;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.EsqlCCSUtils;
 
@@ -351,6 +354,10 @@ final class ClusterComputeHandler implements TransportRequestHandler<ClusterComp
             configuration.profile() ? new PlanTimeProfile() : null
         );
         PhysicalPlan coordinatorPlan = reductionPlan.nodeReducePlan();
+        // the querying cluster fetches the documents that leave this one, from the readers of its snapshot
+        final FetchOperatorProvider fetchOperators = plan.output().stream().anyMatch(EsQueryExec::isDocAttribute)
+            ? FetchOperatorProvider.DETACHED_DOCUMENTS
+            : FetchOperatorProvider.UNSUPPORTED;
         final AtomicReference<ComputeResponse> finalResponse = new AtomicReference<>();
         final EsqlFlags flags = computeService.createFlags();
         final long startTimeInNanos = System.nanoTime();
@@ -379,7 +386,14 @@ final class ClusterComputeHandler implements TransportRequestHandler<ClusterComp
                         configuration.newFoldContext(),
                         exchangeSource::createExchangeSource,
                         () -> exchangeSink.createExchangeSink(() -> {}),
-                        false
+                        false,
+                        null,
+                        null,
+                        fetchOperators,
+                        null,
+                        new QueryLoad(),
+                        null,
+                        null
                     ),
                     coordinatorPlan,
                     computeService.plannerSettings().get(),
@@ -399,7 +413,7 @@ final class ClusterComputeHandler implements TransportRequestHandler<ClusterComp
                     concreteIndices,
                     originalIndices,
                     exchangeSource,
-                    // the fetch phase reads the local cluster only, so the data nodes of a remote cluster keep no fetch contexts
+                    // the documents of a remote cluster name the readers of the snapshot, so its data nodes keep no contexts
                     null,
                     snapshot,
                     cancelQueryOnFailure,

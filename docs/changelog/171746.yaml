@@ -1,0 +1,6 @@
+area: Ingest Node
+issues:
+ - 171709
+pr: 171746
+summary: Reject NaN and out-of-range UNIX timestamps in date processor
+type: bug

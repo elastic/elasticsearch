@@ -433,6 +433,205 @@ public class EscfBulkWriterTests extends ESTestCase {
         Releasables.close(first, second, primary, replica);
     }
 
+    /** Every row goes out in its own bulk, so that the bulks in flight are the writer's demand. */
+    private static EscfBulkWriter.Policy bulkPerPage(int maxBulksInFlight) {
+        return new EscfBulkWriter.Policy(maxBulksInFlight, 1);
+    }
+
+    private List<String> sentIds() {
+        return client.bulks.stream().flatMap(bulk -> ids(bulk).stream()).toList();
+    }
+
+    public void testOneDemandingWriterGetsTheFullCap() {
+        int slots = between(1, 8);
+        EscfBulkService service = service(UNBOUNDED);
+        EscfBulkWriter writer = writer(service, bulkPerPage(slots));
+        // writers that have nothing to send do not share
+        EscfBulkWriter idle = writer(service, bulkPerPage(slots));
+        assertThat(service.demandingWriters(), equalTo(0));
+        try (EscfBulkWriter.Producer producer = writer.newProducer(); EscfBulkWriter.Producer idleProducer = idle.newProducer()) {
+            for (int i = 0; i < slots + 2; i++) {
+                producer.add(page(i, 1), false);
+            }
+            assertThat(service.demandingWriters(), equalTo(1));
+            assertThat(writer.allowedBulksInFlight(), equalTo(slots));
+            assertThat(idle.allowedBulksInFlight(), equalTo(slots));
+            assertThat(client.bulks, hasSize(slots));
+        }
+        while (client.bulks.isEmpty() == false) {
+            answer();
+        }
+        assertThat(service.demandingWriters(), equalTo(0));
+    }
+
+    public void testASecondDemandingWriterLowersTheShareButNotTheBulksInFlight() {
+        int half = between(2, 4);
+        EscfBulkService service = service(UNBOUNDED);
+        EscfBulkWriter first = writer(service, bulkPerPage(2 * half));
+        EscfBulkWriter second = writer(service, bulkPerPage(2 * half));
+        try (EscfBulkWriter.Producer firstProducer = first.newProducer(); EscfBulkWriter.Producer secondProducer = second.newProducer()) {
+            for (int i = 0; i < 2 * half; i++) {
+                firstProducer.add(page(i, 1), false);
+            }
+            assertThat(client.bulks, hasSize(2 * half));
+            // the second takes a share while it has a bulk in flight
+            secondProducer.add(page(200, 1), false);
+            assertThat(service.demandingWriters(), equalTo(2));
+            assertThat(first.allowedBulksInFlight(), equalTo(half));
+            assertThat(second.allowedBulksInFlight(), equalTo(half));
+            // the bulks of the first stay in flight, and it sends no more
+            firstProducer.add(page(100, 1), false);
+            assertThat(client.bulks, hasSize(2 * half + 1));
+            assertFalse(sentIds().contains("id-100"));
+            // the second gets the slots instead
+            secondProducer.add(page(201, 1), false);
+            assertThat(sentIds().getLast(), equalTo("id-201"));
+            // the first sends again once its bulks in flight are below its share
+            for (int i = 0; i < half; i++) {
+                answer();
+            }
+            assertFalse(sentIds().contains("id-100"));
+            answer();
+            assertTrue(sentIds().contains("id-100"));
+            // the second leaves, so the first has all the slots
+            while (sentIds().contains("id-200") || sentIds().contains("id-201")) {
+                answer();
+            }
+            assertThat(service.demandingWriters(), equalTo(1));
+            assertThat(first.allowedBulksInFlight(), equalTo(2 * half));
+        }
+        while (client.bulks.isEmpty() == false) {
+            answer();
+        }
+        assertThat(service.demandingWriters(), equalTo(0));
+    }
+
+    public void testAWriterThatStopsDemandingGivesItsShareBack() {
+        int slots = between(2, 8);
+        EscfBulkService service = service(UNBOUNDED);
+        EscfBulkWriter first = writer(service, bulkPerPage(slots));
+        EscfBulkWriter second = writer(service, bulkPerPage(slots));
+        try (EscfBulkWriter.Producer firstProducer = first.newProducer(); EscfBulkWriter.Producer secondProducer = second.newProducer()) {
+            for (int i = 0; i < slots + 1; i++) {
+                firstProducer.add(page(i, 1), false);
+            }
+            secondProducer.add(page(200, 1), false);
+            assertThat(first.allowedBulksInFlight(), equalTo(Math.ceilDiv(slots, 2)));
+            // the bulk of the second is the one after the bulks of the first
+            BulkRequest bulk = client.bulks.get(slots);
+            assertThat(ids(bulk), equalTo(List.of("id-200")));
+            client.bulks.remove(slots);
+            ActionListener<BulkResponse> listener = client.listeners.remove(slots);
+            switch (between(0, 2)) {
+                case 0 -> listener.onResponse(response(bulk, -1));
+                case 1 -> listener.onResponse(response(bulk, 0));
+                case 2 -> listener.onFailure(new IllegalStateException("boom"));
+                default -> throw new AssertionError();
+            }
+            taskQueue.runAllRunnableTasks();
+            assertThat(service.demandingWriters(), equalTo(1));
+            assertThat(first.allowedBulksInFlight(), equalTo(slots));
+            // the writer that was waiting for its share goes on, woken by the other
+            assertThat(client.bulks, hasSize(slots));
+        }
+        while (client.bulks.isEmpty() == false) {
+            answer();
+        }
+        assertThat(service.demandingWriters(), equalTo(0));
+    }
+
+    public void testEveryWriterMayAlwaysSendOneBulk() {
+        EscfBulkService service = service(UNBOUNDED);
+        // other bulks of the node hold more than the limit
+        Releasable others = service.indexingPressure().markCoordinatingOperationStarted(1, ONE_MB, true);
+        int writers = between(2, 20);
+        List<EscfBulkWriter.Producer> producers = new ArrayList<>();
+        for (int i = 0; i < writers; i++) {
+            EscfBulkWriter writer = writer(service, new EscfBulkWriter.Policy(between(1, 4), 1, 1));
+            EscfBulkWriter.Producer producer = writer.newProducer();
+            producers.add(producer);
+            producer.add(page(i, 1), false);
+            assertThat(client.bulks, hasSize(i + 1));
+            assertThat(writer.allowedBulksInFlight(), greaterThanOrEqualTo(1));
+        }
+        Releasables.close(producers);
+        while (client.bulks.isEmpty() == false) {
+            answer();
+        }
+        others.close();
+    }
+
+    public void testTheNodeLimitLeavesOutTheBytesOfEveryWriter() {
+        EscfBulkService service = service(UNBOUNDED);
+        long othersBytes = between(1, 10_000);
+        Releasable others = service.indexingPressure().markCoordinatingOperationStarted(1, othersBytes, true);
+        long contextBytes;
+        EscfBulkWriter first;
+        EscfBulkWriter second;
+        // the node's usage of others is the same as the context of two bulks and their own rows
+        try (var ignored = threadPool.getThreadContext().stashContext()) {
+            threadPool.getThreadContext().putHeader(USER, "user");
+            contextBytes = threadPool.getThreadContext().estimatedRequestContextBytes();
+            EscfBulkWriter.Policy policy = new EscfBulkWriter.Policy(8, 1, othersBytes + 2 * contextBytes + 1);
+            first = writer(service, policy);
+            second = writer(service, policy);
+        }
+        try (EscfBulkWriter.Producer firstProducer = first.newProducer(); EscfBulkWriter.Producer secondProducer = second.newProducer()) {
+            firstProducer.add(page(0, 1), false);
+            secondProducer.add(page(1, 1), false);
+            assertThat(service.writerBytes(), equalTo(breaker.getUsed()));
+            assertThat(service.indexingPressure().currentUsageInBytes() - service.writerBytes(), equalTo(othersBytes + 2 * contextBytes));
+            // below the limit, whatever the other writer holds
+            assertTrue(firstProducer.hasCapacity());
+            assertTrue(secondProducer.hasCapacity());
+        }
+        answer();
+        answer();
+        assertThat(service.writerBytes(), equalTo(0L));
+        others.close();
+    }
+
+    public void testWritersThatJoinAndLeaveLeaveNoDemand() {
+        EscfBulkService service = service(UNBOUNDED);
+        int writerCount = between(2, 5);
+        List<EscfBulkWriter> writers = new ArrayList<>();
+        List<EscfBulkWriter.Producer> producers = new ArrayList<>();
+        for (int i = 0; i < writerCount; i++) {
+            EscfBulkWriter writer = writer(service, bulkPerPage(between(1, 6)));
+            writers.add(writer);
+            producers.add(writer.newProducer());
+        }
+        int page = 0;
+        for (int step = between(20, 60); step > 0; step--) {
+            switch (between(0, 4)) {
+                case 0, 1 -> producers.get(between(0, writerCount - 1)).add(page(page++, 1), randomBoolean());
+                case 2 -> {
+                    if (client.bulks.isEmpty() == false) {
+                        client.answer();
+                    }
+                }
+                case 3 -> {
+                    if (client.bulks.isEmpty() == false) {
+                        client.fail(new IllegalStateException("boom"));
+                    }
+                }
+                case 4 -> writers.get(between(0, writerCount - 1)).close();
+                default -> throw new AssertionError();
+            }
+            taskQueue.runAllRunnableTasks();
+            assertThat(service.demandingWriters(), lessThanOrEqualTo(writerCount));
+        }
+        Releasables.close(producers);
+        Releasables.close(writers);
+        while (client.bulks.isEmpty() == false) {
+            client.answer();
+            taskQueue.runAllRunnableTasks();
+        }
+        taskQueue.runAllRunnableTasks();
+        assertThat(service.demandingWriters(), equalTo(0));
+        assertThat(service.writerBytes(), equalTo(0L));
+    }
+
     public void testRowsGoToTheBatchInOrder() {
         try (EscfBulkWriter.Producer producer = writer(new EscfBulkWriter.Policy(1, MAX_TARGET)).newProducer()) {
             producer.add(page(0, 3), false);

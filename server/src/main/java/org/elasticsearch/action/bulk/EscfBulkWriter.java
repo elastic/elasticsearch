@@ -41,7 +41,8 @@ import java.util.function.Supplier;
  * Indexes rows into one index as pre-built ESCF batches, for one task. Each thread that writes has its own {@link Producer},
  * which fills a batch without a shared lock. A batch goes to the writer when it reaches the target size, or right away when no
  * bulk is in flight. So batches only grow while the destination is slower than the producers. The writer sends the batches in
- * order, as bulk slots free up.
+ * order, as bulk slots free up. The writers of one {@link EscfBulkService} that have batches to send or in flight share the
+ * policy's slots evenly, so a writer that starts late takes slots as the others' bulks settle.
  * <p>
  * Bulks and callbacks run in the thread context of the thread that created the writer. The memory of the batches is charged to
  * the task's breaker and to the node's coordinating {@link IndexingPressure} until their bulk is acknowledged, except that
@@ -514,12 +515,38 @@ public final class EscfBulkWriter implements Releasable {
             return true;
         }
         // otherwise a bulk of this writer settles first
-        return tripped == 0 && (chunks.isEmpty() || bulksInFlight < policy.maxBulksInFlight()) && (bulksInFlight == 0 || nodeBelowLimit());
+        return tripped == 0 && (chunks.isEmpty() || bulksInFlight < allowedBulksInFlight()) && (bulksInFlight == 0 || nodeBelowLimit());
     }
 
-    /** Looks at what the rest of the node holds, since this writer's own bytes are bounded by its bulks in flight. */
+    /**
+     * The bulks this writer may have in flight: its share of the policy's, among the writers of the service that have bulks to
+     * send or in flight, and at least one so that it makes progress.
+     */
+    int allowedBulksInFlight() {
+        int demanding = Math.max(1, service.demandingWriters());
+        return Math.max(1, Math.ceilDiv(policy.maxBulksInFlight(), demanding));
+    }
+
+    /**
+     * Looks at what the rest of the node holds, leaving out the writers, whose bytes are bounded by their bulks in flight.
+     */
     private boolean nodeBelowLimit() {
-        return service.indexingPressure().currentUsageInBytes() - charged.get() < policy.maxNodeBytes();
+        return service.indexingPressure().currentUsageInBytes() - service.writerBytes() < policy.maxNodeBytes();
+    }
+
+    /**
+     * Counts this writer in the service while it has bulks to send or in flight. Called under the lock, after either changes.
+     *
+     * @return whether the writer stopped having any, so that {@link #wakeOthers} should follow once the lock is released
+     */
+    private boolean updateDemand() {
+        return service.setDemand(this, bulksInFlight > 0 || chunks.isEmpty() == false);
+    }
+
+    private void wakeOthers(boolean demandEnded) {
+        if (demandEnded) {
+            service.wakeDemandingWritersBut(this);
+        }
     }
 
     @Nullable
@@ -534,7 +561,7 @@ public final class EscfBulkWriter implements Releasable {
      */
     private boolean charge(Chunk chunk, int operations, long bytes) {
         // first, so that a producer that trips on these bytes sees that the writer holds rows
-        charged.addAndGet(bytes);
+        addCharged(bytes);
         boolean tripped;
         try {
             tripped = chargeOrForce(
@@ -544,7 +571,7 @@ public final class EscfBulkWriter implements Releasable {
                 () -> breaker.addWithoutBreaking(bytes)
             );
         } catch (RuntimeException e) {
-            charged.addAndGet(-bytes);
+            addCharged(-bytes);
             throw e;
         }
         long pressureBytes = chunk.contextCounted ? bytes : bytes + contextBytes;
@@ -558,7 +585,7 @@ public final class EscfBulkWriter implements Releasable {
             });
         } catch (RuntimeException e) {
             breaker.addWithoutBreaking(-bytes);
-            charged.addAndGet(-bytes);
+            addCharged(-bytes);
             throw e;
         }
         chunk.contextCounted = true;
@@ -590,6 +617,11 @@ public final class EscfBulkWriter implements Releasable {
         }
     }
 
+    private void addCharged(long bytes) {
+        charged.addAndGet(bytes);
+        service.addWriterBytes(bytes);
+    }
+
     private boolean holdsOtherRows(long bytes) {
         return charged.get() - bytes > 0;
     }
@@ -599,7 +631,7 @@ public final class EscfBulkWriter implements Releasable {
         pressure.close();
         if (bytes > 0) {
             breaker.addWithoutBreaking(-bytes);
-            charged.addAndGet(-bytes);
+            addCharged(-bytes);
         }
     }
 
@@ -612,6 +644,7 @@ public final class EscfBulkWriter implements Releasable {
                 if (chunk.tripped) {
                     tripped++;
                 }
+                updateDemand();
             }
         }
         if (dropped) {
@@ -637,7 +670,7 @@ public final class EscfBulkWriter implements Releasable {
         while (true) {
             Chunk chunk;
             synchronized (this) {
-                int slots = nodeBelowLimit() ? policy.maxBulksInFlight() : 1;
+                int slots = nodeBelowLimit() ? allowedBulksInFlight() : 1;
                 if (chunks.isEmpty() || abandoned() || bulksInFlight >= slots) {
                     return;
                 }
@@ -694,6 +727,7 @@ public final class EscfBulkWriter implements Releasable {
      */
     private void onBulkDone(long bytes, Releasable pressure, boolean wasTripped, @Nullable BulkResponse response, @Nullable Exception e) {
         service.executeOrRun(() -> {
+            boolean demandEnded;
             try (var ignored = context.get()) {
                 Exception failure = e != null ? e : readResponse(response);
                 if (failure != null) {
@@ -707,8 +741,10 @@ public final class EscfBulkWriter implements Releasable {
                     if (wasTripped) {
                         tripped--;
                     }
+                    demandEnded = updateDemand();
                 }
             }
+            wakeOthers(demandEnded);
             wake();
         });
     }
@@ -716,7 +752,7 @@ public final class EscfBulkWriter implements Releasable {
     /**
      * Calls the producers back, takes their batches back if nothing is in flight, and sends what may go.
      */
-    private void wake() {
+    void wake() {
         synchronized (this) {
             if (done) {
                 return;
@@ -813,6 +849,7 @@ public final class EscfBulkWriter implements Releasable {
         long dropped = 0;
         List<Releasable> pressure = new ArrayList<>();
         List<Producer> holding;
+        boolean demandEnded;
         synchronized (this) {
             if (done || failure != null || (e == null && stopped)) {
                 return;
@@ -831,6 +868,7 @@ public final class EscfBulkWriter implements Releasable {
                 chunk.close();
             }
             chunks.clear();
+            demandEnded = updateDemand();
             // under the lock that maybeDone checks, so that finish never completes while these rows are still charged
             release(dropped, () -> Releasables.close(pressure));
             holding = new ArrayList<>(producers);
@@ -838,6 +876,7 @@ public final class EscfBulkWriter implements Releasable {
         for (Producer producer : holding) {
             producer.drop();
         }
+        wakeOthers(demandEnded);
         service.execute(this::wake);
     }
 

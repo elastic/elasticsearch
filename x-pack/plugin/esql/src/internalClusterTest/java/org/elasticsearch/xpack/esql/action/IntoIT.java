@@ -837,14 +837,14 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    // An index with no mappings is resolved without index properties. Columnar mode would map fields by default, so STANDARD is needed.
     public void testDestinationWithoutMappingsCannotAlsoBeRead() {
         assertAcked(indicesAdmin().prepareDelete(DESTINATION));
-        assertAcked(indicesAdmin().prepareCreate(DESTINATION).setSettings(destinationSettings(IndexMode.STANDARD)));
+        assertAcked(indicesAdmin().prepareCreate(DESTINATION).setSettings(destinationSettings()));
+        assertAcked(indicesAdmin().prepareAliases(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT).addAlias(DESTINATION, "dest-alias"));
         expectThrows(
             VerificationException.class,
-            containsString("INTO destination [" + DESTINATION + "] is also read by the query, through [" + DESTINATION + "]"),
-            () -> run("FROM " + DESTINATION + " | INTO " + DESTINATION).close()
+            containsString("INTO destination [" + DESTINATION + "] is also read by the query, through [dest-alias]"),
+            () -> run("FROM dest-alias | INTO " + DESTINATION).close()
         );
     }
 

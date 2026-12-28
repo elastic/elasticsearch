@@ -61,6 +61,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.common.settings.Setting.boolSetting;
@@ -196,10 +197,10 @@ public class IncrementalBulkService {
     }
 
     /**
-     * What the response to one request retains on the heap, until it has been released, which is up to the time the client takes to
-     * read it.
+     * What the response to one bulk sub-request retains on the heap, until it has been released (which is up to the time the client
+     * takes to read it).
      */
-    final class ChannelRetainedResponse implements Releasable {
+    static final class ChannelRetainedResponse implements Releasable {
 
         /**
          * What the responses of one connection retain. Mutated only while computing its entry in {@link #retainedByChannel}.
@@ -212,11 +213,25 @@ public class IncrementalBulkService {
         private static final long CLOSED = -1;
 
         private final HttpChannel channel;
+        private final Map<HttpChannel, RetainedByChannel> retainedByChannel;
+        private final LongSupplier maxRetainedResponseBytes;
         // what this response has accounted for on the channel, or CLOSED once it has been released
         private final AtomicLong bytes = new AtomicLong();
 
-        ChannelRetainedResponse(HttpChannel channel) {
+        /**
+         * @param channel                  the connection that the response is sent to
+         * @param retainedByChannel        what the responses of each connection retain, shared by all of them
+         * @param maxRetainedResponseBytes the limit on what the responses of a connection retain, which is read on every use as it can
+         *                                 change
+         */
+        ChannelRetainedResponse(
+            HttpChannel channel,
+            Map<HttpChannel, RetainedByChannel> retainedByChannel,
+            LongSupplier maxRetainedResponseBytes
+        ) {
             this.channel = channel;
+            this.retainedByChannel = retainedByChannel;
+            this.maxRetainedResponseBytes = maxRetainedResponseBytes;
         }
 
         /**
@@ -241,7 +256,7 @@ public class IncrementalBulkService {
                 }
                 retained.bytes += added;
                 total.set(retained.bytes);
-                final long limit = maxRetainedResponseBytes;
+                final long limit = maxRetainedResponseBytes.getAsLong();
                 if (limit >= 0 && retained.bytes > limit && retained.closeRequested == false) {
                     retained.closeRequested = true;
                     closeChannel.set(true);
@@ -259,7 +274,7 @@ public class IncrementalBulkService {
                         + "of [{}] bytes set by [{}]",
                     channel,
                     total.get(),
-                    maxRetainedResponseBytes,
+                    maxRetainedResponseBytes.getAsLong(),
                     MAX_RETAINED_RESPONSE_SIZE.getKey()
                 );
                 channel.close();
@@ -288,7 +303,7 @@ public class IncrementalBulkService {
 
     // package private for tests
     ChannelRetainedResponse newRetainedResponse(HttpChannel channel) {
-        return new ChannelRetainedResponse(channel);
+        return new ChannelRetainedResponse(channel, retainedByChannel, () -> maxRetainedResponseBytes);
     }
 
     /**
@@ -368,8 +383,8 @@ public class IncrementalBulkService {
                 return;
             }
             try {
-                // Accounting for the response may close the connection, which releases this builder on the same thread, so it must not
-                // happen while holding the monitor. The reference acquired above keeps this from being closed until then.
+                // Accounting for the response may close the connection, which may release this builder, possibly on the same thread, so it
+                // must not happen while holding the monitor. The reference acquired above keeps this from being closed until then.
                 final BulkResponse compactResponse = response.hasFailures() ? withSerializedCauses(response) : response;
                 synchronized (this) {
                     accumulatedResponses.add(compactResponse);

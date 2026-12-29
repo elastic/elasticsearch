@@ -283,26 +283,6 @@ public class SystemIndexStreamDeleter {
     }
 
     /**
-     * Removes the pages of a stream that has no metadata, for {@link ExpiredStreamReaper}. Nobody can read them. If the stream still has a
-     * writer, another sweep removes what it stores later: its final status does not bring the metadata back.
-     *
-     * @param listener gets whether the pages were removed: {@code false} if the stream has metadata, also if that cannot be read
-     */
-    void sweep(String streamId, ActionListener<Boolean> listener) {
-        // not with the reader: it also says "not found" for an index that is not found, which can be temporary
-        storeClient.prepareGet(INDEX, streamId)
-            .setRouting(streamId)
-            .setFetchSource(false)
-            .execute(listener.delegateFailureAndWrap((l, metadata) -> {
-                if (metadata.isExists()) {
-                    l.onResponse(false);
-                } else {
-                    searchAndDeletePages(streamId, METADATA_SEQ, l.map(ignored -> true));
-                }
-            }));
-    }
-
-    /**
      * Writes a tombstone, so that no read with a keep-alive extends the stream while it is removed. Both write only if the metadata has not
      * changed since they read it, so only one of them succeeds.
      */
@@ -382,5 +362,23 @@ public class SystemIndexStreamDeleter {
                 }
             }));
         }));
+    }
+
+    /**
+     * Removes the pages of a stream that has no metadata, for {@link ExpiredStreamReaper}. Nobody can read them. If the stream still has a
+     * writer, another sweep removes what it stores later: its final status does not bring the metadata back.
+     */
+    void sweep(String streamId, ActionListener<Boolean> listener) {
+        // not with the reader: it also says "not found" for an index that is not found, which can be temporary
+        storeClient.prepareGet(INDEX, streamId)
+            .setRouting(streamId)
+            .setFetchSource(false)
+            .execute(listener.delegateFailureAndWrap((l, metadata) -> {
+                if (metadata.isExists()) {
+                    l.onResponse(false);
+                } else {
+                    searchAndDeletePages(streamId, METADATA_SEQ, l.map(ignored -> true));
+                }
+            }));
     }
 }

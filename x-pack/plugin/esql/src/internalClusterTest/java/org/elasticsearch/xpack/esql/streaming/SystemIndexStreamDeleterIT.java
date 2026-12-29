@@ -669,7 +669,6 @@ public class SystemIndexStreamDeleterIT extends AbstractStoredStreamIntegTestCas
         }
     }
 
-    /** Nothing says how many pages it has. A gap does not end the search for them, and the streams next to it in the index stay. */
     public void testReapAndSweepDeleteThePagesTheyFind() {
         for (boolean sweep : new boolean[] { true, false }) {
             int batchSize = randomIntBetween(2, 4);
@@ -728,20 +727,6 @@ public class SystemIndexStreamDeleterIT extends AbstractStoredStreamIntegTestCas
         assertThat("the metadata and two pages", storedDocuments(id), equalTo(3L));
     }
 
-    /** The id of a stream on the same shard as {@code id}, that comes before or after it in the index. */
-    private StreamId neighbour(String id, boolean before) {
-        ProjectMetadata project = clusterService().state().metadata().getProject(ProjectId.DEFAULT);
-        int shard = OperationRouting.shardId(project, INDEX, id, id).id();
-        while (true) {
-            StreamId candidate = streamId(randomNonNegativeLong());
-            String encoded = candidate.encoded();
-            if (encoded.compareTo(id) < 0 == before && OperationRouting.shardId(project, INDEX, encoded, encoded).id() == shard) {
-                return candidate;
-            }
-        }
-    }
-
-    /** A failed delete has the status of its cause, not a 500, whether the cause fails a page or the whole bulk. */
     public void testFailuresHaveTheStatusOfTheirCause() {
         int batchSize = 3;
         boolean wholeBulk = randomBoolean();
@@ -775,6 +760,18 @@ public class SystemIndexStreamDeleterIT extends AbstractStoredStreamIntegTestCas
     }
 
     // Helpers
+
+    private StreamId neighbour(String id, boolean before) {
+        ProjectMetadata project = clusterService().state().metadata().getProject(ProjectId.DEFAULT);
+        int shard = OperationRouting.shardId(project, INDEX, id, id).id();
+        while (true) {
+            StreamId candidate = streamId(randomNonNegativeLong());
+            String encoded = candidate.encoded();
+            if (encoded.compareTo(id) < 0 == before && OperationRouting.shardId(project, INDEX, encoded, encoded).id() == shard) {
+                return candidate;
+            }
+        }
+    }
 
     /** Deletes a stream that has a final status, for which {@code force} makes no difference. */
     private boolean delete(SystemIndexStreamDeleter deleter, StreamMetadata metadata) {

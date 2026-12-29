@@ -47,20 +47,26 @@ import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
+import java.util.stream.Stream;
 
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.pageId;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.notNullValue;
 
 /** What a run of {@link ExpiredStreamReaper} removes from the real stream system index. Each test starts the runs itself. */
@@ -250,7 +256,6 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         assertThat(storedDocuments(id), equalTo(0L));
     }
 
-    /** Nothing says how many pages it has. */
     public void testRemovesExpiredRunningStream() {
         int pages = between(0, 10);
         Writer writer = createStream(streamId(randomNonNegativeLong()));
@@ -266,7 +271,6 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         assertThat("the metadata and one page", storedDocuments(live), equalTo(2L));
     }
 
-    /** Its query outlives the expiration. Each run removes the pages that were stored since the one before. */
     public void testPagesStoredAfterTheRemovalOfTheirStreamAreSwept() {
         Writer writer = createStream(streamId(randomNonNegativeLong())).append(1).append(1);
         setExpiration(writer.id, 0);
@@ -285,7 +289,6 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         assertThat(run(reaper), equalTo(new Result(0, 0, 0, 0)));
     }
 
-    /** The run that removes the stream leaves them without metadata. */
     public void testPagesPastTheCountOfAStreamAreSweptByTheNextRun() {
         String id = expiredStream(2);
         copyPage(id, 1, 2);
@@ -337,7 +340,6 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         assertThat(live.stream().map(this::storedDocuments).toList(), equalTo(stored));
     }
 
-    /** Every kind of document that the index can hold. What an expired stream leaves behind is gone after the second run. */
     public void testOnlyLiveStreamsAreLeft() {
         List<String> gone = new ArrayList<>();
         Map<String, Long> live = new HashMap<>();
@@ -396,7 +398,6 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         assertThat(counted(registry, StreamMetrics.REAPER_FAILURES_TOTAL), equalTo(0L));
     }
 
-    /** With every status, a stream that ended or lost its writer before it stored a page. */
     public void testMetadataWithoutPagesIsRemoved() {
         List<String> ids = List.of(
             createStream(streamId(randomNonNegativeLong())).complete().id,
@@ -415,7 +416,6 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         }
     }
 
-    /** As after a run that deleted some of the pages and then failed. */
     public void testStreamWhosePagesAreGoneInPartIsRemoved() {
         Writer finished = createStream(streamId(randomNonNegativeLong())).append(1).append(1).append(1);
         finished.complete();
@@ -431,7 +431,6 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         assertThat(storedDocuments(running.id), equalTo(0L));
     }
 
-    /** The search of the sweep can be behind. */
     public void testStreamWhoseMetadataTheSweepDoesNotSeeYetIsLeft() throws IOException {
         String id = completedStream(2);
         StreamMetadata metadata = metadata(id);
@@ -460,7 +459,6 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         assertThat("the metadata and two pages", storedDocuments(id), equalTo(3L));
     }
 
-    /** A node may not have the index for a moment. Every stream would look as if it had no metadata. */
     public void testSweepThatDoesNotFindTheIndexLeavesThePages() {
         String id = streamWithoutMetadata(2);
         AtomicBoolean fail = new AtomicBoolean(true);
@@ -487,7 +485,6 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         assertThat(storedDocuments(id), equalTo(0L));
     }
 
-    /** It may have seen a page of a stream and not its metadata yet. */
     public void testSweepThatTimedOutIsAFailureOfTheRunAndRemovesNothing() {
         String id = streamWithoutMetadata(2);
         String expired = expiredStream(1);
@@ -578,6 +575,40 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         assertThat(storedDocuments(failing), equalTo(0L));
     }
 
+    public void testStackDoesNotGrowWithTheNumberOfStreams() {
+        int streams = 20;
+        Set<String> expired = new HashSet<>();
+        for (int i = 0; i < streams; i++) {
+            expired.add(expiredStream(0));
+            streamWithoutMetadata(1);
+        }
+        List<Long> depthsOfTheReap = Collections.synchronizedList(new ArrayList<>());
+        List<Long> depthsOfTheSweep = Collections.synchronizedList(new ArrayList<>());
+        ExpiredStreamReaper reaper = reaper(new FilterClient(storeClient()) {
+            @Override
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (request instanceof GetRequest get) {
+                    long depth = StackWalker.getInstance().walk(Stream::count);
+                    (expired.contains(get.id()) ? depthsOfTheReap : depthsOfTheSweep).add(depth);
+                    listener.onFailure(new IndexNotFoundException(EsqlStreamResultsIndexDescriptor.INDEX));
+                } else {
+                    super.doExecute(action, request, listener);
+                }
+            }
+        }, System.currentTimeMillis());
+
+        assertThat(run(reaper), equalTo(new Result(streams, 0, streams, streams)));
+
+        for (List<Long> depths : List.of(depthsOfTheReap, depthsOfTheSweep)) {
+            assertThat(depths, hasSize(streams));
+            assertThat(Collections.max(depths) - Collections.min(depths), lessThan((long) streams));
+        }
+    }
+
     public void testRunningStreamWhosePagesCannotBeFoundOrDeletedKeepsItsMetadata() {
         for (boolean search : new boolean[] { true, false }) {
             Writer writer = createStream(streamId(randomNonNegativeLong())).append(2).append(2);
@@ -607,7 +638,6 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         }
     }
 
-    /** It answers with the pages it found, but there may be more. */
     public void testPageSearchThatMayMissPagesKeepsTheMetadata() {
         Writer writer = createStream(streamId(randomNonNegativeLong())).append(1).append(1);
         setExpiration(writer.id, 0);
@@ -631,7 +661,6 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         assertThat(storedDocuments(writer.id), equalTo(0L));
     }
 
-    /** It is no proof that the pages are gone: a node may not have the index for a moment. */
     public void testIndexNotFoundWhileDeletingPagesKeepsTheMetadata() {
         String finished = expiredStream(2);
         Writer running = createStream(streamId(randomNonNegativeLong())).append(1).append(1);
@@ -662,7 +691,6 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         assertThat(storedDocuments(running.id), equalTo(0L));
     }
 
-    /** The stream counts as a failure once, the sweep has nothing to look at, and the next run finds nothing. */
     public void testIndexDeletedDuringTheRun() {
         expiredStream(1);
         AtomicBoolean deleteIndex = new AtomicBoolean(true);
@@ -690,7 +718,6 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         assertThat(run(reaper), equalTo(new Result(0, 0, 0, 0)));
     }
 
-    /** As {@link #testRemovesExpiredStreamsWithoutExpensiveQueries}, for the search for pages and for the sweep. */
     public void testRemovesRunningStreamAndSweepsWithoutExpensiveQueries() {
         Writer writer = createStream(streamId(randomNonNegativeLong())).append(1).append(1);
         setExpiration(writer.id, 0);
@@ -707,7 +734,6 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         assertThat(storedDocuments(withoutMetadata), equalTo(0L));
     }
 
-    /** As when the primary of shard 0 moves during a run. */
     public void testTwoReapersAtOnce() {
         List<String> ids = new ArrayList<>();
         int ended = between(2, 5);
@@ -944,7 +970,6 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         assertThat(storedDocuments(failing), equalTo(0L));
     }
 
-    /** It has an unknown status, as a newer node may write. It fails on every run and stays. */
     public void testUnreadableMetadataIsLeftAndDoesNotStopTheOthers() {
         String unreadable = completedStream(2);
         String other = completedStream(between(0, 3));

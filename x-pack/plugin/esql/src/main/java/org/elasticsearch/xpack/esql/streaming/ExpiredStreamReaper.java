@@ -15,6 +15,7 @@ import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.broadcast.BroadcastResponse;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.common.util.concurrent.ThrottledIterator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
@@ -273,7 +274,7 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
             Object[] last = hits.length == 0 ? null : hits[hits.length - 1].getSortValues();
             boolean more = allExpired && hits.length > 0 && hits.length == size;
             boolean timedOut = response.isTimedOut();
-            reapNext(run, streams.iterator(), l.delegateFailureAndWrap((next, ignored) -> {
+            reapEach(run, streams.iterator(), l.delegateFailureAndWrap((next, ignored) -> {
                 if (timedOut) {
                     // it answered with the hits it had by then, or with none, so there may be more. Those it had are reaped above
                     next.onFailure(new ElasticsearchTimeoutException("the search for the expired streams timed out"));
@@ -287,29 +288,25 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
     }
 
     /** Reaps the streams one after the other. One that fails does not stop the others. */
-    private void reapNext(Run run, Iterator<StreamMetadata> streams, ActionListener<Void> listener) {
-        if (streams.hasNext() == false || run.atLimit()) {
-            listener.onResponse(null);
-            return;
-        }
-        String streamId = streams.next().streamId();
-        run.found.incrementAndGet();
-        ActionListener.run(new ActionListener<Boolean>() {
-            @Override
-            public void onResponse(Boolean reaped) {
+    private void reapEach(Run run, Iterator<StreamMetadata> streams, ActionListener<Void> listener) {
+        // the listener does not start the next stream: requests can fail on this thread, and many failures would fill the stack
+        ThrottledIterator.run(streams, (ref, stream) -> {
+            if (run.atLimit()) {
+                ref.close();
+                return;
+            }
+            String streamId = stream.streamId();
+            run.found.incrementAndGet();
+            ActionListener<Boolean> done = ActionListener.wrap(reaped -> {
                 run.handled.incrementAndGet();
                 (reaped ? run.deleted : run.skipped).incrementAndGet();
-                reapNext(run, streams, listener);
-            }
-
-            @Override
-            public void onFailure(Exception e) {
+            }, e -> {
                 logger.debug(() -> Strings.format("failed to remove the expired stream [%s]", streamId), e);
                 run.failedTries.incrementAndGet();
                 run.failed(e);
-                reapNext(run, streams, listener);
-            }
-        }, l -> deleter.reap(streamId, run.nowMillis, l));
+            });
+            ActionListener.run(ActionListener.releaseAfter(done, ref), l -> deleter.reap(streamId, run.nowMillis, l));
+        }, 1, () -> listener.onResponse(null));
     }
 
     /**
@@ -347,7 +344,7 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
             }
             Map<String, Object> last = result.afterKey();
             boolean more = result.getBuckets().size() == sweepPageSize;
-            sweepNext(run, withoutMetadata.iterator(), l.delegateFailureAndWrap((next, ignored) -> {
+            sweepEach(run, withoutMetadata.iterator(), l.delegateFailureAndWrap((next, ignored) -> {
                 if (more) {
                     sweep(run, last, next);
                 } else {
@@ -357,29 +354,23 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
         }));
     }
 
-    /** Sweeps the streams one after the other. One that fails does not stop the others. */
-    private void sweepNext(Run run, Iterator<String> streamIds, ActionListener<Void> listener) {
-        if (streamIds.hasNext() == false || run.sweepTries.get() >= maxStreamsPerRun) {
-            listener.onResponse(null);
-            return;
-        }
-        String streamId = streamIds.next();
-        run.sweepTries.incrementAndGet();
-        ActionListener.run(new ActionListener<Boolean>() {
-            @Override
-            public void onResponse(Boolean swept) {
+    /** Sweeps the streams one after the other, in the same way as {@link #reapEach}. */
+    private void sweepEach(Run run, Iterator<String> streamIds, ActionListener<Void> listener) {
+        ThrottledIterator.run(streamIds, (ref, streamId) -> {
+            if (run.sweepTries.get() >= maxStreamsPerRun) {
+                ref.close();
+                return;
+            }
+            run.sweepTries.incrementAndGet();
+            ActionListener<Boolean> done = ActionListener.wrap(swept -> {
                 if (swept) {
                     run.swept.incrementAndGet();
                 }
-                sweepNext(run, streamIds, listener);
-            }
-
-            @Override
-            public void onFailure(Exception e) {
+            }, e -> {
                 logger.debug(() -> Strings.format("failed to remove the pages of stream [%s], which has no metadata", streamId), e);
                 run.failed(e);
-                sweepNext(run, streamIds, listener);
-            }
-        }, l -> deleter.sweep(streamId, l));
+            });
+            ActionListener.run(ActionListener.releaseAfter(done, ref), l -> deleter.sweep(streamId, l));
+        }, 1, () -> listener.onResponse(null));
     }
 }

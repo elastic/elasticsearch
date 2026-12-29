@@ -13,6 +13,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.NodeStatsLevel;
 import org.elasticsearch.action.admin.cluster.node.stats.NodeStats;
 import org.elasticsearch.action.admin.indices.stats.CommonStats;
+import org.elasticsearch.action.admin.indices.stats.CommonStatsFlags;
 import org.elasticsearch.action.admin.indices.stats.IndexShardStats;
 import org.elasticsearch.action.admin.indices.stats.ShardStats;
 import org.elasticsearch.cluster.metadata.ProjectId;
@@ -350,7 +351,7 @@ public class NodeIndicesStats implements Writeable, ChunkedToXContent {
 
     /**
      * The stats of each index that are not those of its shards, such as the coordination load of the queries this node coordinates
-     * for it. An index with none is left out.
+     * for it, which is only there when asked for with {@link CommonStatsFlags.Flag#CoordinatorLoad}.
      */
     public Map<Index, CommonStats> getStatsByIndex() {
         return Collections.unmodifiableMap(statsByIndex);

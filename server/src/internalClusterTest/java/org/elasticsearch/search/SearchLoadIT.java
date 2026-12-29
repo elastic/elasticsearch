@@ -9,8 +9,10 @@
 
 package org.elasticsearch.search;
 
+import org.elasticsearch.action.admin.indices.stats.CommonStatsFlags;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.support.WriteRequest;
+import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.util.concurrent.TaskExecutionTimeTrackingEsThreadPoolExecutor;
@@ -170,9 +172,19 @@ public class SearchLoadIT extends ESIntegTestCase {
             equalTo(true)
         );
 
-        // reported with the stats of the node, in total and per index
+        // reported with the stats of the node in total, and per index when asked for
         var nodeStats = clusterAdmin().prepareNodesStats(coordinator).setIndices(true).get().getNodes().get(0).getIndices();
         assertThat(nodeStats.getSearch().getTotal().getCoordinatorLoadRate(), greaterThan(0.0));
+        assertThat(nodeStats.getStatsByIndex().isEmpty(), equalTo(true));
+        var perIndex = clusterAdmin().prepareNodesStats(coordinator)
+            .setIndices(new CommonStatsFlags(CommonStatsFlags.Flag.Search, CommonStatsFlags.Flag.CoordinatorLoad))
+            .get()
+            .getNodes()
+            .get(0)
+            .getIndices();
+        assertThat(perIndex.getStatsByIndex().keySet(), equalTo(Set.of(searched, other)));
+        assertThat(perIndex.getStatsByIndex().get(searched).search.getTotal().getCoordinatorLoadRate(), greaterThan(0.0));
+        assertThat(perIndex.getProjectId(searched), equalTo(ProjectId.DEFAULT));
     }
 
     /**

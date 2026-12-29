@@ -432,7 +432,7 @@ public class IndicesServiceTests extends ESSingleNodeTestCase {
             .charge(existing, TimeUnit.SECONDS.toNanos(1), TimeUnit.SECONDS.toNanos(1), System.nanoTime());
         indicesService.coordinatorSearchLoad().charge(gone, TimeUnit.SECONDS.toNanos(1), TimeUnit.SECONDS.toNanos(1), System.nanoTime());
         assertThat(indicesService.coordinatorSearchLoad().stats().keySet(), equalTo(Set.of(existing, gone)));
-        CommonStatsFlags search = new CommonStatsFlags().clear().set(CommonStatsFlags.Flag.Search, true);
+        CommonStatsFlags search = new CommonStatsFlags(CommonStatsFlags.Flag.Search, CommonStatsFlags.Flag.CoordinatorLoad);
         assertThat(
             "not reported while the cluster state does not have it",
             IndicesService.statsByIndex(indicesService, indicesService.coordinatorSearchLoad(), search).keySet(),
@@ -775,10 +775,10 @@ public class IndicesServiceTests extends ESSingleNodeTestCase {
     }
 
     /**
-     * The coordination work charged to an index is reported with that index, and the work that no index took only in the node total,
-     * so the total is the sum of both.
+     * The coordination work charged to an index is reported with that index only when asked for, and the work that no index took only
+     * in the node total. The total is the sum of both either way.
      */
-    public void testNodeStatsReportCoordinatorLoadPerIndexAndInTotal() {
+    public void testNodeStatsReportCoordinatorLoadPerIndexOnlyWhenAskedFor() {
         IndicesService indicesService = getInstanceFromNode(IndicesService.class);
         CoordinatorSearchLoad coordinatorLoad = indicesService.coordinatorSearchLoad();
         Index index = createIndex("coordinated", indexSettings(1, 0).build()).index();
@@ -786,12 +786,17 @@ public class IndicesServiceTests extends ESSingleNodeTestCase {
         coordinatorLoad.charge(index, TimeUnit.SECONDS.toNanos(3), TimeUnit.SECONDS.toNanos(2), now);
         coordinatorLoad.chargeUnattributed(TimeUnit.SECONDS.toNanos(1), TimeUnit.SECONDS.toNanos(1), now);
 
-        CommonStatsFlags flags = new CommonStatsFlags(CommonStatsFlags.Flag.Search);
-        double indexLoad = IndicesService.statsByIndex(indicesService, coordinatorLoad, flags).get(index).search.getTotal()
-            .getCoordinatorLoadRate();
-        double totalLoad = indicesService.stats(flags, false).getSearch().getTotal().getCoordinatorLoadRate();
+        NodeIndicesStats asked = indicesService.stats(
+            new CommonStatsFlags(CommonStatsFlags.Flag.Search, CommonStatsFlags.Flag.CoordinatorLoad),
+            false
+        );
+        double indexLoad = asked.getStatsByIndex().get(index).search.getTotal().getCoordinatorLoadRate();
         assertThat(indexLoad, greaterThan(0.0));
-        assertThat(totalLoad, greaterThan(indexLoad));
+        assertThat(asked.getSearch().getTotal().getCoordinatorLoadRate(), greaterThan(indexLoad));
+
+        NodeIndicesStats notAsked = indicesService.stats(new CommonStatsFlags(CommonStatsFlags.Flag.Search), false);
+        assertThat(notAsked.getStatsByIndex().isEmpty(), equalTo(true));
+        assertThat(notAsked.getSearch().getTotal().getCoordinatorLoadRate(), greaterThan(indexLoad));
     }
 
     public void testStatsByShardDoesNotDieFromExpectedExceptions() {

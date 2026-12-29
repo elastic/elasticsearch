@@ -1055,6 +1055,44 @@ id:keyword | hit:boolean
 3          | true
 ;
 
+anyAfterForkAndLookupJoin
+required_capability: fn_nested_any
+required_capability: fork_v9
+required_capability: join_lookup_v12
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "2")
+| EVAL language_code = 1
+| LOOKUP JOIN languages_lookup ON language_code
+| WHERE NESTED_ANY(items.qty > 1)
+| KEEP _fork, id, language_name
+;
+
+_fork:keyword | id:keyword | language_name:keyword
+fork1         | 1          | English
+;
+
+anyAfterSubqueryAndLookupJoin
+required_capability: fn_nested_any
+required_capability: subquery_in_from_command
+required_capability: join_lookup_v12
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders, (FROM nested_orders | WHERE id == "1")
+| EVAL language_code = 1
+| LOOKUP JOIN languages_lookup ON language_code
+| WHERE NESTED_ANY(items.qty > 1)
+| KEEP id, language_name
+| SORT id
+;
+
+id:keyword | language_name:keyword
+1          | English
+1          | English
+3          | English
+;
+
 anyAfterForkAndMvExpand
 required_capability: fn_nested_any
 required_capability: fork_v9

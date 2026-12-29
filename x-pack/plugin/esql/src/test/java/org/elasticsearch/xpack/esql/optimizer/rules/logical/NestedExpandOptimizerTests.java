@@ -510,6 +510,25 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         }
     }
 
+    /**
+     * The filter on the merged rows moves below the LOOKUP JOIN, whose index has no collection, and then into each branch, which
+     * reads its own collection.
+     */
+    public void testPredicateAfterAMergeAndALookupJoinFiltersEveryBranch() {
+        for (String query : List.of(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | LOOKUP JOIN ne_lookup_note ON id"
+                + " | WHERE NESTED_ANY(items.qty > 1) | KEEP id, note",
+            "FROM ne, (FROM ne | WHERE id == \"1\") | LOOKUP JOIN ne_lookup_note ON id | WHERE NESTED_ANY(items.qty > 1) | KEEP id, note"
+        )) {
+            LogicalPlan plan = nestedPlan(query);
+            assertThat(query, names(plan.output()), contains("id", "note"));
+            assertPredicateInEveryBranch(plan, 2);
+            for (LogicalPlan branch : merge(plan).children()) {
+                assertThat(query, branch.collect(Filter.class).stream().anyMatch(AbstractNestedPredicate::usedBy), is(true));
+            }
+        }
+    }
+
     public void testPredicateInAnEvalAfterForkMovesIntoEveryBranch() {
         LogicalPlan plan = nestedPlan(
             "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL h = NESTED_ANY(items.qty > 1) | KEEP id, h"

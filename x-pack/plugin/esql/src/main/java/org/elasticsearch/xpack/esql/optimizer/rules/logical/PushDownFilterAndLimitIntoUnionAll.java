@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Holder;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.MergedNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
@@ -101,10 +102,11 @@ public class PushDownFilterAndLimitIntoUnionAll extends OptimizerRules.Parameter
 
     private static LogicalPlan maybePushDownPastUnionAll(Filter filter, UnionAll unionAll) {
         AttributeSet unionAllOutputSet = unionAll.outputSet();
-        // check ReferenceAttribute name and id to make sure it is from the UnionAll output
+        // check ReferenceAttribute name and id to make sure it is from the UnionAll output. A condition that reads a merged collection
+        // is left to PushNestedReadsIntoMerges, which binds it to each branch's collection
         Tuple<List<Expression>, List<Expression>> pushablesAndNonPushables = splitPushableAndNonPushablePredicates(
             Predicates.splitAnd(filter.condition()),
-            exp -> isSubset(exp.references(), unionAllOutputSet) == false
+            exp -> isSubset(exp.references(), unionAllOutputSet) == false || exp.anyMatch(MergedNestedPredicate.class::isInstance)
         );
         List<Expression> pushable = pushablesAndNonPushables.v1();
         List<Expression> nonPushable = pushablesAndNonPushables.v2();

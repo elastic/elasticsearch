@@ -185,17 +185,16 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             return declined(plan, "the query is approximated");
         }
         Shape shape = shape(plan, context.minimumVersion(), context.configuration());
-        if (mode == FetchPhaseMode.AUTO && shape instanceof Candidate candidate) {
-            shape = paysOff(candidate);
+        boolean computeInTheFetch = context.configuration().pragmas().evaluateOnDataNodes()
+            && context.minimumVersion().supports(COMPUTED_MINIMUM);
+        if (shape instanceof Candidate candidate) {
+            LogicalPlan rewritten = rewrite(plan, candidate, computeInTheFetch);
+            if (mode == FetchPhaseMode.AUTO && paysOff(candidate, computesInTheFetch(rewritten)) instanceof Declined declined) {
+                return declined(plan, declined.reason());
+            }
+            return rewritten;
         }
-        return switch (shape) {
-            case Declined declined -> declined(plan, declined.reason());
-            case Candidate candidate -> rewrite(
-                plan,
-                candidate,
-                context.configuration().pragmas().evaluateOnDataNodes() && context.minimumVersion().supports(COMPUTED_MINIMUM)
-            );
-        };
+        return declined(plan, ((Declined) shape).reason());
     }
 
     /**
@@ -1018,17 +1017,20 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * <p>
      * Once the round trip is paid, the fetch defers every column {@link #demand} allows, not only the large ones.
      * <p>
+     * A fetch that computes columns from inputs the nodes never send saves those inputs like a large column, so it needs no
+     * other large one.
+     * <p>
      * A fetch from a remote cluster pays for a round trip between the clusters. No benchmark shows yet when that is worth
      * it, so such a plan stays eager.
      */
-    private static Shape paysOff(Candidate candidate) {
+    private static Shape paysOff(Candidate candidate, boolean computesInTheFetch) {
         // the branches of a FORK read the same indices, so the relation of the first one tells for all of them
         if (isLocal(candidate.relation()) == false) {
             return new Declined("the cost of the fetch phase across clusters is not modeled yet");
         }
         return candidate.branchRows().isPresent()
-            ? paysOffAfterAFork(candidate, candidate.branchRows().getAsLong())
-            : paysOffOverOneRelation(candidate);
+            ? paysOffAfterAFork(candidate, candidate.branchRows().getAsLong(), computesInTheFetch)
+            : paysOffOverOneRelation(candidate, computesInTheFetch);
     }
 
     /**
@@ -1040,11 +1042,11 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      *     load, stored or synthetic, so skipping it for the dropped rows is what pays for the round trip.</li>
      * </ul>
      */
-    private static Shape paysOffOverOneRelation(Candidate candidate) {
+    private static Shape paysOffOverOneRelation(Candidate candidate, boolean computesInTheFetch) {
         if (hasOneShard(candidate.relation())) {
             return new Declined("the relation has one shard, whose node loads the deferred columns of the winners only");
         }
-        if (candidate.fetched().stream().noneMatch(attribute -> attribute.dataType() == DataType.SOURCE)) {
+        if (computesInTheFetch == false && candidate.fetched().stream().noneMatch(attribute -> attribute.dataType() == DataType.SOURCE)) {
             return new Declined("the fetch defers no [_source], so it saves too little to pay for its round trip");
         }
         return candidate;
@@ -1064,7 +1066,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      *
      * @param branchRows how many rows the branches keep together at most
      */
-    private static Shape paysOffAfterAFork(Candidate candidate, long branchRows) {
+    private static Shape paysOffAfterAFork(Candidate candidate, long branchRows, boolean computesInTheFetch) {
         long rowsOfTheCut = limitOf(candidate.cut());
         if (branchRows < 2 * rowsOfTheCut) {
             return new Declined(
@@ -1075,10 +1077,15 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
                     + "] rows of the cut, so the fetch saves too little to pay for its round trip"
             );
         }
-        if (candidate.fetched().stream().noneMatch(PlanFetch::isLarge)) {
+        if (computesInTheFetch == false && candidate.fetched().stream().noneMatch(PlanFetch::isLarge)) {
             return new Declined("the fetch loads no [_source] or [text] field, so it saves too little to pay for its round trip");
         }
         return candidate;
+    }
+
+    /** Whether the nodes compute columns while they load, from inputs that then never cross the network. */
+    private static boolean computesInTheFetch(LogicalPlan plan) {
+        return plan.anyMatch(node -> node instanceof Fetch fetch && fetch.computed().isEmpty() == false);
     }
 
     private static boolean isLarge(Attribute fetched) {

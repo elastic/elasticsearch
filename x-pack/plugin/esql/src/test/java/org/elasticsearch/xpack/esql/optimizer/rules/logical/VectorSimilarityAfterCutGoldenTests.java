@@ -236,4 +236,37 @@ public class VectorSimilarityAfterCutGoldenTests extends GoldenTestCase {
             .nestedPath("fetch")
             .run();
     }
+
+    private static final String SCORE_AFTER_A_FUSE = """
+        FROM all_types METADATA _id, _index, _score
+        | KEEP long, dense_vector, _id, _index, _score
+        | FORK (WHERE long > 1 | SORT long DESC | LIMIT 20) (WHERE long < 100 | SORT long ASC | LIMIT 20)
+        | FUSE
+        | SORT _score DESC, long
+        | LIMIT 10
+        | EVAL s = V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265])
+        | KEEP long, s
+        """;
+
+    private void runWithTheAutoFetchPhase(QueryPragmas pragmas) {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        builder(SCORE_AFTER_A_FUSE).stages(EnumSet.of(Stage.LOGICAL_OPTIMIZATION))
+            .searchStats(new EsqlTestUtils.TestSearchStats())
+            .pragmas(pragmas)
+            .flags(EsqlFlags.withFetchPhase(EsqlFlags.FetchPhaseMode.AUTO))
+            .singleConcreteIndex()
+            .since(PlanFetch.COMPUTED_MINIMUM)
+            .nestedPath("fetch")
+            .run();
+    }
+
+    /** A fetch that computes the score saves the vector it reads, so the automatic mode plans it. */
+    public void testAutoPlansTheFetchThatComputesTheScore() {
+        runWithTheAutoFetchPhase(PRAGMAS);
+    }
+
+    /** Where the vector would still be fetched as a value, nothing else is large and the automatic mode keeps the plan eager. */
+    public void testAutoKeepsTheScoreEagerWithoutTheFetchComputing() {
+        runWithTheAutoFetchPhase(new QueryPragmas(Settings.EMPTY));
+    }
 }

@@ -22,7 +22,7 @@ public class OpenAiResponsesResponseEntityTests extends ESTestCase {
     private static final String FORMAT = "openai-responses-reasoning-v1";
 
     public void testToolCallResponseWithReasoning() throws Exception {
-        var response = OpenAiResponsesResponseEntity.fromResponse(bytes("""
+        var response = OpenAiResponsesResponseEntity.convertResponse(bytes("""
             {
               "id": "resp_1",
               "model": "gpt-6",
@@ -60,7 +60,7 @@ public class OpenAiResponsesResponseEntityTests extends ESTestCase {
     }
 
     public void testExcludeDropsReasoningText() throws Exception {
-        var response = OpenAiResponsesResponseEntity.fromResponse(bytes("""
+        var response = OpenAiResponsesResponseEntity.convertResponse(bytes("""
             {"id": "resp_1", "status": "completed", "output": [
               {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "Plan"}], "encrypted_content": "blob"},
               {"type": "message", "id": "msg_1", "content": [{"type": "output_text", "text": "Hi"}]}
@@ -73,14 +73,17 @@ public class OpenAiResponsesResponseEntityTests extends ESTestCase {
     }
 
     public void testFailedResponseThrows() {
-        var failure = expectThrows(OpenAiResponsesOutput.ResponsesFailure.class, () -> OpenAiResponsesResponseEntity.fromResponse(bytes("""
-            {"id": "resp_1", "status": "failed", "error": {"code": "server_error", "message": "boom"}, "output": []}
-            """), FORMAT, false));
+        var failure = expectThrows(
+            OpenAiResponsesOutput.ResponsesFailure.class,
+            () -> OpenAiResponsesResponseEntity.convertResponse(bytes("""
+                {"id": "resp_1", "status": "failed", "error": {"code": "server_error", "message": "boom"}, "output": []}
+                """), FORMAT, false)
+        );
         assertThat(failure.getMessage(), is("boom"));
     }
 
     public void testContentFilter() throws Exception {
-        var response = OpenAiResponsesResponseEntity.fromResponse(bytes("""
+        var response = OpenAiResponsesResponseEntity.convertResponse(bytes("""
             {"id": "resp_1", "status": "incomplete", "incomplete_details": {"reason": "content_filter"},
              "output": [{"type": "message", "id": "msg_1", "content": [{"type": "refusal", "refusal": "No"}]}]}
             """), FORMAT, false);

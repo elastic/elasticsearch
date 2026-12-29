@@ -49,7 +49,7 @@ public class OpenAiResponsesResponseHandler extends OpenAiUnifiedChatCompletionR
 
     private static InferenceServiceResults parse(OutboundRequest request, HttpResult result, String format, boolean exclude) {
         try {
-            return OpenAiResponsesResponseEntity.fromResponse(result.body(), format, exclude);
+            return OpenAiResponsesResponseEntity.convertResponse(result.body(), format, exclude);
         } catch (OpenAiResponsesOutput.ResponsesFailure e) {
             throw buildMidStreamError(request.getInferenceEntityId(), e.toErrorJson(), null);
         }
@@ -62,7 +62,7 @@ public class OpenAiResponsesResponseHandler extends OpenAiUnifiedChatCompletionR
     @Override
     public InferenceServiceResults parseResult(OutboundRequest outboundRequest, HttpResult result) throws RetryException {
         try {
-            return OpenAiResponsesResponseEntity.fromResponse(result.body(), format, exclude);
+            return OpenAiResponsesResponseEntity.convertResponse(result.body(), format, exclude);
         } catch (OpenAiResponsesOutput.ResponsesFailure e) {
             throw new RetryException(
                 SERVER_ERROR_CODE.equals(e.code()),

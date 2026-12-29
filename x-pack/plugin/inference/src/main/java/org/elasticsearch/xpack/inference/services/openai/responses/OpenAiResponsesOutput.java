@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.inference.services.openai.responses;
 
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.inference.completion.ReasoningDetail;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.core.inference.results.completion.ChatCompletionUsageResponse;
@@ -95,39 +94,55 @@ final class OpenAiResponsesOutput {
     }
 
     /**
-     * The finish reason of a completed or incomplete response. A failed response, or one carrying an error, is a
-     * failure. Only an output cutoff is {@code length}, because a client may retry that with a bigger budget, which does
-     * nothing for a response that ended at a boundary.
+     * The finish reason of a response:
+     * <ul>
+     *   <li>A failed response, or one carrying an error, is a failure.</li>
+     *   <li>Completed is {@code tool_calls} when a tool was called, and {@code stop} otherwise.</li>
+     *   <li>Incomplete follows {@link #incompleteReason}.</li>
+     *   <li>Any other status is a failure.</li>
+     * </ul>
      */
     static String finishReason(Map<String, Object> response, boolean calledTool) throws ResponsesFailure {
         var status = string(response, "status");
         var error = map(response, "error");
         if ("failed".equals(status) || error != null) {
-            throw failure(error);
+            throw responseFailure(error);
         }
         if ("completed".equals(status)) {
             return calledTool ? TOOL_CALLS : STOP;
         }
         if ("incomplete".equals(status)) {
             var details = map(response, "incomplete_details");
-            var reason = details == null ? null : string(details, "reason");
-            if (reason == null) {
-                return LENGTH;
-            }
-            return switch (reason) {
-                case "max_output_tokens" -> LENGTH;
-                case "content_filter" -> CONTENT_FILTER;
-                case "max_messages", "steered" -> calledTool ? TOOL_CALLS : STOP;
-                default -> {
-                    logger.warn("Unhandled OpenAI Responses incomplete reason [{}], treating it as [length]", reason);
-                    yield LENGTH;
-                }
-            };
+            return incompleteReason(details == null ? null : string(details, "reason"), calledTool);
         }
         throw new ResponsesFailure(null, "Unexpected OpenAI Responses status [" + status + "]");
     }
 
-    static ResponsesFailure failure(@Nullable Map<String, Object> error) {
+    /**
+     * Why a response is incomplete. Only an output cutoff is {@code length}, because a client may retry that with a bigger
+     * budget, which does nothing for a response that ended at a boundary: {@code max_messages} and {@code steered} finish
+     * like a completed response. An unknown reason is {@code length}, since the output may be cut short and {@code stop}
+     * would present it as a clean finish.
+     */
+    private static String incompleteReason(@Nullable String reason, boolean calledTool) {
+        if (reason == null) {
+            return LENGTH;
+        }
+        return switch (reason) {
+            case "max_output_tokens" -> LENGTH;
+            case "content_filter" -> CONTENT_FILTER;
+            case "max_messages", "steered" -> calledTool ? TOOL_CALLS : STOP;
+            default -> {
+                logger.warn("Unhandled OpenAI Responses incomplete reason [{}], treating it as [length]", reason);
+                yield LENGTH;
+            }
+        };
+    }
+
+    /**
+     * The failure the upstream reported, on a failed response or an error event, with its code and message.
+     */
+    static ResponsesFailure responseFailure(@Nullable Map<String, Object> error) {
         if (error == null) {
             return new ResponsesFailure(null, "OpenAI Responses request failed");
         }
@@ -162,29 +177,6 @@ final class OpenAiResponsesOutput {
             ChatCompletionUsageResponse.PromptTokensDetails.ofNullable(cached, cacheWrite),
             ChatCompletionUsageResponse.CompletionTokenDetails.ofNullable(reasoning)
         );
-    }
-
-    /**
-     * The reasoning details of a reasoning output item: one text detail per raw reasoning part, one summary detail per
-     * summary part, then one encrypted detail. All carry the item id and {@code format}, which the request side needs to
-     * replay them. {@code exclude} drops the text and summaries but keeps the encrypted detail, which replay needs.
-     */
-    static List<ReasoningDetail> reasoningDetails(Map<String, Object> item, String format, long nextIndex, boolean exclude) {
-        var id = string(item, "id");
-        var details = new ArrayList<ReasoningDetail>();
-        if (exclude == false) {
-            for (var text : partTexts(item, "content")) {
-                details.add(new ReasoningDetail.TextReasoningDetail(format, id, nextIndex + details.size(), text, null));
-            }
-            for (var summary : partTexts(item, "summary")) {
-                details.add(new ReasoningDetail.SummaryReasoningDetail(format, id, nextIndex + details.size(), summary));
-            }
-        }
-        var encrypted = string(item, "encrypted_content");
-        if (encrypted != null && encrypted.isEmpty() == false) {
-            details.add(new ReasoningDetail.EncryptedReasoningDetail(format, id, nextIndex + details.size(), encrypted));
-        }
-        return details;
     }
 
     /**

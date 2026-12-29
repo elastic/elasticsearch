@@ -33,7 +33,6 @@ import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAi
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.longValue;
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.map;
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.maps;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.reasoningDetails;
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.string;
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.toolCallId;
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.usage;
@@ -207,10 +206,10 @@ final class OpenAiResponsesStreamState {
             }
             case "response.failed" -> {
                 var response = map(event, "response");
-                throw OpenAiResponsesOutput.failure(response == null ? null : map(response, "error"));
+                throw OpenAiResponsesOutput.responseFailure(response == null ? null : map(response, "error"));
             }
             // The API reference puts code and message on the event itself, but the live API nests them in an error object.
-            case "error" -> throw OpenAiResponsesOutput.failure(map(event, "error") != null ? map(event, "error") : event);
+            case "error" -> throw OpenAiResponsesOutput.responseFailure(map(event, "error") != null ? map(event, "error") : event);
             default -> {
                 // OpenAI sends keepalive frames during long reasoning phases. Other unknown events are logged once.
                 if ("keepalive".equals(type) == false && warnedEvents.add(type)) {
@@ -250,7 +249,7 @@ final class OpenAiResponsesStreamState {
                 for (int i = 0; i < summary.size(); i++) {
                     fill(delta, new PartKey(PartKind.SUMMARY, key, i), string(summary.get(i), "text"));
                 }
-                delta.reasoningDetails = reasoningDetails(item, format, nextDetailIndex, exclude);
+                delta.reasoningDetails = OpenAiResponsesReasoningItem.fromOutputItem(item, format, nextDetailIndex, exclude);
                 nextDetailIndex += delta.reasoningDetails.size();
             }
             case "message" -> {

@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/latest.svg
-:alt: Embedded
+:alt: Syntax diagram for the LATEST function
 :class: text-center
 :::
+
+```esql
+LATEST(field)
+```
 
 
 :::{include} ../parameters/latest.md

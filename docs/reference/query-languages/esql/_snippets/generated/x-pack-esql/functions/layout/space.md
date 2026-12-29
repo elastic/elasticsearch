@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/space.svg
-:alt: Embedded
+:alt: Syntax diagram for the SPACE function
 :class: text-center
 :::
+
+```esql
+SPACE(number)
+```
 
 
 :::{include} ../parameters/space.md

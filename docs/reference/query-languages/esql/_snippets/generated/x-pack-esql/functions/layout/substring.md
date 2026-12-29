@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/substring.svg
-:alt: Embedded
+:alt: Syntax diagram for the SUBSTRING function
 :class: text-center
 :::
+
+```esql
+SUBSTRING(string, start[, length])
+```
 
 
 :::{include} ../parameters/substring.md

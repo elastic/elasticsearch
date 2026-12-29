@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/sum.svg
-:alt: Embedded
+:alt: Syntax diagram for the SUM function
 :class: text-center
 :::
+
+```esql
+SUM(number)
+```
 
 
 :::{include} ../parameters/sum.md

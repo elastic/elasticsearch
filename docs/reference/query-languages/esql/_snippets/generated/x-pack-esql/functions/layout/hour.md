@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/hour.svg
-:alt: Embedded
+:alt: Syntax diagram for the HOUR function
 :class: text-center
 :::
+
+```esql
+HOUR(date)
+```
 
 
 :::{include} ../parameters/hour.md

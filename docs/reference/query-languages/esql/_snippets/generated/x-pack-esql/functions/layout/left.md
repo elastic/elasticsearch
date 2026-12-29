@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/left.svg
-:alt: Embedded
+:alt: Syntax diagram for the LEFT function
 :class: text-center
 :::
+
+```esql
+LEFT(string, length)
+```
 
 
 :::{include} ../parameters/left.md

@@ -497,7 +497,12 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         Settings settings = services.clusterService().getSettings();
         BigArrays bigArrays = services.indicesService().getBigArrays().withCircuitBreaking();
         this.escfBulkService.set(
-            new EscfBulkService(services.indexingPressure(), services.threadPool().generic(), services.bigArrays().bytesRefRecycler())
+            new EscfBulkService(
+                services.indexingPressure(),
+                services.threadPool().generic(),
+                services.bigArrays().bytesRefRecycler(),
+                services.threadPool().info(ThreadPool.Names.WRITE).getMax()
+            )
         );
         this.storedStreamBreaker.set(services.bigArrays().breakerService().getBreaker(CircuitBreaker.REQUEST));
         this.clusterService.set(services.clusterService());

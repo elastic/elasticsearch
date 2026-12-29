@@ -33,9 +33,13 @@ import java.util.List;
  * {@link CollectionContainer} written by {@link CollectionContainerCodec}, or null for a parent without children. One input
  * position stays one output position, but an input page is given back as several pages when its containers take more than
  * {@code outputPageBytes}. The children come from {@link NestedChildren}, the reader {@code NESTED_EXPAND} uses, so a node that
- * has no access to the parent's index can still read them through the value. Consecutive positions of the same document, as
- * {@code NESTED_EXPAND} gives one per nested object, read its children once and share one container in an
- * {@link OrdinalBytesRefBlock}.
+ * has no access to the parent's index can still read them through the value.
+ * <p>
+ * After {@code NESTED_EXPAND}, a document with {@code n} nested objects comes as {@code n} consecutive positions, and each of
+ * them holds the parent's whole array. Packing each position on its own would read all {@code n} children {@code n} times and
+ * keep {@code n} copies of the same container. So consecutive positions of the same document are a run: the children of a
+ * run are read once, from its first position, and its positions share one container through an {@link OrdinalBytesRefBlock}.
+ * A page without a run is packed position by position.
  */
 public final class NestedContainerPackOperator extends AbstractPageMappingToIteratorOperator {
     /**

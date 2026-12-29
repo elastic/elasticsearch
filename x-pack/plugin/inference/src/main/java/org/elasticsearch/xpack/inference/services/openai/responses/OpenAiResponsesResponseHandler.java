@@ -31,6 +31,8 @@ import java.util.concurrent.Flow;
  */
 public class OpenAiResponsesResponseHandler extends OpenAiUnifiedChatCompletionResponseHandler {
 
+    static final String SERVER_ERROR_CODE = "server_error";
+
     private final String format;
     private final boolean exclude;
 
@@ -45,42 +47,32 @@ public class OpenAiResponsesResponseHandler extends OpenAiUnifiedChatCompletionR
         this.exclude = exclude;
     }
 
-    static final String SERVER_ERROR_CODE = "server_error";
+    /**
+     * Overrides the base handler, which retries every parse error, so that {@link #parse} decides.
+     */
+    @Override
+    public InferenceServiceResults parseResult(OutboundRequest request, HttpResult result) throws RetryException {
+        return parse(request, result, format, exclude);
+    }
 
+    /**
+     * A failure reported in the body is retried only when OpenAI reports a {@code server_error}. Other parse errors, such
+     * as a malformed body, are retried as on the base handler.
+     */
     private static InferenceServiceResults parse(OutboundRequest request, HttpResult result, String format, boolean exclude) {
         try {
             return OpenAiResponsesResponseEntity.convertResponse(result.body(), format, exclude);
         } catch (OpenAiResponsesOutput.ResponsesFailure e) {
-            throw buildMidStreamError(request.getInferenceEntityId(), e.toErrorJson(), null);
-        }
-    }
-
-    /**
-     * Overrides the base handler, which retries every parse error, so that failures reported in the body are retried only
-     * when OpenAI reports a {@code server_error}. Other parse errors, such as a malformed body, are retried as before.
-     */
-    @Override
-    public InferenceServiceResults parseResult(OutboundRequest outboundRequest, HttpResult result) throws RetryException {
-        try {
-            return OpenAiResponsesResponseEntity.convertResponse(result.body(), format, exclude);
-        } catch (OpenAiResponsesOutput.ResponsesFailure e) {
-            throw new RetryException(
-                SERVER_ERROR_CODE.equals(e.code()),
-                buildMidStreamError(outboundRequest.getInferenceEntityId(), e.toErrorJson(), null)
-            );
+            throw new RetryException(SERVER_ERROR_CODE.equals(e.code()), e.toException(request.getInferenceEntityId()));
         } catch (Exception e) {
             throw new RetryException(true, e);
         }
     }
 
     @Override
-    public InferenceServiceResults parseResult(OutboundRequest outboundRequest, Flow.Publisher<HttpResult> flow) {
+    public InferenceServiceResults parseResult(OutboundRequest request, Flow.Publisher<HttpResult> flow) {
         var serverSentEventProcessor = new ServerSentEventProcessor(new ServerSentEventParser());
-        var processor = new OpenAiResponsesStreamingProcessor(
-            (message, e) -> buildMidStreamError(outboundRequest.getInferenceEntityId(), message, e),
-            format,
-            exclude
-        );
+        var processor = new OpenAiResponsesStreamingProcessor(request.getInferenceEntityId(), format, exclude);
         flow.subscribe(serverSentEventProcessor);
         serverSentEventProcessor.subscribe(processor);
         return new StreamingUnifiedChatCompletionResults(processor);

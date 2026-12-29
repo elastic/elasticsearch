@@ -24,14 +24,15 @@ import java.util.Map;
 
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.ASSISTANT_ROLE;
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.CHAT_COMPLETION_OBJECT;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.FUNCTION_TYPE;
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.ITEM_SEPARATOR;
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.ResponsesFailure;
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.finishReason;
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.maps;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.messagePart;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.onlyUnsupportedOutput;
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.partTexts;
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.string;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.toolCallId;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.toolCall;
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.usage;
 
 /**
@@ -58,7 +59,7 @@ public final class OpenAiResponsesResponseEntity {
         var converted = convertOutput(maps(response, "output"), exclude, format);
         var finishReason = finishReason(response, converted.toolCalls.isEmpty() == false);
         if (converted.unsupported && converted.empty()) {
-            throw new ResponsesFailure(null, "OpenAI Responses output contained only unsupported items");
+            throw onlyUnsupportedOutput();
         }
 
         var message = new ChatCompletionMessageResponse(
@@ -125,25 +126,7 @@ public final class OpenAiResponsesResponseEntity {
                         converted.refusals.add(parts.refusal());
                     }
                 }
-                case "function_call" -> {
-                    var id = toolCallId(item);
-                    var name = string(item, "name");
-                    if (id == null || id.isEmpty()) {
-                        throw new ResponsesFailure(null, "OpenAI Responses function call [" + name + "] has neither an id nor a call_id");
-                    }
-                    if (name == null || name.isEmpty()) {
-                        throw new ResponsesFailure(null, "OpenAI Responses function call [" + id + "] has no name");
-                    }
-                    var arguments = string(item, "arguments");
-                    converted.toolCalls.add(
-                        new ChatCompletionToolCallResponse(
-                            converted.toolCalls.size(),
-                            id,
-                            new ChatCompletionToolCallResponse.Function(arguments == null ? "" : arguments, name),
-                            FUNCTION_TYPE
-                        )
-                    );
-                }
+                case "function_call" -> converted.toolCalls.add(toolCall(converted.toolCalls.size(), item));
                 default -> {
                     logger.debug("Skipping unsupported OpenAI Responses output item [{}]", type);
                     converted.unsupported = true;
@@ -164,16 +147,11 @@ public final class OpenAiResponsesResponseEntity {
         var text = new StringBuilder();
         var refusal = new StringBuilder();
         var hasSupportedPart = false;
-        for (var part : maps(message, "content")) {
-            var partType = string(part, "type");
-            if ("output_text".equals(partType)) {
+        for (var content : maps(message, "content")) {
+            var part = messagePart(content);
+            if (part != null) {
                 hasSupportedPart = true;
-                appendIfPresent(text, string(part, "text"));
-            } else if ("refusal".equals(partType)) {
-                hasSupportedPart = true;
-                appendIfPresent(refusal, string(part, "refusal"));
-            } else {
-                logger.debug("Skipping unsupported OpenAI Responses message content [{}]", partType);
+                appendIfPresent(part.refusal() ? refusal : text, part.text());
             }
         }
         return new MessageParts(text.toString(), refusal.toString(), hasSupportedPart);

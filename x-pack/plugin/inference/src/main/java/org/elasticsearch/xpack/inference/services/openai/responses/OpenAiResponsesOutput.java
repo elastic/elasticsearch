@@ -7,14 +7,20 @@
 
 package org.elasticsearch.xpack.inference.services.openai.responses;
 
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.xpack.core.inference.results.UnifiedChatCompletionException;
+import org.elasticsearch.xpack.core.inference.results.completion.ChatCompletionToolCallResponse;
 import org.elasticsearch.xpack.core.inference.results.completion.ChatCompletionUsageResponse;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+
+import static org.elasticsearch.xpack.inference.external.http.retry.BaseResponseHandler.SERVER_ERROR_OBJECT;
 
 /**
  * Translation of Responses API output shared by the streaming and non-streaming paths, so both agree on finish
@@ -28,6 +34,7 @@ final class OpenAiResponsesOutput {
     static final String CHAT_COMPLETION_CHUNK_OBJECT = "chat.completion.chunk";
     static final String ASSISTANT_ROLE = "assistant";
     static final String FUNCTION_TYPE = "function";
+    static final String FAILURE_TYPE = "responses_failure";
 
     static final String STOP = "stop";
     static final String TOOL_CALLS = "tool_calls";
@@ -58,38 +65,20 @@ final class OpenAiResponsesOutput {
         }
 
         /**
-         * The failure in the OpenAI error shape the unified chat completion error parser reads.
+         * The failure as the client sees it, worded like the errors of other streaming chat completion failures.
          */
-        String toErrorJson() {
-            var error = new StringBuilder("{\"error\":{\"type\":\"responses_failure\",\"message\":");
-            appendJsonString(error, getMessage() == null ? "" : getMessage());
-            if (code != null) {
-                error.append(",\"code\":");
-                appendJsonString(error, code);
-            }
-            return error.append("}}").toString();
-        }
-
-        private static void appendJsonString(StringBuilder builder, String value) {
-            builder.append('"');
-            for (int i = 0; i < value.length(); i++) {
-                char c = value.charAt(i);
-                switch (c) {
-                    case '"' -> builder.append("\\\"");
-                    case '\\' -> builder.append("\\\\");
-                    case '\n' -> builder.append("\\n");
-                    case '\r' -> builder.append("\\r");
-                    case '\t' -> builder.append("\\t");
-                    default -> {
-                        if (c < 0x20) {
-                            builder.append(String.format(java.util.Locale.ROOT, "\\u%04x", (int) c));
-                        } else {
-                            builder.append(c);
-                        }
-                    }
-                }
-            }
-            builder.append('"');
+        UnifiedChatCompletionException toException(String inferenceEntityId) {
+            return new UnifiedChatCompletionException(
+                RestStatus.INTERNAL_SERVER_ERROR,
+                Strings.format(
+                    "%s for request from inference entity id [%s]. Error message: [%s]",
+                    SERVER_ERROR_OBJECT,
+                    inferenceEntityId,
+                    getMessage()
+                ),
+                FAILURE_TYPE,
+                code
+            );
         }
     }
 
@@ -194,12 +183,55 @@ final class OpenAiResponsesOutput {
     }
 
     /**
-     * The id a tool result references: the call id, or the item id when the call id is missing.
+     * A function call item as a tool call. Its id is the call id, which a tool result references, or the item id when
+     * there is none. A call needs an id and a name.
+     */
+    static ChatCompletionToolCallResponse toolCall(int index, Map<String, Object> call) throws ResponsesFailure {
+        var callId = string(call, "call_id");
+        var id = Strings.isNullOrEmpty(callId) ? string(call, "id") : callId;
+        var name = string(call, "name");
+        if (Strings.isNullOrEmpty(id)) {
+            throw new ResponsesFailure(null, "OpenAI Responses function call [" + name + "] has neither an id nor a call_id");
+        }
+        if (Strings.isNullOrEmpty(name)) {
+            throw new ResponsesFailure(null, "OpenAI Responses function call [" + id + "] has no name");
+        }
+        var arguments = string(call, "arguments");
+        return new ChatCompletionToolCallResponse(
+            index,
+            id,
+            new ChatCompletionToolCallResponse.Function(arguments == null ? "" : arguments, name),
+            FUNCTION_TYPE
+        );
+    }
+
+    /**
+     * The text of a message content part, and whether it is a refusal.
+     */
+    record MessagePart(boolean refusal, @Nullable String text) {}
+
+    /**
+     * Reads an {@code output_text} or {@code refusal} part. Any other kind is not carried and returns null.
      */
     @Nullable
-    static String toolCallId(Map<String, Object> call) {
-        var callId = string(call, "call_id");
-        return callId == null || callId.isEmpty() ? string(call, "id") : callId;
+    static MessagePart messagePart(Map<String, Object> part) {
+        var type = string(part, "type");
+        if ("output_text".equals(type)) {
+            return new MessagePart(false, string(part, "text"));
+        }
+        if ("refusal".equals(type)) {
+            return new MessagePart(true, string(part, "refusal"));
+        }
+        logger.debug("Skipping unsupported OpenAI Responses message content [{}]", type);
+        return null;
+    }
+
+    /**
+     * The failure for output that held only items this translation doesn't carry. Returning it as an empty completion
+     * would present a response the client can't see as a clean stop.
+     */
+    static ResponsesFailure onlyUnsupportedOutput() {
+        return new ResponsesFailure(null, "OpenAI Responses output contained only unsupported items");
     }
 
     @Nullable

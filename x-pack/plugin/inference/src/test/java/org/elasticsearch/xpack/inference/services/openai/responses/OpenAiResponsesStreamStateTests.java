@@ -164,8 +164,10 @@ public class OpenAiResponsesStreamStateTests extends ESTestCase {
         var failure = expectThrows(OpenAiResponsesOutput.ResponsesFailure.class, () -> state.process(parse("""
             {"type":"error","code":"rate_limit_exceeded","message":"slow down"}""")));
         assertThat(failure.code(), is("rate_limit_exceeded"));
-        assertThat(failure.toErrorJson(), is("""
-            {"error":{"type":"responses_failure","message":"slow down","code":"rate_limit_exceeded"}}"""));
+        assertThat(
+            failure.toException("an_endpoint").getMessage(),
+            is("Received an error response for request from inference entity id [an_endpoint]. Error message: [slow down]")
+        );
     }
 
     /**

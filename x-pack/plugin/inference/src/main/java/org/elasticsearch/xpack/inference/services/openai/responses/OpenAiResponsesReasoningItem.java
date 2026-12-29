@@ -18,17 +18,17 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.CONTENT_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.ENCRYPTED_CONTENT_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.ID_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.REASONING_TEXT_TYPE;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.REASONING_TYPE;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.SUMMARY_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.SUMMARY_TEXT_TYPE;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.TEXT_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.TYPE_FIELD;
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.partTexts;
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.string;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.CONTENT_FIELD;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.ENCRYPTED_CONTENT_FIELD;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.ID_FIELD;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.REASONING_TEXT_TYPE;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.REASONING_TYPE;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.SUMMARY_FIELD;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.SUMMARY_TEXT_TYPE;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.TEXT_FIELD;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.TYPE_FIELD;
 
 /**
  * Carries Responses reasoning items in unified reasoning details. {@link #fromOutputItem} reads them from a response and

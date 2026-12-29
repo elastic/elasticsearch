@@ -7,16 +7,12 @@
 
 package org.elasticsearch.xpack.inference.services.openai.responses;
 
-import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.inference.UnifiedCompletionRequestBody;
 import org.elasticsearch.inference.completion.Content;
 import org.elasticsearch.inference.completion.ContentObject;
-import org.elasticsearch.inference.completion.ContentObjects;
-import org.elasticsearch.inference.completion.ContentString;
 import org.elasticsearch.inference.completion.Message;
-import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.xcontent.ToXContentObject;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xpack.inference.external.http.sender.UnifiedChatInput;
@@ -25,6 +21,34 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.ASSISTANT_ROLE;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.COMMENTARY_PHASE;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.CONTENT_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.DEVELOPER_ROLE;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.ENCRYPTED_REASONING_INCLUDE;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.FINAL_ANSWER_PHASE;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.INCLUDE_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.INPUT_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.MAX_OUTPUT_TOKENS_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.MESSAGE_TYPE;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.MODEL_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.OUTPUT_TEXT_TYPE;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.PHASE_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.ROLE_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.STORE_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.STREAM_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.SYSTEM_ROLE;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.TEMPERATURE_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.TEXT_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.TOOL_ROLE;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.TOP_P_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.TYPE_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.USER_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.USER_ROLE;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.badRequest;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.contentParts;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.inputContent;
 
 /**
  * Serializes a unified chat completion request for the OpenAI Responses API ({@code POST /v1/responses}).
@@ -42,56 +66,6 @@ import java.util.Objects;
  * the service rejects them before sending.
  */
 public class OpenAiResponsesRequestEntity implements ToXContentObject {
-
-    static final String MODEL_FIELD = "model";
-    static final String INPUT_FIELD = "input";
-    static final String STREAM_FIELD = "stream";
-    static final String STORE_FIELD = "store";
-    static final String INCLUDE_FIELD = "include";
-    static final String ENCRYPTED_REASONING_INCLUDE = "reasoning.encrypted_content";
-    static final String MAX_OUTPUT_TOKENS_FIELD = "max_output_tokens";
-    static final String TEMPERATURE_FIELD = "temperature";
-    static final String TOP_P_FIELD = "top_p";
-    static final String TOOLS_FIELD = "tools";
-    static final String TOOL_CHOICE_FIELD = "tool_choice";
-    static final String REASONING_FIELD = "reasoning";
-    static final String EFFORT_FIELD = "effort";
-    static final String SUMMARY_FIELD = "summary";
-    static final String USER_FIELD = "user";
-    static final String NONE_EFFORT = "none";
-
-    static final String TYPE_FIELD = "type";
-    static final String ROLE_FIELD = "role";
-    static final String CONTENT_FIELD = "content";
-    static final String TEXT_FIELD = "text";
-    static final String ID_FIELD = "id";
-    static final String NAME_FIELD = "name";
-    static final String CALL_ID_FIELD = "call_id";
-    static final String ARGUMENTS_FIELD = "arguments";
-    static final String OUTPUT_FIELD = "output";
-    static final String PHASE_FIELD = "phase";
-    static final String ENCRYPTED_CONTENT_FIELD = "encrypted_content";
-
-    static final String MESSAGE_TYPE = "message";
-    static final String FUNCTION_TYPE = "function";
-    static final String FUNCTION_CALL_TYPE = "function_call";
-    static final String FUNCTION_CALL_OUTPUT_TYPE = "function_call_output";
-    static final String REASONING_TYPE = "reasoning";
-    static final String INPUT_TEXT_TYPE = "input_text";
-    static final String INPUT_IMAGE_TYPE = "input_image";
-    static final String INPUT_FILE_TYPE = "input_file";
-    static final String OUTPUT_TEXT_TYPE = "output_text";
-    static final String SUMMARY_TEXT_TYPE = "summary_text";
-    static final String REASONING_TEXT_TYPE = "reasoning_text";
-
-    static final String SYSTEM_ROLE = "system";
-    static final String DEVELOPER_ROLE = "developer";
-    static final String USER_ROLE = "user";
-    static final String ASSISTANT_ROLE = "assistant";
-    static final String TOOL_ROLE = "tool";
-
-    static final String COMMENTARY_PHASE = "commentary";
-    static final String FINAL_ANSWER_PHASE = "final_answer";
 
     private final UnifiedCompletionRequestBody request;
     private final boolean stream;
@@ -116,16 +90,8 @@ public class OpenAiResponsesRequestEntity implements ToXContentObject {
     }
 
     /**
-     * Converts the request:
-     * <ul>
-     *   <li>{@code stop} is rejected, because Responses has no equivalent.</li>
-     *   <li>Messages are converted in order.</li>
-     *   <li>The request is stateless: {@code store} is false and encrypted reasoning is always included.</li>
-     *   <li>{@code max_completion_tokens} is sent as {@code max_output_tokens}, and {@code temperature} and {@code top_p}
-     *   are forwarded as sent.</li>
-     *   <li>Reasoning config, tools and tool choice are converted.</li>
-     *   <li>The end-user id is sent as {@code user} when set.</li>
-     * </ul>
+     * {@code temperature} and {@code top_p} are forwarded as sent, and OpenAI rejects them on models that don't take them.
+     * EIS instead drops them for those models, which it knows from its model catalog.
      */
     @Override
     public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
@@ -205,54 +171,6 @@ public class OpenAiResponsesRequestEntity implements ToXContentObject {
     }
 
     /**
-     * Converts a content part:
-     * <ul>
-     *   <li>Text becomes {@code input_text}. Empty text is rejected.</li>
-     *   <li>An image becomes {@code input_image} with its url, and detail {@code auto} when unset.</li>
-     *   <li>A file becomes {@code input_file} with whichever of its data, id and name are set.</li>
-     *   <li>System and developer messages take text only.</li>
-     * </ul>
-     */
-    static void inputContent(XContentBuilder builder, ContentObject part, String role) throws IOException {
-        switch (part) {
-            case ContentObject.ContentObjectText text -> {
-                if (Strings.isNullOrEmpty(text.text())) {
-                    throw badRequest(Strings.format("[%s] message text content must not be empty", role));
-                }
-                builder.startObject().field(TYPE_FIELD, INPUT_TEXT_TYPE).field(TEXT_FIELD, text.text()).endObject();
-            }
-            case ContentObject.ContentObjectImage image -> {
-                if (SYSTEM_ROLE.equals(role) || DEVELOPER_ROLE.equals(role)) {
-                    throw badRequest(Strings.format("[%s] messages only support text content", role));
-                }
-                builder.startObject();
-                builder.field(TYPE_FIELD, INPUT_IMAGE_TYPE);
-                builder.field("image_url", image.imageUrl().url());
-                builder.field("detail", image.imageUrl().detail() == null ? "auto" : image.imageUrl().detail().toString());
-                builder.endObject();
-            }
-            case ContentObject.ContentObjectFile file -> {
-                if (SYSTEM_ROLE.equals(role) || DEVELOPER_ROLE.equals(role)) {
-                    throw badRequest(Strings.format("[%s] messages only support text content", role));
-                }
-                var fields = file.fileFields();
-                builder.startObject();
-                builder.field(TYPE_FIELD, INPUT_FILE_TYPE);
-                if (fields.fileData() != null) {
-                    builder.field("file_data", fields.fileData());
-                }
-                if (fields.fileId() != null) {
-                    builder.field("file_id", fields.fileId());
-                }
-                if (fields.filename() != null) {
-                    builder.field("filename", fields.filename());
-                }
-                builder.endObject();
-            }
-        }
-    }
-
-    /**
      * Replays an assistant turn in the order the Responses API produced it: its reasoning items in this issuer's format,
      * then its text as one message with a phase, then its tool calls. The plain reasoning string is not replayed. A turn
      * that produces no item is rejected.
@@ -312,17 +230,5 @@ public class OpenAiResponsesRequestEntity implements ToXContentObject {
      */
     private static String phase(Message message) {
         return message.toolCalls() != null && message.toolCalls().isEmpty() == false ? COMMENTARY_PHASE : FINAL_ANSWER_PHASE;
-    }
-
-    static List<ContentObject> contentParts(@Nullable Content content) {
-        return switch (content) {
-            case null -> List.of();
-            case ContentString string -> List.of(new ContentObject.ContentObjectText(string.content()));
-            case ContentObjects objects -> objects.contentObjects();
-        };
-    }
-
-    static ElasticsearchStatusException badRequest(String message) {
-        return new ElasticsearchStatusException(message, RestStatus.BAD_REQUEST);
     }
 }

@@ -26,15 +26,16 @@ import java.util.Set;
 
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.ASSISTANT_ROLE;
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.CHAT_COMPLETION_CHUNK_OBJECT;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.FUNCTION_TYPE;
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.ITEM_SEPARATOR;
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.ResponsesFailure;
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.finishReason;
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.longValue;
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.map;
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.maps;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.messagePart;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.onlyUnsupportedOutput;
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.string;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.toolCallId;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.toolCall;
 import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesOutput.usage;
 
 /**
@@ -257,16 +258,10 @@ final class OpenAiResponsesStreamState {
                 var parts = maps(item, "content");
                 var hasSupportedPart = false;
                 for (int i = 0; i < parts.size(); i++) {
-                    var part = parts.get(i);
-                    var partType = string(part, "type");
-                    if ("output_text".equals(partType)) {
+                    var part = messagePart(parts.get(i));
+                    if (part != null) {
                         hasSupportedPart = true;
-                        fill(delta, new PartKey(PartKind.TEXT, key, i), string(part, "text"));
-                    } else if ("refusal".equals(partType)) {
-                        hasSupportedPart = true;
-                        fill(delta, new PartKey(PartKind.REFUSAL, key, i), string(part, "refusal"));
-                    } else {
-                        logger.debug("Skipping unsupported OpenAI Responses message content [{}]", partType);
+                        fill(delta, new PartKey(part.refusal() ? PartKind.REFUSAL : PartKind.TEXT, key, i), part.text());
                     }
                 }
                 if (parts.isEmpty() == false && hasSupportedPart == false) {
@@ -294,24 +289,9 @@ final class OpenAiResponsesStreamState {
         var state = calls.get(outputIndex);
         var delta = new Delta();
         if (state == null) {
-            var id = toolCallId(call);
-            var name = string(call, "name");
-            if (id == null || id.isEmpty()) {
-                throw new ResponsesFailure(null, "OpenAI Responses function call [" + name + "] has neither an id nor a call_id");
-            }
-            if (name == null || name.isEmpty()) {
-                throw new ResponsesFailure(null, "OpenAI Responses function call [" + id + "] has no name");
-            }
-            state = new CallState(calls.size(), hasArguments);
-            calls.put(outputIndex, state);
-            delta.toolCalls = List.of(
-                new ChatCompletionToolCallResponse(
-                    state.index,
-                    id,
-                    new ChatCompletionToolCallResponse.Function(hasArguments ? arguments : "", name),
-                    FUNCTION_TYPE
-                )
-            );
+            var toolCall = toolCall(calls.size(), call);
+            calls.put(outputIndex, new CallState(toolCall.index(), hasArguments));
+            delta.toolCalls = List.of(toolCall);
         } else if (state.argumentsSent == false && hasArguments) {
             state.argumentsSent = true;
             delta.toolCalls = argumentsOnly(state, arguments);
@@ -398,7 +378,7 @@ final class OpenAiResponsesStreamState {
         var reason = finishReason(response, calls.isEmpty() == false);
         // Nothing was sent, so the client would see an empty completion that stopped cleanly.
         if (unsupported && roleSent == false) {
-            throw new ResponsesFailure(null, "OpenAI Responses output contained only unsupported items");
+            throw onlyUnsupportedOutput();
         }
         noteResponse(response);
         terminal = true;

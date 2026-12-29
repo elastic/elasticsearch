@@ -13,14 +13,15 @@ import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
 
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.EFFORT_FIELD;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.NONE_EFFORT;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.REASONING_FIELD;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.SUMMARY_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.EFFORT_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.NONE_EFFORT;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.REASONING_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.SUMMARY_FIELD;
 
 /**
- * Converts unified reasoning config to the Responses {@code reasoning} object. EIS follows the same rules in its Responses
- * adapter's {@code reasoning.go}, where effort is also checked against the model's capabilities, which ES does not know.
+ * Converts unified reasoning config to the Responses {@code reasoning} object, as {@code reasoning.go} does in the EIS
+ * Responses adapter, with one intended difference: ES sends only what the caller set. EIS also fills in a default effort
+ * and summary and checks the effort against the model's capabilities, which come from its model catalog.
  */
 final class OpenAiResponsesReasoning {
 

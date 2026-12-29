@@ -19,32 +19,29 @@ import org.elasticsearch.xcontent.XContentBuilder;
 import java.io.IOException;
 import java.util.List;
 
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.ARGUMENTS_FIELD;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.CALL_ID_FIELD;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.FUNCTION_CALL_OUTPUT_TYPE;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.FUNCTION_CALL_TYPE;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.FUNCTION_TYPE;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.NAME_FIELD;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.OUTPUT_FIELD;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.TOOLS_FIELD;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.TOOL_CHOICE_FIELD;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.TOOL_ROLE;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.TYPE_FIELD;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.badRequest;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.contentParts;
-import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity.inputContent;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.ARGUMENTS_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.CALL_ID_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.FUNCTION_CALL_OUTPUT_TYPE;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.FUNCTION_CALL_TYPE;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.FUNCTION_TYPE;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.NAME_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.OUTPUT_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.TOOLS_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.TOOL_CHOICE_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.TOOL_ROLE;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.TYPE_FIELD;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.badRequest;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.contentParts;
+import static org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesInput.inputContent;
 
 /**
- * Converts unified {@code tools} and {@code tool_choice} to the Responses API, and replays tool calls and their results.
- * EIS follows the same rules in its Responses adapter's {@code tools.go}.
+ * Converts unified {@code tools} and {@code tool_choice} to the Responses API, and replays tool calls and their results,
+ * as {@code tools.go} does in the EIS Responses adapter.
  */
 final class OpenAiResponsesTools {
 
     private OpenAiResponsesTools() {}
 
-    /**
-     * Converts function tools to flat Responses function tools. No tools means no {@code tools} field.
-     */
     static void convertTools(XContentBuilder builder, @Nullable List<Tool> tools) throws IOException {
         if (tools == null || tools.isEmpty()) {
             return;
@@ -151,7 +148,7 @@ final class OpenAiResponsesTools {
      *   <li>Each becomes a {@code function_call} with its {@code call_id}. The unified message has no {@code fc_} item id
      *   to send.</li>
      *   <li>A call needs an id and a function name, and only function calls are supported.</li>
-     *   <li>Missing arguments are sent as {@code {}}.</li>
+     *   <li>Arguments are sent as they came, and as {@code {}} when missing. EIS re-encodes them as compact JSON.</li>
      * </ul>
      *
      * @return whether any call was written

@@ -632,10 +632,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
     public void testNumericValueScriptReturningStringRepro() throws IOException {
         final CardinalityAggregationBuilder aggregationBuilder = new CardinalityAggregationBuilder("name").field("number")
             .script(new Script(ScriptType.INLINE, MockScriptEngine.NAME, "string_returning_value_script", emptyMap()));
-        final MappedFieldType mappedFieldType = new NumberFieldMapper.NumberFieldType(
-            "number",
-            NumberFieldMapper.NumberType.INTEGER
-        );
+        final MappedFieldType mappedFieldType = new NumberFieldMapper.NumberFieldType("number", NumberFieldMapper.NumberType.INTEGER);
 
         expectThrows(
             IllegalArgumentException.class,

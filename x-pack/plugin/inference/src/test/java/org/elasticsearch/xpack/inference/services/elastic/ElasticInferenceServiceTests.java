@@ -708,7 +708,7 @@ public class ElasticInferenceServiceTests extends InferenceServiceTestCase {
 
             TestPlainActionFuture<InferenceServiceResults> listener = new TestPlainActionFuture<>();
             var input = ofText("I was charged twice.");
-            service.decisionInfer(model, new DecisionRequest(input, null), null, listener);
+            service.decisionInfer(model, new DecisionRequest(new InferenceStringGroup(input), null), null, listener);
 
             var result = listener.actionGet(TEST_REQUEST_TIMEOUT);
             assertThat(result, instanceOf(DecisionResults.class));
@@ -786,7 +786,7 @@ public class ElasticInferenceServiceTests extends InferenceServiceTestCase {
                 new InferenceString(IMAGE, BASE64, TEST_DATA_URI),
                 new InferenceString(IMAGE, URL, "https://example.com/image.png")
             );
-            var decisionRequest = new DecisionRequest(input, taskSettings);
+            var decisionRequest = new DecisionRequest(new InferenceStringGroup(input), taskSettings);
 
             TestPlainActionFuture<InferenceServiceResults> listener = new TestPlainActionFuture<>();
             service.decisionInfer(model, decisionRequest, null, listener);
@@ -818,6 +818,52 @@ public class ElasticInferenceServiceTests extends InferenceServiceTestCase {
                                 List.of(Map.of("label", "cosmetic"), Map.of("label", "blocking"))
                             )
                         )
+                    )
+                )
+            );
+        }
+    }
+
+    public void testDecisionInfer_MultiPartInput_IsSentAsContentInOrder() throws IOException {
+        var senderFactory = HttpRequestSenderTests.createSenderFactory(threadPool, clientManager);
+        var elasticInferenceServiceURL = getUrl(webServer);
+
+        try (var service = createService(senderFactory, elasticInferenceServiceURL)) {
+            webServer.enqueue(new MockResponse().setResponseCode(200).setBody("""
+                {
+                    "answers": [{"type": "predicate", "name": "matches", "probability": 0.8}]
+                }
+                """));
+
+            var model = ElasticInferenceServiceDecisionModelTests.createModel(
+                elasticInferenceServiceURL,
+                "my-model-id",
+                new DecisionQuestions(Map.of("matches", new DecisionQuestion.Predicate("Does the receipt match the order?")))
+            );
+            var parts = List.of(
+                ofText("Is this receipt for the order below?"),
+                new InferenceString(IMAGE, BASE64, TEST_DATA_URI),
+                ofText("Order 1234")
+            );
+
+            TestPlainActionFuture<InferenceServiceResults> listener = new TestPlainActionFuture<>();
+            service.decisionInfer(model, new DecisionRequest(new InferenceStringGroup(parts), null), null, listener);
+
+            // One answer per question, however many parts the input has
+            var result = (DecisionResults) listener.actionGet(TEST_REQUEST_TIMEOUT);
+            assertThat(result.answers(), is(Map.of("matches", new DecisionResults.PredicateAnswer(0.8))));
+
+            assertThat(webServer.requests(), hasSize(1));
+            assertThat(
+                entityAsMap(webServer.requests().getFirst().getBody()),
+                is(
+                    Map.of(
+                        "model",
+                        "my-model-id",
+                        "input",
+                        Map.of("content", parts.stream().map(InferenceStringTests::inferenceStringToMap).toList()),
+                        "questions",
+                        List.of(Map.of("type", "predicate", "name", "matches", "instructions", "Does the receipt match the order?"))
                     )
                 )
             );

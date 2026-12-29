@@ -76,6 +76,9 @@ final class CoveringArrayParameters {
         Parameter.of("null_value", ABSENT, "set"),
         // absent takes index.ignore_above; both are inert in strict columnar (Mapper.IgnoreAbove.isNoOp), so longer values must read back
         Parameter.of("field.ignore_above", ABSENT, "3"),
+        Parameter.of("index.sort", "default", "asc", "desc"),
+        Parameter.of("index.sort.mode", "min", "max"),
+        Parameter.of("index.sort.missing", "_first", "_last"),
         Parameter.of("multi_field", "none", "keyword"),
         // leaving it out means true; strict columnar replaces these values, see of()
         Parameter.of("root_dynamic", "true", "false", "strict", "runtime"),
@@ -163,7 +166,8 @@ final class CoveringArrayParameters {
 
     /**
      * The rule of every table: excludes the mapping parameters a field type does not accept, which the mapping parser rejects in every
-     * index mode. A check that depends on the mode would take the index mode as an argument.
+     * index mode, and the index sort on a type ES cannot sort an index by. A check that depends on the mode would take the index mode as
+     * an argument.
      */
     private static boolean typeAcceptsParameters(Map<String, String> row) {
         String type = row.get("type");
@@ -175,6 +179,11 @@ final class CoveringArrayParameters {
             return false;
         }
         if ("set".equals(row.get("null_value")) && type.equals("text")) {
+            return false;
+        }
+        // an index sort on half_float fails with "invalid index sort field" (IndexSortConfig#validateIndexSortField; see #72741)
+        String sort = row.get("index.sort");
+        if (sort != null && sort.equals("default") == false && type.equals("half_float")) {
             return false;
         }
         return ABSENT.equals(row.getOrDefault("field.ignore_above", ABSENT)) || type.equals("keyword");

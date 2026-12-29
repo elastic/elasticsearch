@@ -64,6 +64,7 @@ public class TransportPutUserManagedServiceAccountAction extends HandledTranspor
             request.getDescription(),
             request.getFullName(),
             request.getInitials(),
+            request.getColor(),
             securityContext.getAuthentication(),
             request.getRefreshPolicy(),
             listener.map(result -> new PutUserManagedServiceAccountResponse(result == PutResult.CREATED))

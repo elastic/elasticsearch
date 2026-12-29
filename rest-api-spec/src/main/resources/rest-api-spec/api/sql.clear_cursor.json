@@ -1,7 +1,7 @@
 {
   "sql.clear_cursor": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-sql-clear-cursor",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-sql-clear-cursor",
       "description": "Clear an SQL search cursor"
     },
     "stability": "stable",

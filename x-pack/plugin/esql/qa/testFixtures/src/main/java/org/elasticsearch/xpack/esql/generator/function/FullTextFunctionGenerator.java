@@ -11,11 +11,13 @@ import org.elasticsearch.xpack.esql.generator.Column;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.ChangePointGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.DedupGenerator;
+import org.elasticsearch.xpack.esql.generator.command.pipe.ForkGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.InlineStatsGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.LimitByGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.LimitGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.MvExpandGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.StatsGenerator;
+import org.elasticsearch.xpack.esql.generator.command.pipe.SubqueryJoinGenerator;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -66,8 +68,23 @@ public final class FullTextFunctionGenerator {
             if (FULL_TEXT_FORBIDDEN_AFTER_COMMANDS.contains(cmd.commandName())) {
                 return false;
             }
+            if (ForkGenerator.FORK.equals(cmd.commandName())
+                && ForkGenerator.keptBranchCommands(cmd)
+                    .stream()
+                    .anyMatch(branchCmd -> FULL_TEXT_FORBIDDEN_AFTER_COMMANDS.contains(branchCmd.commandName()))) {
+                return false;
+            }
         }
         return true;
+    }
+
+    private static boolean isSubqueryJoin(CommandGenerator.CommandDescription command) {
+        return SubqueryJoinGenerator.SUBQUERY_JOIN.equals(command.commandName());
+    }
+
+    private static boolean forkKeepsSubqueryJoin(CommandGenerator.CommandDescription command) {
+        return ForkGenerator.FORK.equals(command.commandName())
+            && ForkGenerator.keptBranchCommands(command).stream().anyMatch(FullTextFunctionGenerator::isSubqueryJoin);
     }
 
     private static boolean isQstrKqlAllowed(List<CommandGenerator.CommandDescription> previousCommands) {
@@ -300,7 +317,7 @@ public final class FullTextFunctionGenerator {
      * <p>
      * Respects two sets of constraints:
      * <ul>
-     *   <li><b>Placement</b>: full-text functions are forbidden after LIMIT/STATS;
+     *   <li><b>Placement</b>: full-text functions are forbidden after LIMIT/STATS, including in the branch a FORK keeps;
      *       QSTR and KQL additionally require all preceding commands to be FROM/WHERE/SORT.</li>
      *   <li><b>Field origin</b>: MATCH / MATCH_PHRASE / {@code :} may target index-mapped fields of the
      *       allowed types, or runtime keyword/text expressions. Options are emitted only when the chosen
@@ -318,11 +335,22 @@ public final class FullTextFunctionGenerator {
         // column would return null and drop the whole WHERE, even when qstr/kql could have generated a valid clause.
         List<Supplier<String>> forms = new ArrayList<>();
         if (isMatchOnColumnsAllowed(previousCommands)) {
-            if (columns.stream().anyMatch(FullTextFunctionGenerator::isMatchColumn)) {
-                forms.add(() -> matchFunction(columns));
+            // JOIN payload columns cannot be searched, even as runtime strings. Restrict the choice to mapped
+            // left fields since renames can hide the origin of a materialized column. FORK does not track which
+            // columns its kept branch replaces, so after a JOIN in that branch no column is known to be searchable.
+            List<Column> searchable;
+            if (previousCommands.stream().anyMatch(FullTextFunctionGenerator::forkKeepsSubqueryJoin)) {
+                searchable = List.of();
+            } else if (previousCommands.stream().anyMatch(FullTextFunctionGenerator::isSubqueryJoin)) {
+                searchable = columns.stream().filter(Column::indexMapped).toList();
+            } else {
+                searchable = columns;
             }
-            if (columns.stream().anyMatch(FullTextFunctionGenerator::isMatchPhraseColumn)) {
-                forms.add(() -> matchPhraseFunction(columns));
+            if (searchable.stream().anyMatch(FullTextFunctionGenerator::isMatchColumn)) {
+                forms.add(() -> matchFunction(searchable));
+            }
+            if (searchable.stream().anyMatch(FullTextFunctionGenerator::isMatchPhraseColumn)) {
+                forms.add(() -> matchPhraseFunction(searchable));
             }
         }
         if (isQstrKqlAllowed(previousCommands)) {

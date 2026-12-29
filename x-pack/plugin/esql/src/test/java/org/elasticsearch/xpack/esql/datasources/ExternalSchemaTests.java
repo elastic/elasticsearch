@@ -8,6 +8,7 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
@@ -19,9 +20,11 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+import static org.hamcrest.Matchers.equalTo;
 
 public class ExternalSchemaTests extends ESTestCase {
 
@@ -243,6 +246,20 @@ public class ExternalSchemaTests extends ESTestCase {
     public void testFieldsOfMissingNullabilityIsNullable() {
         Attribute attribute = new ReferenceAttribute(Source.EMPTY, null, "a", DataType.LONG, null, null, false);
         assertEquals(List.of(DatasetField.value("a", DataType.LONG, true)), ExternalSchema.fieldsOf(List.of(attribute)));
+    }
+
+    /** A reader gives null for a list of structs, which a query plans with as a nested column. */
+    public void testFieldsOfGivesANestedColumnTheTypeTheSourceGivesIt() {
+        DatasetField items = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("e", true, Map.of("v", DatasetField.value("v", DataType.LONG, true)))
+        );
+        Attribute column = DatasetNestedAttribute.column(Source.EMPTY, items, true);
+        assertThat(column.dataType(), equalTo(DataType.NESTED));
+        List<DatasetField> expected = List.of(DatasetField.value("items", DataType.UNSUPPORTED, true));
+        assertThat(ExternalSchema.fieldsOf(List.of(column)), equalTo(expected));
+        assertThat(ExternalSchema.dataAttributesOf(List.of(column)).attributes(), equalTo(expected));
     }
 
     private static ExternalSchema schema(String... names) {

@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.esql.action.PreparedEsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.RequestedTimeRange;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
+import org.elasticsearch.xpack.esql.telemetry.QuerySourceCommand;
 import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 
 import java.util.Arrays;
@@ -125,6 +126,11 @@ public class EsqlCaptureContext extends QueryCaptureContext {
     /** The {@code @timestamp} range the query asks for; available on failures too, once the query has started planning. */
     Optional<RequestedTimeRange> getRequestedTimeRange() {
         return Optional.ofNullable(request.requestedTimeRange());
+    }
+
+    /** What the query reads, or {@link QuerySourceCommand#UNKNOWN} if it failed before its sources were known. */
+    public QuerySourceCommand sourceCommand() {
+        return executionInfo().map(EsqlExecutionInfo::sourceCommand).orElse(QuerySourceCommand.UNKNOWN);
     }
 
     /** The settings each resolved view's definition applies, by view name; empty if the query resolved no views. */

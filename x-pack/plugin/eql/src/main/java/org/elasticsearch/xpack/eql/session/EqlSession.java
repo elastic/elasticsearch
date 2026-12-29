@@ -16,6 +16,7 @@ import org.elasticsearch.client.internal.ParentTaskAssigningClient;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.index.store.DirectoryMetrics;
 import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.xpack.eql.action.EqlSearchRequest;
 import org.elasticsearch.xpack.eql.analysis.Analyzer;
 import org.elasticsearch.xpack.eql.analysis.AnalyzerContext;
 import org.elasticsearch.xpack.eql.analysis.PostAnalyzer;
@@ -174,8 +175,7 @@ public class EqlSession {
         // the engine must plan against, so a request that defines them always self-resolves — the engine defends itself
         // here rather than relying on the caller to withhold the response.
         FieldCapabilitiesResponse preResolvedFieldCaps = configuration.preResolvedFieldCaps();
-        Map<String, Object> runtimeMappings = configuration.runtimeMappings();
-        if (preResolvedFieldCaps != null && (runtimeMappings == null || runtimeMappings.isEmpty())) {
+        if (EqlSearchRequest.reusesPreResolvedFieldCaps(preResolvedFieldCaps, configuration.runtimeMappings())) {
             // Build the mapping directly from the coordinator-supplied response via the existing merge handler — no
             // second _field_caps. The instance overload uses this resolver's own type registry, so the reuse path
             // plans against the identical type system as the self-resolution path below.

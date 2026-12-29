@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.plan.logical.join;
 
 import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MayNeedSnapshot;
 
 import java.util.List;
 import java.util.function.Consumer;
@@ -19,7 +20,7 @@ import java.util.function.Predicate;
  * join. Its sources, aggregations, limits and sorts do not apply to the main query, which sees only that result, so plan walks that
  * reason about the main query must not descend into it. The right side is always child {@link #SUBQUERY_CHILD_INDEX}.
  */
-public interface IndependentSubqueryJoin {
+public interface IndependentSubqueryJoin extends MayNeedSnapshot {
 
     /** The position of the right side among the join's children. */
     int SUBQUERY_CHILD_INDEX = 1;

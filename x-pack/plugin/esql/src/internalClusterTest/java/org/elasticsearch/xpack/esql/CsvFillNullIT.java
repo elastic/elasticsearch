@@ -66,6 +66,8 @@ public class CsvFillNullIT extends CsvIT {
      */
     private static final Pattern INLINE_STATS_COMMAND_PATTERN = Pattern.compile("(?is)\\|\\s*INLINE\\s+STATS\\b");
 
+    private static final Pattern EXEMPLARS_SETTING_PATTERN = Pattern.compile("(?i)\\bSET\\s+exemplars\\s*=");
+
     /** The most columns that one {@code FILLNULL} warning names, see {@code WarnUnfillableFillNull.MAX_FIELDS_IN_WARNING}. */
     private static final int MAX_FIELDS_IN_WARNING = 10;
 
@@ -162,6 +164,11 @@ public class CsvFillNullIT extends CsvIT {
             // The confidence interval and certified columns are derived from the final value of the aggregate, so a FILLNULL that
             // changes a null count changes them too.
             return "uses query approximation";
+        }
+        if (EXEMPLARS_SETTING_PATTERN.matcher(testCase.query).find()) {
+            // The query returns the exemplars of its metrics and not its own result, so an appended FILLNULL applies to rows that
+            // are not returned, and neither fills the columns of the spec nor warns about them.
+            return "uses the exemplars setting";
         }
         if (hasMetadataColumn(testCase)) {
             // Whether a * fills a metadata column depends on the shape of the query: one that a subquery or a FORK declares is

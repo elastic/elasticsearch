@@ -1,0 +1,5 @@
+area: Inference
+issues: []
+pr: 171237
+summary: "[Inference API] Reject non-object entries in inference inputs"
+type: bug

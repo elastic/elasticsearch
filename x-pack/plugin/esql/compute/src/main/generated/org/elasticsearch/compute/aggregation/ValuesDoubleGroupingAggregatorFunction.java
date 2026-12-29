@@ -9,6 +9,7 @@ import java.lang.Override;
 import java.lang.String;
 import java.lang.StringBuilder;
 import java.util.List;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.DoubleVector;
@@ -325,6 +326,33 @@ public final class ValuesDoubleGroupingAggregatorFunction implements GroupingAgg
   public GroupingAggregatorFunction.PreparedForEvaluation prepareEvaluateFinal(IntVector selected,
       GroupingAggregatorEvaluationContext ctx) {
     return ValuesDoubleAggregator.prepareEvaluateFinal(state, selected, ctx);
+  }
+
+  @Override
+  public void maybeEnsureCapacity(int size) {
+    state.ensureCapacity(size);
+  }
+
+  @Override
+  public boolean supportPartitioning(AggregatorMode mode) {
+    return true;
+  }
+
+  @Override
+  public GroupingAggregatorFunction.PartitionSplitter createPartitioningSplitter(
+      CircuitBreaker breaker) {
+    return state.createPartitioningSplitter(breaker);
+  }
+
+  @Override
+  public void combinePartition(GroupingAggregatorFunction.PartitionedState source, int partition,
+      boolean appendOnly, int[] dstIds, int length) {
+    ValuesDoubleAggregator.combinePartition(state, source, partition, appendOnly, dstIds, length);
+  }
+
+  @Override
+  public long estimatedStateBytesForPartitioning() {
+    return ValuesDoubleAggregator.estimatedStateBytesForPartitioning(state);
   }
 
   @Override

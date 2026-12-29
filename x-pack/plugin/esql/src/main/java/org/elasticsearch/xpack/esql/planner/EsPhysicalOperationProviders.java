@@ -664,7 +664,8 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 scoring,
                 directoryBytesRead,
                 singleValueQueryWarnings,
-                context.sortBound()
+                context.sortBound(),
+                LuceneTopNSourceOperator.CollectorKind.AUTO
             );
         } else if (esQueryExec.indexMode().isTsdb()) {
             luceneFactory = new TimeSeriesSourceOperator.Factory(

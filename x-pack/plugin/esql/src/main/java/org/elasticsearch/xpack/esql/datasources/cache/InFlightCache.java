@@ -9,7 +9,9 @@ package org.elasticsearch.xpack.esql.datasources.cache;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.common.cache.Cache;
 import org.elasticsearch.common.cache.CacheLoader;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.tasks.TaskCancelledException;
 
 import java.util.Arrays;
@@ -21,8 +23,11 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.LongPredicate;
+import java.util.function.ObjIntConsumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.ToIntFunction;
@@ -51,15 +56,30 @@ final class InFlightCache<K, V> {
         final Map<K, CompletableFuture<V>> syncFlights = new HashMap<>();
     }
 
+    @FunctionalInterface
+    interface AdmissionStrategy<K, V> {
+        /**
+         * Publishes {@code value} for {@code key} while holding the partition monitor at {@code partitionGeneration}.
+         * Returns {@code true} if the value was accepted (to heap or async spill).
+         */
+        boolean admit(K key, V value, @Nullable V existing, long partitionGeneration);
+    }
+
     private final WeightedStore<K, V> store;
     private final ToIntFunction<K> partitioner;
     private final UnaryOperator<ActionListener<V>> followerDecorator;
-    private final Consumer<K> onPublish;
+    private final BiConsumer<K, Boolean> onPublish;
     private final BooleanSupplier isEnabled;
     private final Predicate<V> isServable;
     private final Predicate<V> isExpired;
+    @Nullable
+    private volatile AdmissionStrategy<K, V> admissionStrategy;
+    @Nullable
+    private volatile ObjIntConsumer<Predicate<K>> onInvalidate;
     @SuppressWarnings("unchecked")
     private final Partition<K, V>[] partitions = (Partition<K, V>[]) new Partition<?, ?>[NUM_PARTITIONS];
+    @Nullable
+    private volatile Consumer<K> onAsyncWaiterSubscribedForTests;
 
     /**
      * Precondition: {@code store}'s {@code Cache} must not install a {@code RemovalListener} that re-enters this
@@ -116,6 +136,22 @@ final class InFlightCache<K, V> {
         Predicate<V> isServable,
         Predicate<V> isExpired
     ) {
+        this(store, partitioner, followerDecorator, (key, admitted) -> {
+            if (admitted) {
+                onPublish.accept(key);
+            }
+        }, isEnabled, isServable, isExpired);
+    }
+
+    InFlightCache(
+        WeightedStore<K, V> store,
+        ToIntFunction<K> partitioner,
+        UnaryOperator<ActionListener<V>> followerDecorator,
+        BiConsumer<K, Boolean> onPublish,
+        BooleanSupplier isEnabled,
+        Predicate<V> isServable,
+        Predicate<V> isExpired
+    ) {
         this.store = Objects.requireNonNull(store);
         this.partitioner = Objects.requireNonNull(partitioner);
         this.followerDecorator = Objects.requireNonNull(followerDecorator);
@@ -124,6 +160,39 @@ final class InFlightCache<K, V> {
         this.isServable = Objects.requireNonNull(isServable);
         this.isExpired = Objects.requireNonNull(isExpired);
         Arrays.setAll(partitions, i -> new Partition<>());
+    }
+
+    void setOnAsyncWaiterSubscribedForTests(@Nullable Consumer<K> hook) {
+        this.onAsyncWaiterSubscribedForTests = hook;
+    }
+
+    void setAdmissionStrategy(@Nullable AdmissionStrategy<K, V> admissionStrategy) {
+        this.admissionStrategy = admissionStrategy;
+    }
+
+    void setOnInvalidate(@Nullable ObjIntConsumer<Predicate<K>> onInvalidate) {
+        this.onInvalidate = onInvalidate;
+    }
+
+    int partitionIndexOf(K key) {
+        return partitioner.applyAsInt(key) & (NUM_PARTITIONS - 1);
+    }
+
+    void runInPartition(K key, Runnable action) {
+        Partition<K, V> part = partitionOf(key);
+        synchronized (part) {
+            action.run();
+        }
+    }
+
+    boolean runInPartitionIfGeneration(K key, long expectedGeneration, BooleanSupplier action) {
+        Partition<K, V> part = partitionOf(key);
+        synchronized (part) {
+            if (part.generation != expectedGeneration) {
+                return false;
+            }
+            return action.getAsBoolean();
+        }
     }
 
     long captureGeneration(K key) {
@@ -153,12 +222,28 @@ final class InFlightCache<K, V> {
         }
     }
 
+    boolean runIfNoFlightWithGeneration(K key, LongPredicate action) {
+        Partition<K, V> part = partitionOf(key);
+        synchronized (part) {
+            if (part.asyncFlights.containsKey(key) || part.syncFlights.containsKey(key)) {
+                return false;
+            }
+            return action.test(part.generation);
+        }
+    }
+
     boolean offerIfIdle(K key, V value, long expectedGeneration) {
         return runIfIdle(key, expectedGeneration, () -> {
             V existing = store.cache().getIfCompleted(key);
             if (existing == null || isServable.test(existing) == false) {
-                store.put(key, value);
-                onPublish.accept(key);
+                AdmissionStrategy<K, V> strategy = this.admissionStrategy;
+                if (strategy != null) {
+                    return strategy.admit(key, value, existing, expectedGeneration);
+                }
+                Cache.PutResult putResult = store.putWithResult(key, value);
+                boolean admitted = putResult.retained()
+                    && (putResult.wasAbsent() || (existing != null && isServable.test(existing) == false));
+                onPublish.accept(key, admitted);
                 return true;
             }
             return false;
@@ -223,6 +308,10 @@ final class InFlightCache<K, V> {
                     l.onFailure(e);
                 }
             })));
+            Consumer<K> hook = onAsyncWaiterSubscribedForTests;
+            if (hook != null) {
+                hook.accept(key);
+            }
             return;
         }
         SubscribableListener<V> newFlight = probe.flight();
@@ -330,6 +419,10 @@ final class InFlightCache<K, V> {
         part.syncFlights.keySet().removeIf(keyPredicate);
         Predicate<K> partMatch = k -> (partitioner.applyAsInt(k) & (NUM_PARTITIONS - 1)) == p && keyPredicate.test(k);
         store.cache().removeIf(partMatch);
+        ObjIntConsumer<Predicate<K>> listener = this.onInvalidate;
+        if (listener != null) {
+            listener.accept(partMatch, p);
+        }
     }
 
     /**
@@ -352,8 +445,15 @@ final class InFlightCache<K, V> {
         synchronized (part) {
             V existing = store.cache().getIfCompleted(key);
             if (flights.remove(key, flight) && (existing == null || isServable.test(existing) == false)) {
-                store.put(key, result);
-                onPublish.accept(key);
+                AdmissionStrategy<K, V> strategy = this.admissionStrategy;
+                if (strategy != null) {
+                    strategy.admit(key, result, existing, part.generation);
+                    return;
+                }
+                Cache.PutResult putResult = store.putWithResult(key, result);
+                boolean admitted = putResult.retained()
+                    && (putResult.wasAbsent() || (existing != null && isServable.test(existing) == false));
+                onPublish.accept(key, admitted);
             }
         }
     }

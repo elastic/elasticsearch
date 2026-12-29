@@ -48,7 +48,6 @@ import org.elasticsearch.index.store.Store;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.telemetry.metric.DoubleHistogram;
 import org.elasticsearch.telemetry.metric.LongCounter;
-import org.elasticsearch.telemetry.metric.LongUpDownCounter;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.StatelessThreadPools;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReader;
@@ -155,12 +154,7 @@ public class SharedBlobCacheWarmingService {
     public static final String BLOB_CACHE_WARMING_ID_LOOKUP_PREWARM_REQS_TOTAL_METRIC =
         "es.blob_cache_warming.id_lookup_prewarm_reqs.total";
     public static final String BLOB_CACHE_WARMING_DURATION_METRIC = "es.blob_cache_warming.duration.histogram";
-    public static final String BLOB_CACHE_WARMING_RATIO_METRIC = "es.blob_cache_warming.ratio.histogram";
-    public static final String BLOB_CACHE_WARMING_REQUESTED_BYTES_TOTAL_METRIC = "es.blob_cache_warming.requested_bytes.total";
     public static final String WARMING_TYPE_ATTRIBUTE_KEY = "es_warming_type";
-    public static final String BLOB_CACHE_WARMING_BCC_BLOBS_ENQUEUED_CURRENT_METRIC = "es.blob_cache_warming.bcc_blobs.enqueued.current";
-    public static final String BLOB_CACHE_WARMING_BCC_BLOBS_RUNNING_CURRENT_METRIC = "es.blob_cache_warming.bcc_blobs.running.current";
-    public static final String BLOB_CACHE_WARMING_BCC_BLOBS_DONE_TOTAL_METRIC = "es.blob_cache_warming.bcc_blobs.done.total";
 
     /** Region of a blob **/
     private record BlobRegion(BccBlob blob, int region) {}
@@ -448,11 +442,7 @@ public class SharedBlobCacheWarmingService {
     private final LongCounter cacheWarmingPageAlignedBytesTotalMetric;
     private final LongCounter idLookupPrewarmReqsTotalMetric;
     private final DoubleHistogram warmingDurationMetric;
-    private final DoubleHistogram warmingRatioMetric;
-    private final LongUpDownCounter enqueuedBccBlobsMetric;
-    private final LongUpDownCounter runningBccBlobsMetric;
-    private final LongCounter doneBccBlobsMetric;
-    private final LongCounter warmingRequestedBytesTotalMetric;
+    private final SearchOfflineWarmingMetrics offlineWarmingMetrics;
     private final long prewarmingRangeMinimizationStep;
     private volatile boolean openEngineDuringWarmingEnabled;
     private volatile boolean searchOfflineWarmingEarlyRegionsFirstEnabled;
@@ -541,6 +531,7 @@ public class SharedBlobCacheWarmingService {
         this.idLookupPrewarmReqsTotalMetric = telemetryProvider.getMeterRegistry()
             .registerLongCounter(BLOB_CACHE_WARMING_ID_LOOKUP_PREWARM_REQS_TOTAL_METRIC, "Total id lookup prewarm requests", "unit");
         this.searchRecoveryMetrics = new SearchRecoveryMetrics(telemetryProvider.getMeterRegistry());
+        this.offlineWarmingMetrics = new SearchOfflineWarmingMetrics(telemetryProvider.getMeterRegistry());
         this.recoveryWaitService = new SearchRecoveryWarmingWaitService(
             threadPool,
             searchRecoveryMetrics,
@@ -553,40 +544,6 @@ public class SharedBlobCacheWarmingService {
                 BLOB_CACHE_WARMING_DURATION_METRIC,
                 "Time taken for a blob cache warming operation to complete, broken down by [" + WARMING_TYPE_ATTRIBUTE_KEY + "]",
                 "s"
-            );
-        this.warmingRatioMetric = telemetryProvider.getMeterRegistry()
-            .registerDoubleHistogram(
-                BLOB_CACHE_WARMING_RATIO_METRIC,
-                "The warming ratio (between 0.0 and 1.0) of bcc blobs, broken down by the [" + BCC_SIZE_ATTRIBUTE_KEY + "] size bucket",
-                "1",
-                List.of(0.0, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 1.0)
-            );
-        this.enqueuedBccBlobsMetric = telemetryProvider.getMeterRegistry()
-            .registerLongUpDownCounter(
-                BLOB_CACHE_WARMING_BCC_BLOBS_ENQUEUED_CURRENT_METRIC,
-                "Number of BCC blobs currently enqueued for warming, waiting to be picked up by the warming executor",
-                "count"
-            );
-        this.runningBccBlobsMetric = telemetryProvider.getMeterRegistry()
-            .registerLongUpDownCounter(
-                BLOB_CACHE_WARMING_BCC_BLOBS_RUNNING_CURRENT_METRIC,
-                "Number of BCC blobs currently warming (picked up by the executor but not yet warmed to the desired ratio), "
-                    + "including the ones whose regions are waiting to be fetched",
-                "count"
-            );
-        this.doneBccBlobsMetric = telemetryProvider.getMeterRegistry()
-            .registerLongCounter(
-                BLOB_CACHE_WARMING_BCC_BLOBS_DONE_TOTAL_METRIC,
-                "Total number of BCC blobs warmed (includes cancelled tasks)",
-                "count"
-            );
-        this.warmingRequestedBytesTotalMetric = telemetryProvider.getMeterRegistry()
-            .registerLongCounter(
-                BLOB_CACHE_WARMING_REQUESTED_BYTES_TOTAL_METRIC,
-                "Total byte range length requested for offline blob cache warming, broken down by the ["
-                    + BCC_SIZE_ATTRIBUTE_KEY
-                    + "] size bucket",
-                "bytes"
             );
         this.prewarmingRangeMinimizationStep = clusterSettings.get(PREWARMING_RANGE_MINIMIZATION_STEP).getBytes();
         clusterSettings.initializeAndWatch(SEARCH_OFFLINE_WARMING_OPEN_ENGINE_DURING_WARMING_ENABLED_SETTING, value -> {
@@ -1708,8 +1665,7 @@ public class SharedBlobCacheWarmingService {
 
         @Override
         protected void onWarmingSuccess(long duration) {
-            warmingRatioMetric.record((double) target.endOffset() / target.blobSize(), bccSizeAttributes);
-            warmingRequestedBytesTotalMetric.incrementBy(target.endOffset(), bccSizeAttributes);
+            offlineWarmingMetrics.recordBlobWarmed(target.endOffset(), target.blobSize(), bccSizeAttributes);
             logger.log(
                 duration >= 5000 ? Level.INFO : Level.DEBUG,
                 "offline warming {} {} warming {} completed in {} ms ({}, {} tasks, {} bytes copied to cache)",
@@ -2091,19 +2047,15 @@ public class SharedBlobCacheWarmingService {
                 this.byteRangeToWarm = ByteRange.of(0, target.endOffset());
                 this.timestampMillis = target.timestampMillis();
                 this.bccSizeAttributes = bccSizeAttributes;
-                enqueuedBccBlobsMetric.add(1, bccSizeAttributes);
+                offlineWarmingMetrics.blobEnqueued(bccSizeAttributes);
                 this.listener = listener;
                 logger.trace("{} {}: scheduled {} {}", warmingRun.shardId(), warmingRun.type(), bccBlob, byteRangeToWarm);
             }
 
             @Override
             public void onResponse(Releasable releasable) {
-                runningBccBlobsMetric.add(1, bccSizeAttributes);
-                enqueuedBccBlobsMetric.add(-1, bccSizeAttributes);
-                final var metricsListener = ActionListener.runBefore(listener, () -> {
-                    runningBccBlobsMetric.add(-1, bccSizeAttributes);
-                    doneBccBlobsMetric.incrementBy(1, bccSizeAttributes);
-                });
+                offlineWarmingMetrics.blobStarted(bccSizeAttributes);
+                final var metricsListener = ActionListener.runBefore(listener, () -> offlineWarmingMetrics.blobDone(bccSizeAttributes));
                 // When the regions are ordered by blob offset, the slot is held only while the regions are submitted to the ordered
                 // runner, and not until the whole range is warmed, as the runner bounds how many regions are fetched at a time.
                 // Otherwise, the blobs of newer recoveries would wait for a slot behind the blobs that are being warmed, and their
@@ -2196,7 +2148,7 @@ public class SharedBlobCacheWarmingService {
 
             @Override
             public void onFailure(Exception e) {
-                enqueuedBccBlobsMetric.add(-1, bccSizeAttributes);
+                offlineWarmingMetrics.blobFailedBeforeStart(bccSizeAttributes);
                 logger.warn(
                     () -> format("%s %s failed to warm blob %s %s", warmingRun.shardId(), warmingRun.type(), bccBlob, byteRangeToWarm),
                     e

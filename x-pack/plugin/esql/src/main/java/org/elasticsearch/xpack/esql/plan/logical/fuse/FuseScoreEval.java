@@ -28,6 +28,7 @@ import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.First;
+import org.elasticsearch.xpack.esql.plan.logical.DocPreserving;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.PipelineBreaker;
@@ -42,12 +43,17 @@ import java.util.Objects;
 
 import static org.elasticsearch.xpack.esql.planner.PlannerUtils.hasLimitedInput;
 
+/**
+ * Scores each row of the merged branches again. It keeps every row and its document, and {@code FUSE} merges the rows of a
+ * document in the aggregation above it, which is why {@link DocPreserving} excludes the aggregation and not this command.
+ */
 public class FuseScoreEval extends UnaryPlan
     implements
         LicenseAware,
         PostAnalysisVerificationAware,
         ExecutesOn.Coordinator,
-        PipelineBreaker {
+        PipelineBreaker,
+        DocPreserving {
     private final Attribute discriminatorAttr;
     private final Attribute scoreAttr;
     private final Fuse.FuseType fuseType;

@@ -88,6 +88,9 @@ public class EsQueryExec extends LeafExec {
             if (reverse) {
                 Collections.reverse(res.values());
             }
+            if (session.configuration().keepFetchCharge()) {
+                res.adoptFetchCharge(r.transferCoordinatorFetchCharge());
+            }
             return res;
         }));
     }

@@ -28,7 +28,6 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -470,11 +469,11 @@ public final class SchemaReconciliation {
                     + path
                     + (element ? " element" : "")
                     + " is ["
-                    + typeName(fileAttr)
+                    + fileAttr.typeName()
                     + "], in ["
                     + label.apply(refPath)
                     + "] it is ["
-                    + typeName(refAttr)
+                    + refAttr.typeName()
                     + "]"
                     + STRICT_MISMATCH_FIX
             );
@@ -537,11 +536,6 @@ public final class SchemaReconciliation {
         return new IllegalArgumentException(
             "[" + label.apply(without) + "] has no column " + path + ", which [" + label.apply(with) + "] has" + STRICT_MISMATCH_FIX
         );
-    }
-
-    /** A value's type, or the kind of a struct, list or map: what it holds is not printed. */
-    private static String typeName(DatasetField field) {
-        return field.kind() == DatasetField.Kind.VALUE ? field.dataType().typeName() : field.kind().name().toLowerCase(Locale.ROOT);
     }
 
     /**
@@ -1095,7 +1089,7 @@ public final class SchemaReconciliation {
         void add(StoragePath file, DatasetField field) {
             // One pass per file, and validateNoDuplicateColumns already rejects two types for the same
             // name in one file, so there is no per-file dedup to do here.
-            String typeName = typeName(field);
+            String typeName = field.typeName();
             if (contributorCount < MAX_FILES_IN_WARNING_DETAIL) {
                 sampleFiles[contributorCount] = file;
                 sampleTypes[contributorCount] = typeName;

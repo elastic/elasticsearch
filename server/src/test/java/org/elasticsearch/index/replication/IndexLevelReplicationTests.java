@@ -43,6 +43,7 @@ import org.elasticsearch.index.shard.IndexShardTests;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.translog.SnapshotMatchers;
 import org.elasticsearch.index.translog.Translog;
+import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.indices.recovery.RecoveryTarget;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -490,7 +491,8 @@ public class IndexLevelReplicationTests extends ESIndexLevelReplicationTestCase 
                         false,
                         randomBoolean(),
                         randomBoolean(),
-                        randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                        randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                        RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
                     )
                 ) {
                     assertThat(snapshot, SnapshotMatchers.containsOperationsInAnyOrder(expectedTranslogOps));
@@ -518,7 +520,8 @@ public class IndexLevelReplicationTests extends ESIndexLevelReplicationTestCase 
                         false,
                         randomBoolean(),
                         randomBoolean(),
-                        randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                        randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                        RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
                     )
                 ) {
                     assertThat(snapshot, SnapshotMatchers.containsOperationsInAnyOrder(expectedTranslogOps));
@@ -621,7 +624,8 @@ public class IndexLevelReplicationTests extends ESIndexLevelReplicationTestCase 
                     false,
                     randomBoolean(),
                     true,
-                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                    RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
                 )
             ) {
                 assertThat(snapshot.totalOperations(), equalTo(initDocs + 1));

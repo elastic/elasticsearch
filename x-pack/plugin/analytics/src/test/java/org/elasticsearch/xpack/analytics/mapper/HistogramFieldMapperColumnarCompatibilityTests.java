@@ -138,6 +138,20 @@ public class HistogramFieldMapperColumnarCompatibilityTests extends AbstractColu
         );
     }
 
+    /** Values and counts that are not spelled canonically, such as {@code 2.50}, are stored with their spelling and index as before. */
+    public void testSpelledValuesAndCounts() throws IOException {
+        assertColumnarMatchesXContent(
+            histogramMapping(),
+            escfEligibleSettings(),
+            batch(
+                "spelled values and counts",
+                1L,
+                histogramDoc(1L, "{\"h\":{\"values\":[1.0,2.50],\"counts\":[3,8.00]}}"),
+                histogramDoc(2L, "{\"h\":{\"values\":[0.5,1.5e0,2.5],\"counts\":[1,1,1]}}")
+            )
+        );
+    }
+
     /**
      * {@code counts} written before {@code values}: the mapper keys off the relative key, not leaf order.
      */

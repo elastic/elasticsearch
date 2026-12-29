@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources.cache;
 
 import org.elasticsearch.common.cache.Cache;
 import org.elasticsearch.common.cache.CacheBuilder;
+import org.elasticsearch.common.cache.RemovalListener;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 
@@ -57,9 +58,22 @@ final class WeightedStore<K, V> {
      *                      changes, and a clock on top of that bounds how long a derived record is reused
      */
     static <K, V> WeightedStore<K, V> of(String name, long budgetBytes, ToLongFunction<V> weigher, @Nullable TimeValue expireAfterWrite) {
+        return of(name, budgetBytes, weigher, expireAfterWrite, null);
+    }
+
+    static <K, V> WeightedStore<K, V> of(
+        String name,
+        long budgetBytes,
+        ToLongFunction<V> weigher,
+        @Nullable TimeValue expireAfterWrite,
+        @Nullable RemovalListener<K, V> removalListener
+    ) {
         CacheBuilder<K, V> builder = CacheBuilder.<K, V>builder().setMaximumWeight(budgetBytes).weigher((k, v) -> weigher.applyAsLong(v));
         if (expireAfterWrite != null) {
             builder.setExpireAfterWrite(expireAfterWrite);
+        }
+        if (removalListener != null) {
+            builder.removalListener(removalListener);
         }
         return new WeightedStore<>(name, builder.build(), weigher, budgetBytes);
     }
@@ -99,13 +113,19 @@ final class WeightedStore<K, V> {
      * Stores {@code value}, unless it is heavier than the per-entry ceiling - in which case any value already
      * at this address is dropped, so a tightened budget cannot leave a resident entry the ceiling now forbids.
      * The caller keeps its value either way; refusing to retain is not refusing to answer.
+     *
+     * @return {@code true} if {@code value} was admitted to the cache, {@code false} if refused
      */
-    void putIfWithinCeiling(K key, V value) {
+    boolean putIfWithinCeiling(K key, V value) {
+        return putIfWithinCeilingWithResult(key, value).retained();
+    }
+
+    Cache.PutResult putIfWithinCeilingWithResult(K key, V value) {
         if (weigher.applyAsLong(value) > maxEntryBytes) {
             cache.invalidate(key);
-            return;
+            return new Cache.PutResult(false, false);
         }
-        cache.put(key, value);
+        return cache.putWithResult(key, value);
     }
 
     @Nullable
@@ -115,6 +135,10 @@ final class WeightedStore<K, V> {
 
     void put(K key, V value) {
         cache.put(key, value);
+    }
+
+    Cache.PutResult putWithResult(K key, V value) {
+        return cache.putWithResult(key, value);
     }
 
     void invalidate(K key) {
@@ -131,6 +155,11 @@ final class WeightedStore<K, V> {
 
     long budgetBytes() {
         return budgetBytes;
+    }
+
+    long weightBytes() {
+        cache.pruneExpired();
+        return cache.weight();
     }
 
     long maxEntryBytes() {

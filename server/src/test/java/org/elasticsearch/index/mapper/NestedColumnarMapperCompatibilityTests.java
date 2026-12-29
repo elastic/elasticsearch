@@ -244,6 +244,54 @@ public class NestedColumnarMapperCompatibilityTests extends AbstractColumnarMapp
         );
     }
 
+    /**
+     * Arrays of doubles inside the elements, with all, some and none of their numbers spelled otherwise than a double prints as. The
+     * array is the value of a field in the element's row, so it makes a column of doubles there, as it does at the root.
+     */
+    public void testSpelledDoubleArraysInElements() throws IOException {
+        assertNestedParity(b -> {
+            b.startObject("n").field("type", "nested").startObject("properties");
+            b.startObject("nums").field("type", "double").endObject();
+            b.endObject().endObject();
+        },
+            Map.of(),
+            mode -> List.of(
+                scenario("some spelled", nd("m1", 1L, src(mode, "\"n\":[{\"nums\":[0.5,1.50]}]"), "n", 1)),
+                scenario("all spelled", nd("a1", 1L, src(mode, "\"n\":[{\"nums\":[1.50,2.50]},{\"nums\":[3.0e0]}]"), "n", 2)),
+                scenario("none spelled", nd("c1", 1L, src(mode, "\"n\":[{\"nums\":[0.5,1.5]}]"), "n", 1)),
+                scenario(
+                    "across elements",
+                    nd("x1", 1L, src(mode, "\"n\":[{\"nums\":[0.5,1.50]},{\"nums\":[2.5]},{\"nums\":[1e1,7.25]}]"), "n", 3),
+                    nd("x2", 2L, src(mode, "\"n\":[{\"nums\":[]},{\"nums\":[4.0,4.50]}]"), "n", 2)
+                )
+            )
+        );
+    }
+
+    /**
+     * A float child whose number is spelled with more digits than a double holds, and whose double is exactly halfway between two
+     * floats: the float is the one that the text rounds to, as on the sequential path, as a value and as an element of an array.
+     */
+    public void testSpelledFloatMidpointsInElements() throws IOException {
+        assertNestedParity(b -> {
+            b.startObject("n").field("type", "nested").startObject("properties");
+            b.startObject("f").field("type", "float").endObject();
+            b.endObject().endObject();
+        },
+            Map.of(),
+            mode -> List.of(
+                scenario(
+                    "values",
+                    nd("v1", 1L, src(mode, "\"n\":[{\"f\":1.0000001788139343261718751},{\"f\":1.0000001788139343261718749}]"), "n", 2)
+                ),
+                scenario(
+                    "elements",
+                    nd("e1", 1L, src(mode, "\"n\":[{\"f\":[1.0000001788139343261718751,2.5]},{\"f\":[0.5,1.50]}]"), "n", 2)
+                )
+            )
+        );
+    }
+
     /** Child types: keyword, long, double, date, ip and a keyword with a multi-field. */
     public void testChildTypes() throws IOException {
         assertNestedParity(b -> {

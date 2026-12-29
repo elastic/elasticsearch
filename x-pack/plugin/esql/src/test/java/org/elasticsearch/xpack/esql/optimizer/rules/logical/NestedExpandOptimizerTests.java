@@ -18,10 +18,10 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchOperator;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
@@ -458,7 +458,7 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
 
     public void testLocalOptimizerKeepsAChildNestedAnyReads() {
         assumeTrue("NESTED_ANY needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
-        LogicalPlan local = localPlan(optimize(analyze("FROM ne | WHERE NESTED_ANY(items.qty > 1) | KEEP id", NestedPredicate.VERSION)));
+        LogicalPlan local = localPlan(optimize(analyze("FROM ne | WHERE NESTED_ANY(items.qty > 1) | KEEP id")));
         assertThat(fieldNames(local), hasItem("items.qty"));
     }
 
@@ -514,10 +514,7 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
     }
 
     private LogicalPlan analyze(String query) {
-        return analyze(query, NestedExpand.VERSION);
-    }
-
-    private LogicalPlan analyze(String query, TransportVersion required) {
+        TransportVersion required = DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE;
         return nestedAnalyzer(minimumVersion.supports(required) ? minimumVersion : required).query(query);
     }
 

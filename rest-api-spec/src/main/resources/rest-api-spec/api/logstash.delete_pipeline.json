@@ -1,7 +1,7 @@
 {
   "logstash.delete_pipeline": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-logstash-delete-pipeline",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-logstash-delete-pipeline",
       "description": "Delete a Logstash pipeline"
     },
     "stability": "stable",

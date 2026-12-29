@@ -244,6 +244,9 @@ final class SnapshotDeletionStartBatcher {
         try {
             repository = repositoriesService.repository(projectId, repositoryName);
             repositoryMetadata = repository.getMetadata();
+            if (RepositoriesService.isReadOnly(repositoryMetadata.settings())) {
+                throw new IllegalArgumentException("[" + repositoryName + "] repository is readonly");
+            }
         } catch (Exception e) {
             failBatch(batch, e);
             return;
@@ -520,6 +523,7 @@ final class SnapshotDeletionStartBatcher {
 
             final var projectMetadata = initialState.metadata().getProject(projectId);
             SnapshotsServiceUtils.ensureRepositoryExists(repositoryName, projectMetadata);
+            SnapshotsServiceUtils.ensureNotReadOnly(projectMetadata, repositoryName);
 
             assert batchExecutionContext.taskContexts().size() == 1;
             final var taskContext = batchExecutionContext.taskContexts().getFirst();
@@ -564,8 +568,7 @@ final class SnapshotDeletionStartBatcher {
                 return initialState;
             }
 
-            // Check these _after_ checking to make sure the request is not a no-op because no-op deletes are ok in these cases:
-            SnapshotsServiceUtils.ensureNotReadOnly(projectMetadata, repositoryName);
+            // Check this _after_ checking to make sure the request is not a no-op because no-op deletes are ok during cleanup:
             SnapshotsServiceUtils.ensureNoCleanupInProgress(initialState, repositoryName, "<delete>", "delete snapshot");
 
             // Snapshot ids that will have to be physically deleted from the repository - either completed snapshots or running snapshots

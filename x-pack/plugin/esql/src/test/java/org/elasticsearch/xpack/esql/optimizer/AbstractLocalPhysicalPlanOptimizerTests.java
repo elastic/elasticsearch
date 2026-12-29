@@ -146,6 +146,7 @@ public class AbstractLocalPhysicalPlanOptimizerTests extends MapperServiceTestCa
                 config,
                 TEST_FUNCTION_REGISTRY,
                 indexResolutions(indexResolution),
+                defaultLookupResolution(),
                 new EnrichResolution(),
                 emptyInferenceResolution()
             ),

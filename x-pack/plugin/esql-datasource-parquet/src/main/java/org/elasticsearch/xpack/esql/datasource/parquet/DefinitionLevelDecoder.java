@@ -16,8 +16,8 @@ import java.nio.ByteOrder;
  * Bulk decoder for Parquet definition levels, producing a {@link WordMask} of null positions
  * for nullable columns. Implements the Parquet RLE/BitPacked hybrid format directly so
  * runs of all-null or all-present values can be applied to the output bitmask in O(1) per run
- * instead of O(N) per value. With a threshold it marks the levels below that one instead, also of repetition levels, which have
- * the same format. With the four-argument {@code init} it also refuses a level above the maximum.
+ * instead of O(N) per value. {@link #readBelow} marks the levels below each of several thresholds instead, also of
+ * repetition levels, which have the same format, and refuses a level above the maximum.
  *
  * <p>For non-nullable columns ({@code maxDefLevel == 0}), no def-level section exists in the
  * page and all operations are no-ops.
@@ -30,9 +30,7 @@ import java.nio.ByteOrder;
 final class DefinitionLevelDecoder {
 
     private boolean nonNullable;
-    private int threshold;
-    /** A level above this one fails the read. */
-    private int largestLevel;
+    private int maxDefLevel;
     private int bitWidth;
     private ByteBuffer in;
 
@@ -50,28 +48,13 @@ final class DefinitionLevelDecoder {
     DefinitionLevelDecoder() {}
 
     void init(ByteBuffer defLevelBytes, int maxDefLevel, boolean hasLengthPrefix) {
-        init(defLevelBytes, maxDefLevel, maxDefLevel, hasLengthPrefix);
-        // Any level from the maximum on is a value here.
-        this.largestLevel = Integer.MAX_VALUE;
-    }
-
-    /**
-     * As above, but takes for null the levels below {@code threshold} instead of those below the maximum.
-     * Repetition levels have the same encoding: below 1 are the values that start a row.
-     * {@link #readBatch} and {@link #skip} refuse a level above the maximum.
-     *
-     * @param threshold from 1 to {@code maxDefLevel}
-     */
-    void init(ByteBuffer defLevelBytes, int maxDefLevel, int threshold, boolean hasLengthPrefix) {
-        this.threshold = threshold;
-        this.largestLevel = maxDefLevel;
+        this.maxDefLevel = maxDefLevel;
         if (maxDefLevel <= 0) {
             this.nonNullable = true;
             this.in = null;
             return;
         }
         this.nonNullable = false;
-        assert threshold >= 1 && threshold <= maxDefLevel : threshold;
         this.bitWidth = 32 - Integer.numberOfLeadingZeros(maxDefLevel);
         ByteBuffer source = defLevelBytes.duplicate().order(ByteOrder.LITTLE_ENDIAN);
         if (hasLengthPrefix) {
@@ -121,7 +104,7 @@ final class DefinitionLevelDecoder {
                     continue;
                 }
                 int take = Math.min(rleLeft, count - produced);
-                if (rleValue < threshold) {
+                if (rleValue < maxDefLevel) {
                     nulls.setRange(offset + produced, offset + produced + take);
                     nullCount += take;
                 }
@@ -157,7 +140,7 @@ final class DefinitionLevelDecoder {
                     continue;
                 }
                 int take = Math.min(rleLeft, count - skipped);
-                if (rleValue < threshold) {
+                if (rleValue < maxDefLevel) {
                     nullCount += take;
                 }
                 skipped += take;
@@ -263,13 +246,8 @@ final class DefinitionLevelDecoder {
                 loadPackedGroup();
             }
             int inGroup = Math.min(8 - groupNext, remaining);
-            if (largestLevel != Integer.MAX_VALUE) {
-                for (int i = 0; i < inGroup; i++) {
-                    checkLevel(groupValues[groupNext + i]);
-                }
-            }
             for (int i = 0; i < inGroup; i++) {
-                if (groupValues[groupNext + i] < threshold) {
+                if (groupValues[groupNext + i] < maxDefLevel) {
                     mask.set(outOffset + i);
                     nullCount++;
                 }
@@ -330,13 +308,8 @@ final class DefinitionLevelDecoder {
                 loadPackedGroup();
             }
             int inGroup = Math.min(8 - groupNext, remaining);
-            if (largestLevel != Integer.MAX_VALUE) {
-                for (int i = 0; i < inGroup; i++) {
-                    checkLevel(groupValues[groupNext + i]);
-                }
-            }
             for (int i = 0; i < inGroup; i++) {
-                if (groupValues[groupNext + i] < threshold) {
+                if (groupValues[groupNext + i] < maxDefLevel) {
                     nullCount++;
                 }
             }
@@ -356,7 +329,6 @@ final class DefinitionLevelDecoder {
             rleMode = true;
             rleLeft = header >>> 1;
             rleValue = readIntLittleEndianPadded();
-            checkLevel(rleValue);
             packedRemaining = 0;
             groupNext = 8;
         } else {
@@ -378,15 +350,71 @@ final class DefinitionLevelDecoder {
         }
     }
 
+    private static boolean ascending(int[] thresholds) {
+        for (int t = 1; t < thresholds.length; t++) {
+            if (thresholds[t] <= thresholds[t - 1]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Decodes the next {@code count} levels and sets, in {@code below[i]}, the positions whose level is below
+     * {@code thresholds[i]}. A level above the maximum fails the read: only a damaged file has one. Not to be mixed with
+     * {@link #readBatch} and {@link #skip} on the same page.
+     *
+     * @param thresholds each from 1 to the maximum level, ascending
+     */
+    void readBelow(int count, int[] thresholds, WordMask[] below) {
+        if (nonNullable) {
+            return;
+        }
+        assert ascending(thresholds) : "a level is compared with the highest threshold first";
+        int produced = 0;
+        while (produced < count) {
+            if (rleMode) {
+                if (rleLeft == 0) {
+                    startNextRun();
+                    continue;
+                }
+                int take = Math.min(rleLeft, count - produced);
+                checkLevel(rleValue);
+                for (int t = thresholds.length - 1; t >= 0 && rleValue < thresholds[t]; t--) {
+                    below[t].setRange(produced, produced + take);
+                }
+                produced += take;
+                rleLeft -= take;
+            } else {
+                if (packedRemaining == 0) {
+                    startNextRun();
+                    continue;
+                }
+                int take = (int) Math.min(packedRemaining, count - produced);
+                for (int end = produced + take; produced < end; produced++) {
+                    if (groupNext >= 8) {
+                        loadPackedGroup();
+                    }
+                    int level = groupValues[groupNext++];
+                    checkLevel(level);
+                    for (int t = thresholds.length - 1; t >= 0 && level < thresholds[t]; t--) {
+                        below[t].set(produced);
+                    }
+                }
+                packedRemaining -= take;
+            }
+        }
+    }
+
     private void checkLevel(int level) {
-        if (level > largestLevel) {
-            throw new IllegalArgumentException("level [" + level + "] is outside [0, " + largestLevel + "]");
+        if (level > maxDefLevel) {
+            throw new IllegalArgumentException("level [" + level + "] is outside [0, " + maxDefLevel + "]");
         }
     }
 
     private void loadPackedGroup() {
-        // bitWidth is always >= 1 here: init short-circuits to nonNullable=true when maxDefLevel<=0,
-        // and unpackInto / skipPackedNulls use a bitWidth==1 fast path that never enters this method.
+        // bitWidth is always >= 1 here: init short-circuits to nonNullable=true when maxDefLevel<=0. unpackInto and
+        // skipPackedNulls have a bitWidth==1 fast path that does not enter this method; readBelow enters it at any width.
         unpack8Values(packedBytes, packedByteOffset, groupValues, bitWidth);
         packedByteOffset += bitWidth;
         groupNext = 0;
@@ -438,8 +466,7 @@ final class DefinitionLevelDecoder {
 
     /**
      * Unpacks 8 def-level values from the bit-packed stream. Called only from
-     * {@link #loadPackedGroup}, which is itself only reachable for {@code bitWidth >= 2}
-     * (the {@code bitWidth == 1} fast path bypasses {@code groupValues[]} entirely).
+     * {@link #loadPackedGroup}, at any {@code bitWidth} from 1 on.
      */
     private static void unpack8Values(byte[] packed, int byteOffset, int[] out, int bitWidth) {
         switch (bitWidth) {

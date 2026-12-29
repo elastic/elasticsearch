@@ -33,7 +33,6 @@ public class LlamaChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "modelId",
-                "n": 1,
                 "stream": true
             }
             """);
@@ -48,7 +47,6 @@ public class LlamaChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "modelId",
-                "n": 1,
                 "stream": false
             }
             """);
@@ -62,7 +60,6 @@ public class LlamaChatCompletionRequestEntityTests extends ESTestCase {
                         "role": "user"
                     }
                 ],
-                "n": 1,
                 "stream": true
             }
             """);
@@ -76,7 +73,6 @@ public class LlamaChatCompletionRequestEntityTests extends ESTestCase {
                         "role": "user"
                     }
                 ],
-                "n": 1,
                 "stream": false
             }
             """);

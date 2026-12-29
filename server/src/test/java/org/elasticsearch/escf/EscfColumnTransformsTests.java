@@ -300,24 +300,42 @@ public class EscfColumnTransformsTests extends ESTestCase {
         }
     }
 
-    public void testSpellingsAreNotKeptInUnionRows() throws IOException {
-        // a dense column promoted to a union loses its sidecar
+    public void testSpellingsAreKeptInUnionRows() throws IOException {
+        // a dense column promoted to a union
         try (EscfBatch batch = encode("{\"f\":-1.90}", "{\"f\":null}")) {
             EscfColumn col = columnByPath(batch, "f");
             assertEquals(EscfColumnKind.UNION, col.kind());
-            assertTuples(EscfColumnTransforms.utf8Cursor(col, randomBoolean()), tuple(0, "-1.9"), nullTuple(1));
+            assertTuples(EscfColumnTransforms.utf8Cursor(col, randomBoolean()), tuple(0, "-1.90"), nullTuple(1));
         }
-        // a column that is a union from its first row never records a spelling
-        try (EscfBatch batch = encode("{\"f\":null}", "{\"f\":-1.90}")) {
+        // a column that is a union from its first row
+        try (EscfBatch batch = encode("{\"f\":null}", "{\"f\":-1.90}", "{\"f\":2.5}")) {
             EscfColumn col = columnByPath(batch, "f");
             assertEquals(EscfColumnKind.UNION, col.kind());
-            assertTuples(EscfColumnTransforms.utf8Cursor(col, randomBoolean()), nullTuple(0), tuple(1, "-1.9"));
+            assertTuples(EscfColumnTransforms.utf8Cursor(col, randomBoolean()), nullTuple(0), tuple(1, "-1.90"), tuple(2, "2.5"));
         }
-        // an array that goes inline on a union has no sidecar either
+        // an array of mixed types, which goes inline on a union
         try (EscfBatch batch = encode("{\"f\":[12.40,\"x\"]}")) {
             EscfColumn col = columnByPath(batch, "f");
             assertEquals(EscfColumnKind.UNION, col.kind());
-            assertTuples(EscfColumnTransforms.utf8Cursor(col, randomBoolean()), tuple(0, "12.4"), tuple(0, "x"));
+            assertTuples(EscfColumnTransforms.utf8Cursor(col, randomBoolean()), tuple(0, "12.40"), tuple(0, "x"));
+        }
+        // an array column promoted to a union by a scalar
+        try (EscfBatch batch = encode("{\"f\":[12.40,2.5]}", "{\"f\":-1.90}")) {
+            EscfColumn col = columnByPath(batch, "f");
+            assertEquals(EscfColumnKind.UNION, col.kind());
+            assertTuples(EscfColumnTransforms.utf8Cursor(col, randomBoolean()), tuple(0, "12.40"), tuple(0, "2.5"), tuple(1, "-1.90"));
+        }
+        // an array of doubles added to a union
+        try (EscfBatch batch = encode("{\"f\":\"x\"}", "{\"f\":[12.40,2.5]}")) {
+            EscfColumn col = columnByPath(batch, "f");
+            assertEquals(EscfColumnKind.UNION, col.kind());
+            assertTuples(EscfColumnTransforms.utf8Cursor(col, randomBoolean()), tuple(0, "x"), tuple(1, "12.40"), tuple(1, "2.5"));
+        }
+        // nested arrays
+        try (EscfBatch batch = encode("{\"f\":[[1.20,1.5],[7.50]]}")) {
+            EscfColumn col = columnByPath(batch, "f");
+            assertEquals(EscfColumnKind.UNION, col.kind());
+            assertTuples(EscfColumnTransforms.utf8Cursor(col, randomBoolean()), tuple(0, "1.20"), tuple(0, "1.5"), tuple(0, "7.50"));
         }
     }
 

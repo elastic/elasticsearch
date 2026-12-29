@@ -1,0 +1,17 @@
+steps:
+  - label: "{{matrix.BWC_VERSION}} / Part {{matrix.PART}} / bwc"
+    command: .ci/scripts/run-gradle.sh v{{matrix.BWC_VERSION}}#bwcTestPart{{matrix.PART}}
+    matrix:
+      setup:
+        BWC_VERSION: $SNAPSHOT_BWC_VERSIONS
+        PART: $BWC_PARTS
+  - label: "Part {{matrix.PART}} / check"
+    command: .ci/scripts/run-gradle.sh checkPart{{matrix.PART}}
+    matrix:
+      setup:
+        PART: $CHECK_PARTS
+  - label: "Part {{matrix.PART}} / bc-upgrade"
+    command: .ci/scripts/run-gradle.sh bcUpgradeTestPart{{matrix.PART}}
+    matrix:
+      setup:
+        PART: $BC_UPGRADE_PARTS

@@ -55,6 +55,7 @@ import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.common.xcontent.support.XContentMapValues;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.EscfColumn;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.LuceneLongColumn;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
@@ -136,6 +137,7 @@ import org.elasticsearch.search.vectors.VectorData;
 import org.elasticsearch.search.vectors.VectorSimilarityQuery;
 import org.elasticsearch.simdvec.ESVectorUtil;
 import org.elasticsearch.sourcebatch.ArrayReader;
+import org.elasticsearch.sourcebatch.FloatNarrowing;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.ToXContentObject;
@@ -4379,18 +4381,21 @@ public class DenseVectorFieldMapper extends FieldMapper {
 
         @Override
         public boolean supportsBlockLoaderConfig(BlockLoaderFunctionConfig config, FieldExtractPreference preference) {
-            if (dims == null) {
-                // No data has been indexed yet
-                return true;
-            }
+            boolean similarity = switch (config.function()) {
+                case V_COSINE, V_DOT_PRODUCT, V_HAMMING, V_L1NORM, V_L2NORM -> fitsElementType((VectorSimilarityFunctionConfig) config);
+                default -> false;
+            };
+            // With no data indexed yet, blockLoader returns all nulls. That is right for a similarity,
+            // but not for other functions such as IS_NOT_NULL, which must be false.
+            return similarity && (dims == null || indexed);
+        }
 
-            if (indexed) {
-                return switch (config.function()) {
-                    case V_COSINE, V_DOT_PRODUCT, V_HAMMING, V_L1NORM, V_L2NORM -> true;
-                    default -> false;
-                };
-            }
-            return false;
+        /** The float fields compare any query vector, the byte fields only one of bytes. */
+        private boolean fitsElementType(VectorSimilarityFunctionConfig config) {
+            return switch (element.elementType()) {
+                case FLOAT, BFLOAT16 -> true;
+                case BYTE, BIT -> config.hasVectorAsBytes();
+            };
         }
 
     }
@@ -4652,17 +4657,19 @@ public class DenseVectorFieldMapper extends FieldMapper {
         // first document that needs it, since unit vectors and every other similarity store none.
         byte[] magnitudes = null;
         FixedBitSet hasMagnitude = null;
-        for (int doc = 0; doc < docCount; doc++) {
-            final byte type = source.getTypeByte(doc);
+        final EscfColumnCursor cursor = source.cursor();
+        while (cursor.nextPresent()) {
+            final int doc = cursor.row();
+            final byte type = cursor.typeByte();
             final float[] vector;
             final float squaredMagnitude;
             switch (type) {
-                case SourceValueType.ABSENT, SourceValueType.NULL -> {
+                case SourceValueType.NULL -> {
                     // no vector, as on the row path
                     continue;
                 }
                 case SourceValueType.FIXED_ARRAY, SourceValueType.UNION_ARRAY -> {
-                    vector = vectorElements(source, doc, type, dims);
+                    vector = vectorElements(cursor, type, dims);
                     // Accumulated in float, element by element, exactly as FloatElement#parseVectorArray does on the row path, so
                     // that the unit-length check of dot_product accepts and rejects the same vectors on both paths.
                     // TODO: only dot_product and cosine need the magnitude (l2_norm and max_inner_product use it only to guard
@@ -4678,8 +4685,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
                     // row path. A string that does not decode to a vector of the mapped dimensions falls back to the row path,
                     // which reports the error.
                     try {
-                        vector = DecodedVector.decode(source.getStringValue(doc).bytes(), element.elementType(), dims, false)
-                            .toFloatArray();
+                        vector = DecodedVector.decode(cursor.stringValue().bytes(), element.elementType(), dims, false).toFloatArray();
                     } catch (IllegalArgumentException e) {
                         throw new UnsupportedOperationException("mapColumnBatch: [" + fullPath() + "] " + e.getMessage(), e);
                     }
@@ -4730,17 +4736,17 @@ public class DenseVectorFieldMapper extends FieldMapper {
     }
 
     /**
-     * The elements of the array vector of {@code doc}, which must have {@code dims} of them, as floats. An array of {@code dims}
-     * numbers only, the common case, is read in bulk; any other array is read element by element, which allocates no more than
-     * {@code dims} floats, stops at the first element past them, and throws on a non-number element.
+     * The elements of the array vector of the document {@code cursor} is on, which must have {@code dims} of them, as floats. An array
+     * of {@code dims} numbers only, the common case, is read in bulk; any other array is read element by element, which allocates no
+     * more than {@code dims} floats, stops at the first element past them, and throws on a non-number element.
      */
-    private float[] vectorElements(EscfColumn source, int doc, byte type, int dims) {
-        final float[] numbers = type == SourceValueType.FIXED_ARRAY ? source.numericArrayAsFloats(doc, dims) : null;
+    private float[] vectorElements(EscfColumnCursor cursor, byte type, int dims) {
+        final float[] numbers = type == SourceValueType.FIXED_ARRAY ? cursor.numericArrayAsFloats(dims) : null;
         if (numbers != null) {
             return numbers;
         }
         final float[] vector = new float[dims];
-        final ArrayReader array = source.getArrayValue(doc);
+        final ArrayReader array = cursor.arrayValue();
         int index = 0;
         while (array.next()) {
             if (index >= dims) {
@@ -4766,11 +4772,17 @@ public class DenseVectorFieldMapper extends FieldMapper {
      * and keeps them as {@code FLOAT} elements, or, while some node in the cluster cannot read 4-byte float elements, as
      * {@code DOUBLE} elements that hold such a float exactly, so narrowing them is exact. A vector the coordinating node did not
      * know as one, such as one mapped dynamically by this very bulk, has its elements parsed as doubles: narrowing those rounds
-     * twice, which on the rare doubles that are float midpoints may give a float one ulp off the row path's.
+     * twice, which on the rare doubles that are float midpoints may give a float one ulp off the row path's. An element stored with
+     * the way it was written ({@code DOUBLE_TEXT}) is rounded from that text there instead, as the row path rounds it (see
+     * {@link FloatNarrowing}).
      */
     private float vectorElementValue(ArrayReader array) {
         return switch (array.type()) {
             case SourceValueType.DOUBLE -> (float) array.doubleValue();
+            case SourceValueType.DOUBLE_TEXT -> {
+                final double d = array.doubleValue();
+                yield FloatNarrowing.isFloatMidpoint(d) ? Float.parseFloat(array.textValue().string()) : (float) d;
+            }
             case SourceValueType.FLOAT -> array.floatValue();
             case SourceValueType.LONG -> (float) array.longValue();
             case SourceValueType.INT -> (float) array.intValue();
@@ -5195,17 +5207,15 @@ public class DenseVectorFieldMapper extends FieldMapper {
         private final float[] vector;
         private final byte[] vectorAsBytes;
 
-        public VectorSimilarityFunctionConfig(SimilarityFunction similarityFunction, float[] vector) {
+        /**
+         * @param vector the query vector, for the fields that hold floats
+         * @param vectorAsBytes the query vector for the fields that hold bytes, or {@code null} if an element is not a byte
+         */
+        public VectorSimilarityFunctionConfig(SimilarityFunction similarityFunction, float[] vector, @Nullable byte[] vectorAsBytes) {
             Objects.requireNonNull(vector);
             assert vector.length > 0 : "vector length must be > 0";
             this.similarityFunction = similarityFunction;
             this.vector = vector;
-            this.vectorAsBytes = null;
-        }
-
-        public VectorSimilarityFunctionConfig(SimilarityFunction similarityFunction, byte[] vectorAsBytes) {
-            this.similarityFunction = similarityFunction;
-            this.vector = null;
             this.vectorAsBytes = vectorAsBytes;
         }
 
@@ -5215,12 +5225,15 @@ public class DenseVectorFieldMapper extends FieldMapper {
         }
 
         public byte[] vectorAsBytes() {
-            assert vectorAsBytes != null : "vectorAsBytes is null, maybe incorrect element type during construction?";
+            assert vectorAsBytes != null : "the query vector has an element that is not a byte";
             return vectorAsBytes;
         }
 
+        public boolean hasVectorAsBytes() {
+            return vectorAsBytes != null;
+        }
+
         public float[] vector() {
-            assert vector != null : "vector is null, maybe incorrect element type during construction?";
             return vector;
         }
 

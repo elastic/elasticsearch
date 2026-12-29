@@ -10,6 +10,8 @@ package org.elasticsearch.xpack.eql.session;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.search.TotalHits.Relation;
 import org.elasticsearch.action.search.ShardSearchFailure;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.store.DirectoryMetrics;
 import org.elasticsearch.xpack.eql.action.EqlClusterShards;
@@ -31,6 +33,7 @@ public class Results {
     private final List<EqlClusterShards> clusterShards;
     private final DirectoryMetrics directoryMetrics;
     private final Map<String, List<ShardSearchFailure>> skippedClusters;
+    private Releasable fetchCharge;
 
     public static Results fromPayload(Payload payload) {
         return fromPayload(payload, DirectoryMetrics.EMPTY, Map.of());
@@ -51,7 +54,8 @@ public class Results {
             payload.shardFailures(),
             payload.clusterShards(),
             directoryMetrics,
-            skippedClusters
+            skippedClusters,
+            payload.takeFetchCharge()
         );
     }
 
@@ -64,7 +68,8 @@ public class Results {
         List<ShardSearchFailure> shardFailures,
         List<EqlClusterShards> clusterShards,
         DirectoryMetrics directoryMetrics,
-        Map<String, List<ShardSearchFailure>> skippedClusters
+        Map<String, List<ShardSearchFailure>> skippedClusters,
+        @Nullable Releasable fetchCharge
     ) {
         this.totalHits = totalHits;
         this.tookTime = tookTime;
@@ -75,6 +80,7 @@ public class Results {
         this.clusterShards = List.copyOf(clusterShards);
         this.directoryMetrics = directoryMetrics;
         this.skippedClusters = skippedClusters;
+        this.fetchCharge = fetchCharge;
     }
 
     public TotalHits totalHits() {
@@ -113,5 +119,12 @@ public class Results {
 
     public boolean timedOut() {
         return timedOut;
+    }
+
+    @Nullable
+    public Releasable takeFetchCharge() {
+        Releasable charge = fetchCharge;
+        fetchCharge = null;
+        return charge;
     }
 }

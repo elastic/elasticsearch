@@ -8,11 +8,14 @@
 package org.elasticsearch.xpack.inference.services.googlevertexai;
 
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.common.util.LazyInitializable;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.inference.ChunkInferenceInput;
 import org.elasticsearch.inference.ChunkedInference;
@@ -27,6 +30,7 @@ import org.elasticsearch.inference.SettingsConfiguration;
 import org.elasticsearch.inference.SimilarityMeasure;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.inference.configuration.SettingsConfigurationFieldType;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.xpack.core.inference.chunking.EmbeddingRequestChunker;
 import org.elasticsearch.xpack.inference.external.action.SenderExecutableAction;
 import org.elasticsearch.xpack.inference.external.http.sender.EmbeddingsInput;
@@ -58,11 +62,13 @@ import java.util.Set;
 import static org.elasticsearch.xpack.inference.external.action.ActionUtils.constructFailedToSendRequestMessage;
 import static org.elasticsearch.xpack.inference.external.http.sender.QueryAndDocsInputs.fromRerankRequest;
 import static org.elasticsearch.xpack.inference.services.ServiceFields.MODEL_ID;
+import static org.elasticsearch.xpack.inference.services.ServiceFields.URL;
 import static org.elasticsearch.xpack.inference.services.ServiceUtils.createInvalidModelException;
 import static org.elasticsearch.xpack.inference.services.ServiceUtils.throwUnsupportedReasoningUnifiedCompletionOperation;
 import static org.elasticsearch.xpack.inference.services.googlevertexai.GoogleVertexAiServiceFields.EMBEDDING_MAX_BATCH_SIZE;
 import static org.elasticsearch.xpack.inference.services.googlevertexai.GoogleVertexAiServiceFields.LOCATION;
 import static org.elasticsearch.xpack.inference.services.googlevertexai.GoogleVertexAiServiceFields.PROJECT_ID;
+import static org.elasticsearch.xpack.inference.services.googlevertexai.GoogleVertexAiServiceFields.STREAMING_URL_SETTING_NAME;
 import static org.elasticsearch.xpack.inference.services.googlevertexai.action.GoogleVertexAiActionCreator.COMPLETION_ERROR_PREFIX;
 
 public class GoogleVertexAiService extends SenderService<GoogleVertexAiModel> implements RerankingInferenceService {
@@ -172,10 +178,27 @@ public class GoogleVertexAiService extends SenderService<GoogleVertexAiModel> im
             listener.onFailure(createInvalidModelException(model));
             return;
         }
-        var updatedChatCompletionModel = GoogleVertexAiChatCompletionModel.of(
-            (GoogleVertexAiChatCompletionModel) model,
-            inputs.getRequest()
-        );
+        var chatCompletionModel = (GoogleVertexAiChatCompletionModel) model;
+        var requestModelId = inputs.getRequest().model();
+        if (isRequestModelIgnoredByUrls(chatCompletionModel, requestModelId)) {
+            listener.onFailure(
+                new ElasticsearchStatusException(
+                    Strings.format(
+                        "The [%s] service does not support overriding the model to [%s] in the request when [%s] and [%s] are configured "
+                            + "for Google models, as the model is part of the configured URLs. Omit [model] from the request or create "
+                            + "an inference endpoint with URLs for model [%s]",
+                        NAME,
+                        requestModelId,
+                        URL,
+                        STREAMING_URL_SETTING_NAME,
+                        requestModelId
+                    ),
+                    RestStatus.BAD_REQUEST
+                )
+            );
+            return;
+        }
+        var updatedChatCompletionModel = GoogleVertexAiChatCompletionModel.of(chatCompletionModel, inputs.getRequest());
         try {
             // Reasoning is translated to Gemini's thinkingConfig and thought signatures, which only apply to Google's
             // own models. The other Model Garden providers have their own request entities and would ignore the reasoning. When we've
@@ -192,6 +215,19 @@ public class GoogleVertexAiService extends SenderService<GoogleVertexAiModel> im
         } catch (ElasticsearchException e) {
             listener.onFailure(e);
         }
+    }
+
+    /**
+     * For Google models the model is part of the request URL, not the request body. When the URLs are configured directly,
+     * a different model requested per request can't be applied and would silently be ignored, so it's rejected instead.
+     * Requesting the configured model is fine. Model Garden partner providers send the model in the request body, so they
+     * honor the requested model and aren't affected.
+     */
+    private static boolean isRequestModelIgnoredByUrls(GoogleVertexAiChatCompletionModel model, @Nullable String requestModelId) {
+        var serviceSettings = model.getServiceSettings();
+        boolean isGoogleProvider = serviceSettings.provider() == null || serviceSettings.provider() == GoogleModelGardenProvider.GOOGLE;
+        boolean hasUrls = serviceSettings.uri() != null || serviceSettings.streamingUri() != null;
+        return isGoogleProvider && hasUrls && requestModelId != null && requestModelId.equals(serviceSettings.modelId()) == false;
     }
 
     /**
@@ -318,7 +354,9 @@ public class GoogleVertexAiService extends SenderService<GoogleVertexAiModel> im
                 // For rerank it is optional, for text_embedding it is required
                 configurationMap.put(
                     MODEL_ID,
-                    new SettingsConfiguration.Builder(SUPPORTED_TASK_TYPES).setDescription("ID of the LLM you're using.")
+                    new SettingsConfiguration.Builder(SUPPORTED_TASK_TYPES).setDescription("""
+                        ID of the LLM you're using. For completion and chat completion with a URL and streaming URL, \
+                        set it to the model targeted by the URLs, as requests may only override the model with this value.""")
                         .setLabel("Model ID")
                         .setRequired(true)
                         .setSensitive(false)
@@ -346,9 +384,40 @@ public class GoogleVertexAiService extends SenderService<GoogleVertexAiModel> im
                     PROJECT_ID,
                     new SettingsConfiguration.Builder(SUPPORTED_TASK_TYPES).setDescription("""
                         The GCP Project ID which has Vertex AI API(s) enabled. For more information on the URL, \
-                        refer to the {geminiVertexAIDocs}.""")
+                        refer to the {geminiVertexAIDocs}. \
+                        Ignored for completion and chat completion if a URL and streaming URL are provided.""")
                         .setLabel("GCP Project")
                         .setRequired(true)
+                        .setSensitive(false)
+                        .setUpdatable(false)
+                        .setType(SettingsConfigurationFieldType.STRING)
+                        .build()
+                );
+
+                // Only the completion task types accept URLs. They allow targeting endpoints which can't be built from
+                // project_id, location and model_id, such as multi-region endpoints or Model Garden deployments.
+                configurationMap.put(
+                    URL,
+                    new SettingsConfiguration.Builder(EnumSet.of(TaskType.CHAT_COMPLETION, TaskType.COMPLETION)).setDescription("""
+                        The URL for non-streaming requests. Use it to target endpoints which can't be built from the GCP project, \
+                        region and model ID, such as multi-region endpoints. For Google models, both URLs must be provided, \
+                        and they take precedence over the GCP project, region and model ID.""")
+                        .setLabel("URL")
+                        .setRequired(false)
+                        .setSensitive(false)
+                        .setUpdatable(false)
+                        .setType(SettingsConfigurationFieldType.STRING)
+                        .build()
+                );
+
+                configurationMap.put(
+                    STREAMING_URL_SETTING_NAME,
+                    new SettingsConfiguration.Builder(EnumSet.of(TaskType.CHAT_COMPLETION, TaskType.COMPLETION)).setDescription("""
+                        The URL for streaming requests. Use it to target endpoints which can't be built from the GCP project, \
+                        region and model ID, such as multi-region endpoints. For Google models, both URLs must be provided, \
+                        and they take precedence over the GCP project, region and model ID.""")
+                        .setLabel("Streaming URL")
+                        .setRequired(false)
                         .setSensitive(false)
                         .setUpdatable(false)
                         .setType(SettingsConfigurationFieldType.STRING)

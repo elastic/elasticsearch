@@ -218,7 +218,7 @@ def commonPackageConfig(String type, String architecture) {
       fileType CONFIG_NOREPLACE
       permissionGroup 'elasticsearch'
       filePermissions {
-        unix(0660)
+        unix(0640)
       }
       from "${packagingFiles}/env/elasticsearch"
     }

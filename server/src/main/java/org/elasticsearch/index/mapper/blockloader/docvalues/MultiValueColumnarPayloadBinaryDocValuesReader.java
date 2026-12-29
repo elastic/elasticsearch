@@ -41,6 +41,11 @@ public final class MultiValueColumnarPayloadBinaryDocValuesReader {
         return false;
     }
 
+    /** Whether the payload holds a non-null value, without reading any value's bytes. */
+    public boolean hasNonNull(BytesRef bytes) throws IOException {
+        return decoder.reset(bytes) > decoder.nullSlotCount();
+    }
+
     /** Appends the non-null values in document order, or a null when the document has none. */
     // TODO: fold the two passes into one. BytesRefsFromBinaryMultiSeparateCountBlockLoader.ArrayOrderInlineNull buffers each slot's
     // offset and length into reusable int arrays as it decodes, so it learns the arity and the values in a single walk; this reads the

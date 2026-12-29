@@ -219,6 +219,14 @@ final class PrefetchedPageReader implements PageReader, Releasable {
         return valueCount;
     }
 
+    ParquetDecodeBudget decodeBudget() {
+        return decodeBudget;
+    }
+
+    CircuitBreaker breaker() {
+        return breaker;
+    }
+
     @Nullable
     /**
      * Peeks at the next queued page's header metadata without decompressing or consuming it, or

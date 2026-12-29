@@ -41,6 +41,7 @@ import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.IntSupplier;
 import java.util.function.LongSupplier;
 
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
@@ -69,7 +70,7 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
 
     /** The streams one search returns. */
     static final int SEARCH_PAGE_SIZE = 100;
-    /** The streams one search of the sweep looks at. */
+    /** The most streams one search of the sweep looks at. */
     static final int SWEEP_PAGE_SIZE = 1000;
     /**
      * The most expired streams one run removes, or leaves after a try: one that was extended or has changed in between, or whose index was
@@ -84,6 +85,7 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
     private final SystemIndexStreamDeleter deleter;
     private final BooleanSupplier stopped;
     private final LongSupplier currentTimeMillis;
+    private final IntSupplier maxBuckets;
     private final StreamMetrics metrics;
     private final int searchPageSize;
     private final int sweepPageSize;
@@ -94,15 +96,27 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
      * @param storeClient       scoped to the project and the ESQL origin
      * @param stopped           whether to end the run before its next search
      * @param currentTimeMillis the wall clock, for expirations
+     * @param maxBuckets        the current value of {@code search.max_buckets}
      */
     ExpiredStreamReaper(
         String description,
         Client storeClient,
         BooleanSupplier stopped,
         LongSupplier currentTimeMillis,
+        IntSupplier maxBuckets,
         StreamMetrics metrics
     ) {
-        this(description, storeClient, stopped, currentTimeMillis, metrics, SEARCH_PAGE_SIZE, SWEEP_PAGE_SIZE, MAX_STREAMS_PER_RUN);
+        this(
+            description,
+            storeClient,
+            stopped,
+            currentTimeMillis,
+            maxBuckets,
+            metrics,
+            SEARCH_PAGE_SIZE,
+            SWEEP_PAGE_SIZE,
+            MAX_STREAMS_PER_RUN
+        );
     }
 
     ExpiredStreamReaper(
@@ -110,6 +124,7 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
         Client storeClient,
         BooleanSupplier stopped,
         LongSupplier currentTimeMillis,
+        IntSupplier maxBuckets,
         StreamMetrics metrics,
         int searchPageSize,
         int sweepPageSize,
@@ -120,6 +135,7 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
         this.deleter = new SystemIndexStreamDeleter(storeClient);
         this.stopped = Objects.requireNonNull(stopped);
         this.currentTimeMillis = Objects.requireNonNull(currentTimeMillis);
+        this.maxBuckets = Objects.requireNonNull(maxBuckets);
         this.metrics = Objects.requireNonNull(metrics);
         this.searchPageSize = searchPageSize;
         this.sweepPageSize = sweepPageSize;
@@ -319,10 +335,12 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
             listener.onResponse(null);
             return;
         }
+        // a search that asks for more buckets than the limit fails. With a limit of 0 this one fails too, and its error names the setting
+        int size = Math.clamp(maxBuckets.getAsInt(), 1, sweepPageSize);
         CompositeAggregationBuilder streams = new CompositeAggregationBuilder(
             STREAMS_AGGREGATION,
             List.of(new TermsValuesSourceBuilder(STREAM_ID_FIELD).field(STREAM_ID_FIELD))
-        ).size(sweepPageSize).subAggregation(new MinAggregationBuilder(LOWEST_SEQ_AGGREGATION).field(PAGE_SEQ_FIELD));
+        ).size(size).subAggregation(new MinAggregationBuilder(LOWEST_SEQ_AGGREGATION).field(PAGE_SEQ_FIELD));
         if (after != null) {
             streams.aggregateAfter(after);
         }
@@ -343,7 +361,7 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
                 }
             }
             Map<String, Object> last = result.afterKey();
-            boolean more = result.getBuckets().size() == sweepPageSize;
+            boolean more = result.getBuckets().size() == size;
             sweepEach(run, withoutMetadata.iterator(), l.delegateFailureAndWrap((next, ignored) -> {
                 if (more) {
                     sweep(run, last, next);

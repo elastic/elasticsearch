@@ -12,6 +12,7 @@ import org.apache.logging.log4j.core.LogEvent;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
@@ -19,34 +20,50 @@ import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.admin.indices.refresh.RefreshAction;
 import org.elasticsearch.action.bulk.BulkRequest;
+import org.elasticsearch.action.bulk.BulkShardRequest;
+import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.bulk.TransportBulkAction;
+import org.elasticsearch.action.bulk.TransportShardBulkAction;
 import org.elasticsearch.action.delete.DeleteRequest;
 import org.elasticsearch.action.get.GetRequest;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.action.search.TransportSearchAction;
+import org.elasticsearch.action.support.ActionTestUtils;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.broadcast.BroadcastResponse;
+import org.elasticsearch.action.support.replication.TransportReplicationAction;
 import org.elasticsearch.action.update.UpdateRequest;
 import org.elasticsearch.action.update.UpdateResponse;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.FilterClient;
+import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
+import org.elasticsearch.indices.breaker.CircuitBreakerService;
+import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.SearchResponseUtils;
 import org.elasticsearch.search.SearchService;
+import org.elasticsearch.search.aggregations.MultiBucketConsumerService;
 import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.xpack.esql.streaming.ExpiredStreamReaper.Result;
 import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 
 import java.io.IOException;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -63,14 +80,23 @@ import java.util.stream.Stream;
 
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.pageId;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 
 /** What a run of {@link ExpiredStreamReaper} removes from the real stream system index. Each test starts the runs itself. */
 public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
+
+    @Override
+    protected Collection<Class<? extends Plugin>> nodePlugins() {
+        List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
+        plugins.add(MockTransportService.TestPlugin.class);
+        return plugins;
+    }
 
     /** A replica that starts during a run would show what the run has deleted before the next refresh does. */
     @Override
@@ -325,6 +351,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
                 storeClient(),
                 () -> false,
                 System::currentTimeMillis,
+                ExpiredStreamReaperIT::maxBuckets,
                 StreamMetrics.NOOP,
                 2,
                 between(1, 3),
@@ -379,6 +406,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
             storeClient(),
             () -> false,
             System::currentTimeMillis,
+            ExpiredStreamReaperIT::maxBuckets,
             new StreamMetrics(registry)
         );
 
@@ -513,6 +541,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
                 failing(TransportBulkAction.TYPE, new AtomicBoolean(fail)),
                 () -> false,
                 System::currentTimeMillis,
+                ExpiredStreamReaperIT::maxBuckets,
                 StreamMetrics.NOOP,
                 2,
                 between(1, 5),
@@ -539,7 +568,15 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
                 }
                 super.doExecute(action, request, listener);
             }
-        }, stopped::get, System::currentTimeMillis, StreamMetrics.NOOP, 2, 1, ExpiredStreamReaper.MAX_STREAMS_PER_RUN);
+        },
+            stopped::get,
+            System::currentTimeMillis,
+            ExpiredStreamReaperIT::maxBuckets,
+            StreamMetrics.NOOP,
+            2,
+            1,
+            ExpiredStreamReaper.MAX_STREAMS_PER_RUN
+        );
 
         assertThat(run(reaper), equalTo(new Result(0, 0, 0, 0, 1)));
         assertThat(ids.stream().filter(id -> storedDocuments(id) > 0).count(), equalTo(2L));
@@ -573,6 +610,78 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         fail.set(false);
         assertThat(run(reaper), equalTo(new Result(0, 0, 0, 0, 1)));
         assertThat(storedDocuments(failing), equalTo(0L));
+    }
+
+    public void testSweepWithLowLimitOfBuckets() {
+        int count = between(4, 8);
+        List<String> ids = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            ids.add(streamWithoutMetadata(1));
+        }
+        try {
+            updateClusterSettings(Settings.builder().put(MultiBucketConsumerService.MAX_BUCKET_SETTING.getKey(), 0));
+            Exception e = safeAwaitFailure(Result.class, reaper()::runOnce);
+            assertThat(ExceptionsHelper.unwrap(e, MultiBucketConsumerService.TooManyBucketsException.class), notNullValue());
+
+            updateClusterSettings(Settings.builder().put(MultiBucketConsumerService.MAX_BUCKET_SETTING.getKey(), between(1, 3)));
+            assertThat(run(reaper()), equalTo(new Result(0, 0, 0, 0, count)));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(MultiBucketConsumerService.MAX_BUCKET_SETTING.getKey()));
+        }
+        for (String id : ids) {
+            assertThat(storedDocuments(id), equalTo(0L));
+        }
+    }
+
+    /** The primary has a write that its replica does not have yet, either the first one of a stream or one with a page. */
+    public void testSweepLeavesStreamThatIsBeingStored() throws Exception {
+        internalCluster().ensureAtLeastNumDataNodes(2);
+        completedStream(1);
+        for (int stored : new int[] { 0, 1 }) {
+            AtomicInteger arrived = new AtomicInteger();
+            SubscribableListener<Void> release = new SubscribableListener<>();
+            AtomicReference<Exception> failure = new AtomicReference<>();
+            SystemIndexStreamWriter writer = new SystemIndexStreamWriter(
+                storeClient(),
+                internalCluster().getInstance(EscfBulkService.class, nodeName),
+                internalCluster().getInstance(CircuitBreakerService.class, nodeName).getBreaker(CircuitBreaker.REQUEST),
+                TransportVersion.current(),
+                failure::set
+            );
+            String id;
+            holdReplicaWrites(stored, arrived, release);
+            try {
+                id = writer.createStarted(
+                    streamId(randomNonNegativeLong()),
+                    Instant.ofEpochMilli(farFuture()),
+                    ZoneOffset.UTC,
+                    columns(),
+                    Map.of(),
+                    List.of()
+                );
+                assertBusy(() -> assertThat(arrived.get(), greaterThanOrEqualTo(1)));
+                for (int p = 0; p < 2; p++) {
+                    try (Page page = new Page(TestBlockFactory.getNonBreakingInstance().newConstantLongBlockWith(p, 1))) {
+                        writer.appendPage(p, page);
+                    }
+                }
+                assertBusy(() -> assertThat("a write is held", arrived.get(), equalTo(stored + 1)));
+
+                // often enough for the searches and the gets to reach both copies
+                for (int i = 0; i < 10; i++) {
+                    assertThat(run(reaper()), equalTo(new Result(0, 0, 0, 0)));
+                }
+            } finally {
+                release.onResponse(null);
+                for (String node : internalCluster().getNodeNames()) {
+                    MockTransportService.getInstance(node).clearAllRules();
+                }
+            }
+            writer.markComplete(false, 10);
+            safeAwait((ActionListener<Void> l) -> writer.onFinished(l));
+            assertThat(failure.get(), nullValue());
+            assertThat("the metadata and two pages", storedDocuments(id), equalTo(3L));
+        }
     }
 
     public void testStackDoesNotGrowWithTheNumberOfStreams() {
@@ -776,6 +885,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
             storeClient(),
             () -> false,
             System::currentTimeMillis,
+            ExpiredStreamReaperIT::maxBuckets,
             StreamMetrics.NOOP,
             2,
             between(1, 5),
@@ -802,6 +912,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
             storeClient(),
             () -> false,
             System::currentTimeMillis,
+            ExpiredStreamReaperIT::maxBuckets,
             StreamMetrics.NOOP,
             0,
             between(1, 5),
@@ -840,7 +951,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
                     super.doExecute(action, request, listener);
                 }
             }
-        }, () -> false, System::currentTimeMillis, StreamMetrics.NOOP, 2, between(1, 5), limit);
+        }, () -> false, System::currentTimeMillis, ExpiredStreamReaperIT::maxBuckets, StreamMetrics.NOOP, 2, between(1, 5), limit);
 
         assertThat(run(reaper), equalTo(new Result(failing.size() + expired.size(), expired.size(), 0, failing.size())));
         for (String id : expired) {
@@ -862,6 +973,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
             failing(TransportBulkAction.TYPE, new AtomicBoolean(true)),
             () -> false,
             System::currentTimeMillis,
+            ExpiredStreamReaperIT::maxBuckets,
             StreamMetrics.NOOP,
             between(1, 5),
             between(1, 5),
@@ -891,6 +1003,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
             client,
             () -> false,
             System::currentTimeMillis,
+            ExpiredStreamReaperIT::maxBuckets,
             StreamMetrics.NOOP,
             between(1, 5),
             between(1, 5),
@@ -922,7 +1035,15 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
                 }
                 super.doExecute(action, request, listener);
             }
-        }, () -> false, System::currentTimeMillis, StreamMetrics.NOOP, 2, between(1, 5), ExpiredStreamReaper.MAX_STREAMS_PER_RUN);
+        },
+            () -> false,
+            System::currentTimeMillis,
+            ExpiredStreamReaperIT::maxBuckets,
+            StreamMetrics.NOOP,
+            2,
+            between(1, 5),
+            ExpiredStreamReaper.MAX_STREAMS_PER_RUN
+        );
 
         updateClusterSettings(Settings.builder().put(SearchService.ALLOW_EXPENSIVE_QUERIES.getKey(), false));
         try {
@@ -1033,7 +1154,15 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
                     super.doExecute(action, request, listener);
                 }
             }
-        }, () -> false, System::currentTimeMillis, StreamMetrics.NOOP, 1, between(1, 5), ExpiredStreamReaper.MAX_STREAMS_PER_RUN);
+        },
+            () -> false,
+            System::currentTimeMillis,
+            ExpiredStreamReaperIT::maxBuckets,
+            StreamMetrics.NOOP,
+            1,
+            between(1, 5),
+            ExpiredStreamReaper.MAX_STREAMS_PER_RUN
+        );
 
         Exception failure = safeAwaitFailure(Result.class, reaper::runOnce);
         assertThat(failure.getMessage(), equalTo("simulated failure of the run"));
@@ -1089,7 +1218,15 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
                 }
                 super.doExecute(action, request, listener);
             }
-        }, stopped::get, System::currentTimeMillis, StreamMetrics.NOOP, 2, between(1, 5), ExpiredStreamReaper.MAX_STREAMS_PER_RUN);
+        },
+            stopped::get,
+            System::currentTimeMillis,
+            ExpiredStreamReaperIT::maxBuckets,
+            StreamMetrics.NOOP,
+            2,
+            between(1, 5),
+            ExpiredStreamReaper.MAX_STREAMS_PER_RUN
+        );
 
         assertThat(run(reaper), equalTo(new Result(2, 2, 0, 0)));
 
@@ -1120,7 +1257,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
                         super.doExecute(action, request, listener);
                     }
                 }
-            }, () -> false, System::currentTimeMillis, new StreamMetrics(registry));
+            }, () -> false, System::currentTimeMillis, ExpiredStreamReaperIT::maxBuckets, new StreamMetrics(registry));
 
             MockLog.assertThatLogger(
                 () -> assertThat(run(reaper), equalTo(new Result(failing + 1, 1, 0, failing))),
@@ -1240,7 +1377,15 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
                     super.doExecute(action, request, listener);
                 }
             }
-        }, () -> false, System::currentTimeMillis, new StreamMetrics(registry), 2, between(1, 5), ExpiredStreamReaper.MAX_STREAMS_PER_RUN);
+        },
+            () -> false,
+            System::currentTimeMillis,
+            ExpiredStreamReaperIT::maxBuckets,
+            new StreamMetrics(registry),
+            2,
+            between(1, 5),
+            ExpiredStreamReaper.MAX_STREAMS_PER_RUN
+        );
 
         safeAwaitFailure(Result.class, reaper::runOnce);
 
@@ -1270,6 +1415,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
             failing(TransportBulkAction.TYPE, new AtomicBoolean(true)),
             () -> false,
             System::currentTimeMillis,
+            ExpiredStreamReaperIT::maxBuckets,
             new StreamMetrics(registry)
         );
 
@@ -1316,7 +1462,15 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
                     super.doExecute(action, request, listener);
                 }
             }
-        }, () -> false, System::currentTimeMillis, StreamMetrics.NOOP, 2, between(1, 5), ExpiredStreamReaper.MAX_STREAMS_PER_RUN);
+        },
+            () -> false,
+            System::currentTimeMillis,
+            ExpiredStreamReaperIT::maxBuckets,
+            StreamMetrics.NOOP,
+            2,
+            between(1, 5),
+            ExpiredStreamReaper.MAX_STREAMS_PER_RUN
+        );
 
         // two hits, as many as the search asks for: they are removed, and there is no second search
         assertThat(safeAwaitFailure(Result.class, reaper::runOnce), instanceOf(ElasticsearchTimeoutException.class));
@@ -1361,6 +1515,23 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
             return response.getHits().getTotalHits().value();
         } finally {
             response.decRef();
+        }
+    }
+
+    /** Lets the first {@code pass} writes to a replica of the stream index through, and holds the others until {@code release}. */
+    private void holdReplicaWrites(int pass, AtomicInteger arrived, SubscribableListener<Void> release) {
+        for (String node : internalCluster().getNodeNames()) {
+            MockTransportService.getInstance(node)
+                .addRequestHandlingBehavior(TransportShardBulkAction.ACTION_NAME + "[r]", (handler, request, channel, task) -> {
+                    if (request instanceof TransportReplicationAction.ConcreteShardRequest<?> concrete
+                        && concrete.getRequest() instanceof BulkShardRequest bulk
+                        && bulk.index().startsWith(EsqlStreamResultsIndexDescriptor.INDEX)
+                        && arrived.incrementAndGet() > pass) {
+                        release.addListener(ActionTestUtils.assertNoFailureListener(v -> handler.messageReceived(request, channel, task)));
+                    } else {
+                        handler.messageReceived(request, channel, task);
+                    }
+                });
         }
     }
 
@@ -1480,7 +1651,18 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
     }
 
     private ExpiredStreamReaper reaper(Client client, long nowMillis) {
-        return new ExpiredStreamReaper("the test", client, () -> false, () -> nowMillis, StreamMetrics.NOOP);
+        return new ExpiredStreamReaper(
+            "the test",
+            client,
+            () -> false,
+            () -> nowMillis,
+            ExpiredStreamReaperIT::maxBuckets,
+            StreamMetrics.NOOP
+        );
+    }
+
+    private static int maxBuckets() {
+        return internalCluster().getInstance(ClusterService.class).getClusterSettings().get(MultiBucketConsumerService.MAX_BUCKET_SETTING);
     }
 
     private Result run(ExpiredStreamReaper reaper) {

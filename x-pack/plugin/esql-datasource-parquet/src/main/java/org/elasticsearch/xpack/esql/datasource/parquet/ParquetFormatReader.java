@@ -3725,35 +3725,52 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             int outputColumnCount = (projectedColumns == null || (projectedColumns.isEmpty() && expansion == null))
                 ? attributes.size()
                 : projectedColumns.size();
+            // Count-only fast path: when the planner asks for zero data columns (e.g. a query
+            // that only references {@code _file.*} virtual columns or a bare {@code COUNT(*)}
+            // atop the source) and no query filter pushdown is active on this file, walk the row
+            // group metadata (masked by any resolved footer pruning predicate) and emit
+            // row-count-only pages instead of building a column iterator over the entire file
+            // schema. Skipped when a row-level query predicate is active (record filter,
+            // FilterPredicate, or {@link ParquetPushedExpressions}), or a list is expanded: the metadata counts
+            // rows before expanding.
+            boolean countOnly = resolvedExpansion.plan() == null
+                && projectedColumns != null
+                && projectedColumns.isEmpty()
+                && filterPredicate == null
+                && pushedExpressions == null
+                && FilterCompat.isFilteringRequired(recordFilter) == false;
             // The iterators read a leaf through one stateful page reader per row group, so a second slot of the same name
             // would read nothing: each name is read once and its block goes to every slot naming it. Trailing predicate-only
-            // columns are dropped.
-            Map<String, Integer> readSlots = new HashMap<>();
-            List<DatasetField> readAttributes = new ArrayList<>();
-            int[] outputBlocks = new int[outputColumnCount];
-            for (int i = 0; i < projectedAttributes.size(); i++) {
-                DatasetField attr = projectedAttributes.get(i);
-                Integer slot = readSlots.putIfAbsent(attr.name(), readAttributes.size());
-                if (slot == null) {
-                    slot = readAttributes.size();
-                    readAttributes.add(attr);
-                } else if (readAttributes.get(slot).equals(attr) == false) {
-                    throw new IllegalArgumentException(
-                        "Cannot read ["
-                            + attr.name()
-                            + "] from ["
-                            + safeObjectName(object.path())
-                            + "]: the file has two columns with that path"
-                    );
+            // columns are dropped. A count-only read reads no column, so same-named ones cannot collide.
+            int[] outputBlocks = null;
+            if (countOnly == false) {
+                Map<String, Integer> readSlots = new HashMap<>();
+                List<DatasetField> readAttributes = new ArrayList<>();
+                int[] blocks = new int[outputColumnCount];
+                for (int i = 0; i < projectedAttributes.size(); i++) {
+                    DatasetField attr = projectedAttributes.get(i);
+                    Integer slot = readSlots.putIfAbsent(attr.name(), readAttributes.size());
+                    if (slot == null) {
+                        slot = readAttributes.size();
+                        readAttributes.add(attr);
+                    } else if (readAttributes.get(slot).equals(attr) == false) {
+                        throw new IllegalArgumentException(
+                            "Cannot read ["
+                                + attr.name()
+                                + "] from ["
+                                + safeObjectName(object.path())
+                                + "]: the file has two columns with that path"
+                        );
+                    }
+                    if (i < outputColumnCount) {
+                        blocks[i] = slot;
+                    }
                 }
-                if (i < outputColumnCount) {
-                    outputBlocks[i] = slot;
+                if (projectedAttributes.size() != outputColumnCount || readAttributes.size() != outputColumnCount) {
+                    outputBlocks = blocks;
                 }
+                projectedAttributes = readAttributes;
             }
-            if (projectedAttributes.size() == outputColumnCount && readAttributes.size() == outputColumnCount) {
-                outputBlocks = null;
-            }
-            projectedAttributes = readAttributes;
             MessageType projectedSchema = null;
             ColumnInfo[] columnInfos = null;
             FilterPredicate pruningPredicate = null;
@@ -3771,20 +3788,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 );
             }
 
-            // Count-only fast path: when the planner asks for zero data columns (e.g. a query
-            // that only references {@code _file.*} virtual columns or a bare {@code COUNT(*)}
-            // atop the source) and no query filter pushdown is active on this file, walk the row
-            // group metadata (masked by any resolved footer pruning predicate) and emit
-            // row-count-only pages instead of building a column iterator over the entire file
-            // schema. Skipped when a row-level query predicate is active (record filter,
-            // FilterPredicate, or {@link ParquetPushedExpressions}), or a list is expanded: the metadata counts
-            // rows before expanding.
-            if (resolvedExpansion.plan() == null
-                && projectedColumns != null
-                && projectedColumns.isEmpty()
-                && filterPredicate == null
-                && pushedExpressions == null
-                && FilterCompat.isFilteringRequired(recordFilter) == false) {
+            if (countOnly) {
                 List<BlockMetaData> blocks = reader.getRowGroups();
                 boolean[] pruningSurvivors = computePruningSurvivors(reader, blocks, pruningPredicate);
                 // The count depends on the list even though no column of it is read. A file that gives no row has none to warn of.

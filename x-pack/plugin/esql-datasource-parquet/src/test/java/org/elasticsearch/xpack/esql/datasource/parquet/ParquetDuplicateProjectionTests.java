@@ -152,7 +152,7 @@ public class ParquetDuplicateProjectionTests extends ESTestCase {
 
     /**
      * {@code s} holds both a field literally named {@code x.y} and {@code x -> y}, of different types: reading every column
-     * would give two {@code s.x.y} attributes bound to one leaf, so both reads refuse it.
+     * would give two {@code s.x.y} attributes bound to one leaf, so both reads refuse it. Reading no column still counts.
      */
     public void testSameNamedAttributesRefuseReadingEveryColumn() throws IOException {
         MessageType schema = new MessageType(
@@ -171,11 +171,15 @@ public class ParquetDuplicateProjectionTests extends ESTestCase {
         for (boolean optimized : new boolean[] { true, false }) {
             ParquetFormatReader reader = new ParquetFormatReader(blockFactory, optimized);
             assertRefused(() -> read(reader, data, null));
+            assertEquals(ROWS, countRows(reader, data));
             assertEquals(List.of(LongStream.range(0, ROWS).boxed().map(Object.class::cast).toList()), read(reader, data, List.of("s.x.y")));
         }
     }
 
-    /** A list literally named {@code x.y} next to {@code x -> y}: two {@code s.x.y} attributes of different types, no shared leaf. */
+    /**
+     * A list literally named {@code x.y} next to {@code x -> y}: two {@code s.x.y} attributes of different types, no shared leaf.
+     * Reading no column still counts.
+     */
     public void testListNamedLikeALeafRefusesReadingEveryColumn() throws IOException {
         MessageType schema = new MessageType(
             "m",
@@ -196,6 +200,7 @@ public class ParquetDuplicateProjectionTests extends ESTestCase {
         for (boolean optimized : new boolean[] { true, false }) {
             ParquetFormatReader reader = new ParquetFormatReader(blockFactory, optimized);
             assertRefused(() -> read(reader, data, null));
+            assertEquals(ROWS, countRows(reader, data));
         }
     }
 
@@ -228,6 +233,20 @@ public class ParquetDuplicateProjectionTests extends ESTestCase {
             }
         }
         return bytes.toByteArray();
+    }
+
+    /** The rows of a read of no column. */
+    private static long countRows(ParquetFormatReader reader, byte[] data) throws IOException {
+        long rows = 0;
+        FormatReadContext ctx = FormatReadContext.builder().projectedColumns(List.of()).batchSize(1024).build();
+        try (CloseableIterator<Page> it = reader.read(ExpansionPlanTests.storageObject(data), ctx)) {
+            while (it.hasNext()) {
+                Page page = it.next();
+                rows += page.getPositionCount();
+                page.releaseBlocks();
+            }
+        }
+        return rows;
     }
 
     /** The values of every block, by slot. */

@@ -511,11 +511,12 @@ public class WildcardFieldMapperTests extends MapperTestCase {
                 }
                 case 1 -> {
                     pattern = getRandomRegexPattern(values);
+                    int syntaxFlags = RegexpComplement.ALL;
                     int matchFlags = randomBoolean() ? 0 : RegExp.CASE_INSENSITIVE;
                     wildcardFieldQuery = wildcardFieldType.fieldType()
-                        .regexpQuery(pattern, RegExp.ALL, matchFlags, 20000, null, MOCK_CONTEXT);
+                        .regexpQuery(pattern, syntaxFlags, matchFlags, 20000, null, MOCK_CONTEXT);
                     keywordFieldQuery = keywordFieldType.fieldType()
-                        .regexpQuery(pattern, RegExp.ALL, matchFlags, 20000, null, MOCK_CONTEXT);
+                        .regexpQuery(pattern, syntaxFlags, matchFlags, 20000, null, MOCK_CONTEXT);
                 }
                 case 2 -> {
                     pattern = randomABString(5);
@@ -885,6 +886,28 @@ public class WildcardFieldMapperTests extends MapperTestCase {
                     kw.fuzzyQuery(query, Fuzziness.ONE, prefixLength, 50, true, MOCK_CONTEXT, rewrite),
                     wc.fuzzyQuery(query, Fuzziness.ONE, prefixLength, 50, true, MOCK_CONTEXT, rewrite)
                 );
+            }
+        });
+    }
+
+    /**
+     * {@code ~} is read as complement only with the complement flag, and as a literal tilde without it, as the keyword field
+     * reads it. Each pattern has a complement match that the approximation must not lose.
+     */
+    public void testComplementSearchResultsVersusKeywordField() throws IOException {
+        List<String> values = List.of("abc", "adc", "a~bc", "ABC", "foobarbaz", "fooxbaz", "foobaz");
+        withIndex(values, randomBoolean(), (searcher, wc) -> {
+            MappedFieldType kw = keywordFieldType.fieldType();
+            for (String regexp : List.of("a~bc", "foo~(bar)baz", "@&~(foo.*)", "(x|~b)baz", "~(abc)")) {
+                for (int syntaxFlags : new int[] { RegExp.ALL, RegexpComplement.ALL }) {
+                    for (int matchFlags : new int[] { 0, RegExp.CASE_INSENSITIVE }) {
+                        Query keywordQuery = kw.regexpQuery(regexp, syntaxFlags, matchFlags, 20000, null, MOCK_CONTEXT);
+                        if (syntaxFlags == RegexpComplement.ALL) {
+                            assertThat(regexp, searcher.count(keywordQuery), greaterThan(0));
+                        }
+                        assertSameHits(searcher, keywordQuery, wc.regexpQuery(regexp, syntaxFlags, matchFlags, 20000, null, MOCK_CONTEXT));
+                    }
+                }
             }
         });
     }
@@ -1337,6 +1360,19 @@ public class WildcardFieldMapperTests extends MapperTestCase {
                 regex + " was not a pure verify query " + formatQuery(wildcardFieldQuery),
                 approximationQuery instanceof MatchAllDocsQuery
             );
+        }
+
+        // A ~X tells nothing about the ngrams a match has, so it is accelerated like a .* in its place
+        String complementTests[][] = {
+            { "foo~(bar)baz", "foo.*baz" },
+            { "(foo|~b)bar", "(foo|.*)bar" },
+            { "@&~(abc.+)", "@" },
+            { "~(abc)", ".*" } };
+        for (String[] test : complementTests) {
+            Query complement = wc.regexpQuery(test[0], RegexpComplement.ALL, 0, 20000, null, MOCK_CONTEXT);
+            Query anyString = wc.regexpQuery(test[1], RegExp.ALL, 0, 20000, null, MOCK_CONTEXT);
+            Query expected = anyString instanceof BinaryDvConfirmedQuery q ? q.getApproximationQuery() : Queries.ALL_DOCS_INSTANCE;
+            testExpectedAccelerationQuery(test[0], complement, getSimplifiedApproximationQuery(expected));
         }
 
         // Documentation - regexes that do try accelerate but we would like to improve in future versions.
@@ -1910,7 +1946,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
         return convertToRandomRegex(randomValue);
     }
 
-    // Produces a random regex string guaranteed to match the provided value
+    // Produces a random regex string guaranteed to match the provided value when ~ is read as complement
     protected String convertToRandomRegex(String randomValue) {
         StringBuilder result = new StringBuilder();
         // Pick a part of the string to change
@@ -1924,7 +1960,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
 
         // Modify the middle...
         String replacementPart = randomValue.substring(substitutionPoint, substitutionPoint + substitutionLength);
-        int mutation = randomIntBetween(0, 11);
+        int mutation = randomIntBetween(0, 12);
         switch (mutation) {
             case 0 ->
                 // OR with random alpha of same length
@@ -1966,6 +2002,9 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             case 11 ->
                 // all but ... syntax
                 result.append("@&~(doesnotexist.+)");
+            case 12 ->
+                // complement inside a concatenation - replace all b chars with "anything but a"
+                result.append(replacementPart.replaceAll("b", "~a"));
         }
         // add any remaining tail, unchanged
         if (substitutionPoint + substitutionLength <= randomValue.length() - 1) {

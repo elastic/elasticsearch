@@ -587,9 +587,6 @@ public class WildcardFieldMapper extends FieldMapper {
             if (value.length() == 0) {
                 return Queries.NO_DOCS_INSTANCE;
             }
-            // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/162974): keep RegexpComplement.COMPLEMENT once
-            // the ngram approximation reads ~; until then ~ is a literal here, in the approximation and the verification alike
-            syntaxFlags &= ~RegexpComplement.COMPLEMENT;
 
             // Check for simple "match all expressions e.g. .*
             Automaton a = AutomatonQueries.toRegexpAutomaton(
@@ -603,7 +600,8 @@ public class WildcardFieldMapper extends FieldMapper {
                 return existsQuery(context);
             }
 
-            RegExp ngramRegex = new RegExp(addLineEndChars(value), syntaxFlags, matchFlags);
+            // Each ~X is a named automaton in this tree, which the approximation matches with all docs
+            RegExp ngramRegex = RegexpComplement.parse(addLineEndChars(value), syntaxFlags, matchFlags).regExp();
             QueryNgrams ngrams = (matchFlags & CASE_INSENSITIVE_MATCH_FLAGS) != 0
                 ? new CaseInsensitiveNgrams(MAX_CASE_INSENSITIVE_NGRAM_FORMS)
                 : caseSensitiveNgrams;

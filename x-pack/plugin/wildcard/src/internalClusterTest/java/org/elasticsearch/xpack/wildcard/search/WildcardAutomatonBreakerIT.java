@@ -110,6 +110,20 @@ public class WildcardAutomatonBreakerIT extends ESIntegTestCase {
                 NoopCircuitBreaker.INSTANCE
             )
         );
+
+        // the default flags read ~ as complement; no value has a q, so every doc still matches
+        final String complementPattern = regexpPattern + "&~(.*q.*)";
+        assertAutomatonChargedForQueryLifetime(
+            QueryBuilders.regexpQuery("wildcard", complementPattern),
+            AutomatonQueries.toRegexpByteRunAutomaton(
+                "wildcard",
+                complementPattern,
+                RegexpQueryBuilder.DEFAULT_FLAGS_VALUE,
+                0,
+                RegexpQueryBuilder.DEFAULT_MAX_DETERMINIZED_STATES,
+                NoopCircuitBreaker.INSTANCE
+            )
+        );
     }
 
     /**

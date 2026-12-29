@@ -120,6 +120,37 @@ public class IndexNestedFieldsTests extends ESTestCase {
         assertThat(searches.get(), lessThanOrEqualTo((long) n));
     }
 
+    /**
+     * A runtime field is a field of the top-level documents in every index, so the collection it is named under is any nested object
+     * that another index maps at its path, whether its own index maps that path as an object or not at all.
+     */
+    public void testRuntimeFieldIsNamedUnderTheNestedObjectThatAnotherIndexMaps() {
+        assumeTrue("the nested type needs the nested feature flag", DataType.NESTED.supportedVersion().supportedLocally());
+        IndexFieldCapabilities calc = new IndexFieldCapabilitiesBuilder("items.calc", "long").isRuntimeField(true).build();
+        IndexFieldCapabilities cost = new IndexFieldCapabilitiesBuilder("items.parts.cost", "long").isRuntimeField(true).build();
+        IndexFieldCapabilities other = new IndexFieldCapabilitiesBuilder("o.x", "long").isRuntimeField(true).build();
+        FieldCapabilitiesIndexResponse nested = response(
+            "nested",
+            "nested",
+            byName(field("items", "nested"), field("items.calc", "long"), field("items.parts", "nested"), field("o", "object"))
+        );
+        for (Map<String, IndexFieldCapabilities> runtime : List.of(
+            byName(field("items", "object"), field("items.parts", "object"), field("o", "object"), calc, cost, other),
+            byName(calc, cost, other)
+        )) {
+            for (List<FieldCapabilitiesIndexResponse> responses : List.of(
+                List.of(response("runtime", "runtime", runtime), nested),
+                List.of(nested, response("runtime", "runtime", runtime))
+            )) {
+                IndexNestedFields.Children children = IndexNestedFields.Children.collect(responses, Set.of());
+                assertThat(
+                    children.runtimeFields(),
+                    equalTo(Map.of("items", Set.of("items.calc"), "items.parts", Set.of("items.parts.cost")))
+                );
+            }
+        }
+    }
+
     private static Map<String, EsField> resolve(List<FieldCapabilitiesIndexResponse> responses) {
         assumeTrue("the nested type needs the nested feature flag", DataType.NESTED.supportedVersion().supportedLocally());
         FieldCapabilitiesResponse caps = FieldCapabilitiesResponse.builder().withIndexResponses(responses).build();

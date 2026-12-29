@@ -25,6 +25,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.function.Predicate;
 
 import static org.elasticsearch.xpack.esql.core.type.DataType.NESTED;
 import static org.elasticsearch.xpack.esql.core.type.DataType.OBJECT;
@@ -58,10 +59,18 @@ final class IndexNestedFields {
     /** The nearest nested object that {@code name} is under in this index, or {@code null} when none is. */
     @Nullable
     static String nestedObjectAbove(String name, Map<String, IndexFieldCapabilities> fields) {
+        return nearestPrefix(name, candidate -> {
+            IndexFieldCapabilities field = fields.get(candidate);
+            return field != null && isNested(field);
+        });
+    }
+
+    /** The longest dotted prefix of {@code name} that {@code matches}, or {@code null} when none does. */
+    @Nullable
+    private static String nearestPrefix(String name, Predicate<String> matches) {
         for (int end = name.lastIndexOf('.'); end > 0; end = name.lastIndexOf('.', end - 1)) {
             String candidate = name.substring(0, end);
-            IndexFieldCapabilities field = fields.get(candidate);
-            if (field != null && isNested(field)) {
+            if (matches.test(candidate)) {
                 return candidate;
             }
         }
@@ -130,6 +139,8 @@ final class IndexNestedFields {
             }
             Set<String> mappings = new HashSet<>();
             List<ChildKey> keys = new ArrayList<>();
+            Set<String> nestedPaths = new HashSet<>();
+            List<String> runtimeNames = new ArrayList<>();
             for (FieldCapabilitiesIndexResponse response : responses) {
                 String hash = response.getIndexMappingHash();
                 if (hash != null && mappings.add(hash) == false) {
@@ -138,11 +149,11 @@ final class IndexNestedFields {
                 Map<String, IndexFieldCapabilities> fields = response.get();
                 for (IndexFieldCapabilities fc : fields.values()) {
                     if (fc.isRuntimeField()) {
-                        String collection = nestedObjectAbove(fc.name(), fields);
-                        if (collection != null) {
-                            children.runtimeFields.computeIfAbsent(collection, k -> new HashSet<>()).add(fc.name());
-                        }
+                        runtimeNames.add(fc.name());
                         continue;
+                    }
+                    if (isNested(fc)) {
+                        nestedPaths.add(fc.name());
                     }
                     String collection = nestedOwner(fc, fields);
                     if (collection != null) {
@@ -156,6 +167,14 @@ final class IndexNestedFields {
                     if (collection != null) {
                         keys.add(new ChildKey(collection, name, key(name, root)));
                     }
+                }
+            }
+            // A runtime field is a field of the top-level documents in every index, so it is named under the nested objects that any
+            // index maps at its path, even one where its own index maps that path as an object or not at all
+            for (String name : runtimeNames) {
+                String collection = nearestPrefix(name, nestedPaths::contains);
+                if (collection != null) {
+                    children.runtimeFields.computeIfAbsent(collection, k -> new HashSet<>()).add(name);
                 }
             }
             // A name that an index maps as a field is that field in the indices where it is a key: they read the key as its type

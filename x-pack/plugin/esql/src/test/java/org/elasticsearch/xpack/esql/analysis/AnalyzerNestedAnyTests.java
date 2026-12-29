@@ -759,7 +759,9 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
             "FROM ne_rt_mix | WHERE NESTED_ANY(items.calc == 1 AND items.sku == \"a\") | KEEP id",
             "FROM ne_rt_types | WHERE NESTED_ANY(items.calc == \"a\") | KEEP id",
             "FROM ne_rt_cast | WHERE NESTED_ANY(TO_LONG(items.calc) == 1) | KEEP id",
-            "FROM ne_rt_cast | WHERE NESTED_ANY(TO_STRING(items.calc) == \"1\") | KEEP id"
+            "FROM ne_rt_cast | WHERE NESTED_ANY(TO_STRING(items.calc) == \"1\") | KEEP id",
+            "FROM ne_rt_unmapped | WHERE NESTED_ANY(items.calc == 1) | KEEP id",
+            "FROM ne_rt_absent | WHERE NESTED_ANY(items.calc == 1) | KEEP id"
         )) {
             nestedAnalyzer().error(query, containsString("NESTED_ANY cannot read [items.calc]: it is a runtime field in some indices"));
         }

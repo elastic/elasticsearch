@@ -1354,7 +1354,7 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
         switch (bits) {
             case 1 -> assertEquals(message, DenseVectorFieldMapper.DEFAULT_OVERSAMPLE, rescoreVector.oversample(), 0f);
             case 2 -> assertEquals(message, 1.5f, rescoreVector.oversample(), 0f);
-            case 3, 4, 8 -> assertNull(message, rescoreVector);
+            case 4 -> assertNull(message, rescoreVector);
             default -> throw new AssertionError("unexpected ASH bits [" + bits + "]");
         }
     }

@@ -18,6 +18,7 @@ import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.planner.FetchOperatorProvider;
+import org.elasticsearch.xpack.esql.planner.LocalExecutionPlanner;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.util.function.LongSupplier;
@@ -33,6 +34,7 @@ import java.util.function.Supplier;
  * @param queryLoad      what the compute charged outside its drivers, and its waiting
  * @param cpuCap        the CPU cap of the external-source query this compute belongs to, for a compute that has no execution info
  *                       and whose plan does not show that the query is external, such as a merge; {@code null} for none
+ * @param remoteSplitSource dynamic split broker pull configuration for a worker running a paged external source, or {@code null}
  */
 record ComputeContext(
     String sessionId,
@@ -51,49 +53,11 @@ record ComputeContext(
     FetchOperatorProvider fetchOperators,
     @Nullable EsqlExecutionInfo executionInfo,
     QueryLoad queryLoad,
-    @Nullable CpuCap cpuCap
+    @Nullable CpuCap cpuCap,
+    @Nullable LocalExecutionPlanner.RemoteSplitSource remoteSplitSource
 ) {
     /** The cap, in nanoseconds, and the CPU of the query that the drivers of the compute are not part of. */
     record CpuCap(long nanos, LongSupplier baselineNanos) {}
-
-    ComputeContext(
-        String sessionId,
-        TaskId queryId,
-        String description,
-        String clusterAlias,
-        EsqlFlags flags,
-        IndexedByShardId<ComputeSearchContext> searchContexts,
-        Configuration configuration,
-        FoldContext foldCtx,
-        Supplier<ExchangeSource> exchangeSourceSupplier,
-        Supplier<ExchangeSink> exchangeSinkSupplier,
-        boolean singleNodeOptimizations,
-        @Nullable SharedSortBound sortBound,
-        @Nullable TaskLoadAttribution.Target load,
-        FetchOperatorProvider fetchOperators,
-        @Nullable EsqlExecutionInfo executionInfo,
-        QueryLoad queryLoad
-    ) {
-        this(
-            sessionId,
-            queryId,
-            description,
-            clusterAlias,
-            flags,
-            searchContexts,
-            configuration,
-            foldCtx,
-            exchangeSourceSupplier,
-            exchangeSinkSupplier,
-            singleNodeOptimizations,
-            sortBound,
-            load,
-            fetchOperators,
-            executionInfo,
-            queryLoad,
-            null
-        );
-    }
 
     /** This compute, watched for the CPU cap of the external-source query it belongs to. */
     ComputeContext withCpuCap(CpuCap cpuCap) {
@@ -114,7 +78,8 @@ record ComputeContext(
             fetchOperators,
             executionInfo,
             queryLoad,
-            cpuCap
+            cpuCap,
+            remoteSplitSource
         );
     }
 
@@ -183,7 +148,9 @@ record ComputeContext(
             load,
             FetchOperatorProvider.UNSUPPORTED,
             null,
-            new QueryLoad()
+            new QueryLoad(),
+            null,
+            null
         );
     }
 }

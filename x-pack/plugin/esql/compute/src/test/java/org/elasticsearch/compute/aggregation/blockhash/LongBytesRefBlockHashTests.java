@@ -11,9 +11,12 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BooleanVector;
+import org.elasticsearch.compute.data.BytesRefArrayVector;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.BytesRefVector;
+import org.elasticsearch.compute.data.DirectBytesRefVector;
 import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.data.IntArrayVector;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.LongBlock;
@@ -24,6 +27,8 @@ import org.elasticsearch.core.ReleasableIterator;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.swisshash.BytesRefSwissHash;
 
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -41,6 +46,8 @@ import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.startsWith;
 
 public class LongBytesRefBlockHashTests extends BlockHashTestCase {
@@ -270,6 +277,229 @@ public class LongBytesRefBlockHashTests extends BlockHashTestCase {
                 assertThat(hash.numKeys(), equalTo(9));
             }
         }
+    }
+
+    public void testAddBytesVectorBranchesWithOracle() {
+        Map<Key, Integer> oracle = new LinkedHashMap<>();
+        try (LongBytesRefBlockHash hash = newHash()) {
+            addAndVerifySpecializedBranches(hash, oracle);
+        }
+    }
+
+    public void testAddBytesVectorPrefetchBranchesWithOracle() {
+        int oldThreshold = BytesRefSwissHash.PREFETCH_THRESHOLD;
+        BytesRefSwissHash.PREFETCH_THRESHOLD = 1;
+        try (LongBytesRefBlockHash hash = newHash()) {
+            Map<Key, Integer> oracle = new LinkedHashMap<>();
+            // Exceed the small-core capacity so BytesRefSwissHash transitions to BigCore and shouldPrefetch() is true.
+            int seeded = 2_500;
+            List<String> seedTerms = IntStream.range(0, seeded).mapToObj(i -> "seed-" + i).toList();
+            long[] seedLongs = new long[seeded];
+            for (int i = 0; i < seeded; i++) {
+                seedLongs[i] = i;
+            }
+            try (
+                LongBlock longs = blockFactory.newLongArrayVector(seedLongs, seeded).asBlock();
+                BytesRefBlock bytes = dictVector(seedTerms).asBlock()
+            ) {
+                addAndAssertOracle(hash, longs, bytes, false, oracle);
+            }
+            // Also cover multi-batch prefetching (> PREFETCH_BATCH = 64 positions).
+            int batchPositions = 70;
+            List<String> batchTerms = IntStream.range(0, batchPositions).mapToObj(i -> "batch-" + (i % 25)).toList();
+            long[] batchLongs = new long[batchPositions];
+            for (int i = 0; i < batchPositions; i++) {
+                batchLongs[i] = i % 10L;
+            }
+            try (
+                LongBlock longs = blockFactory.newLongArrayVector(batchLongs, batchPositions).asBlock();
+                BytesRefBlock bytes = dictVector(batchTerms).asBlock()
+            ) {
+                addAndAssertOracle(hash, longs, bytes, false, oracle);
+            }
+
+            addAndVerifySpecializedBranches(hash, oracle);
+        } finally {
+            BytesRefSwissHash.PREFETCH_THRESHOLD = oldThreshold;
+        }
+    }
+
+    private void addAndVerifySpecializedBranches(LongBytesRefBlockHash hash, Map<Key, Integer> oracle) {
+        // 1. BytesRefArrayVector branch
+        try (
+            LongBlock longs = blockFactory.newLongArrayVector(new long[] { 10L, 20L, 10L, 30L, 10L }, 5).asBlock();
+            BytesRefBlock bytes = dictVector(List.of("alpha", "beta", "alpha", "", "gamma")).asBlock()
+        ) {
+            assertThat(bytes.asVector(), instanceOf(BytesRefArrayVector.class));
+            addAndAssertOracle(hash, longs, bytes, false, oracle);
+        }
+
+        List<String> arrDict = List.of(
+            "unused-0",
+            "alpha",
+            "unused-2",
+            "beta",
+            "unused-4",
+            "unused-5",
+            "delta",
+            "unused-7",
+            "epsilon",
+            "unused-9"
+        );
+        // 2. Non-dense OrdinalBytesRefVector (IntArrayVector ordinals + BytesRefArrayVector dictionary)
+        int[] arrOrds = { 1, 3, 6, 8 };
+        try (
+            LongBlock longs = blockFactory.newLongArrayVector(new long[] { 10L, 20L, 40L, 40L }, 4).asBlock();
+            BytesRefBlock bytes = ordinalVector(4, p -> arrOrds[p], arrDict)
+        ) {
+            assertThat(bytes.asVector(), instanceOf(OrdinalBytesRefVector.class));
+            OrdinalBytesRefVector ov = (OrdinalBytesRefVector) bytes.asVector();
+            assertThat(ov.isDense(), equalTo(false));
+            assertThat(ov.getOrdinalsVector(), instanceOf(IntArrayVector.class));
+            assertThat(ov.getDictionaryVector(), instanceOf(BytesRefArrayVector.class));
+            assertThat(takesOrdinalAddPath(bytes), equalTo(false));
+            addAndAssertOracle(hash, longs, bytes, false, oracle);
+        }
+
+        // 3. Non-dense OrdinalBytesRefVector (non-IntArrayVector ordinals + BytesRefArrayVector dictionary)
+        try (
+            LongBlock longs = blockFactory.newLongArrayVector(new long[] { 10L, 20L, 60L, 70L }, 4).asBlock();
+            BytesRefBlock bytes = new OrdinalBytesRefVector(blockFactory.newConstantIntVector(3, 4), dictVector(arrDict)).asBlock()
+        ) {
+            assertThat(bytes.asVector(), instanceOf(OrdinalBytesRefVector.class));
+            OrdinalBytesRefVector ov = (OrdinalBytesRefVector) bytes.asVector();
+            assertThat(ov.isDense(), equalTo(false));
+            assertThat(ov.getOrdinalsVector(), not(instanceOf(IntArrayVector.class)));
+            assertThat(ov.getDictionaryVector(), instanceOf(BytesRefArrayVector.class));
+            assertThat(takesOrdinalAddPath(bytes), equalTo(false));
+            addAndAssertOracle(hash, longs, bytes, false, oracle);
+        }
+
+        List<String> directDict = List.of("direct-1", "unused-dir-1", "ord-dir-2", "unused-dir-3", "ord-dir-4", "const-dir-5");
+        // 4. Non-dense OrdinalBytesRefVector (IntArrayVector ordinals + DirectBytesRefVector dictionary)
+        int[] dirOrds = { 0, 2, 4, 2 };
+        try (
+            LongBlock longs = blockFactory.newLongArrayVector(new long[] { 50L, 80L, 90L, 80L }, 4).asBlock();
+            BytesRefBlock bytes = new OrdinalBytesRefVector(
+                blockFactory.newIntArrayVector(dirOrds, dirOrds.length),
+                directBytesVector(directDict)
+            ).asBlock()
+        ) {
+            assertThat(bytes.asVector(), instanceOf(OrdinalBytesRefVector.class));
+            OrdinalBytesRefVector ov = (OrdinalBytesRefVector) bytes.asVector();
+            assertThat(ov.isDense(), equalTo(false));
+            assertThat(ov.getOrdinalsVector(), instanceOf(IntArrayVector.class));
+            assertThat(ov.getDictionaryVector(), instanceOf(DirectBytesRefVector.class));
+            assertThat(takesOrdinalAddPath(bytes), equalTo(false));
+            addAndAssertOracle(hash, longs, bytes, false, oracle);
+        }
+
+        // 5. Non-dense OrdinalBytesRefVector (non-IntArrayVector ordinals + DirectBytesRefVector dictionary)
+        try (
+            LongBlock longs = blockFactory.newLongArrayVector(new long[] { 100L, 110L, 100L, 120L }, 4).asBlock();
+            BytesRefBlock bytes = new OrdinalBytesRefVector(blockFactory.newConstantIntVector(5, 4), directBytesVector(directDict))
+                .asBlock()
+        ) {
+            assertThat(bytes.asVector(), instanceOf(OrdinalBytesRefVector.class));
+            OrdinalBytesRefVector ov = (OrdinalBytesRefVector) bytes.asVector();
+            assertThat(ov.isDense(), equalTo(false));
+            assertThat(ov.getOrdinalsVector(), not(instanceOf(IntArrayVector.class)));
+            assertThat(ov.getDictionaryVector(), instanceOf(DirectBytesRefVector.class));
+            assertThat(takesOrdinalAddPath(bytes), equalTo(false));
+            addAndAssertOracle(hash, longs, bytes, false, oracle);
+        }
+
+        // 6. DirectBytesRefVector generic fallback branch
+        try (
+            LongBlock longs = blockFactory.newLongArrayVector(new long[] { 10L, 40L, 50L, 30L, 50L }, 5).asBlock();
+            BytesRefBlock bytes = directBytesVector(List.of("alpha", "delta", "direct-1", "", "direct-2")).asBlock()
+        ) {
+            assertThat(bytes.asVector(), instanceOf(DirectBytesRefVector.class));
+            addAndAssertOracle(hash, longs, bytes, false, oracle);
+        }
+
+        assertThat(hash.numKeys(), equalTo(oracle.size()));
+
+        List<String> probeTerms = List.of(
+            "alpha",
+            "beta",
+            "",
+            "delta",
+            "epsilon",
+            "beta",
+            "direct-1",
+            "ord-dir-2",
+            "ord-dir-4",
+            "const-dir-5",
+            "direct-2",
+            "missing",
+            "unused-0",
+            "unused-dir-1"
+        );
+        long[] probeLongVals = { 10L, 20L, 30L, 40L, 40L, 60L, 50L, 80L, 90L, 110L, 50L, 10L, 10L, 80L };
+        try (
+            LongBlock probeLongs = blockFactory.newLongArrayVector(probeLongVals, probeLongVals.length).asBlock();
+            BytesRefBlock probeBytes = dictVector(probeTerms).asBlock();
+            ReleasableIterator<IntBlock> it = hash.lookup(new Page(probeLongs, probeBytes), ByteSizeValue.ofKb(between(1, 16)))
+        ) {
+            int position = 0;
+            while (it.hasNext()) {
+                try (IntBlock ords = it.next()) {
+                    for (int p = 0; p < ords.getPositionCount(); p++, position++) {
+                        Key key = new Key(probeLongs.getLong(position), new BytesRef(probeTerms.get(position)));
+                        Integer expected = oracle.get(key);
+                        if (expected == null) {
+                            assertTrue("expected missing key at position " + position, ords.isNull(p));
+                        } else {
+                            assertFalse("expected hit at position " + position, ords.isNull(p));
+                            assertThat(ords.getValueCount(p), equalTo(1));
+                            assertThat(ords.getInt(ords.getFirstValueIndex(p)), equalTo(expected));
+                        }
+                    }
+                }
+            }
+            assertThat(position, equalTo(probeTerms.size()));
+        }
+    }
+
+    private static void addAndAssertOracle(
+        LongBytesRefBlockHash hash,
+        LongBlock longs,
+        BytesRefBlock bytes,
+        boolean expectOrdinals,
+        Map<Key, Integer> oracle
+    ) {
+        int positionCount = longs.getPositionCount();
+        int[] expectedGroupIds = new int[positionCount];
+        for (int p = 0; p < positionCount; p++) {
+            Key key = new Key(longs.getLong(p), BytesRef.deepCopyOf(bytes.getBytesRef(p, new BytesRef())));
+            expectedGroupIds[p] = oracle.computeIfAbsent(key, k -> oracle.size());
+        }
+        Map<Integer, Integer> emitted = new HashMap<>();
+        add(hash, expectOrdinals, ordsAndKeys -> {
+            IntBlock ords = ordsAndKeys.ords();
+            for (int p = 0; p < ords.getPositionCount(); p++) {
+                int position = ordsAndKeys.positionOffset() + p;
+                assertThat(ords.getValueCount(p), equalTo(1));
+                Integer prev = emitted.put(position, ords.getInt(ords.getFirstValueIndex(p)));
+                assertNull("position " + position + " emitted twice", prev);
+            }
+        }, longs, bytes);
+        assertThat(emitted.size(), equalTo(positionCount));
+        for (int p = 0; p < positionCount; p++) {
+            assertThat("position " + p, emitted.get(p), equalTo(expectedGroupIds[p]));
+        }
+    }
+
+    private BytesRefVector directBytesVector(List<String> values) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        int[] offsets = new int[values.size() + 1];
+        for (int i = 0; i < values.size(); i++) {
+            byte[] utf8 = values.get(i).getBytes(StandardCharsets.UTF_8);
+            out.writeBytes(utf8);
+            offsets[i + 1] = out.size();
+        }
+        return blockFactory.newDirectBytesRefVector(out.toByteArray(), offsets, values.size());
     }
 
     private static boolean hasDenseOrdinals(BytesRefBlock bytes) {

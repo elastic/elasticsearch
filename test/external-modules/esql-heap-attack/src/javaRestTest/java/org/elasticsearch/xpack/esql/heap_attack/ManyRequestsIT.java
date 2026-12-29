@@ -10,20 +10,30 @@
 package org.elasticsearch.xpack.esql.heap_attack;
 
 import org.apache.http.HttpStatus;
+import org.apache.http.client.config.RequestConfig;
 import org.apache.http.util.EntityUtils;
 import org.elasticsearch.client.Request;
+import org.elasticsearch.client.RequestOptions;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.common.xcontent.support.XContentMapValues;
+import org.elasticsearch.core.Strings;
+import org.elasticsearch.core.TimeValue;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import static org.hamcrest.Matchers.equalTo;
 
 public class ManyRequestsIT extends HeapAttackTestCase {
+    // A paused field stops its node after 5 minutes. Failing the request first keeps the nodes up and names the request that waited.
+    private static final RequestOptions FAIL_AFTER_ONE_MINUTE = RequestOptions.DEFAULT.toBuilder()
+        .setRequestConfig(RequestConfig.custom().setSocketTimeout(Math.toIntExact(TimeValue.timeValueMinutes(1).millis())).build())
+        .build();
 
     /**
      * Submit as many requests as possible, then the cluster should reject instead of OOM
@@ -74,7 +84,12 @@ public class ManyRequestsIT extends HeapAttackTestCase {
         blockPauseField();
         int batchSize = between(100, 200);
         List<String> asyncIds = new ArrayList<>();
+        List<String> occupyingIds = new ArrayList<>();
         try {
+            // Serverless runs every query on its one search node, whose workers the first requests of the batch occupy.
+            if (isServerless() == false) {
+                occupyAllWorkers(occupyingIds);
+            }
             for (int i = 0; i < batchSize; i++) {
                 String query = query("q-" + i);
                 String id = submitAsyncQuery(query);
@@ -85,7 +100,7 @@ public class ManyRequestsIT extends HeapAttackTestCase {
             for (int i = batchSize - tailRequests; i < batchSize; i++) {
                 String id = asyncIds.get(i);
                 logger.info("--> cancelling query={} id={}", i, id);
-                deleteAsyncQuery(id);
+                deleteAsyncQuery(id, FAIL_AFTER_ONE_MINUTE);
             }
             for (int i = batchSize - tailRequests; i < batchSize; i++) {
                 String id = asyncIds.get(i);
@@ -93,6 +108,7 @@ public class ManyRequestsIT extends HeapAttackTestCase {
             }
         } finally {
             unblockPauseField();
+            asyncIds.addAll(occupyingIds);
             for (int i = 0; i < asyncIds.size(); i++) {
                 String id = asyncIds.get(i);
                 logger.info("--> stopping query={} id={}", i, id);
@@ -104,12 +120,34 @@ public class ManyRequestsIT extends HeapAttackTestCase {
         }
     }
 
+    /**
+     * Parks a query on every worker of every node. A request submitted afterwards waits in the queue of the node it is routed to,
+     * whichever copy that is. One that found a free worker would run, and cancelling it would wait until the field is unblocked.
+     */
+    private void occupyAllWorkers(List<String> asyncIds) throws Exception {
+        List<Integer> workersPerNode = workersPerNode();
+        // A shard on every node and no other copy to pick: each query needs a worker on every node. Each shard needs a document to park on.
+        createPausableIndex("pause_every_node", Strings.format("""
+            "number_of_shards": %d,
+            "number_of_replicas": 0,
+            "index.routing.allocation.total_shards_per_node": 1""", workersPerNode.size()), 100);
+        for (int i = 0; i < Collections.max(workersPerNode); i++) {
+            asyncIds.add(submitAsyncQuery(queryOn("pause_every_node", "occupy-" + i)));
+        }
+        int workers = workersPerNode.stream().mapToInt(Integer::intValue).sum();
+        assertBusy(() -> assertThat(parkedWorkers(), equalTo(workers)), 1, TimeUnit.MINUTES);
+    }
+
     private void createPausableIndex() throws IOException {
-        Request createIndex = new Request("PUT", "/pause_test");
-        createIndex.setJsonEntity("""
+        createPausableIndex("pause_test", "\"number_of_shards\": 1", 10);
+    }
+
+    private void createPausableIndex(String index, String settings, int docs) throws IOException {
+        Request createIndex = new Request("PUT", "/" + index);
+        createIndex.setJsonEntity(Strings.format("""
             {
                 "settings": {
-                    "number_of_shards": 1
+                    %s
                 },
                 "mappings": {
                     "runtime": {
@@ -127,11 +165,11 @@ public class ManyRequestsIT extends HeapAttackTestCase {
                         }
                     }
                 }
-            }""");
+            }""", settings));
         client().performRequest(createIndex);
-        Request bulk = new Request("POST", "/pause_test/_bulk?refresh=true");
+        Request bulk = new Request("POST", "/" + index + "/_bulk?refresh=true");
         StringBuilder body = new StringBuilder();
-        for (int i = 0; i < 10; i++) {
+        for (int i = 0; i < docs; i++) {
             body.append("{\"index\":{}}\n").append("{\"tag\":\"tag-").append(i).append("\"}\n");
         }
         bulk.setJsonEntity(body.toString());
@@ -139,7 +177,11 @@ public class ManyRequestsIT extends HeapAttackTestCase {
     }
 
     private String query(String comment) {
-        return "FROM pause_test | STATS SUM(pause_long_field) | LIMIT 1 /* " + comment + " */";
+        return queryOn("pause_test", comment);
+    }
+
+    private String queryOn(String index, String comment) {
+        return "FROM " + index + " | STATS SUM(pause_long_field) | LIMIT 1 /* " + comment + " */";
     }
 
     private String submitAsyncQuery(String query) throws IOException {
@@ -151,9 +193,15 @@ public class ManyRequestsIT extends HeapAttackTestCase {
     }
 
     private void deleteAsyncQuery(String id) throws Exception {
+        deleteAsyncQuery(id, RequestOptions.DEFAULT);
+    }
+
+    private void deleteAsyncQuery(String id, RequestOptions options) throws Exception {
         assertBusy(() -> {
             try {
-                client().performRequest(new Request("DELETE", "/_query/async/" + id));
+                Request request = new Request("DELETE", "/_query/async/" + id);
+                request.setOptions(options);
+                client().performRequest(request);
             } catch (ResponseException ex) {
                 int statusCode = ex.getResponse().getStatusLine().getStatusCode();
                 if (statusCode != HttpStatus.SC_NOT_FOUND) {
@@ -186,11 +234,27 @@ public class ManyRequestsIT extends HeapAttackTestCase {
         client().performRequest(new Request("POST", "/_pause_field/unblock"));
     }
 
+    private List<Integer> workersPerNode() throws IOException {
+        return dataNodeThreadPoolValues("esql_worker.size");
+    }
+
+    /** One value per data node: only those hold the shards the tests park queries on. */
     @SuppressWarnings("unchecked")
-    private int getSearchQueueSize() throws IOException {
-        Response response = client().performRequest(new Request("GET", "/_nodes/thread_pool"));
+    private List<Integer> dataNodeThreadPoolValues(String path) throws IOException {
+        Response response = client().performRequest(new Request("GET", "/_nodes/data:true/thread_pool"));
         Map<String, Object> nodes = (Map<String, Object>) entityAsMap(response).get("nodes");
-        Map<String, Object> firstNode = (Map<String, Object>) nodes.values().iterator().next();
-        return (int) XContentMapValues.extractValue("thread_pool.search.queue_size", firstNode);
+        List<Integer> values = new ArrayList<>();
+        for (Object node : nodes.values()) {
+            values.add((int) XContentMapValues.extractValue("thread_pool." + path, (Map<String, Object>) node));
+        }
+        return values;
+    }
+
+    private int parkedWorkers() throws IOException {
+        return (int) entityAsMap(client().performRequest(new Request("GET", "/_pause_field/status"))).get("parked");
+    }
+
+    private int getSearchQueueSize() throws IOException {
+        return dataNodeThreadPoolValues("search.queue_size").get(0);
     }
 }

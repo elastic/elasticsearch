@@ -47,6 +47,7 @@ import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService.G1OverLimitStrategy;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.test.ESTestCase;
@@ -77,6 +78,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -94,6 +96,7 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
 /**
  * Unfiltered LIMIT must stop later Parquet row groups, release heap I/O when the budget is
  * exhausted, and (when OffsetIndex exists) fetch only prefix pages of the first covering groups.
+ * A filtered LIMIT stops later groups only once statistics-proven all-match groups cover it.
  * A narrow projection must likewise not fetch the wide columns between the projected ones.
  */
 public class ParquetLimitIoClipTests extends ESTestCase {
@@ -130,6 +133,7 @@ public class ParquetLimitIoClipTests extends ESTestCase {
         MessageType schema = threeColumnSchema();
         ParquetFormatReader.IndexColumnPaths unlimited = ParquetFormatReader.computeIndexColumnPaths(
             false,
+            Set.of(),
             false,
             null,
             null,
@@ -139,7 +143,15 @@ public class ParquetLimitIoClipTests extends ESTestCase {
         assertTrue(unlimited.columnIndexPaths().isEmpty());
         assertTrue(unlimited.offsetIndexPaths().isEmpty());
 
-        ParquetFormatReader.IndexColumnPaths limited = ParquetFormatReader.computeIndexColumnPaths(false, false, null, null, schema, 1);
+        ParquetFormatReader.IndexColumnPaths limited = ParquetFormatReader.computeIndexColumnPaths(
+            false,
+            Set.of(),
+            false,
+            null,
+            null,
+            schema,
+            1
+        );
         assertTrue("LIMIT must not fetch ColumnIndex", limited.columnIndexPaths().isEmpty());
         assertEquals(Set.of("a", "b", "c"), limited.offsetIndexPaths());
     }
@@ -476,6 +488,163 @@ public class ParquetLimitIoClipTests extends ESTestCase {
             "filtered LIMIT must not treat source row counts as survivors; later groups stay eligible",
             getsOverlapRowGroupsFrom(filtered, blocks, k, parquetData)
         );
+    }
+
+    /**
+     * {@code WHERE STARTS_WITH(k, "prefix") | LIMIT 5} where statistics prove the first group all-match: its rows
+     * fill the limit, so look-ahead must not fetch any later group, whether the deeper queue is filled before the
+     * first group opens or when it opens. Footer and index GETs are not row-group data and are not counted.
+     */
+    public void testAllMatchGroupsCoveringFilteredLimitStopLookAhead() throws Exception {
+        byte[] data = allMatchFile(i -> "prefix_" + i);
+        List<BlockMetaData> blocks = rowGroupsOf(data);
+        for (List<Integer> queuedBeforeOpen : Arrays.asList(List.of(0), null)) {
+            RecordingStorageObject storage = new RecordingStorageObject(data);
+            AtomicReference<OptimizedParquetColumnIterator> iter = new AtomicReference<>();
+            assertEquals(ids(0, 5), readAllMatch(data, storage, ErrorPolicy.STRICT, 5, queuedBeforeOpen, iter));
+            assertNoGetsOverlapRowGroupsFrom(storage, blocks, 1, data);
+            assertEquals("only the first group is opened", 1, iter.get().rowGroupsWithTrivialFilter());
+        }
+    }
+
+    /** All-match rows short of the limit do not stop look-ahead: the next group is read, the ones after it are not. */
+    public void testAllMatchShortfallReadsOnlyTheGroupsItNeeds() throws Exception {
+        byte[] data = allMatchFile(i -> "prefix_" + i);
+        List<BlockMetaData> blocks = rowGroupsOf(data);
+        RecordingStorageObject storage = new RecordingStorageObject(data);
+        assertEquals(
+            ids(0, ALL_MATCH_GROUP_ROWS + 4),
+            readAllMatch(data, storage, ErrorPolicy.STRICT, ALL_MATCH_GROUP_ROWS + 4, List.of(0, 1), null)
+        );
+        assertTrue(getsOverlapRowGroupsFrom(storage, blocks, 1, data));
+        assertNoGetsOverlapRowGroupsFrom(storage, blocks, 2, data);
+    }
+
+    /**
+     * A group the statistics cannot decide is not counted, even when it does fill the limit: the all-match group
+     * after it is fetched, and that one stops look-ahead.
+     */
+    public void testUndecidedGroupIsNotCounted() throws Exception {
+        byte[] data = allMatchFile(i -> i == 3 ? "other_" + i : "prefix_" + i);
+        List<BlockMetaData> blocks = rowGroupsOf(data);
+        for (List<Integer> queuedBeforeOpen : Arrays.asList(List.of(0, 1), null)) {
+            RecordingStorageObject storage = new RecordingStorageObject(data);
+            assertEquals(List.of(0L, 1L, 2L, 4L, 5L), readAllMatch(data, storage, ErrorPolicy.STRICT, 5, queuedBeforeOpen, null));
+            assertTrue(getsOverlapRowGroupsFrom(storage, blocks, 1, data));
+            assertNoGetsOverlapRowGroupsFrom(storage, blocks, 2, data);
+        }
+    }
+
+    /** A first group that survives statistics but holds no match adds nothing; the all-match group after it covers the limit. */
+    public void testZeroMatchGroupIsNotCounted() throws Exception {
+        int rows = ALL_MATCH_GROUP_ROWS;
+        byte[] data = allMatchFile(i -> i >= rows ? "prefix_" + i : (i % 2 == 0 ? "a_" : "z_") + i);
+        List<BlockMetaData> blocks = rowGroupsOf(data);
+        RecordingStorageObject storage = new RecordingStorageObject(data);
+        assertEquals(ids(rows, rows + 5), readAllMatch(data, storage, ErrorPolicy.STRICT, 5, List.of(0, 1), null));
+        assertNoGetsOverlapRowGroupsFrom(storage, blocks, 2, data);
+    }
+
+    /** Under {@code skip_row} a decoded row may still be dropped, so all-match rows are not counted and look-ahead goes on. */
+    public void testSkipRowDisablesAllMatchCredit() throws Exception {
+        byte[] data = allMatchFile(i -> "prefix_" + i);
+        List<BlockMetaData> blocks = rowGroupsOf(data);
+        RecordingStorageObject storage = new RecordingStorageObject(data);
+        assertEquals(ids(0, 5), readAllMatch(data, storage, ErrorPolicy.LENIENT, 5, List.of(0, 1, 2), null));
+        assertTrue(getsOverlapRowGroupsFrom(storage, blocks, 1, data));
+    }
+
+    private static final int ALL_MATCH_GROUP_ROWS = 16;
+
+    private static List<Long> ids(long from, long to) {
+        List<Long> ids = new ArrayList<>();
+        for (long i = from; i < to; i++) {
+            ids.add(i);
+        }
+        return ids;
+    }
+
+    /**
+     * Reads {@code id} under {@link #startsWithPrefixFilter()} with a look-ahead depth of 3, which the tiny fixture
+     * would not get on its own. A non-null {@code queuedBeforeOpen} fills that deeper queue before the first group
+     * opens and names the groups it must then hold.
+     */
+    private List<Long> readAllMatch(
+        byte[] data,
+        RecordingStorageObject storage,
+        ErrorPolicy errorPolicy,
+        int rowLimit,
+        @Nullable List<Integer> queuedBeforeOpen,
+        AtomicReference<OptimizedParquetColumnIterator> iterOut
+    ) throws Exception {
+        ParquetFormatReader reader = new ParquetFormatReader(NO_FOOTER_BYTE_CACHE, blockFactory).withPushedFilter(startsWithPrefixFilter())
+            .withIoWatermark(new ParquetIoWatermark(64L * 1024 * 1024));
+        List<Long> ids = new ArrayList<>();
+        try (
+            CloseableIterator<Page> iter = reader.read(
+                storage,
+                FormatReadContext.builder()
+                    .projectedColumns(List.of("id", "payload"))
+                    .batchSize(4)
+                    .rowLimit(rowLimit)
+                    .errorPolicy(errorPolicy)
+                    .build()
+            )
+        ) {
+            OptimizedParquetColumnIterator opci = (OptimizedParquetColumnIterator) iter;
+            if (iterOut != null) {
+                iterOut.set(opci);
+            }
+            opci.setPrefetchDepth(3);
+            if (queuedBeforeOpen != null) {
+                opci.refillPrefetchQueue();
+                assertEquals(queuedBeforeOpen, opci.pendingPrefetchOrdinals());
+            }
+            while (iter.hasNext()) {
+                Page page = iter.next();
+                LongBlock idBlock = page.getBlock(0);
+                for (int r = 0; r < page.getPositionCount(); r++) {
+                    ids.add(idBlock.getLong(r));
+                }
+                page.releaseBlocks();
+            }
+        }
+        assertEquals(0, storage.liveAsyncBytes.get());
+        return ids;
+    }
+
+    /** Four groups of {@link #ALL_MATCH_GROUP_ROWS} rows: {@code id}, {@code k} from {@code keyOf}, and a wide {@code payload}. */
+    private static byte[] allMatchFile(IntFunction<String> keyOf) throws IOException {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("k")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("all_match");
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        String wide = "x".repeat(2048);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(createOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(1)
+                .withRowGroupRowCountLimit(ALL_MATCH_GROUP_ROWS)
+                .withPageSize(4096)
+                .build()
+        ) {
+            for (int i = 0; i < 4 * ALL_MATCH_GROUP_ROWS; i++) {
+                writer.write(factory.newGroup().append("id", (long) i).append("k", keyOf.apply(i)).append("payload", wide + i));
+            }
+        }
+        return out.toByteArray();
     }
 
     public void testWhereLimitStopsPredicateDecodeInFatFirstGroup() throws Exception {
@@ -1839,7 +2008,7 @@ public class ParquetLimitIoClipTests extends ESTestCase {
         }
     }
 
-    private static final class RecordingStorageObject extends AbstractTestStorageObject {
+    static final class RecordingStorageObject extends AbstractTestStorageObject {
         private final byte[] data;
         final List<long[]> gets = new CopyOnWriteArrayList<>();
         final AtomicInteger liveAsyncBytes = new AtomicInteger();

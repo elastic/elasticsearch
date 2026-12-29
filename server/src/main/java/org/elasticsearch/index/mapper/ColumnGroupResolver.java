@@ -73,7 +73,7 @@ public final class ColumnGroupResolver {
 
     /**
      * One group mapper together with the schema leaves it owns, in schema order. Leaf indexes are stable across chunk
-     * slices — {@code EscfBatch#slice} rebuilds the column array positionally — so a resolution computed once per batch
+     * slices — {@code EscfBatch#slicer} rebuilds the column array positionally — so a resolution computed once per batch
      * is reused for every chunk.
      *
      * @param leafIndexes   indexes into the batch's column array, in schema order

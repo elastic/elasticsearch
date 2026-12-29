@@ -7,13 +7,18 @@
 
 package org.elasticsearch.xpack.esql.usage;
 
+import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
+
 import org.apache.logging.log4j.Level;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.GraalVMThreadsFilter;
+import org.elasticsearch.test.JnaCleanerThreadsFilter;
 import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.NettyGlobalThreadsFilter;
 import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
 import org.elasticsearch.xpack.esql.usage.testfixture.FakeUsageApi;
 import org.junit.AfterClass;
@@ -39,6 +44,13 @@ import static org.hamcrest.Matchers.hasKey;
  * cannot show. The queries are not run, the listener is called by hand, as in the single node tests of this plugin.
  */
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 0)
+@ThreadLeakFilters(
+    filters = {
+        GraalVMThreadsFilter.class,
+        NettyGlobalThreadsFilter.class,
+        JnaCleanerThreadsFilter.class,
+        HttpUsagePublisherTests.JdkHttpClientThreadFilter.class }
+)
 public class UsageReportingClusterIT extends ESIntegTestCase {
 
     private static FakeUsageApi api;

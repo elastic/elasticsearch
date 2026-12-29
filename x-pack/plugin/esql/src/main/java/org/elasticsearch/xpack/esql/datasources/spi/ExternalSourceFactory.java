@@ -94,16 +94,12 @@ public interface ExternalSourceFactory {
     void validateConfig(String location, Map<String, Object> config);
 
     /**
-     * Tests connectivity to the external source described by the given config. The default throws
-     * {@link TestConnectionNotSupportedException} so that format-only types (parquet, csv, file)
-     * surface as {@code UNTESTABLE} rather than a hard error — the type is valid, it just has no
-     * connectivity probe. Connector-based factories override this with a live connection probe.
-     * Connection failures propagate as {@link IOException} or unchecked exceptions — the caller
-     * maps them to a {@code FAILURE} result.
+     * Tests connectivity to the external source described by the given config. The default does nothing, so
+     * format-only types (parquet, csv, file) with no connectivity probe succeed. Connector-based factories
+     * override this with a live connection probe. Connection failures propagate as {@link IOException} or
+     * unchecked exceptions; the caller reports their message to the API client as a 400.
      */
-    default void testConnection(Map<String, Object> config) throws IOException {
-        throw new TestConnectionNotSupportedException("data source type [" + type() + "] does not support connection testing");
-    }
+    default void testConnection(Map<String, Object> config) throws IOException {}
 
     /**
      * Variant of {@link #validateConfig(String, Map)} that routes non-fatal warnings through

@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 171460
+pr: 171463
+summary: Add minute partition spec transform
+type: enhancement

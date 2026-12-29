@@ -265,7 +265,12 @@ public class RunningFileStatsFoldTests extends ESTestCase {
         Map<String, Object> expected = ExternalSourceResolver.batchAggregateFileStatistics(files, implicitNulls, declared);
         Map<String, DataType> anchorTypes = ExternalSourceResolver.attributesToTypeMap(files.get(0).schema());
         for (int[] order : orders(files.size())) {
-            RunningFileStatsFold fold = RunningFileStatsFold.firstFileWins(anchorTypes, implicitNulls, declared);
+            RunningFileStatsFold fold = RunningFileStatsFold.firstFileWins(
+                anchorTypes,
+                implicitNulls,
+                declared,
+                DeclaredTypeCoercions::supports
+            );
             for (int index : order) {
                 fold.accept(index, files.get(index));
             }

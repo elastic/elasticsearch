@@ -272,7 +272,6 @@ public class CcrTimeSeriesDataStreamsIT extends CcrIntegTestCase {
             assertHitCount(followerClient().prepareSearch(dataStreamName).setTrackTotalHits(true).setSize(0), nonDeletedDocs.size());
         });
 
-        Thread.sleep(30_000L);
         leaderClient().execute(ForceMergeAction.INSTANCE, new ForceMergeRequest()).actionGet();
     }
 

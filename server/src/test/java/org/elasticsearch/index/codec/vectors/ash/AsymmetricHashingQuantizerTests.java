@@ -13,12 +13,7 @@ import org.apache.lucene.search.TaskExecutor;
 import org.elasticsearch.common.CheckedIntFunction;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
-import org.elasticsearch.common.settings.ClusterSettings;
-import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.codec.vectors.VectorTestUtils;
-import org.elasticsearch.indices.breaker.BreakerSettings;
-import org.elasticsearch.indices.breaker.CircuitBreakerMetrics;
-import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.simdvec.ESVectorUtil;
 import org.elasticsearch.test.ESTestCase;
 import org.junit.AfterClass;
@@ -313,7 +308,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         float[] start = AshUtils.randomGaussians(random(), k * n);
         AshUtils.orthonormalizeRows(start, n, k, executor());
 
-        float[] refined = AshUtils.refineSubspace(c, n, k, start, 1, executor()).basisT();
+        float[] refined = AshUtils.refineSubspace(c, n, k, start, 1, executor());
 
         assertOrthonormalRows(refined, k, n, 1e-4f);
     }
@@ -347,8 +342,9 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
          * surrounding "estimator bias" discussion, which notes the fit is not exact -- there's a
          * small, bitsPerDim-dependent bias -- but the pairs are tightly clustered around the line).
          *
-         * Thresholds below are about 1.5x the maximum relative RMSE observed over 2000 seeds
-         * (0.33 for 3 bits, 0.19 for 4 bits).
+         * Thresholds below are about 1.5x the maximum relative RMSE observed over 1000 seeds
+         * (1.17 for 1 bit, 0.62 for 2 bits, 0.17 for 4 bits). At 1 bit the error is larger than the dot products
+         * themselves, so that threshold only guards against regressions; the format tests check the recall it gives.
          */
         int dim = 128;
         int nVectors = 200;
@@ -357,7 +353,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
 
         record Config(int bitsPerDim, double relRmseThreshold) {}
 
-        for (var config : List.of(new Config(3, 0.5), new Config(4, 0.3))) {
+        for (var config : List.of(new Config(1, 1.75), new Config(2, 0.9), new Config(4, 0.3))) {
             AsymmetricHashingQuantizer quantizer = new AsymmetricHashingQuantizer(
                 1.0f,
                 Integer.MAX_VALUE,
@@ -401,14 +397,11 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
                     for (int j = 0; j < blockSize; j++) {
                         float trueDot = ESVectorUtil.dotProduct(query, vectors[start + j], dim);
 
-                        byte[] packed = ESVectorUtil.ashPack(encoder.code(j), config.bitsPerDim());
                         float reconstructed = referenceScore(
                             qt,
-                            new float[] { queryDotCentroid },
-                            packed,
-                            0,
+                            queryDotCentroid,
+                            encoder.code(j),
                             nDims,
-                            config.bitsPerDim(),
                             encoder.scale(j),
                             encoder.offset(j)
                         );
@@ -422,22 +415,6 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
                 assertThat("bitsPerDim=" + config.bitsPerDim() + " relative RMSE too high", relRmse, lessThan(config.relRmseThreshold()));
             }
         }
-    }
-
-    public void testScorerSingleVector() {
-        int nDims = 2;
-        int bitsPerDim = 2;
-        // Valid 2-bit centered codes: values from {-1.5, -0.5, 0.5, 1.5}
-        float[] encodedVector = { 0.5f, -0.5f };
-        float scale = 1.0f;
-        float offset = 0.0f;
-
-        // queryTransformed = [1.0, 0.5] (raw q @ W with zero centroid)
-        // dot = 1.0*0.5 + 0.5*(-0.5) = 0.25
-        // result = 0.25 * 1.0 + 0.0 + 0.0 = 0.25
-        byte[] packed = ESVectorUtil.ashPack(encodedVector, bitsPerDim);
-        float score = referenceScore(new float[] { 1.0f, 0.5f }, new float[] { 0.0f }, packed, 0, nDims, bitsPerDim, scale, offset);
-        assertEquals(0.25f, score, 1e-4f);
     }
 
     public void testTooFewVectorsAreNotLearned() throws IOException {
@@ -515,26 +492,6 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         assertFalse(learnedQuantizer.train(ord -> vectors[ord], 1, dim, centroidGetter).learned());
     }
 
-    public void testMultiBitPackAndScore() {
-        // 2-bit quantizer: levels are -1.5, -0.5, 0.5, 1.5
-        int bitsPerDim = 2;
-        int nDims = 10;
-        float[] codes = { 0.5f, -1.5f, 1.5f, -0.5f, 0.5f, 1.5f, -0.5f, -1.5f, 0.5f, 1.5f };
-        byte[] packed = ESVectorUtil.ashPack(codes, bitsPerDim);
-        assertEquals(bitsPerDim * ((nDims + 7) >>> 3), packed.length);
-
-        float[] qt = { 0.5f, 0.3f, -0.2f, 0.8f, 0.1f, -0.4f, 0.6f, -0.7f, 0.9f, -0.1f };
-        float scale = 1.2f;
-        float offset = -0.1f;
-        float qdc = 0.4f;
-
-        // Compute reference score via plain float dot product
-        double dot = ESVectorUtil.dotProduct(qt, codes, nDims);
-        float floatScore = (float) dot * scale + qdc + offset;
-        float multiBitScore = referenceScore(qt, new float[] { qdc }, packed, 0, nDims, bitsPerDim, scale, offset);
-        assertEquals(floatScore, multiBitScore, 1e-4f);
-    }
-
     public void testTrainRecoversPlantedSubspace() throws IOException {
         int dim = 32;
         int rank = 8;
@@ -565,6 +522,38 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             }
         }
         assertThat(capturedEnergy(planted, rank, trained.wT(), nDims, dim), greaterThan(rank * 0.99f));
+    }
+
+    /** Vectors equal to their centroid count as sampled, so a full sample that includes them still shares its W. */
+    public void testTrainCountsVectorsEqualToTheirCentroid() throws IOException {
+        int dim = 32;
+        int rank = 8;
+        int count = randomIntBetween(10 * dim, 20 * dim);
+        float[][] vectors = VectorTestUtils.plantedVectors(
+            random(),
+            dim,
+            rank,
+            count,
+            VectorTestUtils.plantedSubspace(random(), dim, rank)
+        );
+        float[] centroid = new float[dim];
+        // every other one, so the sample includes some
+        for (int i = 0; i < count; i += 2) {
+            vectors[i] = centroid;
+        }
+        AsymmetricHashingQuantizer quantizer = new AsymmetricHashingQuantizer(
+            0.25f,
+            Integer.MAX_VALUE,
+            2,
+            AsymmetricHashingQuantizer.Method.LEARNED,
+            0,
+            10,
+            42L,
+            executor()
+        );
+        AshProjectionMatrix matrix = train(quantizer, vectors, i -> centroid).matrix();
+        assertThat(matrix.kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
+        assertThat(matrix.trainingSampleSize(), equalTo(quantizer.trainingSize(count, dim)));
     }
 
     public void testTrainWarmStartKeepsPlantedSubspace() throws IOException {
@@ -857,14 +846,12 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             }
         }
         assertThat(AshUtils.retainedEnergy(secondMoment, basisT, n, k, executor()), closeTo(expected, 1e-3 * expected));
-        // refining reports the energy of the basis it starts from, before refining it
-        var refined = AshUtils.refineSubspace(secondMoment, n, k, basisT.clone(), randomIntBetween(1, 4), executor());
-        assertThat(refined.startingEnergy(), closeTo(expected, 1e-3 * expected));
     }
 
     /**
-     * {@code reuseIfFits} keeps a W learned from the merged vectors' distribution, and replaces one learned before half of
-     * them shifted to another distribution with the W training learns from them, which captures the new one better.
+     * {@code reuseIfFits} keeps a W learned from the merged vectors' distribution, on a partial or full sample, and replaces
+     * one learned before half of them shifted to another distribution with the W training learns from them, which captures
+     * the new one better.
      */
     public void testReuseIfFitsKeepsProjectionThatFitsAndReplacesOneThatDoesNot() throws IOException {
         int dim = 32;
@@ -879,17 +866,17 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
 
         for (boolean shifted : new boolean[] { false, true }) {
             float[] after = shifted ? VectorTestUtils.plantedSubspace(random(), dim, rank) : before;
-            float[][] merged = new float[400][];
-            System.arraycopy(VectorTestUtils.plantedVectors(random(), dim, rank, 200, before), 0, merged, 0, 200);
-            System.arraycopy(VectorTestUtils.plantedVectors(random(), dim, rank, 200, after), 0, merged, 200, 200);
+            // from the fewest vectors a merge checks W on to more than a full sample (10 x dim)
+            int half = randomIntBetween(nDims, 200);
+            float[][] merged = new float[2 * half][];
+            System.arraycopy(VectorTestUtils.plantedVectors(random(), dim, rank, half, before), 0, merged, 0, half);
+            System.arraycopy(VectorTestUtils.plantedVectors(random(), dim, rank, half, after), 0, merged, half, half);
             var result = quantizer.reuseIfFits(
                 ord -> merged[ord],
                 merged.length,
                 dim,
                 ord -> centroid,
                 candidate.matrix(),
-                AshPostingsListWriter.WARM_START_REFINE_ITERATIONS,
-                AshPostingsListWriter.REUSE_ENERGY_TOLERANCE,
                 AshPostingsListWriter.RETAINED_ENERGY_TOLERANCE
             );
             if (shifted == false) {
@@ -907,19 +894,16 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
     }
 
     /**
-     * A shift to directions orthogonal to W's subspace leaves the subspace refined from W where it is, so comparing with the
-     * refinement alone would reuse W; comparing with what W retained of its own training sample replaces it.
+     * {@code reuseIfFits} replaces a W after a shift to directions orthogonal to its subspace, which brings down what W
+     * retains of the merged vectors.
      */
     public void testReuseIfFitsReplacesProjectionOfOrthogonalShift() throws IOException {
         int dim = 32;
         AsymmetricHashingQuantizer quantizer = reuseTestQuantizer();
         int nDims = quantizer.nDims(dim);
-        // energy in every direction of W, as with real embeddings; with a few strong directions only, the refinement would
-        // leave W's weak ones for the new directions
         float[] before = VectorTestUtils.plantedSubspace(random(), dim, nDims);
         float[] centroid = new float[dim];
         float[][] learnedFrom = VectorTestUtils.plantedVectors(random(), dim, nDims, 400, before);
-        // as many new directions, as strong as W's, so that the refinement has no stronger directions to turn to
         int rank = dim - nDims;
         var candidate = quantizer.train(ord -> learnedFrom[ord], learnedFrom.length, dim, ord -> centroid);
 
@@ -932,27 +916,12 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         float[][] merged = new float[400][];
         System.arraycopy(VectorTestUtils.plantedVectors(random(), dim, nDims, 200, before), 0, merged, 0, 200);
         System.arraycopy(VectorTestUtils.plantedVectors(random(), dim, rank, 200, after), 0, merged, 200, 200);
-        CheckedIntFunction<float[], IOException> vectors = ord -> merged[ord];
-
-        var subspaceOnly = quantizer.reuseIfFits(
-            vectors,
-            merged.length,
-            dim,
-            ord -> centroid,
-            candidate.matrix(),
-            AshPostingsListWriter.WARM_START_REFINE_ITERATIONS,
-            AshPostingsListWriter.REUSE_ENERGY_TOLERANCE,
-            1
-        );
-        assertThat("the refinement stays where W is", subspaceOnly.matrix(), sameInstance(candidate.matrix()));
         var result = quantizer.reuseIfFits(
-            vectors,
+            ord -> merged[ord],
             merged.length,
             dim,
             ord -> centroid,
             candidate.matrix(),
-            AshPostingsListWriter.WARM_START_REFINE_ITERATIONS,
-            AshPostingsListWriter.REUSE_ENERGY_TOLERANCE,
             AshPostingsListWriter.RETAINED_ENERGY_TOLERANCE
         );
         assertThat(result.matrix().id(), not(equalTo(candidate.matrix().id())));
@@ -1243,7 +1212,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         );
 
         // as many vectors as the sample needs, so all of them are used
-        float[] actual = quantizer.buildSecondMoment(sharedBufferVectors, count, ord -> centroids[ord % 3], dim, count);
+        float[] actual = quantizer.buildSecondMoment(sharedBufferVectors, count, ord -> centroids[ord % 3], dim, count).secondMoment();
 
         double[] expected = new double[dim * dim];
         for (int i = 0; i < count; i++) {
@@ -1391,7 +1360,6 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
 
                     for (int j = 0; j < blockSize; j++) {
                         int i = cluster[start + j];
-                        byte[] packed = ESVectorUtil.ashPack(encoder.code(j), bitsPerDim);
 
                         for (int q = 0; q < nQueries; q++) {
                             double exactDot = ESVectorUtil.dotProduct(queries[q], vectors[i]);
@@ -1399,11 +1367,9 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
 
                             float approxScore = referenceScore(
                                 qt[q],
-                                new float[] { (float) qDotC },
-                                packed,
-                                0,
+                                (float) qDotC,
+                                encoder.code(j),
                                 nDims,
-                                bitsPerDim,
                                 encoder.scale(j),
                                 encoder.offset(j)
                             );
@@ -1522,7 +1488,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
     /** The scale applies the gain to the cosine between the projected vector and its code. */
     public void testScaleAppliesTheGain() throws IOException {
         int dim = randomIntBetween(64, 256);
-        int bitsPerDim = randomFrom(1, 2, 3, 4);
+        int bitsPerDim = randomFrom(AshCodeLayout.supportedBits());
         int nVectors = 50;
 
         AsymmetricHashingQuantizer quantizer = new AsymmetricHashingQuantizer(
@@ -1570,7 +1536,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
 
     public void testInt8BlockEncoderMatchesFloatBlockEncoder() throws IOException {
         int dim = randomIntBetween(128, 512);
-        int bitsPerDim = randomIntBetween(1, 4);
+        int bitsPerDim = randomFrom(AshCodeLayout.supportedBits());
         int nVectors = 100;
         // does not divide nVectors, so the last block is a partial one
         int maxBlockSize = 32;
@@ -1702,53 +1668,17 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             .toArray();
     }
 
-    /**
-     * Reference scorer for test verification: computes the ASH approximate dot product
-     * from packed bit-plane codes and corrections.
-     */
+    /** The approximate dot product ASH reconstructs from a vector's centered codes, its scale and offset, and q·μ. */
     private static float referenceScore(
         float[] queryTransformed,
-        float[] queryConstants,
-        byte[] packedCodes,
-        int codeOffset,
+        float queryDotCentroid,
+        float[] codes,
         int nDims,
-        int bitsPerDim,
         float scale,
         float offset
     ) {
-        int planeBytes = (nDims + 7) >>> 3;
-        int numLevels = 1 << bitsPerDim;
-        float centerOffset = (numLevels - 1) / 2.0f;
-        float sum = ESVectorUtil.sum(queryTransformed, nDims);
-
-        float dot = -centerOffset * sum;
-        for (int p = 0; p < bitsPerDim; p++) {
-            float planeSum = ESVectorUtil.ipFloatBit(queryTransformed, 0, packedCodes, codeOffset + p * planeBytes, nDims);
-            dot = Math.fma(1 << p, planeSum, dot);
-        }
-
-        return Math.fma(dot, scale, queryConstants[0] + offset);
-    }
-
-    /** A segment build breaker that refuses reservations over {@code limitBytes}. */
-    private static final String SEGMENT_BUILD_BREAKER_NAME = "segment_build";
-
-    private static CircuitBreaker segmentBuildBreaker(long limitBytes) {
-        Settings settings = Settings.builder().put(HierarchyCircuitBreakerService.USE_REAL_MEMORY_USAGE_SETTING.getKey(), false).build();
-        // the breaker is defined by the DiskBBQ plugin, so tests register it the way a plugin does
-        BreakerSettings breakerSettings = new BreakerSettings(
-            SEGMENT_BUILD_BREAKER_NAME,
-            limitBytes,
-            1.0,
-            CircuitBreaker.Type.MEMORY,
-            CircuitBreaker.Durability.TRANSIENT
-        );
-        return new HierarchyCircuitBreakerService(
-            CircuitBreakerMetrics.NOOP,
-            settings,
-            List.of(breakerSettings),
-            new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
-        ).getBreaker(SEGMENT_BUILD_BREAKER_NAME);
+        float dot = ESVectorUtil.dotProduct(queryTransformed, codes, nDims);
+        return Math.fma(dot, scale, queryDotCentroid + offset);
     }
 
     /** As {@link #reuseTestQuantizer}, with training memory reserved on {@code breaker}. */
@@ -1788,13 +1718,13 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         int nDims = reuseTestQuantizer().nDims(dim);
         long needed = AsymmetricHashingQuantizer.trainingBytes(vectors.length, dim, nDims, Math.min(dim * 10, vectors.length), 0);
 
-        CircuitBreaker enough = segmentBuildBreaker(needed);
+        CircuitBreaker enough = VectorTestUtils.segmentBuildBreaker(needed);
         var trained = breakerTestQuantizer(enough).train(ord -> vectors[ord], vectors.length, dim, ord -> centroid);
         assertThat(trained.learned(), is(true));
         assertThat(enough.getUsed(), equalTo(0L));
         assertThat(enough.getTrippedCount(), equalTo(0L));
 
-        CircuitBreaker notEnough = segmentBuildBreaker(needed - 1);
+        CircuitBreaker notEnough = VectorTestUtils.segmentBuildBreaker(needed - 1);
         expectThrows(
             CircuitBreakingException.class,
             () -> breakerTestQuantizer(notEnough).train(ord -> vectors[ord], vectors.length, dim, ord -> centroid)
@@ -1807,7 +1737,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         int dim = 32;
         float[] centroid = new float[dim];
         // never more than a byte: anything reserved is refused
-        CircuitBreaker breaker = segmentBuildBreaker(1);
+        CircuitBreaker breaker = VectorTestUtils.segmentBuildBreaker(1);
         AsymmetricHashingQuantizer quantizer = breakerTestQuantizer(breaker);
         int tooFew = 2 * quantizer.nDims(dim) - 1;
         float[][] vectors = VectorTestUtils.plantedVectors(random(), dim, 4, tooFew, VectorTestUtils.plantedSubspace(random(), dim, 4));
@@ -1829,7 +1759,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         assertThat(candidate.learned(), is(true));
         float[][] merged = VectorTestUtils.plantedVectors(random(), dim, rank, 400, planted);
 
-        CircuitBreaker enough = segmentBuildBreaker(1024L * 1024 * 1024);
+        CircuitBreaker enough = VectorTestUtils.segmentBuildBreaker(1024L * 1024 * 1024);
         AsymmetricHashingQuantizer unrestricted = breakerTestQuantizer(enough);
         unrestricted.reuseIfFits(
             ord -> merged[ord],
@@ -1837,8 +1767,6 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             dim,
             ord -> centroid,
             candidate.matrix(),
-            AshPostingsListWriter.WARM_START_REFINE_ITERATIONS,
-            AshPostingsListWriter.REUSE_ENERGY_TOLERANCE,
             AshPostingsListWriter.RETAINED_ENERGY_TOLERANCE
         );
         unrestricted.trainWarmStart(
@@ -1860,7 +1788,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         assertThat(enough.getUsed(), equalTo(0L));
         assertThat(enough.getTrippedCount(), equalTo(0L));
 
-        CircuitBreaker refusing = segmentBuildBreaker(1);
+        CircuitBreaker refusing = VectorTestUtils.segmentBuildBreaker(1);
         AsymmetricHashingQuantizer restricted = breakerTestQuantizer(refusing);
         expectThrows(
             CircuitBreakingException.class,
@@ -1870,8 +1798,6 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
                 dim,
                 ord -> centroid,
                 candidate.matrix(),
-                AshPostingsListWriter.WARM_START_REFINE_ITERATIONS,
-                AshPostingsListWriter.REUSE_ENERGY_TOLERANCE,
                 AshPostingsListWriter.RETAINED_ENERGY_TOLERANCE
             )
         );
@@ -1916,7 +1842,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         assertThat("the fit check is cheaper than training", fitCheck, lessThan(training));
 
         // room for the fit check but not for learning a replacement: the check's reservation is released before training
-        CircuitBreaker breaker = segmentBuildBreaker(training - 1);
+        CircuitBreaker breaker = VectorTestUtils.segmentBuildBreaker(training - 1);
         expectThrows(
             CircuitBreakingException.class,
             () -> breakerTestQuantizer(breaker).useSharedIfFits(

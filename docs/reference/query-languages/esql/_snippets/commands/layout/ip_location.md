@@ -1,8 +1,3 @@
-```yaml {applies_to}
-serverless: preview
-stack: preview 9.5
-```
-
 The `IP_LOCATION` processing command enriches rows with geographic information based on an IP address, using a MaxMind or IPinfo database.
 
 ## Syntax

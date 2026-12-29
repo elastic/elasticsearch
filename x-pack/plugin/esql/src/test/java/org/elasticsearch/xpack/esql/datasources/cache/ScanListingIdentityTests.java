@@ -68,6 +68,7 @@ public class ScanListingIdentityTests extends ESTestCase {
                 Settings.EMPTY,
                 null,
                 listingService,
+                null,
                 null
             );
 

@@ -14,11 +14,9 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
-import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
-import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 
@@ -127,6 +125,15 @@ public final class NestedExpand extends AbstractNestedExpand {
         return docAttributes(child().output());
     }
 
+    /**
+     * Whether {@code attribute} is one of the child columns a {@link NestedExpand} in {@code plan} produces.
+     */
+    public static boolean isExpandedChild(LogicalPlan plan, Attribute attribute) {
+        return plan.anyMatch(
+            p -> p instanceof NestedExpand expand && expand.expanded().stream().anyMatch(a -> a.id().equals(attribute.id()))
+        );
+    }
+
     public static AttributeSet docAttributes(List<Attribute> attributes) {
         List<Attribute> docs = new ArrayList<>();
         for (Attribute attribute : attributes) {
@@ -137,15 +144,10 @@ public final class NestedExpand extends AbstractNestedExpand {
         return AttributeSet.of(docs);
     }
 
-    /**
-     * The expanded collection's child fields leave the private nested schema as ordinary columns. Other collections keep
-     * theirs, so a later NESTED_EXPAND can expand them.
-     */
+    /** The collection column stays beside the expanded children, as a column of the nested type that holds no value. */
     @Override
     protected boolean replaces(Attribute attribute) {
-        return attribute instanceof FieldAttribute field
-            && field.field() instanceof NestedScopeField scope
-            && (bound() == false || scope.path().equals(path) || scope.path().startsWith(path + "."));
+        return false;
     }
 
     @Override

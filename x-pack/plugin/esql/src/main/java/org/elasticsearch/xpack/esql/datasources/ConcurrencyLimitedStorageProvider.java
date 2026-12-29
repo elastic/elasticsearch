@@ -96,6 +96,26 @@ class ConcurrencyLimitedStorageProvider extends DelegatingStorageProvider {
         }
     }
 
+    /** One remote call, fully materialized by the delegate: the permit brackets the call itself. */
+    @Override
+    @Nullable
+    public ListingPage listObjectsRangePage(
+        StoragePath dir,
+        String namePrefix,
+        boolean recursive,
+        String startAfter,
+        @Nullable String endInclusive,
+        int maxKeys,
+        @Nullable String token
+    ) throws IOException {
+        limiter.acquireChecked();
+        try {
+            return delegate.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token);
+        } finally {
+            limiter.release();
+        }
+    }
+
     @Override
     public StorageChildren listChildren(StoragePath prefix, int limit) throws IOException {
         // One remote call, fully materialized by the delegate: the permit brackets the call itself.
@@ -134,6 +154,11 @@ class ConcurrencyLimitedStorageProvider extends DelegatingStorageProvider {
         ConcurrencyLimitedStorageIterator(StorageIterator delegate, ConcurrencyLimiter limiter) {
             this.delegate = delegate;
             this.limiter = limiter;
+        }
+
+        @Override
+        public boolean hasPendingLazyRequest() {
+            return delegate.hasPendingLazyRequest();
         }
 
         @Override

@@ -88,4 +88,39 @@ teardown:
         index: logs-elasticsearch.querylog-default
   - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.time_range_filter.properties.from: { type: date } }
   - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.time_range_filter.properties.to: { type: date } }
-  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.view_settings: { type: flattened, ignore_above: 256 } }
+  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.view_settings: { type: flattened, ignore_above: 256, index: false } }
+
+---
+"The Kibana execution context and object are mapped as keywords":
+  - do:
+      index:
+        index: logs-elasticsearch.querylog-default
+        op_type: create
+        refresh: true
+        body:
+          "@timestamp": "2026-12-15T00:00:00Z"
+          kibana.execution_context.type: "dashboard"
+          kibana.execution_context.name: "dashboards"
+          kibana.execution_context.id: "d"
+          kibana.execution_context.leaf.type: "lens"
+          kibana.execution_context.leaf.name: "lnsXY"
+          kibana.execution_context.leaf.id: "panel"
+          kibana.object.type: "dashboard"
+          kibana.object.id: "d"
+
+  - do:
+      indices.get_data_stream:
+        name: logs-elasticsearch.querylog-default
+  - set: { data_streams.0.indices.0.index_name: idx }
+
+  - do:
+      indices.get_mapping:
+        index: logs-elasticsearch.querylog-default
+  - match: { $body.$idx.mappings.properties.kibana.properties.execution_context.properties.type: { type: keyword } }
+  - match: { $body.$idx.mappings.properties.kibana.properties.execution_context.properties.name: { type: keyword } }
+  - match: { $body.$idx.mappings.properties.kibana.properties.execution_context.properties.id: { type: keyword } }
+  - match: { $body.$idx.mappings.properties.kibana.properties.execution_context.properties.leaf.properties.type: { type: keyword } }
+  - match: { $body.$idx.mappings.properties.kibana.properties.execution_context.properties.leaf.properties.name: { type: keyword } }
+  - match: { $body.$idx.mappings.properties.kibana.properties.execution_context.properties.leaf.properties.id: { type: keyword, index: false } }
+  - match: { $body.$idx.mappings.properties.kibana.properties.object.properties.type: { type: keyword } }
+  - match: { $body.$idx.mappings.properties.kibana.properties.object.properties.id: { type: keyword } }

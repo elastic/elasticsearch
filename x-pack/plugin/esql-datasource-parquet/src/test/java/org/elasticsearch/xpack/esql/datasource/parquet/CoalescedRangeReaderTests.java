@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.datasource.parquet.CoalescedRangeReader.Byte
 import org.elasticsearch.xpack.esql.datasource.parquet.CoalescedRangeReader.CoalescedRangeResult;
 import org.elasticsearch.xpack.esql.datasource.parquet.CoalescedRangeReader.MergedRange;
 import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
+import org.elasticsearch.xpack.esql.datasources.cache.DiskSlabByteCache;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
@@ -38,6 +39,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -1798,6 +1800,41 @@ public class CoalescedRangeReaderTests extends ESTestCase {
         @Override
         public StoragePath path() {
             return StoragePath.of("memory://footer-cache.parquet");
+        }
+    }
+
+    public void testDiskBackedFooterCacheSkipsWholeFooterReadForNonFooterRange() throws Exception {
+        byte[] data = randomByteArrayOfLength(4096);
+        CountingStorage storage = new CountingStorage(data);
+        Path dir = createTempDir("coalesced-disk-footer");
+        try (DiskSlabByteCache diskCache = new DiskSlabByteCache(dir, 64L * 1024L)) {
+            FooterByteCache footerCache = FooterByteCache.fromSettings(Settings.EMPTY, diskCache);
+            FooterByteCache.Key key = FooterByteCache.Key.keyFor(storage);
+            assertNotNull(key);
+            byte[] tail = new byte[512];
+            System.arraycopy(data, data.length - 512, tail, 0, 512);
+            footerCache.put(key, tail);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (diskCache.writes() < 1 && System.nanoTime() < deadline) {
+                Thread.sleep(5L);
+            }
+            assertEquals(1L, diskCache.writes());
+
+            assertFalse(CoalescedRangeReader.isCoveredByFooterCache(storage, 0L, 512, footerCache));
+            assertFalse(CoalescedRangeReader.isCoveredByFooterCache(storage, data.length - 512L, 512, footerCache));
+            assertEquals(0L, diskCache.hits());
+            assertEquals(0L, diskCache.misses());
+
+            ByteRange nonFooter = new ByteRange(0L, 512);
+            CoalescedRangeResult res = awaitCoalesced(storage, List.of(nonFooter), footerCache);
+            try {
+                assertRangeEquals(data, res.ranges().get(nonFooter), 0, 512);
+            } finally {
+                res.release().close();
+            }
+            assertEquals(0L, diskCache.hits());
+            assertEquals(0L, diskCache.misses());
+            assertEquals(1, storage.asyncGets.get());
         }
     }
 

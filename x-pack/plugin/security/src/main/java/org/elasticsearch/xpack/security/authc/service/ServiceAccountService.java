@@ -221,6 +221,7 @@ public class ServiceAccountService {
         @Nullable String description,
         @Nullable String fullName,
         @Nullable String initials,
+        @Nullable String color,
         Authentication authentication,
         WriteRequest.RefreshPolicy refreshPolicy,
         ActionListener<UserManagedServiceAccountStore.PutResult> listener
@@ -238,6 +239,7 @@ public class ServiceAccountService {
                     description,
                     fullName,
                     initials,
+                    color,
                     authentication,
                     refreshPolicy,
                     delegate
@@ -261,6 +263,7 @@ public class ServiceAccountService {
                         description,
                         fullName,
                         initials,
+                        color,
                         authentication,
                         refreshPolicy,
                         inner
@@ -323,6 +326,7 @@ public class ServiceAccountService {
             account.description(),
             account.fullName(),
             account.initials(),
+            account.color(),
             account.createdBy(),
             account.createdAt(),
             account.updatedBy(),

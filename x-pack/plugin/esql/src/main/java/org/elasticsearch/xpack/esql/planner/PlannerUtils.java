@@ -22,13 +22,17 @@ import org.elasticsearch.index.SliceSelection;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.index.analysis.AnalyzerScope;
 import org.elasticsearch.index.analysis.NamedAnalyzer;
+import org.elasticsearch.index.mapper.IndexFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.TextFieldMapper;
+import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.CoordinatorRewriteContext;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.capabilities.TranslationAware;
 import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
@@ -49,6 +53,7 @@ import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.dsltranslate.ViewRequestFilterRewriter;
+import org.elasticsearch.xpack.esql.expression.function.blockloader.EvaluatedOnDataNodes;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamWrapperQueryBuilder;
 import org.elasticsearch.xpack.esql.optimizer.ExternalOptimizerContext;
@@ -56,9 +61,12 @@ import org.elasticsearch.xpack.esql.optimizer.LocalLogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalPlanOptimizer;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.InsertFieldExtraction;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushExpressionsToFieldLoad;
 import org.elasticsearch.xpack.esql.plan.PlanJsonLog;
 import org.elasticsearch.xpack.esql.plan.QueryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
@@ -73,13 +81,16 @@ import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.EstimatesRowSize;
+import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
+import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.IntoExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitByExec;
+import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.LookupJoinExec;
 import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
 import org.elasticsearch.xpack.esql.plan.physical.MetricsInfoExec;
@@ -97,12 +108,17 @@ import org.elasticsearch.xpack.esql.stats.SearchStats;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.elasticsearch.index.mapper.MappedFieldType.FieldExtractPreference.DOC_VALUES;
 import static org.elasticsearch.index.mapper.MappedFieldType.FieldExtractPreference.NONE;
@@ -304,6 +320,9 @@ public class PlannerUtils {
     /** The plan here is used as a fallback if the reduce driver cannot be planned in a way that avoids field extraction after LimitBy. */
     public record LimitByReduction(PhysicalPlan plan) implements PlanReduction {}
 
+    /** The plan here is used as a fallback if the reduce driver cannot be planned in a way that avoids field extraction after Limit. */
+    public record LimitReduction(PhysicalPlan plan) implements PlanReduction {}
+
     public record ReducedPlan(PhysicalPlan plan) implements PlanReduction {}
 
     public static PlanReduction reductionPlan(PhysicalPlan plan) {
@@ -326,6 +345,7 @@ public class PlannerUtils {
             case TopNExec topN -> new TopNReduction(EstimatesRowSize.estimateRowSize(estimatedRowSize, topN));
             case TopNByExec topNBy -> new TopNByReduction(EstimatesRowSize.estimateRowSize(estimatedRowSize, topNBy));
             case LimitByExec limitBy -> new LimitByReduction(EstimatesRowSize.estimateRowSize(estimatedRowSize, limitBy));
+            case LimitExec limit -> new LimitReduction(EstimatesRowSize.estimateRowSize(estimatedRowSize, limit));
             // Time-series queries are grouped by `_tsid, bucket` and the data is sorted by `_tsid`, so the sub-results are basically
             // disjoint between shards/indices (though not between segments); hence, node-reduce doesn't merge/compact them much,
             // and the little it does merge isn't worth its cost, so it's more efficient to disable it.
@@ -436,6 +456,31 @@ public class PlannerUtils {
         return new LocalPlanResult(resultPlan, logicalPlanString.get(), logicalPlanJson.get(), physicalOptimizer.approximationApplied());
     }
 
+    /**
+     * Computes the hoisted calls of a node-reduce plan in the loading of the fields they read, which the plan loads by {@code _doc}.
+     * {@code searchStats} must describe every shard whose rows the plan can receive, and {@code estimatedRowSize} is the one of the
+     * data driver plan. Returns {@code plan} when it holds no such call.
+     */
+    public static PhysicalPlan pushToFieldLoading(
+        PlannerSettings plannerSettings,
+        EsqlFlags flags,
+        Configuration configuration,
+        FoldContext foldCtx,
+        PhysicalPlan plan,
+        int estimatedRowSize,
+        SearchStats searchStats
+    ) {
+        if (plan.anyMatch(
+            p -> p instanceof EvalExec && p.expressions().stream().anyMatch(e -> e.anyMatch(EvaluatedOnDataNodes.class::isInstance))
+        ) == false) {
+            return plan;
+        }
+        var context = new LocalPhysicalOptimizerContext(plannerSettings, flags, configuration, foldCtx, searchStats);
+        PhysicalPlan withoutExtraction = plan.transformUp(FieldExtractExec.class, FieldExtractExec::child);
+        PhysicalPlan pushed = new PushExpressionsToFieldLoad(true).apply(withoutExtraction, context);
+        return EstimatesRowSize.estimateRowSize(estimatedRowSize, new InsertFieldExtraction().apply(pushed, context));
+    }
+
     public static PhysicalPlan localPlan(
         PlannerSettings plannerSettings,
         EsqlFlags flags,
@@ -486,7 +531,8 @@ public class PlannerUtils {
             searchStats,
             formatReaderRegistry,
             List.of(),
-            planTimeProfile
+            planTimeProfile,
+            false
         );
     }
 
@@ -504,7 +550,8 @@ public class PlannerUtils {
         SearchStats searchStats,
         FormatReaderRegistry formatReaderRegistry,
         List<? extends ExternalSplit> externalSplits,
-        PlanTimeProfile planTimeProfile
+        PlanTimeProfile planTimeProfile,
+        boolean hasDynamicSplitSource
     ) {
         final var logicalOptimizer = new LocalLogicalPlanOptimizer(
             new LocalLogicalOptimizerContext(configuration, foldCtx, searchStats, flags)
@@ -516,7 +563,7 @@ public class PlannerUtils {
                 configuration,
                 foldCtx,
                 searchStats,
-                new ExternalOptimizerContext(formatReaderRegistry)
+                new ExternalOptimizerContext(formatReaderRegistry, hasDynamicSplitSource)
             )
         );
 
@@ -720,38 +767,112 @@ public class PlannerUtils {
             }
             // detect filter inside the query
             fe.fragment().forEachUp(Filter.class, f -> {
-                // the only filter that can be pushed down is that on top of the relation
-                // reuses the logic from LocalPhysicalPlanOptimizer#PushFiltersToSource
-                // but get executed on the logical plan
-                List<Expression> matches = new ArrayList<>();
-                if (f.child() instanceof EsRelation) {
-                    var conjunctions = Predicates.splitAnd(f.condition());
-                    // look only at expressions that contain literals and the target field
-                    for (var exp : conjunctions) {
-                        var refsBuilder = AttributeSet.builder().addAll(exp.references());
-                        // remove literals or attributes that match by name
-                        boolean matchesField = refsBuilder.removeIf(e -> fieldName.test(e.name()));
-                        // the expression only contains the target reference
-                        // and the expression is pushable (functions can be fully translated)
-                        if (matchesField
-                            && refsBuilder.isEmpty()
-                            && translatable(exp, ctx).finish() == TranslationAware.FinishedTranslatable.YES) {
-                            matches.add(exp);
-                        }
-                    }
-                }
-                if (matches.isEmpty() == false) {
-                    Query qlQuery = TRANSLATOR_HANDLER.asQuery(ctx, Predicates.combineAnd(matches));
-                    QueryBuilder builder = qlQuery.toQueryBuilder();
-                    if (qlQuery.containsPlan()) {
-                        builder = new PlanStreamWrapperQueryBuilder(configuration, builder);
-                    }
+                QueryBuilder builder = relationFilter(f, ctx, fieldName, configuration);
+                if (builder != null) {
                     requestFilters.add(builder);
                 }
             });
         });
 
         return Queries.combine(FILTER, requestFilters);
+    }
+
+    /**
+     * The part of {@code f} a coordinator can skip shards with, when {@code f} filters a relation, or {@code null}.
+     */
+    @Nullable
+    private static QueryBuilder relationFilter(
+        Filter f,
+        LucenePushdownPredicates ctx,
+        Predicate<String> fieldName,
+        Configuration configuration
+    ) {
+        // the only filter that can be pushed down is that on top of the relation
+        // reuses the logic from LocalPhysicalPlanOptimizer#PushFiltersToSource
+        // but get executed on the logical plan
+        if (f.child() instanceof EsRelation == false) {
+            return null;
+        }
+        List<Expression> matches = new ArrayList<>();
+        // look only at expressions that contain literals and the target field
+        for (var exp : Predicates.splitAnd(f.condition())) {
+            var refsBuilder = AttributeSet.builder().addAll(exp.references());
+            // remove literals or attributes that match by name
+            boolean matchesField = refsBuilder.removeIf(e -> fieldName.test(e.name()));
+            // the expression only contains the target reference
+            // and the expression is pushable (functions can be fully translated)
+            if (matchesField && refsBuilder.isEmpty() && translatable(exp, ctx).finish() == TranslationAware.FinishedTranslatable.YES) {
+                matches.add(exp);
+            }
+        }
+        if (matches.isEmpty()) {
+            return null;
+        }
+        Query qlQuery = TRANSLATOR_HANDLER.asQuery(ctx, Predicates.combineAnd(matches));
+        QueryBuilder builder = qlQuery.toQueryBuilder();
+        if (qlQuery.containsPlan()) {
+            builder = new PlanStreamWrapperQueryBuilder(configuration, builder);
+        }
+        return builder;
+    }
+
+    /**
+     * The filter the snapshot of {@code plan} skips shards with: the request filter, and the filter on top of each relation, limited
+     * to its indices. The request filter is left out when it applies to a view's output, see {@link #integrateEsFilterIntoFragment}.
+     */
+    @Nullable
+    public static QueryBuilder snapshotFilter(
+        EsqlFlags flags,
+        Configuration configuration,
+        TransportVersion minTransportVersion,
+        LogicalPlan plan,
+        @Nullable QueryBuilder requestFilter
+    ) {
+        LucenePushdownPredicates ctx = LucenePushdownPredicates.forCanMatch(minTransportVersion, flags);
+        Map<EsRelation, QueryBuilder> filters = new IdentityHashMap<>();
+        plan.forEachDown(Filter.class, f -> {
+            QueryBuilder builder = relationFilter(f, ctx, CoordinatorRewriteContext.SUPPORTED_FIELDS::contains, configuration);
+            if (builder != null) {
+                filters.put((EsRelation) f.child(), builder);
+            }
+        });
+        BoolQueryBuilder relations = QueryBuilders.boolQuery().minimumShouldMatch(1);
+        for (EsRelation relation : snapshotRelations(plan)) {
+            QueryBuilder relationFilter = filters.get(relation);
+            QueryBuilder indices = QueryBuilders.termsQuery(IndexFieldMapper.NAME, qualifiedIndices(relation));
+            relations.should(relationFilter == null ? indices : QueryBuilders.boolQuery().filter(indices).filter(relationFilter));
+        }
+        boolean viewBranches = plan.anyMatch(
+            p -> p instanceof BranchPlan branch && IntStream.range(0, branch.children().size()).anyMatch(branch::isViewBranch)
+        );
+        QueryBuilder indexFilter = viewBranches && ViewRequestFilterRewriter.supportsRewrite(minTransportVersion) ? null : requestFilter;
+        return Queries.combine(FILTER, Arrays.asList(indexFilter, relations));
+    }
+
+    /**
+     * The relations a snapshot of {@code plan} covers: those read through data node requests.
+     */
+    public static List<EsRelation> snapshotRelations(LogicalPlan plan) {
+        List<EsRelation> relations = new ArrayList<>();
+        plan.forEachDown(EsRelation.class, relation -> {
+            if (relation.indexMode() != IndexMode.LOOKUP && relation.concreteIndices().isEmpty() == false) {
+                relations.add(relation);
+            }
+        });
+        return relations;
+    }
+
+    /**
+     * The concrete indices of {@code relation}, qualified by their cluster.
+     */
+    public static Set<String> qualifiedIndices(EsRelation relation) {
+        Set<String> indices = new TreeSet<>();
+        relation.concreteIndices().forEach((cluster, names) -> {
+            for (String name : names) {
+                indices.add(RemoteClusterAware.buildRemoteIndexName(cluster.isEmpty() ? null : cluster, name));
+            }
+        });
+        return indices;
     }
 
     /**
@@ -789,6 +910,7 @@ public class PlannerUtils {
             case BOOLEAN -> ElementType.BOOLEAN;
             case DOC_DATA_TYPE -> ElementType.DOC;
             case TSID_DATA_TYPE, TIME_SERIES_METADATA_DATA_TYPE -> ElementType.BYTES_REF;
+            case NESTED -> ElementType.NULL;
             case GEO_POINT, CARTESIAN_POINT -> fieldExtractPreference == DOC_VALUES ? ElementType.LONG : ElementType.BYTES_REF;
             case GEO_SHAPE, CARTESIAN_SHAPE -> switch (fieldExtractPreference) {
                 case EXTRACT_SPATIAL_BOUNDS -> ElementType.INT;

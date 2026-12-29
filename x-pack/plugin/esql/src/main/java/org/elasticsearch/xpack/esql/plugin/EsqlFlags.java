@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.plugin;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.core.TimeValue;
 
 import java.util.List;
@@ -49,6 +50,12 @@ public class EsqlFlags {
         Setting.Property.NodeScope,
         Setting.Property.Dynamic
     );
+
+    /**
+     * Whether a query that reads its indices in more than one execution reads them through one snapshot, see
+     * {@link QuerySnapshots}. On in snapshot builds.
+     */
+    public static final FeatureFlag QUERY_SNAPSHOT_FEATURE_FLAG = new FeatureFlag("esql_query_snapshot");
 
     /**
      * Lets the coordinator load the columns a query only needs after a {@code TopN} for the rows that survive it, instead

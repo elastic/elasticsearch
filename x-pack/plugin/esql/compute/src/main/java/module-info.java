@@ -13,6 +13,7 @@ module org.elasticsearch.compute {
     requires org.apache.lucene.memory;
     requires org.elasticsearch.base;
     requires org.elasticsearch.server;
+    requires org.elasticsearch.simdjson;
     requires org.elasticsearch.compute.ann;
     requires org.elasticsearch.xcontent;
     // required due to dependency on org.elasticsearch.common.util.concurrent.AbstractAsyncTask

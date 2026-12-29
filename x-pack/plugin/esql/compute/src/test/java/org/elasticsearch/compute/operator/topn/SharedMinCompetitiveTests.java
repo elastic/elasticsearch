@@ -9,6 +9,8 @@ package org.elasticsearch.compute.operator.topn;
 
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.NumericUtils;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.common.breaker.TrackingCircuitBreaker;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -19,9 +21,11 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.BreakingBytesRefBuilder;
 import org.elasticsearch.compute.test.ComputeTestCase;
 
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -490,6 +494,67 @@ public class SharedMinCompetitiveTests extends ComputeTestCase {
         try (SharedMinCompetitive channel = new SharedMinCompetitive.Supplier(bf.breaker(), List.of(longKey)).get()) {
             assertTrue(channel.offer(new BytesRef(new byte[] { 1, 2, 3 })));
             assertThat(channel.generation(), equalTo(1L));
+        }
+    }
+
+    public void testRetiredSnapshotStaysChargedWhileReaderHoldsIt() throws Exception {
+        TrackingCircuitBreaker breaker = new TrackingCircuitBreaker();
+        SharedMinCompetitive.KeyConfig keyConfig = new SharedMinCompetitive.KeyConfig(ElementType.BYTES_REF, TopNEncoder.UTF8, true, false);
+        byte[] wideKey = new byte[256];
+        Arrays.fill(wideKey, (byte) 0x30);
+        byte[] betterKey = new byte[128];
+        Arrays.fill(betterKey, (byte) 0x20);
+        byte[] bestKey = new byte[64];
+        Arrays.fill(bestKey, (byte) 0x10);
+
+        CountDownLatch readerEntered = new CountDownLatch(1);
+        CountDownLatch releaseReader = new CountDownLatch(1);
+        try (TopNRow row = new TopNRow(NoopCircuitBreaker.INSTANCE, 32, 0)) {
+            row.keys.append(new BytesRef(new byte[] { 0x40 }));
+            List<TopNRow> blockingRows = new AbstractList<>() {
+                @Override
+                public TopNRow get(int index) {
+                    readerEntered.countDown();
+                    try {
+                        assertTrue(releaseReader.await(10, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                    return row;
+                }
+
+                @Override
+                public int size() {
+                    return 1;
+                }
+            };
+
+            ExecutorService exec = Executors.newSingleThreadExecutor();
+            try (SharedMinCompetitive channel = new SharedMinCompetitive.Supplier(breaker, List.of(keyConfig)).get()) {
+                assertThat(breaker.getUsed(), equalTo(0L));
+                assertTrue(channel.offer(new BytesRef(wideKey)));
+                assertThat(breaker.getUsed(), equalTo((long) wideKey.length));
+
+                Future<Integer> readerFuture = exec.submit(() -> channel.countStrictlyWorseTrailing(blockingRows, 0));
+                assertTrue(readerEntered.await(10, TimeUnit.SECONDS));
+
+                // Publishing a tighter replacement retires wideKey, but it must remain charged while the reader holds it.
+                assertTrue(channel.offer(new BytesRef(betterKey)));
+                assertThat(breaker.getUsed(), equalTo((long) wideKey.length + betterKey.length));
+
+                // Publishing a second replacement frees the unpinned middle snapshot (betterKey), still keeping wideKey charged.
+                assertTrue(channel.offer(new BytesRef(bestKey)));
+                assertThat(breaker.getUsed(), equalTo((long) wideKey.length + bestKey.length));
+
+                releaseReader.countDown();
+                assertThat(readerFuture.get(10, TimeUnit.SECONDS), equalTo(1));
+                assertThat(breaker.getUsed(), equalTo((long) bestKey.length));
+            } finally {
+                releaseReader.countDown();
+                exec.shutdownNow();
+            }
+            assertThat(breaker.getUsed(), equalTo(0L));
         }
     }
 

@@ -857,7 +857,8 @@ public class IndexStatsIT extends ESIntegTestCase {
             Flag.Shards,
             Flag.Mappings,
             Flag.DenseVector,
-            Flag.SparseVector };
+            Flag.SparseVector,
+            Flag.CoordinatorLoad };
 
         assertThat(flags.length, equalTo(Flag.values().length));
         for (int i = 0; i < flags.length; i++) {
@@ -1072,6 +1073,9 @@ public class IndexStatsIT extends ESIntegTestCase {
                 return response.getDenseVectorStats() != null;
             case SparseVector:
                 return response.getSparseVectorStats() != null;
+            case CoordinatorLoad:
+                // selects entries of the node stats, there is no stat of it in the indices stats
+                return false;
             default:
                 fail("new flag? " + flag);
                 return false;

@@ -11,6 +11,7 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.core.ssl.SslProfile;
 
 import java.time.Clock;
+import java.time.Duration;
 
 /**
  * One factory method per piece of the collector, so that the changes that implement the pieces in parallel each replace the body
@@ -25,7 +26,7 @@ public final class UsageComponents {
     }
 
     public static UsageRecordBuilder newRecordBuilder(UsageReportingSettings settings) {
-        return new HostedUsageRecordBuilder();
+        return new HostedUsageRecordBuilder(Duration.ofMillis(settings.period().millis()));
     }
 
     public static PendingStore newPendingStore(UsageReportingSettings settings, UsageReportingMetrics metrics) {

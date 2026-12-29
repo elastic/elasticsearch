@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170427
+summary: Release external read permits and buffers exactly once
+type: bug

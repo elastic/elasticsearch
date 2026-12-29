@@ -151,6 +151,11 @@ public class ColumnarLongIndexFieldData extends IndexNumericFieldData {
     }
 
     @Override
+    public SortedNumericLongValues storedLongValues(LeafReader reader) throws IOException {
+        return longValues(reader, fieldName);
+    }
+
+    @Override
     public LeafNumericFieldData loadDirect(LeafReaderContext context) {
         return load(context);
     }

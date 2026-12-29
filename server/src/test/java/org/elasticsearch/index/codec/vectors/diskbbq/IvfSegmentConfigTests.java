@@ -9,6 +9,7 @@
 
 package org.elasticsearch.index.codec.vectors.diskbbq;
 
+import org.elasticsearch.index.codec.vectors.ash.AshCodeLayout;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.Optional;
@@ -117,10 +118,9 @@ public class IvfSegmentConfigTests extends ESTestCase {
             { 8192, 4, 1024 } };
         for (int[] c : cases) {
             int dims = c[0];
-            IvfSegmentConfig.AshConfig config = IvfSegmentConfig.AshConfig.forDims(dims, null, 4);
+            IvfSegmentConfig.AshConfig config = IvfSegmentConfig.AshConfig.forDims(dims, null);
             assertEquals("bits for dims [" + dims + "]", c[1], config.bitsPerDim());
             assertEquals("projected dims for dims [" + dims + "]", c[2], config.projectedDims(dims));
-            assertEquals(4, config.queryBitsPerDim());
         }
     }
 
@@ -139,19 +139,19 @@ public class IvfSegmentConfigTests extends ESTestCase {
 
     public void testAshForDimsRespectsConfiguredBits() {
         for (int dims : new int[] { 384, 1024, 3072 }) {
-            int bits = randomFrom(1, 2, 3, 4);
-            IvfSegmentConfig.AshConfig configured = IvfSegmentConfig.AshConfig.forDims(dims, bits, 4);
+            int bits = randomFrom(AshCodeLayout.supportedBits());
+            IvfSegmentConfig.AshConfig configured = IvfSegmentConfig.AshConfig.forDims(dims, bits);
             assertEquals(bits, configured.bitsPerDim());
             // the projection depends on the dimension only, so changing the bits never changes its shape
-            IvfSegmentConfig.AshConfig derived = IvfSegmentConfig.AshConfig.forDims(dims, null, 4);
+            IvfSegmentConfig.AshConfig derived = IvfSegmentConfig.AshConfig.forDims(dims, null);
             assertEquals(derived.projectedDims(dims), configured.projectedDims(dims));
         }
-        expectThrows(IllegalArgumentException.class, () -> IvfSegmentConfig.AshConfig.forDims(1024, 7, 4));
+        expectThrows(IllegalArgumentException.class, () -> IvfSegmentConfig.AshConfig.forDims(1024, randomFrom(3, 7, 8)));
     }
 
     public void testAshProjectedDimsAreAligned() {
         int dims = randomIntBetween(1, 4096);
-        int projectedDims = IvfSegmentConfig.AshConfig.forDims(dims, null, 4).projectedDims(dims);
+        int projectedDims = IvfSegmentConfig.AshConfig.forDims(dims, null).projectedDims(dims);
         assertTrue(projectedDims > 0);
         assertTrue(projectedDims <= dims);
         assertTrue(projectedDims <= IvfSegmentConfig.AshConfig.DEFAULT_MAX_PROJECTED_DIMS);
@@ -167,12 +167,10 @@ public class IvfSegmentConfigTests extends ESTestCase {
         IvfSegmentConfig.AshConfig fixed = IvfSegmentConfig.AshConfig.defaults();
         AshConfigResolver fixedResolver = AshConfigResolver.fixed(fixed);
         assertSame(fixed, fixedResolver.resolve(randomIntBetween(1, 4096)));
-        assertEquals(fixed.queryBitsPerDim(), fixedResolver.queryBitsPerDim());
 
-        AshConfigResolver derived = AshConfigResolver.dimsDerived(null, 4);
-        assertEquals(IvfSegmentConfig.AshConfig.forDims(3072, null, 4), derived.resolve(3072));
-        assertEquals(4, derived.queryBitsPerDim());
-        expectThrows(IllegalArgumentException.class, () -> AshConfigResolver.dimsDerived(5, 4));
+        AshConfigResolver derived = AshConfigResolver.dimsDerived(null);
+        assertEquals(IvfSegmentConfig.AshConfig.forDims(3072, null), derived.resolve(3072));
+        expectThrows(IllegalArgumentException.class, () -> AshConfigResolver.dimsDerived(randomFrom(3, 5, 8)));
     }
 
     /** An oversample below 1 (or absent) must never shrink the budget below the plain k shape. */

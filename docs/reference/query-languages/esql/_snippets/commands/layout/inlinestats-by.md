@@ -1,8 +1,3 @@
-```yaml {applies_to}
-serverless: ga
-stack: preview =9.2, ga 9.3+
-```
-
 The `INLINE STATS` processing command groups rows according to a common value
 and calculates one or more aggregated values over the grouped rows. The results
 are appended as new columns to the input rows.

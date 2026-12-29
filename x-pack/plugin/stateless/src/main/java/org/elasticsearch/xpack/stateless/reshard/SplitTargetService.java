@@ -130,10 +130,7 @@ public class SplitTargetService {
         IndexReshardingState.Split splitState = indexMetadata.getReshardingMetadata().getSplit();
 
         long targetPrimaryTerm = indexShard.getOperationPrimaryTerm();
-        final DiscoveryNode sourceNode = indexShard.recoveryState().getSourceNode();
         ShardId sourceShardId = new ShardId(shardId.getIndex(), splitState.sourceShard(shardId.id()));
-        long sourcePrimaryTerm = indexMetadata.primaryTerm(sourceShardId.id());
-
         var splitMetadata = new SplitMetadata(shardId, sourceShardId, clusterService.localNode(), targetPrimaryTerm);
 
         switch (splitState.getTargetShardState(shardId.id())) {

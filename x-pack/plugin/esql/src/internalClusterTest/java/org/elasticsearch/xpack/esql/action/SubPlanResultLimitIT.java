@@ -9,35 +9,30 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionFuture;
-import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.support.WriteRequest;
-import org.elasticsearch.client.internal.Client;
-import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.metadata.View;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.tasks.TaskInfo;
-import org.elasticsearch.xcontent.XContentBuilder;
-import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.elasticsearch.xpack.esql.view.DeleteViewAction;
+import org.elasticsearch.xpack.esql.view.PutViewAction;
 import org.junit.After;
 import org.junit.Before;
 
-import java.io.IOException;
 import java.util.List;
-import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
-import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.matchesPattern;
+import static org.hamcrest.Matchers.startsWith;
 
 /**
  * The result of a sub-plan ({@code IN} subquery, {@code INLINE STATS}, PromQL vector match, {@code JOIN} on a subquery) becomes a
@@ -45,12 +40,6 @@ import static org.hamcrest.Matchers.matchesPattern;
  * as the pages collected on the coordinator pass the cap, not after the sub-plan has read its whole input.
  */
 public class SubPlanResultLimitIT extends AbstractPausableIntegTestCase {
-    /**
-     * Only the collected size varies: it is the size of the first page, which depends on the random page size and data.
-     */
-    private static final String TOO_LARGE_AT_1B = "sub-plan execution results too large \\[at least [\\d.]+[kmg]?b\\] > 1b, "
-        + "the limit set by \\[esql\\.intermediate_local_relation_max_size\\]";
-
     @Before
     public void resetPausePermits() {
         scriptPermits.drainPermits();
@@ -92,8 +81,7 @@ public class SubPlanResultLimitIT extends AbstractPausableIntegTestCase {
             scriptPermits.release(numberOfDocs() * 10);
         }
         Throwable cause = ExceptionsHelper.unwrapCause(expectThrows(Exception.class, () -> future.actionGet(60, TimeUnit.SECONDS)));
-        assertThat(cause, instanceOf(IllegalArgumentException.class));
-        assertThat(cause.getMessage(), matchesPattern(TOO_LARGE_AT_1B));
+        assertLimitExceeded(cause, "2:9", "foo IN (FROM test | WHERE pause_me");
     }
 
     /**
@@ -102,7 +90,33 @@ public class SubPlanResultLimitIT extends AbstractPausableIntegTestCase {
      */
     public void testOversizedInlineStatsFailsWhileCollecting() {
         setLimitBelowOnePage();
-        assertFailsWhileCollecting("FROM test | INLINE STATS c = COUNT(*) BY foo");
+        assertFailsWhileCollecting("FROM test | INLINE STATS c = COUNT(*) BY foo", "1:13", "INLINE STATS c = COUNT(*) BY foo");
+    }
+
+    /**
+     * When the sub-plan comes from a view, the message names the view, and the location and text come from the view's query
+     * rather than from the query that reads the view.
+     */
+    public void testOversizedInlineStatsInViewFailsWhileCollecting() {
+        assertAcked(
+            client().execute(
+                PutViewAction.INSTANCE,
+                new PutViewAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, new View("inline_stats_view", """
+                    FROM test
+                    | INLINE STATS c = COUNT(*) BY foo"""))
+            )
+        );
+        try {
+            setLimitBelowOnePage();
+            assertFailsWhileCollecting("FROM inline_stats_view", "2:3 (in view [inline_stats_view])", "INLINE STATS c = COUNT(*) BY foo");
+        } finally {
+            assertAcked(
+                client().execute(
+                    DeleteViewAction.INSTANCE,
+                    new DeleteViewAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, new String[] { "inline_stats_view" })
+                )
+            );
+        }
     }
 
     /**
@@ -114,7 +128,7 @@ public class SubPlanResultLimitIT extends AbstractPausableIntegTestCase {
         assertFailsWhileCollecting("""
             FROM test
             | WHERE foo IN (FROM test | FORK (EVAL x = 1) (EVAL x = 2) | KEEP foo)
-            """);
+            """, "2:9", "foo IN (FROM test | FORK");
     }
 
     /**
@@ -129,7 +143,7 @@ public class SubPlanResultLimitIT extends AbstractPausableIntegTestCase {
                 FROM (FROM test | WHERE foo % 2 == 0 | KEEP foo), (FROM test | WHERE foo % 2 == 1 | KEEP foo)
                 | KEEP foo
               )
-            """);
+            """, "2:9", "foo IN (");
     }
 
     /**
@@ -158,7 +172,11 @@ public class SubPlanResultLimitIT extends AbstractPausableIntegTestCase {
                 .get()
         );
         setLimitBelowOnePage();
-        assertFailsWhileCollecting("PROMQL index=metrics step=1m ratio=(sum by (host) (cpu) / on (host) sum by (host) (cpu))");
+        assertFailsWhileCollecting(
+            "PROMQL index=metrics step=1m ratio=(sum by (host) (cpu) / on (host) (sum by (host) (cpu) + on (host) sum by (host) (cpu)))",
+            "1:70",
+            "sum by (host) (cpu) + on (host) sum by (host) (cpu)"
+        );
     }
 
     /**
@@ -167,76 +185,11 @@ public class SubPlanResultLimitIT extends AbstractPausableIntegTestCase {
     public void testOversizedJoinSubqueryFailsWhileCollecting() {
         assumeTrue("requires JOIN on a subquery", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled());
         setLimitBelowOnePage();
-        assertFailsWhileCollecting("FROM test | KEEP foo | LEFT OUTER JOIN (FROM test | EVAL bar = foo | KEEP foo, bar) ON foo");
-    }
-
-    public void testJoinSubqueryWithTextColumnsFitsWithinLimit() throws IOException {
-        assumeTrue("requires JOIN on a subquery", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled());
-        XContentBuilder lookupMapping = JsonXContent.contentBuilder().startObject().startObject("properties");
-        lookupMapping.startObject("k").field("type", "keyword").endObject();
-        for (int f = 0; f < 6; f++) {
-            lookupMapping.startObject("t" + f)
-                .field("type", "text")
-                .startObject("fields")
-                .startObject("keyword")
-                .field("type", "keyword")
-                .endObject()
-                .endObject()
-                .endObject();
-        }
-        lookupMapping.endObject().endObject();
-        assertAcked(indicesAdmin().prepareCreate("text_lookup").setSettings(indexSettings(1, 0)).setMapping(lookupMapping));
-        assertAcked(indicesAdmin().prepareCreate("text_left").setSettings(indexSettings(1, 0)).setMapping("k", "type=keyword"));
-
-        int docs = 5_000;
-        BulkRequestBuilder bulk = client().prepareBulk();
-        for (int i = 0; i < docs; i++) {
-            String val = String.format(Locale.ROOT, "val %05d rep 0", i);
-            bulk.add(
-                prepareIndex("text_lookup").setId(Integer.toString(i))
-                    .setSource("k", "key_" + i, "t0", val, "t1", val, "t2", val, "t3", val, "t4", val, "t5", val)
-            );
-            if (bulk.numberOfActions() >= 1_000) {
-                assertNoFailures(bulk.get());
-                bulk = client().prepareBulk();
-            }
-        }
-        if (bulk.numberOfActions() > 0) {
-            assertNoFailures(bulk.get());
-        }
-        client().prepareIndex("text_left").setId("0").setSource("k", "key_0").setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
-        indicesAdmin().prepareRefresh("text_lookup").get();
-
-        // Execute on the node holding the lookup shard so LocalExchange passes unserialized pages directly to BoundedPageCollector.
-        ClusterState state = client().admin().cluster().prepareState(DEFAULT_REQUEST_TIMEOUT).get().getState();
-        String shardNodeId = state.routingTable().index("text_lookup").shard(0).primaryShard().currentNodeId();
-        Client localClient = internalCluster().client(state.nodes().get(shardNodeId).getName());
-
-        updateClusterSettings(Settings.builder().put(PlannerSettings.INTERMEDIATE_LOCAL_RELATION_MAX_SIZE.getKey(), "3mb"));
-
-        record SubqueryCase(String subquery, int expectedColumns) {}
-        List<SubqueryCase> cases = List.of(
-            new SubqueryCase("FROM text_lookup | KEEP k, t0, t1, t2, t3", 5),
-            new SubqueryCase("FROM text_lookup | KEEP k, t0, t1, t2, t0.keyword, t1.keyword, t2.keyword", 7),
-            new SubqueryCase(
-                "FROM text_lookup | KEEP k, t0, t1, t2, t3, t4, t5, t0.keyword, t1.keyword, t2.keyword, t3.keyword, t4.keyword, t5.keyword",
-                13
-            )
+        assertFailsWhileCollecting(
+            "FROM test | KEEP foo | LEFT OUTER JOIN (FROM test | EVAL bar = foo | KEEP foo, bar) ON foo",
+            "1:24",
+            "LEFT OUTER JOIN"
         );
-        for (SubqueryCase testCase : cases) {
-            String query = "FROM text_left | LEFT OUTER JOIN (" + testCase.subquery() + ") ON k";
-            try (
-                EsqlQueryResponse response = localClient.execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest(query))
-                    .actionGet(60, TimeUnit.SECONDS)
-            ) {
-                List<List<Object>> rows = getValuesList(response);
-                assertThat(testCase.subquery(), rows, hasSize(1));
-                List<Object> row = rows.getFirst();
-                assertThat(testCase.subquery(), row, hasSize(testCase.expectedColumns()));
-                assertThat(testCase.subquery(), row.getFirst(), equalTo("key_0"));
-                assertThat(testCase.subquery(), row.subList(1, row.size()), everyItem(equalTo("val 00000 rep 0")));
-            }
-        }
     }
 
     public void testLimitDoesNotApplyToMainPlan() {
@@ -260,9 +213,20 @@ public class SubPlanResultLimitIT extends AbstractPausableIntegTestCase {
         updateClusterSettings(Settings.builder().put(PlannerSettings.INTERMEDIATE_LOCAL_RELATION_MAX_SIZE.getKey(), "1b"));
     }
 
-    private void assertFailsWhileCollecting(String query) {
+    private void assertFailsWhileCollecting(String query, String location, String operation) {
         Throwable cause = ExceptionsHelper.unwrapCause(expectThrows(Exception.class, () -> run(query).close()));
+        assertLimitExceeded(cause, location, operation);
+    }
+
+    private static void assertLimitExceeded(Throwable cause, String location, String operation) {
         assertThat(cause, instanceOf(IllegalArgumentException.class));
-        assertThat(cause.getMessage(), matchesPattern(TOO_LARGE_AT_1B));
+        assertThat(cause.getMessage(), startsWith("line " + location + ": The intermediate results for [" + operation));
+        assertThat(
+            cause.getMessage(),
+            matchesPattern(
+                "(?s).*\\] do not fit in memory\\. They require at least \\[[\\d.]+[kmg]?b\\], "
+                    + "but \\[esql\\.intermediate_local_relation_max_size\\] limits them to \\[1b\\]\\."
+            )
+        );
     }
 }

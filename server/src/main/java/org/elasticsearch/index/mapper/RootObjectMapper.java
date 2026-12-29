@@ -728,11 +728,13 @@ public class RootObjectMapper extends ObjectMapper {
                 }
                 Object enabledVal = facets.get("enabled");
                 if (enabledVal != null) {
-                    enabled = parsePrefixEnabled(prefix, enabledVal);
+                    enabled = parsePrefixEnabled(prefix, enabledVal, parserContext);
                 }
                 PrefixProperties prefixProperties = new PrefixProperties(dynamic, passthrough, enabled);
-                // An entry left empty only by an ignored dynamic: false carries nothing, so keep it out of the persisted mapping.
-                if (prefixProperties.isEmpty() == false || dynamicVal == null) {
+                // An entry left empty only by an ignored dynamic: false or enabled: false carries nothing, so keep it out of the
+                // persisted mapping.
+                boolean ignoredFacet = (dynamicVal != null && dynamic == null) || (enabledVal != null && enabled == null);
+                if (prefixProperties.isEmpty() == false || ignoredFacet == false) {
                     builder.prefixProperties.put(prefix, prefixProperties);
                 }
             }
@@ -828,8 +830,25 @@ public class RootObjectMapper extends ObjectMapper {
         }
     }
 
-    private static boolean parsePrefixEnabled(String key, Object value) {
-        return nodeBooleanValue(value, "prefix_properties." + key + ".enabled");
+    /**
+     * Parses {@code prefix_properties.<prefix>.enabled}. In strict columnar modes {@code enabled: false} is not supported: it is ignored,
+     * with a deprecation warning, so that no value is stored for it. Returns {@code null} in that case.
+     */
+    @Nullable
+    private static Boolean parsePrefixEnabled(String key, Object value, MappingParserContext parserContext) {
+        boolean enabled = nodeBooleanValue(value, "prefix_properties." + key + ".enabled");
+        if (enabled == false && ObjectMapper.TypeParser.ignoreEnabledFalse(parserContext)) {
+            DEPRECATION_LOGGER.warn(
+                DeprecationCategory.MAPPINGS,
+                "columnar_enabled_false",
+                "[enabled: false] is not supported on prefix [{}] in [{}] index mode and is ignored; "
+                    + "the setting is removed from the mapping",
+                key,
+                parserContext.getIndexSettings().getMode()
+            );
+            return null;
+        }
+        return enabled;
     }
 
     @Override

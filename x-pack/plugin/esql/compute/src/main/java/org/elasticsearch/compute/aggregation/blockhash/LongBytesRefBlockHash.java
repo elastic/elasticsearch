@@ -18,8 +18,10 @@ import org.elasticsearch.compute.aggregation.GroupingAggregatorFunction;
 import org.elasticsearch.compute.aggregation.SeenGroupIds;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BytesRefArrayVector;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.BytesRefVector;
+import org.elasticsearch.compute.data.IntArrayVector;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.LongBlock;
@@ -129,11 +131,89 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
             }
             return addBytesBatchWork.addBytesVectorWithPrefetch(bytesVector, swiss);
         }
-        BytesRef scratch = new BytesRef();
         int positions = bytesVector.getPositionCount();
+        // Intentionally duplicated loops below so each receiver call site stays monomorphic.
+        if (bytesVector instanceof BytesRefArrayVector av) {
+            return addArrayBytesVector(av, positions);
+        }
+        if (bytesVector instanceof OrdinalBytesRefVector ov) {
+            return addOrdinalBytesVector(ov, positions);
+        }
+        BytesRef scratch = new BytesRef();
         try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
             for (int i = 0; i < positions; i++) {
                 BytesRef v = bytesVector.getBytesRef(i, scratch);
+                builder.appendInt(Math.toIntExact(hashOrdToGroup(bytesHash.add(v))));
+            }
+            return builder.build();
+        }
+    }
+
+    private IntVector addArrayBytesVector(BytesRefArrayVector bytesVector, int positions) {
+        BytesRef scratch = new BytesRef();
+        try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
+            for (int i = 0; i < positions; i++) {
+                BytesRef v = bytesVector.getBytesRef(i, scratch);
+                builder.appendInt(Math.toIntExact(hashOrdToGroup(bytesHash.add(v))));
+            }
+            return builder.build();
+        }
+    }
+
+    private IntVector addOrdinalBytesVector(OrdinalBytesRefVector bytesVector, int positions) {
+        IntVector ords = bytesVector.getOrdinalsVector();
+        BytesRefVector dict = bytesVector.getDictionaryVector();
+        // Intentionally duplicated loops below so each receiver call site stays monomorphic.
+        if (ords instanceof IntArrayVector ia && dict instanceof BytesRefArrayVector da) {
+            return addOrdinalIntArrayBytesArray(ia, da, positions);
+        }
+        if (dict instanceof BytesRefArrayVector da) {
+            return addOrdinalGenericIntBytesArray(ords, da, positions);
+        }
+        if (ords instanceof IntArrayVector ia) {
+            return addOrdinalIntArrayGenericBytes(ia, dict, positions);
+        }
+        return addOrdinalGeneric(ords, dict, positions);
+    }
+
+    private IntVector addOrdinalIntArrayBytesArray(IntArrayVector ords, BytesRefArrayVector dict, int positions) {
+        BytesRef scratch = new BytesRef();
+        try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
+            for (int i = 0; i < positions; i++) {
+                BytesRef v = dict.getBytesRef(ords.getInt(i), scratch);
+                builder.appendInt(Math.toIntExact(hashOrdToGroup(bytesHash.add(v))));
+            }
+            return builder.build();
+        }
+    }
+
+    private IntVector addOrdinalGenericIntBytesArray(IntVector ords, BytesRefArrayVector dict, int positions) {
+        BytesRef scratch = new BytesRef();
+        try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
+            for (int i = 0; i < positions; i++) {
+                BytesRef v = dict.getBytesRef(ords.getInt(i), scratch);
+                builder.appendInt(Math.toIntExact(hashOrdToGroup(bytesHash.add(v))));
+            }
+            return builder.build();
+        }
+    }
+
+    private IntVector addOrdinalIntArrayGenericBytes(IntArrayVector ords, BytesRefVector dict, int positions) {
+        BytesRef scratch = new BytesRef();
+        try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
+            for (int i = 0; i < positions; i++) {
+                BytesRef v = dict.getBytesRef(ords.getInt(i), scratch);
+                builder.appendInt(Math.toIntExact(hashOrdToGroup(bytesHash.add(v))));
+            }
+            return builder.build();
+        }
+    }
+
+    private IntVector addOrdinalGeneric(IntVector ords, BytesRefVector dict, int positions) {
+        BytesRef scratch = new BytesRef();
+        try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
+            for (int i = 0; i < positions; i++) {
+                BytesRef v = dict.getBytesRef(ords.getInt(i), scratch);
                 builder.appendInt(Math.toIntExact(hashOrdToGroup(bytesHash.add(v))));
             }
             return builder.build();
@@ -633,6 +713,17 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
 
         private IntVector addBytesVectorWithPrefetch(BytesRefVector vector, BytesRefSwissHash swiss) {
             int positions = vector.getPositionCount();
+            // Intentionally duplicated loops below so each receiver call site stays monomorphic.
+            if (vector instanceof BytesRefArrayVector av) {
+                return addArrayBytesVectorWithPrefetch(av, positions, swiss);
+            }
+            if (vector instanceof OrdinalBytesRefVector ov) {
+                return addOrdinalBytesVectorWithPrefetch(ov, positions, swiss);
+            }
+            return addGenericBytesVectorWithPrefetch(vector, positions, swiss);
+        }
+
+        private IntVector addArrayBytesVectorWithPrefetch(BytesRefArrayVector vector, int positions, BytesRefSwissHash swiss) {
             int dummy = 0;
             try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
                 for (int offset = 0; offset < positions; offset += PREFETCH_BATCH) {
@@ -647,13 +738,153 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
                         builder.appendInt(Math.toIntExact(hashOrdToGroup(id)));
                     }
                 }
-                for (int i = 0; i < PREFETCH_BATCH; i++) {
-                    batchKeys[i].bytes = BytesRef.EMPTY_BYTES;
-                    batchKeys[i].offset = 0;
-                    batchKeys[i].length = 0;
-                }
+                clearBatchKeys();
                 prefetchBarrier.consume(dummy);
                 return builder.build();
+            }
+        }
+
+        private IntVector addOrdinalBytesVectorWithPrefetch(OrdinalBytesRefVector vector, int positions, BytesRefSwissHash swiss) {
+            IntVector ords = vector.getOrdinalsVector();
+            BytesRefVector dict = vector.getDictionaryVector();
+            // Intentionally duplicated loops below so each receiver call site stays monomorphic.
+            if (ords instanceof IntArrayVector ia && dict instanceof BytesRefArrayVector da) {
+                return addOrdinalIntArrayBytesArrayWithPrefetch(ia, da, positions, swiss);
+            }
+            if (dict instanceof BytesRefArrayVector da) {
+                return addOrdinalGenericIntBytesArrayWithPrefetch(ords, da, positions, swiss);
+            }
+            if (ords instanceof IntArrayVector ia) {
+                return addOrdinalIntArrayGenericBytesWithPrefetch(ia, dict, positions, swiss);
+            }
+            return addOrdinalGenericWithPrefetch(ords, dict, positions, swiss);
+        }
+
+        private IntVector addOrdinalIntArrayBytesArrayWithPrefetch(
+            IntArrayVector ords,
+            BytesRefArrayVector dict,
+            int positions,
+            BytesRefSwissHash swiss
+        ) {
+            int dummy = 0;
+            try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
+                for (int offset = 0; offset < positions; offset += PREFETCH_BATCH) {
+                    int batchSize = Math.min(PREFETCH_BATCH, positions - offset);
+                    for (int i = 0; i < batchSize; i++) {
+                        dict.getBytesRef(ords.getInt(offset + i), batchKeys[i]);
+                        batchHashes[i] = BytesRefSwissHash.hash64(batchKeys[i]);
+                        dummy ^= swiss.prefetch(batchHashes[i]);
+                    }
+                    for (int i = 0; i < batchSize; i++) {
+                        final long id = swiss.addWithHash(batchKeys[i], batchHashes[i]);
+                        builder.appendInt(Math.toIntExact(hashOrdToGroup(id)));
+                    }
+                }
+                clearBatchKeys();
+                prefetchBarrier.consume(dummy);
+                return builder.build();
+            }
+        }
+
+        private IntVector addOrdinalGenericIntBytesArrayWithPrefetch(
+            IntVector ords,
+            BytesRefArrayVector dict,
+            int positions,
+            BytesRefSwissHash swiss
+        ) {
+            int dummy = 0;
+            try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
+                for (int offset = 0; offset < positions; offset += PREFETCH_BATCH) {
+                    int batchSize = Math.min(PREFETCH_BATCH, positions - offset);
+                    for (int i = 0; i < batchSize; i++) {
+                        dict.getBytesRef(ords.getInt(offset + i), batchKeys[i]);
+                        batchHashes[i] = BytesRefSwissHash.hash64(batchKeys[i]);
+                        dummy ^= swiss.prefetch(batchHashes[i]);
+                    }
+                    for (int i = 0; i < batchSize; i++) {
+                        final long id = swiss.addWithHash(batchKeys[i], batchHashes[i]);
+                        builder.appendInt(Math.toIntExact(hashOrdToGroup(id)));
+                    }
+                }
+                clearBatchKeys();
+                prefetchBarrier.consume(dummy);
+                return builder.build();
+            }
+        }
+
+        private IntVector addOrdinalIntArrayGenericBytesWithPrefetch(
+            IntArrayVector ords,
+            BytesRefVector dict,
+            int positions,
+            BytesRefSwissHash swiss
+        ) {
+            int dummy = 0;
+            try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
+                for (int offset = 0; offset < positions; offset += PREFETCH_BATCH) {
+                    int batchSize = Math.min(PREFETCH_BATCH, positions - offset);
+                    for (int i = 0; i < batchSize; i++) {
+                        dict.getBytesRef(ords.getInt(offset + i), batchKeys[i]);
+                        batchHashes[i] = BytesRefSwissHash.hash64(batchKeys[i]);
+                        dummy ^= swiss.prefetch(batchHashes[i]);
+                    }
+                    for (int i = 0; i < batchSize; i++) {
+                        final long id = swiss.addWithHash(batchKeys[i], batchHashes[i]);
+                        builder.appendInt(Math.toIntExact(hashOrdToGroup(id)));
+                    }
+                }
+                clearBatchKeys();
+                prefetchBarrier.consume(dummy);
+                return builder.build();
+            }
+        }
+
+        private IntVector addOrdinalGenericWithPrefetch(IntVector ords, BytesRefVector dict, int positions, BytesRefSwissHash swiss) {
+            int dummy = 0;
+            try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
+                for (int offset = 0; offset < positions; offset += PREFETCH_BATCH) {
+                    int batchSize = Math.min(PREFETCH_BATCH, positions - offset);
+                    for (int i = 0; i < batchSize; i++) {
+                        dict.getBytesRef(ords.getInt(offset + i), batchKeys[i]);
+                        batchHashes[i] = BytesRefSwissHash.hash64(batchKeys[i]);
+                        dummy ^= swiss.prefetch(batchHashes[i]);
+                    }
+                    for (int i = 0; i < batchSize; i++) {
+                        final long id = swiss.addWithHash(batchKeys[i], batchHashes[i]);
+                        builder.appendInt(Math.toIntExact(hashOrdToGroup(id)));
+                    }
+                }
+                clearBatchKeys();
+                prefetchBarrier.consume(dummy);
+                return builder.build();
+            }
+        }
+
+        private IntVector addGenericBytesVectorWithPrefetch(BytesRefVector vector, int positions, BytesRefSwissHash swiss) {
+            int dummy = 0;
+            try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
+                for (int offset = 0; offset < positions; offset += PREFETCH_BATCH) {
+                    int batchSize = Math.min(PREFETCH_BATCH, positions - offset);
+                    for (int i = 0; i < batchSize; i++) {
+                        vector.getBytesRef(offset + i, batchKeys[i]);
+                        batchHashes[i] = BytesRefSwissHash.hash64(batchKeys[i]);
+                        dummy ^= swiss.prefetch(batchHashes[i]);
+                    }
+                    for (int i = 0; i < batchSize; i++) {
+                        final long id = swiss.addWithHash(batchKeys[i], batchHashes[i]);
+                        builder.appendInt(Math.toIntExact(hashOrdToGroup(id)));
+                    }
+                }
+                clearBatchKeys();
+                prefetchBarrier.consume(dummy);
+                return builder.build();
+            }
+        }
+
+        private void clearBatchKeys() {
+            for (int i = 0; i < PREFETCH_BATCH; i++) {
+                batchKeys[i].bytes = BytesRef.EMPTY_BYTES;
+                batchKeys[i].offset = 0;
+                batchKeys[i].length = 0;
             }
         }
     }

@@ -1,8 +1,3 @@
-```yaml {applies_to}
-stack: preview =9.6, ga 9.7+
-serverless: ga
-```
-
 `DEDUP` removes duplicate rows from a result set, keeping only one row per unique combination of values across all columns.
 
 ## Syntax

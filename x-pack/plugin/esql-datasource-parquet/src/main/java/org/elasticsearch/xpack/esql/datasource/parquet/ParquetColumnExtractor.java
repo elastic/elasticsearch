@@ -221,6 +221,9 @@ final class ParquetColumnExtractor implements ColumnExtractor {
             if (columnName.equals(ROW_POSITION_COLUMN)) {
                 throw new IllegalArgumentException("cannot extract reserved column [" + ROW_POSITION_COLUMN + "]");
             }
+            if (reader.isInExpandedList(columnName)) {
+                throw new IllegalStateException("cannot extract [" + columnName + "]: it is read when its list is expanded");
+            }
         }
         if (targetTypes != null && targetTypes.length != columnNames.length) {
             throw new IllegalArgumentException(
@@ -420,6 +423,33 @@ final class ParquetColumnExtractor implements ColumnExtractor {
         String createdBy = ownedFooter.getFileMetaData().getCreatedBy();
         List<BlockMetaData> blocks = ownedFooter.getBlocks();
 
+        Set<String> flatProjectedColumns = new java.util.HashSet<>();
+        for (int c = 0; c < colCount; c++) {
+            if (infos[c] != null && infos[c].maxRepLevel() == 0) {
+                flatProjectedColumns.add(String.join(".", infos[c].descriptor().getPath()));
+            }
+        }
+        RowRanges[] bucketRowRanges = new RowRanges[buckets.size()];
+        Set<Integer> visitedRowGroups = new java.util.HashSet<>();
+        for (int i = 0; i < buckets.size(); i++) {
+            Bucket bucket = buckets.get(i);
+            long rgRowCount = blocks.get(bucket.rowGroupIndex).getRowCount();
+            RowRanges ranges = buildRowRanges(bucket, rgRowCount);
+            bucketRowRanges[i] = ranges;
+            if (ranges != null) {
+                visitedRowGroups.add(bucket.rowGroupIndex);
+            }
+        }
+        PreloadedRowGroupMetadata preloadedMetadata = PreloadedRowGroupMetadata.preloadOffsetIndexes(
+            ownedFooter,
+            visitedRowGroups,
+            flatProjectedColumns,
+            storageObject,
+            blockFactory.breaker(),
+            reader.ioWatermark(),
+            reader.footerBytes()
+        );
+
         // Use CompletableFuture.anyOf in a draining loop so we always pick the next-completed
         // future. Track which slots are still pending via a mutable view over the futures array
         // — completed slots get nulled out and skipped on subsequent iterations. Dispatch is
@@ -427,9 +457,19 @@ final class ParquetColumnExtractor implements ColumnExtractor {
         int dispatched = 0;
         int pending = futures.length;
         RowGroupIo[] inflightLeases = new RowGroupIo[futures.length];
-        try {
+        try (PreloadedRowGroupMetadata metadataToClose = preloadedMetadata) {
             while (pending > 0) {
-                dispatched = dispatchAdmittedPrefetches(buckets, blocks, projection, blockFactory, futures, inflightLeases, dispatched);
+                dispatched = dispatchAdmittedPrefetches(
+                    buckets,
+                    blocks,
+                    projection,
+                    bucketRowRanges,
+                    preloadedMetadata,
+                    blockFactory,
+                    futures,
+                    inflightLeases,
+                    dispatched
+                );
                 if (inFlightCount(futures) == 0) {
                     if (dispatched >= buckets.size()) {
                         throw new IllegalStateException("no in-flight prefetch but buckets remain");
@@ -438,6 +478,8 @@ final class ParquetColumnExtractor implements ColumnExtractor {
                         buckets.get(dispatched).rowGroupIndex,
                         blocks.get(buckets.get(dispatched).rowGroupIndex),
                         projection,
+                        bucketRowRanges[dispatched],
+                        preloadedMetadata,
                         blockFactory,
                         false,
                         false,
@@ -494,6 +536,8 @@ final class ParquetColumnExtractor implements ColumnExtractor {
                             columnNames[c],
                             perColumnSchemas[c],
                             perColumnProjections[c],
+                            bucketRowRanges[bucketIdx],
+                            preloadedMetadata,
                             prefetchedResult.chunks(),
                             rgRowCount,
                             createdBy,
@@ -541,10 +585,37 @@ final class ParquetColumnExtractor implements ColumnExtractor {
      * A required bucket that cannot {@code tryAdmit} takes {@code admitAsync}; look-ahead stays
      * non-blocking {@code GROUP_HOLD}.
      */
+    @Nullable
+    private static RowRanges buildRowRanges(Bucket bucket, long rgRowCount) {
+        int n = bucket.uniqueCount;
+        if (n <= 0 || n >= rgRowCount) {
+            return null;
+        }
+        List<long[]> runs = new ArrayList<>();
+        int[] pos = bucket.uniquePositions;
+        int runStart = pos[0];
+        int runEnd = runStart + 1;
+        for (int i = 1; i < n; i++) {
+            int p = pos[i];
+            if (p == runEnd) {
+                runEnd++;
+            } else {
+                runs.add(new long[] { runStart, runEnd });
+                runStart = p;
+                runEnd = p + 1;
+            }
+        }
+        runs.add(new long[] { runStart, runEnd });
+        RowRanges ranges = RowRanges.fromUnsorted(runs, rgRowCount);
+        return ranges.isAll() ? null : ranges;
+    }
+
     private int dispatchAdmittedPrefetches(
         List<Bucket> buckets,
         List<BlockMetaData> blocks,
         Set<String> projection,
+        RowRanges[] bucketRowRanges,
+        @Nullable PreloadedRowGroupMetadata preloadedMetadata,
         BlockFactory blockFactory,
         CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks>[] futures,
         RowGroupIo[] inflightLeases,
@@ -556,6 +627,8 @@ final class ParquetColumnExtractor implements ColumnExtractor {
                 buckets.get(dispatched).rowGroupIndex,
                 blocks.get(buckets.get(dispatched).rowGroupIndex),
                 projection,
+                bucketRowRanges[dispatched],
+                preloadedMetadata,
                 blockFactory,
                 lookahead,
                 true,
@@ -581,6 +654,8 @@ final class ParquetColumnExtractor implements ColumnExtractor {
         int rowGroupIndex,
         BlockMetaData block,
         Set<String> projection,
+        @Nullable RowRanges bucketRowRanges,
+        @Nullable PreloadedRowGroupMetadata preloadedMetadata,
         BlockFactory blockFactory,
         boolean lookahead,
         boolean requireHold,
@@ -600,14 +675,27 @@ final class ParquetColumnExtractor implements ColumnExtractor {
         RowGroupIo lease = leaseForExtractor(rowGroupIndex);
         inflightLeases[bucketIdx] = lease;
         if (hold == null && lookahead == false && admitBytes > 0L && watermark != null) {
-            return startBucketTicket(block, projection, blockFactory, lease, admitBytes, watermark);
+            return startBucketTicket(
+                rowGroupIndex,
+                block,
+                projection,
+                bucketRowRanges,
+                preloadedMetadata,
+                blockFactory,
+                lease,
+                admitBytes,
+                watermark
+            );
         }
-        return startBucketIo(block, projection, blockFactory, lease, watermark, hold);
+        return startBucketIo(rowGroupIndex, block, projection, bucketRowRanges, preloadedMetadata, blockFactory, lease, watermark, hold);
     }
 
     private CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> startBucketTicket(
+        int rowGroupIndex,
         BlockMetaData block,
         Set<String> projection,
+        @Nullable RowRanges bucketRowRanges,
+        @Nullable PreloadedRowGroupMetadata preloadedMetadata,
         BlockFactory blockFactory,
         RowGroupIo lease,
         long prefetchBytes,
@@ -637,7 +725,20 @@ final class ParquetColumnExtractor implements ColumnExtractor {
                 AtomicReference<CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks>> started = new AtomicReference<>();
                 StorageRetryCancellation.runWithCancellation(
                     cancel,
-                    () -> started.set(startBucketIo(block, projection, blockFactory, lease, watermark, granted, raw))
+                    () -> started.set(
+                        startBucketIo(
+                            rowGroupIndex,
+                            block,
+                            projection,
+                            bucketRowRanges,
+                            preloadedMetadata,
+                            blockFactory,
+                            lease,
+                            watermark,
+                            granted,
+                            raw
+                        )
+                    )
                 );
                 inner.set(started.get());
                 if (abandoned.get()) {
@@ -691,19 +792,36 @@ final class ParquetColumnExtractor implements ColumnExtractor {
     }
 
     private CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> startBucketIo(
+        int rowGroupIndex,
         BlockMetaData block,
         Set<String> projection,
+        @Nullable RowRanges bucketRowRanges,
+        @Nullable PreloadedRowGroupMetadata preloadedMetadata,
         BlockFactory blockFactory,
         RowGroupIo lease,
         @Nullable ParquetIoWatermark watermark,
         @Nullable ParquetIoWatermark.AdmitHold hold
     ) {
-        return startBucketIo(block, projection, blockFactory, lease, watermark, hold, null);
+        return startBucketIo(
+            rowGroupIndex,
+            block,
+            projection,
+            bucketRowRanges,
+            preloadedMetadata,
+            blockFactory,
+            lease,
+            watermark,
+            hold,
+            null
+        );
     }
 
     private CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> startBucketIo(
+        int rowGroupIndex,
         BlockMetaData block,
         Set<String> projection,
+        @Nullable RowRanges bucketRowRanges,
+        @Nullable PreloadedRowGroupMetadata preloadedMetadata,
         BlockFactory blockFactory,
         RowGroupIo lease,
         @Nullable ParquetIoWatermark watermark,
@@ -715,16 +833,33 @@ final class ParquetColumnExtractor implements ColumnExtractor {
         try {
             CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> future;
             try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(lease, true)) {
-                future = ColumnChunkPrefetcher.prefetchAsync(
-                    storageObject,
-                    block,
-                    projection,
-                    blockFactory.breaker(),
-                    watermark,
-                    hold,
-                    reader.footerBytes(),
-                    byteGate
-                );
+                if (bucketRowRanges != null && preloadedMetadata != null && preloadedMetadata.hasOffsetIndexes()) {
+                    future = ColumnChunkPrefetcher.prefetchAsync(
+                        storageObject,
+                        block,
+                        projection,
+                        bucketRowRanges,
+                        preloadedMetadata,
+                        rowGroupIndex,
+                        block.getRowCount(),
+                        blockFactory.breaker(),
+                        watermark,
+                        hold,
+                        reader.footerBytes(),
+                        byteGate
+                    );
+                } else {
+                    future = ColumnChunkPrefetcher.prefetchAsync(
+                        storageObject,
+                        block,
+                        projection,
+                        blockFactory.breaker(),
+                        watermark,
+                        hold,
+                        reader.footerBytes(),
+                        byteGate
+                    );
+                }
             }
             if (hold != null) {
                 long decodeBytes = ParquetDecodeWorkingSet.estimateBytes(block, projection);
@@ -918,7 +1053,7 @@ final class ParquetColumnExtractor implements ColumnExtractor {
      * the physical name.
      */
     private boolean coercionAdmissible(DataType fileType, DataType target, String columnName) {
-        return DeclaredTypeCoercions.supports(fileType, target)
+        return reader.supportsDeclaredCoercion(fileType, target)
             && (ParquetFormatReader.plannerTypeCompatibleWithFileDerivedType(target, fileType) || reader.isDeclaredTypeColumn(columnName));
     }
 
@@ -1115,12 +1250,20 @@ final class ParquetColumnExtractor implements ColumnExtractor {
         String columnName,
         MessageType projectedSchema,
         Set<String> projection,
+        @Nullable RowRanges bucketRowRanges,
+        @Nullable PreloadedRowGroupMetadata preloadedMetadata,
         NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> prefetched,
         int rgRowCount,
         String createdBy,
         BlockFactory blockFactory,
         ParquetDecodeBudget decodeBudget
     ) throws IOException {
+        String colPath = String.join(".", info.descriptor().getPath());
+        boolean hasOffsetIndex = info.maxRepLevel() == 0
+            && bucketRowRanges != null
+            && preloadedMetadata != null
+            && preloadedMetadata.getOffsetIndex(bucket.rowGroupIndex, colPath) != null;
+        RowRanges builderRanges = hasOffsetIndex ? bucketRowRanges : null;
         PrefetchedPageReadStore store;
         try {
             store = PrefetchedRowGroupBuilder.build(
@@ -1128,8 +1271,8 @@ final class ParquetColumnExtractor implements ColumnExtractor {
                 bucket.rowGroupIndex,
                 projectedSchema,
                 projection,
-                /* rowRanges = */ null,
-                /* preloadedMetadata = */ null,
+                builderRanges,
+                preloadedMetadata,
                 prefetched,
                 reader.codecFactory(),
                 blockFactory.breaker(),
@@ -1140,7 +1283,8 @@ final class ParquetColumnExtractor implements ColumnExtractor {
         }
         try (store) {
             if (info.maxRepLevel() == 0) {
-                return decodeFlat(bucket, info, store, rgRowCount, blockFactory);
+                RowRanges readerRanges = hasOffsetIndex ? bucketRowRanges : RowRanges.all(rgRowCount);
+                return decodeFlat(bucket, info, store, rgRowCount, readerRanges, blockFactory);
             }
             return decodeList(bucket, info, columnName, store, projectedSchema, rgRowCount, createdBy, blockFactory);
         } catch (Exception e) {
@@ -1164,16 +1308,21 @@ final class ParquetColumnExtractor implements ColumnExtractor {
      * the row-group rows in source order, alternating skips and reads to produce exactly the
      * surviving rows.
      */
-    private Block decodeFlat(Bucket bucket, ColumnInfo info, PrefetchedPageReadStore store, int rgRowCount, BlockFactory blockFactory) {
+    private Block decodeFlat(
+        Bucket bucket,
+        ColumnInfo info,
+        PrefetchedPageReadStore store,
+        int rgRowCount,
+        RowRanges readerRanges,
+        BlockFactory blockFactory
+    ) {
         PageReader pr = store.getPageReader(info.descriptor());
         try (
             PageColumnReader pageReader = new PageColumnReader(
                 pr,
                 info.descriptor(),
                 info,
-                // RowRanges.all() lets every page through loadNextPage()'s page-skip check; the
-                // sparse loop drives skip/read by in-group position from there.
-                RowRanges.all(rgRowCount),
+                readerRanges,
                 // A retyped view decodes a coercion in this loop, so the warning sink follows the policy as the
                 // eager scan's does; the eager scan additionally carries a failed-position sink, which this path
                 // does not -- see decodeList. Unused for a column decoded at its own type, which coerces nothing.

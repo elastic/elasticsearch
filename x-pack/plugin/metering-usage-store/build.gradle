@@ -7,7 +7,6 @@
 
 apply plugin: 'elasticsearch.internal-es-plugin'
 apply plugin: 'elasticsearch.internal-cluster-test'
-apply plugin: 'elasticsearch.internal-java-rest-test'
 
 esplugin {
   name = 'x-pack-metering-usage-store'
@@ -27,9 +26,6 @@ dependencies {
   testImplementation(testArtifact(project(xpackModule('core'))))
   internalClusterTestImplementation(testArtifact(project(xpackModule('core'))))
   internalClusterTestImplementation(testArtifact(project(xpackModule('security'))))
-  // the security index, which holds service account tokens, needs its analyzers
-  clusterModules project(':modules:analysis-common')
-  clusterModules project(xpackModule('metering-usage-store'))
 }
 
 tasks.named('internalClusterTest') {

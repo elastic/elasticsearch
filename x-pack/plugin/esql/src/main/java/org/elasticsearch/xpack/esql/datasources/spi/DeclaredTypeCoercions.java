@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.datasources.spi;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.time.DateFormatter;
 import org.elasticsearch.common.time.DateUtils;
+import org.elasticsearch.common.util.ByteUtils;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BooleanBlock;
@@ -34,6 +35,7 @@ import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.time.DateTimeException;
+import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.function.IntConsumer;
 import java.util.function.IntFunction;
@@ -109,8 +111,12 @@ import java.util.function.IntToLongFunction;
  *       when no format is declared — the same widen as a {@code datetime} source). An instant before
  *       the epoch or after 2262 has no {@code date_nanos} representation (the {@code TO_DATE_NANOS}
  *       range rule) and fails per value — never a negative or wrapped nanos long;</li>
- *   <li><b>{@code ip}</b>: string sources only, parsed with the same underlying primitive the ip
- *       mapper delegates to ({@code InetAddresses} parse + the 16-byte doc-values encoding).</li>
+ *   <li><b>{@code ip}</b>: string sources in the shared predicate, parsed with the same underlying
+ *       primitive the ip mapper delegates to ({@code InetAddresses} parse + the 16-byte doc-values
+ *       encoding); individual formats may widen this via {@link FormatReader#supportsDeclaredCoercion}
+ *       (e.g., Parquet admits {@code LONG} values — from {@code INT64} or widened {@code UINT_32} — in
+ *       {@code [0..4294967295]} as IPv4-mapped IPv6; signed 32-bit Parquet values map to
+ *       {@code INTEGER} and remain rejected).</li>
  * </ul>
  *
  * <h2>The unit rule: what a raw number in a temporal column means</h2>
@@ -146,7 +152,8 @@ import java.util.function.IntToLongFunction;
  * <h2>Where the conversion runs — same predicate, different timing</h2>
  * <ul>
  *   <li><b>Columnar formats</b> (Parquet, ORC) know the physical type upfront from the file
- *       footer, so {@code ExternalSourceResolver} runs {@link #supports} once at resolution and
+ *       footer, so {@code ExternalSourceResolver} runs the effective format coercion predicate
+ *       ({@link #coercionSupport}) once at resolution and
  *       fails fast. The readers fuse a handful of pairs directly into their decode loops
  *       ({@link #fusedInDecode}); every other supported pair decodes the column at the file's
  *       own type and coerces it with {@link #castBlock}. Per-value failures (numeric overflow,
@@ -160,7 +167,7 @@ import java.util.function.IntToLongFunction;
  *       {@link #onCoercionFailure} chokepoint so the two paths cannot disagree. A value of a
  *       multi-valued cell that fails under {@code null_field} is removed from the cell and the
  *       readable values are kept; the cell nulls only when none survives. Readers also
- *       re-check {@link #supports} per file for a <b>declared</b> column, since a multi-file glob
+ *       re-check the effective coercion predicate ({@link #coercionSupport}) per file for a <b>declared</b> column, since a multi-file glob
  *       can drift from the anchor footer; a declared column a file cannot supply is a read failure
  *       of the whole column in that file and follows the {@link ErrorPolicy} through
  *       {@link #onUncoercibleColumn}. An <b>inferred</b> column may only widen, so a drifted
@@ -187,14 +194,15 @@ public final class DeclaredTypeCoercions {
 
     /**
      * Whether an external reader can coerce a value physically stored as {@code from} into the
-     * declared type {@code to} at read time: exactly the pairs the field mappers coerce at
-     * ingest (see the class Javadoc for the set). Equal types trivially return {@code true};
-     * {@code NULL} and {@code UNSUPPORTED} always return {@code false} (the readers cannot
-     * decode such a column, so there is no value to coerce). This is THE castability predicate:
-     * resolution-time rejects consult it directly; the reader-side per-file null-fill validation
-     * consults it only for a <b>declared</b> column (an inferred cross-file clash widens-or-nulls,
-     * never narrows — see {@code ParquetFormatReader.validatePlannerTypesAgainstFile}), so a lossy
-     * narrowing is admitted exactly where a declaration licenses it.
+     * declared type {@code to} at read time: the shared mapper-parity baseline (see the class
+     * Javadoc for the set). Equal types trivially return {@code true}; {@code NULL} and
+     * {@code UNSUPPORTED} always return {@code false} (the readers cannot decode such a column,
+     * so there is no value to coerce). Together with per-format overrides in
+     * {@link FormatReader#supportsDeclaredCoercion}, this gates declared-type coercions:
+     * resolution-time rejects consult the effective predicate directly; the reader-side per-file
+     * null-fill validation consults it only for a <b>declared</b> column (an inferred cross-file
+     * clash widens-or-nulls, never narrows — see {@code ParquetFormatReader.validatePlannerTypesAgainstFile}),
+     * so a lossy narrowing is admitted exactly where a declaration licenses it.
      */
     public static boolean supports(DataType from, DataType to) {
         if (from == to) {
@@ -246,6 +254,14 @@ public final class DeclaredTypeCoercions {
 
     private static boolean isDecodable(DataType type) {
         return type != DataType.NULL && type != DataType.UNSUPPORTED;
+    }
+
+    /**
+     * Returns {@code reader}'s {@link FormatReader#supportsDeclaredCoercion} predicate, falling
+     * back to {@link #supports} when {@code reader} is {@code null}.
+     */
+    public static BiPredicate<DataType, DataType> coercionSupport(@Nullable FormatReader reader) {
+        return reader != null ? reader::supportsDeclaredCoercion : DeclaredTypeCoercions::supports;
     }
 
     /**
@@ -308,10 +324,23 @@ public final class DeclaredTypeCoercions {
      * @param fileType the stored type, or {@code null} from a caller with no stored type, which declines
      */
     public static boolean needsBlockCast(@Nullable DataType fileType, DataType declared, boolean hasDeclaredFormat) {
+        return needsBlockCast(fileType, declared, hasDeclaredFormat, supports(fileType, declared));
+    }
+
+    /**
+     * Format-aware overload of {@link #needsBlockCast(DataType, DataType, boolean)} where {@code coercionSupported}
+     * supplies the format reader's {@link FormatReader#supportsDeclaredCoercion(DataType, DataType)} decision.
+     */
+    public static boolean needsBlockCast(
+        @Nullable DataType fileType,
+        DataType declared,
+        boolean hasDeclaredFormat,
+        boolean coercionSupported
+    ) {
         return fileType != null
             && declared != fileType
             && fusedInDecode(fileType, declared, hasDeclaredFormat) == false
-            && supports(fileType, declared);
+            && coercionSupported;
     }
 
     /**
@@ -384,6 +413,9 @@ public final class DeclaredTypeCoercions {
             if (scale != null) {
                 return castEpochIntegral(source, from, to, scale, blockFactory, columnName, warnings, failedPositionSink);
             }
+        }
+        if (from == DataType.LONG && to == DataType.IP) {
+            return castLongToIp((LongBlock) source, blockFactory, columnName, warnings, failedPositionSink);
         }
         Function<Object, Object> coercer = scalarCoercer(from, to, declaredFormat);
         IntFunction<Object> read = valueReader(source, from);
@@ -515,7 +547,12 @@ public final class DeclaredTypeCoercions {
      * deferred extractor, for declared and inferred columns alike, so the message cannot drift between them.
      */
     public static String uncoercibleColumnDetail(String columnName, DataType fileType, DataType queryType) {
-        return "column [" + columnName + "]: [" + fileType.typeName() + "] in the file, [" + queryType.typeName() + "] in the query";
+        return uncoercibleColumnDetail(columnName, fileType.typeName(), queryType.typeName());
+    }
+
+    /** The same detail where one side is no single type, such as a list of structs. */
+    public static String uncoercibleColumnDetail(String columnName, String inFile, String inQuery) {
+        return "column [" + columnName + "]: [" + inFile + "] in the file, [" + inQuery + "] in the query";
     }
 
     /** The summary for {@link #uncoercibleColumnDetail} when the columns read as null for the file. */
@@ -686,14 +723,119 @@ public final class DeclaredTypeCoercions {
                     yield v -> DateUtils.toNanoSeconds(v instanceof BigInteger ? exactToLong(v) : ((Number) v).longValue());
                 }
                 throw new IllegalArgumentException(
-                    "cannot coerce from [" + from.typeName() + "] to [" + to.typeName() + "]; supports() must gate castBlock callers"
+                    "cannot coerce from ["
+                        + from.typeName()
+                        + "] to ["
+                        + to.typeName()
+                        + "]; supports() or FormatReader#supportsDeclaredCoercion() must gate castBlock callers"
                 );
             }
-            case IP -> v -> StringUtils.parseIP((String) v);
+            case IP -> {
+                if (fromString) {
+                    yield v -> StringUtils.parseIP((String) v);
+                }
+                throw new IllegalArgumentException(
+                    "cannot coerce from ["
+                        + from.typeName()
+                        + "] to ["
+                        + to.typeName()
+                        + "]; supports() or FormatReader#supportsDeclaredCoercion() must gate castBlock callers"
+                );
+            }
             default -> throw new IllegalArgumentException(
-                "cannot coerce from [" + from.typeName() + "] to [" + to.typeName() + "]; supports() must gate castBlock callers"
+                "cannot coerce from ["
+                    + from.typeName()
+                    + "] to ["
+                    + to.typeName()
+                    + "]; supports() or FormatReader#supportsDeclaredCoercion() must gate castBlock callers"
             );
         };
+    }
+
+    /**
+     * Unboxed fast path for {@code LONG -> IP} in {@link #castBlock}: reuses one 16-byte
+     * IPv4-mapped IPv6 buffer and {@link BytesRef} scratch across the whole block instead of
+     * boxing each {@code long} and allocating {@code byte[16]} + {@code BytesRef} per cell.
+     */
+    private static Block castLongToIp(
+        LongBlock longs,
+        BlockFactory blockFactory,
+        @Nullable String columnName,
+        @Nullable SkipWarnings warnings,
+        @Nullable IntConsumer failedPositionSink
+    ) {
+        int positions = longs.getPositionCount();
+        boolean skipRow = failedPositionSink != null;
+        byte[] ipv4Mapped = new byte[16];
+        ipv4Mapped[10] = (byte) 0xFF;
+        ipv4Mapped[11] = (byte) 0xFF;
+        BytesRef scratch = new BytesRef(ipv4Mapped);
+        LongVector vector = longs.asVector();
+        try (BytesRefBlock.Builder builder = (BytesRefBlock.Builder) builderFor(DataType.IP, blockFactory, positions)) {
+            if (vector != null) {
+                for (int pos = 0; pos < positions; pos++) {
+                    long value = vector.getLong(pos);
+                    if (value < 0 || value > 0xFFFF_FFFFL) {
+                        onCoercionFailure(columnName, DataType.LONG, DataType.IP, ipv4LongOutOfRange(value), warnings);
+                        if (skipRow) failedPositionSink.accept(pos);
+                        builder.appendNull();
+                    } else {
+                        ByteUtils.writeIntBE((int) value, ipv4Mapped, 12);
+                        builder.appendBytesRef(scratch);
+                    }
+                }
+                return builder.build();
+            }
+            for (int pos = 0; pos < positions; pos++) {
+                int count = longs.getValueCount(pos);
+                if (longs.isNull(pos) || count == 0) {
+                    builder.appendNull();
+                    continue;
+                }
+                int first = longs.getFirstValueIndex(pos);
+                if (count == 1) {
+                    long value = longs.getLong(first);
+                    if (value < 0 || value > 0xFFFF_FFFFL) {
+                        onCoercionFailure(columnName, DataType.LONG, DataType.IP, ipv4LongOutOfRange(value), warnings);
+                        if (skipRow) failedPositionSink.accept(pos);
+                        builder.appendNull();
+                    } else {
+                        ByteUtils.writeIntBE((int) value, ipv4Mapped, 12);
+                        builder.appendBytesRef(scratch);
+                    }
+                } else {
+                    boolean open = false;
+                    for (int v = 0; v < count; v++) {
+                        long value = longs.getLong(first + v);
+                        if (value < 0 || value > 0xFFFF_FFFFL) {
+                            if (skipRow) {
+                                onCoercionFailure(columnName, DataType.LONG, DataType.IP, ipv4LongOutOfRange(value), warnings);
+                                failedPositionSink.accept(pos);
+                                break;
+                            }
+                            onCoercionFailure(columnName, DataType.LONG, DataType.IP, ipv4LongOutOfRange(value), warnings, true);
+                            continue;
+                        }
+                        if (open == false) {
+                            builder.beginPositionEntry();
+                            open = true;
+                        }
+                        ByteUtils.writeIntBE((int) value, ipv4Mapped, 12);
+                        builder.appendBytesRef(scratch);
+                    }
+                    if (open) {
+                        builder.endPositionEntry();
+                    } else {
+                        builder.appendNull();
+                    }
+                }
+            }
+            return builder.build();
+        }
+    }
+
+    private static InvalidArgumentException ipv4LongOutOfRange(long value) {
+        return new InvalidArgumentException("Cannot convert [{}] to ip; value must be an unsigned 32-bit integer [0..4294967295]", value);
     }
 
     /**

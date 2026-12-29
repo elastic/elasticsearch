@@ -55,6 +55,22 @@ public class PlainValueDecoderTests extends ESTestCase {
         );
     }
 
+    /** A page that ends before its bits fails as a read off the end does, also when the bits start inside a byte. */
+    public void testBooleansPastTheEndOfTheBuffer() {
+        PlainValueDecoder decoder = new PlainValueDecoder();
+        decoder.init(ByteBuffer.wrap(new byte[1]));
+        expectThrows(BufferUnderflowException.class, () -> decoder.readBooleans(new boolean[9], 0, 9));
+
+        // Three bits in, the six left are five in this byte and one in a byte that is not there.
+        decoder.init(ByteBuffer.wrap(new byte[1]));
+        decoder.readBooleans(new boolean[3], 0, 3);
+        expectThrows(BufferUnderflowException.class, () -> decoder.readBooleans(new boolean[6], 0, 6));
+        decoder.readBooleans(new boolean[5], 0, 5);
+
+        decoder.init(ByteBuffer.wrap(new byte[0]));
+        expectThrows(BufferUnderflowException.class, () -> decoder.readBooleans(new boolean[1], 0, 1));
+    }
+
     /**
      * Tests skip/read where each call consumes exactly 1 boolean at a time,
      * alternating skip(1) and read(1) to exercise every bit position within a byte.
@@ -383,6 +399,112 @@ public class PlainValueDecoderTests extends ESTestCase {
         decoder.readBinaries(vals, 1, 2);
         assertEquals(new BytesRef(new byte[] { 'x' }), vals[1]);
         assertEquals(new BytesRef(new byte[] { 'y' }), vals[2]);
+    }
+
+    public void testCopyPlainPayloadsShortBoundsAndCorruptLength() {
+        // Cover every payload length 0..256 across heap (non-zero arrayOffset + destOff) and direct ByteBuffer.
+        byte[][] payloads = new byte[257][];
+        int totalBytes = 0;
+        for (int len = 0; len <= 256; len++) {
+            payloads[len] = new byte[len];
+            for (int j = 0; j < len; j++) {
+                payloads[len][j] = (byte) ((len * 31 + j) & 0xFF);
+            }
+            totalBytes += len;
+        }
+        byte[] packed = packPlain(payloads);
+        int destOff = 9;
+        for (ByteBuffer buf : List.of(heapBufferWithArrayOffset(packed, 13), directBuffer(packed))) {
+            PlainValueDecoder decoder = new PlainValueDecoder();
+            decoder.init(buf);
+            byte[] dest = new byte[destOff + totalBytes + 7];
+            int[] ends = new int[payloads.length];
+            int copiedLen = decoder.copyPlainPayloads(dest, destOff, ends, payloads.length);
+            assertEquals(totalBytes, copiedLen);
+            assertEquals(packed.length, decoder.position());
+            int start = 0;
+            for (int len = 0; len <= 256; len++) {
+                assertEquals("end for length " + len, start + len, ends[len]);
+                assertArrayEquals(
+                    "payload for length " + len,
+                    payloads[len],
+                    Arrays.copyOfRange(dest, destOff + start, destOff + ends[len])
+                );
+                start = ends[len];
+            }
+        }
+
+        // Resumable 5-arg copy stops cleanly at capacity boundary, rewinds position to the overflowing prefix, and resumes.
+        byte[][] resumePayloads = { new byte[] { 'a', 'b' }, new byte[] { 'c', 'd', 'e', 'f' }, new byte[] { 'g' } };
+        byte[] resumePacked = packPlain(resumePayloads);
+        PlainValueDecoder resumeDec = new PlainValueDecoder();
+        resumeDec.init(heapBufferWithArrayOffset(resumePacked, 5));
+        byte[] smallDest = new byte[destOff + 4];
+        int[] resumeEnds = new int[3];
+        int firstCopied = resumeDec.copyPlainPayloads(smallDest, destOff, resumeEnds, 0, 3);
+        assertEquals(1, firstCopied);
+        assertEquals(2, resumeEnds[0]);
+        assertEquals(Integer.BYTES + 2, resumeDec.position());
+        assertEquals(4, resumeDec.peekNextLength());
+        byte[] grownDest = Arrays.copyOf(smallDest, destOff + 7);
+        int secondCopied = resumeDec.copyPlainPayloads(grownDest, destOff, resumeEnds, firstCopied, 3);
+        assertEquals(3, secondCopied);
+        assertArrayEquals(new int[] { 2, 6, 7 }, resumeEnds);
+        assertArrayEquals(
+            "abcdefg".getBytes(java.nio.charset.StandardCharsets.US_ASCII),
+            Arrays.copyOfRange(grownDest, destOff, destOff + 7)
+        );
+        assertEquals(resumePacked.length, resumeDec.position());
+
+        // Negative lengths (-1, Integer.MIN_VALUE) count as empty and advance only 4 bytes.
+        byte[][] negPayloads = { new byte[] { 'x' }, new byte[0], new byte[0], new byte[] { 'y', 'z' } };
+        byte[] negPacked = packPlain(negPayloads);
+        ByteBuffer negView = ByteBuffer.wrap(negPacked).order(ByteOrder.LITTLE_ENDIAN);
+        negView.putInt(Integer.BYTES + 1, -1);
+        negView.putInt(2 * Integer.BYTES + 1, Integer.MIN_VALUE);
+        for (ByteBuffer buf : List.of(heapBufferWithArrayOffset(negPacked, 3), directBuffer(negPacked))) {
+            PlainValueDecoder decoder = new PlainValueDecoder();
+            decoder.init(buf);
+            byte[] dest = new byte[3];
+            int[] ends = new int[4];
+            assertEquals(3, decoder.copyPlainPayloads(dest, 0, ends, 4));
+            assertArrayEquals(new int[] { 1, 1, 1, 3 }, ends);
+            assertArrayEquals(new byte[] { 'x', 'y', 'z' }, dest);
+            assertEquals(negPacked.length, decoder.position());
+        }
+
+        // Truncated 4-byte prefix throws BufferUnderflowException.
+        byte[] prefixTrunc = Arrays.copyOf(packPlain(new byte[][] { new byte[] { 'a' }, new byte[] { 'b' } }), Integer.BYTES + 1 + 2);
+        for (ByteBuffer buf : List.of(heapBufferWithArrayOffset(prefixTrunc, 4), directBuffer(prefixTrunc))) {
+            PlainValueDecoder decoder = new PlainValueDecoder();
+            decoder.init(buf);
+            expectThrows(BufferUnderflowException.class, () -> decoder.copyPlainPayloads(new byte[4], 0, new int[2], 2));
+        }
+
+        // Payload length past buffer limit on heap buffer must throw BufferUnderflowException, not IOOBE.
+        byte[] full = packPlain(new byte[][] { new byte[] { 'a' }, new byte[] { 'b', 'c', 'd' } });
+        byte[] truncated = Arrays.copyOf(full, full.length - 1);
+        for (ByteBuffer buf : List.of(heapBufferWithArrayOffset(truncated, 7), directBuffer(truncated))) {
+            PlainValueDecoder decoder = new PlainValueDecoder();
+            decoder.init(buf);
+            expectThrows(BufferUnderflowException.class, () -> decoder.copyPlainPayloads(new byte[4], 0, new int[2], 2));
+        }
+
+        // Corrupt Integer.MAX_VALUE length with small dest on heap buffer must throw BufferUnderflowException before capacity checks.
+        byte[] corrupt = packPlain(new byte[][] { new byte[] { 'a' }, new byte[0] });
+        ByteBuffer.wrap(corrupt).order(ByteOrder.LITTLE_ENDIAN).putInt(Integer.BYTES + 1, Integer.MAX_VALUE);
+        PlainValueDecoder heapCorrupt = new PlainValueDecoder();
+        heapCorrupt.init(heapBufferWithArrayOffset(corrupt, 5));
+        expectThrows(BufferUnderflowException.class, () -> heapCorrupt.copyPlainPayloads(new byte[2], 0, new int[2], 2));
+        PlainValueDecoder resumableCorrupt = new PlainValueDecoder();
+        resumableCorrupt.init(heapBufferWithArrayOffset(corrupt, 5));
+        expectThrows(BufferUnderflowException.class, () -> resumableCorrupt.copyPlainPayloads(new byte[2], 0, new int[2], 0, 2));
+    }
+
+    private static ByteBuffer heapBufferWithArrayOffset(byte[] packed, int offset) {
+        byte[] backing = new byte[offset + packed.length + 3];
+        System.arraycopy(packed, 0, backing, offset, packed.length);
+        return ByteBuffer.wrap(backing, offset, packed.length).slice();
     }
 
     private static byte[] packPlain(byte[][] payloads) {

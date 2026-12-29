@@ -56,6 +56,7 @@ import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -1653,6 +1654,156 @@ public class RetryableStorageObjectTests extends ESTestCase {
         InputStream stream = new ByteArrayInputStream("hello".getBytes(StandardCharsets.UTF_8));
         RetryableStorageObject obj = new RetryableStorageObject(delegate, new RetryPolicy(3, 1, 10));
         obj.abortStream(stream);
+    }
+
+    public void testSpeculativeAsyncReadDoesNotWaitForRetry() {
+        var path = StoragePath.of("s3://bucket/key");
+        long retryAfterMillis = 10_000L;
+        var transientFailure = new ExternalUnavailableException(Condition.STORE_THROTTLED, path, "", "", true, retryAfterMillis);
+        var delegate = new FailOnceAsyncStorageObject(path, transientFailure);
+        var scheduled = new AtomicReference<Runnable>();
+        var delayMillis = new AtomicLong();
+        var clock = new AtomicLong();
+        var object = new RetryableStorageObject(
+            delegate,
+            new RetryPolicy(3, 5, retryAfterMillis).withClock(clock::get),
+            (command, delay, executor) -> {
+                delayMillis.set(delay);
+                scheduled.set(() -> executor.execute(command));
+            }
+        );
+        DirectBufferFactory factory = len -> new DirectReadBuffer(ByteBuffer.allocate(len), () -> {});
+        var speculation = new StorageRetryCancellation.Speculation(() -> false);
+        var guessed = new PlainActionFuture<DirectReadBuffer>();
+        speculation.run(() -> object.readBytesAsync(0, 4, factory, Runnable::run, guessed));
+        assertNull("no cooldown is scheduled before adoption", scheduled.get());
+        assertTrue(speculation.needsFallback());
+        assertTrue(guessed.isDone());
+        assertSame(transientFailure, expectThrows(ExternalUnavailableException.class, guessed::actionGet));
+        var fallback = new PlainActionFuture<DirectReadBuffer>();
+        clock.set(TimeUnit.MILLISECONDS.toNanos(250));
+        speculation.scheduleFallback(() -> object.readBytesAsync(0, 4, factory, Runnable::run, fallback));
+        assertFalse(fallback.isDone());
+        assertEquals(retryAfterMillis - 250, delayMillis.get());
+        scheduled.get().run();
+        assertTrue(fallback.isDone());
+        try (var buffer = fallback.actionGet()) {
+            assertEquals(4, buffer.buffer().remaining());
+        }
+    }
+
+    public void testAbandoningSpeculationClosesActiveStream() throws Exception {
+        var delegate = new ParkingAbortableStorageObject(StoragePath.of("s3://bucket/key"), true);
+        var limiter = new ConcurrencyLimiter("s3", new ExternalSourceSettings.BlobStoreConcurrency(1, false));
+        var object = new RetryableStorageObject(new ConcurrencyLimitedStorageObject(delegate, limiter), new RetryPolicy(3, 1, 10));
+        var speculation = new StorageRetryCancellation.Speculation(() -> false);
+        var error = new AtomicReference<Exception>();
+        var reader = new Thread(() -> speculation.run(() -> {
+            try (InputStream in = object.newStream(0, 100)) {
+                in.readAllBytes();
+            } catch (Exception e) {
+                error.set(e);
+            }
+        }));
+        reader.start();
+        try {
+            assertTrue(delegate.awaitParked(5, TimeUnit.SECONDS));
+            assertEquals(0, limiter.availablePermits());
+            speculation.abandon();
+            reader.join(TimeUnit.SECONDS.toMillis(10));
+            assertFalse(reader.isAlive());
+            assertSame(delegate.lastOpened(), delegate.lastAborted());
+            assertThat(error.get(), instanceOf(ExternalUnavailableException.class));
+            assertEquals(1, delegate.openCount());
+            assertEquals(1, limiter.availablePermits());
+        } finally {
+            reader.interrupt();
+            reader.join(TimeUnit.SECONDS.toMillis(5));
+        }
+    }
+
+    public void testAbandoningSpeculationCancelsBlockedInitialAndResumedOpens() throws Exception {
+        assertAbandoningSpeculationCancelsBlockedOpen(false);
+        assertAbandoningSpeculationCancelsBlockedOpen(true);
+    }
+
+    private void assertAbandoningSpeculationCancelsBlockedOpen(boolean resume) throws Exception {
+        var path = StoragePath.of("s3://bucket/key");
+        var inOpen = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var opens = new AtomicInteger();
+        var delegate = new AbstractTestStorageObject() {
+            @Override
+            public InputStream newStream(long position, long length) throws IOException {
+                if (opens.incrementAndGet() == 1 && resume) {
+                    return new InputStream() {
+                        @Override
+                        public int read() {
+                            throw new ExternalUnavailableException(Condition.STORE_UNAVAILABLE, path, "", "", false, 0L);
+                        }
+                    };
+                }
+                inOpen.countDown();
+                try {
+                    assertTrue("object close must unblock the open", release.await(10, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(e);
+                }
+                throw new IOException("open aborted");
+            }
+
+            @Override
+            public void close() {
+                release.countDown();
+            }
+
+            @Override
+            public long length() {
+                return 100;
+            }
+
+            @Override
+            public Instant lastModified() {
+                return Instant.EPOCH;
+            }
+
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public StoragePath path() {
+                return path;
+            }
+        };
+        var limiter = new ConcurrencyLimiter("s3", new ExternalSourceSettings.BlobStoreConcurrency(1, false));
+        var object = new RetryableStorageObject(new ConcurrencyLimitedStorageObject(delegate, limiter), new RetryPolicy(3, 1, 10));
+        var speculation = new StorageRetryCancellation.Speculation(() -> false);
+        var result = new PlainActionFuture<Void>();
+        var reader = new Thread(() -> speculation.run(() -> ActionListener.run(result, l -> {
+            try (var stream = object.newStream(0, 100)) {
+                stream.read();
+            }
+            l.onResponse(null);
+        })));
+        reader.start();
+        try {
+            assertTrue(inOpen.await(10, TimeUnit.SECONDS));
+            assertEquals(0, limiter.availablePermits());
+            speculation.abandon();
+            assertEquals(0, release.getCount());
+            var failure = expectThrows(ExecutionException.class, () -> result.get(10, TimeUnit.SECONDS));
+            assertThat(failure.getCause(), instanceOf(IOException.class));
+            assertEquals("open aborted", failure.getCause().getMessage());
+            assertEquals(resume ? 2 : 1, opens.get());
+            assertEquals(1, limiter.availablePermits());
+        } finally {
+            release.countDown();
+            reader.join(TimeUnit.SECONDS.toMillis(10));
+            assertFalse(reader.isAlive());
+        }
     }
 
     public void testAbortStreamPreventsResumeOfInFlightRead() throws Exception {
@@ -3699,12 +3850,18 @@ public class RetryableStorageObjectTests extends ESTestCase {
         private final StoragePath path;
         private final CountDownLatch inRead = new CountDownLatch(1);
         private final CountDownLatch release = new CountDownLatch(1);
+        private final boolean requireObjectAbort;
         private int opens;
         private InputStream lastOpened;
         private InputStream lastAborted;
 
         ParkingAbortableStorageObject(StoragePath path) {
+            this(path, false);
+        }
+
+        ParkingAbortableStorageObject(StoragePath path, boolean requireObjectAbort) {
             this.path = path;
+            this.requireObjectAbort = requireObjectAbort;
         }
 
         int openCount() {
@@ -3750,6 +3907,9 @@ public class RetryableStorageObjectTests extends ESTestCase {
 
                 @Override
                 public void close() {
+                    if (requireObjectAbort) {
+                        assertEquals("abort the object before attempting a draining close", 0, release.getCount());
+                    }
                     lastAborted = this;
                     release.countDown();
                 }
@@ -4334,4 +4494,90 @@ public class RetryableStorageObjectTests extends ESTestCase {
         }
     }
 
+    public void testDirectSchedulerInlineRetryThrowingCallbackDeliversOnceAndBalancesPermits() throws Exception {
+        ConcurrencyLimiter limiter = new ConcurrencyLimiter("s3", new ExternalSourceSettings.BlobStoreConcurrency(2, false));
+        limiter.acquire();
+        assertEquals(1, limiter.availablePermits());
+
+        byte[] data = "abcd".getBytes(StandardCharsets.UTF_8);
+        AtomicInteger attempts = new AtomicInteger();
+        StorageObject leaf = new AbstractTestStorageObject() {
+            @Override
+            public StoragePath path() {
+                return StoragePath.of("s3://bucket/part.parquet");
+            }
+
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public Instant lastModified() {
+                return Instant.EPOCH;
+            }
+
+            @Override
+            public long length() {
+                return data.length;
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public int readBytes(long position, ByteBuffer target) throws IOException {
+                if (attempts.getAndIncrement() == 0) {
+                    throw new SocketTimeoutException("transient");
+                }
+                int n = Math.min(target.remaining(), data.length);
+                target.put(data, 0, n);
+                return n;
+            }
+        };
+
+        RecordingMeterRegistry registry = new RecordingMeterRegistry();
+        ExternalSourceMetrics metrics = new ExternalSourceMetrics(registry);
+        RetryableStorageObject obj = new RetryableStorageObject(
+            new ConcurrencyLimitedStorageObject(leaf, limiter),
+            new RetryPolicy(3, 1, 10),
+            RetryScheduler.DIRECT
+        );
+        obj.attachMetrics(metrics, "s3");
+        List<AtomicInteger> bufferCloses = new ArrayList<>();
+        AtomicInteger responses = new AtomicInteger();
+        AtomicInteger failures = new AtomicInteger();
+        DirectBufferFactory countingFactory = len -> {
+            AtomicInteger closes = new AtomicInteger();
+            bufferCloses.add(closes);
+            return new DirectReadBuffer(ByteBuffer.allocate(len), closes::incrementAndGet);
+        };
+
+        obj.startReadBytesAsync(0, 4, countingFactory, Runnable::run, new ActionListener<>() {
+            @Override
+            public void onResponse(DirectReadBuffer buf) {
+                responses.incrementAndGet();
+                throw new IllegalStateException("boom");
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                failures.incrementAndGet();
+            }
+        });
+
+        assertEquals(2, attempts.get());
+        assertEquals(1, responses.get());
+        assertEquals("throwing success callback must not fire failure after success", 0, failures.get());
+        assertThat(measurements(registry, InstrumentType.LONG_COUNTER, ExternalSourceMetrics.STORAGE_ERRORS_TOTAL), hasSize(0));
+        assertEquals(2, bufferCloses.size());
+        assertEquals(1, bufferCloses.get(0).get());
+        assertEquals(1, bufferCloses.get(1).get());
+        assertEquals(1, limiter.availablePermits());
+
+        limiter.release();
+        assertEquals(2, limiter.availablePermits());
+    }
 }

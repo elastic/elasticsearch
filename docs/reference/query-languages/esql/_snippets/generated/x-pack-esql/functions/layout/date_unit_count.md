@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/date_unit_count.svg
-:alt: Embedded
+:alt: Syntax diagram for the DATE_UNIT_COUNT function
 :class: text-center
 :::
+
+```esql
+DATE_UNIT_COUNT(to_unit, from_unit, date)
+```
 
 
 :::{include} ../parameters/date_unit_count.md

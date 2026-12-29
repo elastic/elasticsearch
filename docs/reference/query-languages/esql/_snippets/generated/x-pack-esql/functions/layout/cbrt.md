@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/cbrt.svg
-:alt: Embedded
+:alt: Syntax diagram for the CBRT function
 :class: text-center
 :::
+
+```esql
+CBRT(number)
+```
 
 
 :::{include} ../parameters/cbrt.md

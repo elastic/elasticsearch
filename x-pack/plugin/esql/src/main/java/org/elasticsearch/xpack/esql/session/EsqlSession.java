@@ -2956,6 +2956,10 @@ public class EsqlSession {
      * relation - contributes the local cluster. The behavior is validated by
      * {@code CrossClusterInSubqueryIT.testMissingLookupIndexInsideWhereInSubquery} and
      * {@code CrossClusterSubqueryIT.testSubqueryWithRowAndLookupIndicesMissingOnClustersReferencedBySubquery}.
+     * An {@link UnresolvedExternalRelation} - a dataset or an EXTERNAL source - is read on the local cluster only, so it also
+     * contributes the local cluster. Without it the scope is empty, which {@link EsqlCCSUtils#onlyRunning} masks only while no
+     * cluster is registered: once another part of the query, e.g. an IN subquery, reads an index, a LOOKUP JOIN after a dataset
+     * finds no lookup index. The behavior is validated by the {@code lookupJoinWithInSubqueryOverIndex} csv-spec.
      */
     private static void collectSourceClusterScope(LogicalPlan plan, Set<String> scope, Map<IndexPattern, IndexResolution> indexResolution) {
         switch (plan) {
@@ -2966,6 +2970,8 @@ public class EsqlSession {
                 }
             }
             case Row row -> scope.add(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
+            // A dataset (FROM <dataset>, rewritten before pre-analysis) or an EXTERNAL source is read on the local cluster only.
+            case UnresolvedExternalRelation external -> scope.add(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
             // The EQL engine returns its matches to the coordinator, so its rows are local even when its pattern targets a remote.
             case UnresolvedEqlRelation eql -> scope.add(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
             case IndependentSubqueryJoin subqueryJoin -> collectSourceClusterScope(subqueryJoin.left(), scope, indexResolution);

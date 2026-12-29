@@ -36,12 +36,14 @@ import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.master.AcknowledgedRequest;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.ClusterStateListener;
 import org.elasticsearch.cluster.ProjectState;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver.ResolvedExpression;
+import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
@@ -130,6 +132,7 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.recovery.RecoveryStats;
 import org.elasticsearch.index.refresh.RefreshStats;
+import org.elasticsearch.index.search.stats.CoordinatorSearchLoad;
 import org.elasticsearch.index.search.stats.SearchStats;
 import org.elasticsearch.index.search.stats.SearchStatsSettings;
 import org.elasticsearch.index.search.stats.ShardSearchStats;
@@ -307,6 +310,9 @@ public class IndicesService extends AbstractLifecycleComponent
     final ActionLoggingFieldsProvider loggingFieldsProvider; // pkg-private for testingå
     private final IndexingStatsSettings indexStatsSettings;
     private final SearchStatsSettings searchStatsSettings;
+    private final CoordinatorSearchLoad coordinatorSearchLoad;
+    // the coordinator load of an index that is deleted, or that nobody queries any more, is dropped
+    private final ClusterStateListener coordinatorLoadPruner;
     private final MergeMetrics mergeMetrics;
     private final FlushMetrics flushMetrics;
     private final PluggableDirectoryMetricsHolder<StoreMetrics> storeMetricHolder;
@@ -320,6 +326,8 @@ public class IndicesService extends AbstractLifecycleComponent
 
         // Start watching for timestamp fields
         clusterService.addStateApplier(timestampFieldMapperService);
+
+        clusterService.addListener(coordinatorLoadPruner);
     }
 
     @SuppressWarnings("this-escape")
@@ -442,6 +450,8 @@ public class IndicesService extends AbstractLifecycleComponent
         this.loggingFieldsProvider = builder.loggingFieldsProvider;
         this.indexStatsSettings = new IndexingStatsSettings(clusterService.getClusterSettings());
         this.searchStatsSettings = new SearchStatsSettings(clusterService.getClusterSettings());
+        this.coordinatorSearchLoad = new CoordinatorSearchLoad(searchStatsSettings);
+        this.coordinatorLoadPruner = event -> coordinatorSearchLoad.prune(index -> event.state().metadata().findIndex(index).isEmpty());
         this.storeMetricHolder = builder.storeMetricsHolder;
         this.directoryMetricHolderMap = builder.directoryMetricHolderMap;
         this.throttlingRecoveryService = builder.throttlingRecoveryService;
@@ -457,6 +467,7 @@ public class IndicesService extends AbstractLifecycleComponent
     protected void doStop() {
         stopLatch.countDown();
         clusterService.removeApplier(timestampFieldMapperService);
+        clusterService.removeListener(coordinatorLoadPruner);
         timestampFieldMapperService.doStop();
 
         ThreadPool.terminate(danglingIndicesThreadPoolExecutor, 10, TimeUnit.SECONDS);
@@ -520,30 +531,78 @@ public class IndicesService extends AbstractLifecycleComponent
             }
         }
 
+        if (flags.isSet(Flag.Search)) {
+            // the coordination work that no index took is in the node total only
+            commonStats.search.add(new SearchStats(coordinatorSearchLoad.unattributed(), 0, null));
+            if (flags.isSet(Flag.CoordinatorLoad) == false) {
+                // the node total adds up the coordination load of the indices, which are not reported one by one
+                for (SearchStats.Stats indexStats : coordinatedStats(this, coordinatorSearchLoad).values()) {
+                    commonStats.search.add(new SearchStats(indexStats, 0, null));
+                }
+            }
+        }
+
+        final Map<Index, CommonStats> statsByIndex = statsByIndex(this, coordinatorSearchLoad, flags);
         return new NodeIndicesStats(
             commonStats,
-            statsByIndex(this, flags),
+            statsByIndex,
             statsByShard(this, flags),
-            projectsByIndex(),
+            projectsByIndex(statsByIndex.keySet()),
             includeShardsStats
         );
     }
 
-    static Map<Index, CommonStats> statsByIndex(final IndicesService indicesService, final CommonStatsFlags flags) {
-        // Currently only the Mappings flag is the only possible index-level flag.
-        if (flags.isSet(CommonStatsFlags.Flag.Mappings) == false) {
+    /**
+     * The stats of an index that are not those of its shards: its mappings on this node and, when asked for with
+     * {@link CommonStatsFlags.Flag#CoordinatorLoad}, the coordination load of the queries this node coordinates for it, whether or not
+     * this node holds a shard of the index.
+     */
+    static Map<Index, CommonStats> statsByIndex(
+        final IndicesService indicesService,
+        final CoordinatorSearchLoad coordinatorSearchLoad,
+        final CommonStatsFlags flags
+    ) {
+        final boolean mappings = flags.isSet(CommonStatsFlags.Flag.Mappings);
+        final boolean coordinatorLoad = flags.isSet(CommonStatsFlags.Flag.Search) && flags.isSet(CommonStatsFlags.Flag.CoordinatorLoad);
+        if (mappings == false && coordinatorLoad == false) {
             return Map.of();
         }
 
         final Map<Index, CommonStats> statsByIndex = Maps.newHashMapWithExpectedSize(indicesService.indices.size());
-        for (final IndexService indexService : indicesService) {
-            Index index = indexService.index();
-            CommonStats commonStats = new CommonStats(CommonStatsFlags.NONE);
-            commonStats.nodeMappings = indexService.getNodeMappingStats();
-            var existing = statsByIndex.putIfAbsent(index, commonStats);
-            assert existing == null;
+        if (mappings) {
+            for (final IndexService indexService : indicesService) {
+                Index index = indexService.index();
+                CommonStats commonStats = new CommonStats(CommonStatsFlags.NONE);
+                commonStats.nodeMappings = indexService.getNodeMappingStats();
+                var existing = statsByIndex.putIfAbsent(index, commonStats);
+                assert existing == null;
+            }
+        }
+        if (coordinatorLoad) {
+            for (var entry : coordinatedStats(indicesService, coordinatorSearchLoad).entrySet()) {
+                CommonStats commonStats = statsByIndex.computeIfAbsent(entry.getKey(), ignored -> new CommonStats(CommonStatsFlags.NONE));
+                commonStats.search = new SearchStats(entry.getValue(), 0, null);
+            }
         }
         return statsByIndex;
+    }
+
+    /**
+     * The coordination load of each index the cluster state has. A search that completes after its index was deleted charges it back
+     * until the next cluster state update.
+     */
+    private static Map<Index, SearchStats.Stats> coordinatedStats(IndicesService indicesService, CoordinatorSearchLoad load) {
+        Metadata metadata = indicesService.clusterService.state().metadata();
+        Map<Index, SearchStats.Stats> stats = load.stats();
+        stats.keySet().removeIf(index -> metadata.findIndex(index).isEmpty());
+        return stats;
+    }
+
+    /**
+     * Where the coordination work of queries on this node is charged to the indices they read.
+     */
+    public CoordinatorSearchLoad coordinatorSearchLoad() {
+        return coordinatorSearchLoad;
     }
 
     static Map<Index, List<IndexShardStats>> statsByShard(final IndicesService indicesService, final CommonStatsFlags flags) {
@@ -615,11 +674,17 @@ public class IndicesService extends AbstractLifecycleComponent
         );
     }
 
-    private Map<Index, ProjectId> projectsByIndex() {
-        Map<Index, ProjectId> map = new HashMap<>(indices.size());
+    private Map<Index, ProjectId> projectsByIndex(Set<Index> statsIndices) {
+        Map<Index, ProjectId> map = new HashMap<>(indices.size() + statsIndices.size());
         for (IndexService indexShards : indices.values()) {
             Index index = indexShards.index();
             clusterService.state().metadata().lookupProject(index).ifPresent(project -> map.put(index, project.id()));
+        }
+        // indices this node has no shard of, but coordinates searches for
+        for (Index index : statsIndices) {
+            if (map.containsKey(index) == false) {
+                clusterService.state().metadata().lookupProject(index).ifPresent(project -> map.put(index, project.id()));
+            }
         }
         return map;
     }

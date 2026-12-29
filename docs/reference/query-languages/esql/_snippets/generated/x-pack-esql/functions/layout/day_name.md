@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/day_name.svg
-:alt: Embedded
+:alt: Syntax diagram for the DAY_NAME function
 :class: text-center
 :::
+
+```esql
+DAY_NAME(date)
+```
 
 
 :::{include} ../parameters/day_name.md

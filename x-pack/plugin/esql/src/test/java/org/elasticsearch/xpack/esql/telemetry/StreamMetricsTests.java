@@ -126,42 +126,47 @@ public class StreamMetricsTests extends ESTestCase {
         RecordingMeterRegistry registry = new RecordingMeterRegistry();
         StreamMetrics metrics = new StreamMetrics(registry);
 
-        metrics.recordReaped(3, 2);
+        metrics.recordReaped(3, 2, 5);
 
         assertMeasurement(only(registry, InstrumentType.LONG_COUNTER, "es.esql.stream.reaper.deleted.total"), 3, Map.of());
         assertMeasurement(only(registry, InstrumentType.LONG_COUNTER, "es.esql.stream.reaper.failures.total"), 2, Map.of());
+        assertMeasurement(only(registry, InstrumentType.LONG_COUNTER, "es.esql.stream.reaper.swept.total"), 5, Map.of());
     }
 
-    /** A run without removed streams adds nothing to the one counter, and a run without failed streams nothing to the other. */
+    /** A run without removed streams adds nothing to its counter, and the same goes for failed and swept streams. */
     public void testRecordReapedCountsOnlyWhatARunDid() {
         RecordingMeterRegistry registry = new RecordingMeterRegistry();
         StreamMetrics metrics = new StreamMetrics(registry);
 
-        metrics.recordReaped(0, 0);
+        metrics.recordReaped(0, 0, 0);
+        assertThat(registry.getRecorder().getMeasurements(InstrumentType.LONG_COUNTER, StreamMetrics.REAPER_SWEPT_TOTAL), empty());
         assertThat(registry.getRecorder().getMeasurements(InstrumentType.LONG_COUNTER, StreamMetrics.REAPER_DELETED_TOTAL), empty());
         assertThat(registry.getRecorder().getMeasurements(InstrumentType.LONG_COUNTER, StreamMetrics.REAPER_FAILURES_TOTAL), empty());
 
-        metrics.recordReaped(0, 2);
+        metrics.recordReaped(0, 2, 0);
+        assertThat(registry.getRecorder().getMeasurements(InstrumentType.LONG_COUNTER, StreamMetrics.REAPER_SWEPT_TOTAL), empty());
         assertThat(registry.getRecorder().getMeasurements(InstrumentType.LONG_COUNTER, StreamMetrics.REAPER_DELETED_TOTAL), empty());
         assertMeasurement(only(registry, InstrumentType.LONG_COUNTER, StreamMetrics.REAPER_FAILURES_TOTAL), 2, Map.of());
 
-        metrics.recordReaped(4, 0);
+        metrics.recordReaped(4, 0, 0);
         assertMeasurement(only(registry, InstrumentType.LONG_COUNTER, StreamMetrics.REAPER_DELETED_TOTAL), 4, Map.of());
         assertMeasurement(only(registry, InstrumentType.LONG_COUNTER, StreamMetrics.REAPER_FAILURES_TOTAL), 2, Map.of());
     }
 
     /**
      * The reaper records at the end of a run, where an exception would keep the run from completing. A counter that fails does not
-     * lose what the other one counts.
+     * lose what the others count.
      */
     public void testRecordReapedWithACounterThatThrows() {
         RecordingMeterRegistry deletedThrows = withCounterThatThrows(StreamMetrics.REAPER_DELETED_TOTAL);
-        new StreamMetrics(deletedThrows).recordReaped(3, 2);
+        new StreamMetrics(deletedThrows).recordReaped(3, 2, 5);
         assertMeasurement(only(deletedThrows, InstrumentType.LONG_COUNTER, StreamMetrics.REAPER_FAILURES_TOTAL), 2, Map.of());
+        assertMeasurement(only(deletedThrows, InstrumentType.LONG_COUNTER, StreamMetrics.REAPER_SWEPT_TOTAL), 5, Map.of());
 
         RecordingMeterRegistry failuresThrows = withCounterThatThrows(StreamMetrics.REAPER_FAILURES_TOTAL);
-        new StreamMetrics(failuresThrows).recordReaped(3, 2);
+        new StreamMetrics(failuresThrows).recordReaped(3, 2, 5);
         assertMeasurement(only(failuresThrows, InstrumentType.LONG_COUNTER, StreamMetrics.REAPER_DELETED_TOTAL), 3, Map.of());
+        assertMeasurement(only(failuresThrows, InstrumentType.LONG_COUNTER, StreamMetrics.REAPER_SWEPT_TOTAL), 5, Map.of());
     }
 
     /** The real registry, but the counter {@code broken} fails as that of a broken meter would. */

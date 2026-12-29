@@ -17,15 +17,8 @@ import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.ActionType;
-import org.elasticsearch.action.DocWriteRequest;
-import org.elasticsearch.action.FailedNodeException;
-import org.elasticsearch.action.TaskOperationFailure;
-import org.elasticsearch.action.admin.cluster.node.tasks.list.ListTasksRequest;
-import org.elasticsearch.action.admin.cluster.node.tasks.list.ListTasksResponse;
 import org.elasticsearch.action.admin.indices.refresh.RefreshAction;
-import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.action.bulk.BulkRequest;
-import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.bulk.TransportBulkAction;
 import org.elasticsearch.action.delete.DeleteRequest;
 import org.elasticsearch.action.get.GetRequest;
@@ -39,34 +32,19 @@ import org.elasticsearch.action.update.UpdateRequest;
 import org.elasticsearch.action.update.UpdateResponse;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.FilterClient;
-import org.elasticsearch.cluster.ClusterChangedEvent;
-import org.elasticsearch.cluster.ClusterState;
-import org.elasticsearch.cluster.metadata.ProjectId;
-import org.elasticsearch.cluster.service.ClusterService;
-import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
-import org.elasticsearch.search.SearchHits;
 import org.elasticsearch.search.SearchResponseUtils;
 import org.elasticsearch.search.SearchService;
-import org.elasticsearch.tasks.Task;
-import org.elasticsearch.tasks.TaskAwareRequest;
-import org.elasticsearch.tasks.TaskId;
-import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.MockLog;
-import org.elasticsearch.threadpool.TestThreadPool;
-import org.elasticsearch.transport.AbstractTransportRequest;
-import org.elasticsearch.transport.TransportService;
-import org.elasticsearch.xpack.esql.action.EsqlStreamQueryAction;
-import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequestTask;
 import org.elasticsearch.xpack.esql.streaming.ExpiredStreamReaper.Result;
 import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 
+import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -75,32 +53,20 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.pageId;
-import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
-import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
-import static org.hamcrest.Matchers.nullValue;
 
-/**
- * What a run of {@link ExpiredStreamReaper} removes from the real stream system index. Each test starts the runs itself, with its own clock
- * and check of the cluster nodes, so none waits for an interval or stops a node.
- */
+/** What a run of {@link ExpiredStreamReaper} removes from the real stream system index. Each test starts the runs itself. */
 public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
 
-    /** The monotonic clock of the reapers. {@link #run} moves it by {@link ExpiredStreamReaper#TASK_GONE_WAIT}. */
-    private final AtomicLong relativeMillis = new AtomicLong();
-
-    /** The reaper waits until every shard copy is refreshed, so the replicas must have started. */
+    /** A replica that starts during a run would show what the run has deleted before the next refresh does. */
     @Override
     protected Writer createStream(StreamId id) {
         Writer writer = super.createStream(id);
@@ -109,7 +75,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
     }
 
     public void testNothingStored() {
-        assertThat(run(reaper(node -> true)), equalTo(new Result(0, 0, 0, 0)));
+        assertThat(run(reaper()), equalTo(new Result(0, 0, 0, 0)));
     }
 
     public void testRemovesExpiredStreamsAndLeavesTheOthers() {
@@ -124,7 +90,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
             live.add(completedStream(between(0, 10)));
         }
 
-        assertThat(run(reaper(node -> true)), equalTo(new Result(expired.size(), expired.size(), 0, 0)));
+        assertThat(run(reaper()), equalTo(new Result(expired.size(), expired.size(), 0, 0)));
 
         for (String id : expired) {
             assertThat(storedDocuments(id), equalTo(0L));
@@ -132,7 +98,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         for (String id : live) {
             assertThat(metadata(id), notNullValue());
         }
-        assertThat(run(reaper(node -> true)), equalTo(new Result(0, 0, 0, 0)));
+        assertThat(run(reaper()), equalTo(new Result(0, 0, 0, 0)));
     }
 
     public void testRemovesStreamsOfEveryFinalStatus() {
@@ -144,7 +110,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         setExpiration(canceled.id, now);
         setExpiration(complete.id, now - 1);
 
-        assertThat(run(reaper(node -> true, storeClient(), now + 1)), equalTo(new Result(3, 3, 0, 0)));
+        assertThat(run(reaper(storeClient(), now + 1)), equalTo(new Result(3, 3, 0, 0)));
 
         for (Writer writer : List.of(failed, canceled, complete)) {
             assertThat(storedDocuments(writer.id), equalTo(0L));
@@ -157,11 +123,11 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         setExpiration(id, expiration);
 
         // a read at its expiration time still finds the stream, see StreamSearchSecurity
-        assertThat(run(reaper(node -> true, storeClient(), expiration)), equalTo(new Result(0, 0, 0, 0)));
+        assertThat(run(reaper(storeClient(), expiration)), equalTo(new Result(0, 0, 0, 0)));
         assertThat(metadata(id), notNullValue());
         assertThat(pageExists(id, 0), is(true));
 
-        assertThat(run(reaper(node -> true, storeClient(), expiration + 1)), equalTo(new Result(1, 1, 0, 0)));
+        assertThat(run(reaper(storeClient(), expiration + 1)), equalTo(new Result(1, 1, 0, 0)));
         assertThat(storedDocuments(id), equalTo(0L));
     }
 
@@ -173,10 +139,10 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         indicesAdmin().prepareRefresh(EsqlStreamResultsIndexDescriptor.INDEX).get();
         setExpiration(id, farFuture());
         long stored = 1 + metadata(id).completionInfo().pages();
-        AtomicReference<BroadcastResponse> missedAShard = new AtomicReference<>(new BroadcastResponse(6, 5, 0, List.of()));
-        Client client = answeringRefreshes(missedAShard, new AtomicInteger());
+        BroadcastResponse missedAShard = new BroadcastResponse(6, 5, 0, List.of());
+        Client client = answeringRefreshes(missedAShard);
 
-        assertThat(run(reaper(node -> true, client, System.currentTimeMillis())), equalTo(new Result(1, 0, 1, 0)));
+        assertThat(run(reaper(client, System.currentTimeMillis())), equalTo(new Result(1, 0, 1, 0)));
 
         assertThat(metadata(id), notNullValue());
         assertThat("the metadata and every page", storedDocuments(id), equalTo(stored));
@@ -186,7 +152,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         String id = expiredByTheClock(between(1, 3));
         long stored = 1 + metadata(id).completionInfo().pages();
         AtomicBoolean extend = new AtomicBoolean(true);
-        ExpiredStreamReaper reaper = reaper(node -> true, new FilterClient(storeClient()) {
+        ExpiredStreamReaper reaper = reaper(new FilterClient(storeClient()) {
             @Override
             protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
                 ActionType<Response> action,
@@ -217,7 +183,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         SystemIndexStreamReader.StoredStream found = safeAwait(l -> new SystemIndexStreamReader(storeClient()).getStoredStream(id, l));
         AtomicBoolean fail = new AtomicBoolean(true);
         // keeps the stream, with its tombstone
-        ExpiredStreamReaper reaper = reaper(node -> true, failing(TransportBulkAction.TYPE, fail), System.currentTimeMillis());
+        ExpiredStreamReaper reaper = reaper(failing(TransportBulkAction.TYPE, fail), System.currentTimeMillis());
         assertThat(run(reaper), equalTo(new Result(1, 0, 0, 1)));
 
         Exception e = safeAwaitFailure(
@@ -265,7 +231,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
             }
         };
 
-        assertThat(run(reaper(node -> true, client, System.currentTimeMillis())), equalTo(new Result(1, 1, 0, 0)));
+        assertThat(run(reaper(client, System.currentTimeMillis())), equalTo(new Result(1, 1, 0, 0)));
 
         assertThat(steps, equalTo(List.of("tombstone UPDATED", "delete of the pages sent")));
         assertThat(storedDocuments(id), equalTo(0L));
@@ -279,271 +245,155 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         assertThat(safeAwait((ActionListener<Boolean> l) -> new SystemIndexStreamDeleter(storeClient()).delete(id, false, l)), is(false));
         assertThat(pageExists(id, 0), is(true));
 
-        assertThat(run(reaper(node -> true)), equalTo(new Result(1, 1, 0, 0)));
+        assertThat(run(reaper()), equalTo(new Result(1, 1, 0, 0)));
 
         assertThat(storedDocuments(id), equalTo(0L));
     }
 
-    public void testRunningStreamIsLeftWhileItsTaskRuns() {
-        EsqlStreamQueryRequestTask task = registerStreamTask();
-        try {
-            Writer writer = createStream(task.streamId()).append(2).append(1);
-            setExpiration(writer.id, 0);
-            ExpiredStreamReaper reaper = reaper(node -> true);
-
-            for (int i = 0; i < 3; i++) {
-                assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-            }
-
-            assertThat("the metadata and two pages", storedDocuments(writer.id), equalTo(3L));
-            // with a final status it is removed
-            writer.cancel();
-            assertThat(run(reaper), equalTo(new Result(1, 1, 0, 0)));
-            assertThat(storedDocuments(writer.id), equalTo(0L));
-        } finally {
-            unregister(task);
-        }
-    }
-
-    /** As after a restart of the node, or a failure of the writer. */
-    public void testRunningStreamWithoutATaskOnItsNodeIsRemovedByTheSecondRun() {
-        Writer writer = createStream(streamId(randomNonNegativeLong())).append(1).append(1);
-        setExpiration(writer.id, 0);
-        ExpiredStreamReaper reaper = reaper(node -> true);
-
-        assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-        assertThat("the metadata and two pages", storedDocuments(writer.id), equalTo(3L));
-
-        assertThat(run(reaper), equalTo(new Result(1, 1, 0, 0)));
-        assertThat(storedDocuments(writer.id), equalTo(0L));
-    }
-
-    /** After a restart the node starts its numbers again. The removal waits until the other query has ended. */
-    public void testRunningStreamIsLeftWhileAnotherStreamQueryHasItsTaskNumber() {
-        EsqlStreamQueryRequestTask otherQuery = registerStreamTask();
-        Writer writer;
-        ExpiredStreamReaper reaper = reaper(node -> true);
-        try {
-            writer = createStream(streamId(otherQuery.getId())).append(1);
-            assertThat(writer.id, not(equalTo(otherQuery.streamId().encoded())));
-            setExpiration(writer.id, 0);
-            for (int i = 0; i < 2; i++) {
-                assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-            }
-        } finally {
-            unregister(otherQuery);
-        }
-
-        assertThat("the first run that finds the task gone", run(reaper), equalTo(new Result(1, 0, 1, 0)));
-        assertThat(run(reaper), equalTo(new Result(1, 1, 0, 0)));
-        assertThat(storedDocuments(writer.id), equalTo(0L));
-    }
-
-    /** It says nothing about the task: the stream is left, and what earlier runs found still counts. */
-    public void testRunningStreamIsLeftWhileItsNodeDoesNotListItsTasks() {
-        Writer writer = createStream(streamId(randomNonNegativeLong())).append(1);
-        setExpiration(writer.id, 0);
-        AtomicReference<Consumer<ActionListener<ListTasksResponse>>> answer = new AtomicReference<>();
-        ExpiredStreamReaper reaper = reaper(node -> true, new FilterClient(storeClient()) {
-            @Override
-            @SuppressWarnings("unchecked") // the response of a list tasks request is a ListTasksResponse
-            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
-                ActionType<Response> action,
-                Request request,
-                ActionListener<Response> listener
-            ) {
-                if (request instanceof ListTasksRequest && answer.get() != null) {
-                    answer.get().accept((ActionListener<ListTasksResponse>) listener);
-                } else {
-                    super.doExecute(action, request, listener);
-                }
-            }
-        }, System.currentTimeMillis());
-        ElasticsearchException cause = new ElasticsearchException("simulated");
-        List<Consumer<ActionListener<ListTasksResponse>>> failures = List.of(
-            l -> l.onFailure(cause),
-            // as when the node cannot be reached or does not answer in time
-            l -> l.onResponse(new ListTasksResponse(List.of(), List.of(), List.of(new FailedNodeException(nodeId, "simulated", cause)))),
-            l -> l.onResponse(new ListTasksResponse(List.of(), List.of(new TaskOperationFailure(nodeId, 1, cause)), List.of()))
-        );
-
-        for (var failure : failures) {
-            answer.set(failure);
-            assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-        }
-        answer.set(null);
-        assertThat("the first run that finds the task gone", run(reaper), equalTo(new Result(1, 0, 1, 0)));
-        for (var failure : failures) {
-            answer.set(failure);
-            assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-        }
-        assertThat("the metadata and one page", storedDocuments(writer.id), equalTo(2L));
-
-        answer.set(null);
-        assertThat("without another wait", run(reaper), equalTo(new Result(1, 1, 0, 0)));
-        assertThat(storedDocuments(writer.id), equalTo(0L));
-    }
-
-    /** Only for a running stream, only if it is in the cluster, and no other node. */
-    public void testNodeIsAskedOnceInARunForItsStreamQueries() {
-        expiredStream(1);
-        List<Writer> running = List.of(
-            createStream(streamId(randomNonNegativeLong())),
-            createStream(streamId(randomNonNegativeLong())),
-            createStream(new StreamId(new TaskId("a_node_that_left", randomNonNegativeLong()), UUIDs.randomBase64UUID(random())))
-        );
-        for (Writer writer : running) {
-            setExpiration(writer.id, 0);
-        }
-        List<ListTasksRequest> requests = new CopyOnWriteArrayList<>();
-        ExpiredStreamReaper reaper = reaper(nodeId::equals, new FilterClient(storeClient()) {
-            @Override
-            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
-                ActionType<Response> action,
-                Request request,
-                ActionListener<Response> listener
-            ) {
-                if (request instanceof ListTasksRequest listTasks) {
-                    requests.add(listTasks);
-                }
-                super.doExecute(action, request, listener);
-            }
-        }, System.currentTimeMillis());
-
-        assertThat(run(reaper), equalTo(new Result(4, 1, 3, 0)));
-        assertThat(requests, hasSize(1));
-        assertThat(requests.getFirst().getNodes(), arrayContaining(nodeId));
-        assertThat(requests.getFirst().getActions(), arrayContaining(EsqlStreamQueryAction.NAME));
-
-        assertThat(run(reaper), equalTo(new Result(3, 3, 0, 0)));
-        assertThat("each run asks again", requests, hasSize(2));
-        assertThat(run(reaper), equalTo(new Result(0, 0, 0, 0)));
-        assertThat("no running stream", requests, hasSize(2));
-    }
-
-    /** Nothing says how many pages it has, and they were never refreshed. */
-    public void testRunningStreamWhoseNodeIsGoneIsRemovedByTheSecondRun() {
+    /** Nothing says how many pages it has. */
+    public void testRemovesExpiredRunningStream() {
         int pages = between(0, 10);
         Writer writer = createStream(streamId(randomNonNegativeLong()));
         for (int p = 0; p < pages; p++) {
             writer.append(between(1, 5));
         }
+        String live = createStream(streamId(randomNonNegativeLong())).append(1).id;
         setExpiration(writer.id, 0);
-        String other = completedStream(between(1, 5));
-        ExpiredStreamReaper reaper = reaper(node -> false);
 
-        assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-        assertThat(metadata(writer.id), notNullValue());
-        for (int seq = 0; seq < pages; seq++) {
-            assertThat(pageExists(writer.id, seq), is(true));
-        }
+        assertThat(run(reaper()), equalTo(new Result(1, 1, 0, 0)));
 
-        assertThat(run(reaper), equalTo(new Result(1, 1, 0, 0)));
         assertThat(storedDocuments(writer.id), equalTo(0L));
-        assertThat(metadata(other), notNullValue());
-        assertThat(pageExists(other, 0), is(true));
+        assertThat("the metadata and one page", storedDocuments(live), equalTo(2L));
     }
 
-    public void testRunningStreamWithFinalStatusBeforeTheSecondRunIsRemovedByItsPages() {
-        Writer writer = createStream(streamId(randomNonNegativeLong())).append(2);
+    /** Its query outlives the expiration. Each run removes the pages that were stored since the one before. */
+    public void testPagesStoredAfterTheRemovalOfTheirStreamAreSwept() {
+        Writer writer = createStream(streamId(randomNonNegativeLong())).append(1).append(1);
         setExpiration(writer.id, 0);
-        AtomicBoolean pageSearch = new AtomicBoolean();
-        ExpiredStreamReaper reaper = reaper(node -> false, new FilterClient(storeClient()) {
-            @Override
-            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
-                ActionType<Response> action,
-                Request request,
-                ActionListener<Response> listener
-            ) {
-                if (isPageSearch(request)) {
-                    pageSearch.set(true);
-                }
-                super.doExecute(action, request, listener);
-            }
-        }, System.currentTimeMillis());
-
-        assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-        writer.complete();
+        ExpiredStreamReaper reaper = reaper();
         assertThat(run(reaper), equalTo(new Result(1, 1, 0, 0)));
 
-        assertThat(storedDocuments(writer.id), equalTo(0L));
-        assertThat(pageSearch.get(), is(false));
-    }
-
-    /**
-     * The search of the run returns a final status that the deleter then does not read, as after the loss of the only shard copy that
-     * had it. No run has made sure that the stream has no writer, so it is left, and the runs after it treat it as any running stream.
-     */
-    public void testStreamWhoseFinalStatusIsGoneAfterTheSearchIsLeftAsARunningOne() {
-        Writer writer = createStream(streamId(randomNonNegativeLong())).append(1);
-        // not the epoch, which is what a tombstone stores
-        setExpiration(writer.id, 1);
-        StreamMetadata running = metadata(writer.id);
-        assertThat(running.status(), equalTo(StreamMetadata.Status.RUNNING));
-        writer.complete();
-        AtomicBoolean loseFinalStatus = new AtomicBoolean(true);
-        AtomicBoolean pageSearch = new AtomicBoolean();
-        ExpiredStreamReaper reaper = reaper(node -> false, new FilterClient(storeClient()) {
-            @Override
-            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
-                ActionType<Response> action,
-                Request request,
-                ActionListener<Response> listener
-            ) {
-                if (isPageSearch(request)) {
-                    pageSearch.set(true);
-                }
-                if (request instanceof GetRequest && loseFinalStatus.compareAndSet(true, false)) {
-                    // the read of the deleter, which comes after the search of the run
-                    ActionListener.run(
-                        listener,
-                        l -> storeClient().index(
-                            StreamMetadataDocument.indexRequest(running),
-                            l.delegateFailureAndWrap((next, indexed) -> super.doExecute(action, request, next))
-                        )
-                    );
-                } else {
-                    super.doExecute(action, request, listener);
-                }
+        for (int i = 0; i < 2; i++) {
+            int pages = between(1, 3);
+            for (int p = 0; p < pages; p++) {
+                writer.append(1);
             }
-        }, System.currentTimeMillis());
-
-        assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-        assertThat(loseFinalStatus.get(), is(false));
-        assertThat(pageSearch.get(), is(false));
-        StreamMetadata left = metadata(writer.id);
-        assertThat(left.status(), equalTo(StreamMetadata.Status.RUNNING));
-        assertThat("no tombstone was written", left.expiration().toEpochMilli(), equalTo(1L));
-        assertThat(pageExists(writer.id, 0), is(true));
-
-        // the first run that finds it running only remembers that its task is gone
-        assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-        assertThat(pageSearch.get(), is(false));
-        assertThat(run(reaper), equalTo(new Result(1, 1, 0, 0)));
-        assertThat(pageSearch.get(), is(true));
-        assertThat(storedDocuments(writer.id), equalTo(0L));
-    }
-
-    public void testTaskThatIsFoundAgainStartsOver() {
-        EsqlStreamQueryRequestTask task = registerStreamTask();
-        try {
-            Writer writer = createStream(task.streamId()).append(1);
-            setExpiration(writer.id, 0);
-            AtomicBoolean inCluster = new AtomicBoolean(false);
-            ExpiredStreamReaper reaper = reaper(node -> inCluster.get());
-
-            assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-            // the node is back, and still runs the query
-            inCluster.set(true);
-            assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-            inCluster.set(false);
-            assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-            assertThat(metadata(writer.id), notNullValue());
-            assertThat(run(reaper), equalTo(new Result(1, 1, 0, 0)));
+            assertThat(storedDocuments(writer.id), equalTo((long) pages));
+            assertThat(run(reaper), equalTo(new Result(0, 0, 0, 0, 1)));
             assertThat(storedDocuments(writer.id), equalTo(0L));
-        } finally {
-            unregister(task);
         }
+        assertThat(run(reaper), equalTo(new Result(0, 0, 0, 0)));
+    }
+
+    /** The run that removes the stream leaves them without metadata. */
+    public void testPagesPastTheCountOfAStreamAreSweptByTheNextRun() {
+        String id = expiredStream(2);
+        copyPage(id, 1, 2);
+        copyPage(id, 1, 5);
+        ExpiredStreamReaper reaper = reaper();
+
+        assertThat(run(reaper), equalTo(new Result(1, 1, 0, 0)));
+        assertThat("the two pages past the count", storedDocuments(id), equalTo(2L));
+
+        assertThat(run(reaper), equalTo(new Result(0, 0, 0, 0, 1)));
+        assertThat(storedDocuments(id), equalTo(0L));
+    }
+
+    public void testSweepsEveryStreamWithoutMetadataAndLeavesTheOthers() {
+        int count = between(3, 8);
+        List<String> withoutMetadata = new ArrayList<>();
+        List<String> live = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            withoutMetadata.add(streamWithoutMetadata(between(1, 3)));
+            live.add(randomBoolean() ? completedStream(between(0, 2)) : createStream(streamId(randomNonNegativeLong())).id);
+        }
+        // its first page is gone too
+        storeClient().prepareDelete(EsqlStreamResultsIndexDescriptor.INDEX, pageId(withoutMetadata.getFirst(), 0))
+            .setRouting(withoutMetadata.getFirst())
+            .get();
+        withoutMetadata.add(streamWithoutMetadata(1));
+        String expired = expiredStream(1);
+        List<Long> stored = live.stream().map(this::storedDocuments).toList();
+        long expectedSwept = withoutMetadata.stream().filter(id -> storedDocuments(id) > 0).count();
+
+        Result result = run(
+            new ExpiredStreamReaper(
+                "the test",
+                storeClient(),
+                () -> false,
+                System::currentTimeMillis,
+                StreamMetrics.NOOP,
+                2,
+                between(1, 3),
+                100
+            )
+        );
+
+        assertThat(result, equalTo(new Result(1, 1, 0, 0, (int) expectedSwept)));
+        assertThat(storedDocuments(expired), equalTo(0L));
+        for (String id : withoutMetadata) {
+            assertThat(storedDocuments(id), equalTo(0L));
+        }
+        assertThat(live.stream().map(this::storedDocuments).toList(), equalTo(stored));
+    }
+
+    /** Every kind of document that the index can hold. What an expired stream leaves behind is gone after the second run. */
+    public void testOnlyLiveStreamsAreLeft() {
+        List<String> gone = new ArrayList<>();
+        Map<String, Long> live = new HashMap<>();
+        for (boolean expired : new boolean[] { true, false }) {
+            List<String> ids = new ArrayList<>();
+            for (StreamMetadata.Status status : StreamMetadata.Status.values()) {
+                for (int pages : new int[] { 0, between(1, 4) }) {
+                    ids.add(streamWithStatus(status, pages));
+                }
+                // some of its pages are gone, as after a run that failed
+                String inPart = streamWithStatus(status, 3);
+                storeClient().prepareDelete(EsqlStreamResultsIndexDescriptor.INDEX, pageId(inPart, between(0, 2))).setRouting(inPart).get();
+                ids.add(inPart);
+                // it has pages that its metadata does not know of
+                String pastTheCount = streamWithStatus(status, 2);
+                copyPage(pastTheCount, 1, 2);
+                copyPage(pastTheCount, 1, between(3, 1000));
+                ids.add(pastTheCount);
+            }
+            for (String id : ids) {
+                if (expired) {
+                    setExpiration(id, randomBoolean() ? 0 : System.currentTimeMillis() - 1);
+                    gone.add(id);
+                } else {
+                    live.put(id, storedDocuments(id));
+                }
+            }
+        }
+        for (StreamMetadata.Status status : StreamMetadata.Status.values()) {
+            String id = streamWithStatus(status, between(1, 4));
+            storeClient().prepareDelete(EsqlStreamResultsIndexDescriptor.INDEX, id).setRouting(id).get();
+            gone.add(id);
+        }
+        RecordingMeterRegistry registry = new RecordingMeterRegistry();
+        ExpiredStreamReaper reaper = new ExpiredStreamReaper(
+            "the test",
+            storeClient(),
+            () -> false,
+            System::currentTimeMillis,
+            new StreamMetrics(registry)
+        );
+
+        int statuses = StreamMetadata.Status.values().length;
+        assertThat(run(reaper), equalTo(new Result(4 * statuses, 4 * statuses, 0, 0, statuses)));
+        // a running stream has no count: its pages were all found by the first run
+        assertThat("the pages past the count", run(reaper), equalTo(new Result(0, 0, 0, 0, statuses - 1)));
+        assertThat(run(reaper), equalTo(new Result(0, 0, 0, 0)));
+
+        for (String id : gone) {
+            assertThat(storedDocuments(id), equalTo(0L));
+        }
+        live.forEach((id, documents) -> assertThat(storedDocuments(id), equalTo(documents)));
+        assertThat("nothing else is stored", allDocuments(), equalTo(live.values().stream().mapToLong(Long::longValue).sum()));
+        assertThat(counted(registry, StreamMetrics.REAPER_DELETED_TOTAL), equalTo(4L * statuses));
+        assertThat(counted(registry, StreamMetrics.REAPER_SWEPT_TOTAL), equalTo(2L * statuses - 1));
+        assertThat(counted(registry, StreamMetrics.REAPER_FAILURES_TOTAL), equalTo(0L));
     }
 
     /** With every status, a stream that ended or lost its writer before it stored a page. */
@@ -557,10 +407,8 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         for (String id : ids) {
             setExpiration(id, 0);
         }
-        ExpiredStreamReaper reaper = reaper(node -> true);
 
-        assertThat("the running one is seen for the first time", run(reaper), equalTo(new Result(4, 3, 1, 0)));
-        assertThat(run(reaper), equalTo(new Result(1, 1, 0, 0)));
+        assertThat(run(reaper()), equalTo(new Result(4, 4, 0, 0)));
 
         for (String id : ids) {
             assertThat(storedDocuments(id), equalTo(0L));
@@ -576,13 +424,318 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
             setExpiration(id, 0);
             storeClient().prepareDelete(EsqlStreamResultsIndexDescriptor.INDEX, pageId(id, between(0, 2))).setRouting(id).get();
         }
-        ExpiredStreamReaper reaper = reaper(node -> true);
 
-        assertThat(run(reaper), equalTo(new Result(2, 1, 1, 0)));
-        assertThat(run(reaper), equalTo(new Result(1, 1, 0, 0)));
+        assertThat(run(reaper()), equalTo(new Result(2, 2, 0, 0)));
 
         assertThat(storedDocuments(finished.id), equalTo(0L));
         assertThat(storedDocuments(running.id), equalTo(0L));
+    }
+
+    /** The search of the sweep can be behind. */
+    public void testStreamWhoseMetadataTheSweepDoesNotSeeYetIsLeft() throws IOException {
+        String id = completedStream(2);
+        StreamMetadata metadata = metadata(id);
+        storeClient().prepareDelete(EsqlStreamResultsIndexDescriptor.INDEX, id).setRouting(id).get();
+        indicesAdmin().prepareRefresh(EsqlStreamResultsIndexDescriptor.INDEX).get();
+        storeClient().index(StreamMetadataDocument.indexRequest(metadata)).actionGet(SAFE_AWAIT_TIMEOUT);
+        AtomicInteger gets = new AtomicInteger();
+        // the run does not refresh
+        Client client = new FilterClient(answeringRefreshes(new BroadcastResponse(6, 5, 0, List.of()))) {
+            @Override
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (request instanceof GetRequest) {
+                    gets.incrementAndGet();
+                }
+                super.doExecute(action, request, listener);
+            }
+        };
+
+        assertThat(run(reaper(client, System.currentTimeMillis())), equalTo(new Result(0, 0, 0, 0)));
+
+        assertThat("the sweep looked for the metadata", gets.get(), equalTo(1));
+        assertThat("the metadata and two pages", storedDocuments(id), equalTo(3L));
+    }
+
+    /** A node may not have the index for a moment. Every stream would look as if it had no metadata. */
+    public void testSweepThatDoesNotFindTheIndexLeavesThePages() {
+        String id = streamWithoutMetadata(2);
+        AtomicBoolean fail = new AtomicBoolean(true);
+        ExpiredStreamReaper reaper = reaper(new FilterClient(storeClient()) {
+            @Override
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (request instanceof GetRequest && fail.get()) {
+                    listener.onFailure(new IndexNotFoundException(EsqlStreamResultsIndexDescriptor.INDEX));
+                } else {
+                    super.doExecute(action, request, listener);
+                }
+            }
+        }, System.currentTimeMillis());
+
+        assertThat(run(reaper), equalTo(new Result(0, 0, 0, 1)));
+        assertThat(storedDocuments(id), equalTo(2L));
+
+        fail.set(false);
+        assertThat(run(reaper), equalTo(new Result(0, 0, 0, 0, 1)));
+        assertThat(storedDocuments(id), equalTo(0L));
+    }
+
+    /** It may have seen a page of a stream and not its metadata yet. */
+    public void testSweepThatTimedOutIsAFailureOfTheRunAndRemovesNothing() {
+        String id = streamWithoutMetadata(2);
+        String expired = expiredStream(1);
+        AtomicReference<UnaryOperator<SearchResponseUtils.SearchResponseBuilder>> change = new AtomicReference<>(r -> r.timedOut(true));
+        ExpiredStreamReaper reaper = reaper(changingResponses(ExpiredStreamReaperIT::isSweep, change), System.currentTimeMillis());
+
+        assertThat(safeAwaitFailure(Result.class, reaper::runOnce), instanceOf(ElasticsearchTimeoutException.class));
+        assertThat("the expired streams come first", storedDocuments(expired), equalTo(0L));
+        assertThat(storedDocuments(id), equalTo(2L));
+
+        // a shard that did not answer hides its streams, and says nothing about the others
+        change.set(r -> r.shards(6, 5, 0).shardFailures(new ShardSearchFailure(new ElasticsearchException("simulated"))));
+        assertThat(run(reaper), equalTo(new Result(0, 0, 0, 0, 1)));
+        assertThat(storedDocuments(id), equalTo(0L));
+    }
+
+    public void testSweepEndsAfterAsManyStreamsAsTheLimitOfTheRun() {
+        int limit = between(1, 3);
+        List<String> ids = new ArrayList<>();
+        for (int i = 0; i < limit + 2; i++) {
+            ids.add(streamWithoutMetadata(1));
+        }
+        for (boolean fail : new boolean[] { true, false }) {
+            ExpiredStreamReaper reaper = new ExpiredStreamReaper(
+                "the test",
+                failing(TransportBulkAction.TYPE, new AtomicBoolean(fail)),
+                () -> false,
+                System::currentTimeMillis,
+                StreamMetrics.NOOP,
+                2,
+                between(1, 5),
+                limit
+            );
+            assertThat(run(reaper), equalTo(fail ? new Result(0, 0, 0, limit) : new Result(0, 0, 0, 0, limit)));
+            assertThat(ids.stream().filter(id -> storedDocuments(id) > 0).count(), equalTo(fail ? limit + 2L : 2L));
+        }
+    }
+
+    public void testStoppedRunEndsBeforeTheNextSearchOfTheSweep() {
+        List<String> ids = List.of(streamWithoutMetadata(1), streamWithoutMetadata(1), streamWithoutMetadata(1));
+        AtomicBoolean stopped = new AtomicBoolean(false);
+        ExpiredStreamReaper reaper = new ExpiredStreamReaper("the test", new FilterClient(storeClient()) {
+            @Override
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (isSweep(request)) {
+                    // stopped while the first search of the sweep is on its way
+                    stopped.set(true);
+                }
+                super.doExecute(action, request, listener);
+            }
+        }, stopped::get, System::currentTimeMillis, StreamMetrics.NOOP, 2, 1, ExpiredStreamReaper.MAX_STREAMS_PER_RUN);
+
+        assertThat(run(reaper), equalTo(new Result(0, 0, 0, 0, 1)));
+        assertThat(ids.stream().filter(id -> storedDocuments(id) > 0).count(), equalTo(2L));
+    }
+
+    public void testStreamThatCannotBeSweptDoesNotStopTheOthers() {
+        String failing = streamWithoutMetadata(1);
+        List<String> others = List.of(streamWithoutMetadata(1), streamWithoutMetadata(1), streamWithoutMetadata(1));
+        AtomicBoolean fail = new AtomicBoolean(true);
+        ExpiredStreamReaper reaper = reaper(new FilterClient(storeClient()) {
+            @Override
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (fail.get() && request instanceof BulkRequest bulk && bulk.requests().getFirst().id().equals(pageId(failing, 0))) {
+                    listener.onFailure(new ElasticsearchException("simulated failure of a bulk of pages"));
+                } else {
+                    super.doExecute(action, request, listener);
+                }
+            }
+        }, System.currentTimeMillis());
+
+        assertThat(run(reaper), equalTo(new Result(0, 0, 0, 1, 3)));
+        for (String id : others) {
+            assertThat(storedDocuments(id), equalTo(0L));
+        }
+        assertThat(storedDocuments(failing), equalTo(1L));
+
+        fail.set(false);
+        assertThat(run(reaper), equalTo(new Result(0, 0, 0, 0, 1)));
+        assertThat(storedDocuments(failing), equalTo(0L));
+    }
+
+    public void testRunningStreamWhosePagesCannotBeFoundOrDeletedKeepsItsMetadata() {
+        for (boolean search : new boolean[] { true, false }) {
+            Writer writer = createStream(streamId(randomNonNegativeLong())).append(2).append(2);
+            setExpiration(writer.id, 0);
+            AtomicBoolean fail = new AtomicBoolean(true);
+            ExpiredStreamReaper reaper = reaper(new FilterClient(storeClient()) {
+                @Override
+                protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                    ActionType<Response> action,
+                    Request request,
+                    ActionListener<Response> listener
+                ) {
+                    if (fail.get() && (search ? isPageSearch(request) : request instanceof BulkRequest)) {
+                        listener.onFailure(new ElasticsearchException("simulated failure"));
+                    } else {
+                        super.doExecute(action, request, listener);
+                    }
+                }
+            }, System.currentTimeMillis());
+
+            assertThat("search: " + search, run(reaper), equalTo(new Result(1, 0, 0, 1)));
+            assertThat("the metadata and two pages", storedDocuments(writer.id), equalTo(3L));
+
+            fail.set(false);
+            assertThat(run(reaper), equalTo(new Result(1, 1, 0, 0)));
+            assertThat(storedDocuments(writer.id), equalTo(0L));
+        }
+    }
+
+    /** It answers with the pages it found, but there may be more. */
+    public void testPageSearchThatMayMissPagesKeepsTheMetadata() {
+        Writer writer = createStream(streamId(randomNonNegativeLong())).append(1).append(1);
+        setExpiration(writer.id, 0);
+        AtomicReference<UnaryOperator<SearchResponseUtils.SearchResponseBuilder>> change = new AtomicReference<>();
+        ExpiredStreamReaper reaper = reaper(changingResponses(ExpiredStreamReaperIT::isPageSearch, change), System.currentTimeMillis());
+
+        ShardSearchFailure failure = new ShardSearchFailure(new ElasticsearchException("simulated failure of a shard"));
+        List<UnaryOperator<SearchResponseUtils.SearchResponseBuilder>> answers = List.of(
+            response -> response.shards(1, 1, 0).timedOut(true),
+            response -> response.shards(1, 0, 0).shardFailures(failure),
+            response -> response.shards(1, 0, 0)
+        );
+        for (var answer : answers) {
+            change.set(answer);
+            assertThat(run(reaper), equalTo(new Result(1, 0, 0, 1)));
+            assertThat("the metadata and two pages", storedDocuments(writer.id), equalTo(3L));
+        }
+
+        change.set(null);
+        assertThat(run(reaper), equalTo(new Result(1, 1, 0, 0)));
+        assertThat(storedDocuments(writer.id), equalTo(0L));
+    }
+
+    /** It is no proof that the pages are gone: a node may not have the index for a moment. */
+    public void testIndexNotFoundWhileDeletingPagesKeepsTheMetadata() {
+        String finished = expiredStream(2);
+        Writer running = createStream(streamId(randomNonNegativeLong())).append(1).append(1);
+        setExpiration(running.id, 0);
+        AtomicBoolean fail = new AtomicBoolean(true);
+        ExpiredStreamReaper reaper = reaper(new FilterClient(storeClient()) {
+            @Override
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (fail.get() && (request instanceof BulkRequest || isPageSearch(request))) {
+                    listener.onFailure(new IndexNotFoundException(EsqlStreamResultsIndexDescriptor.INDEX));
+                } else {
+                    super.doExecute(action, request, listener);
+                }
+            }
+        }, System.currentTimeMillis());
+
+        assertThat(run(reaper), equalTo(new Result(2, 0, 0, 2)));
+        assertThat("the metadata and two pages", storedDocuments(finished), equalTo(3L));
+        assertThat("the metadata and two pages", storedDocuments(running.id), equalTo(3L));
+
+        fail.set(false);
+        assertThat(run(reaper), equalTo(new Result(2, 2, 0, 0)));
+        assertThat(storedDocuments(finished), equalTo(0L));
+        assertThat(storedDocuments(running.id), equalTo(0L));
+    }
+
+    /** The stream counts as a failure once, the sweep has nothing to look at, and the next run finds nothing. */
+    public void testIndexDeletedDuringTheRun() {
+        expiredStream(1);
+        AtomicBoolean deleteIndex = new AtomicBoolean(true);
+        ExpiredStreamReaper reaper = reaper(new FilterClient(storeClient()) {
+            @Override
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (request instanceof BulkRequest && deleteIndex.compareAndSet(true, false)) {
+                    // deleting the index blocks, which the thread that answered the search must not do
+                    threadPool().generic().execute(ActionRunnable.wrap(listener, l -> {
+                        storeClient().admin().indices().prepareDelete(EsqlStreamResultsIndexDescriptor.INDEX).get();
+                        super.doExecute(action, request, l);
+                    }));
+                } else {
+                    super.doExecute(action, request, listener);
+                }
+            }
+        }, System.currentTimeMillis());
+
+        assertThat(run(reaper), equalTo(new Result(1, 0, 0, 1)));
+        assertThat("the index was deleted", deleteIndex.get(), is(false));
+        assertThat(run(reaper), equalTo(new Result(0, 0, 0, 0)));
+    }
+
+    /** As {@link #testRemovesExpiredStreamsWithoutExpensiveQueries}, for the search for pages and for the sweep. */
+    public void testRemovesRunningStreamAndSweepsWithoutExpensiveQueries() {
+        Writer writer = createStream(streamId(randomNonNegativeLong())).append(1).append(1);
+        setExpiration(writer.id, 0);
+        String withoutMetadata = streamWithoutMetadata(2);
+
+        updateClusterSettings(Settings.builder().put(SearchService.ALLOW_EXPENSIVE_QUERIES.getKey(), false));
+        try {
+            assertThat(run(reaper()), equalTo(new Result(1, 1, 0, 0, 1)));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(SearchService.ALLOW_EXPENSIVE_QUERIES.getKey()));
+        }
+
+        assertThat(storedDocuments(writer.id), equalTo(0L));
+        assertThat(storedDocuments(withoutMetadata), equalTo(0L));
+    }
+
+    /** As when the primary of shard 0 moves during a run. */
+    public void testTwoReapersAtOnce() {
+        List<String> ids = new ArrayList<>();
+        int ended = between(2, 5);
+        for (int i = 0; i < ended; i++) {
+            ids.add(expiredStream(between(0, 5)));
+        }
+        int running = between(1, 3);
+        for (int i = 0; i < running; i++) {
+            Writer writer = createStream(streamId(randomNonNegativeLong())).append(1).append(1);
+            setExpiration(writer.id, 0);
+            ids.add(writer.id);
+            ids.add(streamWithoutMetadata(between(1, 5)));
+        }
+        String live = completedStream(3);
+
+        PlainActionFuture<Result> firstRun = new PlainActionFuture<>();
+        PlainActionFuture<Result> secondRun = new PlainActionFuture<>();
+        reaper().runOnce(firstRun);
+        reaper().runOnce(secondRun);
+        firstRun.actionGet(SAFE_AWAIT_TIMEOUT);
+        secondRun.actionGet(SAFE_AWAIT_TIMEOUT);
+
+        // what the two left to each other
+        run(reaper());
+        for (String id : ids) {
+            assertThat(storedDocuments(id), equalTo(0L));
+        }
+        assertThat("the metadata and three pages", storedDocuments(live), equalTo(4L));
     }
 
     public void testSeveralSearchesAndTheLimitOfARun() {
@@ -595,12 +748,11 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         ExpiredStreamReaper reaper = new ExpiredStreamReaper(
             "the test",
             storeClient(),
-            node -> true,
             () -> false,
             System::currentTimeMillis,
-            relativeMillis::get,
             StreamMetrics.NOOP,
             2,
+            between(1, 5),
             limit
         );
 
@@ -616,54 +768,17 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         }
     }
 
-    /** The run still reaches every stream it can remove, wherever the search order puts it. */
-    public void testSkippedStreamsDoNotUseUpTheLimitOfARun() {
-        int limit = between(2, 4);
-        int running = limit + between(1, 3);
-        List<String> skipped = new ArrayList<>();
-        for (int i = 0; i < running; i++) {
-            Writer writer = createStream(streamId(randomNonNegativeLong()));
-            setExpiration(writer.id, 0);
-            skipped.add(writer.id);
-        }
-        // fewer than the limit, so that the run goes through every stream
-        List<String> expired = new ArrayList<>();
-        for (int i = 0; i < limit - 1; i++) {
-            expired.add(expiredStream(between(0, 2)));
-        }
-        ExpiredStreamReaper reaper = new ExpiredStreamReaper(
-            "the test",
-            storeClient(),
-            node -> true,
-            () -> false,
-            System::currentTimeMillis,
-            relativeMillis::get,
-            StreamMetrics.NOOP,
-            2,
-            limit
-        );
-
-        assertThat(run(reaper), equalTo(new Result(running + expired.size(), expired.size(), running, 0)));
-        for (String id : expired) {
-            assertThat(storedDocuments(id), equalTo(0L));
-        }
-        for (String id : skipped) {
-            assertThat(metadata(id), notNullValue());
-        }
-    }
-
     /** A search for 0 streams answers without hits, which are as many as it asked for. The run ends all the same. */
     public void testSearchWithoutHitsEndsTheRun() {
         String id = expiredStream(between(0, 2));
         ExpiredStreamReaper reaper = new ExpiredStreamReaper(
             "the test",
             storeClient(),
-            node -> true,
             () -> false,
             System::currentTimeMillis,
-            relativeMillis::get,
             StreamMetrics.NOOP,
             0,
+            between(1, 5),
             1
         );
 
@@ -671,7 +786,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         assertThat(metadata(id), notNullValue());
     }
 
-    /** As {@link #testSkippedStreamsDoNotUseUpTheLimitOfARun}, for the streams whose removal fails. */
+    /** The run still reaches every stream it can remove, wherever the search order puts it. */
     public void testFailedStreamsDoNotUseUpTheLimitOfARun() {
         int limit = between(3, 5);
         // fewer of each than the limit, so that the run goes through every stream
@@ -699,7 +814,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
                     super.doExecute(action, request, listener);
                 }
             }
-        }, node -> true, () -> false, System::currentTimeMillis, relativeMillis::get, StreamMetrics.NOOP, 2, limit);
+        }, () -> false, System::currentTimeMillis, StreamMetrics.NOOP, 2, between(1, 5), limit);
 
         assertThat(run(reaper), equalTo(new Result(failing.size() + expired.size(), expired.size(), 0, failing.size())));
         for (String id : expired) {
@@ -719,11 +834,10 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         ExpiredStreamReaper reaper = new ExpiredStreamReaper(
             "the test",
             failing(TransportBulkAction.TYPE, new AtomicBoolean(true)),
-            node -> true,
             () -> false,
             System::currentTimeMillis,
-            relativeMillis::get,
             StreamMetrics.NOOP,
+            between(1, 5),
             between(1, 5),
             limit
         );
@@ -745,15 +859,14 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         for (String id : ids) {
             setExpiration(id, farFuture());
         }
-        Client client = answeringRefreshes(new AtomicReference<>(new BroadcastResponse(6, 5, 0, List.of())), new AtomicInteger());
+        Client client = answeringRefreshes(new BroadcastResponse(6, 5, 0, List.of()));
         ExpiredStreamReaper reaper = new ExpiredStreamReaper(
             "the test",
             client,
-            node -> true,
             () -> false,
             System::currentTimeMillis,
-            relativeMillis::get,
             StreamMetrics.NOOP,
+            between(1, 5),
             between(1, 5),
             limit
         );
@@ -761,156 +874,6 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         assertThat(run(reaper), equalTo(new Result(limit, 0, limit, 0)));
         for (String id : ids) {
             assertThat(metadata(id), notNullValue());
-        }
-    }
-
-    /** It is no proof that the pages are gone: a node may not have the index for a moment. */
-    public void testIndexNotFoundWhileDeletingPagesKeepsTheMetadata() {
-        String finished = expiredStream(2);
-        Writer running = createStream(streamId(randomNonNegativeLong())).append(1).append(1);
-        setExpiration(running.id, 0);
-        AtomicBoolean fail = new AtomicBoolean(false);
-        ExpiredStreamReaper reaper = reaper(node -> false, new FilterClient(storeClient()) {
-            @Override
-            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
-                ActionType<Response> action,
-                Request request,
-                ActionListener<Response> listener
-            ) {
-                IndexNotFoundException notFound = new IndexNotFoundException(EsqlStreamResultsIndexDescriptor.INDEX);
-                if (fail.get() && request instanceof BulkRequest bulk) {
-                    // as when the primary cannot be reached until the bulk times out
-                    BulkItemResponse[] items = new BulkItemResponse[bulk.requests().size()];
-                    for (int i = 0; i < items.length; i++) {
-                        DocWriteRequest<?> delete = bulk.requests().get(i);
-                        items[i] = BulkItemResponse.failure(
-                            i,
-                            delete.opType(),
-                            new BulkItemResponse.Failure(delete.index(), delete.id(), notFound)
-                        );
-                    }
-                    @SuppressWarnings("unchecked") // the response of a bulk is a BulkResponse
-                    Response response = (Response) new BulkResponse(items, 1);
-                    listener.onResponse(response);
-                } else if (fail.get() && isPageSearch(request)) {
-                    listener.onFailure(notFound);
-                } else {
-                    super.doExecute(action, request, listener);
-                }
-            }
-        }, System.currentTimeMillis());
-        fail.set(true);
-        assertThat("the running stream is seen for the first time", run(reaper), equalTo(new Result(2, 0, 1, 1)));
-        assertThat(run(reaper), equalTo(new Result(2, 0, 0, 2)));
-        assertThat("the metadata and two pages", storedDocuments(finished), equalTo(3L));
-        assertThat("the metadata and two pages", storedDocuments(running.id), equalTo(3L));
-
-        fail.set(false);
-        assertThat(run(reaper), equalTo(new Result(2, 2, 0, 0)));
-        assertThat(storedDocuments(finished), equalTo(0L));
-        assertThat(storedDocuments(running.id), equalTo(0L));
-    }
-
-    /** The stream counts as a failure once, and the next run finds nothing. */
-    public void testIndexDeletedDuringTheRun() {
-        for (boolean finalStatus : new boolean[] { true, false }) {
-            Writer writer = createStream(streamId(randomNonNegativeLong())).append(1);
-            if (finalStatus) {
-                writer.complete();
-            }
-            setExpiration(writer.id, 0);
-            AtomicBoolean deleteIndex = new AtomicBoolean(true);
-            ExpiredStreamReaper reaper = reaper(node -> false, new FilterClient(storeClient()) {
-                @Override
-                protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
-                    ActionType<Response> action,
-                    Request request,
-                    ActionListener<Response> listener
-                ) {
-                    boolean removesPages = request instanceof BulkRequest || isPageSearch(request);
-                    if (removesPages && deleteIndex.compareAndSet(true, false)) {
-                        // deleting the index blocks, which the thread that answered the search must not do
-                        threadPool().generic().execute(ActionRunnable.wrap(listener, l -> {
-                            storeClient().admin().indices().prepareDelete(EsqlStreamResultsIndexDescriptor.INDEX).get();
-                            super.doExecute(action, request, l);
-                        }));
-                    } else {
-                        super.doExecute(action, request, listener);
-                    }
-                }
-            }, System.currentTimeMillis());
-
-            if (finalStatus == false) {
-                assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-            }
-            assertThat("final status: " + finalStatus, run(reaper), equalTo(new Result(1, 0, 0, 1)));
-            assertThat("the index was deleted", deleteIndex.get(), is(false));
-            assertThat(run(reaper), equalTo(new Result(0, 0, 0, 0)));
-        }
-    }
-
-    /**
-     * What {@link StreamResultsMaintenanceService} hands to its reaper: the cluster nodes, a monotonic clock and the metrics. The services
-     * of the nodes only run every hour here.
-     */
-    public void testServiceRemovesAStreamOnceItsNodeHasBeenGoneLongEnough() throws Exception {
-        EsqlStreamQueryRequestTask task = registerStreamTask();
-        Writer running = createStream(task.streamId()).append(1);
-        StreamId ofNodeThatLeft = new StreamId(
-            new TaskId(UUIDs.randomBase64UUID(random()), randomNonNegativeLong()),
-            UUIDs.randomBase64UUID(random())
-        );
-        Writer abandoned = createStream(ofNodeThatLeft).append(1);
-        setExpiration(running.id, 0);
-        setExpiration(abandoned.id, 0);
-
-        AtomicLong shift = new AtomicLong();
-        TestThreadPool threadPool = new TestThreadPool(getTestName()) {
-            @Override
-            public long relativeTimeInMillis() {
-                return super.relativeTimeInMillis() + shift.get();
-            }
-        };
-        RecordingMeterRegistry registry = new RecordingMeterRegistry();
-        ClusterState state = internalCluster().getInstance(ClusterService.class, nodeName).state();
-        String primaryNodeId = state.routingTable(ProjectId.DEFAULT)
-            .index(EsqlStreamResultsIndexDescriptor.INDEX)
-            .shard(0)
-            .primaryShard()
-            .currentNodeId();
-        String primaryNodeName = state.nodes().get(primaryNodeId).getName();
-        StreamResultsMaintenanceService service = new StreamResultsMaintenanceService(
-            internalCluster().getInstance(ClusterService.class, primaryNodeName),
-            primaryNodeId,
-            Settings.builder().put(StreamResultsMaintenanceService.STREAM_RESULTS_CLEANUP_INTERVAL_SETTING.getKey(), "1s").build(),
-            threadPool,
-            client(primaryNodeName),
-            new StreamMetrics(registry)
-        );
-        try {
-            service.start();
-            service.clusterChanged(new ClusterChangedEvent(getTestName(), state, ClusterState.EMPTY_STATE));
-
-            // each one shows that a run has gone through the others too
-            for (long removed = 1; removed <= 2; removed++) {
-                long expected = removed;
-                expiredStream(1);
-                assertBusy(() -> assertThat(counted(registry, StreamMetrics.REAPER_DELETED_TOTAL), equalTo(expected)));
-            }
-            assertThat("the metadata and one page", storedDocuments(abandoned.id), equalTo(2L));
-
-            shift.set(ExpiredStreamReaper.TASK_GONE_WAIT.millis());
-            assertBusy(() -> {
-                assertThat(counted(registry, StreamMetrics.REAPER_DELETED_TOTAL), equalTo(3L));
-                assertThat(storedDocuments(abandoned.id), equalTo(0L));
-            });
-            expiredStream(1);
-            assertBusy(() -> assertThat(counted(registry, StreamMetrics.REAPER_DELETED_TOTAL), equalTo(4L)));
-            assertThat("its task runs", storedDocuments(running.id), equalTo(2L));
-        } finally {
-            service.close();
-            terminate(threadPool);
-            unregister(task);
         }
     }
 
@@ -928,20 +891,12 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
                 Request request,
                 ActionListener<Response> listener
             ) {
-                if (request instanceof SearchRequest) {
+                if (request instanceof SearchRequest && isSweep(request) == false) {
                     searches.incrementAndGet();
                 }
                 super.doExecute(action, request, listener);
             }
-        },
-            node -> true,
-            () -> false,
-            System::currentTimeMillis,
-            relativeMillis::get,
-            StreamMetrics.NOOP,
-            2,
-            ExpiredStreamReaper.MAX_STREAMS_PER_RUN
-        );
+        }, () -> false, System::currentTimeMillis, StreamMetrics.NOOP, 2, between(1, 5), ExpiredStreamReaper.MAX_STREAMS_PER_RUN);
 
         updateClusterSettings(Settings.builder().put(SearchService.ALLOW_EXPENSIVE_QUERIES.getKey(), false));
         try {
@@ -963,7 +918,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         String failing = expiredStream(between(1, 5));
         List<String> others = List.of(expiredStream(between(1, 5)), expiredStream(0), expiredStream(between(1, 5)));
         AtomicBoolean fail = new AtomicBoolean(true);
-        ExpiredStreamReaper reaper = reaper(node -> true, new FilterClient(storeClient()) {
+        ExpiredStreamReaper reaper = reaper(new FilterClient(storeClient()) {
             @Override
             protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
                 ActionType<Response> action,
@@ -989,412 +944,6 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         assertThat(storedDocuments(failing), equalTo(0L));
     }
 
-    public void testRunningStreamWhosePagesCannotBeFoundOrDeletedKeepsItsMetadata() {
-        for (boolean search : new boolean[] { true, false }) {
-            Writer writer = createStream(streamId(randomNonNegativeLong())).append(2).append(2);
-            setExpiration(writer.id, 0);
-            AtomicBoolean fail = new AtomicBoolean(true);
-            ExpiredStreamReaper reaper = reaper(node -> false, new FilterClient(storeClient()) {
-                @Override
-                protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
-                    ActionType<Response> action,
-                    Request request,
-                    ActionListener<Response> listener
-                ) {
-                    if (fail.get() && (search ? isPageSearch(request) : request instanceof BulkRequest)) {
-                        listener.onFailure(new ElasticsearchException("simulated failure"));
-                    } else {
-                        super.doExecute(action, request, listener);
-                    }
-                }
-            }, System.currentTimeMillis());
-
-            assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-            assertThat("search: " + search, run(reaper), equalTo(new Result(1, 0, 0, 1)));
-            assertThat("the metadata and two pages", storedDocuments(writer.id), equalTo(3L));
-
-            fail.set(false);
-            assertThat(run(reaper), equalTo(new Result(1, 1, 0, 0)));
-            assertThat(storedDocuments(writer.id), equalTo(0L));
-        }
-    }
-
-    public void testRemovesRunningStreamWithoutExpensiveQueries() {
-        Writer writer = createStream(streamId(randomNonNegativeLong())).append(1).append(1);
-        setExpiration(writer.id, 0);
-        ExpiredStreamReaper reaper = reaper(node -> true);
-
-        updateClusterSettings(Settings.builder().put(SearchService.ALLOW_EXPENSIVE_QUERIES.getKey(), false));
-        try {
-            assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-            assertThat(run(reaper), equalTo(new Result(1, 1, 0, 0)));
-        } finally {
-            updateClusterSettings(Settings.builder().putNull(SearchService.ALLOW_EXPENSIVE_QUERIES.getKey()));
-        }
-
-        assertThat(storedDocuments(writer.id), equalTo(0L));
-    }
-
-    /**
-     * The search may miss pages then, and they would stay without metadata. An unavailable shard is not counted as failed, it is only
-     * missing from the successful ones.
-     */
-    public void testRunningStreamIsLeftByARunWhoseRefreshMissedAShard() {
-        Writer writer = createStream(streamId(randomNonNegativeLong())).append(1);
-        setExpiration(writer.id, 0);
-        AtomicReference<BroadcastResponse> incomplete = new AtomicReference<>();
-        ExpiredStreamReaper reaper = reaper(node -> false, answeringRefreshes(incomplete, new AtomicInteger()), System.currentTimeMillis());
-
-        assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-        // a page that no refresh has made searchable yet
-        writer.append(1);
-
-        for (BroadcastResponse response : List.of(new BroadcastResponse(6, 5, 1, List.of()), new BroadcastResponse(6, 5, 0, List.of()))) {
-            incomplete.set(response);
-            assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-            assertThat(metadata(writer.id), notNullValue());
-            assertThat(pageExists(writer.id, 0), is(true));
-            assertThat(pageExists(writer.id, 1), is(true));
-        }
-
-        incomplete.set(null);
-        assertThat(run(reaper), equalTo(new Result(1, 1, 0, 0)));
-        assertThat(storedDocuments(writer.id), equalTo(0L));
-    }
-
-    /** A running stream that is left because the second refresh missed a shard copy has had no try. So it does not count. */
-    public void testStreamLeftAfterAnIncompleteRefreshDoesNotUseUpTheLimitOfARun() {
-        Writer one = createStream(streamId(randomNonNegativeLong())).append(1);
-        Writer other = createStream(streamId(randomNonNegativeLong())).append(1);
-        // a search returns the streams in the order of their ids
-        Writer first = one.id.compareTo(other.id) < 0 ? one : other;
-        Writer second = first == one ? other : one;
-        setExpiration(first.id, 0);
-        setExpiration(second.id, 0);
-        AtomicReference<BroadcastResponse> incomplete = new AtomicReference<>();
-        ExpiredStreamReaper reaper = new ExpiredStreamReaper(
-            "the test",
-            answeringRefreshes(incomplete, new AtomicInteger()),
-            node -> false,
-            () -> false,
-            System::currentTimeMillis,
-            relativeMillis::get,
-            StreamMetrics.NOOP,
-            between(1, 5),
-            1
-        );
-        assertThat("the nodes of both are seen gone for the first time", run(reaper), equalTo(new Result(2, 0, 2, 0)));
-
-        second.complete();
-        // the search sees the final status from here on
-        indicesAdmin().prepareRefresh(EsqlStreamResultsIndexDescriptor.INDEX).get();
-        incomplete.set(new BroadcastResponse(6, 5, 0, List.of()));
-
-        assertThat("the first is left without a try, so the run goes on", run(reaper), equalTo(new Result(2, 1, 1, 0)));
-        assertThat(metadata(first.id), notNullValue());
-        assertThat(storedDocuments(second.id), equalTo(0L));
-    }
-
-    /** As {@link #testRunningStreamIsLeftByARunWhoseRefreshMissedAShard}, for a refresh that fails as a whole. */
-    public void testRunningStreamIsLeftByARunWhoseSecondRefreshFails() {
-        Writer writer = createStream(streamId(randomNonNegativeLong())).append(1);
-        setExpiration(writer.id, 0);
-        AtomicBoolean fail = new AtomicBoolean(false);
-        AtomicInteger refreshes = new AtomicInteger();
-        ExpiredStreamReaper reaper = reaper(node -> false, new FilterClient(storeClient()) {
-            @Override
-            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
-                ActionType<Response> action,
-                Request request,
-                ActionListener<Response> listener
-            ) {
-                if (action == RefreshAction.INSTANCE && fail.get() && refreshes.incrementAndGet() == 2) {
-                    listener.onFailure(new ElasticsearchException("simulated failure of the second refresh"));
-                } else {
-                    super.doExecute(action, request, listener);
-                }
-            }
-        }, System.currentTimeMillis());
-        assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-
-        fail.set(true);
-        assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-        assertThat(refreshes.get(), equalTo(2));
-        assertThat("the metadata and one page", storedDocuments(writer.id), equalTo(2L));
-
-        fail.set(false);
-        assertThat(run(reaper), equalTo(new Result(1, 1, 0, 0)));
-        assertThat(storedDocuments(writer.id), equalTo(0L));
-    }
-
-    /** Another refresh would most likely miss the shard too. */
-    public void testIncompleteRefreshIsNotRepeatedInTheRun() {
-        int streams = between(2, 4);
-        for (int i = 0; i < streams; i++) {
-            setExpiration(createStream(streamId(randomNonNegativeLong())).id, 0);
-        }
-        String finished = expiredStream(between(0, 2));
-        AtomicReference<BroadcastResponse> incomplete = new AtomicReference<>();
-        AtomicInteger refreshes = new AtomicInteger();
-        ExpiredStreamReaper reaper = reaper(node -> false, answeringRefreshes(incomplete, refreshes), System.currentTimeMillis());
-        assertThat(run(reaper), equalTo(new Result(streams + 1, 1, streams, 0)));
-        assertThat(storedDocuments(finished), equalTo(0L));
-
-        incomplete.set(new BroadcastResponse(6, 5, 0, List.of()));
-        refreshes.set(0);
-        assertThat(run(reaper), equalTo(new Result(streams, 0, streams, 0)));
-        assertThat("one at the start of the run and one for the first stream", refreshes.get(), equalTo(2));
-
-        incomplete.set(null);
-        assertThat(run(reaper), equalTo(new Result(streams, streams, 0, 0)));
-    }
-
-    /** Runs before the wait has passed leave the stream, and do not start the wait again. */
-    public void testRunningStreamIsLeftUntilItsNodeHasBeenGoneLongEnough() {
-        Writer writer = createStream(streamId(randomNonNegativeLong())).append(1);
-        setExpiration(writer.id, 0);
-        ExpiredStreamReaper reaper = reaper(node -> false);
-        long firstSeen = relativeMillis.get();
-        // not the constant, so that a shorter one fails here
-        long wait = TimeValue.timeValueMinutes(10).millis();
-
-        for (long elapsed : new long[] { 0, 1000, wait / 2, wait - 1 }) {
-            relativeMillis.set(firstSeen + elapsed);
-            assertThat("after " + elapsed + "ms", safeAwait(reaper::runOnce), equalTo(new Result(1, 0, 1, 0)));
-        }
-        assertThat("the metadata and one page", storedDocuments(writer.id), equalTo(2L));
-
-        relativeMillis.set(firstSeen + wait);
-        assertThat(safeAwait(reaper::runOnce), equalTo(new Result(1, 1, 0, 0)));
-        assertThat(storedDocuments(writer.id), equalTo(0L));
-    }
-
-    /** The node of the stream was back for a moment. */
-    public void testPageStoredAfterTheFirstRefreshOfTheRunIsRemoved() {
-        Writer writer = createStream(streamId(randomNonNegativeLong())).append(1);
-        setExpiration(writer.id, 0);
-        AtomicBoolean appendBeforeSearch = new AtomicBoolean(false);
-        ExpiredStreamReaper reaper = reaper(node -> false, new FilterClient(storeClient()) {
-            @Override
-            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
-                ActionType<Response> action,
-                Request request,
-                ActionListener<Response> listener
-            ) {
-                if (request instanceof SearchRequest && appendBeforeSearch.compareAndSet(true, false)) {
-                    // appending blocks, which the thread that answered the refresh must not do
-                    threadPool().generic().execute(ActionRunnable.wrap(listener, l -> {
-                        writer.append(1);
-                        super.doExecute(action, request, l);
-                    }));
-                } else {
-                    super.doExecute(action, request, listener);
-                }
-            }
-        }, System.currentTimeMillis());
-        assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-
-        appendBeforeSearch.set(true);
-        assertThat(run(reaper), equalTo(new Result(1, 1, 0, 0)));
-
-        assertThat("the page was stored during the run", writer.pages, equalTo(2));
-        assertThat(storedDocuments(writer.id), equalTo(0L));
-    }
-
-    /** The refresh of one stream does not stand for the streams after it: the node of a later one may have written since. */
-    public void testEveryRunningStreamIsRefreshedBeforeItsPagesAreDeleted() {
-        Writer one = createStream(streamId(randomNonNegativeLong())).append(1);
-        Writer other = createStream(streamId(randomNonNegativeLong())).append(1);
-        // a search returns the streams in the order of their ids, and the run removes them in that order
-        Writer first = one.id.compareTo(other.id) < 0 ? one : other;
-        Writer second = first == one ? other : one;
-        setExpiration(first.id, 0);
-        setExpiration(second.id, 0);
-        AtomicBoolean appendBeforePageSearch = new AtomicBoolean(false);
-        AtomicInteger refreshes = new AtomicInteger();
-        ExpiredStreamReaper reaper = reaper(node -> false, new FilterClient(storeClient()) {
-            @Override
-            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
-                ActionType<Response> action,
-                Request request,
-                ActionListener<Response> listener
-            ) {
-                if (action == RefreshAction.INSTANCE) {
-                    refreshes.incrementAndGet();
-                }
-                if (isPageSearch(request) && appendBeforePageSearch.compareAndSet(true, false)) {
-                    // the first stream has had its refresh. Appending blocks, which the thread that answered the refresh must not do
-                    threadPool().generic().execute(ActionRunnable.wrap(listener, l -> {
-                        second.append(1);
-                        super.doExecute(action, request, l);
-                    }));
-                } else {
-                    super.doExecute(action, request, listener);
-                }
-            }
-        }, System.currentTimeMillis());
-        assertThat(run(reaper), equalTo(new Result(2, 0, 2, 0)));
-
-        appendBeforePageSearch.set(true);
-        refreshes.set(0);
-        assertThat(run(reaper), equalTo(new Result(2, 2, 0, 0)));
-
-        assertThat("the page was stored during the run", second.pages, equalTo(2));
-        assertThat(storedDocuments(first.id), equalTo(0L));
-        assertThat("a page that the search did not find stays without metadata", storedDocuments(second.id), equalTo(0L));
-        assertThat("one at the start of the run, and one for each stream", refreshes.get(), equalTo(3));
-    }
-
-    /**
-     * The run ends at its limit, by a stop or by a failed search. The next one removes the stream it did not reach, without another wait.
-     */
-    public void testRunThatEndsEarlyRemembersTheStreamsItDidNotReach() {
-        for (String end : List.of("limit", "stop", "failed search")) {
-            StreamId one = streamId(randomNonNegativeLong());
-            StreamId other = streamId(randomNonNegativeLong());
-            // the search returns the streams in the order of their ids
-            boolean inOrder = one.encoded().compareTo(other.encoded()) < 0;
-            Writer running = createStream(inOrder ? other : one).append(1);
-            setExpiration(running.id, 0);
-
-            AtomicBoolean endEarly = new AtomicBoolean(false);
-            AtomicBoolean stopped = new AtomicBoolean(false);
-            AtomicInteger searches = new AtomicInteger();
-            ExpiredStreamReaper reaper = new ExpiredStreamReaper("the test", new FilterClient(storeClient()) {
-                @Override
-                protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
-                    ActionType<Response> action,
-                    Request request,
-                    ActionListener<Response> listener
-                ) {
-                    if (request instanceof SearchRequest && endEarly.get()) {
-                        if (end.equals("stop")) {
-                            stopped.set(true);
-                        } else if (end.equals("failed search") && searches.incrementAndGet() == 2) {
-                            listener.onFailure(new ElasticsearchException("simulated failure of the second search"));
-                            return;
-                        }
-                    }
-                    super.doExecute(action, request, listener);
-                }
-            },
-                node -> false,
-                stopped::get,
-                System::currentTimeMillis,
-                relativeMillis::get,
-                StreamMetrics.NOOP,
-                1,
-                end.equals("limit") ? 1 : ExpiredStreamReaper.MAX_STREAMS_PER_RUN
-            );
-            assertThat(end, run(reaper), equalTo(new Result(1, 0, 1, 0)));
-
-            // it comes before the running stream, and a search returns one stream
-            String finished = createStream(inOrder ? one : other).complete().id;
-            setExpiration(finished, 0);
-            endEarly.set(true);
-            if (end.equals("failed search")) {
-                safeAwaitFailure(Result.class, reaper::runOnce);
-            } else {
-                assertThat(end, run(reaper), equalTo(new Result(1, 1, 0, 0)));
-            }
-            assertThat(end, storedDocuments(finished), equalTo(0L));
-            assertThat(end, metadata(running.id), notNullValue());
-
-            endEarly.set(false);
-            stopped.set(false);
-            assertThat(end, run(reaper), equalTo(new Result(1, 1, 0, 0)));
-            assertThat(end, storedDocuments(running.id), equalTo(0L));
-        }
-    }
-
-    /** But not if a shard did not answer the search. */
-    public void testStreamThatIsGoneIsForgotten() {
-        StreamId id = streamId(randomNonNegativeLong());
-        Writer writer = createStream(id);
-        setExpiration(writer.id, 0);
-        AtomicBoolean shardMissing = new AtomicBoolean(false);
-        ExpiredStreamReaper reaper = reaper(node -> false, new FilterClient(storeClient()) {
-            @Override
-            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
-                ActionType<Response> action,
-                Request request,
-                ActionListener<Response> listener
-            ) {
-                if (request instanceof SearchRequest && shardMissing.get()) {
-                    // the shard of the stream did not answer, so there are no hits
-                    @SuppressWarnings("unchecked") // the response of a search is a SearchResponse
-                    Response response = (Response) SearchResponseUtils.response(SearchHits.EMPTY_WITHOUT_TOTAL_HITS)
-                        .shards(6, 5, 0)
-                        .shardFailures(new ShardSearchFailure(new ElasticsearchException("simulated failure of a shard")))
-                        .build();
-                    ActionListener.respondAndRelease(listener, response);
-                } else {
-                    super.doExecute(action, request, listener);
-                }
-            }
-        }, System.currentTimeMillis());
-        assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-
-        // gone, and stored again under the same id: a first sighting
-        storeClient().prepareDelete(EsqlStreamResultsIndexDescriptor.INDEX, writer.id).setRouting(writer.id).get();
-        assertThat(run(reaper), equalTo(new Result(0, 0, 0, 0)));
-        setExpiration(createStream(id).id, 0);
-        assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-
-        // not found by an incomplete search: still remembered, so the next run removes it
-        shardMissing.set(true);
-        assertThat(run(reaper), equalTo(new Result(0, 0, 0, 0)));
-        shardMissing.set(false);
-        assertThat(run(reaper), equalTo(new Result(1, 1, 0, 0)));
-        assertThat(storedDocuments(writer.id), equalTo(0L));
-    }
-
-    /** As {@link #testStreamExtendedSinceTheSearchSawItIsKept}, for a running stream. */
-    public void testRunningStreamExtendedDuringTheRunIsKept() {
-        Writer writer = createStream(streamId(randomNonNegativeLong())).append(1);
-        setExpiration(writer.id, 0);
-        AtomicBoolean extend = new AtomicBoolean(false);
-        AtomicInteger refreshes = new AtomicInteger();
-        ExpiredStreamReaper reaper = reaper(node -> false, new FilterClient(storeClient()) {
-            @Override
-            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
-                ActionType<Response> action,
-                Request request,
-                ActionListener<Response> listener
-            ) {
-                // the second refresh comes after the search, right before the pages are deleted
-                if (action == RefreshAction.INSTANCE && extend.get() && refreshes.incrementAndGet() == 2) {
-                    threadPool().generic().execute(ActionRunnable.wrap(listener, l -> {
-                        setExpiration(writer.id, farFuture());
-                        super.doExecute(action, request, l);
-                    }));
-                } else {
-                    super.doExecute(action, request, listener);
-                }
-            }
-        }, System.currentTimeMillis());
-        assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-
-        extend.set(true);
-        assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-
-        assertThat("the stream was extended", refreshes.get(), equalTo(2));
-        assertThat("the metadata and one page", storedDocuments(writer.id), equalTo(2L));
-    }
-
-    public void testRunningStreamWithAGapInItsPages() {
-        Writer writer = createStream(streamId(randomNonNegativeLong())).append(1).append(1).append(1);
-        storeClient().prepareDelete(EsqlStreamResultsIndexDescriptor.INDEX, pageId(writer.id, 1)).setRouting(writer.id).get();
-        setExpiration(writer.id, 0);
-        ExpiredStreamReaper reaper = reaper(node -> false);
-
-        run(reaper);
-        assertThat(run(reaper), equalTo(new Result(1, 1, 0, 0)));
-
-        assertThat(storedDocuments(writer.id), equalTo(0L));
-        assertThat(metadata(writer.id), nullValue());
-    }
-
     /** It has an unknown status, as a newer node may write. It fails on every run and stays. */
     public void testUnreadableMetadataIsLeftAndDoesNotStopTheOthers() {
         String unreadable = completedStream(2);
@@ -1405,7 +954,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         ).actionGet(SAFE_AWAIT_TIMEOUT);
         setExpiration(unreadable, 0);
         setExpiration(other, 0);
-        ExpiredStreamReaper reaper = reaper(node -> true);
+        ExpiredStreamReaper reaper = reaper();
 
         assertThat(run(reaper), equalTo(new Result(2, 1, 0, 1)));
         assertThat(storedDocuments(other), equalTo(0L));
@@ -1431,30 +980,13 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
             storeClient().prepareIndex(EsqlStreamResultsIndexDescriptor.INDEX).setId(damaged).setRouting(damaged).setSource(source).get();
             String other = expiredStream(1);
 
-            ExpiredStreamReaper reaper = reaper(node -> true);
+            ExpiredStreamReaper reaper = reaper();
             assertThat("stored id " + storedId, run(reaper), equalTo(new Result(2, 1, 0, 1)));
             assertThat(storedDocuments(other), equalTo(0L));
             assertThat(metadata(template), notNullValue());
 
             storeClient().prepareDelete(EsqlStreamResultsIndexDescriptor.INDEX, damaged).setRouting(damaged).get();
         }
-    }
-
-    /** The run goes on and ends. */
-    public void testExceptionWhileLookingAtAStreamIsAFailureOfThatStream() {
-        StreamId one = streamId(randomNonNegativeLong());
-        StreamId other = streamId(randomNonNegativeLong());
-        boolean inOrder = one.encoded().compareTo(other.encoded()) < 0;
-        // it comes first, so the run goes on to the running stream in the listener of its removal
-        String finished = createStream(inOrder ? one : other).append(1).complete().id;
-        Writer running = createStream(inOrder ? other : one);
-        setExpiration(finished, 0);
-        setExpiration(running.id, 0);
-        ExpiredStreamReaper reaper = reaper(node -> { throw new IllegalStateException("simulated bug"); });
-
-        assertThat(run(reaper), equalTo(new Result(2, 1, 0, 1)));
-        assertThat(storedDocuments(finished), equalTo(0L));
-        assertThat(metadata(running.id), notNullValue());
     }
 
     public void testFailureOfTheRunCarriesTheFirstFailureOfAStream() {
@@ -1476,15 +1008,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
                     super.doExecute(action, request, listener);
                 }
             }
-        },
-            node -> true,
-            () -> false,
-            System::currentTimeMillis,
-            relativeMillis::get,
-            StreamMetrics.NOOP,
-            1,
-            ExpiredStreamReaper.MAX_STREAMS_PER_RUN
-        );
+        }, () -> false, System::currentTimeMillis, StreamMetrics.NOOP, 1, between(1, 5), ExpiredStreamReaper.MAX_STREAMS_PER_RUN);
 
         Exception failure = safeAwaitFailure(Result.class, reaper::runOnce);
         assertThat(failure.getMessage(), equalTo("simulated failure of the run"));
@@ -1496,7 +1020,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         String id = expiredStream(between(1, 5));
         AtomicBoolean fail = new AtomicBoolean(true);
         Exception failure = new ElasticsearchException("simulated failure of the delete of the metadata");
-        ExpiredStreamReaper reaper = reaper(node -> true, failingDeletes(fail, failure), System.currentTimeMillis());
+        ExpiredStreamReaper reaper = reaper(failingDeletes(fail, failure), System.currentTimeMillis());
 
         assertThat(run(reaper), equalTo(new Result(1, 0, 0, 1)));
         assertThat(pageExists(id, 0), is(false));
@@ -1511,7 +1035,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         String id = expiredStream(between(0, 5));
         AtomicBoolean fail = new AtomicBoolean(true);
         Exception failure = new IndexNotFoundException(EsqlStreamResultsIndexDescriptor.INDEX);
-        ExpiredStreamReaper reaper = reaper(node -> true, failingDeletes(fail, failure), System.currentTimeMillis());
+        ExpiredStreamReaper reaper = reaper(failingDeletes(fail, failure), System.currentTimeMillis());
 
         assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
         assertThat(metadata(id), notNullValue());
@@ -1519,25 +1043,6 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         fail.set(false);
         assertThat(run(reaper), equalTo(new Result(1, 1, 0, 0)));
         assertThat(storedDocuments(id), equalTo(0L));
-    }
-
-    /** As {@link #testRunAfterTheMetadataCouldNotBeDeleted}, for a running stream. */
-    public void testRunAfterTheMetadataOfARunningStreamCouldNotBeDeleted() {
-        Writer writer = createStream(streamId(randomNonNegativeLong())).append(1).append(1);
-        setExpiration(writer.id, 0);
-        AtomicBoolean fail = new AtomicBoolean(true);
-        Exception failure = new ElasticsearchException("simulated failure of the delete of the metadata");
-        ExpiredStreamReaper reaper = reaper(node -> false, failingDeletes(fail, failure), System.currentTimeMillis());
-
-        assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-        assertThat(run(reaper), equalTo(new Result(1, 0, 0, 1)));
-        assertThat(pageExists(writer.id, 0), is(false));
-        assertThat(pageExists(writer.id, 1), is(false));
-        assertThat(metadata(writer.id), notNullValue());
-
-        fail.set(false);
-        assertThat(run(reaper), equalTo(new Result(1, 1, 0, 0)));
-        assertThat(storedDocuments(writer.id), equalTo(0L));
     }
 
     public void testStoppedRunEndsBeforeTheNextSearch() {
@@ -1559,15 +1064,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
                 }
                 super.doExecute(action, request, listener);
             }
-        },
-            node -> true,
-            stopped::get,
-            System::currentTimeMillis,
-            relativeMillis::get,
-            StreamMetrics.NOOP,
-            2,
-            ExpiredStreamReaper.MAX_STREAMS_PER_RUN
-        );
+        }, stopped::get, System::currentTimeMillis, StreamMetrics.NOOP, 2, between(1, 5), ExpiredStreamReaper.MAX_STREAMS_PER_RUN);
 
         assertThat(run(reaper), equalTo(new Result(2, 2, 0, 0)));
 
@@ -1598,7 +1095,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
                         super.doExecute(action, request, listener);
                     }
                 }
-            }, node -> true, () -> false, System::currentTimeMillis, relativeMillis::get, new StreamMetrics(registry));
+            }, () -> false, System::currentTimeMillis, new StreamMetrics(registry));
 
             MockLog.assertThatLogger(
                 () -> assertThat(run(reaper), equalTo(new Result(failing + 1, 1, 0, failing))),
@@ -1644,7 +1141,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
     public void testRunCompletesOnceTheStreamsAreRemoved() {
         String id = expiredStream(between(1, 3));
         PlainActionFuture<Runnable> deleteOfTheMetadata = new PlainActionFuture<>();
-        ExpiredStreamReaper reaper = reaper(node -> true, new FilterClient(storeClient()) {
+        ExpiredStreamReaper reaper = reaper(new FilterClient(storeClient()) {
             @Override
             protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
                 ActionType<Response> action,
@@ -1678,7 +1175,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
     public void testRunThatFailsIsAWarningAndStillCompletes() {
         String id = expiredStream(between(0, 3));
         for (ActionType<?> failed : List.of(RefreshAction.INSTANCE, TransportSearchAction.TYPE)) {
-            ExpiredStreamReaper reaper = reaper(node -> true, failing(failed, new AtomicBoolean(true)), System.currentTimeMillis());
+            ExpiredStreamReaper reaper = reaper(failing(failed, new AtomicBoolean(true)), System.currentTimeMillis());
             MockLog.assertThatLogger(
                 () -> safeAwaitFailure(Result.class, reaper::runOnce),
                 ExpiredStreamReaper.class,
@@ -1693,34 +1190,8 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
             assertThat(metadata(id), notNullValue());
         }
 
-        assertThat(run(reaper(node -> true)), equalTo(new Result(1, 1, 0, 0)));
+        assertThat(run(reaper()), equalTo(new Result(1, 1, 0, 0)));
         assertThat(storedDocuments(id), equalTo(0L));
-    }
-
-    /** A run that removes nothing still counts every stream it could not remove, and so does the run after it. */
-    public void testRunInWhichEveryStreamFailsCountsEachOfThem() {
-        int streams = between(2, 4);
-        for (int i = 0; i < streams; i++) {
-            expiredStream(between(1, 2));
-        }
-        RecordingMeterRegistry registry = new RecordingMeterRegistry();
-        ExpiredStreamReaper reaper = new ExpiredStreamReaper(
-            "the test",
-            failing(TransportBulkAction.TYPE, new AtomicBoolean(true)),
-            node -> true,
-            () -> false,
-            System::currentTimeMillis,
-            relativeMillis::get,
-            new StreamMetrics(registry)
-        );
-
-        assertThat(run(reaper), equalTo(new Result(streams, 0, 0, streams)));
-        assertThat(counted(registry, StreamMetrics.REAPER_DELETED_TOTAL), equalTo(0L));
-        assertThat(counted(registry, StreamMetrics.REAPER_FAILURES_TOTAL), equalTo((long) streams));
-
-        assertThat(run(reaper), equalTo(new Result(streams, 0, 0, streams)));
-        assertThat(counted(registry, StreamMetrics.REAPER_DELETED_TOTAL), equalTo(0L));
-        assertThat(counted(registry, StreamMetrics.REAPER_FAILURES_TOTAL), equalTo(2L * streams));
     }
 
     /** The second search fails. */
@@ -1744,15 +1215,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
                     super.doExecute(action, request, listener);
                 }
             }
-        },
-            node -> true,
-            () -> false,
-            System::currentTimeMillis,
-            relativeMillis::get,
-            new StreamMetrics(registry),
-            2,
-            ExpiredStreamReaper.MAX_STREAMS_PER_RUN
-        );
+        }, () -> false, System::currentTimeMillis, new StreamMetrics(registry), 2, between(1, 5), ExpiredStreamReaper.MAX_STREAMS_PER_RUN);
 
         safeAwaitFailure(Result.class, reaper::runOnce);
 
@@ -1768,6 +1231,30 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         for (String id : ids) {
             assertThat(storedDocuments(id), equalTo(0L));
         }
+    }
+
+    /** A run that removes nothing still counts every stream it could not remove, and so does the run after it. */
+    public void testRunInWhichEveryStreamFailsCountsEachOfThem() {
+        int streams = between(2, 4);
+        for (int i = 0; i < streams; i++) {
+            expiredStream(between(1, 2));
+        }
+        RecordingMeterRegistry registry = new RecordingMeterRegistry();
+        ExpiredStreamReaper reaper = new ExpiredStreamReaper(
+            "the test",
+            failing(TransportBulkAction.TYPE, new AtomicBoolean(true)),
+            () -> false,
+            System::currentTimeMillis,
+            new StreamMetrics(registry)
+        );
+
+        assertThat(run(reaper), equalTo(new Result(streams, 0, 0, streams)));
+        assertThat(counted(registry, StreamMetrics.REAPER_DELETED_TOTAL), equalTo(0L));
+        assertThat(counted(registry, StreamMetrics.REAPER_FAILURES_TOTAL), equalTo((long) streams));
+
+        assertThat(run(reaper), equalTo(new Result(streams, 0, 0, streams)));
+        assertThat(counted(registry, StreamMetrics.REAPER_DELETED_TOTAL), equalTo(0L));
+        assertThat(counted(registry, StreamMetrics.REAPER_FAILURES_TOTAL), equalTo(2L * streams));
     }
 
     /**
@@ -1804,15 +1291,7 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
                     super.doExecute(action, request, listener);
                 }
             }
-        },
-            node -> true,
-            () -> false,
-            System::currentTimeMillis,
-            relativeMillis::get,
-            StreamMetrics.NOOP,
-            2,
-            ExpiredStreamReaper.MAX_STREAMS_PER_RUN
-        );
+        }, () -> false, System::currentTimeMillis, StreamMetrics.NOOP, 2, between(1, 5), ExpiredStreamReaper.MAX_STREAMS_PER_RUN);
 
         // two hits, as many as the search asks for: they are removed, and there is no second search
         assertThat(safeAwaitFailure(Result.class, reaper::runOnce), instanceOf(ElasticsearchTimeoutException.class));
@@ -1828,95 +1307,52 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         assertThat(safeAwaitFailure(Result.class, reaper::runOnce), instanceOf(ElasticsearchTimeoutException.class));
     }
 
-    /** It answers with the pages it found, but there may be more. */
-    public void testPageSearchThatMayMissPagesKeepsTheMetadata() {
-        Writer writer = createStream(streamId(randomNonNegativeLong())).append(1).append(1);
-        setExpiration(writer.id, 0);
-        AtomicReference<UnaryOperator<SearchResponseUtils.SearchResponseBuilder>> incomplete = new AtomicReference<>();
-        ExpiredStreamReaper reaper = reaper(node -> false, new FilterClient(storeClient()) {
-            @Override
-            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
-                ActionType<Response> action,
-                Request request,
-                ActionListener<Response> listener
-            ) {
-                if (isPageSearch(request) && incomplete.get() != null) {
-                    super.doExecute(action, request, listener.delegateFailureAndWrap((l, response) -> {
-                        SearchResponse changed = incomplete.get()
-                            .apply(SearchResponseUtils.response(((SearchResponse) response).getHits()))
-                            .build();
-                        try {
-                            @SuppressWarnings("unchecked") // the response of a search is a SearchResponse
-                            Response answer = (Response) changed;
-                            l.onResponse(answer);
-                        } finally {
-                            changed.decRef();
-                        }
-                    }));
-                } else {
-                    super.doExecute(action, request, listener);
-                }
-            }
-        }, System.currentTimeMillis());
-        assertThat(run(reaper), equalTo(new Result(1, 0, 1, 0)));
-
-        ShardSearchFailure failure = new ShardSearchFailure(new ElasticsearchException("simulated failure of a shard"));
-        List<UnaryOperator<SearchResponseUtils.SearchResponseBuilder>> answers = List.of(
-            response -> response.shards(1, 1, 0).timedOut(true),
-            response -> response.shards(1, 0, 0).shardFailures(failure),
-            response -> response.shards(1, 0, 0)
-        );
-        for (var answer : answers) {
-            incomplete.set(answer);
-            assertThat(run(reaper), equalTo(new Result(1, 0, 0, 1)));
-            assertThat("the metadata and two pages", storedDocuments(writer.id), equalTo(3L));
-        }
-
-        incomplete.set(null);
-        assertThat(run(reaper), equalTo(new Result(1, 1, 0, 0)));
-        assertThat(storedDocuments(writer.id), equalTo(0L));
-    }
-
-    /** As when the primary of shard 0 moves during a run. No stream loses its metadata before its pages. */
-    public void testTwoReapersAtOnce() {
-        List<String> ids = new ArrayList<>();
-        int ended = between(2, 5);
-        for (int i = 0; i < ended; i++) {
-            ids.add(expiredStream(between(0, 5)));
-        }
-        int running = between(1, 3);
-        for (int i = 0; i < running; i++) {
-            Writer writer = createStream(streamId(randomNonNegativeLong())).append(1).append(1);
-            setExpiration(writer.id, 0);
-            ids.add(writer.id);
-        }
-        ExpiredStreamReaper first = reaper(node -> false);
-        ExpiredStreamReaper second = reaper(node -> false);
-        // each reaper has seen the running streams once, so both remove them now
-        run(first);
-        run(second);
-
-        PlainActionFuture<Result> firstRun = new PlainActionFuture<>();
-        PlainActionFuture<Result> secondRun = new PlainActionFuture<>();
-        first.runOnce(firstRun);
-        second.runOnce(secondRun);
-        Result firstResult = firstRun.actionGet(SAFE_AWAIT_TIMEOUT);
-        Result secondResult = secondRun.actionGet(SAFE_AWAIT_TIMEOUT);
-
-        for (String id : ids) {
-            if (metadata(id) == null) {
-                assertThat("no page without its metadata, after " + firstResult + " and " + secondResult, storedDocuments(id), equalTo(0L));
-            }
-        }
-        run(first);
-        for (String id : ids) {
-            assertThat(storedDocuments(id), equalTo(0L));
-        }
-    }
-
     /** The sum of what a counter recorded. */
     private static long counted(RecordingMeterRegistry registry, String counter) {
         return registry.getRecorder().getMeasurements(InstrumentType.LONG_COUNTER, counter).stream().mapToLong(Measurement::getLong).sum();
+    }
+
+    private String streamWithStatus(StreamMetadata.Status status, int pages) {
+        Writer writer = createStream(streamId(randomNonNegativeLong()));
+        for (int p = 0; p < pages; p++) {
+            writer.append(1);
+        }
+        return switch (status) {
+            case RUNNING -> writer.id;
+            case COMPLETE -> writer.complete().id;
+            case FAILED -> writer.fail(new ElasticsearchException("failed")).id;
+            case CANCELED -> writer.cancel().id;
+        };
+    }
+
+    /** Every document of the index, as a search sees them after a refresh. */
+    private long allDocuments() {
+        indicesAdmin().prepareRefresh(EsqlStreamResultsIndexDescriptor.INDEX).get();
+        SearchResponse response = storeClient().prepareSearch(EsqlStreamResultsIndexDescriptor.INDEX)
+            .setSize(0)
+            .setTrackTotalHits(true)
+            .get();
+        try {
+            return response.getHits().getTotalHits().value();
+        } finally {
+            response.decRef();
+        }
+    }
+
+    /** Pages whose metadata is gone. */
+    private String streamWithoutMetadata(int pages) {
+        String id = completedStream(pages);
+        storeClient().prepareDelete(EsqlStreamResultsIndexDescriptor.INDEX, id).setRouting(id).get();
+        return id;
+    }
+
+    /** Stores page {@code from} of a stream once more, as page {@code to}. */
+    private void copyPage(String id, int from, int to) {
+        Map<String, Object> page = new HashMap<>(
+            storeClient().prepareGet(EsqlStreamResultsIndexDescriptor.INDEX, pageId(id, from)).setRouting(id).get().getSourceAsMap()
+        );
+        page.put(EsqlStreamResultsIndexDescriptor.PAGE_SEQ_FIELD, to);
+        storeClient().prepareIndex(EsqlStreamResultsIndexDescriptor.INDEX).setId(pageId(id, to)).setRouting(id).setSource(page).get();
     }
 
     /** The search for the pages of one stream, the only one with a routing. */
@@ -1924,27 +1360,46 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         return request instanceof SearchRequest search && search.routing() != null;
     }
 
-    /** The task of a stream query on the node of the test, as the stream POST registers it. */
-    private EsqlStreamQueryRequestTask registerStreamTask() {
-        TaskAwareRequest request = new AbstractTransportRequest() {
+    /** The search of the sweep, the only one with an aggregation. */
+    private static boolean isSweep(ActionRequest request) {
+        return request instanceof SearchRequest search && search.source().aggregations() != null;
+    }
+
+    /** Applies {@code change}, while it is set, to the real responses of these searches. */
+    private Client changingResponses(
+        Predicate<ActionRequest> searches,
+        AtomicReference<UnaryOperator<SearchResponseUtils.SearchResponseBuilder>> change
+    ) {
+        return new FilterClient(storeClient()) {
             @Override
-            public Task createTask(long id, String type, String action, TaskId parentTaskId, Map<String, String> headers) {
-                return new EsqlStreamQueryRequestTask("a query", id, type, action, parentTaskId, headers, null, streamId(id));
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (change.get() == null || searches.test(request) == false) {
+                    super.doExecute(action, request, listener);
+                    return;
+                }
+                super.doExecute(action, request, listener.delegateFailureAndWrap((l, response) -> {
+                    SearchResponse real = (SearchResponse) response;
+                    SearchResponse changed = change.get()
+                        .apply(SearchResponseUtils.response(real.getHits()).aggregations(real.getAggregations()))
+                        .build();
+                    try {
+                        @SuppressWarnings("unchecked") // the response of a search is a SearchResponse
+                        Response answer = (Response) changed;
+                        l.onResponse(answer);
+                    } finally {
+                        changed.decRef();
+                    }
+                }));
             }
         };
-        return (EsqlStreamQueryRequestTask) taskManager().register("transport", EsqlStreamQueryAction.NAME, request);
     }
 
-    private void unregister(Task task) {
-        taskManager().unregister(task);
-    }
-
-    private TaskManager taskManager() {
-        return internalCluster().getInstance(TransportService.class, nodeName).getTaskManager();
-    }
-
-    /** Counts refreshes, and answers them with {@code response} while it is set, without a refresh. */
-    private Client answeringRefreshes(AtomicReference<BroadcastResponse> response, AtomicInteger refreshes) {
+    /** Answers every refresh with {@code response}, without a refresh. */
+    private Client answeringRefreshes(BroadcastResponse response) {
         return new FilterClient(storeClient()) {
             @Override
             protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
@@ -1953,15 +1408,12 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
                 ActionListener<Response> listener
             ) {
                 if (action == RefreshAction.INSTANCE) {
-                    refreshes.incrementAndGet();
-                    if (response.get() != null) {
-                        @SuppressWarnings("unchecked") // the response of a refresh is a BroadcastResponse
-                        Response answer = (Response) response.get();
-                        listener.onResponse(answer);
-                        return;
-                    }
+                    @SuppressWarnings("unchecked") // the response of a refresh is a BroadcastResponse
+                    Response answer = (Response) response;
+                    listener.onResponse(answer);
+                } else {
+                    super.doExecute(action, request, listener);
                 }
-                super.doExecute(action, request, listener);
             }
         };
     }
@@ -1998,27 +1450,16 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         return id;
     }
 
-    private ExpiredStreamReaper reaper(Predicate<String> nodeInCluster) {
-        return reaper(nodeInCluster, storeClient(), System.currentTimeMillis());
+    private ExpiredStreamReaper reaper() {
+        return reaper(storeClient(), System.currentTimeMillis());
     }
 
-    private ExpiredStreamReaper reaper(Predicate<String> nodeInCluster, Client client, long nowMillis) {
-        return new ExpiredStreamReaper(
-            "the test",
-            client,
-            nodeInCluster,
-            () -> false,
-            () -> nowMillis,
-            relativeMillis::get,
-            StreamMetrics.NOOP
-        );
+    private ExpiredStreamReaper reaper(Client client, long nowMillis) {
+        return new ExpiredStreamReaper("the test", client, () -> false, () -> nowMillis, StreamMetrics.NOOP);
     }
 
-    /** One run, after which {@link ExpiredStreamReaper#TASK_GONE_WAIT} passes. */
     private Result run(ExpiredStreamReaper reaper) {
-        Result result = safeAwait(reaper::runOnce);
-        relativeMillis.addAndGet(ExpiredStreamReaper.TASK_GONE_WAIT.millis());
-        return result;
+        return safeAwait(reaper::runOnce);
     }
 
     /** Fails the requests of {@code action} while {@code fail} is set. */

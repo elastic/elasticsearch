@@ -32,7 +32,7 @@ import java.util.Map;
  * the client and not a delivery guarantee. This is the same meaning as {@code next_offset} in the last line of the response.</p>
  *
  * <p>Every metric of a response carries the {@link #STORE} attribute, which is {@code none} until the stored modes launch. That way the
- * stored modes show up as new values of the same attribute rather than as new metrics. The two counters of the reaper have no
+ * stored modes show up as new values of the same attribute rather than as new metrics. The counters of the reaper have no
  * attributes: it only removes stored streams.</p>
  *
  * @see <a href="https://github.com/elastic/elasticsearch/blob/main/modules/apm/METERING.md">METERING</a>
@@ -167,12 +167,19 @@ public class StreamMetrics {
     /** Expired streams the reaper removed. */
     public static final String REAPER_DELETED_TOTAL = "es.esql.stream.reaper.deleted.total";
 
-    /** Expired streams the reaper could not remove or read. A stream that keeps failing counts on every run. */
+    /** Streams the reaper could not remove, sweep or read. A stream that keeps failing counts on every run. */
     public static final String REAPER_FAILURES_TOTAL = "es.esql.stream.reaper.failures.total";
+
+    /**
+     * Streams without metadata whose pages the reaper removed. A few are normal, as after a query that outlives the expiration of its
+     * stream. Many can mean that streams lose their metadata.
+     */
+    public static final String REAPER_SWEPT_TOTAL = "es.esql.stream.reaper.swept.total";
 
     private final LongCounter requestsCounter;
     private final LongCounter reaperDeletedCounter;
     private final LongCounter reaperFailuresCounter;
+    private final LongCounter reaperSweptCounter;
     private final LongHistogram timeToFirstRowHistogram;
     private final LongHistogram responseDurationHistogram;
     private final LongHistogram rowsSentHistogram;
@@ -191,7 +198,12 @@ public class StreamMetrics {
         );
         reaperFailuresCounter = meterRegistry.registerLongCounter(
             REAPER_FAILURES_TOTAL,
-            "Expired stored ES|QL streams that could not be removed from the stream system index",
+            "Stored ES|QL streams that could not be removed from the stream system index",
+            "unit"
+        );
+        reaperSweptCounter = meterRegistry.registerLongCounter(
+            REAPER_SWEPT_TOTAL,
+            "Stored ES|QL streams without metadata whose pages were removed from the stream system index",
             "unit"
         );
         timeToFirstRowHistogram = meterRegistry.registerLongHistogram(
@@ -263,14 +275,17 @@ public class StreamMetrics {
 
     /**
      * Records a run of the reaper. As in {@link #recordResponse}, a failure to record does not fail it. Each counter is recorded on its
-     * own, so that one that fails does not lose the other.
+     * own, so that one that fails does not lose the others.
      */
-    public void recordReaped(long deleted, long failed) {
+    public void recordReaped(long deleted, long failed, long swept) {
         if (deleted > 0) {
             incrementBy(reaperDeletedCounter, deleted);
         }
         if (failed > 0) {
             incrementBy(reaperFailuresCounter, failed);
+        }
+        if (swept > 0) {
+            incrementBy(reaperSweptCounter, swept);
         }
     }
 

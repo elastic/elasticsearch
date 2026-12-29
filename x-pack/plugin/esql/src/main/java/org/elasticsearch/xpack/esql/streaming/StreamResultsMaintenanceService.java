@@ -45,8 +45,7 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
  * Modelled on {@code AsyncTaskMaintenanceService}, with its fields and methods in the same order and the additions at the end. The
  * differences:
  * <ul>
- *     <li>A project has a {@link Cleanup} instead of one delete by query. It is kept between runs, as it remembers the running streams
- *     whose task is gone.</li>
+ *     <li>A project has a {@link Cleanup} instead of one delete by query. It is kept between runs.</li>
  *     <li>There is no {@code ProjectResolver}: the client of a cleanup is bound to its project.</li>
  *     <li>A run takes many requests and can outlive a stop. {@link #runInFlight} holds back the next one, and {@link #cleanupStopped} ends
  *     it early.</li>
@@ -93,10 +92,8 @@ public class StreamResultsMaintenanceService extends AbstractLifecycleComponent 
         this.newCleanup = projectId -> new ExpiredStreamReaper(
             "project [" + projectId + "]",
             createSystemIndexClient(client, projectId),
-            nodeId -> clusterService.state().nodes().nodeExists(nodeId),
             () -> cleanupStopped(projectId),
             threadPool::absoluteTimeInMillis,
-            threadPool::relativeTimeInMillis,
             metrics
         );
         this.delay = STREAM_RESULTS_CLEANUP_INTERVAL_SETTING.get(nodeSettings);

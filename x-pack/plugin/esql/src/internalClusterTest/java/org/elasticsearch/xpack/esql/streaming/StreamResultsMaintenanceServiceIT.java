@@ -7,11 +7,9 @@
 
 package org.elasticsearch.xpack.esql.streaming;
 
-import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
-import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.TestTelemetryPlugin;
 import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
@@ -54,47 +52,36 @@ public class StreamResultsMaintenanceServiceIT extends AbstractStoredStreamInteg
     public void testExpiredStreamsAreRemoved() throws Exception {
         // the nodes, and with them their counters, are shared with the other runs of this test
         long deletedBefore = countedByTheNodes(StreamMetrics.REAPER_DELETED_TOTAL);
+        long sweptBefore = countedByTheNodes(StreamMetrics.REAPER_SWEPT_TOTAL);
         String live = completedStream(between(1, 5));
         String expired = completedStream(between(0, 5));
         String tombstoned = completedStream(between(0, 5));
-        // its node is in the cluster
+        // its query still runs
         Writer running = createStream(streamId(randomNonNegativeLong())).append(1);
-        // its node is not in the cluster, but the wait is much longer than this test
-        String nodeThatLeft = UUIDs.randomBase64UUID(random());
-        Writer abandoned = createStream(new StreamId(new TaskId(nodeThatLeft, randomNonNegativeLong()), UUIDs.randomBase64UUID(random())))
-            .append(1)
-            .append(1);
 
         setExpiration(running.id, 0);
-        setExpiration(abandoned.id, 0);
         setExpiration(expired, System.currentTimeMillis() - 1);
         setExpiration(tombstoned, 0);
 
+        String withoutMetadata = completedStream(2);
+        storeClient().prepareDelete(EsqlStreamResultsIndexDescriptor.INDEX, withoutMetadata).setRouting(withoutMetadata).get();
+
         // a search can ask a replica that does not have the last delete yet
         assertBusy(() -> {
-            assertThat(metadata(expired), nullValue());
-            assertThat(metadata(tombstoned), nullValue());
-            assertThat(storedDocuments(expired), equalTo(0L));
-            assertThat(storedDocuments(tombstoned), equalTo(0L));
+            for (String id : List.of(expired, tombstoned, running.id, withoutMetadata)) {
+                assertThat(metadata(id), nullValue());
+                assertThat(storedDocuments(id), equalTo(0L));
+            }
         });
 
         assertThat(metadata(live), notNullValue());
         assertThat(pageExists(live, 0), is(true));
-        assertThat(metadata(running.id), notNullValue());
-        assertThat(pageExists(running.id, 0), is(true));
 
-        // with a final status the running stream is removed as well
-        running.cancel();
+        // the expired, the tombstoned and the running one. A run counts once it has ended, so after its streams are gone
         assertBusy(() -> {
-            assertThat(metadata(running.id), nullValue());
-            assertThat(storedDocuments(running.id), equalTo(0L));
+            assertThat(countedByTheNodes(StreamMetrics.REAPER_DELETED_TOTAL) - deletedBefore, equalTo(3L));
+            assertThat(countedByTheNodes(StreamMetrics.REAPER_SWEPT_TOTAL) - sweptBefore, equalTo(1L));
         });
-
-        // the expired, the tombstoned and the cancelled stream. A run counts once it has ended, so after its streams are gone
-        assertBusy(() -> assertThat(countedByTheNodes(StreamMetrics.REAPER_DELETED_TOTAL) - deletedBefore, equalTo(3L)));
-
-        // several runs a second apart have found the abandoned stream by now
-        assertThat("the metadata and two pages", storedDocuments(abandoned.id), equalTo(3L));
     }
 
     /** The sum of what a counter recorded on every node. Only the node with the primary of shard 0 runs the reaper. */

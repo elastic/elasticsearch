@@ -27,6 +27,7 @@ import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -278,12 +279,7 @@ public class FetchOperatorTests extends ComputeTestCase {
     public void testAResponseThatFailsToSendReportsItsPeakMemory() throws Exception {
         DataNode node = dataNodes.get(1);
         node.peakMemoryBytes = between(1, 1000);
-        node.responseBreaker = new NoopCircuitBreaker("tripping") {
-            @Override
-            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
-                throw new CircuitBreakingException("tripped by [" + label + "]", bytes, 0, Durability.TRANSIENT);
-            }
-        };
+        node.responseBreaker = trippingBreaker();
         ThreadContext threadContext = threadPool.getThreadContext();
         AtomicReference<DriverCompletionInfo> left = new AtomicReference<>();
         PlainActionFuture<FetchResponse> future = new PlainActionFuture<>();
@@ -486,6 +482,128 @@ public class FetchOperatorTests extends ComputeTestCase {
     }
 
     /**
+     * A failed node of a cluster the query skips takes all rows of its cluster with it, also those of the nodes that answered.
+     * The rows of the other clusters keep their order and their values.
+     */
+    public void testDropsEveryRowOfASkippedCluster() throws Exception {
+        List<DocOrigin> remote = List.of(remote(origins.get(2)), remote(origins.get(3)));
+        List<List<Ref>> input = new ArrayList<>();
+        for (int p = between(1, 3); p > 0; p--) {
+            List<Ref> refs = new ArrayList<>(
+                List.of(new Ref(remote.get(0), 0, p), new Ref(remote.get(1), 0, p), new Ref(origins.get(0), 1, p))
+            );
+            for (int r = between(0, 20); r > 0; r--) {
+                refs.add(new Ref(randomFrom(randomFrom(origins.subList(0, 2)), randomFrom(remote)), between(0, 3), between(0, 500)));
+            }
+            input.add(shuffledList(refs));
+        }
+        dataNodes.get(2).rejects = true;
+
+        FetchFailures failures = new FetchFailures("remote"::equals);
+        List<Page> output = run(clientOverTwoClusters(failures), input);
+        try {
+            assertThat(
+                rows(output),
+                equalTo(input.stream().flatMap(List::stream).filter(r -> r.origin().clusterAlias().isEmpty()).toList())
+            );
+        } finally {
+            output.forEach(Page::releaseBlocks);
+        }
+        assertThat(failures.skippedClusters(), equalTo(Set.of("remote")));
+    }
+
+    /** A query whose every row comes from a skipped cluster returns no row. */
+    public void testASkippedClusterMayLeaveNoRow() throws Exception {
+        dataNodes.get(1).rejects = true;
+        List<List<Ref>> input = List.of(List.of(new Ref(remote(origins.get(2)), 0, 1), new Ref(remote(origins.get(2)), 0, 2)));
+        assertThat(releasedRows(run(clientOverTwoClusters(new FetchFailures("remote"::equals)), input)), empty());
+    }
+
+    /** The query doesn't skip this cluster, so its failure is the query's. */
+    public void testAFailedClusterTheQueryNeedsFailsTheFetch() {
+        dataNodes.get(1).rejects = true;
+        List<List<Ref>> input = List.of(List.of(new Ref(origins.get(0), 0, 1), new Ref(remote(origins.get(2)), 0, 2)));
+        Exception e = expectThrows(Exception.class, () -> run(clientOverTwoClusters(new FetchFailures(cluster -> false)), input));
+        assertThat(e.getMessage(), equalTo("rejected by [n2]"));
+    }
+
+    /**
+     * The coordinator runs out of memory while it reads the response of a cluster the query may skip. That isn't the fault of
+     * the cluster, so the query fails rather than going on without its rows.
+     */
+    public void testABreakerOfTheCoordinatorFailsTheFetchOfASkippableCluster() {
+        BlockFactory tooSmall = blockFactory(ByteSizeValue.ofBytes(1));
+        QueryScheduler queries = new QueryScheduler(System::nanoTime, tooSmall.breaker());
+        FetchFailures failures = new FetchFailures("remote"::equals);
+        QueryFetchClient client = clientOverTwoClusters(failures, (node, target, request, parentTask, listener) -> {
+            QueryScheduler.QueryPart part = queries.part(queryId(), rootTask.getId());
+            FetchService.sendFetch(coordinator, tooSmall, tooSmall.bigArrays(), part, node, target, request, parentTask, listener);
+        });
+        List<List<Ref>> input = List.of(List.of(new Ref(remote(origins.get(2)), 0, 1)));
+
+        Exception e = expectThrows(Exception.class, () -> run(client, input).forEach(Page::releaseBlocks));
+
+        assertThat(e, instanceOf(CircuitBreakingException.class));
+        assertThat(failures.skippedClusters(), empty());
+        assertThat("the node answered", dataNodes.get(1).requests, hasSize(1));
+    }
+
+    /** A remote node that runs out of memory fails its cluster, which the query goes on without. */
+    public void testABreakerOfARemoteNodeSkipsItsCluster() throws Exception {
+        dataNodes.get(1).responseBreaker = trippingBreaker();
+        FetchFailures failures = new FetchFailures("remote"::equals);
+        Ref local = new Ref(origins.get(0), 0, 1);
+        List<List<Ref>> input = List.of(List.of(new Ref(remote(origins.get(2)), 0, 2), local));
+
+        assertThat(releasedRows(run(clientOverTwoClusters(failures), input)), equalTo(List.of(local)));
+
+        assertThat(failures.skippedClusters(), equalTo(Set.of("remote")));
+    }
+
+    private static CircuitBreaker trippingBreaker() {
+        return new NoopCircuitBreaker("tripping") {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                throw new CircuitBreakingException("tripped by [" + label + "]", bytes, 0, Durability.TRANSIENT);
+            }
+        };
+    }
+
+    private static DocOrigin remote(DocOrigin origin) {
+        return new DocOrigin("remote", origin.nodeId(), origin.shardId(), origin.contextId());
+    }
+
+    /**
+     * A client whose data nodes are also the nodes of a cluster {@code remote}. It reaches them over the same connections.
+     */
+    private QueryFetchClient clientOverTwoClusters(FetchFailures failures) {
+        return clientOverTwoClusters(failures, this::send);
+    }
+
+    /**
+     * @param sender gets every node as one of the local cluster
+     */
+    private QueryFetchClient clientOverTwoClusters(FetchFailures failures, QueryFetchClient.Sender sender) {
+        // creates the tracker that the pages of a run show up in
+        client();
+        OriginalIndices indices = new OriginalIndices(new String[] { "index*" }, SearchRequest.DEFAULT_INDICES_OPTIONS);
+        DiscoveryNodes nodes = clusterService.state().nodes();
+        return new QueryFetchClient(
+            (node, target, request, parentTask, listener) -> sender.send(
+                FetchNode.local(node.nodeId()),
+                target,
+                request,
+                parentTask,
+                listener
+            ),
+            threadPool.getThreadContext(),
+            new FetchNodeDirectory(() -> nodes, (clusterAlias, listener) -> listener.onResponse(nodes::get), threadPool.getThreadContext()),
+            new QueryFetchScope(rootTask, "query-session", EsqlTestUtils.TEST_CFG, drivers, QueryFetchContexts.QUERY_SNAPSHOT, failures),
+            Map.of("", indices, "remote", indices)
+        );
+    }
+
+    /**
      * Any failure of a fetch fails the query: a shard whose context is gone, which fails the request of its node, a request
      * a node rejected, a node that left, and a request that can't be sent. Each request completes its drivers once.
      */
@@ -650,7 +768,7 @@ public class FetchOperatorTests extends ComputeTestCase {
         return new QueryFetchClient(sender, threadPool.getThreadContext(), new FetchNodeDirectory(nodes, (clusterAlias, listener) -> {
             throw new AssertionError("the query reads no remote cluster");
         }, threadPool.getThreadContext()),
-            new QueryFetchScope(rootTask, "query-session", EsqlTestUtils.TEST_CFG, drivers, tracker),
+            new QueryFetchScope(rootTask, "query-session", EsqlTestUtils.TEST_CFG, drivers, tracker, FetchFailures.of(null)),
             Map.of("", new OriginalIndices(new String[] { "index*" }, SearchRequest.DEFAULT_INDICES_OPTIONS))
         );
     }

@@ -770,7 +770,7 @@ public class IndexModuleTests extends ESTestCase {
         RecoveryState recoveryState = mock(RecoveryState.class);
         final Map<String, IndexStorePlugin.RecoveryStateFactory> recoveryStateFactories = singletonMap(
             "test_recovery",
-            (shardRouting, targetNode, sourceNode, localRetries) -> recoveryState
+            (shardRouting, targetNode, sourceNode) -> recoveryState
         );
 
         final IndexModule module = new IndexModule(
@@ -796,7 +796,7 @@ public class IndexModuleTests extends ESTestCase {
         ShardRouting shard = createInitializedShardRouting();
 
         assertThat(
-            indexService.getRecoveryStateFactory().newRecoveryState(shard, mock(DiscoveryNode.class), mock(DiscoveryNode.class), 0),
+            indexService.getRecoveryStateFactory().newRecoveryState(shard, mock(DiscoveryNode.class), mock(DiscoveryNode.class)),
             is(recoveryState)
         );
 
@@ -865,8 +865,7 @@ public class IndexModuleTests extends ESTestCase {
                 DiscoveryNodeUtils.create("_node_id", "_node_id"),
                 null,
                 IndexShardTestCase.NOOP_GCP_SYNCER,
-                RetentionLeaseSyncer.EMPTY,
-                0
+                RetentionLeaseSyncer.EMPTY
             );
             closeables.add(() -> flushAndCloseShardNoCheck(indexShard));
             indexShard.markAsRecovering("test");
@@ -900,34 +899,6 @@ public class IndexModuleTests extends ESTestCase {
             lastCommitRef.close();
         } finally {
             IOUtils.close(closeables);
-        }
-    }
-
-    public void testCreateShardThreadsLocalRecoveryRetriesIntoRecoveryState() throws IOException {
-        final IndexModule module = createIndexModule(indexSettings, emptyAnalysisRegistry, indexNameExpressionResolver);
-        final IndexService indexService = newIndexService(module);
-        try {
-            final ShardRouting shardRouting = ShardRouting.newUnassigned(
-                new ShardId("index", UUIDs.randomBase64UUID(random()), 0),
-                true,
-                RecoverySource.EmptyStoreRecoverySource.INSTANCE,
-                new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, null),
-                ShardRouting.Role.DEFAULT,
-                RecoveryPriority.UNASSIGNED_NEW_PRIMARY
-            ).initialize("_node_id", null, -1);
-
-            final IndexShard indexShard = indexService.createShard(
-                shardRouting,
-                DiscoveryNodeUtils.create("_node_id", "_node_id"),
-                null,
-                IndexShardTestCase.NOOP_GCP_SYNCER,
-                RetentionLeaseSyncer.EMPTY,
-                7
-            );
-
-            assertThat(indexShard.recoveryState().getLocalRetries(), equalTo(7));
-        } finally {
-            closeIndexService(indexService);
         }
     }
 

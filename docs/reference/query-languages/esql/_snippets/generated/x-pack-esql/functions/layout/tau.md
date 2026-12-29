@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/tau.svg
-:alt: Embedded
+:alt: Syntax diagram for the TAU function
 :class: text-center
 :::
+
+```esql
+TAU()
+```
 
 
 :::{include} ../parameters/tau.md

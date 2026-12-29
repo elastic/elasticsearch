@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/idelta.svg
-:alt: Embedded
+:alt: Syntax diagram for the IDELTA function
 :class: text-center
 :::
+
+```esql
+IDELTA(field[, window])
+```
 
 
 :::{include} ../parameters/idelta.md

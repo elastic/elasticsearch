@@ -4382,12 +4382,20 @@ public class DenseVectorFieldMapper extends FieldMapper {
         @Override
         public boolean supportsBlockLoaderConfig(BlockLoaderFunctionConfig config, FieldExtractPreference preference) {
             boolean similarity = switch (config.function()) {
-                case V_COSINE, V_DOT_PRODUCT, V_HAMMING, V_L1NORM, V_L2NORM -> true;
+                case V_COSINE, V_DOT_PRODUCT, V_HAMMING, V_L1NORM, V_L2NORM -> fitsElementType((VectorSimilarityFunctionConfig) config);
                 default -> false;
             };
             // With no data indexed yet, blockLoader returns all nulls. That is right for a similarity,
             // but not for other functions such as IS_NOT_NULL, which must be false.
             return similarity && (dims == null || indexed);
+        }
+
+        /** The float fields compare any query vector, the byte fields only one of bytes. */
+        private boolean fitsElementType(VectorSimilarityFunctionConfig config) {
+            return switch (element.elementType()) {
+                case FLOAT, BFLOAT16 -> true;
+                case BYTE, BIT -> config.hasVectorAsBytes();
+            };
         }
 
     }
@@ -5199,17 +5207,15 @@ public class DenseVectorFieldMapper extends FieldMapper {
         private final float[] vector;
         private final byte[] vectorAsBytes;
 
-        public VectorSimilarityFunctionConfig(SimilarityFunction similarityFunction, float[] vector) {
+        /**
+         * @param vector the query vector, for the fields that hold floats
+         * @param vectorAsBytes the query vector for the fields that hold bytes, or {@code null} if an element is not a byte
+         */
+        public VectorSimilarityFunctionConfig(SimilarityFunction similarityFunction, float[] vector, @Nullable byte[] vectorAsBytes) {
             Objects.requireNonNull(vector);
             assert vector.length > 0 : "vector length must be > 0";
             this.similarityFunction = similarityFunction;
             this.vector = vector;
-            this.vectorAsBytes = null;
-        }
-
-        public VectorSimilarityFunctionConfig(SimilarityFunction similarityFunction, byte[] vectorAsBytes) {
-            this.similarityFunction = similarityFunction;
-            this.vector = null;
             this.vectorAsBytes = vectorAsBytes;
         }
 
@@ -5219,12 +5225,15 @@ public class DenseVectorFieldMapper extends FieldMapper {
         }
 
         public byte[] vectorAsBytes() {
-            assert vectorAsBytes != null : "vectorAsBytes is null, maybe incorrect element type during construction?";
+            assert vectorAsBytes != null : "the query vector has an element that is not a byte";
             return vectorAsBytes;
         }
 
+        public boolean hasVectorAsBytes() {
+            return vectorAsBytes != null;
+        }
+
         public float[] vector() {
-            assert vector != null : "vector is null, maybe incorrect element type during construction?";
             return vector;
         }
 

@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/v_cosine.svg
-:alt: Embedded
+:alt: Syntax diagram for the V_COSINE function
 :class: text-center
 :::
+
+```esql
+V_COSINE(left, right)
+```
 
 
 :::{include} ../parameters/v_cosine.md

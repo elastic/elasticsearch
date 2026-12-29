@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_date_nanos.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_DATE_NANOS function
 :class: text-center
 :::
+
+```esql
+TO_DATE_NANOS(field)
+```
 
 
 :::{include} ../parameters/to_date_nanos.md

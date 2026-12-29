@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/floor.svg
-:alt: Embedded
+:alt: Syntax diagram for the FLOOR function
 :class: text-center
 :::
+
+```esql
+FLOOR(number)
+```
 
 
 :::{include} ../parameters/floor.md

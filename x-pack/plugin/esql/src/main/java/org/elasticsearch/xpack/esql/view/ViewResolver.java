@@ -337,6 +337,9 @@ public class ViewResolver {
                         );
                     }
                 });
+                // The whole query, as opposed to the per-view plans logged while resolving: the only record of what view resolution
+                // did to the query's own commands, such as its IN subqueries becoming joins.
+                PlanJsonLog.debug(PlanJsonLog.Stage.RESOLVED, rewritten);
                 l.onResponse(new ViewResolutionResult(rewritten, viewQueries, viewSettings, hasInSubquery.get(), indexViewOrigins.build()));
             })
         );

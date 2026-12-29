@@ -1646,13 +1646,11 @@ public final class ExternalSliceQueue {
                     eofReached = continuation == null;
                     if (eofReached && statsFold != null) {
                         eofCleanupPending = true;
-                    } else if (inFlight == listener) {
-                        inFlight = null;
                     }
                     dropPrefetchOnDone = eofReached;
                     fanOutDone = eofReached || (fanOut != null && continuation.resume().fanOut() != fanOut);
                     storedFailure = null;
-                    if (canStartPrefetchLocked()) {
+                    if (canStartPrefetchLocked(listener)) {
                         started = new SubscribableListener<>();
                         prefetchInFlight = started;
                         prefetchCont = continuation;
@@ -1824,6 +1822,10 @@ public final class ExternalSliceQueue {
     }
 
     private boolean canStartPrefetchLocked() {
+        return canStartPrefetchLocked(null);
+    }
+
+    private boolean canStartPrefetchLocked(@Nullable SubscribableListener<Void> finishingRefill) {
         return prefetchDropped == false
             && closed == false
             && skipPlan() == false
@@ -1831,7 +1833,7 @@ public final class ExternalSliceQueue {
             && continuation != null
             && prefetched == null
             && (strictResidency == false || activePageCountLocked() <= 2)
-            && (inFlight == null || inFlight.isDone())
+            && (inFlight == null || inFlight == finishingRefill || inFlight.isDone())
             && (prefetchInFlight == null || prefetchInFlight.isDone());
     }
 

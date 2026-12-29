@@ -37,6 +37,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntSupplier;
 import java.util.function.LongSupplier;
 
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
@@ -67,27 +68,30 @@ final class ExpiredStreamReaper {
 
     /** The streams one search returns. */
     static final int SEARCH_PAGE_SIZE = 100;
-    /** The streams one search of the sweep looks at. */
+    /** The most streams one search of the sweep looks at. */
     static final int SWEEP_PAGE_SIZE = 1000;
 
     private final Client storeClient;
     private final SystemIndexStreamDeleter deleter;
     private final LongSupplier currentTimeMillis;
+    private final IntSupplier maxBuckets;
     private final int searchPageSize;
     private final int sweepPageSize;
 
     /**
      * @param storeClient       scoped to the project and the ESQL origin
      * @param currentTimeMillis the wall clock, for expirations
+     * @param maxBuckets        the current value of {@code search.max_buckets}
      */
-    ExpiredStreamReaper(Client storeClient, LongSupplier currentTimeMillis) {
-        this(storeClient, currentTimeMillis, SEARCH_PAGE_SIZE, SWEEP_PAGE_SIZE);
+    ExpiredStreamReaper(Client storeClient, LongSupplier currentTimeMillis, IntSupplier maxBuckets) {
+        this(storeClient, currentTimeMillis, maxBuckets, SEARCH_PAGE_SIZE, SWEEP_PAGE_SIZE);
     }
 
-    ExpiredStreamReaper(Client storeClient, LongSupplier currentTimeMillis, int searchPageSize, int sweepPageSize) {
+    ExpiredStreamReaper(Client storeClient, LongSupplier currentTimeMillis, IntSupplier maxBuckets, int searchPageSize, int sweepPageSize) {
         this.storeClient = Objects.requireNonNull(storeClient);
         this.deleter = new SystemIndexStreamDeleter(storeClient);
         this.currentTimeMillis = Objects.requireNonNull(currentTimeMillis);
+        this.maxBuckets = Objects.requireNonNull(maxBuckets);
         this.searchPageSize = searchPageSize;
         this.sweepPageSize = sweepPageSize;
     }
@@ -215,10 +219,12 @@ final class ExpiredStreamReaper {
      * being stored: a shard stores the metadata before them, so whoever sees a page sees the metadata too.
      */
     private void sweep(Run run, @Nullable Map<String, Object> after, ActionListener<Void> listener) {
+        // a search that asks for more buckets than the limit fails. With a limit of 0 this one fails too, and its error names the setting
+        int size = Math.clamp(maxBuckets.getAsInt(), 1, sweepPageSize);
         CompositeAggregationBuilder streams = new CompositeAggregationBuilder(
             STREAMS_AGGREGATION,
             List.of(new TermsValuesSourceBuilder(STREAM_ID_FIELD).field(STREAM_ID_FIELD))
-        ).size(sweepPageSize).subAggregation(new MinAggregationBuilder(LOWEST_SEQ_AGGREGATION).field(PAGE_SEQ_FIELD));
+        ).size(size).subAggregation(new MinAggregationBuilder(LOWEST_SEQ_AGGREGATION).field(PAGE_SEQ_FIELD));
         if (after != null) {
             streams.aggregateAfter(after);
         }
@@ -239,7 +245,7 @@ final class ExpiredStreamReaper {
                 }
             }
             Map<String, Object> last = result.afterKey();
-            boolean more = result.getBuckets().size() == sweepPageSize;
+            boolean more = result.getBuckets().size() == size;
             sweepEach(run, withoutMetadata.iterator(), l.delegateFailureAndWrap((next, ignored) -> {
                 if (more) {
                     sweep(run, last, next);

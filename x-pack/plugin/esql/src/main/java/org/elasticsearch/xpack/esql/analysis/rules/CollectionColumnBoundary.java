@@ -82,9 +82,9 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
         Map<NameId, IndexNestedAttribute> values = context.minimumVersion().supports(NestedEsField.ESQL_NESTED_VALUE)
             ? valueColumns(plan)
             : Map.of();
-        LogicalPlan carried = withoutCarriedChildren(plan, values);
+        LogicalPlan withChildren = withChildrenToRead(plan, values);
         // DEDUP chose its keys while a collection column could not say yet whether it holds a value
-        return carried.transformUp(Dedup.class, dedup -> new Dedup(dedup.source(), dedup.child()));
+        return withChildren.transformUp(Dedup.class, dedup -> new Dedup(dedup.source(), dedup.child()));
     }
 
     /**
@@ -230,10 +230,10 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
      * columns: the mapped parents without the fields of their nested objects, and their copies as plain references, which an
      * {@code EVAL} or a {@code RENAME} of a plain parent gives too.
      */
-    private static LogicalPlan withoutCarriedChildren(LogicalPlan plan, Map<NameId, IndexNestedAttribute> values) {
+    private static LogicalPlan withChildrenToRead(LogicalPlan plan, Map<NameId, IndexNestedAttribute> values) {
         return plan.transformUp(
             LogicalPlan.class,
-            p -> p.transformExpressionsOnly(Attribute.class, attribute -> withoutChildren(attribute, values))
+            p -> p.transformExpressionsOnly(Attribute.class, attribute -> withChildrenToRead(attribute, values))
         );
     }
 
@@ -241,18 +241,18 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
      * {@code attribute} carrying what the data node reads of it where it holds a value, also a column of a merge that is a plain
      * reference, and its copies, which carry the nested object of the branches.
      */
-    private static Attribute withoutChildren(Attribute attribute, Map<NameId, IndexNestedAttribute> values) {
+    private static Attribute withChildrenToRead(Attribute attribute, Map<NameId, IndexNestedAttribute> values) {
         IndexNestedAttribute value = values.get(attribute.id());
         if (value != null) {
             if (attribute instanceof FieldAttribute field && field.field() instanceof NestedEsField nested) {
-                return field.withField(new NestedEsField(nested, readChildren(nested), nested.parentRuntimeFields()));
+                return field.withField(new NestedEsField(nested, childrenToRead(nested), nested.parentRuntimeFields()));
             }
             if (attribute instanceof IndexNestedAttribute || attribute.getClass() == ReferenceAttribute.class) {
                 return new IndexNestedAttribute(
                     attribute.source(),
                     attribute.qualifier(),
                     attribute.name(),
-                    new NestedEsField(value.field(), readChildren(value.field()), value.field().parentRuntimeFields()),
+                    new NestedEsField(value.field(), childrenToRead(value.field()), value.field().parentRuntimeFields()),
                     value.fieldPath(),
                     attribute.nullable(),
                     attribute.id(),
@@ -293,7 +293,7 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
      * type. A field of a type conflict is written to other nodes as no more than that, and an inner
      * nested object is no field of the value.
      */
-    private static Map<String, EsField> readChildren(NestedEsField nested) {
+    private static Map<String, EsField> childrenToRead(NestedEsField nested) {
         Map<String, EsField> children = new TreeMap<>();
         for (Map.Entry<String, EsField> child : nested.childFields().entrySet()) {
             EsField field = child.getValue();

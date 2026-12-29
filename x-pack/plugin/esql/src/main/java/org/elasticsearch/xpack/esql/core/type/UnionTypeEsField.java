@@ -30,6 +30,13 @@ public abstract sealed class UnionTypeEsField extends EsField permits MultiTypeE
     }
 
     /**
+     * Returns a copy of this field that holds the given sub-fields. Only the children of a {@link NestedEsField} are read from the field
+     * that holds them, so only a union among those has any. They are for the analysis on the coordinator and are not serialized.
+     */
+    @Override
+    public abstract UnionTypeEsField withProperties(Map<String, EsField> newProperties);
+
+    /**
      * Conversion expression to apply when the field is unmapped in the index (treating it as {@link DataType#KEYWORD}) or {@code null} if
      * there is no such conversion (i.e., unmapped indices should produce {@code null}).
      */

@@ -43,7 +43,19 @@ public final class CompactMultiTypeEsField extends UnionTypeEsField {
         TimeSeriesFieldType timeSeriesFieldType,
         @Nullable Expression unmappedConversionExpression
     ) {
-        super(name, dataType, Map.of(), aggregatable, timeSeriesFieldType);
+        this(name, dataType, Map.of(), aggregatable, typeToConversionExpressions, timeSeriesFieldType, unmappedConversionExpression);
+    }
+
+    private CompactMultiTypeEsField(
+        String name,
+        DataType dataType,
+        Map<String, EsField> properties,
+        boolean aggregatable,
+        Map<DataType, Expression> typeToConversionExpressions,
+        TimeSeriesFieldType timeSeriesFieldType,
+        @Nullable Expression unmappedConversionExpression
+    ) {
+        super(name, dataType, properties, aggregatable, timeSeriesFieldType);
         this.typeToConversionExpressions = typeToConversionExpressions;
         this.unmappedConversionExpression = unmappedConversionExpression;
     }
@@ -101,10 +113,24 @@ public final class CompactMultiTypeEsField extends UnionTypeEsField {
     }
 
     @Override
+    public UnionTypeEsField withProperties(Map<String, EsField> newProperties) {
+        return new CompactMultiTypeEsField(
+            getName(),
+            getDataType(),
+            newProperties,
+            isAggregatable(),
+            typeToConversionExpressions,
+            getTimeSeriesFieldType(),
+            unmappedConversionExpression
+        );
+    }
+
+    @Override
     public UnionTypeEsField withPotentiallyUnmappedExpression(Expression unmappedExpression) {
         return new CompactMultiTypeEsField(
             getName(),
             getDataType(),
+            getProperties(),
             isAggregatable(),
             typeToConversionExpressions,
             getTimeSeriesFieldType(),

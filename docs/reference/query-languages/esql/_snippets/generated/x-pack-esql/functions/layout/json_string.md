@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/json_string.svg
-:alt: Embedded
+:alt: Syntax diagram for the JSON_STRING function
 :class: text-center
 :::
+
+```esql
+JSON_STRING(key1, value1[, key2, value2, ...])
+```
 
 
 :::{include} ../parameters/json_string.md

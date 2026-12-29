@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/replace.svg
-:alt: Embedded
+:alt: Syntax diagram for the REPLACE function
 :class: text-center
 :::
+
+```esql
+REPLACE(string, regex, newString)
+```
 
 
 :::{include} ../parameters/replace.md

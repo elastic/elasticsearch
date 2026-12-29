@@ -304,11 +304,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testLookupDisconnect
   issue: https://github.com/elastic/elasticsearch/issues/165050
-- class: org.elasticsearch.xpack.sql.qa.single_node.FieldExtractorIT
-  tasks:
-  - :x-pack:plugin:sql:qa:server:single-node:javaRestTest
-  method: testNestedFieldsHierarchy
-  issue: https://github.com/elastic/elasticsearch/issues/165099
 - class: org.elasticsearch.xpack.esql.action.ComputeExecutorIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -531,3 +526,13 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testWriterCompletionIsCompletedWhenTheClientDisconnects
   issue: https://github.com/elastic/elasticsearch/issues/171808
+- class: org.elasticsearch.xpack.deprecation.logging.DeprecationIndexingComponentTests
+  tasks:
+  - :x-pack:plugin:deprecation:test
+  method: testFlushesDeprecationsOnceTemplateAndPolicyExist
+  issue: https://github.com/elastic/elasticsearch/issues/170735
+- class: org.elasticsearch.xpack.deprecation.logging.DeprecationIndexingComponentTests
+  tasks:
+  - :x-pack:plugin:deprecation:test
+  method: testCloseDoesNotWaitWhenFlushNeverEnabled
+  issue: https://github.com/elastic/elasticsearch/issues/170931

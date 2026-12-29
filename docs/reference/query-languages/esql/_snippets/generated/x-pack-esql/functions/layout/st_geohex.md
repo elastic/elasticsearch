@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/st_geohex.svg
-:alt: Embedded
+:alt: Syntax diagram for the ST_GEOHEX function
 :class: text-center
 :::
+
+```esql
+ST_GEOHEX(geometry, precision[, bounds])
+```
 
 
 :::{include} ../parameters/st_geohex.md

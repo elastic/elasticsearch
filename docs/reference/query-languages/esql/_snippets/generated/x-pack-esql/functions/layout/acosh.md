@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/acosh.svg
-:alt: Embedded
+:alt: Syntax diagram for the ACOSH function
 :class: text-center
 :::
+
+```esql
+ACOSH(number)
+```
 
 
 :::{include} ../parameters/acosh.md

@@ -739,7 +739,7 @@ public abstract class FullTextFunction extends Function
             // A Lucene query runs on the document each row was read from, which is the parent of an expanded child. The field is
             // resolved through renames, which the optimizer removes, turning a search of the alias into one of the child.
             if (NestedExpand.isExpandedChild(plan, fieldAttribute)) {
-                Failure failure = NestedChildSearchVerifier.failure(plan, function, field);
+                Failure failure = NestedChildSearchVerifier.failure(plan, function, field, fieldAttribute);
                 if (failure != null) {
                     failures.add(failure);
                     return;

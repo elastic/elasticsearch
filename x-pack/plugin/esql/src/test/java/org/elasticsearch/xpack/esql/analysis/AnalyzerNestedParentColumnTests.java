@@ -138,17 +138,19 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         }
     }
 
-    public void testAnExpandedParentIsAColumnOfNullsYet() {
+    public void testAnExpandedParentKeepsTheWholeArrayOfItsRow() {
         for (var query : Map.of(
             "FROM ne | NESTED_EXPAND items | KEEP id, items",
-            "items",
+            List.of("id", "items"),
             "FROM ne | NESTED_EXPAND items | KEEP i*",
-            "items",
+            List.of("id", "items", "items.loc", "items.qty", "items.sku"),
             "FROM ne | EVAL o = items | NESTED_EXPAND o | KEEP id, o",
-            "o"
+            List.of("id", "o")
         ).entrySet()) {
             LogicalPlan plan = nestedAnalyzerWithValues().statement(query.getKey());
-            assertThat(query.getKey(), columnsOfNulls(plan), equalTo(List.of(query.getValue())));
+            assertThat(query.getKey(), names(plan), equalTo(query.getValue()));
+            assertThat(query.getKey(), columnsOfNulls(plan), is(empty()));
+            assertThat(query.getKey(), ((NestedEsField) mappedParent(plan).field()).childFields().keySet(), hasItems("qty", "sku"));
         }
     }
 
@@ -215,9 +217,12 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
     public void testTheResultShowsAColumnWithoutAValueAsUnsupported() {
         String query = "FROM ne | EVAL o = items | NESTED_EXPAND items | KEEP id, o, items";
         List<DataType> withValues = nestedAnalyzerWithValues().statement(query).output().stream().map(Attribute::resultType).toList();
-        assertThat(withValues, equalTo(List.of(DataType.KEYWORD, DataType.NESTED, DataType.UNSUPPORTED)));
+        assertThat(withValues, equalTo(List.of(DataType.KEYWORD, DataType.NESTED, DataType.NESTED)));
         List<DataType> withoutValues = nestedAnalyzerWithoutValues().statement(query).output().stream().map(Attribute::resultType).toList();
         assertThat(withoutValues, equalTo(List.of(DataType.KEYWORD, DataType.UNSUPPORTED, DataType.UNSUPPORTED)));
+        String lookup = "FROM ne_orders | LOOKUP JOIN ne_lookup ON id | KEEP id, items";
+        List<DataType> fromLookup = nestedAnalyzerWithValues().statement(lookup).output().stream().map(Attribute::resultType).toList();
+        assertThat(fromLookup, equalTo(List.of(DataType.KEYWORD, DataType.UNSUPPORTED)));
         assertThat(new ColumnInfoImpl("items", DataType.NESTED, null).outputType(), equalTo("nested"));
     }
 
@@ -319,7 +324,9 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
     public void testDescribeShowsACollectionThatHoldsItsValueAsNested() {
         for (var query : Map.of(
             "FROM ne | EVAL o = items | NESTED_EXPAND items | KEEP id, o, items | DESCRIBE",
-            Map.of("o", "nested", "items", "unsupported"),
+            Map.of("o", "nested", "items", "nested"),
+            "FROM ne_orders | LOOKUP JOIN ne_lookup ON id | KEEP id, items | DESCRIBE",
+            Map.of("items", "unsupported"),
             "FROM ne | EVAL o = items | WHERE NESTED_ANY(o, o.qty > 0) | KEEP id, o, items | DESCRIBE",
             Map.of("o", "nested", "items", "nested")
         ).entrySet()) {
@@ -336,7 +343,7 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
             "FROM ne | KEEP id, items | DEDUP",
             List.of("id", "items"),
             "FROM ne | EVAL o = items | NESTED_EXPAND items | KEEP id, o, items, items.sku | DEDUP",
-            List.of("id", "o", "items.sku")
+            List.of("id", "o", "items", "items.sku")
         ).entrySet()) {
             LogicalPlan plan = nestedAnalyzerWithValues().statement(query.getKey());
             List<String> keys = new ArrayList<>();

@@ -50,9 +50,9 @@ import java.util.TreeMap;
  * <p>
  * Where every node reads the value at {@link NestedEsField#ESQL_COLLECTION_CONTAINER}, the parent of an index's nested objects and its
  * copies hold the nested objects of their row, which the data node reads from the child documents: the result returns them, and
- * {@code DEDUP} compares them. The other collection columns hold no value yet: those of a merge, of a {@code LOOKUP JOIN} index, of a
- * dataset, an expanded one, the rows {@code INTO} writes, and all of them on an older cluster. The result shows them as unsupported
- * columns of nulls, see {@link Attribute#isAlwaysNull}.
+ * {@code DEDUP} compares them, in each row of a {@code NESTED_EXPAND} too. The other collection columns hold no value yet: those of a
+ * merge, of a {@code LOOKUP JOIN} index, of a dataset, the rows {@code INTO} writes, and all of them on an older cluster. The result
+ * shows them as unsupported columns of nulls, see {@link Attribute#isAlwaysNull}.
  * <p>
  * The children a collection column carries are read while the plan is analyzed and, for the value, by the data node. This is the last
  * rule that reads them, so it leaves the plan with what the data node reads: the path and type of each child of a column that holds
@@ -87,7 +87,7 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
      * The ids of the columns that hold the nested objects of their row: the parent of an index's nested objects as the index maps it,
      * and its copies by {@code EVAL} or {@code RENAME}. The parent of a {@code LOOKUP JOIN} index is not one, nor one of a relation
      * below a merge, whose columns have no value yet, or below {@code INTO}, which writes no collection. Above a {@code NESTED_EXPAND}
-     * the column it expanded stands for the current nested object, and has no value either.
+     * the column it expanded still holds all the nested objects of its row, in each row the expansion makes.
      */
     private static Set<NameId> valueColumns(LogicalPlan plan) {
         Set<EsRelation> withoutValues = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -98,14 +98,6 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
         });
         Set<NameId> ids = new HashSet<>();
         plan.forEachUp(p -> {
-            if (p instanceof AbstractNestedExpand expand) {
-                Set<String> expanded = expandedColumns(expand);
-                for (Attribute column : expand.child().output()) {
-                    if (expanded.contains(column.name())) {
-                        ids.remove(column.id());
-                    }
-                }
-            }
             if (p instanceof EsRelation relation && relation.indexMode() != IndexMode.LOOKUP && withoutValues.contains(relation) == false) {
                 for (Attribute column : relation.output()) {
                     if (isMappedParent(column) && column.dataType() == DataType.NESTED) {
@@ -239,7 +231,7 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
 
     /**
      * The child fields the data node reads for the value of {@code nested}: each field of one nested object by its path, with only its
-     * type. A field of a type conflict or of the private nested schema is written to other nodes as no more than that, and an inner
+     * type. A field of a type conflict is written to other nodes as no more than that, and an inner
      * nested object is no field of the value.
      */
     private static Map<String, EsField> readChildren(NestedEsField nested) {

@@ -1,5 +1,5 @@
 Project[[long{f}#0, keyword{f}#1, s{r}#2]]
-\_Fetch[_doc{f}#3,[keyword{f}#1],all_types,{=[]}]
+\_Fetch[_doc{f}#3,[keyword{f}#1],[],all_types,{=[]}]
   \_Project[[_doc{f}#3, long{f}#0, s{r}#2]]
     \_TopN[[Order[long{f}#0,DESC,FIRST]],100[INTEGER],false]
       \_Eval[[COSINESIMILARITY(dense_vector{f}#4,[0.78354394, 0.089722395, 0.88437265][DENSE_VECTOR]) AS s#2]]

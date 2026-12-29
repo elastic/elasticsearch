@@ -274,6 +274,7 @@ public class MapperUtils {
                 child,
                 fetch.doc(),
                 fetch.fetchedAttributes(),
+                fetch.computed(),
                 fetch.indexPattern(),
                 fetch.originalIndices(),
                 null

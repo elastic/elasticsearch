@@ -169,7 +169,7 @@ public class QueryFetchClientTests extends ComputeTestCase {
         List<Sent> sent = new ArrayList<>();
         List<Attribute> attributes = List.of(new ReferenceAttribute(Source.EMPTY, "message", DataType.KEYWORD));
         QueryFetchClient client = client((node, target, request, parentTask, listener) -> sent.add(new Sent(target, request, parentTask)));
-        client.fetch(FETCH_NODE, List.of(SHARD), attributes, ActionListener.noop());
+        client.fetch(FETCH_NODE, List.of(SHARD), attributes, List.of(), ActionListener.noop());
 
         assertThat(client.threadContext(), sameInstance(threadContext));
         assertThat(sent.size(), equalTo(1));
@@ -195,6 +195,7 @@ public class QueryFetchClientTests extends ComputeTestCase {
                 FETCH_NODE,
                 List.of(SHARD),
                 List.of(),
+                List.of(),
                 ActionListener.assertOnce(ActionListener.wrap(r -> {
                     assertThat(drivers.completed, contains(FETCH_DRIVERS));
                     received.add(r.response());
@@ -213,6 +214,7 @@ public class QueryFetchClientTests extends ComputeTestCase {
         client((node, target, request, parentTask, listener) -> listener.onFailure(rejected)).fetch(
             FETCH_NODE,
             List.of(SHARD),
+            List.of(),
             List.of(),
             ActionListener.assertOnce(ActionListener.wrap(r -> fail("unexpected response"), e -> {
                 // before the fetch operator hears of the failure, like a response
@@ -236,6 +238,7 @@ public class QueryFetchClientTests extends ComputeTestCase {
             FETCH_NODE,
             List.of(SHARD),
             List.of(),
+            List.of(),
             ActionListener.assertOnce(ActionListener.wrap(r -> fail("unexpected response"), failures::add))
         );
         assertThat(failures.size(), equalTo(1));
@@ -256,7 +259,7 @@ public class QueryFetchClientTests extends ComputeTestCase {
                 } catch (Exception e) {
                     listener.onFailure(e);
                 }
-            }).fetch(FETCH_NODE, List.of(SHARD), List.of(), new ActionListener<>() {
+            }).fetch(FETCH_NODE, List.of(SHARD), List.of(), List.of(), new ActionListener<>() {
                 @Override
                 public void onResponse(QueryFetchClient.Fetched fetched) {
                     throw new IllegalStateException("can't read the response");
@@ -283,6 +286,7 @@ public class QueryFetchClientTests extends ComputeTestCase {
             FetchNode.local("n2"),
             List.of(SHARD),
             List.of(),
+            List.of(),
             ActionListener.assertOnce(ActionListener.wrap(r -> fail("unexpected response"), failures::add))
         );
         assertThat(failures, contains(instanceOf(NoNodeAvailableException.class)));
@@ -302,7 +306,7 @@ public class QueryFetchClientTests extends ComputeTestCase {
             (clusterAlias, listener) -> listener.onResponse(Map.of("n1", remoteNode)::get)
         );
 
-        client.fetch(new FetchNode("remote", "n1"), List.of(SHARD), List.of(), ActionListener.noop());
+        client.fetch(new FetchNode("remote", "n1"), List.of(SHARD), List.of(), List.of(), ActionListener.noop());
 
         assertThat(sent.size(), equalTo(1));
         assertThat(sent.getFirst().target(), sameInstance(remoteNode));
@@ -322,7 +326,7 @@ public class QueryFetchClientTests extends ComputeTestCase {
             (clusterAlias, listener) -> collections.add(listener)
         );
 
-        client.fetch(new FetchNode("remote", "n1"), List.of(SHARD), List.of(), ActionListener.noop());
+        client.fetch(new FetchNode("remote", "n1"), List.of(SHARD), List.of(), List.of(), ActionListener.noop());
         assertThat("the drivers of the request are registered", drivers.acquired, equalTo(1));
         assertThat(drivers.completed, empty());
 
@@ -338,6 +342,7 @@ public class QueryFetchClientTests extends ComputeTestCase {
         client((node, target, request, parentTask, listener) -> fail("nothing to send")).fetch(
             new FetchNode("remote", "n1"),
             List.of(SHARD),
+            List.of(),
             List.of(),
             ActionListener.wrap(r -> fail("unexpected response"), failures::add)
         );
@@ -373,7 +378,7 @@ public class QueryFetchClientTests extends ComputeTestCase {
             ShardSearchContextId readAgain = new ShardSearchContextId("session", 8);
             arrived(lastRead.contextId(), readAgain);
 
-            client.fetch(FETCH_NODE, List.of(lastRead), List.of(), ActionListener.noop());
+            client.fetch(FETCH_NODE, List.of(lastRead), List.of(), List.of(), ActionListener.noop());
             client.fetchEnded();
 
             assertThat(freed, contains(readAgain));
@@ -393,7 +398,7 @@ public class QueryFetchClientTests extends ComputeTestCase {
         FetchRequest.ShardDocs lastRead = freedAfterFetch(SHARD);
         arrived(lastRead.contextId());
 
-        client.fetch(FETCH_NODE, List.of(lastRead), List.of(), ActionListener.noop());
+        client.fetch(FETCH_NODE, List.of(lastRead), List.of(), List.of(), ActionListener.noop());
         client.fetchEnded();
 
         assertThat(freed, contains(lastRead.contextId()));
@@ -423,7 +428,7 @@ public class QueryFetchClientTests extends ComputeTestCase {
             );
             assertFalse(client.freeAfterFetch());
 
-            client.fetch(FETCH_NODE, List.of(SHARD), List.of(), ActionListener.noop());
+            client.fetch(FETCH_NODE, List.of(SHARD), List.of(), List.of(), ActionListener.noop());
             client.inputEnded(Set.of(SHARD.contextId()));
             client.fetchEnded();
 

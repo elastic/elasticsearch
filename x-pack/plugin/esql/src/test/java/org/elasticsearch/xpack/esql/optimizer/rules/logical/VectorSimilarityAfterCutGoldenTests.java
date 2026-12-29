@@ -214,4 +214,26 @@ public class VectorSimilarityAfterCutGoldenTests extends GoldenTestCase {
             .nestedPath("fetch")
             .run();
     }
+
+    /** The score after a FUSE is computed by the fetch, from the vector of each document that survived the cut. */
+    public void testScoreAfterAFuseWithTheFetchPhase() {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        builder("""
+            FROM all_types METADATA _id, _index, _score
+            | KEEP long, keyword, dense_vector, _id, _index, _score
+            | FORK (WHERE long > 1 | SORT long DESC | LIMIT 20) (WHERE long < 100 | SORT long ASC | LIMIT 20)
+            | FUSE
+            | SORT _score DESC, long
+            | LIMIT 10
+            | EVAL s = V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265])
+            | KEEP long, keyword, s
+            """).stages(EnumSet.of(Stage.LOGICAL_OPTIMIZATION, Stage.PHYSICAL_OPTIMIZATION))
+            .searchStats(new EsqlTestUtils.TestSearchStats())
+            .pragmas(PRAGMAS)
+            .flags(EsqlFlags.withFetchPhase(EsqlFlags.FetchPhaseMode.ALWAYS))
+            .singleConcreteIndex()
+            .since(PlanFetch.COMPUTED_MINIMUM)
+            .nestedPath("fetch")
+            .run();
+    }
 }

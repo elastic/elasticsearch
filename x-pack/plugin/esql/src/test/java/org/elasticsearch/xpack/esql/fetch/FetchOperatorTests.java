@@ -323,7 +323,7 @@ public class FetchOperatorTests extends ComputeTestCase {
             new int[] { 0, 0, 1 },
             new int[] { 1, 2, 3 }
         );
-        client().fetch(FetchNode.local(node.id()), List.of(docs), FETCHED, listener.map(QueryFetchClient.Fetched::response));
+        client().fetch(FetchNode.local(node.id()), List.of(docs), FETCHED, List.of(), listener.map(QueryFetchClient.Fetched::response));
     }
 
     private TaskId queryId() {

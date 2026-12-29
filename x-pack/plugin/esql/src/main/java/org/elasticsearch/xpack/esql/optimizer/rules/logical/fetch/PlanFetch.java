@@ -31,6 +31,7 @@ import org.elasticsearch.xpack.esql.expression.Foldables;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.First;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.FirstDocId;
 import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression;
+import org.elasticsearch.xpack.esql.expression.function.blockloader.EvaluatedOnDataNodes;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToString;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
@@ -62,6 +63,7 @@ import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -151,6 +153,11 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
     public static final TransportVersion PLANNER_MINIMUM = TransportVersion.fromName("esql_fetch_action");
 
     /**
+     * The transport version every node needs before a coordinator asks the nodes to compute columns while they load.
+     */
+    public static final TransportVersion COMPUTED_MINIMUM = TransportVersion.fromName("esql_fetch_computed");
+
+    /**
      * The transport version every node needs before a coordinator plans a fetch that reads the readers of the query's
      * snapshot. A data node without it refuses to send documents without fetch contexts of its own.
      */
@@ -183,7 +190,11 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         }
         return switch (shape) {
             case Declined declined -> declined(plan, declined.reason());
-            case Candidate candidate -> rewrite(plan, candidate);
+            case Candidate candidate -> rewrite(
+                plan,
+                candidate,
+                context.configuration().pragmas().evaluateOnDataNodes() && context.minimumVersion().supports(COMPUTED_MINIMUM)
+            );
         };
     }
 
@@ -1229,13 +1240,14 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         return indexExpression.startsWith("-") ? isRemoteIndexName(indexExpression.substring(1)) : isRemoteIndexName(indexExpression);
     }
 
-    private static LogicalPlan rewrite(LogicalPlan plan, Candidate candidate) {
+    private static LogicalPlan rewrite(LogicalPlan plan, Candidate candidate, boolean computeInTheFetch) {
         UnaryPlan cut = candidate.cut();
         Fetch fetch = new Fetch(
             cut.source(),
             candidate.rowsOfTheCut(),
             candidate.doc(),
             candidate.fetched(),
+            List.of(),
             candidate.relation().indexPattern(),
             indicesByCluster(candidate.relation())
         );
@@ -1244,11 +1256,83 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
 
         // the query returns what it returned before, never _doc
         LogicalPlan rewritten = plan.transformDown(LogicalPlan.class, node -> node == cut ? afterTheFetch : node);
+        if (computeInTheFetch) {
+            rewritten = computeInTheFetch(rewritten);
+        }
         if (sameIds(rewritten.output(), plan.output()) == false) {
             rewritten = new Project(plan.source(), rewritten, plan.output());
         }
         logger.debug("fetch phase planned: eager {}, deferred {}", candidate.eager(), candidate.fetched());
         return rewritten;
+    }
+
+    /**
+     * An {@code EVAL} right after the fetch that holds a call a field loader evaluates, over the columns the fetch loads, moves
+     * into the fetch. The nodes compute it for the documents they load, so the columns it reads don't cross the network and
+     * the coordinator never builds them. A column that nothing else reads is no longer fetched.
+     */
+    private static LogicalPlan computeInTheFetch(LogicalPlan plan) {
+        LogicalPlan computing = plan.transformUp(Eval.class, eval -> eval.child() instanceof Fetch fetch ? absorb(eval, fetch) : eval);
+        if (computing == plan) {
+            return plan;
+        }
+        AttributeSet.Builder read = AttributeSet.builder();
+        computing.forEachDown(node -> read.addAll(node.references()));
+        AttributeSet reads = read.build();
+        return computing.transformDown(
+            Fetch.class,
+            fetch -> new Fetch(
+                fetch.source(),
+                fetch.child(),
+                fetch.doc(),
+                fetch.fetchedAttributes().stream().filter(reads::contains).toList(),
+                fetch.computed(),
+                fetch.indexPattern(),
+                fetch.originalIndices()
+            )
+        );
+    }
+
+    private static LogicalPlan absorb(Eval eval, Fetch fetch) {
+        // the nodes read fields of the documents, not the columns that crossed the exchange as values
+        Map<NameId, Attribute> fields = new HashMap<>();
+        fetch.fetchedAttributes().stream().filter(FieldAttribute.class::isInstance).forEach(field -> fields.put(field.id(), field));
+        AttributeSet.Builder computedSoFar = AttributeSet.builder();
+        fetch.computed().forEach(alias -> computedSoFar.add(alias.toAttribute()));
+        // an alias that takes the name of a column of the fetch would hide it, which only the Eval above can express
+        Set<String> names = new HashSet<>();
+        fetch.output().forEach(column -> names.add(column.name()));
+        if (eval.fields().stream().anyMatch(alias -> names.contains(alias.name()))) {
+            return eval;
+        }
+        List<Alias> absorbed = new ArrayList<>();
+        boolean hoistable = false;
+        for (Alias alias : eval.fields()) {
+            AttributeSet computedNow = computedSoFar.build();
+            Expression child = alias.child().transformUp(Attribute.class, attribute -> fields.getOrDefault(attribute.id(), attribute));
+            if (child.references()
+                .stream()
+                .allMatch(read -> read instanceof FieldAttribute && fields.containsKey(read.id()) || computedNow.contains(read)) == false) {
+                return eval;
+            }
+            hoistable |= child.anyMatch(EvaluatedOnDataNodes::hoistable);
+            absorbed.add(alias.replaceChild(child));
+            computedSoFar.add(alias.toAttribute());
+        }
+        if (hoistable == false) {
+            return eval;
+        }
+        List<Alias> computed = new ArrayList<>(fetch.computed());
+        computed.addAll(absorbed);
+        return new Fetch(
+            fetch.source(),
+            fetch.child(),
+            fetch.doc(),
+            fetch.fetchedAttributes(),
+            computed,
+            fetch.indexPattern(),
+            fetch.originalIndices()
+        );
     }
 
     /**

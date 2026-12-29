@@ -524,6 +524,7 @@ public class ComputeService {
             this.bigArrays,
             blockFactory,
             plannerSettings::get,
+            this::createFlags,
             (queryId, shards, load) -> new QueryDriverExecutor(searchService.queryScheduler(), computeExecutor, queryId, shards, load)
         );
         this.fetchService.registerHandlers(transportActionServices.namedWriteableRegistry());

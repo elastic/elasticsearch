@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/e.svg
-:alt: Embedded
+:alt: Syntax diagram for the E function
 :class: text-center
 :::
+
+```esql
+E()
+```
 
 
 :::{include} ../parameters/e.md

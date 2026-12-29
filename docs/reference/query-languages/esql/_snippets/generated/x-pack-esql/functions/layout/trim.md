@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/trim.svg
-:alt: Embedded
+:alt: Syntax diagram for the TRIM function
 :class: text-center
 :::
+
+```esql
+TRIM(string)
+```
 
 
 :::{include} ../parameters/trim.md

@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/st_symdifference.svg
-:alt: Embedded
+:alt: Syntax diagram for the ST_SYMDIFFERENCE function
 :class: text-center
 :::
+
+```esql
+ST_SYMDIFFERENCE(geomA, geomB)
+```
 
 
 :::{include} ../parameters/st_symdifference.md

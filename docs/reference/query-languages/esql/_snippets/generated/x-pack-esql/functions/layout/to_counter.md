@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_counter.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_COUNTER function
 :class: text-center
 :::
+
+```esql
+TO_COUNTER(field)
+```
 
 
 :::{include} ../parameters/to_counter.md

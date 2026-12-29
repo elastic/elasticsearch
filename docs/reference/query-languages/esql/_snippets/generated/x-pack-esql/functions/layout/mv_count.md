@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/mv_count.svg
-:alt: Embedded
+:alt: Syntax diagram for the MV_COUNT function
 :class: text-center
 :::
+
+```esql
+MV_COUNT(field)
+```
 
 
 :::{include} ../parameters/mv_count.md

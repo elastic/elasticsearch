@@ -27,6 +27,7 @@ import org.apache.arrow.vector.complex.StructVector;
 import org.apache.arrow.vector.complex.impl.UnionListWriter;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
+import org.apache.arrow.vector.ipc.message.ArrowFieldNode;
 import org.apache.arrow.vector.types.Types;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.util.VectorSchemaRootAppender;
@@ -710,6 +711,9 @@ public class ArrowResponseTests extends ESTestCase {
             VectorSchemaRoot root = reader.getVectorSchemaRoot()
         ) {
 
+            // The nodes must describe the transformed block: two of the four values became null.
+            assertFieldNodes(sourceFieldNodes(block, false), 4, 3);
+
             assertTrue(reader.loadNextBatch());
             VarCharVector vector = (VarCharVector) root.getVector("json");
             assertEquals(4, vector.getValueCount());
@@ -747,6 +751,9 @@ public class ArrowResponseTests extends ESTestCase {
             ArrowStreamReader reader = new ArrowStreamReader(bytes.streamInput(), ALLOCATOR);
             VectorSchemaRoot root = reader.getVectorSchemaRoot()
         ) {
+
+            // The nodes must describe the transformed block: two positions are null and only two values are left.
+            assertFieldNodes(sourceFieldNodes(block, true), 4, 2, 2, 0);
 
             assertTrue(reader.loadNextBatch());
             ListVector listVector = (ListVector) root.getVector("json");
@@ -877,6 +884,32 @@ public class ArrowResponseTests extends ESTestCase {
         try (testCase; VectorSchemaRoot root = toArrowVectors(testCase)) {
             compareEsqlAndArrow(testCase, root);
             assertListLayout((ListVector) root.getVector("some-field"), 0, 2, 2, 3);
+        }
+    }
+
+    /** The field nodes that {@code _source} conversion produces for a block, as {@link ArrowResponse} would collect them. */
+    private static List<ArrowFieldNode> sourceFieldNodes(Block block, boolean multivalued) {
+        var formatter = new BlockArrowFormatter.TransformedBytesRef(
+            DataType.SOURCE,
+            Types.MinorType.VARCHAR,
+            ValueConversions::sourceToJson
+        );
+        var nodes = new ArrayList<ArrowFieldNode>();
+        var releasables = new ArrayList<Releasable>();
+        try {
+            formatter.convert(block, multivalued, nodes, new ArrayList<>(), new ArrayList<>(), releasables);
+        } finally {
+            Releasables.close(releasables);
+        }
+        return nodes;
+    }
+
+    /** Asserts the nodes, given as alternating expected length and null count. */
+    private static void assertFieldNodes(List<ArrowFieldNode> actual, int... expectedLengthsAndNullCounts) {
+        assertEquals(expectedLengthsAndNullCounts.length / 2, actual.size());
+        for (int i = 0; i < actual.size(); i++) {
+            assertEquals("length of node " + i, expectedLengthsAndNullCounts[2 * i], actual.get(i).getLength());
+            assertEquals("null count of node " + i, expectedLengthsAndNullCounts[2 * i + 1], actual.get(i).getNullCount());
         }
     }
 

@@ -72,7 +72,9 @@ public abstract class BlockArrowFormatter {
     }
 
     /**
-     * Add Arrow field nodes for this block. Must be called before {@link #convert}.
+     * Add Arrow field nodes for this block. Describes the block as it is passed in, so a formatter that rewrites the block
+     * before writing it must not be driven through this method and {@link #convert(Block, boolean, List, List, List)} separately:
+     * use {@link #convert(Block, boolean, List, List, List, List)}, which adds the nodes for the block that is written.
      * Override for nested types that contribute multiple nodes (e.g., struct).
      */
     public void addFieldNodes(Block block, boolean multivalued, List<ArrowFieldNode> nodes) {
@@ -85,6 +87,29 @@ public abstract class BlockArrowFormatter {
 
             nodes.add(new ArrowFieldNode(block.getPositionCount(), nullValuesCount(block)));
         }
+    }
+
+    /**
+     * Add the Arrow field nodes for a block and convert it into Arrow buffers. This is what callers should use: a formatter that
+     * rewrites the block before writing it (see {@link TransformedBytesRef}) must describe the rewritten block in the nodes,
+     * because the rewrite can add nulls and drop values.
+     * @param block the ESQL block
+     * @param multivalued is this column multivalued? This block may not, but some blocks in that column are.
+     * @param nodes arrow field nodes for the block that is written
+     * @param bufs arrow buffers, used to track sizes
+     * @param bufWriters buffer writers, that will do the actual work of writing the data
+     * @param releasables resources retained until the deferred buffer writers have completed
+     */
+    public void convert(
+        Block block,
+        boolean multivalued,
+        List<ArrowFieldNode> nodes,
+        List<ArrowBuf> bufs,
+        List<BufWriter> bufWriters,
+        List<Releasable> releasables
+    ) {
+        addFieldNodes(block, multivalued, nodes);
+        convert(block, multivalued, bufs, bufWriters, releasables);
     }
 
     /**
@@ -405,6 +430,25 @@ public abstract class BlockArrowFormatter {
         public void convert(Block b, boolean multivalued, List<ArrowBuf> bufs, List<BufWriter> bufWriters, List<Releasable> releasables) {
             BytesRefBlock transformed = transformValues((BytesRefBlock) b);
             releasables.add(transformed);
+            super.convert(transformed, multivalued, bufs, bufWriters, releasables);
+        }
+
+        /**
+         * The transformation can turn a value into null, or drop it from a multivalued position, so the nodes are taken from the
+         * transformed block: the original block would give counts that disagree with the validity and offset buffers.
+         */
+        @Override
+        public void convert(
+            Block b,
+            boolean multivalued,
+            List<ArrowFieldNode> nodes,
+            List<ArrowBuf> bufs,
+            List<BufWriter> bufWriters,
+            List<Releasable> releasables
+        ) {
+            BytesRefBlock transformed = transformValues((BytesRefBlock) b);
+            releasables.add(transformed);
+            super.addFieldNodes(transformed, multivalued, nodes);
             super.convert(transformed, multivalued, bufs, bufWriters, releasables);
         }
 

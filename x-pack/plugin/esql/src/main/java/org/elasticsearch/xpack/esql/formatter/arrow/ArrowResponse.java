@@ -341,8 +341,7 @@ public class ArrowResponse implements ChunkedRestResponseBodyPart, Releasable {
                     var converter = indexedColumn.converter();
 
                     Block block = page.getBlock(indexedColumn.blockIndex());
-                    converter.addFieldNodes(block, indexedColumn.multivalued(), nodes);
-                    converter.convert(block, indexedColumn.multivalued(), bufs, bufWriters, releasables);
+                    converter.convert(block, indexedColumn.multivalued(), nodes, bufs, bufWriters, releasables);
                 }
 
                 // Consistency check

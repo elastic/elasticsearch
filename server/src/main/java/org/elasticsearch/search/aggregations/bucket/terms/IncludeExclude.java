@@ -13,6 +13,7 @@ import com.carrotsearch.hppc.BitMixer;
 import org.apache.lucene.index.SortedSetDocValues;
 import org.apache.lucene.index.Terms;
 import org.apache.lucene.index.TermsEnum;
+import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.LongBitSet;
 import org.apache.lucene.util.NumericUtils;
@@ -23,13 +24,21 @@ import org.apache.lucene.util.automaton.ByteRunAutomaton;
 import org.apache.lucene.util.automaton.CompiledAutomaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
+import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 import org.elasticsearch.ElasticsearchParseException;
+import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.SuppressForbidden;
+import org.elasticsearch.lucene.search.cost.AutomatonQueryCostEstimator;
+import org.elasticsearch.lucene.util.automaton.CircuitBreakingOperations;
+import org.elasticsearch.lucene.util.automaton.CircuitBreakingRegExp;
 import org.elasticsearch.search.DocValueFormat;
+import org.elasticsearch.search.aggregations.support.AggregationContext;
 import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.ToXContentFragment;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -41,6 +50,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeSet;
+import java.util.function.Supplier;
 
 /**
  * Defines the include/exclude regular expression filtering for string terms aggregation. In this filtering logic,
@@ -69,12 +79,7 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
             throw new IllegalArgumentException("Cannot specify any excludes when using a partition-based include");
         }
 
-        return new IncludeExclude(
-            include.include == null ? null : include.include.getOriginalString(),
-            exclude.exclude == null ? null : exclude.exclude.getOriginalString(),
-            include.includeValues,
-            exclude.excludeValues
-        );
+        return new IncludeExclude(include.include, exclude.exclude, include.includeValues, exclude.excludeValues);
     }
 
     public static IncludeExclude parseInclude(XContentParser parser) throws IOException {
@@ -198,7 +203,7 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
     }
 
     // Only used for the 'map' execution mode (ie. scripts)
-    public abstract static class StringFilter extends Filter {
+    public abstract static class StringFilter extends Filter implements Accountable {
         public abstract boolean accept(BytesRef value);
     }
 
@@ -206,6 +211,11 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
         @Override
         public boolean accept(BytesRef value) {
             return Math.floorMod(StringHelper.murmurhash3_x86_32(value, HASH_PARTITIONING_SEED), incNumPartitions) == incZeroBasedPartition;
+        }
+
+        @Override
+        public long ramBytesUsed() {
+            return 0;
         }
     }
 
@@ -215,9 +225,9 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
         private final Set<BytesRef> valids;
         private final Set<BytesRef> invalids;
 
-        private SetAndRegexStringFilter(DocValueFormat format) {
-            Automaton automaton = toAutomaton();
-            this.runAutomaton = automaton == null ? null : new ByteRunAutomaton(automaton);
+        private SetAndRegexStringFilter(DocValueFormat format, CircuitBreaker breaker) {
+            Automaton automaton = toAutomaton(breaker);
+            this.runAutomaton = automaton == null ? null : reserving(automaton, breaker, () -> new ByteRunAutomaton(automaton));
             this.valids = parseForDocValues(includeValues, format);
             this.invalids = parseForDocValues(excludeValues, format);
         }
@@ -237,6 +247,12 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
             }
 
             return invalids == null || invalids.contains(value) == false;
+        }
+
+        /** The compiled pattern, kept for the request's lifetime; the value sets are the request's own. */
+        @Override
+        public long ramBytesUsed() {
+            return runAutomaton == null ? 0 : runAutomaton.ramBytesUsed();
         }
     }
 
@@ -272,9 +288,9 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
         private final SortedSet<BytesRef> valids;
         private final SortedSet<BytesRef> invalids;
 
-        private SetAndRegexOrdinalsFilter(DocValueFormat format) {
-            Automaton automaton = toAutomaton();
-            this.compiled = automaton == null ? null : new CompiledAutomaton(automaton);
+        private SetAndRegexOrdinalsFilter(DocValueFormat format, CircuitBreaker breaker) {
+            Automaton automaton = toAutomaton(breaker);
+            this.compiled = automaton == null ? null : reserving(automaton, breaker, () -> new CompiledAutomaton(automaton));
             this.valids = parseForDocValues(includeValues, format);
             this.invalids = parseForDocValues(excludeValues, format);
         }
@@ -334,7 +350,12 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
         }
     }
 
-    private final RegExp include, exclude;
+    /**
+     * Kept as source text and compiled only in {@link #toAutomaton(CircuitBreaker)}: parsing happens on the coordinator's HTTP thread
+     * and on every data node's transport thread, and a deep pattern can overflow the stack in Lucene's parser, so it must
+     * not run outside {@link #parse}, which catches the overflow.
+     */
+    private final String include, exclude;
     private final SortedSet<BytesRef> includeValues, excludeValues;
     private final int incZeroBasedPartition;
     private final int incNumPartitions;
@@ -358,8 +379,8 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
         if (exclude != null && excludeValues != null) {
             throw new IllegalArgumentException();
         }
-        this.include = include == null ? null : new RegExp(include, RegExp.ALL | RegExp.DEPRECATED_COMPLEMENT);
-        this.exclude = exclude == null ? null : new RegExp(exclude, RegExp.ALL | RegExp.DEPRECATED_COMPLEMENT);
+        this.include = include;
+        this.exclude = exclude;
         this.includeValues = includeValues;
         this.excludeValues = excludeValues;
         this.incZeroBasedPartition = 0;
@@ -384,10 +405,8 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
      */
     public IncludeExclude(StreamInput in) throws IOException {
         if (in.readBoolean()) {
-            String includeString = in.readOptionalString();
-            include = includeString == null ? null : new RegExp(includeString);
-            String excludeString = in.readOptionalString();
-            exclude = excludeString == null ? null : new RegExp(excludeString);
+            include = in.readOptionalString();
+            exclude = in.readOptionalString();
         } else {
             include = null;
             exclude = null;
@@ -419,8 +438,8 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
         boolean regexBased = isRegexBased();
         out.writeBoolean(regexBased);
         if (regexBased) {
-            out.writeOptionalString(include == null ? null : include.getOriginalString());
-            out.writeOptionalString(exclude == null ? null : exclude.getOriginalString());
+            out.writeOptionalString(include);
+            out.writeOptionalString(exclude);
         }
         boolean hasIncludes = includeValues != null;
         out.writeBoolean(hasIncludes);
@@ -516,27 +535,141 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
         return incNumPartitions > 0;
     }
 
-    private Automaton toAutomaton() {
-        Automaton a = null;
-        if (include == null && exclude == null) {
-            return a;
-        }
-        if (include != null) {
-            a = include.toAutomaton();
-        } else {
-            a = Automata.makeAnyString();
-        }
-        if (exclude != null) {
-            a = Operations.minus(a, exclude.toAutomaton(), Operations.DEFAULT_DETERMINIZE_WORK_LIMIT);
-        }
-        return Operations.determinize(a, Operations.DEFAULT_DETERMINIZE_WORK_LIMIT);
+    private static final int REGEX_FLAGS = RegExp.ALL | RegExp.DEPRECATED_COMPLEMENT;
+
+    /**
+     * Rejects a pattern the shard could never compile, before the aggregator is built. An unmapped field builds no
+     * filter, so without this a malformed pattern on one would be accepted silently instead of failing as it did when
+     * the request was parsed.
+     */
+    public void validateRegex() {
+        parse(include, INCLUDE_FIELD);
+        parse(exclude, EXCLUDE_FIELD);
     }
 
-    public StringFilter convertToStringFilter(DocValueFormat format) {
+    /** As {@link #validateRegex()}; an aggregation without include or exclude passes null. */
+    public static void validateRegex(@Nullable IncludeExclude includeExclude) {
+        if (includeExclude != null) {
+            includeExclude.validateRegex();
+        }
+    }
+
+    private Automaton toAutomaton(CircuitBreaker breaker) {
+        if (include == null && exclude == null) {
+            return null;
+        }
+        // Each step's build is charged by the step; each result stays on the heap until the final DFA replaces it, so its
+        // size is held here across the later steps.
+        long held = 0;
+        try {
+            Automaton a = include != null ? compile(include, INCLUDE_FIELD, breaker) : Automata.makeAnyString();
+            held += hold(a, breaker);
+            if (exclude != null) {
+                Automaton excludeNfa = compile(exclude, EXCLUDE_FIELD, breaker);
+                held += hold(excludeNfa, breaker);
+                Automaton excluded = determinize(excludeNfa, breaker);
+                held += hold(excluded, breaker);
+                a = CircuitBreakingOperations.minus(a, excluded, breaker, ChildMemoryCircuitBreaker.CATEGORY_REGEXP);
+                held += hold(a, breaker);
+            }
+            return determinize(a, breaker);
+        } catch (TooComplexToDeterminizeException e) {
+            throw new IllegalArgumentException(
+                "The regex used in the [include] or [exclude] of an aggregation is too complex to determinize",
+                e
+            );
+        } finally {
+            breaker.addWithoutBreaking(-held, ChildMemoryCircuitBreaker.CATEGORY_REGEXP);
+        }
+    }
+
+    private static long hold(Automaton a, CircuitBreaker breaker) {
+        long bytes = a.ramBytesUsed();
+        breaker.addEstimateBytesAndMaybeBreak(bytes, ChildMemoryCircuitBreaker.CATEGORY_REGEXP);
+        return bytes;
+    }
+
+    private static Automaton determinize(Automaton a, CircuitBreaker breaker) {
+        return CircuitBreakingOperations.determinize(
+            a,
+            Operations.DEFAULT_DETERMINIZE_WORK_LIMIT,
+            breaker,
+            ChildMemoryCircuitBreaker.CATEGORY_REGEXP
+        );
+    }
+
+    @Nullable
+    @SuppressForbidden(reason = "TODO: replace with manual depth tracking before the overflow occurs")
+    private static CircuitBreakingRegExp parse(@Nullable String regex, ParseField field) {
+        if (regex == null) {
+            return null;
+        }
+        try {
+            return new CircuitBreakingRegExp(regex, REGEX_FLAGS, 0);
+        } catch (StackOverflowError e) { // TODO: unsafe - replace with manual depth tracking
+            throw tooDeeplyNested(field);
+        }
+    }
+
+    /**
+     * Builds the NFA with each step reserved on {@code breaker} while it runs, as the regexp query does: a short pattern of
+     * nested bounded repeats expands to a size that no length limit catches.
+     */
+    private static Automaton compile(String regex, ParseField field, CircuitBreaker breaker) {
+        try {
+            return parse(regex, field).toAutomaton(breaker, ChildMemoryCircuitBreaker.CATEGORY_REGEXP);
+        } catch (TooComplexToDeterminizeException e) {
+            throw new IllegalArgumentException(
+                "The regex used in the [" + field.getPreferredName() + "] of an aggregation is too complex to determinize",
+                e
+            );
+        }
+    }
+
+    /** Lucene's parser recurses on nested groups; outside the aggregation-build guards this Error is fatal. */
+    private static IllegalArgumentException tooDeeplyNested(ParseField field) {
+        return new IllegalArgumentException(
+            "The regex used in the [" + field.getPreferredName() + "] of an aggregation is too deeply nested"
+        );
+    }
+
+    /**
+     * Runs {@code build}, which compiles a DFA into its UTF-8 run form ({@code ByteRunAutomaton} or
+     * {@code CompiledAutomaton}), with the peak heap the query path measured for that step reserved on {@code breaker}.
+     */
+    private static <T> T reserving(Automaton dfa, CircuitBreaker breaker, Supplier<T> build) {
+        return reserving(new AutomatonQueryCostEstimator(dfa.ramBytesUsed()).estimate(), breaker, build);
+    }
+
+    /** Runs {@code build} with {@code reservation} bytes held on {@code breaker} for the duration, released whatever happens. */
+    private static <T> T reserving(long reservation, CircuitBreaker breaker, Supplier<T> build) {
+        breaker.addEstimateBytesAndMaybeBreak(reservation, ChildMemoryCircuitBreaker.CATEGORY_REGEXP);
+        try {
+            return build.get();
+        } finally {
+            breaker.addWithoutBreaking(-reservation, ChildMemoryCircuitBreaker.CATEGORY_REGEXP);
+        }
+    }
+
+    /**
+     * @param breaker charged with the automaton's estimated peak heap while it is built, the same accounting the regexp
+     *                query applies
+     */
+    public StringFilter convertToStringFilter(DocValueFormat format, CircuitBreaker breaker) {
         if (isPartitionBased()) {
             return new PartitionedStringFilter();
         }
-        return new SetAndRegexStringFilter(format);
+        return new SetAndRegexStringFilter(format, breaker);
+    }
+
+    /**
+     * As {@link #convertToStringFilter(DocValueFormat, CircuitBreaker)} with the request breaker, and charges the compiled
+     * pattern the filter keeps for the rest of the request; the context releases it with the search.
+     */
+    public StringFilter convertToStringFilter(DocValueFormat format, AggregationContext context) {
+        StringFilter filter = convertToStringFilter(format, context.breaker());
+        context.addCircuitBreakerMemory(filter.ramBytesUsed(), ChildMemoryCircuitBreaker.CATEGORY_REGEXP);
+        return filter;
     }
 
     private static SortedSet<BytesRef> parseForDocValues(SortedSet<BytesRef> endUserFormattedValues, DocValueFormat format) {
@@ -552,12 +685,23 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
         return result;
     }
 
-    public OrdinalsFilter convertToOrdinalsFilter(DocValueFormat format) {
+    /**
+     * @param breaker see {@link #convertToStringFilter}
+     */
+    public OrdinalsFilter convertToOrdinalsFilter(DocValueFormat format, CircuitBreaker breaker) {
         if (isPartitionBased()) {
             return new PartitionedOrdinalsFilter();
         }
 
-        return new SetAndRegexOrdinalsFilter(format);
+        return new SetAndRegexOrdinalsFilter(format, breaker);
+    }
+
+    /**
+     * As {@link #convertToOrdinalsFilter(DocValueFormat, CircuitBreaker)} with the request breaker. Nothing is charged past
+     * the build: the compiled pattern is dropped once the accepted ordinals are computed.
+     */
+    public OrdinalsFilter convertToOrdinalsFilter(DocValueFormat format, AggregationContext context) {
+        return convertToOrdinalsFilter(format, context.breaker());
     }
 
     public LongFilter convertToLongFilter(DocValueFormat format) {
@@ -608,7 +752,7 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
     @Override
     public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
         if (include != null) {
-            builder.field(INCLUDE_FIELD.getPreferredName(), include.getOriginalString());
+            builder.field(INCLUDE_FIELD.getPreferredName(), include);
         } else if (includeValues != null) {
             builder.startArray(INCLUDE_FIELD.getPreferredName());
             for (BytesRef value : includeValues) {
@@ -622,7 +766,7 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
             builder.endObject();
         }
         if (exclude != null) {
-            builder.field(EXCLUDE_FIELD.getPreferredName(), exclude.getOriginalString());
+            builder.field(EXCLUDE_FIELD.getPreferredName(), exclude);
         } else if (excludeValues != null) {
             builder.startArray(EXCLUDE_FIELD.getPreferredName());
             for (BytesRef value : excludeValues) {
@@ -635,14 +779,7 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
 
     @Override
     public int hashCode() {
-        return Objects.hash(
-            include == null ? null : include.getOriginalString(),
-            exclude == null ? null : exclude.getOriginalString(),
-            includeValues,
-            excludeValues,
-            incZeroBasedPartition,
-            incNumPartitions
-        );
+        return Objects.hash(include, exclude, includeValues, excludeValues, incZeroBasedPartition, incNumPartitions);
     }
 
     @Override
@@ -654,14 +791,8 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
             return false;
         }
         IncludeExclude other = (IncludeExclude) obj;
-        return Objects.equals(
-            include == null ? null : include.getOriginalString(),
-            other.include == null ? null : other.include.getOriginalString()
-        )
-            && Objects.equals(
-                exclude == null ? null : exclude.getOriginalString(),
-                other.exclude == null ? null : other.exclude.getOriginalString()
-            )
+        return Objects.equals(include, other.include)
+            && Objects.equals(exclude, other.exclude)
             && Objects.equals(includeValues, other.includeValues)
             && Objects.equals(excludeValues, other.excludeValues)
             && Objects.equals(incZeroBasedPartition, other.incZeroBasedPartition)

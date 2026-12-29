@@ -5806,8 +5806,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
             Expression e = ((Expression) convert).replaceChildren(children);
             boolean nullForThisType = convert.lenientOnInputType() && convert.supportedTypes().contains(type.widenSmallNumeric()) == false;
-            boolean invalid = nullForThisType ? invalidArgumentsWithoutInput(e) != null : e.typeResolved().unresolved();
-            if (e.children().size() > 1 && invalid) {
+            // The size is checked first: resolving a conversion caches state in it, like the evaluators of TO_STRING, which the field
+            // then retains for each of its types.
+            if (e.children().size() > 1 && (nullForThisType ? invalidArgumentsWithoutInput(e) != null : e.typeResolved().unresolved())) {
                 // Only with other arguments, like the options of TO_IP or the base of TO_LONG: a surrogate can only be substituted when
                 // they are valid. The caller reports the error. Conversions of the field alone don't resolve for every type they
                 // convert, like small numerics, which are widened when converting. The conversion of a type that a lenient

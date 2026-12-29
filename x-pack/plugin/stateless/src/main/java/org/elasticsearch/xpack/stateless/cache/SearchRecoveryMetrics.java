@@ -48,6 +48,7 @@ public class SearchRecoveryMetrics {
 
     /// Records a search recovery that did not wait for warming, so its wait lasted no time.
     void recordNoWait(SearchRecoveryMetricAttributes attributes) {
+        assert attributes.outcome() == SearchRecoveryWaitOutcome.NO_WAIT;
         waitDurationHistogram.record(0.0, attributes.toMap());
     }
 

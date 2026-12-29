@@ -235,6 +235,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
             // can install an object-store ban before recovery resumes; with onShardOpenReady disabled, runBefore
             // serializes both listeners on a single generic thread.
             final var recoveryCancelled = new AtomicBoolean();
+            final var metricAttributes = new SubscribableListener<SearchRecoveryMetricAttributes>();
             warmSearchCacheAndTimeIt(
                 indexShard,
                 commit,
@@ -242,7 +243,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
                 warmingRatioProvider,
                 endTargetsToWarm,
                 () -> {},
-                SubscribableListener.newSucceeded(SearchRecoveryMetricAttributes.noWait(TimeoutContext.SKIP, 0L)),
+                metricAttributes,
                 recoveryCancelled::get,
                 recoveryWaitService.registerRecoveryWait(
                     new SearchRecoveryTimeout(TimeValue.timeValueMinutes(1), TimeoutContext.RESHARD_SPLIT_TARGET),
@@ -250,7 +251,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
                     indexShard,
                     directory,
                     totalBytesToWarm(endTargetsToWarm),
-                    ActionListener.noop(),
+                    metricAttributes,
                     () -> recoveryCancelled.set(true),
                     ActionListener.runBefore(fullWarmingListener, () -> shardOpenReadyListener.onResponse(null))
                 )

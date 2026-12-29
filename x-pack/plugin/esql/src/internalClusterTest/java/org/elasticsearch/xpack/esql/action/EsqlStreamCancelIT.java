@@ -40,6 +40,7 @@ import org.elasticsearch.tasks.TaskInfo;
 import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.test.FailingFieldPlugin;
 import org.elasticsearch.test.transport.MockTransportService;
+import org.elasticsearch.transport.NodeNotConnectedException;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.json.JsonXContent;
@@ -343,18 +344,7 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
             .toList();
         String node = otherNodes.isEmpty() ? internalCluster().getNodeNames()[0] : randomFrom(otherNodes);
         try (RestClient restClient = createRestClient(node)) {
-            PlainActionFuture<Response> deleted = new PlainActionFuture<>();
-            restClient.performRequestAsync(new Request("DELETE", "/_query/stream/" + streamId.encoded()), new ResponseListener() {
-                @Override
-                public void onSuccess(Response response) {
-                    deleted.onResponse(response);
-                }
-
-                @Override
-                public void onFailure(Exception exception) {
-                    deleted.onFailure(exception);
-                }
-            });
+            PlainActionFuture<Response> deleted = deleteAsync(restClient, streamId);
             // the blocked query does not look at the cancellation, so the task ends once the query is let go, as in cancelWithService
             assertBusy(() -> assertTrue("the task is cancelled", stream.task().isCancelled()));
             scriptPermits.release(numberOfDocs());
@@ -380,7 +370,65 @@ public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
         }
     }
 
+    public void testDeleteThatCannotReachTheNodeOfARunningStreamLeavesItRunning() throws Exception {
+        internalCluster().ensureAtLeastNumDataNodes(2);
+        RunningStream stream = startRunningStream(null);
+        StreamId streamId = stream.streamId();
+        List<String> nodes = List.of(internalCluster().getNodeNames());
+        String streamNode = nodes.stream().filter(name -> nodeId(name).equals(streamId.taskId().getNodeId())).findFirst().orElseThrow();
+        String otherNode = randomValueOtherThan(streamNode, () -> randomFrom(nodes));
+        // what TransportService#getConnectionOrFail answers when no connection to the node is open
+        MockTransportService.getInstance(otherNode)
+            .addSendBehavior(
+                internalCluster().getInstance(TransportService.class, streamNode),
+                (connection, requestId, action, request, options) -> {
+                    if (action.equals(EsqlStreamDeleteAction.NAME)) {
+                        throw new NodeNotConnectedException(connection.getNode(), "Node not connected");
+                    }
+                    connection.sendRequest(requestId, action, request, options);
+                }
+            );
+        try (RestClient restClient = createRestClient(otherNode)) {
+            Request delete = new Request("DELETE", "/_query/stream/" + streamId.encoded());
+            int answer;
+            try {
+                answer = restClient.performRequest(delete).getStatusLine().getStatusCode();
+            } catch (ResponseException e) {
+                answer = e.getResponse().getStatusLine().getStatusCode();
+            }
+            assertThat("the stream task is not cancelled", stream.task().isCancelled(), equalTo(false));
+            assertThat("the failure of the forward reaches the caller", answer, equalTo(502));
+            assertThat("the stream is not tombstoned", status(streamId), equalTo(StreamMetadata.Status.RUNNING));
+
+            // the node of the stream can be reached again: the delete stops the stream and removes it
+            MockTransportService.getInstance(otherNode).clearAllRules();
+            PlainActionFuture<Response> deleted = deleteAsync(restClient, streamId);
+            assertBusy(() -> assertTrue("the task is cancelled", stream.task().isCancelled()));
+            scriptPermits.release(numberOfDocs());
+            assertThat(safeGet(deleted).getStatusLine().getStatusCode(), equalTo(200));
+            assertTaskEnded(stream.task());
+            assertThat("the stream is not stored any more", status(streamId), nullValue());
+            assertThat("no page is left", storedPageSeqs(streamId), empty());
+        }
+    }
+
     // ---- helpers ----
+
+    private static PlainActionFuture<Response> deleteAsync(RestClient restClient, StreamId streamId) {
+        PlainActionFuture<Response> deleted = new PlainActionFuture<>();
+        restClient.performRequestAsync(new Request("DELETE", "/_query/stream/" + streamId.encoded()), new ResponseListener() {
+            @Override
+            public void onSuccess(Response response) {
+                deleted.onResponse(response);
+            }
+
+            @Override
+            public void onFailure(Exception exception) {
+                deleted.onFailure(exception);
+            }
+        });
+        return deleted;
+    }
 
     private record RunningStream(StreamId streamId, EsqlStreamQueryRequestTask task, Future<StreamOutcome> response) {
         StreamOutcome outcome() throws Exception {

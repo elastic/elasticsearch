@@ -9,9 +9,7 @@ package org.elasticsearch.xpack.esql.streaming;
 
 import org.apache.http.util.EntityUtils;
 import org.elasticsearch.Build;
-import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
-import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.get.GetResponse;
@@ -78,8 +76,8 @@ import static org.hamcrest.Matchers.nullValue;
  * checked is tested in {@code DeleteStreamResultsServiceIT}. With security on the action is not reachable yet, as
  * {@code EsqlStreamSecurityIT} shows: a test of the delete with security on comes with the {@code RBACEngine} change.
  * <ul>
- *   <li>Routing: the delete runs on the node of the stream task, and when that node has left the cluster, or cannot be reached, it force
- *   deletes what is stored. Streams are stored directly and stream tasks are registered by hand.</li>
+ *   <li>Routing: the delete runs on the node of the stream task, and when that node has left the cluster it force deletes what is
+ *   stored. A failure to forward the request reaches the caller. Streams are stored directly and stream tasks are registered by hand.</li>
  *   <li>{@code DELETE /_query/stream/{id}} over HTTP, sent to every node, of streams that a test writes page by page and of one that a
  *   stream query stored. These need real HTTP and the batch indexing setting, which {@link #setUpStreams} sets.</li>
  * </ul>
@@ -202,7 +200,7 @@ public class TransportEsqlStreamDeleteActionIT extends AbstractEsqlIntegTestCase
         }
     }
 
-    // ---- a node of the stream that left or cannot be reached
+    // ---- a node of the stream that left, or that the request does not get to
 
     public void testFinishedStreamOfANodeThatLeftIsDeleted() {
         StreamId id = streamOfANodeThatLeft();
@@ -216,76 +214,29 @@ public class TransportEsqlStreamDeleteActionIT extends AbstractEsqlIntegTestCase
         expectThrows(ResourceNotFoundException.class, () -> delete(randomFrom(internalCluster().getNodeNames()), id));
     }
 
-    public void testStreamOfANodeThatCannotBeReachedIsDeletedWithForce() {
+    public void testFailureOfTheForwardReachesTheCallerAndIsNotAForcedDelete() {
         List<String> nodes = List.of(internalCluster().getNodeNames());
         String streamNode = randomFrom(nodes);
         String otherNode = randomValueOtherThan(streamNode, () -> randomFrom(nodes));
-        AtomicInteger fired = failForwardsTo(otherNode, streamNode, new NodeNotConnectedException(nodeOf(streamNode), "cannot be reached"));
+        TransportException failure = randomBoolean()
+            ? new NodeNotConnectedException(nodeOf(streamNode), "Node not connected")
+            : new ReceiveTimeoutTransportException(nodeOf(streamNode), EsqlStreamDeleteAction.NAME, "timed out");
+        AtomicInteger fired = failForwardsTo(otherNode, streamNode, failure);
 
-        // stored as running, with no task and no writer: the delete is not forced on the node of the stream, so it would be a conflict
         StreamId running = streamOf(streamNode);
         store(started(running));
-        assertThat(delete(otherNode, running.encoded()).isAcknowledged(), is(true));
+        assertThat(expectThrows(TransportException.class, () -> delete(otherNode, running.encoded())), instanceOf(failure.getClass()));
         assertThat("the forward was tried", fired.get(), equalTo(1));
-        StreamMetadata tombstone = metadata(running.encoded());
-        assertThat("the stream is tombstoned, as it may still be written", tombstone.status(), equalTo(StreamMetadata.Status.RUNNING));
-        assertThat(tombstone.expiration(), equalTo(Instant.EPOCH));
+        StreamMetadata stored = metadata(running.encoded());
+        assertThat("the stream is untouched", stored.status(), equalTo(StreamMetadata.Status.RUNNING));
+        assertThat("the stream is not expired", stored.expiration().isAfter(Instant.now()), is(true));
 
-        // a finished stream is deleted
+        // a finished stream is not deleted from here either: the node of the stream answers for its streams
         StreamId finished = streamOf(streamNode);
         store(started(finished).complete(false, 10, 1, 1));
-        assertThat(delete(otherNode, finished.encoded()).isAcknowledged(), is(true));
-        assertThat(metadata(finished.encoded()), nullValue());
-
-        // a stream that is not stored is not found
-        StreamId unknown = streamOf(streamNode);
-        expectThrows(ResourceNotFoundException.class, () -> delete(otherNode, unknown.encoded()));
-        assertThat("every request was forwarded first", fired.get(), equalTo(3));
-    }
-
-    public void testOtherFailureOfTheForwardIsNotAForcedDelete() {
-        List<String> nodes = List.of(internalCluster().getNodeNames());
-        String streamNode = randomFrom(nodes);
-        String otherNode = randomValueOtherThan(streamNode, () -> randomFrom(nodes));
-        // a timeout says nothing about the writer: the node of the stream may be alive and still write the stream
-        AtomicInteger fired = failForwardsTo(
-            otherNode,
-            streamNode,
-            new ReceiveTimeoutTransportException(nodeOf(streamNode), "indices:data/read/esql/stream/delete", "timed out")
-        );
-        StreamId running = streamOf(streamNode);
-        store(started(running));
-
-        expectThrows(ReceiveTimeoutTransportException.class, () -> delete(otherNode, running.encoded()));
-        assertThat(fired.get(), equalTo(1));
-        StreamMetadata stored = metadata(running.encoded());
-        assertThat("the stream is untouched", stored.status(), equalTo(StreamMetadata.Status.RUNNING));
-        assertThat("the stream is not expired", stored.expiration().isAfter(Instant.now()), is(true));
-    }
-
-    /**
-     * The node of the stream answers with a connection failure of its own, for instance to the node of a shard of the stream index. It
-     * reaches this node inside a {@code RemoteTransportException}, and does not say that the node of the stream cannot be reached.
-     */
-    public void testConnectionFailureReportedByTheNodeOfTheStreamIsNotAForcedDelete() {
-        List<String> nodes = List.of(internalCluster().getNodeNames());
-        String streamNode = randomFrom(nodes);
-        String otherNode = randomValueOtherThan(streamNode, () -> randomFrom(nodes));
-        AtomicInteger answered = new AtomicInteger();
-        MockTransportService.getInstance(streamNode)
-            .addRequestHandlingBehavior(EsqlStreamDeleteAction.NAME, (handler, request, channel, task) -> {
-                answered.incrementAndGet();
-                channel.sendResponse(new NodeNotConnectedException(nodeOf(otherNode), "the node of a shard cannot be reached"));
-            });
-        StreamId running = streamOf(streamNode);
-        store(started(running));
-
-        ElasticsearchException failure = expectThrows(ElasticsearchException.class, () -> delete(otherNode, running.encoded()));
-        assertThat(ExceptionsHelper.unwrapCause(failure), instanceOf(NodeNotConnectedException.class));
-        assertThat("the node of the stream answered", answered.get(), equalTo(1));
-        StreamMetadata stored = metadata(running.encoded());
-        assertThat("the stream is untouched", stored.status(), equalTo(StreamMetadata.Status.RUNNING));
-        assertThat("the stream is not expired", stored.expiration().isAfter(Instant.now()), is(true));
+        assertThat(expectThrows(TransportException.class, () -> delete(otherNode, finished.encoded())), instanceOf(failure.getClass()));
+        assertThat(fired.get(), equalTo(2));
+        assertThat(metadata(finished.encoded()).status(), equalTo(StreamMetadata.Status.COMPLETE));
     }
 
     // ---- other answers

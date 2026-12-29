@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.inference.mapper;
 
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.index.fielddata.SortableBinaryDocValues;
 import org.elasticsearch.index.mapper.ValueFetcher;
@@ -28,7 +29,7 @@ import java.util.List;
  * highlighting) skip rebuilding {@code _source}, so this fetcher declares {@link StoredFieldsSpec#NO_REQUIREMENTS}. The {@code
  * decoder} turns each stored value into its {@code _source} form ({@code semantic_text} stores raw UTF-8).
  */
-class OriginalValuesDocValuesFetcher implements ValueFetcher {
+class OriginalValuesDocValuesFetcher implements ValueFetcher, BytesChargeable {
     private final SemanticFieldMapper.SemanticFieldType fieldType;
     private final CheckedFunction<BytesRef, Object, IOException> decoder;
     private SortableBinaryDocValues values;
@@ -68,5 +69,11 @@ class OriginalValuesDocValuesFetcher implements ValueFetcher {
     @Override
     public StoredFieldsSpec storedFieldsSpec() {
         return StoredFieldsSpec.NO_REQUIREMENTS;
+    }
+
+    /** The decode buffer of the doc values opened by {@link #setNextReader}, for a caller that keeps this fetcher open on a segment. */
+    @Override
+    public long bytesToCharge() {
+        return values == null ? 0 : values.bytesToCharge();
     }
 }

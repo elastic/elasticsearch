@@ -216,6 +216,11 @@ public class SemanticFieldContent {
     private static SemanticFieldContent fetch(ValueFetcher fetcher, LeafReaderContext readerContext, Source source, int docId)
         throws IOException {
         fetcher.setNextReader(readerContext);
+        return fetch(fetcher, source, docId);
+    }
+
+    /** Reads a document through a fetcher that its caller keeps open on the segment. */
+    static SemanticFieldContent fetch(ValueFetcher fetcher, Source source, int docId) throws IOException {
         return new SemanticFieldContent(fetcher.fetchValues(source, docId, new ArrayList<>()));
     }
 

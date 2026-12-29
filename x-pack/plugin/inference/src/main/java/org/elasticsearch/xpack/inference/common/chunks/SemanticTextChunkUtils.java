@@ -114,6 +114,7 @@ public class SemanticTextChunkUtils {
     /**
      * Same as {@link #extractOffsetAndScores(SearchExecutionContext, LeafReader, SemanticFieldType, int, List)}, for callers that have no
      * {@link SearchExecutionContext}, such as block loaders. The search context was only ever used to find these two values.
+     * To score many parents of one segment, use {@link LeafChunkScorer}, which keeps this state between them.
      *
      * @param parentBitSet the segment's bit set of parent documents, as built from the field's {@code parentTypeFilter()}
      * @param indexVersionCreated the version the index was created with, used to decode the stored offsets

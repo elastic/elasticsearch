@@ -68,6 +68,7 @@ public class SplitSourceServiceTests extends ESTestCase {
     /// permits, so a lookup that throws on a deleted index strands them.
     public void testHandoffReleasesPermitsWhenIndexIsGone() throws Exception {
         final var permitsClosed = new AtomicInteger();
+        final var handoffSucceeded = new AtomicInteger();
         try (
             ClusterService clusterService = ClusterServiceUtils.createClusterService(
                 new DeterministicTaskQueue().getThreadPool(),
@@ -86,13 +87,14 @@ public class SplitSourceServiceTests extends ESTestCase {
                 "history",
                 new AtomicBoolean(true),
                 permitsClosed::incrementAndGet,
-                () -> {},
+                handoffSucceeded::incrementAndGet,
                 handoff
             );
 
             expectThrows(IndexNotFoundException.class, handoff::actionGet);
         }
         assertEquals(1, permitsClosed.get());
+        assertEquals(0, handoffSucceeded.get());
     }
 
     /// A restore over an index that is being resharded replaces its metadata, dropping the resharding metadata and, if the snapshot has
@@ -118,9 +120,9 @@ public class SplitSourceServiceTests extends ESTestCase {
         assertHandoffIsAbandonedByRestore(2, 3, IndexReshardingMetadata.newSplitByMultiple(1, 2));
     }
 
-    private void assertHandoffIsAbandonedByRestore(int restoredShardCount, int targetShardId, IndexReshardingMetadata newSplit)
-        throws Exception {
+    private void assertHandoffIsAbandonedByRestore(int restoredShardCount, int targetShardId, IndexReshardingMetadata newSplit) {
         final var permitsClosed = new AtomicInteger();
+        final var handoffSucceeded = new AtomicInteger();
         try (
             ClusterService clusterService = ClusterServiceUtils.createClusterService(
                 new DeterministicTaskQueue().getThreadPool(),
@@ -158,7 +160,7 @@ public class SplitSourceServiceTests extends ESTestCase {
                 "history",
                 new AtomicBoolean(true),
                 permitsClosed::incrementAndGet,
-                () -> {},
+                handoffSucceeded::incrementAndGet,
                 handoff
             );
 
@@ -166,6 +168,7 @@ public class SplitSourceServiceTests extends ESTestCase {
             expectThrows(StaleSplitRequestException.class, handoff::actionGet);
         }
         assertEquals(1, permitsClosed.get());
+        assertEquals(0, handoffSucceeded.get());
     }
 
     // test that a RefCountingAcquirer will only acquire the resource once if multiple acquirers arrive while the resource is held

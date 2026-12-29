@@ -31,6 +31,7 @@ import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
+import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
@@ -395,6 +396,38 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
             plan.forEachDown(Dedup.class, dedup -> dedup.keys().forEach(key -> keys.add(key.name())));
             assertThat(query.getKey(), keys, equalTo(query.getValue()));
         }
+    }
+
+    /** A collection that a later {@code INTO} or merge never gets still holds its value, which an earlier {@code DEDUP} compares. */
+    public void testDedupBelowAnIntoOrAMergeComparesACollectionThatDoesNotReachIt() {
+        List<String> queries = new ArrayList<>(
+            List.of("FROM (FROM ne | KEEP events | DEDUP | STATS rows = COUNT(*)), (FROM ne | STATS rows = COUNT(*))")
+        );
+        if (EsqlCapabilities.Cap.INTO_COMMAND.isEnabled()) {
+            queries.add("FROM ne | KEEP events | DEDUP | STATS rows = COUNT(*) | INTO dst");
+        }
+        for (String query : queries) {
+            LogicalPlan plan = nestedAnalyzerWithValues().statement(query);
+            List<String> keys = new ArrayList<>();
+            plan.forEachDown(Dedup.class, dedup -> dedup.keys().forEach(key -> keys.add(key.name())));
+            assertThat(query, keys, equalTo(List.of("events")));
+        }
+    }
+
+    public void testLimitByGroupsByACollectionThatHoldsItsValue() {
+        assumeTrue("LIMIT BY required", EsqlCapabilities.Cap.ESQL_LIMIT_BY.isEnabled());
+        for (String query : List.of("FROM ne | LIMIT 1 BY items", "FROM ne | EVAL o = items | LIMIT 1 BY o, id")) {
+            LogicalPlan plan = nestedAnalyzerWithValues().statement(query);
+            List<DataType> keyTypes = new ArrayList<>();
+            plan.forEachDown(LimitBy.class, limitBy -> limitBy.groupings().forEach(key -> keyTypes.add(key.dataType())));
+            assertThat(query, keyTypes, hasItem(DataType.NESTED));
+            assertThat(query, columnsOfNulls(plan), not(hasItem("items")));
+        }
+    }
+
+    public void testLimitByStillRejectsAnExpressionThatReadsACollection() {
+        assumeTrue("LIMIT BY required", EsqlCapabilities.Cap.ESQL_LIMIT_BY.isEnabled());
+        nestedAnalyzerWithValues().error("FROM ne | LIMIT 1 BY items IS NULL", containsString(COLUMN_ERROR));
     }
 
     public void testDedupLeavesOutACollectionAlias() {

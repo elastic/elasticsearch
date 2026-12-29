@@ -30,16 +30,15 @@ import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
+import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -91,20 +90,19 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
     /**
      * The columns that hold the nested objects of their row, by id, each with the nested object it holds: the parent of an index's
      * nested objects as the index maps it, and its copies by {@code EVAL} or {@code RENAME}. The parent of a {@code LOOKUP JOIN} index
-     * is not one, nor one of a relation below {@code INTO}, which writes no collection. Above a {@code NESTED_EXPAND} the column it
-     * expanded still holds all the nested objects of its row, in each row the expansion makes.
+     * is not one. Above a {@code NESTED_EXPAND} the column it expanded still holds all the nested objects of its row, in each row the
+     * expansion makes. {@code INTO} writes no collection, so the columns it writes hold none, below it too, as a column keeps its id
+     * there; a collection that never reaches {@code INTO} keeps its value.
      * <p>
      * Each branch of a merge reads the value of its own rows, so a column of the merge holds one where every branch's column holds
      * the same nested object, or is filled with nulls. Which nested object a column would hold whose branches hold different ones
      * is not decided, so such a column holds none.
      */
     private static Map<NameId, IndexNestedAttribute> valueColumns(LogicalPlan plan) {
-        Set<EsRelation> withoutValues = Collections.newSetFromMap(new IdentityHashMap<>());
-        plan.forEachDown(Into.class, into -> into.forEachDown(EsRelation.class, withoutValues::add));
         Map<NameId, IndexNestedAttribute> values = new HashMap<>();
         Set<NameId> nullFills = new HashSet<>();
         plan.forEachUp(p -> {
-            if (p instanceof EsRelation relation && relation.indexMode() != IndexMode.LOOKUP && withoutValues.contains(relation) == false) {
+            if (p instanceof EsRelation relation && relation.indexMode() != IndexMode.LOOKUP) {
                 for (Attribute column : relation.output()) {
                     if (isMappedParent(column)
                         && column.dataType() == DataType.NESTED
@@ -112,6 +110,9 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
                         values.put(column.id(), value);
                     }
                 }
+            }
+            if (p instanceof Into into) {
+                into.child().output().forEach(column -> values.remove(column.id()));
             }
             if (p instanceof MergePlan merge) {
                 for (Attribute column : merge.output()) {
@@ -349,6 +350,15 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
             || plan instanceof Project
             || plan instanceof AbstractNestedExpand
             || plan instanceof Dedup) {
+            return;
+        }
+        // LIMIT BY compares a grouping column by its value, as DEDUP does; an expression over a collection still reads it
+        if (plan instanceof LimitBy limitBy) {
+            limitBy.groupings().forEach(grouping -> {
+                if (grouping instanceof Attribute == false) {
+                    grouping.forEachDown(Attribute.class, attribute -> failIfCollectionColumn(attribute, expanded));
+                }
+            });
             return;
         }
         if (plan instanceof Eval eval) {

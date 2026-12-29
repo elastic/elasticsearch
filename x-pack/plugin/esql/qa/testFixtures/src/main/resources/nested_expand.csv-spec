@@ -1840,3 +1840,21 @@ id:keyword | n:integer | items:nested
 3          | 1         | "[{""qty"":5,""sku"":""c""}]"
 3          | 2         | "[{""qty"":5,""sku"":""c""}]"
 ;
+
+limitByGroupsByTheValueOfAParent
+required_capability: nested_expand
+required_capability: nested_collection_value
+required_capability: esql_limit_by
+
+FROM nested_orders
+| NESTED_EXPAND items
+| KEEP events
+| LIMIT 1 BY events
+;
+ignoreOrder:true
+
+events:nested
+"[{""start"":10}]"
+null
+"[{""start"":30},{""start"":31}]"
+;

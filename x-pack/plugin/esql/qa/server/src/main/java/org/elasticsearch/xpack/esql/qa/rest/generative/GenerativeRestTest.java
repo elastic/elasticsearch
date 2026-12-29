@@ -735,7 +735,9 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
             return true;
         }
         // Tolerated for the subquery tests only, although their queries without a subquery can hit the bug through LOOKUP JOIN
-        if (isFeatureEnabled(GenerativeFeature.SUBQUERIES) && isHighlightNoOnFieldPruningBug(ctx.normalizedErrorMessage, ctx.query)) {
+        if (isFeatureEnabled(GenerativeFeature.SUBQUERIES)
+            && (isHighlightNoOnFieldPruningBug(ctx.normalizedErrorMessage, ctx.query)
+                || isHighlightOnFieldLostToPruningBug(ctx.normalizedErrorMessage, ctx.query))) {
             return true;
         }
         return false;
@@ -1514,7 +1516,6 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
     private static final Pattern HIGHLIGHT_COMMAND_PATTERN = Pattern.compile("(?i)\\|\\s*HIGHLIGHT\\b[^|]*");
     private static final Pattern ON_PATTERN = Pattern.compile("(?i)\\bON\\b");
     private static final Pattern KEEP_OR_STATS_PATTERN = Pattern.compile("(?i)\\|\\s*(?:KEEP|STATS)\\b");
-    private static final Pattern LOOKUP_JOIN_PATTERN = Pattern.compile("(?i)\\|\\s*LOOKUP\\s+JOIN\\b");
 
     /**
      * A {@code HIGHLIGHT} without {@code ON} loads only the fields the query names when a {@code KEEP} or {@code STATS} comes before
@@ -1543,7 +1544,57 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         if (failingHighlight == null || ON_PATTERN.matcher(failingHighlight).find()) {
             return false;
         }
-        String beforeHighlight = query.substring(0, failingHighlightStart);
+        return highlightLosesFields(query, failingHighlightStart);
+    }
+
+    private static final Pattern HIGHLIGHT_ON_NULL_FIELD_PATTERN = Pattern.compile(
+        "line 1:(\\d+): HIGHLIGHT ON field \\[[^\\]]+\\] must be \\[text\\] or \\[keyword\\], found \\[null\\]"
+    );
+    private static final Pattern UNMAPPED_FIELDS_NULLIFY_PATTERN = Pattern.compile("(?i)\\bunmapped_fields\\s*=\\s*\"nullify\"");
+
+    /**
+     * With {@code unmapped_fields="nullify"} the {@code highlight_*} columns of a {@code HIGHLIGHT} without {@code ON} that is hit by
+     * {@link #isHighlightNoOnFieldPruningBug} do not disappear: they are typed {@code null}. A later {@code HIGHLIGHT ... ON} that names
+     * one, possibly after a {@code RENAME}, then fails with "must be [text] or [keyword], found [null]" instead of with the errors above.
+     * TODO: remove this rule once https://github.com/elastic/elasticsearch/issues/171764 is fixed.
+     */
+    static boolean isHighlightOnFieldLostToPruningBug(String errorMessage, String query) {
+        if (errorMessage == null || query == null || UNMAPPED_FIELDS_NULLIFY_PATTERN.matcher(query).find() == false) {
+            return false;
+        }
+        Matcher error = HIGHLIGHT_ON_NULL_FIELD_PATTERN.matcher(errorMessage);
+        int errors = 0;
+        while (error.find()) {
+            errors++;
+            // The error points at a field of the HIGHLIGHT command
+            int errorOffset = Integer.parseInt(error.group(1)) - 1;
+            int failingStart = -1;
+            boolean failingHasOn = false;
+            Matcher highlight = HIGHLIGHT_COMMAND_PATTERN.matcher(query);
+            while (highlight.find() && highlight.start() <= errorOffset) {
+                failingStart = highlight.start();
+                failingHasOn = ON_PATTERN.matcher(highlight.group()).find();
+            }
+            if (failingHasOn == false) {
+                return false;
+            }
+            boolean earlierHighlightLosesFields = false;
+            highlight = HIGHLIGHT_COMMAND_PATTERN.matcher(query);
+            while (highlight.find() && highlight.start() < failingStart) {
+                earlierHighlightLosesFields |= ON_PATTERN.matcher(highlight.group()).find() == false
+                    && highlightLosesFields(query, highlight.start());
+            }
+            if (earlierHighlightLosesFields == false) {
+                return false;
+            }
+        }
+        // Any other problem in the message is not explained by the bug
+        return errors > 0 && errors == errorMessage.split("line \\d+:", -1).length - 1;
+    }
+
+    /** Whether the {@code HIGHLIGHT} without {@code ON} at {@code highlightStart} has the shape of #171764, see above. */
+    private static boolean highlightLosesFields(String query, int highlightStart) {
+        String beforeHighlight = query.substring(0, highlightStart);
         // A HIGHLIGHT inside a subquery only reads what that subquery has before it, not its sibling subqueries
         beforeHighlight = beforeHighlight.substring(enclosingSubqueryStart(beforeHighlight));
         // Skips the first character, the parenthesis of the enclosing subquery if there is one, to find the complete ones after it
@@ -1559,7 +1610,7 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
             lastOuterKeepOrStats = outerKeepOrStats.end();
         }
         if (lastOuterKeepOrStats >= 0) {
-            return LOOKUP_JOIN_PATTERN.matcher(outer).find(lastOuterKeepOrStats);
+            return LOOKUP_JOIN_COMMAND_PATTERN.matcher(outer).find(lastOuterKeepOrStats);
         }
         return subqueries.stream().anyMatch(subquery -> KEEP_OR_STATS_PATTERN.matcher(subquery).find());
     }

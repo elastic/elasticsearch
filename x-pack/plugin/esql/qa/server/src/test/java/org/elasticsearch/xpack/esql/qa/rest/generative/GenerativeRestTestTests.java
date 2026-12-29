@@ -14,12 +14,14 @@ import org.elasticsearch.xpack.esql.generator.GenerativeFeature;
 import org.elasticsearch.xpack.esql.generator.QueryExecuted;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.FillNullGenerator;
+import org.elasticsearch.xpack.esql.generator.command.pipe.IpLocationGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.SubqueryJoinGenerator;
 import org.elasticsearch.xpack.esql.generator.command.source.FromGenerator;
 import org.elasticsearch.xpack.esql.generator.function.FullTextFunctionGenerator;
 import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -733,6 +735,61 @@ public class GenerativeRestTestTests extends ESTestCase {
         return GenerativeRestTest.isHighlightNoOnFieldPruningBug(message, query);
     }
 
+    // Same bug with unmapped_fields="nullify": the highlight_* columns are typed null instead of missing
+
+    private static final String NULLIFY = "SET unmapped_fields=\"nullify\";";
+    private static final String HIGHLIGHT_ON_NULL = "HIGHLIGHT ON field [highlight_txt] must be [text] or [keyword], found [null]";
+
+    private static boolean allowsHighlightOnNullError(String query) {
+        String message = "Found 1 problem\nline 1:" + (query.lastIndexOf("ON highlight_txt") + 4) + ": " + HIGHLIGHT_ON_NULL;
+        return GenerativeRestTest.isHighlightOnFieldLostToPruningBug(message, query);
+    }
+
+    public void testHighlightOnFieldLostToPruningIsAllowed() {
+        String query = NULLIFY
+            + "from (from a | keep txt), b | HIGHLIGHT \"foo\" | HIGHLIGHT \"bar\" ON highlight_txt | keep highlight_txt";
+        assertTrue(allowsHighlightOnNullError(query));
+        // The field may be renamed on the way
+        query = NULLIFY
+            + "from (from a | stats c = count() by x), b | HIGHLIGHT \"foo\" | rename highlight_txt as r"
+            + " | HIGHLIGHT \"bar\" ON highlight_txt | keep highlight_txt";
+        assertTrue(allowsHighlightOnNullError(query));
+    }
+
+    public void testHighlightOnFieldLostToPruningNeedsTheKnownShape() {
+        // Not nullify
+        String query = "from (from a | keep txt), b | HIGHLIGHT \"foo\" | HIGHLIGHT \"bar\" ON highlight_txt | keep highlight_txt";
+        assertFalse(allowsHighlightOnNullError(query));
+        // The earlier HIGHLIGHT has an ON, so it loses nothing
+        query = NULLIFY
+            + "from (from a | keep txt), b | HIGHLIGHT \"foo\" ON txt | HIGHLIGHT \"bar\" ON highlight_txt | keep highlight_txt";
+        assertFalse(allowsHighlightOnNullError(query));
+        // Nothing narrows the input of the earlier HIGHLIGHT
+        query = NULLIFY + "from (from a | where x > 1), b | HIGHLIGHT \"foo\" | HIGHLIGHT \"bar\" ON highlight_txt | keep highlight_txt";
+        assertFalse(allowsHighlightOnNullError(query));
+        // No earlier HIGHLIGHT at all
+        query = NULLIFY + "from (from a | keep txt), b | HIGHLIGHT \"bar\" ON highlight_txt | keep highlight_txt";
+        assertFalse(allowsHighlightOnNullError(query));
+    }
+
+    public void testHighlightOnFieldLostToPruningDoesNotAllowOtherProblems() {
+        String query = NULLIFY
+            + "from (from a | keep txt), b | HIGHLIGHT \"foo\" | HIGHLIGHT \"bar\" ON highlight_txt | keep highlight_txt";
+        int at = query.lastIndexOf("ON highlight_txt") + 4;
+        String message = "Found 2 problems\nline 1:" + at + ": " + HIGHLIGHT_ON_NULL + "\nline 1:5: Unknown column [foo]";
+        assertFalse(GenerativeRestTest.isHighlightOnFieldLostToPruningBug(message, query));
+        assertFalse(GenerativeRestTest.isHighlightOnFieldLostToPruningBug("Unknown column [foo]", query));
+    }
+
+    public void testHighlightOnFieldLostToPruningIsAllowedForSubqueryTestsOnly() {
+        String query = NULLIFY
+            + "from (from a | keep txt), b | HIGHLIGHT \"foo\" | HIGHLIGHT \"bar\" ON highlight_txt | keep highlight_txt";
+        String error = "Found 1 problem\nline 1:" + (query.lastIndexOf("ON highlight_txt") + 4) + ": " + HIGHLIGHT_ON_NULL;
+        QueryExecuted failed = new QueryExecuted(query, 0, null, null, new RuntimeException(error));
+        assertTrue(runner(Set.of(GenerativeFeature.SUBQUERIES)).isAllowedFailure(failed, List.of(), List.of()));
+        assertFalse(runner(Set.of()).isAllowedFailure(failed, List.of(), List.of()));
+    }
+
     public void testSearchOfMergedTextColumnIsAllowedForSubqueryTestsOnly() {
         String query = "from (from a | keep txt), b | where match_phrase(txt, \"fox search\")";
         String error = "Found 1 problem\nline 1:36: [MATCH_PHRASE] function cannot search column [txt] after subqueries in FROM: "
@@ -804,20 +861,70 @@ public class GenerativeRestTestTests extends ESTestCase {
         assertFalse(appendedColumns(Map.of("id", true), COLUMNS_BEFORE, after));
     }
 
+    /** IP_LOCATION appends columns too, so it accepts the same move as URI_PARTS. */
+    public void testIpLocationAfterFlattenedSubfieldMoves() {
+        List<Column> after = new ArrayList<>(COLUMNS_HOST_MOVED);
+        after.add(new Column("l.country_iso_code", "keyword", List.of()));
+        assertTrue(ipLocation(Map.of("attributes.host", true), COLUMNS_BEFORE, after));
+        assertFalse(ipLocation(null, COLUMNS_BEFORE, after));
+    }
+
+    private static boolean ipLocation(Map<String, Boolean> subqueryColumns, List<Column> before, List<Column> after) {
+        var command = new CommandGenerator.CommandDescription(
+            "ip_location",
+            new IpLocationGenerator(),
+            " | ip_location l = attributes.host",
+            Map.of("prefix", "l", "outputFields", new LinkedHashMap<>(Map.of("country_iso_code", "keyword")))
+        );
+        return new IpLocationGenerator().validateOutput(from(subqueryColumns), command, before, List.of(), after, List.of()).success();
+    }
+
     public void testColumnNamesMustMatchWhenFlattenedSubfieldMoves() {
         List<Column> after = columns("attributes:flattened", "attributes.host:keyword", "resource:keyword", "other:keyword");
         assertFalse(sameColumns(Map.of("attributes.host", true), COLUMNS_BEFORE, after));
     }
 
+    private static final CommandGenerator.CommandDescription NAMES_HOST = command(" | where attributes.host is not null");
+
+    private static CommandGenerator.CommandDescription command(String commandString) {
+        return new CommandGenerator.CommandDescription("where", null, commandString, Map.of());
+    }
+
+    /** A move is only undone for a column the command names, and not for one it merely has a longer name than. */
+    public void testFlattenedSubfieldMoveIsOnlyAcceptedWhenTheCommandNamesIt() {
+        Map<String, Boolean> subquery = Map.of("attributes.host", true, "id", true);
+        for (String unrelated : List.of(" | limit 10", " | where id is not null", " | where attributes.host2 is not null")) {
+            assertFalse(
+                unrelated,
+                CommandGenerator.expectSameColumns(from(subquery), command(unrelated), COLUMNS_BEFORE, COLUMNS_HOST_MOVED).success()
+            );
+        }
+        assertTrue(
+            CommandGenerator.expectSameColumns(
+                from(subquery),
+                command(" | where attributes.host is not null"),
+                COLUMNS_BEFORE,
+                COLUMNS_HOST_MOVED
+            ).success()
+        );
+    }
+
     /** Runs the column check for a query whose FROM has a subquery with the given columns, or no subquery when {@code null}. */
     private static boolean sameColumns(Map<String, Boolean> subqueryColumns, List<Column> before, List<Column> after) {
-        return CommandGenerator.expectSameColumns(from(subqueryColumns), before, after).success();
+        return CommandGenerator.expectSameColumns(from(subqueryColumns), NAMES_HOST, before, after).success();
     }
 
     /** Like {@link #sameColumns}, for a command that appends a {@code p.domain} column. */
     private static boolean appendedColumns(Map<String, Boolean> subqueryColumns, List<Column> before, List<Column> after) {
-        return CommandGenerator.validateAppendedColumns(from(subqueryColumns), "URI_PARTS", "p", Map.of("domain", "keyword"), before, after)
-            .success();
+        return CommandGenerator.validateAppendedColumns(
+            from(subqueryColumns),
+            NAMES_HOST,
+            "URI_PARTS",
+            "p",
+            Map.of("domain", "keyword"),
+            before,
+            after
+        ).success();
     }
 
     private static List<CommandGenerator.CommandDescription> from(Map<String, Boolean> subqueryColumns) {

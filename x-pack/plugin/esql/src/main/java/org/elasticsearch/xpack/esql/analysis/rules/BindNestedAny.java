@@ -29,6 +29,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedRoleField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
+import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
@@ -301,7 +302,9 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
 
     /**
      * Each full-text function of {@code body} must search a field of the nested objects, which Lucene then searches in each child
-     * document. Anything else, such as an expression over a child, is an error.
+     * document. Anything else, such as an expression over a child, is an error. So is a child the indices map as {@code date} and
+     * {@code date_nanos}: it reads as {@code date_nanos}, and a shard searches a child only as the type it maps, see
+     * {@code NestedPredicate}, so the {@code date} index's shards would fail the search.
      * <p>
      * TODO: One path. Only an index has this rule, and a dataset refuses full-text search in {@link #bindDataset}. With one
      * path, whether a child can be searched is a question for the source of the {@link NestedAttribute}, see
@@ -309,7 +312,9 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      */
     private static void checkSearchesChildren(NestedAny nested, Expression body, Reads reads) {
         body.forEachDown(SingleFieldFullTextFunction.class, function -> {
-            if (function.field() instanceof Attribute child && reads.children().containsKey(child.id())) {
+            if (function.field() instanceof Attribute child
+                && reads.children().get(child.id()) instanceof Read read
+                && read.attribute().field() instanceof UnionTypeEsField == false) {
                 return;
             }
             throw error(

@@ -88,7 +88,8 @@ import static org.hamcrest.Matchers.startsWith;
  *     {@code short} in both.</li>
  *     <li>{@code ne_types_object}: the indices of {@code ne_types}, and a third that maps {@code items.v} as an object with a
  *     {@code keyword} {@code label}.</li>
- *     <li>{@code ne_dates}: two indices that map {@code ts} and {@code items.ts} as {@code date} and {@code date_nanos}.</li>
+ *     <li>{@code ne_dates}: two indices that map {@code ts}, {@code items.ts} and {@code items.obj.ts} as {@code date} and
+ *     {@code date_nanos}.</li>
  *     <li>{@code ne_dates_millis} and {@code ne_dates_nanos}: one index each, mapping them as {@code date} or {@code date_nanos}.</li>
  *     <li>{@code ne_dates_keyword}: two indices that map them as {@code date} and {@code keyword}.</li>
  *     <li>{@code ne_dates_three}: three indices that map them as {@code date}, {@code date_nanos} and {@code keyword}.</li>
@@ -239,6 +240,13 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         LogicalPlan plan = nestedAnalyzer().query("FROM ne_dates | NESTED_EXPAND items | KEEP items.ts");
         assertThat(types(plan.output()), contains(DataType.DATE_NANOS));
         assertThat(expandedField(plan, "items.ts"), instanceOf(UnionTypeEsField.class));
+        assertConsistent(plan);
+    }
+
+    public void testDateAndDateNanosChildOfAnObjectIsReadAsDateNanos() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne_dates | NESTED_EXPAND items | KEEP items.obj.ts");
+        assertThat(types(plan.output()), contains(DataType.DATE_NANOS));
+        assertThat(expandedField(plan, "items.obj.ts"), instanceOf(UnionTypeEsField.class));
         assertConsistent(plan);
     }
 
@@ -1175,7 +1183,9 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
             field("id", "keyword"),
             field("ts", tsType),
             field("items", "nested"),
-            field("items.ts", tsType)
+            field("items.ts", tsType),
+            field("items.obj", "object"),
+            field("items.obj.ts", tsType)
         );
     }
 

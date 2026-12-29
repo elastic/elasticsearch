@@ -494,10 +494,13 @@ setup:
 ---
 "Numeric value script returning string":
   - requires:
-      cluster_features: ["gte_v9.0.0"]
-      reason: "Search capabilities were introduced in 9.0.0"
+      capabilities:
+        - method: POST
+          path: /_search
+          capabilities: [ numeric_value_script_unsupported_type_bad_request ]
+      test_runner_features: [ capabilities ]
+      reason: "numeric value scripts returning unsupported types return 400"
   - do:
-      capabilities: [ numeric_value_script_unsupported_type_bad_request ]
       catch: bad_request
       search:
         index: test_1

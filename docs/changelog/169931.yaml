@@ -1,0 +1,6 @@
+area: Vector Search
+issues:
+ - 169894
+pr: 169931
+summary: Speed up D1Q4 bulk scoring on ARM64 for vector dimensions that are not multiples of 128
+type: enhancement

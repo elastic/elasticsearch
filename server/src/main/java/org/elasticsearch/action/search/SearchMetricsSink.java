@@ -27,7 +27,7 @@ import java.util.function.Predicate;
  * Records the metrics of a search when it completes, with the attributes of its other metrics so that they are exported together.
  * System searches are not recorded. Searches that failed before their indices were resolved only count in {@link QueryMetrics}, and
  * so do not have a time range. Requests from a remote cluster are only recorded in {@link QueryMetrics} for their cost, and only when
- * they have no response.
+ * they have no response, so the load of the remotes that succeeded is lost if another one fails the search.
  */
 final class SearchMetricsSink extends QuerySink<SearchCaptureContext> {
     private static final Logger logger = LogManager.getLogger(SearchMetricsSink.class);
@@ -50,7 +50,7 @@ final class SearchMetricsSink extends QuerySink<SearchCaptureContext> {
 
     @Override
     public void accept(SearchCaptureContext context) {
-        if (context.isSystemSearch(systemChecker)) {
+        if (isSystemSearch(context)) {
             return;
         }
         SearchTask task = context.searchTask();
@@ -72,6 +72,15 @@ final class SearchMetricsSink extends QuerySink<SearchCaptureContext> {
         SearchLoadMetrics load = context.getSearchLoad();
         if (load != null && (fromRemote == false || context.getResponse() == null)) {
             queryMetrics.recordCost(context, load);
+        }
+    }
+
+    private boolean isSystemSearch(SearchCaptureContext context) {
+        try {
+            return context.isSystemSearch(systemChecker);
+        } catch (IllegalArgumentException e) {
+            // the point in time id of the request cannot be decoded, so there are no indices to tell
+            return false;
         }
     }
 

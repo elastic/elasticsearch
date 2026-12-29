@@ -9,12 +9,16 @@
 
 package org.elasticsearch.action.search;
 
+import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.logging.activity.QueryMetrics;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.store.DirectoryMetrics;
 import org.elasticsearch.rest.action.search.SearchResponseMetrics;
 import org.elasticsearch.search.SearchHits;
 import org.elasticsearch.search.SearchResponseUtils;
+import org.elasticsearch.search.builder.PointInTimeBuilder;
+import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.tasks.TaskCancelHelper;
 import org.elasticsearch.tasks.TaskId;
@@ -23,6 +27,7 @@ import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -42,10 +47,50 @@ public class SearchMetricsSinkTests extends ESTestCase {
         index -> index.startsWith(".")
     );
 
+    /** The time range is only known from the response, so it is added to the attributes of the search when it completes. */
     public void testSuccessWithTimeRange() {
-        SearchTask task = task(Map.of(TIME_RANGE_ATTRIBUTE, "1_hour"));
-        accept(task, new SearchRequest(), true);
+        long now = TimeValue.timeValueDays(100).millis();
+        SearchTask task = new SearchTask(1, "test", TransportSearchAction.NAME, () -> "", TaskId.EMPTY_TASK_ID, Map.of());
+        task.setMetricAttributes(new HashMap<>(), now);
+        SearchResponseSections sections = new SearchResponseSections(
+            SearchHits.EMPTY_WITH_TOTAL_HITS,
+            null,
+            null,
+            false,
+            null,
+            null,
+            1,
+            now - TimeValue.timeValueMinutes(30).millis()
+        );
+        SearchResponse response = new SearchResponse(
+            sections,
+            null,
+            1,
+            1,
+            0,
+            1,
+            List.of(),
+            List.of(),
+            SearchResponse.Clusters.EMPTY,
+            null,
+            null,
+            null
+        );
+        try {
+            sink.accept(context(task, new SearchRequest(), response));
+        } finally {
+            response.decRef();
+        }
         assertThat(total(), equalTo(List.of(counted("success", "1_hour"))));
+    }
+
+    /** A request whose point in time id cannot be decoded has no indices to tell, so it is not a system search. */
+    public void testMalformedPointInTimeId() {
+        SearchRequest request = new SearchRequest().source(
+            new SearchSourceBuilder().pointInTimeBuilder(new PointInTimeBuilder(new BytesArray("not an id")))
+        );
+        sink.accept(context(task(null), request, null));
+        assertThat(total(), equalTo(List.of(counted("failed", null))));
     }
 
     public void testFailedBeforeItsIndicesAreResolved() {

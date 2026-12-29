@@ -2737,6 +2737,34 @@ public class DataStreamTests extends AbstractXContentSerializingTestCase<DataStr
         assertThat(indicesWithinMaxAgeRange, is(equalTo(expectedIndicesWithinMaxAgeRange)));
     }
 
+    public void testGetIndicesWithinMaxAgeRangeAfterReplacingAnOldBackingIndex() {
+        final long now = TimeValue.timeValueDays(30).millis();
+        final Metadata.Builder metadata = Metadata.builder();
+        final List<Index> indices = new ArrayList<>();
+        // From oldest to newest, the backing indices are six, five, four, three, two and one day old.
+        for (int i = 0; i < 6; i++) {
+            final IndexMetadata index = createIndexMetadata("logs-" + i, null, now - TimeValue.timeValueDays(6 - i).millis());
+            metadata.put(index, false);
+            indices.add(index.getIndex());
+        }
+        final DataStream original = DataStream.builder("logs", indices).setGeneration(indices.size()).build();
+        // Mounting a searchable snapshot can give an old slot a new creation date without changing rollover order.
+        final IndexMetadata snapshot = createIndexMetadata("restored-logs-1", null, now);
+        metadata.put(snapshot, false);
+        final DataStream replaced = original.replaceBackingIndex(indices.get(1), snapshot.getIndex());
+
+        // Include the index at the boundary, but nothing before it.
+        assertThat(
+            DataStream.getIndicesWithinMaxAgeRange(replaced, metadata::getSafe, TimeValue.timeValueDays(3), () -> now),
+            equalTo(indices.subList(3, 6))
+        );
+        // Even the write index is outside this window. Keep it and its immediate predecessor.
+        assertThat(
+            DataStream.getIndicesWithinMaxAgeRange(replaced, metadata::getSafe, TimeValue.timeValueHours(12), () -> now),
+            equalTo(indices.subList(4, 6))
+        );
+    }
+
     public void testGetIndicesWithinMaxAgeRangeAllIndicesOutsideRange() {
         final TimeValue maxIndexAge = TimeValue.timeValueDays(7);
 

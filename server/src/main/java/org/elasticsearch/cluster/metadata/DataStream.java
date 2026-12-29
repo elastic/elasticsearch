@@ -2068,9 +2068,8 @@ public final class DataStream implements SimpleDiffable<DataStream>, ToXContentO
     );
 
     /**
-     * Returns the indices created within the {@param maxIndexAge} interval. Note that this strives to cover
-     * the entire {@param maxIndexAge} interval so one backing index created before the specified age will also
-     * be return.
+     * Returns the most recent backing indices covering the {@param maxIndexAge} interval, including
+     * the index active at the start of the interval. Always includes the write index and its predecessor, if any.
      */
     public static List<Index> getIndicesWithinMaxAgeRange(
         DataStream dataStream,
@@ -2080,17 +2079,17 @@ public final class DataStream implements SimpleDiffable<DataStream>, ToXContentO
     ) {
         final List<Index> dataStreamIndices = dataStream.getIndices();
         final long currentTimeMillis = nowSupplier.getAsLong();
-        // Consider at least 1 index (including the write index) for cases where rollovers happen less often than maxIndexAge
+        // Walk back in rollover order. A replacement such as a mounted snapshot can give an older
+        // backing index a recent creation date, so starting at the oldest index could include unrelated history.
         int firstIndexWithinAgeRange = Math.max(dataStreamIndices.size() - 2, 0);
-        for (int i = 0; i < dataStreamIndices.size(); i++) {
-            Index index = dataStreamIndices.get(i);
-            final IndexMetadata indexMetadata = indexProvider.apply(index);
+        for (int i = dataStreamIndices.size() - 1; i > 0; i--) {
+            final IndexMetadata indexMetadata = indexProvider.apply(dataStreamIndices.get(i));
             final long indexAge = currentTimeMillis - indexMetadata.getCreationDate();
-            if (indexAge < maxIndexAge.getMillis()) {
-                // We need to consider the previous index too in order to cover the entire max-index-age range.
-                firstIndexWithinAgeRange = i == 0 ? 0 : i - 1;
+            if (indexAge >= maxIndexAge.getMillis()) {
                 break;
             }
+            // Its predecessor may have been the write index for part of the interval.
+            firstIndexWithinAgeRange = i - 1;
         }
         return dataStreamIndices.subList(firstIndexWithinAgeRange, dataStreamIndices.size());
     }

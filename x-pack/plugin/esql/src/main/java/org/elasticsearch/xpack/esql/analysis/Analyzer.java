@@ -1506,8 +1506,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     enrichFields
                 );
             } else {
-                // A policy failure would hide that a remote ENRICH after an EQL source is rejected wherever the policy lives.
-                String error = plan.mode() == Enrich.Mode.REMOTE ? Enrich.remoteEnrichAfterEqlError(plan.child()) : null;
+                // A policy failure would hide that a remote ENRICH after an EQL source or a dataset is rejected wherever the
+                // policy lives.
+                String error = plan.mode() == Enrich.Mode.REMOTE ? Enrich.remoteEnrichAfterCoordinatorSourceError(plan.child()) : null;
                 if (error == null) {
                     error = context.enrichResolution().getError(plan.source());
                 }

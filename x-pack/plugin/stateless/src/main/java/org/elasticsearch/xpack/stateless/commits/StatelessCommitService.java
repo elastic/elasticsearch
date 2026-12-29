@@ -494,13 +494,17 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
     /**
      * Marks the target shard as splitting.
      * Any commit uploaded while the shard is splitting will be copied to the provided target shard before completing the upload.
-     * Pair with {@link #markSplitEnding}, which is also called if the split fails before reaching handoff.
+     * A source shard can be split into more than one target shard, so multiple targets may be copied concurrently. Each target
+     * runs independently, and will call this function for itself.
      * @param sourceShardId the source shard ID. Commits uploaded from this shard will be copied to the target shard.
      * @param targetShardId the target shard ID.
+     * @return a runnable that calls {@link #markSplitEnding} on the {@link ShardCommitState} that was marked. Commit states are looked up
+     *         by shard ID, so a later lookup can return a newer instance if the shard was recreated in the meantime (e.g. relocation).
      */
-    public void markSplitting(ShardId sourceShardId, ShardId targetShardId) {
+    public Runnable markSplitting(ShardId sourceShardId, ShardId targetShardId) {
         ShardCommitState commitState = getSafe(shardsCommitsStates, sourceShardId);
         commitState.markSplitting(targetShardId);
+        return () -> commitState.markSplitEnding(targetShardId, true);
     }
 
     /**

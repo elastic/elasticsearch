@@ -58,6 +58,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
@@ -332,7 +333,7 @@ public class SplitSourceService {
             throw new AlreadyClosedException("Split source shard " + sourceShardId + " is closed");
         }
 
-        final var request = new SplitRequestState(targetPrimaryTerm, task, targetShardId);
+        final var request = new SplitRequestState(targetPrimaryTerm, task);
         var currentSplit = stateMachine.startRequest(request);
         if (currentSplit != null) {
             // The source shard is currently handling a split request. This can occur if the target shard failed and is recovering or was
@@ -356,8 +357,9 @@ public class SplitSourceService {
             throw new NoShardAvailableActionException(sourceShardId, message);
         }
 
+        final var abortSplit = new AtomicReference<Runnable>();
         SubscribableListener.<PrimaryTermAndGeneration>newForked(l -> {
-            commitService.markSplitting(sourceShardId, targetShardId);
+            abortSplit.set(commitService.markSplitting(sourceShardId, targetShardId));
             // Prevent copying later commits uploaded by a relocated shard
             final var latestUploadedBcc = commitService.getLatestUploadedBcc(sourceShardId);
             // A started shard should have recovered or uploaded a commit
@@ -380,6 +382,10 @@ public class SplitSourceService {
                         stateMachine::handoffSucceeded
                     )
                 ).delegateResponse((l, e) -> {
+                    final var abort = abortSplit.get();
+                    if (abort != null) {
+                        abort.run();
+                    }
                     stateMachine.failRequest(request);
 
                     // If this split was cancelled during preparation and before acquiring permits
@@ -953,17 +959,15 @@ public class SplitSourceService {
     private class SplitRequestState {
         final long targetPrimaryTerm;
         final CancellableTask task;
-        final ShardId targetShardId;
         // Once we have begun acquiring permits, we should not cancel when the shard closes because it is difficult to reason about
         // whether we will need to wait for handoff before releasing them, e.g., if we've submitted a handoff request but then
         // relocation begins.
         // On permit acquisition or on task cancellation we set this to false if it is true, otherwise fail the operation.
         final AtomicBoolean cancellable = new AtomicBoolean(true);
 
-        SplitRequestState(long targetPrimaryTerm, CancellableTask task, ShardId targetShardId) {
+        SplitRequestState(long targetPrimaryTerm, CancellableTask task) {
             this.targetPrimaryTerm = targetPrimaryTerm;
             this.task = task;
-            this.targetShardId = targetShardId;
         }
 
         /**
@@ -1072,11 +1076,6 @@ public class SplitSourceService {
         synchronized void failRequest(SplitRequestState request) {
             if (cancelled.get() || activeRequest != request) {
                 return;
-            }
-            try {
-                commitService.markSplitEnding(indexShard.shardId(), request.targetShardId, true);
-            } catch (AlreadyClosedException e) {
-                // The shard is closing and its commit state is already gone, so there is nothing to end.
             }
             activeRequest = null;
             var currentSplit = getSplit(clusterService.state(), indexShard.shardId().getIndex());

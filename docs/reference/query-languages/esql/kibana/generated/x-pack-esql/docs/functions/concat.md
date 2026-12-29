@@ -3,6 +3,8 @@
 ### CONCAT
 Concatenates two or more strings.
 
+Note: If the result is longer than 1MB, `CONCAT` returns `null` and emits a warning.
+
 ```esql
 FROM employees
 | KEEP first_name, last_name

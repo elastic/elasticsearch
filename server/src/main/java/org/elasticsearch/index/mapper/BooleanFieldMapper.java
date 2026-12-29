@@ -24,7 +24,6 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermRangeQuery;
 import org.apache.lucene.util.BytesRef;
-import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.cluster.routing.IndexRouting;
 import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.Explicit;
@@ -38,12 +37,12 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.ColumnarOffsetsBuilder;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfColumnBuilder;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.EscfColumnData;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfColumnTransforms;
 import org.elasticsearch.escf.LuceneBinaryColumn;
 import org.elasticsearch.escf.LuceneLongColumn;
-import org.elasticsearch.escf.PresentDocIterator;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.analysis.NamedAnalyzer;
@@ -843,8 +842,9 @@ public class BooleanFieldMapper extends FieldMapper {
         if (source.kind() != EscfColumnKind.UNION) {
             return false;
         }
-        for (int doc = 0; doc < source.docCount(); doc++) {
-            final byte type = source.getTypeByte(doc);
+        final EscfColumnCursor cursor = source.cursor();
+        while (cursor.nextPresent()) {
+            final byte type = cursor.typeByte();
             if (type == SourceValueType.FIXED_ARRAY || type == SourceValueType.UNION_ARRAY) {
                 return true;
             }
@@ -856,20 +856,21 @@ public class BooleanFieldMapper extends FieldMapper {
         try (EscfColumnBuilder builder = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.MERGE, recycler)) {
             builder.lockScalar(EscfColumnKind.LONG);
             if (source.kind() == EscfColumnKind.BOOL) {
-                FixedBitSet boolValues = source.columnData().values();
-                PresentDocIterator it = source.presentDocs();
-                for (int doc = it.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = it.nextDoc()) {
-                    builder.setLong(doc, (boolValues != null && boolValues.get(doc)) ? 1L : 0L);
+                final EscfColumnCursor cursor = source.cursor();
+                while (cursor.nextPresent()) {
+                    builder.setLong(cursor.row(), cursor.booleanValue() ? 1L : 0L);
                 }
             } else {
                 // retainValues=false: each value is consumed (or copied by malformed.record) before the cursor advances.
                 final EscfColumnTransforms.TypedUtf8Cursor cursor = EscfColumnTransforms.typedUtf8Cursor(source, false);
+                // Follows the value cursor to each null, to tell a bare null from one inside the field's array.
+                final EscfColumnCursor columnCursor = nullValue == null && offsetsFieldName != null ? source.cursor() : null;
                 for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
                     final BytesRef value = cursor.value();
                     if (value == null) {
                         if (nullValue != null) {
                             builder.setLong(doc, nullValue ? 1L : 0L);
-                        } else if (offsetsFieldName != null && source.isNull(doc) == false) {
+                        } else if (offsetsFieldName != null && columnCursor.advanceTo(doc) && columnCursor.isNull() == false) {
                             // A null inside the field's own array takes a null offsets slot on the row path, which the columnar offsets
                             // sidecar does not emit. A bare null is the field being absent and records nothing.
                             throw new UnsupportedOperationException(

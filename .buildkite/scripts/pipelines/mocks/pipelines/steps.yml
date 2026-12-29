@@ -1,0 +1,4 @@
+steps:
+  - group: bwc
+    steps: $BWC_STEPS
+  - label: other

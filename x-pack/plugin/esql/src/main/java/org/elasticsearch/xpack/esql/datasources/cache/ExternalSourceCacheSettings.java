@@ -370,6 +370,50 @@ public final class ExternalSourceCacheSettings {
         Setting.Property.NodeScope
     );
 
+    /**
+     * Enables the node-local SSD/disk {@link DiskSlabByteCache} backing {@link ExternalByteCache}
+     * under {@code <data>/esql-cache}. When enabled with a positive {@link #DISK_CACHE_MAX_SIZE},
+     * raw footer bytes are delegated off-heap so zero raw bytes are admitted to JVM heap.
+     */
+    public static final Setting<Boolean> DISK_CACHE_ENABLED = Setting.boolSetting(
+        "esql.external.cache.disk.enabled",
+        false,
+        Setting.Property.NodeScope
+    );
+
+    /**
+     * Maximum disk budget for {@link DiskSlabByteCache} under {@code <data>/esql-cache}
+     * ({@code 0b} disables disk caching even if {@link #DISK_CACHE_ENABLED} is {@code true}).
+     */
+    public static final Setting<ByteSizeValue> DISK_CACHE_MAX_SIZE = Setting.byteSizeSetting(
+        "esql.external.cache.disk.max_size",
+        ByteSizeValue.ZERO,
+        ByteSizeValue.ZERO,
+        ByteSizeValue.ofTb(16),
+        Setting.Property.NodeScope
+    );
+
+    /**
+     * Whether {@link DiskSlabByteCache} also caches immutable, versioned remote range reads via
+     * {@link CachingStorageProvider}. Disabling allows footers-only benchmarking on the same binary.
+     */
+    public static final Setting<Boolean> DISK_CACHE_RANGE_READS_ENABLED = Setting.boolSetting(
+        "esql.external.cache.disk.range_reads.enabled",
+        true,
+        Setting.Property.NodeScope
+    );
+
+    /**
+     * Admission policy for {@link DiskSlabByteCache.Kind#DATA} range reads: {@code "second_touch"}
+     * (default, gated by the 256 KiB rotating Bloom doorkeeper) or {@code "always"}.
+     */
+    public static final Setting<String> DISK_CACHE_DATA_ADMISSION = Setting.simpleString(
+        "esql.external.cache.disk.data_admission",
+        "second_touch",
+        value -> DiskSlabByteCache.DataAdmission.parse(value),
+        Setting.Property.NodeScope
+    );
+
     public static List<Setting<?>> settings() {
         return List.of(
             CACHE_SIZE,
@@ -390,7 +434,11 @@ public final class ExternalSourceCacheSettings {
             WARMING_ENABLED,
             WARMING_POLL_INTERVAL,
             WARMING_MAX_FILES_PER_DATASET,
-            WARMING_MAX_REQUESTS
+            WARMING_MAX_REQUESTS,
+            DISK_CACHE_ENABLED,
+            DISK_CACHE_MAX_SIZE,
+            DISK_CACHE_RANGE_READS_ENABLED,
+            DISK_CACHE_DATA_ADMISSION
         );
     }
 }

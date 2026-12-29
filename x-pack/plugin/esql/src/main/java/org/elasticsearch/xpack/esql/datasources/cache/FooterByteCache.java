@@ -291,13 +291,29 @@ public class FooterByteCache {
      */
     public void put(Key key, byte[] bytes) {
         if (externalByteCache != null) {
-            if (bytes.length > 0 && bytes.length <= externalByteCache.maxEntryBytes() && externalByteCache.putWithResult(key, bytes)) {
-                CacheInsertionObserver.recordFooterBytesInserted();
+            if (bytes.length > 0) {
+                if (bytes.length <= externalByteCache.maxEntryBytes()) {
+                    if (externalByteCache.putWithResult(key, bytes)) {
+                        CacheInsertionObserver.recordFooterBytesInserted();
+                    }
+                } else {
+                    externalByteCache.recordMetadataBytesFromSource(key, bytes.length);
+                }
             }
             return;
         }
         if (putInternalWithResult(key, bytes)) {
             CacheInsertionObserver.recordFooterBytesInserted();
+        }
+    }
+
+    /**
+     * Records bytes fetched from source storage for a metadata entry independently of cache
+     * admission (for example, when an oversized footer skips {@link #put(Key, byte[])}).
+     */
+    public void recordBytesFromSource(@Nullable Key key, long bytes) {
+        if (externalByteCache != null && bytes > 0L) {
+            externalByteCache.recordMetadataBytesFromSource(key, bytes);
         }
     }
 

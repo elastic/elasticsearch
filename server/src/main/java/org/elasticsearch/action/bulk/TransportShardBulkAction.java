@@ -1108,7 +1108,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
             assert shardBatch != null : "item refers to batch row [" + indexSource.rowIndex() + "] but the request has no batch";
             return new SourceToParse(
                 request.id(),
-                new RowSource(shardBatch.schemaTree(), shardBatch.getBatch().row(indexSource.rowIndex()), request.getContentType()),
+                new RowSource(shardBatch.schemaTree(), shardBatch.row(indexSource.rowIndex()), request.getContentType()),
                 request.routing(),
                 dynamicTemplates,
                 dynamicTemplateParams,

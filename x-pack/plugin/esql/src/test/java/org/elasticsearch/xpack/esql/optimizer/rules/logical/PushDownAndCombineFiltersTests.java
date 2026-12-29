@@ -66,6 +66,7 @@ import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinConfig;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.join.StubRelation;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 import org.elasticsearch.xpack.esql.session.SubPlans;
@@ -416,6 +417,22 @@ public class PushDownAndCombineFiltersTests extends AbstractLogicalPlanOptimizer
             Map.of(),
             fieldAttributes
         );
+    }
+
+    public void testFilterOnShadowingSubqueryColumnRebindsToRightField() {
+        FieldAttribute leftKey = getFieldAttribute("key");
+        FieldAttribute rightKey = getFieldAttribute("key");
+        FieldAttribute rightValue = getFieldAttribute("value");
+        EsRelation left = relation(List.of(leftKey, getFieldAttribute("value")));
+        EsRelation right = relation(List.of(rightKey, rightValue));
+        JoinConfig config = new JoinConfig(JoinTypes.LEFT, List.of(leftKey), List.of(rightKey), null);
+        SubqueryJoin join = new SubqueryJoin(EMPTY, left, right, config);
+        Filter filter = new Filter(EMPTY, join, greaterThanOf(join.output().getLast(), ONE));
+
+        SubqueryJoin pushed = as(new PushDownAndCombineFilters().apply(filter, optimizerContext), SubqueryJoin.class);
+        assertEquals(left, pushed.left());
+        Filter rightFilter = as(pushed.right(), Filter.class);
+        assertEquals(rightValue, as(rightFilter.condition(), GreaterThan.class).left());
     }
 
     public void testPushDownFilterPastLeftJoinWithPushable() {

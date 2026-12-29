@@ -16,6 +16,7 @@ import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.inference.SettingsConfiguration;
 import org.elasticsearch.inference.TaskType;
+import org.elasticsearch.inference.configuration.AuthenticationMethod;
 import org.elasticsearch.inference.configuration.SettingsConfigurationFieldType;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xpack.inference.common.oauth2.BaseOAuth2Settings;
@@ -168,6 +169,7 @@ public class OpenAiOAuth2Settings extends BaseOAuth2Settings {
                     .setSensitive(false)
                     .setUpdatable(true)
                     .setType(SettingsConfigurationFieldType.STRING)
+                    .setAuthenticationMethod(AuthenticationMethod.OAUTH2)
                     .build()
             )
         );

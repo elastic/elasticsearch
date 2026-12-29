@@ -183,6 +183,28 @@ class RetryableStorageProvider extends DelegatingStorageProvider {
         );
     }
 
+    /** One LIST, fully materialized by the delegate, so the whole call retries as one unit. */
+    @Override
+    @Nullable
+    public ListingPage listObjectsRangePage(
+        StoragePath dir,
+        String namePrefix,
+        boolean recursive,
+        String startAfter,
+        @Nullable String endInclusive,
+        int maxKeys,
+        @Nullable String token
+    ) throws IOException {
+        return policyFor(dir).execute(
+            () -> delegate.listObjectsRangePage(dir, namePrefix, recursive, startAfter, endInclusive, maxKeys, token),
+            "listObjectsRangePage",
+            dir,
+            () -> {},
+            RetryPolicy.RetryTelemetry.NONE,
+            stopOnThrottle
+        );
+    }
+
     @Override
     public StorageChildren listChildren(StoragePath prefix, int limit) throws IOException {
         // Fully materialized by the delegate, so the whole call retries as one unit — no iterator to wrap.

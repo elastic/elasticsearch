@@ -78,7 +78,7 @@ public class ReadDimsExec extends UnaryExec implements EstimatesRowSize {
 
     @Override
     public PhysicalPlan estimateRowSize(State state) {
-        state.add(true, dims);
+        state.add(docAttribute, dims);
         return this;
     }
 

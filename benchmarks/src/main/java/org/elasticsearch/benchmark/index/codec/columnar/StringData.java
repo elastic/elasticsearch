@@ -403,7 +403,120 @@ public enum StringData {
             }
             return clustered;
         }
+    },
+
+    /** Time-ordered identifiers: a millisecond timestamp prefix that rises with bounded disorder, then random bits. Every value is distinct. */
+    UUID_V7 {
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            final BytesRef[] values = new BytesRef[count];
+            final StringBuilder builder = new StringBuilder(36);
+            for (int i = 0; i < count; i++) {
+                final long millis = 1_700_000_000_000L + i / 8 + random.nextInt(200);
+                builder.setLength(0);
+                hex(builder, millis >>> 16, 8).append('-');
+                hex(builder, millis & 0xFFFF, 4).append("-7");
+                hex(builder, random.nextInt(1 << 12), 3).append('-');
+                hex(builder, 0x8000 | random.nextInt(1 << 14), 4).append('-');
+                hex(builder, random.nextLong() & 0xFFFFFFFFFFFFL, 12);
+                values[i] = bytes(builder.toString());
+            }
+            return values;
+        }
+    },
+
+    /** {@link #CLUSTERED_POD_NAME} behind a long prefix that every value shares. */
+    LONG_PREFIX_CLUSTERED_POD_NAME {
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            final BytesRef[] values = CLUSTERED_POD_NAME.generate(count, random);
+            for (int i = 0; i < count; i++) {
+                values[i] = bytes("https://example.internal/services/checkout/pods/" + values[i].utf8ToString());
+            }
+            return values;
+        }
+    },
+
+    /**
+     * The secondary field of an index sort whose primary groups hold 2,048 documents, an eighth of the 16,384 values of a
+     * default chunk. Each group repeats 64 hosts of its own in order, so a chunk spans several groups and the range of its
+     * values is wide.
+     */
+    SECONDARY_SORT_SMALL_GROUPS {
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            return secondarySort(count, random, 2_048);
+        }
+    },
+
+    /** {@link #SECONDARY_SORT_SMALL_GROUPS} with groups of 16,384 documents, the values of a default chunk. */
+    SECONDARY_SORT_CHUNK_GROUPS {
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            return secondarySort(count, random, 16_384);
+        }
+    },
+
+    /** {@link #SECONDARY_SORT_SMALL_GROUPS} with groups of 131,072 documents, eight default chunks. */
+    SECONDARY_SORT_LARGE_GROUPS {
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            return secondarySort(count, random, 131_072);
+        }
+    },
+
+    /** Runs of 64 equal values, each run a term chosen uniformly from the whole vocabulary: few value changes, no pruning. */
+    RUNS_UNRELATED_POD_NAME {
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            final String[] vocabulary = podVocabulary();
+            final BytesRef[] values = new BytesRef[count];
+            BytesRef run = null;
+            for (int i = 0; i < count; i++) {
+                if (i % 64 == 0) {
+                    run = bytes(vocabulary[random.nextInt(vocabulary.length)]);
+                }
+                values[i] = run;
+            }
+            return values;
+        }
     };
+
+    private static BytesRef[] secondarySort(int count, Random random, int requestedGroupSize) {
+        final String[] vocabulary = podVocabulary();
+        final int hostsPerGroup = 64;
+        final BytesRef[] values = new BytesRef[count];
+        // NOTE: two groups at least, as these shapes are not in order and a single group would be.
+        final int groupSize = Math.min(requestedGroupSize, Math.max(1, count / 2));
+        for (int from = 0; from < count; from += groupSize) {
+            final int to = Math.min(count, from + groupSize);
+            final String[] hosts = new String[hostsPerGroup];
+            for (int i = 0; i < hostsPerGroup; i++) {
+                hosts[i] = vocabulary[random.nextInt(vocabulary.length)];
+            }
+            java.util.Arrays.sort(hosts);
+            for (int i = from; i < to; i++) {
+                values[i] = bytes(hosts[(int) ((long) (i - from) * hostsPerGroup / (to - from))]);
+            }
+        }
+        return values;
+    }
+
+    private static String[] podVocabulary() {
+        final String[] vocabulary = new String[50_000];
+        for (int i = 0; i < vocabulary.length; i++) {
+            vocabulary[i] = "checkout-7d9f8b6c4-" + Integer.toString(i, 36) + "xk";
+        }
+        java.util.Arrays.sort(vocabulary);
+        return vocabulary;
+    }
+
+    private static StringBuilder hex(StringBuilder builder, long value, int digits) {
+        for (int shift = (digits - 1) * 4; shift >= 0; shift -= 4) {
+            builder.append(Character.forDigit((int) ((value >>> shift) & 0xF), 16));
+        }
+        return builder;
+    }
 
     abstract BytesRef[] generate(int count, Random random);
 

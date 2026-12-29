@@ -14,6 +14,9 @@ import org.elasticsearch.xpack.esql.generator.GenerativeFeature;
 import org.elasticsearch.xpack.esql.generator.QueryExecuted;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.FillNullGenerator;
+import org.elasticsearch.xpack.esql.generator.command.pipe.SubqueryJoinGenerator;
+import org.elasticsearch.xpack.esql.generator.command.source.FromGenerator;
+import org.elasticsearch.xpack.esql.generator.function.FullTextFunctionGenerator;
 import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 
 import java.util.List;
@@ -282,6 +285,97 @@ public class GenerativeRestTestTests extends ESTestCase {
         assertTrue("mapped non-metadata underscore column stays mapped", mapped.get("_mapped_keyword"));
         assertTrue("already-mapped underscore metadata column stays mapped", mapped.get("_index"));
         assertFalse("derived underscore column stays non-mapped", mapped.get("_foo"));
+    }
+
+    public void testFullTextAfterSubqueryJoinExcludesShadowedFieldsButKeepsLeftKey() {
+        GenerativeRestTest harness = new GenerativeRestTest() {
+            @Override
+            protected boolean supportsSourceFieldMapping() {
+                return false;
+            }
+        };
+        var from = new CommandGenerator.CommandDescription("from", FromGenerator.INSTANCE, "FROM logs", Map.of());
+        var join = new CommandGenerator.CommandDescription(
+            SubqueryJoinGenerator.SUBQUERY_JOIN,
+            SubqueryJoinGenerator.INSTANCE,
+            " | JOIN hosts ON id",
+            Map.of(SubqueryJoinGenerator.RIGHT_COLUMNS, List.of("name"))
+        );
+        var columns = List.of(new Column("id", "keyword", List.of()), new Column("name", "keyword", List.of()));
+        var mapped = harness.updateIndexMapped(columns, columns, join);
+        assertTrue(mapped.getFirst().indexMapped());
+        assertFalse(mapped.getLast().indexMapped());
+        assertNull(FullTextFunctionGenerator.fullTextFunction(List.of(mapped.getLast()), List.of(from, join)));
+        assertNotNull(FullTextFunctionGenerator.fullTextFunction(mapped, List.of(from, join)));
+    }
+
+    /**
+     * https://github.com/elastic/elasticsearch/issues/170923 adds {@code attributes.host}, which the query names, to the right side
+     * too. There it replaces the left column of the same name and comes after the right side's {@code attributes}, though it isn't
+     * one of the right columns. A full-text function on it is rejected, so it must not stay mapped.
+     */
+    public void testSubqueryJoinMarksASubFieldAddedToTheRightSideAsCreated() {
+        GenerativeRestTest harness = new GenerativeRestTest() {
+            @Override
+            protected boolean supportsSourceFieldMapping() {
+                return false;
+            }
+        };
+        var from = new CommandGenerator.CommandDescription("from", FromGenerator.INSTANCE, "FROM flattened_paths_mapped", Map.of());
+        var join = new CommandGenerator.CommandDescription(
+            SubqueryJoinGenerator.SUBQUERY_JOIN,
+            SubqueryJoinGenerator.INSTANCE,
+            " | JOIN flattened_paths_mapped ON id",
+            Map.of(
+                SubqueryJoinGenerator.RIGHT_COLUMNS,
+                List.of("attributes"),
+                SubqueryJoinGenerator.FLATTENED_FIELDS,
+                List.of("attributes")
+            )
+        );
+        var previous = List.of(new Column("id", "keyword", List.of()), new Column("attributes.host", "keyword", List.of()));
+        var response = List.of(
+            new Column("id", "keyword", List.of()),
+            new Column("attributes", "flattened", List.of()),
+            new Column("attributes.host", "keyword", List.of())
+        );
+        var mapped = harness.updateIndexMapped(response, previous, join);
+        assertTrue(mapped.get(0).indexMapped());
+        assertFalse(mapped.get(1).indexMapped());
+        assertFalse(mapped.get(2).indexMapped());
+        assertNull(FullTextFunctionGenerator.fullTextFunction(List.of(mapped.get(2)), List.of(from, join)));
+    }
+
+    /**
+     * The right side returns only its key, so it has no right columns. https://github.com/elastic/elasticsearch/issues/170923
+     * still adds {@code attributes.host}, which the query names, to the right side, where it replaces the left column of the same
+     * name. That column was already last, so the order doesn't change, but a full-text function on it is rejected.
+     */
+    public void testSubqueryJoinWithoutRightColumnsMarksASubFieldAddedToTheRightSideAsCreated() {
+        GenerativeRestTest harness = new GenerativeRestTest() {
+            @Override
+            protected boolean supportsSourceFieldMapping() {
+                return false;
+            }
+        };
+        var from = new CommandGenerator.CommandDescription(
+            "from",
+            FromGenerator.INSTANCE,
+            "FROM flattened_paths_keyword, flattened_paths_mapped",
+            Map.of()
+        );
+        var join = new CommandGenerator.CommandDescription(
+            SubqueryJoinGenerator.SUBQUERY_JOIN,
+            SubqueryJoinGenerator.INSTANCE,
+            " | JOIN (FROM flattened_paths_mapped | KEEP id | LIMIT 100) ON id",
+            Map.of(SubqueryJoinGenerator.RIGHT_COLUMNS, List.of(), SubqueryJoinGenerator.FLATTENED_FIELDS, List.of("attributes"))
+        );
+        var columns = List.of(new Column("id", "keyword", List.of()), new Column("attributes.host", "keyword", List.of()));
+        var mapped = harness.updateIndexMapped(columns, columns, join);
+        assertTrue(mapped.get(0).indexMapped());
+        assertFalse(mapped.get(1).indexMapped());
+        assertNull(FullTextFunctionGenerator.fullTextFunction(List.of(mapped.get(1)), List.of(from, join)));
+        assertNotNull(FullTextFunctionGenerator.fullTextFunction(List.of(mapped.get(0)), List.of(from, join)));
     }
 
     private static String noMatches(String query, String pattern) {

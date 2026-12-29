@@ -23,9 +23,6 @@ For Elastic's statement on post-quantum cryptography readiness and PQC support a
 % *
 
 ## 9.5.9 [elasticsearch-9.5.9-release-notes]
-```{applies_to}
-stack: ga 9.5.9
-```
 
 ### Features and enhancements [elasticsearch-9.5.9-features-enhancements]
 

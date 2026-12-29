@@ -1,0 +1,3 @@
+steps:
+  - label: part-$PART
+    command: .ci/scripts/run-gradle.sh checkPart$PART

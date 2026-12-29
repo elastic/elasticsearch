@@ -425,9 +425,10 @@ public class OpenAiResponsesRequestEntity implements ToXContentObject {
     }
 
     /**
-     * Responses function tools are flat, not nested under {@code function}. Responses also enforces strict schemas
-     * unless told otherwise while Chat Completions does not, so an unset {@code strict} is sent as false to keep optional
-     * parameters optional. A tool without parameters gets an empty object schema, which Responses requires.
+     * Responses function tools are flat, not nested under {@code function}. When {@code strict} is omitted, Responses tries
+     * to make the schema strict, which turns optional parameters into required ones, while Chat Completions treats it as
+     * non-strict. An unset {@code strict} is sent as false so a tool means the same on both APIs. A tool without parameters
+     * gets an empty object schema, which Responses requires.
      */
     private static void writeTool(XContentBuilder builder, Tool tool) throws IOException {
         if (FUNCTION_TYPE.equals(tool.type()) == false || tool.function() == null) {
@@ -455,12 +456,9 @@ public class OpenAiResponsesRequestEntity implements ToXContentObject {
     }
 
     /**
-     * Without tools, a choice that asks for no call is dropped and one that forces a call is rejected, because
-     * the Responses API rejects a tool choice with no tools.
-     */
-    /**
-     * Without tools, a choice that asks for nothing is dropped and one that forces a call is rejected. A named function
-     * must be one of the tools, as on EIS, so a typo fails here instead of reaching OpenAI as a different request.
+     * The Responses API rejects a tool choice without tools, so without tools a choice that asks for no call is dropped
+     * and one that forces a call is rejected. A named function must be one of the tools, as on EIS, so a typo fails here
+     * instead of reaching OpenAI as a different request.
      */
     private static void writeToolChoice(XContentBuilder builder, @Nullable ToolChoice toolChoice, @Nullable List<Tool> tools)
         throws IOException {

@@ -83,6 +83,7 @@ final class SystemJvmOptions {
             maybeSetReplayFile(distroType, isHotspot),
             maybeWorkaroundG1Bug(),
             maybeAddJitCompilerOptions(isHotspot),
+            maybeAddNotInlinedOptions(isHotspot, ServerProcessUtils.isX64(sysprops)),
             maybeTrimNativeHeap(ServerProcessUtils.isLinux(sysprops), isHotspot, Runtime.version()),
             attachEntitlementAgent(esHome)
         ).flatMap(s -> s).toList();
@@ -177,10 +178,20 @@ final class SystemJvmOptions {
             "-XX:CompileCommand=quiet",
             "-XX:CompileCommand=dontinline,java.nio.*::putArray",
             "-XX:CompileCommand=dontinline,java.nio.*::putBuffer",
-            "-XX:CompileCommand=dontinline,java.nio.*::getArray",
-            // Painless scripts call the methods of this class in place of some allowlisted static methods
+            "-XX:CompileCommand=dontinline,java.nio.*::getArray"
+        );
+    }
+
+    /*
+     * Keeps the JVM from inlining the methods that Painless scripts call in place of some allowlisted methods, and the methods
+     * that the code Painless generates calls to store into arrays. These are only applied when running on HotSpot on x86-64.
+     */
+    static Stream<String> maybeAddNotInlinedOptions(boolean isHotspot, boolean isX64) {
+        if (isHotspot == false || isX64 == false) {
+            return Stream.empty();
+        }
+        return Stream.of(
             "-XX:CompileCommand=dontinline,org.elasticsearch.painless.api.NotInlinedMethods::*",
-            // The code that Painless generates for scripts calls the methods of this class to store into arrays
             "-XX:CompileCommand=dontinline,org.elasticsearch.painless.NotInlinedArrayAccess::*"
         );
     }

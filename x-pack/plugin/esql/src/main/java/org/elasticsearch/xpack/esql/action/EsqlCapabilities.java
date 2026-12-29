@@ -5613,6 +5613,11 @@ public class EsqlCapabilities {
          */
         APPROXIMATION_FIX_FORK_WITH_INLINE_STATS,
 
+        /**
+         * The usage information for ESQL counts queries read with {@code EQL} under {@code source_commands.eql}, not under {@code other}.
+         */
+        USAGE_SOURCE_COMMANDS_EQL,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

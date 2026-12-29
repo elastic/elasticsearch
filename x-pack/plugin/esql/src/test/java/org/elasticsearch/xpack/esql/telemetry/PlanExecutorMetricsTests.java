@@ -619,6 +619,31 @@ public class PlanExecutorMetricsTests extends ESTestCase {
         }
     }
 
+    public void testEqlQueryIsCountedAsEql() throws Exception {
+        try (DataSourceModule dataSourceModule = makeDataSourceModule()) {
+            var planExecutor = buildPlanExecutor(mockIndexResolver(), dataSourceModule);
+            var request = new EsqlQueryRequest();
+            request.query("EQL logs \"process where true\"");
+            request.allowPartialResults(false);
+            var executionInfo = createEsqlExecutionInfo(randomBoolean());
+
+            safeAwait(
+                (ActionListener<Versioned<Result>> listener) -> executeEsql(
+                    planExecutor,
+                    request,
+                    executionInfo,
+                    planRunnerFor(executionInfo),
+                    listener
+                )
+            );
+
+            assertEquals(1, planExecutor.metrics().stats().get("queries.rest.total"));
+            assertEquals(1, planExecutor.metrics().stats().get("source_commands.eql.total"));
+            assertEquals(0, planExecutor.metrics().stats().get("source_commands.other.total"));
+            assertEquals(0, planExecutor.metrics().stats().get("source_commands.unknown.total"));
+        }
+    }
+
     public void testSettingsMetricDeduplication() throws Exception {
         // Verify that when the same setting is SET multiple times in a single query,
         // it's only counted once for telemetry purposes.

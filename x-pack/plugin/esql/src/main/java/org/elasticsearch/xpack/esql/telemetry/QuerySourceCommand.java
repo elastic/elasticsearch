@@ -28,9 +28,10 @@ public enum QuerySourceCommand {
     PROMQL,
     /** External sources, read with {@code EXTERNAL} or with {@code FROM} on a dataset. */
     EXTERNAL,
+    EQL,
     /** Sources of more than one kind, such as a {@code TS} subquery in a {@code FROM}. */
     MIXED,
-    /** No data source, such as {@code ROW} or {@code SHOW}, or one of no other kind, such as {@code EQL}. */
+    /** No data source, such as {@code ROW} or {@code SHOW}. */
     OTHER,
     /** The query failed before its sources were known, for instance because it did not parse. */
     UNKNOWN;
@@ -57,7 +58,7 @@ public enum QuerySourceCommand {
                 }
             }
             case UnresolvedExternalRelation relation -> sources.add(EXTERNAL);
-            case UnresolvedEqlRelation relation -> sources.add(OTHER);
+            case UnresolvedEqlRelation relation -> sources.add(EQL);
             // The subquery of `x IN (subquery)` filters the query, like a lookup, so only the side it filters is a source.
             case AbstractInSubqueryJoin join -> collect(join.left(), sources);
             default -> plan.children().forEach(child -> collect(child, sources));

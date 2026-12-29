@@ -163,6 +163,12 @@ public class InternalEngine extends Engine {
      */
     private volatile long lastDeleteVersionPruneTimeMSec;
 
+    /**
+     * True while a thread is pruning tombstones. Pruning walks the whole tombstones map on the calling thread, which can be a write thread,
+     * so concurrent callers skip it rather than repeat the same walk.
+     */
+    private final AtomicBoolean pruningTombstones = new AtomicBoolean(false);
+
     private final Translog translog;
     private final ElasticsearchMergeScheduler mergeScheduler;
 
@@ -2843,9 +2849,26 @@ public class InternalEngine extends Engine {
     public void maybePruneDeletes() {
         // It's expensive to prune because we walk the deletes map acquiring dirtyLock for each uid so we only do it
         // every 1/4 of gcDeletesInMillis:
-        if (engineConfig.isEnableGcDeletes()
-            && engineConfig.getThreadPool().relativeTimeInMillis() - lastDeleteVersionPruneTimeMSec > getGcDeletesInMillis() * 0.25) {
-            pruneDeletedTombstones();
+        if (engineConfig.isEnableGcDeletes() && isTombstonePruneDue()) {
+            tryPruneDeletedTombstones(true);
+        }
+    }
+
+    private boolean isTombstonePruneDue() {
+        return engineConfig.getThreadPool().relativeTimeInMillis() - lastDeleteVersionPruneTimeMSec > getGcDeletesInMillis() * 0.25;
+    }
+
+    private void tryPruneDeletedTombstones(boolean onlyIfDue) {
+        if (pruningTombstones.compareAndSet(false, true) == false) {
+            return;
+        }
+        try {
+            // Check again under the guard: another thread may have finished pruning since the caller's check.
+            if (onlyIfDue == false || isTombstonePruneDue()) {
+                pruneDeletedTombstones();
+            }
+        } finally {
+            pruningTombstones.set(false);
         }
     }
 
@@ -3237,9 +3260,10 @@ public class InternalEngine extends Engine {
         afterFlush(generation);
 
         // We don't have to do this here; we do it defensively to make sure that even if wall clock time is misbehaving
-        // (e.g., moves backwards) we will at least still sometimes prune deleted tombstones:
+        // (e.g., moves backwards) we will at least still sometimes prune deleted tombstones. A prune already running on another thread
+        // serves the same purpose, so this one is skipped in that case:
         if (engineConfig.isEnableGcDeletes()) {
-            pruneDeletedTombstones();
+            tryPruneDeletedTombstones(false);
         }
 
         waitForCommitDurability(generation, listener.map(v -> new FlushResult(false, generation)));

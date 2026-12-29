@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.inference.common.oauth2.OAuth2ClusterSettings;
 import org.elasticsearch.xpack.inference.common.oauth2.TokenCache;
 import org.elasticsearch.xpack.inference.external.action.ExecutableAction;
 import org.elasticsearch.xpack.inference.services.ConfigurationParseContext;
+import org.elasticsearch.xpack.inference.services.openai.OpenAiApiType;
 import org.elasticsearch.xpack.inference.services.openai.OpenAiModel;
 import org.elasticsearch.xpack.inference.services.openai.OpenAiService;
 import org.elasticsearch.xpack.inference.services.openai.OpenAiUtils;
@@ -56,7 +57,8 @@ public class OpenAiChatCompletionModel extends OpenAiModel {
             originalModelServiceSettings.organizationId(),
             originalModelServiceSettings.maxInputTokens(),
             originalModelServiceSettings.rateLimitSettings(),
-            originalModelServiceSettings.oAuth2Settings()
+            originalModelServiceSettings.oAuth2Settings(),
+            originalModelServiceSettings.configuredApiType()
         );
 
         return new OpenAiChatCompletionModel(
@@ -136,16 +138,24 @@ public class OpenAiChatCompletionModel extends OpenAiModel {
             buildUri(
                 ((OpenAiChatCompletionServiceSettings) modelConfigurations.getServiceSettings()).uri(),
                 OpenAiService.NAME,
-                OpenAiChatCompletionModel::buildDefaultUri
+                () -> buildDefaultUri(((OpenAiChatCompletionServiceSettings) modelConfigurations.getServiceSettings()).apiType())
             )
         );
     }
 
     public static URI buildDefaultUri() throws URISyntaxException {
-        return new URIBuilder().setScheme("https")
-            .setHost(OpenAiUtils.HOST)
-            .setPathSegments(OpenAiUtils.VERSION_1, OpenAiUtils.CHAT_PATH, OpenAiUtils.COMPLETIONS_PATH)
-            .build();
+        return buildDefaultUri(OpenAiApiType.CHAT);
+    }
+
+    /**
+     * The OpenAI URL for the given API surface, used when the endpoint does not set a {@code url}.
+     */
+    public static URI buildDefaultUri(OpenAiApiType apiType) throws URISyntaxException {
+        var builder = new URIBuilder().setScheme("https").setHost(OpenAiUtils.HOST);
+        return switch (apiType) {
+            case CHAT -> builder.setPathSegments(OpenAiUtils.VERSION_1, OpenAiUtils.CHAT_PATH, OpenAiUtils.COMPLETIONS_PATH).build();
+            case RESPONSES -> builder.setPathSegments(OpenAiUtils.VERSION_1, OpenAiUtils.RESPONSES_PATH).build();
+        };
     }
 
     private OpenAiChatCompletionModel(OpenAiChatCompletionModel originalModel, OpenAiChatCompletionTaskSettings taskSettings) {

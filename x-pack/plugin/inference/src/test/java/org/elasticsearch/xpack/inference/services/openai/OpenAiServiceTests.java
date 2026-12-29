@@ -56,6 +56,7 @@ import org.elasticsearch.xpack.core.inference.results.ChunkedInferenceEmbedding;
 import org.elasticsearch.xpack.core.inference.results.EmbeddingFloatResults;
 import org.elasticsearch.xpack.core.inference.results.GenericDenseEmbeddingFloatResultsTests;
 import org.elasticsearch.xpack.core.inference.results.UnifiedChatCompletionException;
+import org.elasticsearch.xpack.core.inference.results.completion.ChatCompletionChunkResponse;
 import org.elasticsearch.xpack.inference.common.InferenceIdAndProject;
 import org.elasticsearch.xpack.inference.common.oauth2.NoopTokenCache;
 import org.elasticsearch.xpack.inference.common.oauth2.TokenCache;
@@ -377,6 +378,122 @@ public class OpenAiServiceTests extends InferenceServiceTestCase {
                     }
                 }
                 """));
+        }
+    }
+
+    public void testUnifiedCompletionInfer_ResponsesApi_Streaming() throws Exception {
+        String responseBody = """
+            event: response.created
+            data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-6","status":"in_progress"}}
+
+            event: response.output_text.delta
+            data: {"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"hello"}
+
+            event: response.completed
+            data: {"type":"response.completed","response":{"id":"resp_1","model":"gpt-6","status":"completed",\
+            "usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}}
+
+            """;
+        webServer.enqueue(new MockResponse().setResponseCode(200).setBody(responseBody));
+
+        var senderFactory = HttpRequestSenderTests.createSenderFactory(threadPool, clientManager);
+        try (var service = createOpenAiService(senderFactory, createWithEmptySettings(threadPool), mockClusterServiceEmpty())) {
+            var model = OpenAiChatCompletionModelTests.createResponsesChatCompletionModel(getUrl(webServer), "gpt-6");
+            PlainActionFuture<InferenceServiceResults> listener = new PlainActionFuture<>();
+            service.unifiedCompletionInfer(
+                model,
+                UnifiedCompletionRequest.streaming(
+                    UnifiedCompletionRequestBody.of(List.of(new Message(new ContentString("hello"), "user", null, null)))
+                ),
+                null,
+                listener
+            );
+
+            var result = listener.actionGet(TEST_REQUEST_TIMEOUT);
+            InferenceEventsAssertion.assertThat(result).hasFinishedStream().hasNoErrors();
+
+            assertThat(webServer.requests(), hasSize(1));
+            var requestMap = entityAsMap(webServer.requests().getFirst().getBody());
+            assertThat(requestMap.get("model"), is("gpt-6"));
+            assertThat(requestMap.get("stream"), is(true));
+            assertThat(requestMap.get("store"), is(false));
+            assertThat(requestMap.get("include"), is(List.of("reasoning.encrypted_content")));
+            assertThat(
+                requestMap.get("input"),
+                is(List.of(Map.of("type", "message", "role", "user", "content", List.of(Map.of("type", "input_text", "text", "hello")))))
+            );
+            assertThat(requestMap.containsKey("messages"), is(false));
+        }
+    }
+
+    public void testUnifiedCompletionInfer_ResponsesApi_NonStreaming() throws Exception {
+        String responseBody = """
+            {"id":"resp_1","model":"gpt-6","status":"completed",
+             "output":[{"type":"message","id":"msg_1","content":[{"type":"output_text","text":"hi there"}]}],
+             "usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}
+            """;
+        webServer.enqueue(new MockResponse().setResponseCode(200).setBody(responseBody));
+
+        var senderFactory = HttpRequestSenderTests.createSenderFactory(threadPool, clientManager);
+        try (var service = createOpenAiService(senderFactory, createWithEmptySettings(threadPool), mockClusterServiceEmpty())) {
+            var model = OpenAiChatCompletionModelTests.createResponsesChatCompletionModel(getUrl(webServer), "gpt-6");
+            PlainActionFuture<InferenceServiceResults> listener = new PlainActionFuture<>();
+            service.unifiedCompletionInfer(
+                model,
+                new UnifiedCompletionRequest(
+                    UnifiedCompletionRequestBody.of(List.of(new Message(new ContentString("hello"), "user", null, null))),
+                    false
+                ),
+                null,
+                listener
+            );
+
+            var result = listener.actionGet(TEST_REQUEST_TIMEOUT);
+            assertThat(result, isA(ChatCompletionChunkResponse.class));
+            var chunk = (ChatCompletionChunkResponse) result;
+            assertThat(chunk.choices().getFirst().message().content(), is("hi there"));
+            assertThat(chunk.choices().getFirst().finishReason(), is("stop"));
+            assertThat(chunk.usage().totalTokens(), is(7));
+            assertThat(entityAsMap(webServer.requests().getFirst().getBody()).get("stream"), is(false));
+        }
+    }
+
+    public void testUnifiedCompletionInfer_ResponsesApi_MidStreamErrorEvent() throws Exception {
+        String responseBody = """
+            event: error
+            data: {"type":"error","code":"server_error","message":"upstream broke"}
+
+            """;
+        webServer.enqueue(new MockResponse().setResponseCode(200).setBody(responseBody));
+        assertResponsesStreamError("upstream broke");
+    }
+
+    public void testUnifiedCompletionInfer_ResponsesApi_TruncatedStream() throws Exception {
+        String responseBody = """
+            event: response.output_text.delta
+            data: {"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"hel"}
+
+            """;
+        webServer.enqueue(new MockResponse().setResponseCode(200).setBody(responseBody));
+        assertResponsesStreamError("stream ended before response.completed or response.incomplete");
+    }
+
+    private void assertResponsesStreamError(String expectedMessage) throws Exception {
+        var senderFactory = HttpRequestSenderTests.createSenderFactory(threadPool, clientManager);
+        try (var service = createOpenAiService(senderFactory, createWithEmptySettings(threadPool), mockClusterServiceEmpty())) {
+            var model = OpenAiChatCompletionModelTests.createResponsesChatCompletionModel(getUrl(webServer), "gpt-6");
+            PlainActionFuture<InferenceServiceResults> listener = new PlainActionFuture<>();
+            service.unifiedCompletionInfer(
+                model,
+                UnifiedCompletionRequest.streaming(
+                    UnifiedCompletionRequestBody.of(List.of(new Message(new ContentString("hello"), "user", null, null)))
+                ),
+                null,
+                listener
+            );
+
+            var result = listener.actionGet(TEST_REQUEST_TIMEOUT);
+            InferenceEventsAssertion.assertThat(result).hasFinishedStream().hasErrorContaining(expectedMessage);
         }
     }
 
@@ -978,6 +1095,15 @@ public class OpenAiServiceTests extends InferenceServiceTestCase {
                                     "updatable": true,
                                     "type": "str",
                                     "supported_task_types": ["text_embedding", "completion", "chat_completion", "embedding"]
+                                },
+                                "api_type": {
+                                    "description": "The OpenAI API to send chat completion requests to: chat (Chat Completions, the default) or responses (the Responses API, needed for tool calling with reasoning on GPT-5.6 and later).",
+                                    "label": "API Type",
+                                    "required": false,
+                                    "sensitive": false,
+                                    "updatable": false,
+                                    "type": "str",
+                                    "supported_task_types": ["chat_completion"]
                                 },
                                 "dimensions": {
                                     "description": "The number of dimensions the resulting embeddings should have. For more information refer to https://platform.openai.com/docs/api-reference/embeddings/create#embeddings-create-dimensions.",

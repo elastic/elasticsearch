@@ -1,6 +1,5 @@
 area: ES|QL
 issues: []
 pr: 171802
-summary: "ESQL:DS: : Report refused schema fan-outs and gather file counts as node\
-  \ metrics"
+summary: Report refused schema fan-outs and gather file counts as node metrics
 type: enhancement

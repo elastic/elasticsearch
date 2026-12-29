@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.streaming;
 
+import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.admin.indices.refresh.RefreshRequest;
@@ -61,8 +62,11 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
     /** The streams one search returns. */
     static final int SEARCH_PAGE_SIZE = 100;
     /**
-     * The most streams one run tries to remove. Skipped streams do not count: every run finds them again, and they would hide the streams
-     * after them.
+     * The most streams one run removes, or leaves after a try: one that was extended or has changed in between, or whose index was not
+     * found. These count because the try has read their metadata. A {@link StreamMetadata.Status#RUNNING} stream, which is skipped
+     * without a try, does not count: every run finds it again, and such streams would hide the streams after them. For the same reason
+     * a stream whose removal fails does not count. A run in which everything fails still has to end, so it also ends after as many
+     * failed removals.
      */
     static final int MAX_STREAMS_PER_RUN = 10_000;
     /** How long the node of a running stream must be gone: longer than a node that lost the master goes on writing. */
@@ -135,17 +139,23 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
         this.maxStreamsPerRun = maxStreamsPerRun;
     }
 
-    /** What one run did. {@code found} leaves out what a search returned after the run had reached its limit. */
+    /**
+     * What one run did. {@code found} counts the streams the run looked at, and every hit of its searches that it could not read. It
+     * leaves out the streams a search returned after the run had reached a limit.
+     */
     record Result(int found, int deleted, int skipped, int failed) {}
 
     /** The state of one run. */
     private final class Run {
         final long nowMillis = currentTimeMillis.getAsLong();
         final AtomicInteger found = new AtomicInteger();
-        /** Limited by {@link #maxStreamsPerRun}. */
-        final AtomicInteger attempted = new AtomicInteger();
+        /** The streams that were removed, or left after a try. Limited by {@link #maxStreamsPerRun}. */
+        final AtomicInteger handled = new AtomicInteger();
+        /** The streams whose removal failed. Limited by {@link #maxStreamsPerRun} as well, on their own. */
+        final AtomicInteger failedTries = new AtomicInteger();
         final AtomicInteger deleted = new AtomicInteger();
         final AtomicInteger skipped = new AtomicInteger();
+        /** The failed removals, and the metadata that could not be read. */
         final AtomicInteger failed = new AtomicInteger();
         final AtomicReference<Exception> firstFailure = new AtomicReference<>();
         /** Starts with what earlier runs remembered, so that a run that ends early forgets nothing. */
@@ -161,6 +171,11 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
 
         Run() {
             notFound.addAll(ownerGone.keySet());
+        }
+
+        /** Whether the run has removed or left as many streams as it may, or has failed to remove as many. */
+        boolean atLimit() {
+            return handled.get() >= maxStreamsPerRun || failedTries.get() >= maxStreamsPerRun;
         }
 
         void failed(Exception e) {
@@ -235,7 +250,7 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
     /** Searches the expired streams after {@code searchAfter}, reaps them, and repeats. */
     private void searchAndReap(Run run, @Nullable Object[] searchAfter, ActionListener<Void> listener) {
         int size = searchPageSize;
-        if (run.attempted.get() >= maxStreamsPerRun || stopped.getAsBoolean()) {
+        if (run.atLimit() || stopped.getAsBoolean()) {
             listener.onResponse(null);
             return;
         }
@@ -271,14 +286,14 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
             if (hits.length < size) {
                 run.searchedToTheEnd = true;
             }
-            if (hits.length == 0) {
-                l.onResponse(null);
-                return;
-            }
-            Object[] last = hits[hits.length - 1].getSortValues();
-            boolean more = hits.length == size;
+            Object[] last = hits.length == 0 ? null : hits[hits.length - 1].getSortValues();
+            boolean more = hits.length > 0 && hits.length == size;
+            boolean timedOut = response.isTimedOut();
             reapNext(run, streams.iterator(), l.delegateFailureAndWrap((next, ignored) -> {
-                if (more) {
+                if (timedOut) {
+                    // it answered with the hits it had by then, or with none, so there may be more. Those it had are reaped above
+                    next.onFailure(new ElasticsearchTimeoutException("the search for the expired streams timed out"));
+                } else if (more) {
                     searchAndReap(run, last, next);
                 } else {
                     next.onResponse(null);
@@ -289,7 +304,7 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
 
     /** Reaps the streams one after the other. One that fails does not stop the others. */
     private void reapNext(Run run, Iterator<StreamMetadata> streams, ActionListener<Void> listener) {
-        while (streams.hasNext() && run.attempted.get() < maxStreamsPerRun) {
+        while (streams.hasNext() && run.atLimit() == false) {
             StreamMetadata stream = streams.next();
             run.found.incrementAndGet();
             boolean hasFinalStatus = stream.completionInfo() != null;
@@ -313,8 +328,12 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
                     }
                 }).<Boolean>andThen((l, mayReap) -> {
                     if (mayReap) {
-                        run.attempted.incrementAndGet();
-                        deleter.reap(stream.streamId(), run.nowMillis, l);
+                        // the try: once it has answered, the stream counts towards the limit of the run. Only a stream that the search
+                        // returned as running has had the wait for its node and the refresh that a search for its pages needs
+                        deleter.reap(stream.streamId(), run.nowMillis, hasFinalStatus == false, l.map(reaped -> {
+                            run.handled.incrementAndGet();
+                            return reaped;
+                        }));
                     } else {
                         l.onResponse(false);
                     }
@@ -333,6 +352,7 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
                     @Override
                     public void onFailure(Exception e) {
                         logger.debug(() -> Strings.format("failed to remove the expired stream [%s]", stream.streamId()), e);
+                        run.failedTries.incrementAndGet();
                         run.failed(e);
                         reapNext(run, streams, listener);
                     }

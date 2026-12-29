@@ -31,8 +31,9 @@ import java.util.Map;
  * still counted, and so is the first-row sample if it was that chunk's. These values are therefore an upper bound on what reached
  * the client and not a delivery guarantee. This is the same meaning as {@code next_offset} in the last line of the response.</p>
  *
- * <p>Every metric carries the {@link #STORE} attribute, which is {@code none} until the stored modes launch. That way the stored modes
- * show up as new values of the same attribute rather than as new metrics.</p>
+ * <p>Every metric of a response carries the {@link #STORE} attribute, which is {@code none} until the stored modes launch. That way the
+ * stored modes show up as new values of the same attribute rather than as new metrics. The two counters of the reaper have no
+ * attributes: it only removes stored streams.</p>
  *
  * @see <a href="https://github.com/elastic/elasticsearch/blob/main/modules/apm/METERING.md">METERING</a>
  */
@@ -260,15 +261,22 @@ public class StreamMetrics {
         }
     }
 
-    /** Records a run of the reaper. As in {@link #recordResponse}, a failure to record does not fail it. */
+    /**
+     * Records a run of the reaper. As in {@link #recordResponse}, a failure to record does not fail it. Each counter is recorded on its
+     * own, so that one that fails does not lose the other.
+     */
     public void recordReaped(long deleted, long failed) {
+        if (deleted > 0) {
+            incrementBy(reaperDeletedCounter, deleted);
+        }
+        if (failed > 0) {
+            incrementBy(reaperFailuresCounter, failed);
+        }
+    }
+
+    private static void incrementBy(LongCounter counter, long count) {
         try {
-            if (deleted > 0) {
-                reaperDeletedCounter.incrementBy(deleted);
-            }
-            if (failed > 0) {
-                reaperFailuresCounter.incrementBy(failed);
-            }
+            counter.incrementBy(count);
         } catch (Exception e) {
             logger.debug("failed to record stream reaper metrics", e);
         }

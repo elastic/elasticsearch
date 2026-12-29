@@ -508,7 +508,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         );
         this.streamWriteNotifier.set(writeNotifier);
         this.streamShardRefresher.set(shardRefresher);
-        // Streaming is unreleased: where its route is not registered, nothing could record these, so they are not registered either.
+        // Streaming is unreleased: where its route is not registered no stream is created. Nothing records a response there, and the
+        // maintenance service, which runs wherever stored results are enabled, finds nothing to count. So they are not registered either.
         this.streamMetrics.set(
             RestEsqlStreamQueryAction.ENABLED ? new StreamMetrics(services.telemetryProvider().getMeterRegistry()) : StreamMetrics.NOOP
         );

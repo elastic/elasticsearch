@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.streaming;
 
+import org.apache.logging.log4j.Level;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.cluster.ClusterChangedEvent;
@@ -32,6 +33,7 @@ import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.MockLog;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.junit.After;
 import org.junit.Before;
@@ -225,6 +227,35 @@ public class StreamResultsMaintenanceServiceTests extends ESTestCase {
         assertThat("the same reaper, which remembers its last run", cleanups.get(PROJECT), hasSize(1));
     }
 
+    /** The projects share one schedule. Otherwise the reaper of a project that takes longer would start again during its run. */
+    public void testNextRunWaitsForTheRunsOfAllProjects() {
+        ProjectId slow = ProjectId.fromId("p2");
+        apply(state(Map.of(PROJECT, localNodeId, slow, localNodeId)));
+
+        if (randomBoolean()) {
+            cleanup(PROJECT).complete();
+        } else {
+            cleanup(PROJECT).fail();
+        }
+        assertThat("nothing is scheduled while the run of a project is in flight", taskQueue.hasDeferredTasks(), is(false));
+        assertThat(taskQueue.hasRunnableTasks(), is(false));
+
+        // the other run takes longer than an interval
+        taskQueue.scheduleAt(taskQueue.getCurrentTimeMillis() + 2 * interval.millis(), () -> {});
+        taskQueue.advanceTime();
+        taskQueue.runAllRunnableTasks();
+        assertThat(cleanup(PROJECT).runs, equalTo(1));
+        assertThat(cleanup(slow).runs, equalTo(1));
+
+        long ended = taskQueue.getCurrentTimeMillis();
+        cleanup(slow).complete();
+        taskQueue.advanceTime();
+        taskQueue.runAllRunnableTasks();
+        assertThat(cleanup(PROJECT).runs, equalTo(2));
+        assertThat(cleanup(slow).runs, equalTo(2));
+        assertThat(taskQueue.getCurrentTimeMillis() - ended, equalTo(interval.millis()));
+    }
+
     public void testRunThatThrowsIsFollowedByTheNextRun() {
         ProjectId other = ProjectId.fromId("p2");
         apply(state(Map.of(PROJECT, localNodeId)));
@@ -242,6 +273,53 @@ public class StreamResultsMaintenanceServiceTests extends ESTestCase {
         taskQueue.runAllRunnableTasks();
         assertThat(cleanup(PROJECT).runs, equalTo(3));
         assertThat(cleanup(other).runs, equalTo(2));
+    }
+
+    /** The reaper logs its failed runs itself and does not fail. What fails here is a bug, and nothing else would show it. */
+    public void testRunThatThrowsOrFailsIsLogged() {
+        String logger = StreamResultsMaintenanceService.class.getCanonicalName();
+        apply(state(Map.of(PROJECT, localNodeId)));
+        RecordingCleanup cleanup = cleanup(PROJECT);
+
+        MockLog.assertThatLogger(
+            cleanup::fail,
+            StreamResultsMaintenanceService.class,
+            new MockLog.ExceptionSeenEventExpectation(
+                "a run that fails",
+                logger,
+                Level.WARN,
+                "*project [" + PROJECT + "]*",
+                ElasticsearchException.class,
+                "simulated failure of a run"
+            )
+        );
+
+        cleanup.thrown = new IllegalStateException("simulated bug");
+        MockLog.assertThatLogger(() -> {
+            taskQueue.advanceTime();
+            taskQueue.runAllRunnableTasks();
+        },
+            StreamResultsMaintenanceService.class,
+            new MockLog.ExceptionSeenEventExpectation(
+                "a run that throws",
+                logger,
+                Level.WARN,
+                "*project [" + PROJECT + "]*",
+                IllegalStateException.class,
+                "simulated bug"
+            )
+        );
+        assertThat(cleanup.runs, equalTo(2));
+
+        cleanup.thrown = null;
+        taskQueue.advanceTime();
+        taskQueue.runAllRunnableTasks();
+        MockLog.assertThatLogger(
+            cleanup::complete,
+            StreamResultsMaintenanceService.class,
+            new MockLog.UnseenEventExpectation("a run that ends", logger, Level.WARN, "*")
+        );
+        assertThat(cleanup.runs, equalTo(3));
     }
 
     public void testStopsWhenThePrimaryMovesAwayAndStartsAgainWhenItIsBack() {
@@ -343,27 +421,11 @@ public class StreamResultsMaintenanceServiceTests extends ESTestCase {
         cleanup(PROJECT).complete();
         assertThat(taskQueue.hasDeferredTasks(), is(true));
 
-        if (randomBoolean()) {
-            service.stop();
-        } else {
-            service.pause();
-        }
+        service.stop();
         taskQueue.advanceTime();
         taskQueue.runAllRunnableTasks();
         assertThat(cleanup(PROJECT).runs, equalTo(1));
         assertThat(taskQueue.hasDeferredTasks(), is(false));
-    }
-
-    public void testUnpauseStartsWithTheNextClusterState() {
-        ClusterState state = state(Map.of(PROJECT, localNodeId));
-        apply(state);
-        cleanup(PROJECT).complete();
-        service.pause();
-        assertThat(service.unpause(), is(true));
-        assertThat(service.unpause(), is(false));
-
-        apply(state);
-        assertThat(cleanup(PROJECT).runs, equalTo(2));
     }
 
     public void testRejectionOfTheNextRunAtShutdownIsSwallowed() {

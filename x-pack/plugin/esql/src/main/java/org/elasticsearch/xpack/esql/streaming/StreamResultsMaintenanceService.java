@@ -21,6 +21,7 @@ import org.elasticsearch.common.component.AbstractLifecycleComponent;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
+import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.gateway.GatewayService;
 import org.elasticsearch.logging.LogManager;
@@ -32,7 +33,6 @@ import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
@@ -51,6 +51,7 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
  *     <li>A run takes many requests and can outlive a stop. {@link #runInFlight} holds back the next one, and {@link #cleanupStopped} ends
  *     it early.</li>
  *     <li>Neither a cleanup that throws nor a scheduled run that could not be cancelled breaks the schedule.</li>
+ *     <li>There is no {@code pause} and {@code unpause}: no test of the streams has to simulate a restart.</li>
  * </ul>
  */
 public class StreamResultsMaintenanceService extends AbstractLifecycleComponent implements ClusterStateListener {
@@ -71,7 +72,6 @@ public class StreamResultsMaintenanceService extends AbstractLifecycleComponent 
     private final Function<ProjectId, Cleanup> newCleanup;
     private final TimeValue delay;
 
-    private final AtomicBoolean isPaused = new AtomicBoolean(false); // allow tests to simulate restarts
     private boolean isCleanupRunning;
     // one per project whose shard 0 primary is on this node, kept between runs
     private final Map<ProjectId, Cleanup> cleanups = new HashMap<>();
@@ -128,29 +128,6 @@ public class StreamResultsMaintenanceService extends AbstractLifecycleComponent 
         stopCleanup();
     }
 
-    // exposed for tests
-    public void pause() {
-        if (isPaused.compareAndSet(false, true)) {
-            synchronized (lifecycle) {
-                assert lifecycle.started();
-                doStop();
-            }
-        }
-    }
-
-    // exposed for tests
-    public boolean unpause() {
-        if (isPaused.compareAndSet(true, false)) {
-            synchronized (lifecycle) {
-                assert lifecycle.started();
-                doStart();
-            }
-            return true;
-        } else {
-            return false;
-        }
-    }
-
     @Override
     protected final void doClose() {}
 
@@ -204,15 +181,17 @@ public class StreamResultsMaintenanceService extends AbstractLifecycleComponent 
         if (isCleanupRunning && runInFlight == false) {
             runInFlight = true;
             ActionListener<Void> listener = new CountDownActionListener(cleanups.size(), ActionListener.running(this::scheduleNextCleanup));
-            for (Cleanup cleanup : cleanups.values()) {
-                cleanupIndex(cleanup, listener);
-            }
+            cleanups.forEach((project, cleanup) -> cleanupIndex(project, cleanup, listener));
         }
     }
 
-    private void cleanupIndex(Cleanup cleanup, ActionListener<Void> listener) {
-        // completes the listener also if the cleanup throws, so that the next run is scheduled
-        ActionListener.run(listener, cleanup::run);
+    private void cleanupIndex(ProjectId project, Cleanup cleanup, ActionListener<Void> listener) {
+        // completes the listener also if the cleanup throws, so that the next run is scheduled. The reaper logs a failed run and completes
+        // without a failure, so what fails here is a bug that nothing else would show
+        ActionListener.run(listener.delegateResponse((l, e) -> {
+            logger.warn(() -> Strings.format("unexpected failure while removing the expired streams of project [%s]", project), e);
+            l.onFailure(e);
+        }), cleanup::run);
     }
 
     synchronized void scheduleNextCleanup() {
@@ -243,7 +222,10 @@ public class StreamResultsMaintenanceService extends AbstractLifecycleComponent 
         }
     }
 
-    /** Whether a run should end: the service has stopped, or the shard 0 primary of the project has left this node. */
+    /**
+     * Whether a run should end: the service has stopped, or the shard 0 primary of the project is not on this node. A run whose primary
+     * left and is back before it asks goes on: the node runs the project again, and no other run starts here before this one has ended.
+     */
     synchronized boolean cleanupStopped(ProjectId projectId) {
         return isCleanupRunning == false || cleanups.containsKey(projectId) == false;
     }

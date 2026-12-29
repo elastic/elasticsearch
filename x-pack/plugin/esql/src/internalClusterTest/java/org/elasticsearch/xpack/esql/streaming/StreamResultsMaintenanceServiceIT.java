@@ -10,13 +10,18 @@ package org.elasticsearch.xpack.esql.streaming;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.reindex.ReindexPlugin;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.TestTelemetryPlugin;
+import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 import org.junit.BeforeClass;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.stream.StreamSupport;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
@@ -44,10 +49,14 @@ public class StreamResultsMaintenanceServiceIT extends AbstractStoredStreamInteg
         // without the delete by query, the test would not notice a running stream that is removed too early
         List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
         plugins.add(ReindexPlugin.class);
+        // the meter registry of each node records what the service of the plugin counts
+        plugins.add(TestTelemetryPlugin.class);
         return plugins;
     }
 
     public void testExpiredStreamsAreRemoved() throws Exception {
+        // the nodes, and with them their counters, are shared with the other runs of this test
+        long deletedBefore = countedByTheNodes(StreamMetrics.REAPER_DELETED_TOTAL);
         String live = completedStream(between(1, 5));
         String expired = completedStream(between(0, 5));
         String tombstoned = completedStream(between(0, 5));
@@ -84,7 +93,19 @@ public class StreamResultsMaintenanceServiceIT extends AbstractStoredStreamInteg
             assertThat(storedDocuments(running.id), equalTo(0L));
         });
 
+        // the expired, the tombstoned and the cancelled stream. A run counts once it has ended, so after its streams are gone
+        assertBusy(() -> assertThat(countedByTheNodes(StreamMetrics.REAPER_DELETED_TOTAL) - deletedBefore, equalTo(3L)));
+
         // several runs a second apart have found the abandoned stream by now
         assertThat("the metadata and two pages", storedDocuments(abandoned.id), equalTo(3L));
+    }
+
+    /** The sum of what a counter recorded on every node. Only the node with the primary of shard 0 runs the reaper. */
+    private static long countedByTheNodes(String counter) {
+        return StreamSupport.stream(internalCluster().getInstances(PluginsService.class).spliterator(), false)
+            .flatMap(plugins -> plugins.filterPlugins(TestTelemetryPlugin.class))
+            .flatMap(plugin -> plugin.getLongCounterMeasurement(counter).stream())
+            .mapToLong(Measurement::getLong)
+            .sum();
     }
 }

@@ -246,17 +246,21 @@ public class SystemIndexStreamDeleter {
      * Removes an expired stream for {@link ExpiredStreamReaper}: its pages, then its metadata. If a page cannot be deleted the metadata
      * stays, so that a later run finds the stream again. An index that is not found is such a failure too, as it can be temporary.
      * <p>
-     * The pages of a {@link StreamMetadata.Status#RUNNING} stream are found by a search. The caller makes sure that nothing writes the
-     * stream any more and that the index is refreshed: a page the search misses is never deleted.
+     * The pages of a {@link StreamMetadata.Status#RUNNING} stream are found by a search, and a page the search misses is never deleted.
+     * So such a stream is removed only with {@code searchForPages}. What counts is the status this method reads, not the one the caller
+     * has seen: they differ if the caller's search was behind, or if a copy that had the final status was lost.
      *
-     * @param streamId  the id of the stream to remove
-     * @param expiredBy epoch millis: a stream that expires then or later is left alone. A read at its expiration time still finds a
-     *                  stream, and a read may have extended it
-     * @param listener  gets whether the stream was removed: {@code false} if it was left alone, or if the index was not found when its
-     *                  metadata was to be deleted
+     * @param streamId       the id of the stream to remove
+     * @param expiredBy      epoch millis: a stream that expires then or later is left alone. A read at its expiration time still finds a
+     *                       stream, and a read may have extended it
+     * @param searchForPages whether a {@link StreamMetadata.Status#RUNNING} stream may be removed: the caller has made sure that
+     *                       nothing writes the stream any more, and has refreshed every shard copy since. Without it such a stream is
+     *                       left alone, before the tombstone
+     * @param listener       gets whether the stream was removed: {@code false} if it was left alone, or if the index was not found when
+     *                       its metadata was to be deleted
      */
-    public void reap(String streamId, long expiredBy, ActionListener<Boolean> listener) {
-        SubscribableListener.<StreamMetadata>newForked(l -> tombstoneIfExpired(streamId, expiredBy, l))
+    public void reap(String streamId, long expiredBy, boolean searchForPages, ActionListener<Boolean> listener) {
+        SubscribableListener.<StreamMetadata>newForked(l -> tombstoneIfExpired(streamId, expiredBy, searchForPages, l))
             .<Boolean>andThen((removed, tombstoned) -> {
                 if (tombstoned == null) {
                     removed.onResponse(false);
@@ -265,6 +269,7 @@ public class SystemIndexStreamDeleter {
                 StreamMetadata.StreamCompletionInfo completion = tombstoned.completionInfo();
                 SubscribableListener.<Void>newForked(pagesDeleted -> {
                     if (completion == null) {
+                        assert searchForPages : "stream [" + streamId + "] has no final status";
                         deletePagesByStreamId(streamId, pagesDeleted);
                     } else {
                         deletePages(streamId, 0, completion.pages(), pagesDeleted);
@@ -278,12 +283,16 @@ public class SystemIndexStreamDeleter {
      * Writes a tombstone, so that no read with a keep-alive extends the stream while it is removed. Both write only if the metadata has not
      * changed since they read it, so only one of them succeeds.
      *
-     * @param listener gets the metadata, or {@code null} if the stream has not expired, has changed in between or is not stored
+     * @param listener gets the metadata, or {@code null} if the stream has not expired, has changed in between, is not stored, or is
+     *                 {@link StreamMetadata.Status#RUNNING} without {@code searchForPages}
      */
-    private void tombstoneIfExpired(String streamId, long expiredBy, ActionListener<StreamMetadata> listener) {
+    private void tombstoneIfExpired(String streamId, long expiredBy, boolean searchForPages, ActionListener<StreamMetadata> listener) {
         reader.getStoredStream(streamId, ActionListener.wrap(stored -> {
             StreamMetadata metadata = stored.metadata();
             if (metadata.expiration().toEpochMilli() >= expiredBy) {
+                listener.onResponse(null);
+            } else if (metadata.completionInfo() == null && searchForPages == false) {
+                // the caller saw a final status that this read does not find: a later run looks at the stream as a running one
                 listener.onResponse(null);
             } else {
                 // a tombstone is written again: the replica may not have the one this read found, and must before a page is deleted

@@ -384,7 +384,7 @@ public class ShapeFieldMapper extends AbstractShapeGeometryFieldMapper<Geometry>
                 }
                 sourceField.add(geometry);
             }
-        } else if (indexed) {
+        } else if (indexed && fields.isEmpty() == false) {
             context.addToFieldNames(fieldType().name());
         }
     }

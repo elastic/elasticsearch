@@ -35,6 +35,7 @@ import org.elasticsearch.index.mapper.AbstractShapeGeometryFieldMapper;
 import org.elasticsearch.index.mapper.AbstractShapeGeometryFieldMapper.AbstractShapeGeometryFieldType;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.DocumentParsingException;
+import org.elasticsearch.index.mapper.FieldNamesFieldMapper;
 import org.elasticsearch.index.mapper.GeoShapeIndexer;
 import org.elasticsearch.index.mapper.LuceneDocument;
 import org.elasticsearch.index.mapper.MappedFieldType;
@@ -383,12 +384,42 @@ public class GeoShapeWithDocValuesFieldMapperTests extends GeoFieldMapperTests {
         }
     }
 
+    /**
+     * The doc-value centroid of a collection must ignore an empty point, as the indexed triangles do. Otherwise a
+     * collection of an empty point and one real point has the extent of that point but a centroid halfway to (0, 0).
+     */
+    public void testEmptyPointIsNotInCentroid() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(b -> b.field("type", getFieldName())));
+        List<IndexableField> pointFields = mapper.parse(source(b -> b.field(FIELD_NAME, "POINT (10 10)"))).rootDoc().getFields(FIELD_NAME);
+        List<IndexableField> fields = mapper.parse(source(b -> b.field(FIELD_NAME, "GEOMETRYCOLLECTION (POINT EMPTY, POINT (10 10))")))
+            .rootDoc()
+            .getFields(FIELD_NAME);
+        GeometryDocValueReader pointReader = docValueReader(pointFields);
+        GeometryDocValueReader reader = docValueReader(fields);
+        assertThat(reader.getExtent(), equalTo(pointReader.getExtent()));
+        assertThat(reader.getCentroidX(), equalTo(pointReader.getCentroidX()));
+        assertThat(reader.getCentroidY(), equalTo(pointReader.getCentroidY()));
+    }
+
+    /**
+     * Without doc values, existence is recorded in {@code _field_names}, which a value with nothing to index must not add to.
+     */
+    public void testEmptyPointWithoutDocValuesIsNotInFieldNames() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(b -> b.field("type", getFieldName()).field("doc_values", false)));
+        assertNoFieldNamesField(mapper.parse(source(b -> b.field(FIELD_NAME, "POINT EMPTY"))).rootDoc());
+        assertNotNull(mapper.parse(source(b -> b.field(FIELD_NAME, "POINT (10 10)"))).rootDoc().getField(FieldNamesFieldMapper.NAME));
+    }
+
     private Extent docValueExtent(List<IndexableField> fields) throws IOException {
+        return docValueReader(fields).getExtent();
+    }
+
+    private static GeometryDocValueReader docValueReader(List<IndexableField> fields) throws IOException {
         List<IndexableField> docValues = fields.stream().filter(f -> f instanceof BinaryShapeDocValuesField).toList();
         assertThat(docValues, hasSize(1));
         GeometryDocValueReader reader = new GeometryDocValueReader(GeometryDocValueFormat.V2);
         reader.reset(docValues.getFirst().binaryValue());
-        return reader.getExtent();
+        return reader;
     }
 
     /** Asserts that two geometries have the same structure, and the same coordinates up to quantization. */

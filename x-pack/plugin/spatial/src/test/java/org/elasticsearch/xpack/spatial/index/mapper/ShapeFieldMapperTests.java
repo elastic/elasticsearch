@@ -19,6 +19,7 @@ import org.elasticsearch.index.mapper.AbstractShapeGeometryFieldMapper;
 import org.elasticsearch.index.mapper.AbstractShapeGeometryFieldMapper.AbstractShapeGeometryFieldType;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.DocumentParsingException;
+import org.elasticsearch.index.mapper.FieldNamesFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.Mapper;
 import org.elasticsearch.index.mapper.MapperService;
@@ -392,6 +393,15 @@ public class ShapeFieldMapperTests extends CartesianFieldMapperTests {
             .rootDoc()
             .getFields(FIELD_NAME);
         assertThat(fields, hasSize(lineFields.size()));
+    }
+
+    /**
+     * Without doc values, existence is recorded in {@code _field_names}, which a value with nothing to index must not add to.
+     */
+    public void testEmptyPointWithoutDocValuesIsNotInFieldNames() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(b -> b.field("type", getFieldName()).field("doc_values", false)));
+        assertNoFieldNamesField(mapper.parse(source(b -> b.field(FIELD_NAME, "POINT EMPTY"))).rootDoc());
+        assertNotNull(mapper.parse(source(b -> b.field(FIELD_NAME, "POINT (10 10)"))).rootDoc().getField(FieldNamesFieldMapper.NAME));
     }
 
     public void testSelfIntersectPolygon() throws IOException {

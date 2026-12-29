@@ -649,7 +649,7 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
                 // Store the normalized geometry: that is what is indexed and what the value/_source reflect.
                 sourceField.add(normalizedGeometry);
             }
-        } else if (indexed) {
+        } else if (indexed && fields.isEmpty() == false) {
             context.addToFieldNames(fieldType().name());
         }
 

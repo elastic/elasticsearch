@@ -136,6 +136,49 @@ public class GeoShapeScriptFieldTypeTests extends AbstractNonTextScriptFieldType
         }
     }
 
+    /**
+     * A runtime value that is an empty geometry has no triangles to encode, so like an empty indexed value it has no value.
+     */
+    public void testDocValuesOfEmptyGeometry() throws IOException {
+        try (Directory directory = newDirectory(); RandomIndexWriter iw = new RandomIndexWriter(random(), directory)) {
+            addDocument(iw, List.of(new StoredField("_source", new BytesRef("{\"foo\": \"LINESTRING(0.0 0.0, 1.0 1.0)\" }"))));
+            addDocument(iw, List.of(new StoredField("_source", new BytesRef("{\"foo\": \"GEOMETRYCOLLECTION (POINT EMPTY)\" }"))));
+            addDocument(
+                iw,
+                List.of(new StoredField("_source", new BytesRef("{\"foo\": \"GEOMETRYCOLLECTION (POINT EMPTY, MULTIPOINT EMPTY)\" }")))
+            );
+            List<Object> results = Collections.synchronizedList(new ArrayList<>());
+            try (DirectoryReader reader = iw.getReader()) {
+                IndexSearcher searcher = newSearcher(reader);
+                GeoShapeScriptFieldType ft = build("fromWKT", Map.of(), OnScriptError.FAIL);
+                GeoShapeScriptFieldData ifd = ft.fielddataBuilder(mockFielddataContext()).build(null, null);
+                searcher.search(Queries.ALL_DOCS_INSTANCE, collectorManager(() -> new Collector() {
+                    @Override
+                    public ScoreMode scoreMode() {
+                        return ScoreMode.COMPLETE_NO_SCORES;
+                    }
+
+                    @Override
+                    public LeafCollector getLeafCollector(LeafReaderContext context) {
+                        GeoShapeValues dv = ifd.load(context).getShapeValues();
+                        return new LeafCollector() {
+                            @Override
+                            public void setScorer(Scorable scorer) {}
+
+                            @Override
+                            public void collect(int doc) throws IOException {
+                                if (dv.advanceExact(doc)) {
+                                    results.add(dv.value());
+                                }
+                            }
+                        };
+                    }
+                }));
+                assertEquals(1, results.size());
+            }
+        }
+    }
+
     @Override
     public void testSort() throws IOException {
         GeoShapeScriptFieldData ifd = simpleMappedFieldType().fielddataBuilder(mockFielddataContext()).build(null, null);

@@ -30,6 +30,8 @@ public final class GeoShapeScriptDocValues extends GeoShapeValues {
     private final GeometryFieldScript script;
     private final GeoShapeValues.GeoShapeValue geoShapeValue = new GeoShapeValues.GeoShapeValue(GeometryDocValueFormat.LEGACY);
     private final GeoShapeIndexer indexer;
+    private Geometry geometry;
+    private List<IndexableField> fields;
 
     public GeoShapeScriptDocValues(GeometryFieldScript script, String fieldName) {
         this.script = script;
@@ -39,7 +41,15 @@ public final class GeoShapeScriptDocValues extends GeoShapeValues {
     @Override
     public boolean advanceExact(int docId) {
         script.runForDoc(docId);
-        return script.count() != 0;
+        if (script.count() == 0) {
+            geometry = null;
+            fields = null;
+            return false;
+        }
+        geometry = script.geometry();
+        fields = indexer.getIndexableFields(geometry);
+        // an empty geometry has no triangles to encode, so like an empty indexed value it has no value
+        return fields.isEmpty() == false;
     }
 
     @Override
@@ -49,11 +59,9 @@ public final class GeoShapeScriptDocValues extends GeoShapeValues {
 
     @Override
     public GeoShapeValue value() throws IOException {
-        final Geometry geometry = script.geometry();
-        if (geometry == null) {
+        if (geometry == null || fields.isEmpty()) {
             return null;
         }
-        final List<IndexableField> fields = indexer.getIndexableFields(geometry);
         final CentroidCalculator centroidCalculator = new CentroidCalculator();
         centroidCalculator.add(geometry);
         geoShapeValue.reset(GeometryDocValueWriter.writeLegacy(fields, CoordinateEncoder.GEO, centroidCalculator));

@@ -144,6 +144,20 @@ public abstract class CentroidCalculatorTests extends ESTestCase {
         assertThat(calculator.getDimensionalShapeType(), equalTo(LINE));
     }
 
+    /**
+     * {@link Point#EMPTY} holds placeholder coordinates of (0, 0), which must not contribute to the centroid.
+     */
+    public void testEmptyPointIsIgnored() {
+        Point point = randomPoint();
+        CentroidCalculator calculator = new CentroidCalculator();
+        calculator.add(new GeometryCollection<>(List.of(Point.EMPTY, point)));
+        assertThat(calculator, matchesCentroid(point, 1.0));
+
+        calculator = new CentroidCalculator();
+        calculator.add(new MultiPoint(List.of(point, Point.EMPTY)));
+        assertThat(calculator, matchesCentroid(point, 1.0));
+    }
+
     public void testMultiPoint() {
         MultiPoint multiPoint = randomMultiPoint();
         CentroidCalculator pointCalculator = new CentroidCalculator();

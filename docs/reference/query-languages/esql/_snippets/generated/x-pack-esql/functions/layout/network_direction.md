@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/network_direction.svg
-:alt: Embedded
+:alt: Syntax diagram for the NETWORK_DIRECTION function
 :class: text-center
 :::
+
+```esql
+NETWORK_DIRECTION(source_ip, destination_ip, internal_networks)
+```
 
 
 :::{include} ../parameters/network_direction.md

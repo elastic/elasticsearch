@@ -43,6 +43,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.Index;
 import org.elasticsearch.index.search.stats.SearchStats;
 import org.elasticsearch.index.shard.IndexingStats;
 import org.elasticsearch.index.shard.ShardId;
@@ -240,6 +241,7 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
         private volatile Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands = Map.of();
         private volatile Map<String, NodeSearchCapacity> nodeSearchCapacities = Map.of();
         private volatile Map<ShardId, SearchCopyDemand> perShardDemands = Map.of();
+        private volatile Map<Index, SearchCopyDemand> coordinatorDemands = Map.of();
         private volatile IndicesStatsSummary indicesStatsSummary;
 
         private final boolean collectStoreStats = diskThresholdEnabled || snapshotRestoreAllocationEnabled;
@@ -380,6 +382,7 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
                         searchCopyDemands = searchLoadMetrics.searchCopyDemands();
                         nodeSearchCapacities = searchLoadMetrics.nodeSearchCapacities();
                         perShardDemands = searchLoadMetrics.perShardDemands();
+                        coordinatorDemands = searchLoadMetrics.coordinatorDemands();
                     }
 
                     @Override
@@ -388,6 +391,7 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
                         searchCopyDemands = Map.of();
                         nodeSearchCapacities = Map.of();
                         perShardDemands = Map.of();
+                        coordinatorDemands = Map.of();
                     }
                 }, l -> searchLoadMetricsCollector.collectSearchLoadMetrics(clusterStateSupplier.get(), l));
             }
@@ -622,7 +626,8 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
                 indicesStatsSummary.shardSearchLoads(),
                 searchCopyDemands,
                 nodeSearchCapacities,
-                perShardDemands
+                perShardDemands,
+                coordinatorDemands
             );
             currentClusterInfo = newClusterInfo;
             return newClusterInfo;

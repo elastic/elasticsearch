@@ -241,6 +241,16 @@ public final class QueryScheduler {
         return newExecutor(queryId, delegate, List.of(new Shard(stats, stats::accumulateSearchWaiting, () -> true)), load);
     }
 
+    /**
+     * As above, for the coordination work of the query: the time it waited while this executor had tasks queued goes to
+     * {@code coordinator}.
+     *
+     * @param load where the query's waiting handed to this executor goes, or {@code null} if it takes none
+     */
+    public QueryExecutor executor(TaskId queryId, Executor delegate, CoordinatorQueryLoad coordinator, @Nullable QueryLoad load) {
+        return newExecutor(queryId, delegate, List.of(new Shard(coordinator, coordinator::chargeWaiting, () -> true)), load);
+    }
+
     QueryExecutor newExecutor(TaskId queryId, Executor delegate, List<Shard> shards) {
         return newExecutor(queryId, delegate, shards, new QueryLoad());
     }

@@ -17,9 +17,11 @@ import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.xpack.esql.action.ResponseValueUtils;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 
 import java.io.IOException;
+import java.time.ZoneOffset;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -338,7 +340,7 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
                             if (bytes.length == 0) {
                                 builder.appendNull();
                             } else {
-                                builder.appendBytesRef(valueConverter.apply(bytes, scratch));
+                                builder.appendBytesRef(convertValue(block, bytes, scratch));
                             }
                         } else {
                             convertAndAppend(builder, block, start, scratch);
@@ -374,13 +376,18 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
                     builder.beginPositionEntry();
                     opened = true;
                 }
-                builder.appendBytesRef(valueConverter.apply(bytes, scratch));
+                builder.appendBytesRef(convertValue(block, bytes, scratch));
             }
             if (opened) {
                 builder.endPositionEntry();
             } else {
                 builder.appendNull();
             }
+        }
+
+        /** Converts one value of {@code block}. */
+        protected BytesRef convertValue(BytesRefBlock block, BytesRef value, BytesRef scratch) {
+            return valueConverter.apply(value, scratch);
         }
 
         /**
@@ -395,7 +402,7 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
         private void convertAndAppend(BytesRefBlock.Builder builder, BytesRefBlock block, int valueIndex, BytesRef scratch) {
             BytesRef bytes = block.getBytesRef(valueIndex, scratch);
             if (bytes.length != 0) {
-                bytes = valueConverter.apply(bytes, scratch);
+                bytes = convertValue(block, bytes, scratch);
             }
             builder.appendBytesRef(bytes);
         }
@@ -410,11 +417,6 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
         static final String ARROW_JSON = "arrow.json";
 
         AsJson(ArrowResponseState state, DataType esqlType) {
-            this(state, esqlType, ValueConversions::sourceToJson);
-        }
-
-        /** @param toJson converts a value of the column to json */
-        AsJson(ArrowResponseState state, DataType esqlType, BiFunction<BytesRef, BytesRef, BytesRef> toJson) {
             super(
                 state,
                 esqlType,
@@ -428,7 +430,7 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
                     ExtensionType.EXTENSION_METADATA_KEY_METADATA,
                     ""
                 ),
-                toJson
+                ValueConversions::sourceToJson
             );
         }
 
@@ -436,6 +438,21 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
         @Override
         protected boolean emptyAsNull() {
             return true;
+        }
+    }
+
+    /**
+     * Values of a column of the {@link DataType#NESTED} type, exposed as json arrays of their nested objects like {@link AsJson}.
+     * Each value is decoded with the {@link BytesRefBlock#blockFactory() block factory} of the block that holds it.
+     */
+    static class NestedAsJson extends AsJson {
+        NestedAsJson(ArrowResponseState state, DataType esqlType) {
+            super(state, esqlType);
+        }
+
+        @Override
+        protected BytesRef convertValue(BytesRefBlock block, BytesRef value, BytesRef scratch) {
+            return ResponseValueUtils.nestedToJson(block.blockFactory(), value, ZoneOffset.UTC);
         }
     }
 

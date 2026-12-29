@@ -8,11 +8,9 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.collect.Iterators;
-import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.compute.data.AggregateMetricDoubleBlock;
 import org.elasticsearch.compute.data.Block;
@@ -30,13 +28,12 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.TDigestBlock;
 import org.elasticsearch.compute.data.TDigestHolder;
 import org.elasticsearch.index.mapper.TimeSeriesIdFieldMapper;
+import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
-import org.elasticsearch.xpack.esql.common.collection.CollectionContainer;
-import org.elasticsearch.xpack.esql.common.collection.CollectionContainerCodec;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 
@@ -45,9 +42,7 @@ import java.io.UncheckedIOException;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Iterator;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.core.util.NumericUtils.unsignedLongAsNumber;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.DEFAULT_DATE_NANOS_FORMATTER;
@@ -67,10 +62,6 @@ import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.versionToS
  * Collection of static utility methods for helping transform response data between pages and values.
  */
 public final class ResponseValueUtils {
-    private static final BlockFactory NESTED_VALUES_BLOCK_FACTORY = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE)
-        .breaker(new NoopCircuitBreaker("nested_values"))
-        .build();
-
     /**
      * Returns an iterator of iterators over the values in the given pages. There is one iterator
      * for each block.
@@ -223,44 +214,25 @@ public final class ResponseValueUtils {
             };
             case DENSE_VECTOR -> (block, offset, scratch) -> ((FloatBlock) block).getFloat(offset);
             case FLATTENED -> (block, offset, scratch) -> ((BytesRefBlock) block).getBytesRef(offset, scratch).utf8ToString();
-            case NESTED -> (block, offset, scratch) -> nestedJson(((BytesRefBlock) block).getBytesRef(offset, scratch), zoneId);
+            case NESTED -> (block, offset, scratch) -> nestedToJson(
+                block.blockFactory(),
+                ((BytesRefBlock) block).getBytesRef(offset, scratch),
+                zoneId
+            ).utf8ToString();
             case NULL, UNSUPPORTED -> (block, offset, scratch) -> null;
             case SHORT, BYTE, FLOAT, HALF_FLOAT, SCALED_FLOAT, OBJECT, DATE_PERIOD, TIME_DURATION, DOC_DATA_TYPE, PARTIAL_AGG,
                 TIME_SERIES_METADATA_DATA_TYPE -> throw EsqlIllegalArgumentException.illegalDataType(dataType);
         };
     }
 
-    /** The nested objects of one value of a column of the {@link DataType#NESTED} type as a json array, see {@link #nestedObjects}. */
-    static String nestedJson(BytesRef container, ZoneId zoneId) {
-        try (XContentBuilder builder = JsonXContent.contentBuilder()) {
-            builder.value(nestedObjects(container, zoneId));
-            return BytesReference.bytes(builder).utf8ToString();
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
-    }
-
     /**
-     * The nested objects of one value of a column of the {@link DataType#NESTED} type, written by {@link CollectionContainerCodec}: one map
-     * per object, from the path of each child field that has a value to that value, as the column of that type would give it.
+     * One value of a column of the {@link DataType#NESTED} type as a json array of its nested objects, written as
+     * {@link PositionToXContent} writes it. {@code blockFactory} decodes the objects; pass the one of the block that holds the value.
      */
-    public static List<Map<String, Object>> nestedObjects(BytesRef container, ZoneId zoneId) {
-        try (CollectionContainer children = CollectionContainerCodec.decode(NESTED_VALUES_BLOCK_FACTORY, container)) {
-            Page page = children.page();
-            BlockValueExtractor[] extractors = valueExtractorsFor(children.types(), zoneId);
-            BytesRef scratch = new BytesRef();
-            List<Map<String, Object>> objects = new ArrayList<>(page.getPositionCount());
-            for (int position = 0; position < page.getPositionCount(); position++) {
-                Map<String, Object> object = new LinkedHashMap<>();
-                for (int field = 0; field < page.getBlockCount(); field++) {
-                    Object value = valueAtPosition(extractors[field], page.getBlock(field), position, scratch);
-                    if (value != null) {
-                        object.put(children.names().get(field), value);
-                    }
-                }
-                objects.add(object);
-            }
-            return objects;
+    public static BytesRef nestedToJson(BlockFactory blockFactory, BytesRef value, ZoneId zoneId) {
+        try (XContentBuilder builder = JsonXContent.contentBuilder()) {
+            PositionToXContent.nestedToXContent(builder, ToXContent.EMPTY_PARAMS, blockFactory, value, zoneId);
+            return BytesReference.bytes(builder).toBytesRef();
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }

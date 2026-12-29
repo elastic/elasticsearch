@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.inference.services.openai;
 
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.cluster.project.ProjectResolver;
@@ -32,6 +33,7 @@ import org.elasticsearch.inference.configuration.NonStreamingChatFeature;
 import org.elasticsearch.inference.configuration.SettingsConfigurationFieldType;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.core.inference.action.InferenceAction;
 import org.elasticsearch.xpack.core.inference.chunking.EmbeddingRequestChunker;
@@ -52,6 +54,7 @@ import org.elasticsearch.xpack.inference.services.ServiceUtils;
 import org.elasticsearch.xpack.inference.services.openai.action.OpenAiActionCreator;
 import org.elasticsearch.xpack.inference.services.openai.completion.OpenAiChatCompletionModel;
 import org.elasticsearch.xpack.inference.services.openai.completion.OpenAiChatCompletionModelCreator;
+import org.elasticsearch.xpack.inference.services.openai.completion.OpenAiChatCompletionServiceSettings;
 import org.elasticsearch.xpack.inference.services.openai.embeddings.OpenAiEmbeddingsModel;
 import org.elasticsearch.xpack.inference.services.openai.embeddings.OpenAiEmbeddingsModelCreator;
 import org.elasticsearch.xpack.inference.services.openai.embeddings.OpenAiEmbeddingsServiceSettings;
@@ -129,6 +132,7 @@ public class OpenAiService extends SenderService<OpenAiModel> {
         );
     }
 
+    private final ClusterService clusterService;
     private final TokenCache tokenCache;
     private final ProjectResolver projectResolver;
     private final OAuth2ClusterSettings oauth2ClusterSettings;
@@ -176,6 +180,7 @@ public class OpenAiService extends SenderService<OpenAiModel> {
             clusterService,
             initModelCreators(tokenCache, serviceComponents.threadPool(), oauth2ClusterSettings)
         );
+        this.clusterService = clusterService;
         this.tokenCache = Objects.requireNonNull(tokenCache);
         this.projectResolver = Objects.requireNonNull(projectResolver);
         this.oauth2ClusterSettings = Objects.requireNonNull(oauth2ClusterSettings);
@@ -184,6 +189,42 @@ public class OpenAiService extends SenderService<OpenAiModel> {
     @Override
     public String name() {
         return NAME;
+    }
+
+    /**
+     * Rejects creating an endpoint with {@code api_type: responses} until every node in the cluster supports it. The transport
+     * version check in the service settings only covers settings sent between nodes. During a rolling upgrade an older node that loads
+     * the persisted endpoint from the inference index ignores the unknown {@code api_type} field and would send the request to Chat
+     * Completions instead.
+     */
+    @Override
+    public void parseRequestConfig(
+        String inferenceEntityId,
+        TaskType taskType,
+        Map<String, Object> config,
+        ActionListener<Model> parsedModelListener
+    ) {
+        super.parseRequestConfig(inferenceEntityId, taskType, config, parsedModelListener.delegateFailureAndWrap((listener, model) -> {
+            var usesResponses = model.getServiceSettings() instanceof OpenAiChatCompletionServiceSettings settings
+                && settings.apiType() == OpenAiApiType.RESPONSES;
+            if (usesResponses
+                && clusterService.state()
+                    .getMinTransportVersion()
+                    .supports(OpenAiChatCompletionServiceSettings.OPENAI_RESPONSES_API_TYPE) == false) {
+                listener.onFailure(
+                    new ElasticsearchStatusException(
+                        "Not all nodes in the cluster support the [{}] value [{}] for the [{}] service. "
+                            + "Wait for the cluster to finish upgrading and try again.",
+                        RestStatus.BAD_REQUEST,
+                        API_TYPE,
+                        OpenAiApiType.RESPONSES,
+                        NAME
+                    )
+                );
+                return;
+            }
+            listener.onResponse(model);
+        }));
     }
 
     @Override

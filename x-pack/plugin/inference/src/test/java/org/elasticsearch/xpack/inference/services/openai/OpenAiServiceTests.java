@@ -12,10 +12,12 @@ package org.elasticsearch.xpack.inference.services.openai;
 import org.apache.hc.core5.http.HttpHeaders;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.ActionTestUtils;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.TestPlainActionFuture;
+import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.project.DefaultProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -66,7 +68,9 @@ import org.elasticsearch.xpack.inference.services.InferenceEventsAssertion;
 import org.elasticsearch.xpack.inference.services.InferenceServiceTestCase;
 import org.elasticsearch.xpack.inference.services.ServiceComponents;
 import org.elasticsearch.xpack.inference.services.ServiceFields;
+import org.elasticsearch.xpack.inference.services.openai.completion.OpenAiChatCompletionModel;
 import org.elasticsearch.xpack.inference.services.openai.completion.OpenAiChatCompletionModelTests;
+import org.elasticsearch.xpack.inference.services.openai.completion.OpenAiChatCompletionServiceSettings;
 import org.elasticsearch.xpack.inference.services.openai.embeddings.OpenAiEmbeddingsModel;
 import org.elasticsearch.xpack.inference.services.openai.embeddings.OpenAiEmbeddingsModelTests;
 import org.elasticsearch.xpack.inference.services.openai.embeddings.OpenAiEmbeddingsServiceSettings;
@@ -91,6 +95,7 @@ import static org.elasticsearch.xcontent.ToXContent.EMPTY_PARAMS;
 import static org.elasticsearch.xpack.core.inference.results.DenseEmbeddingFloatResultsTests.buildExpectationFloat;
 import static org.elasticsearch.xpack.inference.Utils.encodeFloatsAsOpenAiBase64;
 import static org.elasticsearch.xpack.inference.Utils.getInvalidModel;
+import static org.elasticsearch.xpack.inference.Utils.getRequestConfigMap;
 import static org.elasticsearch.xpack.inference.Utils.mockClusterServiceEmpty;
 import static org.elasticsearch.xpack.inference.Utils.mockOAuth2ClusterSettings;
 import static org.elasticsearch.xpack.inference.external.http.Utils.entityAsMap;
@@ -379,6 +384,59 @@ public class OpenAiServiceTests extends InferenceServiceTestCase {
                 }
                 """));
         }
+    }
+
+    public void testParseRequestConfig_ResponsesApiType_FailsUntilAllNodesSupportIt() throws IOException {
+        try (var service = createServiceWithMinTransportVersion(TransportVersion.minimumCompatible())) {
+            var exception = expectThrows(ElasticsearchStatusException.class, () -> parseChatCompletionRequestConfig(service, "responses"));
+            assertThat(exception.status(), is(RestStatus.BAD_REQUEST));
+            assertThat(
+                exception.getMessage(),
+                containsString("Not all nodes in the cluster support the [api_type] value [responses] for the [openai] service")
+            );
+        }
+    }
+
+    public void testParseRequestConfig_ResponsesApiType_SucceedsWhenAllNodesSupportIt() throws IOException {
+        try (var service = createServiceWithMinTransportVersion(OpenAiChatCompletionServiceSettings.OPENAI_RESPONSES_API_TYPE)) {
+            var model = (OpenAiChatCompletionModel) parseChatCompletionRequestConfig(service, "responses");
+            assertThat(model.getServiceSettings().apiType(), is(OpenAiApiType.RESPONSES));
+        }
+    }
+
+    public void testParseRequestConfig_ChatApiType_SucceedsBeforeAllNodesSupportResponses() throws IOException {
+        try (var service = createServiceWithMinTransportVersion(TransportVersion.minimumCompatible())) {
+            var model = (OpenAiChatCompletionModel) parseChatCompletionRequestConfig(service, "chat");
+            assertThat(model.getServiceSettings().apiType(), is(OpenAiApiType.CHAT));
+        }
+    }
+
+    private static Model parseChatCompletionRequestConfig(OpenAiService service, String apiType) {
+        var serviceSettings = new HashMap<String, Object>(Map.of("model_id", "gpt-6", "api_type", apiType));
+        var listener = new TestPlainActionFuture<Model>();
+        service.parseRequestConfig(
+            "id",
+            TaskType.CHAT_COMPLETION,
+            getRequestConfigMap(serviceSettings, new HashMap<>(), new HashMap<>(Map.of("api_key", "secret"))),
+            listener
+        );
+        return listener.actionGet();
+    }
+
+    /**
+     * Builds a service whose cluster reports the given minimum transport version. A mocked {@link ClusterState} is used because the
+     * service only reads {@code getMinTransportVersion()} from it and building a real multi-version cluster state is not needed here.
+     */
+    private OpenAiService createServiceWithMinTransportVersion(TransportVersion minTransportVersion) {
+        var clusterState = mock(ClusterState.class);
+        when(clusterState.getMinTransportVersion()).thenReturn(minTransportVersion);
+        var clusterService = mockClusterServiceEmpty();
+        when(clusterService.state()).thenReturn(clusterState);
+        return createOpenAiService(
+            HttpRequestSenderTests.createSenderFactory(threadPool, clientManager),
+            createWithEmptySettings(threadPool),
+            clusterService
+        );
     }
 
     public void testUnifiedCompletionInfer_ResponsesApi_Streaming() throws Exception {

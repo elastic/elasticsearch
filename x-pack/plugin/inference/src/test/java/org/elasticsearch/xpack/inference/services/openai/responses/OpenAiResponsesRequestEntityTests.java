@@ -133,6 +133,67 @@ public class OpenAiResponsesRequestEntityTests extends ESTestCase {
         assertThat(json, containsString("\"tool_choice\":{\"type\":\"function\",\"name\":\"get_weather\"}"));
     }
 
+    public void testNamedToolChoiceMustBeOneOfTheTools() {
+        var tools = List.of(new Tool("function", new Tool.FunctionField(null, "get_weather", Map.of("type", "object"), null)));
+        var choice = new ToolChoice.ToolChoiceObject("function", new ToolChoice.ToolChoiceObject.FunctionField("get_wether"));
+        var exception = expectThrows(
+            ElasticsearchStatusException.class,
+            () -> serialize(request(List.of(userMessage("Hi")), tools, choice, null, null), true, null)
+        );
+        assertThat(exception.status(), is(RestStatus.BAD_REQUEST));
+        assertThat(exception.getMessage(), containsString("[tool_choice] function [get_wether] is not in [tools]"));
+    }
+
+    public void testToolChoiceTypeMustBeFunction() {
+        var tools = List.of(new Tool("function", new Tool.FunctionField(null, "get_weather", Map.of("type", "object"), null)));
+        var choice = new ToolChoice.ToolChoiceObject("bogus", new ToolChoice.ToolChoiceObject.FunctionField("get_weather"));
+        var exception = expectThrows(
+            ElasticsearchStatusException.class,
+            () -> serialize(request(List.of(userMessage("Hi")), tools, choice, null, null), true, null)
+        );
+        assertThat(exception.status(), is(RestStatus.BAD_REQUEST));
+        assertThat(exception.getMessage(), containsString("Unsupported [tool_choice.type] [bogus]"));
+    }
+
+    /**
+     * Responses tries to make a tool strict when {@code strict} is omitted, which turns optional properties into
+     * required ones. Chat Completions is not strict by default, so a schema keeps its meaning when an endpoint moves to
+     * Responses only if an omitted {@code strict} is sent as {@code false} and the schema is passed through unchanged.
+     */
+    public void testOptionalPropertiesStayOptionalWhenStrictIsOmitted() throws IOException {
+        var parameters = Map.<String, Object>of(
+            "type",
+            "object",
+            "properties",
+            Map.of("city", Map.of("type", "string"), "units", Map.of("type", "string", "enum", List.of("c", "f"))),
+            "required",
+            List.of("city")
+        );
+        var tools = List.of(new Tool("function", new Tool.FunctionField(null, "get_weather", parameters, null)));
+        var json = serialize(request(List.of(userMessage("Hi")), tools, null, null, null), true, null);
+        assertJsonEquals(json, """
+            {
+                "model": "gpt-6",
+                "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hi"}]}],
+                "stream": true,
+                "store": false,
+                "include": ["reasoning.encrypted_content"],
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "get_weather",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"city": {"type": "string"}, "units": {"type": "string", "enum": ["c", "f"]}},
+                            "required": ["city"]
+                        },
+                        "strict": false
+                    }
+                ]
+            }
+            """);
+    }
+
     public void testToolChoiceWithoutTools() throws IOException {
         var json = serialize(request(List.of(userMessage("Hi")), null, new ToolChoice.ToolChoiceString("none"), null, null), true, null);
         assertThat(json.contains("tool_choice"), is(false));
@@ -265,6 +326,46 @@ public class OpenAiResponsesRequestEntityTests extends ESTestCase {
                     + "\"annotations\":[]}],\"phase\":\"final_answer\"}"
             )
         );
+    }
+
+    /**
+     * Pins what replay can guarantee. The unified assistant message has one text content, its reasoning details and its
+     * tool calls, but no item order and no phase. A response that went reasoning, commentary, reasoning, final answer
+     * comes back from the output side as both reasoning items and the two texts joined into one content, so it is
+     * replayed as its reasoning items in their original order, then one message, then the tool calls. The phase is
+     * inferred: text alongside tool calls is commentary, anything else is the final answer. EIS replays the same way.
+     */
+    public void testReplayKeepsReasoningOrderButNotInterleavingOrPhases() throws IOException {
+        List<ReasoningDetail> details = List.of(
+            new ReasoningDetail.EncryptedReasoningDetail(FORMAT, "rs_1", 0L, "blob-1"),
+            new ReasoningDetail.EncryptedReasoningDetail(FORMAT, "rs_2", 1L, "blob-2")
+        );
+        var assistant = new Message(new ContentString("Let me check.\n\nIt is sunny."), "assistant", null, null, null, details);
+        var json = serialize(
+            request(List.of(userMessage("Weather?"), assistant, userMessage("Thanks")), null, null, null, null),
+            true,
+            null
+        );
+        assertJsonEquals(json, """
+            {
+                "model": "gpt-6",
+                "input": [
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Weather?"}]},
+                    {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "blob-1"},
+                    {"type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": "blob-2"},
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Let me check.\\n\\nIt is sunny.", "annotations": []}],
+                        "phase": "final_answer"
+                    },
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Thanks"}]}
+                ],
+                "stream": true,
+                "store": false,
+                "include": ["reasoning.encrypted_content"]
+            }
+            """);
     }
 
     public void testImageAndFileContent() throws IOException {

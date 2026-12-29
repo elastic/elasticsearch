@@ -161,7 +161,7 @@ public class OpenAiResponsesRequestEntity implements ToXContentObject {
             }
             builder.endArray();
         }
-        writeToolChoice(builder, request.toolChoice(), hasTools);
+        writeToolChoice(builder, request.toolChoice(), request.tools());
 
         if (request.reasoning() != null) {
             writeReasoning(builder, request.reasoning());
@@ -458,7 +458,13 @@ public class OpenAiResponsesRequestEntity implements ToXContentObject {
      * Without tools, a choice that asks for no call is dropped and one that forces a call is rejected, because
      * the Responses API rejects a tool choice with no tools.
      */
-    private static void writeToolChoice(XContentBuilder builder, @Nullable ToolChoice toolChoice, boolean hasTools) throws IOException {
+    /**
+     * Without tools, a choice that asks for nothing is dropped and one that forces a call is rejected. A named function
+     * must be one of the tools, as on EIS, so a typo fails here instead of reaching OpenAI as a different request.
+     */
+    private static void writeToolChoice(XContentBuilder builder, @Nullable ToolChoice toolChoice, @Nullable List<Tool> tools)
+        throws IOException {
+        var hasTools = tools != null && tools.isEmpty() == false;
         switch (toolChoice) {
             case null -> {
             }
@@ -483,8 +489,15 @@ public class OpenAiResponsesRequestEntity implements ToXContentObject {
                 if (hasTools == false) {
                     throw badRequest("[tool_choice] with a function requires [tools]");
                 }
+                if (FUNCTION_TYPE.equals(choice.type()) == false) {
+                    throw badRequest(Strings.format("Unsupported [tool_choice.type] [%s]", choice.type()));
+                }
                 if (choice.function() == null || Strings.isNullOrEmpty(choice.function().name())) {
                     throw badRequest("[tool_choice.function.name] is required");
+                }
+                var name = choice.function().name();
+                if (tools.stream().noneMatch(tool -> tool.function() != null && name.equals(tool.function().name()))) {
+                    throw badRequest(Strings.format("[tool_choice] function [%s] is not in [tools]", name));
                 }
                 builder.startObject(TOOL_CHOICE_FIELD);
                 builder.field(TYPE_FIELD, FUNCTION_TYPE);

@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.inference.services.openai.responses;
 import org.elasticsearch.inference.InferenceServiceResults;
 import org.elasticsearch.xpack.core.inference.results.StreamingUnifiedChatCompletionResults;
 import org.elasticsearch.xpack.inference.external.http.HttpResult;
+import org.elasticsearch.xpack.inference.external.http.retry.RetryException;
 import org.elasticsearch.xpack.inference.external.request.OutboundRequest;
 import org.elasticsearch.xpack.inference.external.response.streaming.ServerSentEventParser;
 import org.elasticsearch.xpack.inference.external.response.streaming.ServerSentEventProcessor;
@@ -23,8 +24,10 @@ import java.util.concurrent.Flow;
  * Completions, so error handling, including the retry rules, is inherited.
  * <p>
  * A response that reports a failure in a successful HTTP result, or output that cannot be used, becomes a unified chat
- * completion error. A rejected replay of encrypted reasoning arrives as an HTTP 400 and is not retried: the caller owns
- * the conversation and must drop the incompatible reasoning.
+ * completion error. Such a failure is the answer to this input, so it is not retried: retrying would repeat a billable
+ * request that fails the same way. The exception is OpenAI's {@code server_error}, the in-body equivalent of the 5xx
+ * responses that are already retried. A rejected replay of encrypted reasoning arrives as an HTTP 400 and is not retried
+ * either: the caller owns the conversation and must drop the incompatible reasoning.
  */
 public class OpenAiResponsesResponseHandler extends OpenAiUnifiedChatCompletionResponseHandler {
 
@@ -42,11 +45,31 @@ public class OpenAiResponsesResponseHandler extends OpenAiUnifiedChatCompletionR
         this.exclude = exclude;
     }
 
+    static final String SERVER_ERROR_CODE = "server_error";
+
     private static InferenceServiceResults parse(OutboundRequest request, HttpResult result, String format, boolean exclude) {
         try {
             return OpenAiResponsesResponseEntity.fromResponse(result.body(), format, exclude);
         } catch (OpenAiResponsesOutput.ResponsesFailure e) {
             throw buildMidStreamError(request.getInferenceEntityId(), e.toErrorJson(), null);
+        }
+    }
+
+    /**
+     * Overrides the base handler, which retries every parse error, so that failures reported in the body are retried only
+     * when OpenAI reports a {@code server_error}. Other parse errors, such as a malformed body, are retried as before.
+     */
+    @Override
+    public InferenceServiceResults parseResult(OutboundRequest outboundRequest, HttpResult result) throws RetryException {
+        try {
+            return OpenAiResponsesResponseEntity.fromResponse(result.body(), format, exclude);
+        } catch (OpenAiResponsesOutput.ResponsesFailure e) {
+            throw new RetryException(
+                SERVER_ERROR_CODE.equals(e.code()),
+                buildMidStreamError(outboundRequest.getInferenceEntityId(), e.toErrorJson(), null)
+            );
+        } catch (Exception e) {
+            throw new RetryException(true, e);
         }
     }
 

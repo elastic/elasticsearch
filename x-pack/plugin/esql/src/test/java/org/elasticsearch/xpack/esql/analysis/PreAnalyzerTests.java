@@ -206,6 +206,23 @@ public class PreAnalyzerTests extends ESTestCase {
         assertNeedsAnalyzerGroups("FROM books | WHERE MATCH(title, \"ring\")", false);
     }
 
+    /** Where the {@code type} option exists, TOP_SNIPPETS needs the field semantics to tell semantic_text from text. */
+    public void testTopSnippetsNeedsFieldSemanticsWhereTheTypeOptionExists() {
+        assumeSemanticChunksCapability();
+        assertNeedsFieldSemantics("FROM books | EVAL s = TOP_SNIPPETS(title, \"ring\")", true);
+        assertNeedsFieldSemantics("FROM books | EVAL s = top_snippets(title, \"ring\", {\"num_snippets\": 2})", true);
+        assertNeedsFieldSemantics("FROM books | WHERE LENGTH(TOP_SNIPPETS(title, \"ring\")) > 0", true);
+        assertNeedsFieldSemantics("FROM books | WHERE title:\"ring\" | EVAL x = LENGTH(title)", false);
+    }
+
+    /** Release builds have no use for the field semantics of a TOP_SNIPPETS query, so they must not pay for them. */
+    public void testTopSnippetsDoesNotNeedFieldSemanticsWithoutTheTypeOption() {
+        assumeFalse("the type option is advertised on this build", semanticChunksCapabilityAdvertised());
+        assertNeedsFieldSemantics("FROM books | EVAL s = TOP_SNIPPETS(title, \"ring\")", false);
+        assertNeedsFieldSemantics("FROM books | EVAL s = top_snippets(title, \"ring\", {\"num_snippets\": 2})", false);
+        assertNeedsFieldSemantics("FROM books | WHERE LENGTH(TOP_SNIPPETS(title, \"ring\")) > 0", false);
+    }
+
     /** One index pattern cannot be resolved as both a standard and a time-series index, whichever source comes first. */
     /** The plans of these can run in several executions, which then read one snapshot. It opens on the names security grants. */
     public void testNeedsGrantedNamesForAQueryThatMayReadASnapshot() {
@@ -241,6 +258,18 @@ public class PreAnalyzerTests extends ESTestCase {
         // the session resolves the subqueries of IN before the pre-analysis
         var plan = InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query));
         assertThat(query, new PreAnalyzer().preAnalyze(plan).needsGrantedNames(), equalTo(expected));
+    }
+
+    private static boolean semanticChunksCapabilityAdvertised() {
+        return EsqlCapabilities.capabilities(TEST_FUNCTION_REGISTRY, false).capabilities().contains("fn_top_snippets_semantic_chunks");
+    }
+
+    private static void assumeSemanticChunksCapability() {
+        assumeTrue("requires capability fn_top_snippets_semantic_chunks", semanticChunksCapabilityAdvertised());
+    }
+
+    private static void assertNeedsFieldSemantics(String query, boolean expected) {
+        assertThat(new PreAnalyzer().preAnalyze(TEST_PARSER.parseQuery(query)).needsFieldSemantics(), equalTo(expected));
     }
 
     private static void assertNeedsAnalyzerGroups(String query, boolean expected) {

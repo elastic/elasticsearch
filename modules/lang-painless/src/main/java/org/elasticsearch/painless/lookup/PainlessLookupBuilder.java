@@ -93,6 +93,8 @@ public final class PainlessLookupBuilder {
                             whitelist.classLoader,
                             targetCanonicalClassName,
                             whitelistConstructor.canonicalTypeNameParameters,
+                            whitelistConstructor.replacementCanonicalClassName,
+                            whitelistConstructor.replacementMethodName,
                             whitelistConstructor.painlessAnnotations,
                             dedup
                         );
@@ -396,6 +398,43 @@ public final class PainlessLookupBuilder {
         return replacement;
     }
 
+    /**
+     * Finds the method that replaces a constructor of {@code targetClass}. It is the static method of {@code replacementClass}
+     * with the given name that takes the parameters of the constructor and returns {@code targetClass}.
+     *
+     * @throws IllegalArgumentException if there is no such method, or it is not static
+     */
+    private static Method resolveConstructorReplacement(
+        Class<?> targetClass,
+        Class<?> replacementClass,
+        String replacementMethodName,
+        List<Class<?>> javaTypeParameters
+    ) {
+        Method replacement;
+        try {
+            replacement = replacementClass.getMethod(replacementMethodName, javaTypeParameters.toArray(Class<?>[]::new));
+        } catch (NoSuchMethodException nsme) {
+            throw lookupException(
+                nsme,
+                "method [%s] not found in class [%s] to replace constructor [[%s], %s]",
+                replacementMethodName,
+                typeToCanonicalTypeName(replacementClass),
+                typeToCanonicalTypeName(targetClass),
+                typesToCanonicalTypeNames(javaTypeParameters)
+            );
+        }
+        if (Modifier.isStatic(replacement.getModifiers()) == false || replacement.getReturnType() != targetClass) {
+            throw lookupException(
+                "method [%s] in class [%s] replaces a constructor of [%s], so it must be static and return [%s]",
+                replacementMethodName,
+                typeToCanonicalTypeName(replacementClass),
+                typeToCanonicalTypeName(targetClass),
+                typeToCanonicalTypeName(targetClass)
+            );
+        }
+        return replacement;
+    }
+
     private static IllegalArgumentException lookupException(String formatText, Object... args) {
         return new IllegalArgumentException(Strings.format(formatText, args));
     }
@@ -494,6 +533,8 @@ public final class PainlessLookupBuilder {
         ClassLoader classLoader,
         String targetCanonicalClassName,
         List<String> canonicalTypeNameParameters,
+        String replacementClassName,
+        String replacementMethodName,
         Map<Class<?>, Object> annotations,
         Map<Object, Object> dedup
     ) {
@@ -529,13 +570,28 @@ public final class PainlessLookupBuilder {
             typeParameters.add(typeParameter);
         }
 
-        addPainlessConstructor(classLoader, targetClass, typeParameters, annotations, dedup);
+        Class<?> replacementClass = replacementClassName == null
+            ? null
+            : loadClass(
+                classLoader,
+                replacementClassName,
+                () -> Strings.format(
+                    "class [%s] not found for the replacement of constructor [[%s], %s]",
+                    replacementClassName,
+                    targetCanonicalClassName,
+                    canonicalTypeNameParameters
+                )
+            );
+
+        addPainlessConstructor(classLoader, targetClass, typeParameters, replacementClass, replacementMethodName, annotations, dedup);
     }
 
     private void addPainlessConstructor(
         ClassLoader classLoader,
         Class<?> targetClass,
         List<Class<?>> typeParameters,
+        Class<?> replacementClass,
+        String replacementMethodName,
         Map<Class<?>, Object> annotations,
         Map<Object, Object> dedup
     ) {
@@ -587,6 +643,10 @@ public final class PainlessLookupBuilder {
             );
         }
 
+        Method replacement = replacementClass == null
+            ? null
+            : resolveConstructorReplacement(targetClass, replacementClass, replacementMethodName, javaTypeParameters);
+
         MethodHandle methodHandle;
 
         try {
@@ -620,7 +680,8 @@ public final class PainlessLookupBuilder {
             methodHandle,
             methodType,
             annotations,
-            allocationEstimator
+            allocationEstimator,
+            replacement
         );
 
         if (existingPainlessConstructor == null) {

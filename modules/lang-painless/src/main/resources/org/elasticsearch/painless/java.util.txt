@@ -1151,7 +1151,7 @@ class java.util.IllegalFormatWidthException {
 class java.util.IllformedLocaleException {
   ()
   (String)
-  (String,int)
+  (String,int) org.elasticsearch.painless.api.NotInlinedMethods newIllformedLocaleException
   int getErrorIndex()
 }
 

@@ -24,7 +24,9 @@ public record PainlessConstructor(
     MethodType methodType,
     Map<Class<?>, Object> annotations,
     // Resolved @allocates estimator, or null. Derived (like methodHandle) — excluded from equals/hashCode.
-    Method allocationEstimator
+    Method allocationEstimator,
+    // The static method that scripts call in place of the constructor, or null if they call the constructor.
+    Method replacement
 ) {
 
     public PainlessConstructor(
@@ -33,8 +35,10 @@ public record PainlessConstructor(
         MethodHandle methodHandle,
         MethodType methodType,
         Map<Class<?>, Object> annotations,
-        Method allocationEstimator
+        Method allocationEstimator,
+        Method replacement
     ) {
+        this.replacement = replacement;
         this.javaConstructor = javaConstructor;
         this.typeParameters = List.copyOf(typeParameters);
         this.methodHandle = methodHandle;
@@ -62,11 +66,12 @@ public record PainlessConstructor(
         return Objects.equals(javaConstructor, that.javaConstructor)
             && Objects.equals(typeParameters, that.typeParameters)
             && Objects.equals(methodType, that.methodType)
-            && Objects.equals(annotations, that.annotations);
+            && Objects.equals(annotations, that.annotations)
+            && Objects.equals(replacement, that.replacement);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(javaConstructor, typeParameters, methodType, annotations);
+        return Objects.hash(javaConstructor, typeParameters, methodType, annotations, replacement);
     }
 }

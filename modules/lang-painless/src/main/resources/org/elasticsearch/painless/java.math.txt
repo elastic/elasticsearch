@@ -72,7 +72,7 @@ class java.math.BigInteger {
   BigInteger TEN
   BigInteger ZERO
   (String) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerFromStringBytes"]
-  (String,int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerFromStringRadixBytes"]
+  (String,int) org.elasticsearch.painless.api.NotInlinedMethods newBigInteger @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerFromStringRadixBytes"]
   BigInteger abs() @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerUnaryBytes"]
   BigInteger add(BigInteger) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerAddBytes"]
   BigInteger and(BigInteger) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerBitwiseBytes"]

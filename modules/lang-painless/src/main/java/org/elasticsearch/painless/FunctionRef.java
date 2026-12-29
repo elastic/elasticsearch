@@ -155,11 +155,18 @@ public class FunctionRef {
                     );
                 }
 
-                delegateClassName = painlessConstructor.javaConstructor().getDeclaringClass().getName();
+                if (painlessConstructor.replacement() == null) {
+                    delegateClassName = painlessConstructor.javaConstructor().getDeclaringClass().getName();
+                    isDelegateAugmented = false;
+                    delegateInvokeType = H_NEWINVOKESPECIAL;
+                    delegateMethodName = PainlessLookupUtility.CONSTRUCTOR_NAME;
+                } else {
+                    delegateClassName = painlessConstructor.replacement().getDeclaringClass().getName();
+                    isDelegateAugmented = true;
+                    delegateInvokeType = H_INVOKESTATIC;
+                    delegateMethodName = painlessConstructor.replacement().getName();
+                }
                 isDelegateInterface = false;
-                isDelegateAugmented = false;
-                delegateInvokeType = H_NEWINVOKESPECIAL;
-                delegateMethodName = PainlessLookupUtility.CONSTRUCTOR_NAME;
                 delegateMethodType = painlessConstructor.methodType();
                 delegateInjections = new Object[0];
                 allocationEstimator = painlessConstructor.allocationEstimator();

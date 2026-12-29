@@ -10,6 +10,7 @@
 package org.elasticsearch.painless;
 
 import org.elasticsearch.painless.api.NotInlinedMethods;
+import org.elasticsearch.painless.lookup.PainlessConstructor;
 import org.elasticsearch.painless.lookup.PainlessLookup;
 import org.elasticsearch.painless.lookup.PainlessLookupBuilder;
 import org.elasticsearch.painless.lookup.PainlessMethod;
@@ -17,16 +18,21 @@ import org.elasticsearch.painless.lookup.PainlessMethod;
 import java.lang.invoke.MethodHandleInfo;
 import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Method;
+import java.math.BigInteger;
+import java.text.Bidi;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IllformedLocaleException;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 
 public class NotInlinedMethodsTests extends ScriptTestCase {
@@ -89,6 +95,47 @@ public class NotInlinedMethodsTests extends ScriptTestCase {
         expectScriptThrows(IndexOutOfBoundsException.class, () -> exec("List l = new ArrayList(); l.remove(2);"));
     }
 
+    public void testConstructorsAreReplaced() {
+        PainlessLookup lookup = lookup();
+
+        assertThat(lookup.lookupPainlessConstructor(BigInteger.class, 2).replacement().getName(), equalTo("newBigInteger"));
+        assertThat(lookup.lookupPainlessConstructor(Bidi.class, 6).replacement().getName(), equalTo("newBidi"));
+        assertThat(
+            lookup.lookupPainlessConstructor(IllformedLocaleException.class, 2).replacement().getName(),
+            equalTo("newIllformedLocaleException")
+        );
+    }
+
+    public void testScriptCreatesObjectsThroughReplacedConstructors() {
+        assertEquals(new BigInteger("ff", 16), exec("return new BigInteger('ff', 16);"));
+        assertEquals(255, exec("BigInteger b = new BigInteger('ff', 16); return b.intValue();"));
+        assertEquals(3, exec("return new IllformedLocaleException('bad', 3).getErrorIndex();"));
+        assertEquals(
+            true,
+            exec("char[] text = new char[] {(char) 97, (char) 98}; return new Bidi(text, 0, null, 0, 2, 0).isLeftToRight();")
+        );
+        assertEquals(255, exec("def b = new BigInteger('ff', 16); return b.intValue();"));
+    }
+
+    public void testNewCallsTheReplacementInsteadOfTheConstructor() {
+        String bytecode = Debugger.toString("return new BigInteger('ff', 16);");
+
+        assertThat(bytecode, containsString("INVOKESTATIC org/elasticsearch/painless/api/NotInlinedMethods.newBigInteger ("));
+        assertThat(bytecode, not(containsString("NEW java/math/BigInteger")));
+        assertThat(bytecode, not(containsString("INVOKESPECIAL java/math/BigInteger.<init>")));
+    }
+
+    public void testConstructorReferenceCallsTheReplacement() {
+        assertEquals(
+            new BigInteger("ff", 16),
+            exec("Map m = new HashMap(); m.put('k', 'ff'); m.merge('k', 16, BigInteger::new); return m.get('k');")
+        );
+    }
+
+    public void testReplacedConstructorKeepsItsExceptions() {
+        expectScriptThrows(NumberFormatException.class, () -> exec("return new BigInteger('xyz', 16);"));
+    }
+
     public void testEveryMethodReplacesOneAllowlistedMethod() {
         PainlessLookup lookup = lookup();
         Map<Method, Integer> staticReplacements = new HashMap<>();
@@ -98,6 +145,11 @@ public class NotInlinedMethodsTests extends ScriptTestCase {
                 if (method.javaMethod().getDeclaringClass() == NotInlinedMethods.class) {
                     staticReplacements.merge(method.javaMethod(), 1, Integer::sum);
                     replacements.add(method.javaMethod());
+                }
+            }
+            for (PainlessConstructor constructor : lookup.lookupPainlessClass(clazz).constructors.values()) {
+                if (constructor.replacement() != null && constructor.replacement().getDeclaringClass() == NotInlinedMethods.class) {
+                    replacements.add(constructor.replacement());
                 }
             }
             // Instance methods are copied into the subclasses of the class that allowlists them.

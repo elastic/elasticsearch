@@ -68,7 +68,7 @@ class java.text.Bidi {
   int DIRECTION_LEFT_TO_RIGHT
   int DIRECTION_RIGHT_TO_LEFT
   (AttributedCharacterIterator)
-  (char[],int,byte[],int,int,int)
+  (char[],int,byte[],int,int,int) org.elasticsearch.painless.api.NotInlinedMethods newBidi
   (String,int)
   boolean baseIsLeftToRight()
   Bidi createLineBidi(int,int)

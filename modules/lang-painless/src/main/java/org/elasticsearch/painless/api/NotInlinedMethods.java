@@ -9,7 +9,10 @@
 
 package org.elasticsearch.painless.api;
 
+import java.math.BigInteger;
+import java.text.Bidi;
 import java.util.Collection;
+import java.util.IllformedLocaleException;
 import java.util.List;
 import java.util.ListIterator;
 
@@ -18,13 +21,29 @@ import java.util.ListIterator;
  *
  * <p>A method that replaces a static method has its name, parameter types and return type, and calls it.
  * A method that replaces an instance method takes the receiver as its first parameter, followed by the parameters of
- * the method it replaces, and calls it. Each method replaces exactly one allowlisted method.
+ * the method it replaces, and calls it. A method that replaces a constructor takes the parameters of the constructor, returns
+ * the constructed object, and is named in the allowlist. Each method replaces exactly one allowlisted method or constructor.
  *
  * <p>{@code SystemJvmOptions} tells the JVM not to inline any method of this class.
  */
 public final class NotInlinedMethods {
 
     private NotInlinedMethods() {}
+
+    /** Replaces {@link BigInteger#BigInteger(String, int)}. */
+    public static BigInteger newBigInteger(String value, int radix) {
+        return new BigInteger(value, radix);
+    }
+
+    /** Replaces {@link Bidi#Bidi(char[], int, byte[], int, int, int)}. */
+    public static Bidi newBidi(char[] text, int textStart, byte[] embeddings, int embStart, int paragraphLength, int flags) {
+        return new Bidi(text, textStart, embeddings, embStart, paragraphLength, flags);
+    }
+
+    /** Replaces {@link IllformedLocaleException#IllformedLocaleException(String, int)}. */
+    public static IllformedLocaleException newIllformedLocaleException(String message, int errorIndex) {
+        return new IllformedLocaleException(message, errorIndex);
+    }
 
     /** Replaces {@link List#set(int, Object)}. */
     public static Object set(List<Object> receiver, int index, Object element) {

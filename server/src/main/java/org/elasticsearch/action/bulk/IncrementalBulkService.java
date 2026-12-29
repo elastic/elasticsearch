@@ -235,22 +235,9 @@ public class IncrementalBulkService {
         }
 
         /**
-         * Accounts for more bytes retained, and closes the connection if what its responses retain has become too much.
-         * <p>
-         * Calling this is delicate because of that close. Closing the connection ends the request, which releases its response, and
-         * that in turn closes this reservation ({@link #close()}). That can happen on the calling thread, before this method returns.
-         * Two things follow for the caller:
-         * <ul>
-         *     <li>It must hold a reference that keeps the response from being released for the duration of the call. Otherwise the
-         *     reservation could be closed, and its bytes given back, before the caller has finished keeping the response that these
-         *     bytes belong to, which then stays on the heap without being accounted for.
-         *     {@link BulkResponseBuilder#add} does this by acquiring a reference of its own before serializing.</li>
-         *     <li>It must not hold a lock that the release takes, because the release would then run in the middle of what that lock
-         *     protects. {@link BulkResponseBuilder#closeInternal} clears the responses and closes this reservation while holding the
-         *     monitor of the builder, so that is the lock {@link BulkResponseBuilder#add} must not be holding around this call.</li>
-         * </ul>
-         * Once this returns, the caller must not assume that the response is still retained: it may have been released by then.
-         */
+         * Accounts for more bytes retained by this response, and closes the connection the first time that what all of its responses
+         * retain goes over the limit.
+         **/
         public void addAndMaybeCloseChannel(long newBytesRetained) {
             assert newBytesRetained >= 0 : newBytesRetained;
             if (newBytesRetained == 0) {

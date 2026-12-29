@@ -89,6 +89,14 @@ public final class WhitelistLoader {
      *     comma-delimited list of Painless type names corresponding to the type/class names
      *     for the equivalent Java parameter types (these must be whitelisted as well), a closing
      *     parenthesis, and a newline. </li>
+     *     <li> A static method of the whitelisted class may be replaced by a static method of another class.
+     *     It is specified like an augmented method, but the Java method must be static and must not take a
+     *     receiver parameter. It must have the same name, parameter types and return type as the static method it
+     *     replaces, and the whitelisted class must declare that method. Scripts still call the method on the
+     *     whitelisted class. A replacement cannot have the annotations {@code inject_constant} or {@code script_aware}.
+     *     For example, in {@code class java.lang.System}, the line
+     *     {@code void org.example.Replacements arraycopy(Object,int,Object,int,int)} makes scripts that call
+     *     {@code System.arraycopy} run {@code org.example.Replacements.arraycopy} instead. </li>
      *     <li>A field may be specified starting with a Painless type name for the equivalent Java type
      *     of the field, followed by the Java name of the field (which all be the Painless name
      *     for the field), and a newline. </li>

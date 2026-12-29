@@ -11,7 +11,9 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockUtils;
+import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.compute.test.operator.blocksource.LongBytesRefTupleBlockSourceOperator;
 import org.elasticsearch.core.Tuple;
@@ -74,6 +76,29 @@ public class ValuesBytesRefGroupingAggregatorFunctionTests extends GroupingAggre
                     assertMap(set.stream().toList(), matchesList(Arrays.asList(values)));
                 }
             }
+        }
+    }
+
+    /**
+     * Proves that an {@link ArithmeticException} from the checked ordinal-output estimate
+     * happens before {@code dictArray.incRef()}, leaving no leaked dictionary reference.
+     */
+    public void testOrdinalOutputOverflowDoesNotLeakDictRef() {
+        DriverContext ctx = driverContext();
+        ValuesBytesRefAggregator.GroupingState state = ValuesBytesRefAggregator.initGrouping(ctx);
+        try (IntVector.FixedBuilder selectedBuilder = ctx.blockFactory().newIntVectorFixedBuilder(1)) {
+            ValuesBytesRefAggregator.combine(state, 0, new BytesRef("a"));
+            selectedBuilder.appendInt(0, 0);
+            int refCountBefore = state.bytes.getBytesRefs().refCount();
+            try (IntVector selected = selectedBuilder.build()) {
+                expectThrows(
+                    ArithmeticException.class,
+                    () -> state.buildOrdinalOutputBlock(ctx.blockFactory(), selected, null, Integer.MAX_VALUE, 1L)
+                );
+            }
+            assertEquals("dictArray refCount must not change on overflow", refCountBefore, state.bytes.getBytesRefs().refCount());
+        } finally {
+            state.close();
         }
     }
 }

@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/decay.svg
-:alt: Embedded
+:alt: Syntax diagram for the DECAY function
 :class: text-center
 :::
+
+```esql
+DECAY(value, origin, scale[, options])
+```
 
 
 :::{include} ../parameters/decay.md

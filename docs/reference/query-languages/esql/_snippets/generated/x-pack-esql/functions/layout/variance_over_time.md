@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/variance_over_time.svg
-:alt: Embedded
+:alt: Syntax diagram for the VARIANCE_OVER_TIME function
 :class: text-center
 :::
+
+```esql
+VARIANCE_OVER_TIME(field[, window])
+```
 
 
 :::{include} ../parameters/variance_over_time.md

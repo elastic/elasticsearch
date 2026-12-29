@@ -1,0 +1,6 @@
+area: Inference
+issues:
+ - 168389
+pr: 171734
+summary: Allow url and streaming_url for the Google Vertex AI google provider
+type: enhancement

@@ -10,6 +10,7 @@
 
 import org.elasticsearch.gradle.VersionProperties
 import org.elasticsearch.gradle.internal.NoticeTask
+import org.elasticsearch.gradle.internal.ProjectDirectoriesService
 import org.elasticsearch.gradle.internal.distribution.BundledJdkPlatforms
 import org.elasticsearch.gradle.internal.test.ClusterFeaturesMetadataPlugin
 
@@ -46,13 +47,17 @@ def buildDefaultNoticeTaskProvider = tasks.register("buildDefaultNotice", Notice
   licensesDir new File(project(':distribution').projectDir, 'licenses')
 }
 
+// Project paths and directories come from the settings level snapshot, so no other project is read or configured.
+def projectDirectories = ProjectDirectoriesService.of(project)
+
 // The :server and :libs projects belong to all distributions
 tasks.withType(NoticeTask).configureEach {
-  licensesDir project(':server').file('licenses')
-  source project(':server').file('src/main/java')
-  project(':libs').subprojects.each { Project lib ->
-    licensesDir lib.file('licenses')
-    source lib.file('src/main/java')
+  licensesDir new File(projectDirectories.getProjectDir(':server'), 'licenses')
+  source new File(projectDirectories.getProjectDir(':server'), 'src/main/java')
+  projectDirectories.getDescendantPaths(':libs').each { String libPath ->
+    File libDir = projectDirectories.getProjectDir(libPath)
+    licensesDir new File(libDir, 'licenses')
+    source new File(libDir, 'src/main/java')
   }
 }
 
@@ -123,11 +128,8 @@ def buildDefaultLog4jConfigTaskProvider = tasks.register("buildDefaultLog4jConfi
 
   def outputFile = file("${defaultOutputs}/log4j2.properties")
   def inputFiles = fileTree('src/config').matching { include 'log4j2.properties' }
-  project(':modules').subprojects.each {
-    inputFiles = inputFiles + it.fileTree('src/main/config').matching { include 'log4j2.properties' }
-  }
-  project(':x-pack:plugin').subprojects.each {
-    inputFiles = inputFiles + it.fileTree('src/main/config').matching { include 'log4j2.properties' }
+  (projectDirectories.getDescendantPaths(':modules') + projectDirectories.getDescendantPaths(':x-pack:plugin')).each { String modulePath ->
+    inputFiles = inputFiles + fileTree(new File(projectDirectories.getProjectDir(modulePath), 'src/main/config')).matching { include 'log4j2.properties' }
   }
 
   inputs.files(inputFiles).withPathSensitivity(PathSensitivity.RELATIVE)
@@ -151,54 +153,54 @@ ext.restTestExpansions = [
 ]
 // we create the buildOssModules task above but fill it here so we can do a single
 // loop over modules to also setup cross task dependencies and increment our modules counter
-project.rootProject.subprojects.findAll { it.parent.path == ':modules' }.each { Project module ->
-  if (module.name == 'systemd') {
+projectDirectories.getChildPaths(':modules').each { String modulePath ->
+  String moduleName = modulePath.substring(modulePath.lastIndexOf(':') + 1)
+  if (moduleName == 'systemd') {
     // the systemd module is only included in the package distributions
     return
   }
-  File licenses = new File(module.projectDir, 'licenses')
+  File licenses = new File(projectDirectories.getProjectDir(modulePath), 'licenses')
   if (licenses.exists()) {
     buildDefaultNoticeTaskProvider.configure {
       licensesDir licenses
-      source module.file('src/main/java')
+      source new File(projectDirectories.getProjectDir(modulePath), 'src/main/java')
     }
   }
 
-  distro.copyModule(processDefaultOutputsTaskProvider, module)
-  dependencies.add('featuresMetadata', dependencies.project(path: module.path))
-  if (module.name.startsWith('transport-')
-    || module.name == 'rest-root'
-    || (buildParams.snapshotBuild == false && module.name == 'apm')) {
-    distro.copyModule(processIntegTestOutputsTaskProvider, module)
+  distro.copyModule(processDefaultOutputsTaskProvider, modulePath)
+  dependencies.add('featuresMetadata', dependencies.project(path: modulePath))
+  if (moduleName.startsWith('transport-')
+    || moduleName == 'rest-root'
+    || (buildParams.snapshotBuild == false && moduleName == 'apm')) {
+    distro.copyModule(processIntegTestOutputsTaskProvider, modulePath)
   }
 
   restTestExpansions['expected.modules.count'] += 1
 }
 
 // Bundle x-pack modules
-Project xpack = project(':x-pack:plugin')
-Project esqlFunctions = project(':x-pack:plugin:esql:function')
-xpack.subprojects.findAll { it.parent == xpack || it.parent == esqlFunctions }.each { Project xpackModule ->
-  if (xpackModule.name.contains("stateless") == false) {
-    File licenses = new File(xpackModule.projectDir, 'licenses')
+(projectDirectories.getChildPaths(':x-pack:plugin') + projectDirectories.getChildPaths(':x-pack:plugin:esql:function')).each { String xpackModulePath ->
+  String xpackModuleName = xpackModulePath.substring(xpackModulePath.lastIndexOf(':') + 1)
+  if (xpackModuleName.contains("stateless") == false) {
+    File licenses = new File(projectDirectories.getProjectDir(xpackModulePath), 'licenses')
     if (licenses.exists()) {
       buildDefaultNoticeTaskProvider.configure {
         licensesDir licenses
-        source xpackModule.file('src/main/java')
+        source new File(projectDirectories.getProjectDir(xpackModulePath), 'src/main/java')
       }
     }
-    distro.copyModule(processDefaultOutputsTaskProvider, xpackModule)
-    dependencies.add('featuresMetadata', dependencies.project(path: xpackModule.path))
-    if (xpackModule.name.equals('core') || xpackModule.name.equals('security')) {
-      distro.copyModule(processIntegTestOutputsTaskProvider, xpackModule)
+    distro.copyModule(processDefaultOutputsTaskProvider, xpackModulePath)
+    dependencies.add('featuresMetadata', dependencies.project(path: xpackModulePath))
+    if (xpackModuleName.equals('core') || xpackModuleName.equals('security')) {
+      distro.copyModule(processIntegTestOutputsTaskProvider, xpackModulePath)
     }
   }
 }
 
-distro.copyModule(processSystemdOutputsTaskProvider, project(':modules:systemd'))
+distro.copyModule(processSystemdOutputsTaskProvider, ':modules:systemd')
 
-project(':test:external-modules').subprojects.each { Project testModule ->
-  distro.copyModule(processExternalTestOutputsTaskProvider, testModule)
+projectDirectories.getDescendantPaths(':test:external-modules').each { String testModulePath ->
+  distro.copyModule(processExternalTestOutputsTaskProvider, testModulePath)
 }
 
 configure(subprojects.findAll { ['archives', 'packages'].contains(it.name) }) {

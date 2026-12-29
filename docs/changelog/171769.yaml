@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171769
+summary: Let INTO read from external sources
+type: enhancement

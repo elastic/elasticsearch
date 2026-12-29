@@ -24,12 +24,12 @@ import org.elasticsearch.action.bulk.TransportBulkAction;
 import org.elasticsearch.action.delete.TransportDeleteAction;
 import org.elasticsearch.action.get.TransportMultiGetAction;
 import org.elasticsearch.action.index.TransportIndexAction;
-import org.elasticsearch.action.search.RenewPointInTimeRequest;
 import org.elasticsearch.action.search.SearchScrollRequest;
 import org.elasticsearch.action.search.SearchTransportService;
 import org.elasticsearch.action.search.TransportClearScrollAction;
 import org.elasticsearch.action.search.TransportClosePointInTimeAction;
 import org.elasticsearch.action.search.TransportMultiSearchAction;
+import org.elasticsearch.action.search.TransportRenewPointInTimeAction;
 import org.elasticsearch.action.search.TransportSearchScrollAction;
 import org.elasticsearch.action.support.IndexComponentSelector;
 import org.elasticsearch.action.support.SubscribableListener;
@@ -151,7 +151,8 @@ public class RBACEngine implements AuthorizationEngine {
         TransportClearScrollAction.NAME,
         "indices:data/read/sql/close_cursor",
         SearchTransportService.CLEAR_SCROLL_CONTEXTS_ACTION_NAME,
-        SearchTransportService.MARK_CONTEXT_RELOCATING_ACTION_NAME
+        SearchTransportService.MARK_CONTEXT_RELOCATING_ACTION_NAME,
+        SearchTransportService.RENEW_CONTEXTS_ACTION_NAME
     );
 
     private final Settings settings;
@@ -409,6 +410,12 @@ public class RBACEngine implements AuthorizationEngine {
                 return SubscribableListener.newSucceeded(
                     role.checkIndicesAction(action) ? IndexAuthorizationResult.ALLOW_NO_INDICES : IndexAuthorizationResult.DENIED
                 );
+            } else if (action.equals(TransportRenewPointInTimeAction.TYPE.name())) {
+                // The id holds concrete indices, which a user whose privileges come through an alias can't name. So the caller needs the
+                // privilege on some index. Without any, no one can keep the readers of another user open.
+                return SubscribableListener.newSucceeded(
+                    role.checkIndicesAction(action) ? IndexAuthorizationResult.ALLOW_NO_INDICES : IndexAuthorizationResult.DENIED
+                );
             } else if (action.equals(TransportClosePointInTimeAction.TYPE.name())) {
                 return SubscribableListener.newSucceeded(IndexAuthorizationResult.ALLOW_NO_INDICES);
             } else {
@@ -514,9 +521,6 @@ public class RBACEngine implements AuthorizationEngine {
         // TODO this may need to change. See https://github.com/elastic/elasticsearch/issues/105598
         if (transportRequest instanceof IndicesRequest.SingleIndexNoWildcards single) {
             return single.allowsRemoteIndices();
-        } else if (transportRequest instanceof RenewPointInTimeRequest) {
-            // like a search on the point in time
-            return true;
         } else {
             return transportRequest instanceof IndicesRequest.Replaceable replaceable && replaceable.allowsRemoteIndices();
         }

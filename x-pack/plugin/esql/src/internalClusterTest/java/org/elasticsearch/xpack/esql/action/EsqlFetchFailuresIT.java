@@ -363,7 +363,7 @@ public class EsqlFetchFailuresIT extends AbstractEsqlIntegTestCase {
             mockTransport(node).<FetchRequest>addRequestHandlingBehavior(
                 FetchService.FETCH_ACTION_NAME,
                 (handler, request, channel, task) -> {
-                    for (FetchRequest.ShardDocs shard : request.shards()) {
+                    for (FetchRequest.ShardDocs shard : request.shardDocs()) {
                         if (shards.test(shard.shardId())) {
                             searchService.freeReaderContext(shard.contextId());
                         }

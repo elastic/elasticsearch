@@ -46,7 +46,8 @@ public final class BatchExchangeStatusResponse extends TransportResponse {
 
     /**
      * Create a success response.
-     * @param cpuNanos thread CPU time the server driver used, never wall time
+     * @param cpuNanos thread CPU time the server side used for this exchange, never wall time: the server driver, and the setup,
+     *                 page serving and callbacks of the server outside any driver
      */
     public BatchExchangeStatusResponse(long bytesRead, long cpuNanos, Collection<String> warnings) {
         this.failure = null;
@@ -63,8 +64,8 @@ public final class BatchExchangeStatusResponse extends TransportResponse {
     }
 
     /**
-     * Create a failure response that still reports the thread CPU time the server driver used before it failed or was
-     * cancelled, because that work is billed.
+     * Create a failure response that still reports the thread CPU time the server side used before it failed or was
+     * cancelled, because that work is billed. See {@link #cpuNanos()}.
      */
     public BatchExchangeStatusResponse(Exception failure, long cpuNanos) {
         this.failure = failure;
@@ -133,7 +134,12 @@ public final class BatchExchangeStatusResponse extends TransportResponse {
         return bytesRead;
     }
 
-    /** Thread CPU time the server driver used. 0 when the server does not report it. */
+    /**
+     * Thread CPU time the server side used for this exchange: the server driver, and the setup, page serving and callbacks
+     * of the server that run outside any driver. 0 when the server does not report it. A lower bound: it is read when the server
+     * answers, so what the server uses after that, such as writing this response or serving a last fetch, is not in it. The caller
+     * bills it, so it must not be read as the CPU time of the driver alone.
+     */
     public long cpuNanos() {
         return cpuNanos;
     }

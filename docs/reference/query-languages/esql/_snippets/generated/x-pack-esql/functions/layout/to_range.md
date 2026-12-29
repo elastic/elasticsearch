@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_range.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_RANGE function
 :class: text-center
 :::
+
+```esql
+TO_RANGE(from, to)
+```
 
 
 :::{include} ../parameters/to_range.md

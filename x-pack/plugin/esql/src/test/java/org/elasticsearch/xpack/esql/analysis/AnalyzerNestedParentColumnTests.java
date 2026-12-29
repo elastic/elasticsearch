@@ -935,12 +935,12 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
 
     /** An analyzer for a cluster with a node that cannot read the value of a nested parent, which is then a column of nulls. */
     private static TestAnalyzer nestedAnalyzerWithoutValues() {
-        return nestedAnalyzer(TransportVersionUtils.getPreviousVersion(NestedEsField.ESQL_COLLECTION_CONTAINER));
+        return nestedAnalyzer(TransportVersionUtils.getPreviousVersion(NestedEsField.ESQL_NESTED_VALUE));
     }
 
     /** An analyzer for a cluster whose nodes all read the value of a nested parent. */
     private TestAnalyzer nestedAnalyzerWithValues() {
-        return nestedAnalyzer(minimumVersionAtLeast(NestedEsField.ESQL_COLLECTION_CONTAINER));
+        return nestedAnalyzer(minimumVersionAtLeast(NestedEsField.ESQL_NESTED_VALUE));
     }
 
     private static TestAnalyzer nestedAnalyzer(TransportVersion minimumVersion) {

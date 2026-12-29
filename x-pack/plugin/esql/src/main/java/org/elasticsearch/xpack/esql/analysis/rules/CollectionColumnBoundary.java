@@ -49,7 +49,7 @@ import java.util.TreeMap;
  * through it. Once they have, a plan that still reads a collection column as a value, in a {@code WHERE}, a {@code STATS}, a function
  * or a {@code FORK} branch, is rejected. Copying, moving or returning it is not reading it.
  * <p>
- * Where every node reads the value at {@link NestedEsField#ESQL_COLLECTION_CONTAINER}, the parent of an index's nested objects and its
+ * Where every node reads the value at {@link NestedEsField#ESQL_NESTED_VALUE}, the parent of an index's nested objects and its
  * copies hold the nested objects of their row, which the data node reads from the child documents: the result returns them, and
  * {@code DEDUP} compares them, in each row of a {@code NESTED_EXPAND} too, as does a column of a merge whose branches hold the same
  * nested object. The other collection columns hold no value yet: those of a merge whose branches hold different ones, of a
@@ -79,7 +79,7 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
             return plan;
         }
         checkNoCollectionReads(plan);
-        Map<NameId, IndexNestedAttribute> values = context.minimumVersion().supports(NestedEsField.ESQL_COLLECTION_CONTAINER)
+        Map<NameId, IndexNestedAttribute> values = context.minimumVersion().supports(NestedEsField.ESQL_NESTED_VALUE)
             ? valueColumns(plan)
             : Map.of();
         LogicalPlan carried = withoutCarriedChildren(plan, values);

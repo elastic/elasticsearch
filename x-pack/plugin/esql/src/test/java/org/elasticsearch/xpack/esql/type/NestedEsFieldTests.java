@@ -13,6 +13,7 @@ import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.SerializationTestUtils;
+import org.elasticsearch.xpack.esql.common.collection.CollectionContainerCodec;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
@@ -142,7 +143,17 @@ public class NestedEsFieldTests extends ESTestCase {
      * the field without the nested fields.
      */
     public void testIsWrittenAsEsFieldToANodeThatCannotReadTheValue() throws IOException {
-        TransportVersion version = TransportVersionUtils.getPreviousVersion(NestedEsField.ESQL_COLLECTION_CONTAINER);
+        TransportVersion version = TransportVersionUtils.getPreviousVersion(NestedEsField.ESQL_NESTED_VALUE);
+        EsField plain = parent(Map.of());
+        assertThat(
+            wireBytes(new NestedEsField(plain, Map.of("qty", value("qty", DataType.LONG)), Set.of()), version),
+            equalTo(wireBytes(plain, version))
+        );
+    }
+
+    /** A node that can decode a collection container but has no reader for the nested fields gets a plain {@link EsField} too. */
+    public void testIsWrittenAsEsFieldToANodeThatOnlyDecodesCollectionContainers() throws IOException {
+        TransportVersion version = CollectionContainerCodec.VERSION;
         EsField plain = parent(Map.of());
         assertThat(
             wireBytes(new NestedEsField(plain, Map.of("qty", value("qty", DataType.LONG)), Set.of()), version),
@@ -157,7 +168,7 @@ public class NestedEsFieldTests extends ESTestCase {
             Map.of("qty", value("qty", DataType.LONG), "parts", nested(Map.of("id", value("id", DataType.KEYWORD)))),
             Set.of()
         );
-        EsField read = roundTrip(field, NestedEsField.ESQL_COLLECTION_CONTAINER);
+        EsField read = roundTrip(field, NestedEsField.ESQL_NESTED_VALUE);
         assertThat(read, equalTo(field));
         assertThat(((NestedEsField) read).children().get("parts"), instanceOf(NestedEsField.class));
     }

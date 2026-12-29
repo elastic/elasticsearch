@@ -29,13 +29,13 @@ import java.util.TreeMap;
  * The fields of the nested objects are resolved as the fields of an index are, so a field the indices map with different types is
  * a type conflict, and a nested object inside this one is a field of this class with its own children.
  * <p>
- * It is written with its nested fields to a node that reads the value of the nested type at {@link #ESQL_COLLECTION_CONTAINER}, as that
+ * It is written with its nested fields to a node that reads the value of the nested type at {@link #ESQL_NESTED_VALUE}, as that
  * node reads them from the child documents. To an older node it is written as the {@link EsField} it extends, without them. The
  * {@link #parentRuntimeFields} are only for the analysis on the coordinator and are never written, see
  * {@code CollectionColumnBoundary}.
  */
 public final class NestedEsField extends EsField implements ChildTypes {
-    public static final TransportVersion ESQL_COLLECTION_CONTAINER = TransportVersion.fromName("esql_collection_container");
+    public static final TransportVersion ESQL_NESTED_VALUE = TransportVersion.fromName("esql_nested_value");
 
     private final Map<String, EsField> nestedFields;
     private final Set<String> parentRuntimeFields;
@@ -74,14 +74,14 @@ public final class NestedEsField extends EsField implements ChildTypes {
     @Override
     public void writeContent(StreamOutput out) throws IOException {
         super.writeContent(out);
-        if (out.getTransportVersion().supports(ESQL_COLLECTION_CONTAINER)) {
+        if (out.getTransportVersion().supports(ESQL_NESTED_VALUE)) {
             out.writeMap(nestedFields, (o, x) -> x.writeTo(out));
         }
     }
 
     @Override
     public String getWriteableName(TransportVersion transportVersion) {
-        return transportVersion.supports(ESQL_COLLECTION_CONTAINER) ? "NestedEsField" : super.getWriteableName(transportVersion);
+        return transportVersion.supports(ESQL_NESTED_VALUE) ? "NestedEsField" : super.getWriteableName(transportVersion);
     }
 
     /** The fields under this one are those of one nested object, by their name in it, and not the properties. */

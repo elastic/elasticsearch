@@ -44,9 +44,7 @@ final class CountDistinctStates {
     private static void addHashToRegisters(byte[] registers, int precision, long hash) {
         final int register = (int) (hash >>> (Long.SIZE - precision));
         final int runLen = 1 + Math.min(Long.numberOfLeadingZeros(hash << precision), Long.SIZE - precision);
-        if (runLen > registers[register]) {
-            registers[register] = (byte) runLen;
-        }
+        registers[register] = (byte) Math.max(runLen, registers[register]);
     }
 
     private static void addEncodedToRegisters(byte[] registers, int precision, int encoded) {

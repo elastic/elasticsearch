@@ -15,7 +15,6 @@ import org.apache.lucene.search.AutomatonQuery;
 import org.apache.lucene.search.MultiTermQuery;
 import org.apache.lucene.search.PrefixQuery;
 import org.apache.lucene.search.Query;
-import org.apache.lucene.search.RegexpQuery;
 import org.apache.lucene.search.TermRangeQuery;
 import org.apache.lucene.search.WildcardQuery;
 import org.apache.lucene.util.Accountable;
@@ -349,9 +348,7 @@ public abstract class StringFieldType extends TermBasedFieldType {
             );
         }
 
-        return method == null
-            ? new RegexpQuery(new Term(name(), indexedValueForSearch(value)), syntaxFlags, matchFlags)
-            : new RegexpQuery(term, syntaxFlags, matchFlags, RegexpQuery.DEFAULT_PROVIDER, method);
+        return AutomatonQueries.regexpQuery(term, syntaxFlags, matchFlags, method);
     }
 
     /**

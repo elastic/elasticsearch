@@ -30,6 +30,7 @@ import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.lucene.RegexpComplement;
 import org.elasticsearch.common.lucene.search.SharedAutomaton;
 import org.elasticsearch.common.lucene.search.SharedAutomatonQuery;
 import org.elasticsearch.common.settings.Settings;
@@ -504,6 +505,11 @@ public class KeyedFlattenedFieldTypeTests extends FieldTypeTestCase {
         assertTrue(accepts(alternation, "key\0a"));
         assertTrue(accepts(alternation, "key\0b"));
         assertFalse(accepts(alternation, "b"));
+
+        // ~ is the complement of the next item: a, anything but b, then c
+        Query complement = ft.regexpQuery("a~bc", RegexpComplement.ALL, 0, Operations.DEFAULT_DETERMINIZE_WORK_LIMIT, null, MOCK_CONTEXT);
+        assertTrue(accepts(complement, "key\0adc"));
+        assertFalse(accepts(complement, "key\0abc"));
 
         ElasticsearchException ee = expectThrows(
             ElasticsearchException.class,

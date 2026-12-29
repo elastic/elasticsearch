@@ -73,7 +73,9 @@ import java.util.Locale;
 import java.util.Map;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.not;
 
 /**
  * A {@code text} field of a strictly columnar index answers a text query from its values where it indexes no terms,
@@ -599,6 +601,14 @@ public class TextNoTermsSearchTests extends MapperServiceTestCase {
         }
         assertEquals("a term of the values, not the whole value", 1, confirmedClauses(new TermQueryBuilder("body", "quick")));
         assertEquals("one clause for every term", 1, confirmedClauses(new TermsQueryBuilder("body", "quick", "nothing")));
+    }
+
+    /** {@code ~} in a regexp is the complement over the values, as it is over the indexed terms: {@code qu~ack} matches quick. */
+    public void testRegexpComplementAnswersAsIndexed() throws IOException {
+        final List<QueryBuilder> queries = List.of(new RegexpQueryBuilder("body", "qu~ack"));
+        final List<List<Integer>> indexed = matching(true, queries);
+        assertThat(indexed.get(0), not(empty()));
+        assertEquals(indexed, matching(false, queries));
     }
 
     /** A wildcard inside query_string is normalized by the search analyzer, as it is on an indexed field. */

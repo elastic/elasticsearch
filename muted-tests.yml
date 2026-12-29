@@ -173,8 +173,8 @@ tests:
 - class: org.elasticsearch.upgrades.MlMappingsUpgradeIT
   method: testMappingsUpgrade {upgradedNodes=3}
   issue: https://github.com/elastic/elasticsearch/issues/159043
-# The regexp query drops the complement flag (0x10000) until the field types use
-# RegexpComplement, so the wildcard field gets syntaxFlags 255, not 65791
+# The wildcard field drops the complement flag (0x10000) until its ngram approximation
+# reads ~, so its query shows syntaxFlags 255, not 65791
 # (https://github.com/elastic/elasticsearch/issues/162974).
 - class: org.elasticsearch.xpack.esql.qa.single_node.PushQueriesStringIT
   methods:

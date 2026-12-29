@@ -39,7 +39,6 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.MultiTermQuery;
 import org.apache.lucene.search.PrefixQuery;
 import org.apache.lucene.search.Query;
-import org.apache.lucene.search.RegexpQuery;
 import org.apache.lucene.search.WildcardQuery;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
@@ -1574,11 +1573,10 @@ public final class KeywordFieldMapper extends FieldMapper {
                         Term term = new Term(name(), indexedValueForSearch(value));
                         return docValuesRegexpQuery(term, syntaxFlags, matchFlags, maxDeterminizedStates, context);
                     }
-                    return new RegexpQuery(
+                    return AutomatonQueries.regexpQuery(
                         new Term(name(), indexedValueForSearch(value)),
                         syntaxFlags,
                         matchFlags,
-                        RegexpQuery.DEFAULT_PROVIDER,
                         MultiTermQuery.DOC_VALUES_REWRITE
                     );
                 }

@@ -22,7 +22,6 @@ import org.apache.lucene.search.FieldExistsQuery;
 import org.apache.lucene.search.MultiTermQuery;
 import org.apache.lucene.search.PrefixQuery;
 import org.apache.lucene.search.Query;
-import org.apache.lucene.search.RegexpQuery;
 import org.apache.lucene.search.TermInSetQuery;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.WildcardQuery;
@@ -276,7 +275,10 @@ public abstract class TextFamilyFieldType extends StringFieldType {
         SearchExecutionContext context
     ) {
         return answersTextQueryFromValues(context)
-            ? toReanalyzingQuery(new RegexpQuery(new Term(name(), indexedValueForSearch(value)), syntaxFlags, matchFlags), context)
+            ? toReanalyzingQuery(
+                AutomatonQueries.regexpQuery(new Term(name(), indexedValueForSearch(value)), syntaxFlags, matchFlags, null),
+                context
+            )
             : null;
     }
 

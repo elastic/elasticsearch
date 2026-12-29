@@ -9,8 +9,16 @@
 
 package org.elasticsearch.index.query;
 
+import org.apache.lucene.document.Field;
+import org.apache.lucene.document.StringField;
+import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.StoredFields;
+import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.RegexpQuery;
+import org.apache.lucene.search.ScoreDoc;
+import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.Accountable;
 import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -20,8 +28,10 @@ import org.elasticsearch.test.AbstractQueryTestCase;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.equalTo;
@@ -120,6 +130,40 @@ public class RegexpQueryBuilderTests extends AbstractQueryTestCase<RegexpQueryBu
         assertEquals(65791, RegexpQueryBuilder.DEFAULT_FLAGS_VALUE);
         assertEquals(65791, RegexpFlag.resolveValue("ALL"));
         assertEquals(0x10001, RegexpFlag.resolveValue("INTERSECTION|COMPLEMENT"));
+    }
+
+    /**
+     * The default flags read {@code ~} as complement, with and without a breaker: {@code a~bc} matches {@code a}, anything
+     * but {@code b}, then {@code c}. Flags without {@code COMPLEMENT} read it as a literal tilde.
+     */
+    public void testComplement() throws IOException {
+        try (Directory dir = newDirectory()) {
+            try (IndexWriter writer = new IndexWriter(dir, newIndexWriterConfig())) {
+                for (String value : List.of("abc", "adc", "a~bc")) {
+                    writer.addDocument(List.of(new StringField(TEXT_FIELD_NAME, value, Field.Store.YES)));
+                }
+            }
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                IndexSearcher searcher = newSearcher(reader);
+                SearchExecutionContext noBreaker = createSearchExecutionContext();
+                SearchExecutionContext withBreaker = new SearchExecutionContext(noBreaker, createCircuitBreakerService());
+                for (SearchExecutionContext context : List.of(noBreaker, withBreaker)) {
+                    RegexpQueryBuilder complement = new RegexpQueryBuilder(TEXT_FIELD_NAME, "a~bc");
+                    assertEquals(Set.of("adc", "a~bc"), matchingValues(searcher, complement.toQuery(context)));
+                    RegexpQueryBuilder literal = new RegexpQueryBuilder(TEXT_FIELD_NAME, "a~bc").flags(RegexpFlag.INTERSECTION);
+                    assertEquals(Set.of("a~bc"), matchingValues(searcher, literal.toQuery(context)));
+                }
+            }
+        }
+    }
+
+    private static Set<String> matchingValues(IndexSearcher searcher, Query query) throws IOException {
+        StoredFields storedFields = searcher.storedFields();
+        Set<String> values = new HashSet<>();
+        for (ScoreDoc hit : searcher.search(query, 10).scoreDocs) {
+            values.add(storedFields.document(hit.doc).get(TEXT_FIELD_NAME));
+        }
+        return values;
     }
 
     public void testNumeric() throws Exception {

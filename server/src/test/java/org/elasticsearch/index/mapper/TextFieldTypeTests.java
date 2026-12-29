@@ -37,6 +37,7 @@ import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.lucene.Lucene;
+import org.elasticsearch.common.lucene.RegexpComplement;
 import org.elasticsearch.common.lucene.search.AutomatonQueries;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.Fuzziness;
@@ -898,6 +899,13 @@ public class TextFieldTypeTests extends FieldTypeTestCase {
         Query q = ft.regexpQuery("foo.*", 0, 0, 10, null, MOCK_CONTEXT);
         assertThat(q, instanceOf(RegexpQuery.class));
         assertEquals(MultiTermQuery.DOC_VALUES_REWRITE, ((RegexpQuery) q).getRewriteMethod());
+
+        // ~ reaches the doc values fallback as complement: a, anything but b, then c
+        AutomatonQuery complement = (AutomatonQuery) ft.regexpQuery("a~bc", RegexpComplement.ALL, 0, 10, null, MOCK_CONTEXT);
+        assertSame(MultiTermQuery.DOC_VALUES_REWRITE, complement.getRewriteMethod());
+        Automaton dfa = Operations.determinize(complement.getAutomaton(), Operations.DEFAULT_DETERMINIZE_WORK_LIMIT);
+        assertTrue(Operations.run(dfa, "adc"));
+        assertFalse(Operations.run(dfa, "abc"));
 
         // Binary DV → ScanningBinaryDocValuesRegexpQuery
         TextFieldType binaryFt = binaryDocValuesOnly();

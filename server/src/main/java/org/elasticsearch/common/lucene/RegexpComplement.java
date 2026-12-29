@@ -90,10 +90,18 @@ public final class RegexpComplement {
      */
     public static Parsed parse(String pattern, int syntaxFlags, int matchFlags) {
         int luceneSyntaxFlags = syntaxFlags & ~COMPLEMENT;
-        if ((syntaxFlags & COMPLEMENT) == 0 || pattern.indexOf('~') < 0) {
+        if (mayUseComplement(pattern, syntaxFlags) == false) {
             return new Parsed(new RegExp(pattern, luceneSyntaxFlags, matchFlags), Map.of());
         }
         return Parsed.of(pattern, luceneSyntaxFlags, matchFlags);
+    }
+
+    /**
+     * Whether {@code pattern} may use the complement operator: {@code syntaxFlags} has {@link #COMPLEMENT} and the pattern
+     * has a {@code ~}. When it does not, Lucene reads the pattern as this class does, with {@link #COMPLEMENT} removed.
+     */
+    public static boolean mayUseComplement(String pattern, int syntaxFlags) {
+        return (syntaxFlags & COMPLEMENT) != 0 && pattern.indexOf('~') >= 0;
     }
 
     /**

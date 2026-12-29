@@ -49,7 +49,6 @@ import org.apache.lucene.search.MultiTermQuery;
 import org.apache.lucene.search.PhraseQuery;
 import org.apache.lucene.search.PrefixQuery;
 import org.apache.lucene.search.Query;
-import org.apache.lucene.search.RegexpQuery;
 import org.apache.lucene.search.SynonymQuery;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.WildcardQuery;
@@ -1251,13 +1250,7 @@ public final class TextFieldMapper extends FieldMapper {
             if (context.getCircuitBreaker() != null) {
                 return docValuesRegexpQuery(new Term(name(), value), syntaxFlags, matchFlags, maxDeterminizedStates, context);
             }
-            return new RegexpQuery(
-                new Term(name(), value),
-                syntaxFlags,
-                matchFlags,
-                RegexpQuery.DEFAULT_PROVIDER,
-                MultiTermQuery.DOC_VALUES_REWRITE
-            );
+            return AutomatonQueries.regexpQuery(new Term(name(), value), syntaxFlags, matchFlags, MultiTermQuery.DOC_VALUES_REWRITE);
         }
 
         @Override

@@ -41,7 +41,6 @@ import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.CharacterRunAutomaton;
 import org.apache.lucene.util.automaton.CompiledAutomaton;
 import org.apache.lucene.util.automaton.Operations;
-import org.apache.lucene.util.automaton.RegExp;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.cluster.routing.IndexRouting;
 import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
@@ -49,6 +48,7 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.lucene.Lucene;
+import org.elasticsearch.common.lucene.RegexpComplement;
 import org.elasticsearch.common.lucene.search.AutomatonQueries;
 import org.elasticsearch.common.lucene.search.SharedAutomatonQuery;
 import org.elasticsearch.common.recycler.Recycler;
@@ -959,7 +959,7 @@ public final class FlattenedFieldMapper extends FieldMapper implements PassThrou
                     context
                 );
             }
-            Automaton automaton = new RegExp(pattern, syntaxFlags, matchFlags).toAutomaton();
+            Automaton automaton = RegexpComplement.toAutomaton(pattern, syntaxFlags, matchFlags);
             return keyedQuery(pattern, automaton, maxDeterminizedStates, method);
         }
 

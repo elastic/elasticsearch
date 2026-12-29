@@ -13,6 +13,7 @@ import org.apache.lucene.document.FieldType;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.queries.intervals.Intervals;
 import org.apache.lucene.queries.intervals.IntervalsSource;
+import org.apache.lucene.search.AutomatonQuery;
 import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.FuzzyQuery;
 import org.apache.lucene.search.IndexSearcher;
@@ -29,11 +30,14 @@ import org.apache.lucene.search.WildcardQuery;
 import org.apache.lucene.tests.analysis.CannedTokenStream;
 import org.apache.lucene.tests.analysis.Token;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.automaton.Automaton;
+import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.lucene.Lucene;
+import org.elasticsearch.common.lucene.RegexpComplement;
 import org.elasticsearch.common.lucene.search.AutomatonQueries;
 import org.elasticsearch.common.lucene.search.MultiPhrasePrefixQuery;
 import org.elasticsearch.common.lucene.search.Queries;
@@ -652,6 +656,13 @@ public class MatchOnlyTextFieldTypeTests extends FieldTypeTestCase {
                 new RegexpQuery(new Term("field", "foo.*"), 0, 0, RegexpQuery.DEFAULT_PROVIDER, MultiTermQuery.DOC_VALUES_REWRITE)
             )
         );
+
+        // ~ reaches the doc values fallback as complement: a, anything but b, then c
+        AutomatonQuery complement = (AutomatonQuery) sortedSet.regexpQuery("a~bc", RegexpComplement.ALL, 0, 10, null, MOCK_CONTEXT);
+        assertSame(MultiTermQuery.DOC_VALUES_REWRITE, complement.getRewriteMethod());
+        Automaton dfa = Operations.determinize(complement.getAutomaton(), Operations.DEFAULT_DETERMINIZE_WORK_LIMIT);
+        assertTrue(Operations.run(dfa, "adc"));
+        assertFalse(Operations.run(dfa, "abc"));
 
         // Binary DV: ScanningBinaryDocValuesRegexpQuery
         assertThat(

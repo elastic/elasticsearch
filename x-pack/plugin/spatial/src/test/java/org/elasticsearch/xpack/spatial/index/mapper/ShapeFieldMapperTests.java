@@ -396,6 +396,30 @@ public class ShapeFieldMapperTests extends CartesianFieldMapperTests {
     }
 
     /**
+     * An empty geometry of any type is a null value: it indexes nothing, and without doc values it is not recorded in
+     * {@code _field_names} either.
+     */
+    public void testEmptyGeometryValuesAreNotIndexed() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(b -> b.field("type", getFieldName())));
+        DocumentMapper noDocValuesMapper = createDocumentMapper(
+            fieldMapping(b -> b.field("type", getFieldName()).field("doc_values", false))
+        );
+        for (String wkt : List.of(
+            "POINT EMPTY",
+            "LINESTRING EMPTY",
+            "POLYGON EMPTY",
+            "BBOX EMPTY",
+            "MULTIPOINT EMPTY",
+            "MULTILINESTRING EMPTY",
+            "MULTIPOLYGON EMPTY",
+            "GEOMETRYCOLLECTION EMPTY"
+        )) {
+            assertThat(wkt, mapper.parse(source(b -> b.field(FIELD_NAME, wkt))).rootDoc().getFields(FIELD_NAME), hasSize(0));
+            assertNoFieldNamesField(noDocValuesMapper.parse(source(b -> b.field(FIELD_NAME, wkt))).rootDoc());
+        }
+    }
+
+    /**
      * Without doc values, existence is recorded in {@code _field_names}, which a value with nothing to index must not add to.
      */
     public void testEmptyPointWithoutDocValuesIsNotInFieldNames() throws IOException {

@@ -68,7 +68,8 @@ public final class GeometryNormalizer {
                         shapes.add(geometry);
                     }
                 }
-                if (collection.isEmpty()) {
+                if (shapes.isEmpty()) {
+                    // either the collection was empty, or all its parts normalized to empty geometries
                     return GeometryCollection.EMPTY;
                 } else if (shapes.size() == 1) {
                     return shapes.get(0);

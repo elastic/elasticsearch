@@ -280,6 +280,24 @@ public class GeoShapeScriptFieldTypeTests extends AbstractNonTextScriptFieldType
         }
     }
 
+    /**
+     * A runtime value that is an empty geometry has no value, so like an empty indexed value it does not exist.
+     */
+    public void testExistsQueryOfEmptyGeometry() throws IOException {
+        try (Directory directory = newDirectory(); RandomIndexWriter iw = new RandomIndexWriter(random(), directory)) {
+            addDocument(iw, List.of(new StoredField("_source", new BytesRef("{\"foo\": \"LINESTRING(0.0 0.0, 1.0 1.0)\" }"))));
+            addDocument(iw, List.of(new StoredField("_source", new BytesRef("{\"foo\": \"GEOMETRYCOLLECTION (POINT EMPTY)\" }"))));
+            addDocument(
+                iw,
+                List.of(new StoredField("_source", new BytesRef("{\"foo\": \"GEOMETRYCOLLECTION (POINT EMPTY, MULTIPOINT EMPTY)\" }")))
+            );
+            try (DirectoryReader reader = iw.getReader()) {
+                IndexSearcher searcher = newSearcher(reader);
+                assertThat(searcher.count(simpleMappedFieldType().existsQuery(mockContext())), equalTo(1));
+            }
+        }
+    }
+
     @Override
     public void testRangeQuery() {
         Exception e = expectThrows(

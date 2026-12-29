@@ -385,6 +385,30 @@ public class GeoShapeWithDocValuesFieldMapperTests extends GeoFieldMapperTests {
     }
 
     /**
+     * An empty geometry of any type is a null value: it indexes nothing, and without doc values it is not recorded in
+     * {@code _field_names} either.
+     */
+    public void testEmptyGeometryValuesAreNotIndexed() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(b -> b.field("type", getFieldName())));
+        DocumentMapper noDocValuesMapper = createDocumentMapper(
+            fieldMapping(b -> b.field("type", getFieldName()).field("doc_values", false))
+        );
+        for (String wkt : List.of(
+            "POINT EMPTY",
+            "LINESTRING EMPTY",
+            "POLYGON EMPTY",
+            "BBOX EMPTY",
+            "MULTIPOINT EMPTY",
+            "MULTILINESTRING EMPTY",
+            "MULTIPOLYGON EMPTY",
+            "GEOMETRYCOLLECTION EMPTY"
+        )) {
+            assertThat(wkt, mapper.parse(source(b -> b.field(FIELD_NAME, wkt))).rootDoc().getFields(FIELD_NAME), hasSize(0));
+            assertNoFieldNamesField(noDocValuesMapper.parse(source(b -> b.field(FIELD_NAME, wkt))).rootDoc());
+        }
+    }
+
+    /**
      * The doc-value centroid of a collection must ignore an empty point, as the indexed triangles do. Otherwise a
      * collection of an empty point and one real point has the extent of that point but a centroid halfway to (0, 0).
      */
@@ -399,6 +423,44 @@ public class GeoShapeWithDocValuesFieldMapperTests extends GeoFieldMapperTests {
         assertThat(reader.getExtent(), equalTo(pointReader.getExtent()));
         assertThat(reader.getCentroidX(), equalTo(pointReader.getCentroidX()));
         assertThat(reader.getCentroidY(), equalTo(pointReader.getCentroidY()));
+    }
+
+    /**
+     * Doc values keep an empty value of a multi-valued field, of any type, for reconstruction, so loading from doc values gives the same
+     * values as loading from source.
+     */
+    public void testEmptyGeometriesAreReconstructed() throws IOException, ParseException {
+        DocumentMapper mapper = createDocumentMapper(
+            IndexVersionUtils.randomVersionOnOrAfter(IndexVersions.GEOMETRY_DOC_VALUES_V2),
+            fieldMapping(b -> b.field("type", getFieldName()))
+        );
+        for (String emptyWkt : List.of(
+            "POINT EMPTY",
+            "LINESTRING EMPTY",
+            "POLYGON EMPTY",
+            "BBOX EMPTY",
+            "MULTIPOINT EMPTY",
+            "MULTILINESTRING EMPTY",
+            "MULTIPOLYGON EMPTY",
+            "GEOMETRYCOLLECTION EMPTY"
+        )) {
+            Geometry empty = WellKnownText.fromWKT(StandardValidator.instance(true), false, emptyWkt);
+            for (List<String> values : List.of(
+                List.of(emptyWkt, "LINESTRING (10 10, 20 20)"),
+                List.of("LINESTRING (10 10, 20 20)", emptyWkt),
+                List.of(emptyWkt, "LINESTRING (170 10, 190 20)")
+            )) {
+                List<IndexableField> fields = mapper.parse(source(b -> b.array(FIELD_NAME, values.toArray(String[]::new))))
+                    .rootDoc()
+                    .getFields(FIELD_NAME);
+                List<Geometry> geometries = docValueReader(fields).getGeometries(CoordinateEncoder.GEO);
+                assertThat(values.toString(), geometries, hasSize(2));
+                int emptyIndex = values.indexOf(emptyWkt);
+                assertThat(values.toString(), geometries.get(emptyIndex).type(), equalTo(empty.type()));
+                assertThat(values.toString(), geometries.get(emptyIndex).isEmpty(), equalTo(true));
+                assertThat(values.toString(), geometries.get(1 - emptyIndex).isEmpty(), equalTo(false));
+            }
+        }
     }
 
     /**

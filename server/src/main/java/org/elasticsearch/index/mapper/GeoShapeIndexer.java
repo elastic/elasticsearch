@@ -62,6 +62,23 @@ public class GeoShapeIndexer implements ShapeIndexer {
         return GeometryNormalizer.needsNormalize(orientation, geometry) ? GeometryNormalizer.apply(orientation, geometry) : geometry;
     }
 
+    /**
+     * True when the geometry is empty, or a collection of nothing but such geometries. An empty geometry is treated as a
+     * null value: it has nothing to index, and {@link #getIndexableFields} gives no fields for it, which this tells without
+     * tessellating it. Geometry types that cannot be indexed at all, such as circles, still fail to index when empty.
+     */
+    public static boolean hasNothingToIndex(Geometry geometry) {
+        if (geometry instanceof GeometryCollection<?> collection) {
+            for (Geometry part : collection) {
+                if (hasNothingToIndex(part) == false) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return geometry.isEmpty();
+    }
+
     /** Generates lucene indexable fields from a geometry. It expects geometries that have already been normalised. */
     public List<IndexableField> getIndexableFields(Geometry geometry) {
         final LuceneGeometryIndexer visitor = new LuceneGeometryIndexer(name);
@@ -96,6 +113,9 @@ public class GeoShapeIndexer implements ShapeIndexer {
 
         @Override
         public Void visit(Line line) {
+            if (line.isEmpty()) {
+                return null;
+            }
             addFields(LatLonShape.createIndexableFields(name, LuceneGeometriesUtils.toLatLonLine(line)));
             return null;
         }
@@ -132,7 +152,7 @@ public class GeoShapeIndexer implements ShapeIndexer {
         @Override
         public Void visit(Point point) {
             if (point.isEmpty()) {
-                // Point.EMPTY holds placeholder coordinates of (0, 0), which must not be indexed
+                // an empty geometry is a null value, and Point.EMPTY holds placeholder coordinates of (0, 0) that must not be indexed
                 return null;
             }
             addFields(LatLonShape.createIndexableFields(name, point.getY(), point.getX()));
@@ -141,12 +161,19 @@ public class GeoShapeIndexer implements ShapeIndexer {
 
         @Override
         public Void visit(Polygon polygon) {
+            if (polygon.isEmpty()) {
+                return null;
+            }
             addFields(LatLonShape.createIndexableFields(name, LuceneGeometriesUtils.toLatLonPolygon(polygon), true));
             return null;
         }
 
         @Override
         public Void visit(Rectangle r) {
+            if (r.isEmpty()) {
+                // Rectangle.EMPTY holds placeholder coordinates of (0, 0), which must not be indexed
+                return null;
+            }
             // use encoded values to check equality
             final int minLat = GeoEncodingUtils.encodeLatitude(r.getMinLat());
             final int maxLat = GeoEncodingUtils.encodeLatitude(r.getMaxLat());

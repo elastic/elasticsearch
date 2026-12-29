@@ -625,15 +625,18 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
         }
         if (fieldType().hasDocValues()) {
             final String name = fieldType().name();
-            // An empty geometry has no triangles, and adds nothing to the triangle tree, extent or centroid
-            if (fields.isEmpty() == false) {
-                BinaryShapeDocValuesField docValuesField = (BinaryShapeDocValuesField) context.doc().getByKey(name);
-                if (docValuesField == null) {
-                    docValuesField = new BinaryShapeDocValuesField(name, CoordinateEncoder.GEO, fieldType().docValueFormat());
-                    context.doc().addWithKey(name, docValuesField);
-                }
-                // the original geometry gives the precise centroid, and the normalized geometry is persisted for reconstruction
-                docValuesField.add(fields, geometry, normalizedGeometry);
+            BinaryShapeDocValuesField docValuesField = (BinaryShapeDocValuesField) context.doc().getByKey(name);
+            if (docValuesField == null) {
+                docValuesField = new BinaryShapeDocValuesField(name, CoordinateEncoder.GEO, fieldType().docValueFormat());
+                // added to the document only once a value has triangles, since an empty triangle tree cannot be encoded
+                context.doc().onlyAddKey(name, docValuesField);
+            }
+            final boolean hadFields = docValuesField.hasFields();
+            // the original geometry gives the precise centroid, and the normalized geometry is persisted for reconstruction,
+            // including empty geometries, which add nothing to the triangle tree, extent or centroid
+            docValuesField.add(fields, geometry, normalizedGeometry);
+            if (hadFields == false && docValuesField.hasFields()) {
+                context.doc().add(docValuesField);
             }
 
             if (fieldType().isColumnar() && context.mappingLookup().isMultiField(name) == false) {

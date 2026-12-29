@@ -153,6 +153,11 @@ public abstract class CentroidCalculatorTests extends ESTestCase {
         calculator.add(new GeometryCollection<>(List.of(Point.EMPTY, point)));
         assertThat(calculator, matchesCentroid(point, 1.0));
 
+        // Rectangle.EMPTY also holds placeholder coordinates of (0, 0), and empty lines and polygons have no coordinates
+        calculator = new CentroidCalculator();
+        calculator.add(new GeometryCollection<>(List.of(Rectangle.EMPTY, Line.EMPTY, Polygon.EMPTY, point)));
+        assertThat(calculator, matchesCentroid(point, 1.0));
+
         calculator = new CentroidCalculator();
         calculator.add(new MultiPoint(List.of(point, Point.EMPTY)));
         assertThat(calculator, matchesCentroid(point, 1.0));

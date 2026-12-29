@@ -15,6 +15,7 @@ import org.elasticsearch.geometry.GeometryCollection;
 import org.elasticsearch.geometry.Line;
 import org.elasticsearch.geometry.LinearRing;
 import org.elasticsearch.geometry.MultiLine;
+import org.elasticsearch.geometry.MultiPoint;
 import org.elasticsearch.geometry.MultiPolygon;
 import org.elasticsearch.geometry.Point;
 import org.elasticsearch.geometry.Polygon;
@@ -258,6 +259,88 @@ public class GeometryIndexerTests extends ESTestCase {
         assertEquals(GeometryNormalizer.apply(Orientation.CCW, line), normalized);
         assertTrue(normalized instanceof MultiLine);
         assertEquals(indexer.indexShape(line).size(), indexer.indexShape(collection).size());
+    }
+
+    /**
+     * A nested collection whose parts all normalize to empty geometries is dropped, so the rest still indexes.
+     */
+    public void testNestedEmptyCollectionCrossingDatelineIsDropped() {
+        Line line = new Line(new double[] { 170, 190 }, new double[] { 10, 20 });
+        GeometryCollection<Geometry> collection = new GeometryCollection<>(
+            List.of(new GeometryCollection<>(List.of(Point.EMPTY)), new GeometryCollection<>(List.of(MultiPoint.EMPTY)), line)
+        );
+        assertEquals(GeometryNormalizer.apply(Orientation.CCW, line), GeometryNormalizer.apply(Orientation.CCW, collection));
+        assertEquals(indexer.indexShape(line).size(), indexer.indexShape(collection).size());
+        assertEquals(
+            GeometryCollection.EMPTY,
+            GeometryNormalizer.apply(Orientation.CCW, new GeometryCollection<>(List.of(new GeometryCollection<>(List.of(Point.EMPTY)))))
+        );
+    }
+
+    /**
+     * {@link GeoShapeIndexer#hasNothingToIndex} tells without tessellating whether indexing gives no fields.
+     */
+    public void testHasNothingToIndex() {
+        Point point = new Point(10, 10);
+        Line line = new Line(new double[] { 10, 20 }, new double[] { 10, 20 });
+        for (Geometry geometry : List.<Geometry>of(
+            Point.EMPTY,
+            MultiPoint.EMPTY,
+            GeometryCollection.EMPTY,
+            new MultiPoint(List.of(Point.EMPTY)),
+            new GeometryCollection<>(List.of(Point.EMPTY, MultiPoint.EMPTY)),
+            new GeometryCollection<>(List.of(new GeometryCollection<>(List.of(Point.EMPTY)))),
+            Line.EMPTY,
+            Polygon.EMPTY,
+            Rectangle.EMPTY,
+            MultiLine.EMPTY,
+            MultiPolygon.EMPTY,
+            new GeometryCollection<>(List.of(Line.EMPTY, Polygon.EMPTY, Rectangle.EMPTY)),
+            new GeometryCollection<>(List.of(Rectangle.EMPTY, point)),
+            point,
+            line,
+            new MultiPoint(List.of(Point.EMPTY, point)),
+            new GeometryCollection<>(List.of(Point.EMPTY, line)),
+            new GeometryCollection<>(List.of(new GeometryCollection<>(List.of(Point.EMPTY)), point)),
+            new Rectangle(10, 20, 20, 10),
+            new Polygon(new LinearRing(new double[] { 0, 10, 10, 0 }, new double[] { 0, 0, 10, 0 }))
+        )) {
+            assertEquals(geometry.toString(), indexer.indexShape(geometry).isEmpty(), GeoShapeIndexer.hasNothingToIndex(geometry));
+        }
+    }
+
+    private static final List<Geometry> EMPTY_GEOMETRIES = List.of(
+        Point.EMPTY,
+        Line.EMPTY,
+        Polygon.EMPTY,
+        Rectangle.EMPTY,
+        MultiPoint.EMPTY,
+        MultiLine.EMPTY,
+        MultiPolygon.EMPTY,
+        GeometryCollection.EMPTY
+    );
+
+    /**
+     * An empty geometry of any type is a null value: it indexes nothing, alone or in a collection, whether or not the
+     * collection needs normalizing. Empty points and rectangles hold placeholder coordinates of (0, 0), which must not be
+     * indexed, and empty lines and polygons must not fail.
+     */
+    public void testEmptyGeometriesAreNotIndexed() {
+        CartesianShapeIndexer cartesianIndexer = new CartesianShapeIndexer("test");
+        Point point = new Point(10, 10);
+        Line crossing = new Line(new double[] { 170, 190 }, new double[] { 10, 20 });
+        for (Geometry empty : EMPTY_GEOMETRIES) {
+            String message = empty.toString();
+            assertEquals(message, 0, indexer.indexShape(empty).size());
+            assertEquals(message, 0, cartesianIndexer.indexShape(empty).size());
+
+            GeometryCollection<Geometry> withPoint = new GeometryCollection<>(List.of(empty, point));
+            assertEquals(message, indexer.indexShape(point).size(), indexer.indexShape(withPoint).size());
+            assertEquals(message, cartesianIndexer.indexShape(point).size(), cartesianIndexer.indexShape(withPoint).size());
+
+            GeometryCollection<Geometry> withCrossing = new GeometryCollection<>(List.of(empty, crossing));
+            assertEquals(message, indexer.indexShape(crossing).size(), indexer.indexShape(withCrossing).size());
+        }
     }
 
     public void testCartesianEmptyPointIsNotIndexed() {

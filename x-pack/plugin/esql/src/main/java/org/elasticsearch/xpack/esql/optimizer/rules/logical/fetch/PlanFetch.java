@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.core.type.SemanticChunksEsField;
 import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
 import org.elasticsearch.xpack.esql.expression.Foldables;
@@ -757,19 +758,32 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
     /**
      * Whether two columns the fetch can load give the same value for a document: the same field or the same metadata.
      * {@link Fetchability} accepts no other attribute. If it ever does, the column stays eager rather than failing the query.
+     * <p>
+     * A field loaded through a function, like the chunks of a {@code semantic_text} field, is only the same column with the
+     * same function: another query, number of chunks or tags gives other values. {@code PlanFetch} runs before
+     * {@code QueryBuilderResolver}, so the builders are still {@code null} and the functions compare by their options and query.
      */
     private static boolean sameColumnOfTheDocument(Attribute one, Attribute other) {
         if (one.getClass() != other.getClass() || one.dataType() != other.dataType()) {
             return false;
         }
         return switch (one) {
-            case FieldAttribute field -> field.fieldName().equals(((FieldAttribute) other).fieldName());
+            case FieldAttribute field -> field.fieldName().equals(((FieldAttribute) other).fieldName())
+                && sameFunction(field, (FieldAttribute) other);
             case MetadataAttribute metadata -> metadata.name().equals(other.name());
             default -> {
                 assert false : "the fetch can't load [" + one + "]";
                 yield false;
             }
         };
+    }
+
+    /** Whether two fields load through the same function, or both through none. */
+    private static boolean sameFunction(FieldAttribute one, FieldAttribute other) {
+        if (one.field() instanceof FunctionEsField first) {
+            return other.field() instanceof FunctionEsField second && first.functionConfig().equals(second.functionConfig());
+        }
+        return other.field() instanceof FunctionEsField == false;
     }
 
     /**
@@ -1047,9 +1061,10 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * <ul>
      *     <li>The branches must keep at least twice the rows of the cut. When they fill their limits, the cut drops at least
      *     half of the rows whose columns the eager plan loads.</li>
-     *     <li>The fetch must load {@code _source} or a {@code text} field. A {@code text} field has no doc values, so the
-     *     eager plan usually parses the {@code _source} of every row for it. {@code FUSE} can't return {@code _source}, so
-     *     with it a {@code text} field is the only large column.</li>
+     *     <li>The fetch must load {@code _source}, a {@code text} field or the chunks of a {@code semantic_text} field. A
+     *     {@code text} field has no doc values, so the eager plan usually parses the {@code _source} of every row for it.
+     *     The chunks are scored against the query for every row of every branch that loads them. {@code FUSE} can't return
+     *     {@code _source}, so with it a {@code text} field or the chunks are what pays for the round trip.</li>
      * </ul>
      * One shard is enough, unlike for {@link #paysOffOverOneRelation}. Its data node cuts the rows of each branch, but only
      * the coordinator cuts them again after the merge.
@@ -1068,13 +1083,15 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             );
         }
         if (candidate.fetched().stream().noneMatch(PlanFetch::isLarge)) {
-            return new Declined("the fetch loads no [_source] or [text] field, so it saves too little to pay for its round trip");
+            return new Declined(
+                "the fetch loads no [_source], [text] field or semantic chunks, so it saves too little to pay for its round trip"
+            );
         }
         return candidate;
     }
 
     private static boolean isLarge(Attribute fetched) {
-        return fetched.dataType() == DataType.SOURCE || fetched.dataType() == DataType.TEXT;
+        return isCostlyPerRow(fetched) || fetched.dataType() == DataType.TEXT;
     }
 
     /** How many rows {@code cut} keeps at most. Every cut is a {@code TopN}, see {@link #isCut}. */

@@ -1545,7 +1545,9 @@ public abstract class GoldenTestCase extends ESTestCase {
                 index.mapping(),
                 indexProperties,
                 index.originalIndices(),
-                Map.of("", List.copyOf(indexProperties.keySet()))
+                Map.of("", List.copyOf(indexProperties.keySet())),
+                // what field caps tells about the fields, such as which are semantic_text, doesn't depend on the indices
+                index.fieldSemantics()
             )
         );
     }

@@ -274,6 +274,39 @@ public class TopSnippetsChunksMixedIT extends ESRestTestCase {
         assertThat(response.getWarnings(), not(hasItem(containsString("returns lexical snippets"))));
     }
 
+    /**
+     * After {@code FORK} and {@code FUSE} the call reads the field of every branch, and the version check still covers all of them:
+     * {@code auto} falls back to lexical snippets with the warning and {@code semantic} fails with the reason, as without them.
+     * The branches overlap and together find every document of both indices, so {@code FUSE} keeps the lexical snippet of each.
+     */
+    public void testAfterFuseTheVersionFallbackStillApplies() throws IOException {
+        assumeTrue("every node marks semantic_text as an inference field (9.5.0 or later)", everyNodeMarksInferenceFields);
+        assumeTrue(
+            "FORK and FUSE on every node, and TOP_SNIPPETS chunks after them on the coordinating node",
+            hasCapability(false, EsqlCapabilities.Cap.FORK_V9.capabilityName())
+                && hasCapability(false, EsqlCapabilities.Cap.FUSE_V6.capabilityName())
+                && hasCapability(true, "fn_top_snippets_semantic_chunks_after_fork")
+        );
+        String query = "FROM "
+            + BOTH_INDICES
+            + " METADATA _id, _index, _score"
+            + " | FORK (WHERE id LIKE \"*-1\" OR id LIKE \"*-2\" | SORT id | LIMIT 10)"
+            + " (WHERE id LIKE \"*-2\" OR id LIKE \"*-3\" OR id LIKE \"*-4\" | SORT id | LIMIT 10)"
+            + " | FUSE"
+            + " | EVAL snippets = TOP_SNIPPETS(body, \"dragons\"%s) | KEEP id, snippets | SORT id | LIMIT 10";
+
+        Response response = query(Strings.format(query, ""));
+        assertThat(rows(response), equalTo(lexicalRows()));
+        assertThat(response.getWarnings(), hasItem(matchesPattern(FALLBACK_WARNING)));
+
+        ResponseException e = expectThrows(
+            ResponseException.class,
+            () -> query(Strings.format(query, ", {\"type\": \"semantic\", \"num_snippets\": 1}"))
+        );
+        assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+        assertThat(ObjectPath.createFromResponse(e.getResponse()).evaluate("error.reason"), containsString(VERSION_ERROR));
+    }
+
     public void testAQueryWithoutTheCallIsUnaffected() throws IOException {
         Response response = query("FROM " + BOTH_INDICES + " | KEEP id | SORT id | LIMIT 10");
 

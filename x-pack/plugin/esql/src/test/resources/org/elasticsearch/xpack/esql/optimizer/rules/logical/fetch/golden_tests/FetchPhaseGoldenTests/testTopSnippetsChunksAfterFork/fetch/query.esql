@@ -1,0 +1,7 @@
+FROM semantic_chunks
+| FORK ( WHERE title IS NOT NULL | SORT title | LIMIT 20 )
+       ( WHERE title IS NULL | SORT title | LIMIT 20 )
+| SORT title
+| LIMIT 10
+| EVAL chunks = TOP_SNIPPETS(body, "dragons", {"num_snippets": 2})
+| KEEP _fork, title, chunks

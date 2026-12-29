@@ -13,6 +13,9 @@
 # The field's chunking_settings set the size of the stored chunks, so a set "num_words" rules them out: "auto" returns
 # lexical snippets of that size and warns why.
 #
+# After FORK each branch gets a chunk column of its own, and FUSE by the document keeps one copy per document, as it keeps
+# every other column. The fetch phase may score only the chunks of the winners instead; both give the same rows.
+#
 
 passagesForAPromptSparse
 required_capability: fn_top_snippets_semantic_chunks
@@ -532,4 +535,201 @@ FROM semantic_chunks
 
 rows:long
 7
+;
+
+// Both branches find the sourdough document, so FUSE ranks it first. The branches keep six rows, twice the cut's, so "auto" may
+// fetch the chunks of the winner. The chunks keep the order of the stored chunks, best first.
+chunksAfterFuse
+required_capability: fn_top_snippets_semantic_chunks_after_fork
+required_capability: semantic_text_field_caps
+required_capability: fork_v9
+required_capability: fuse_v6
+
+FROM semantic_chunks METADATA _id, _index, _score
+| FORK (WHERE title == "Sourdough for beginners" OR title == "Weather proverbs" | SORT title | LIMIT 3)
+       (WHERE title == "Sourdough for beginners" OR title == "Migration of the arctic tern" | SORT title | LIMIT 3)
+| FUSE
+| SORT _score DESC, title
+| LIMIT 1
+| EVAL chunks = TOP_SNIPPETS(body_dense, "baking bread in a hot pot", {"num_snippets": 3})
+| KEEP title, chunks
+| EVAL chunks = TRIM(MV_CONCAT(chunks, " // "))
+;
+
+title:keyword           | chunks:keyword
+Sourdough for beginners | hot covered pot so that the crust blisters and the steam keeps the inside soft. //  without any kneading. Shape the loaf, let it proof overnight in the fridge, and bake it in a very hot //  taken hold. To bake a loaf you mix a spoonful of starter with flour, water and salt, then let the
+;
+
+// The same query with a cut of four rows: the branches keep fewer than twice that, so the branches score their chunks and FUSE
+// keeps one copy per document through FIRST, which keeps their order.
+chunksAfterFuseEager
+required_capability: fn_top_snippets_semantic_chunks_after_fork
+required_capability: semantic_text_field_caps
+required_capability: fork_v9
+required_capability: fuse_v6
+
+FROM semantic_chunks METADATA _id, _index, _score
+| FORK (WHERE title == "Sourdough for beginners" OR title == "Weather proverbs" | SORT title | LIMIT 3)
+       (WHERE title == "Sourdough for beginners" OR title == "Migration of the arctic tern" | SORT title | LIMIT 3)
+| FUSE
+| SORT _score DESC, title
+| LIMIT 4
+| EVAL chunks = TOP_SNIPPETS(body_dense, "baking bread in a hot pot", {"num_snippets": 3})
+| WHERE title == "Sourdough for beginners"
+| KEEP title, chunks
+| EVAL chunks = TRIM(MV_CONCAT(chunks, " // "))
+;
+
+title:keyword           | chunks:keyword
+Sourdough for beginners | hot covered pot so that the crust blisters and the steam keeps the inside soft. //  without any kneading. Shape the loaf, let it proof overnight in the fridge, and bake it in a very hot //  taken hold. To bake a loaf you mix a spoonful of starter with flour, water and salt, then let the
+;
+
+chunksAfterFuseOrderNone
+required_capability: fn_top_snippets_semantic_chunks_after_fork
+required_capability: semantic_text_field_caps
+required_capability: fork_v9
+required_capability: fuse_v6
+
+FROM semantic_chunks METADATA _id, _index, _score
+| FORK (WHERE title == "Sourdough for beginners" OR title == "Weather proverbs" | SORT title | LIMIT 3)
+       (WHERE title == "Sourdough for beginners" OR title == "Migration of the arctic tern" | SORT title | LIMIT 3)
+| FUSE
+| SORT _score DESC, title
+| LIMIT 1
+| EVAL chunks = TOP_SNIPPETS(body_dense, "baking bread in a hot pot", {"num_snippets": 3, "order": "none"})
+| KEEP title, chunks
+| EVAL chunks = TRIM(MV_CONCAT(chunks, " // "))
+;
+
+title:keyword           | chunks:keyword
+Sourdough for beginners | taken hold. To bake a loaf you mix a spoonful of starter with flour, water and salt, then let the //  without any kneading. Shape the loaf, let it proof overnight in the fridge, and bake it in a very hot //  hot covered pot so that the crust blisters and the steam keeps the inside soft.
+;
+
+// Each branch finds another document, so each row's chunks come from another branch's column, with the same options
+chunksAfterFuseWithHighlight
+required_capability: fn_top_snippets_semantic_chunks_after_fork
+required_capability: semantic_text_field_caps
+required_capability: fork_v9
+required_capability: fuse_v6
+
+FROM semantic_chunks METADATA _id, _index, _score
+| FORK (WHERE title == "Weather proverbs" | SORT title | LIMIT 3)
+       (WHERE title == "Sourdough for beginners" | SORT title | LIMIT 3)
+| FUSE
+| SORT _score DESC, title
+| LIMIT 2
+| EVAL chunks = TOP_SNIPPETS(body_dense, "baking bread in a hot pot", {"type": "semantic", "num_snippets": 3, "order": "none", "highlight": true})
+| KEEP title, chunks
+| EVAL chunks = TRIM(MV_CONCAT(chunks, " // "))
+;
+
+title:keyword           | chunks:keyword
+Sourdough for beginners | <em>taken hold. To bake a loaf you mix a spoonful of starter with flour, water and salt, then let the</em> //  <em>without any kneading. Shape the loaf, let it proof overnight in the fridge, and bake it in a very hot</em> //  <em>hot covered pot so that the crust blisters and the steam keeps the inside soft.</em>
+Weather proverbs        | <em>Red sky at night is a shepherd's delight</em> // <em>Red sky in the morning is a shepherd's warning</em> // <em>When the swallows fly low it will rain soon</em>
+;
+
+// Each document is found by one branch only, and still gets the chunks of its body
+chunksAfterFuseForARowOneBranchFound
+required_capability: fn_top_snippets_semantic_chunks_after_fork
+required_capability: semantic_text_field_caps
+required_capability: fork_v9
+required_capability: fuse_v6
+
+FROM semantic_chunks METADATA _id, _index, _score
+| FORK (WHERE title == "Weather proverbs" | SORT title | LIMIT 3)
+       (WHERE title == "Sourdough for beginners" | SORT title | LIMIT 3)
+| FUSE
+| SORT _score DESC, title
+| LIMIT 2
+| EVAL chunks = TOP_SNIPPETS(body_dense, "baking bread in a hot pot", {"num_snippets": 3, "order": "none"})
+| KEEP title, chunks
+| EVAL chunks = TRIM(MV_CONCAT(chunks, " // "))
+;
+
+title:keyword           | chunks:keyword
+Sourdough for beginners | taken hold. To bake a loaf you mix a spoonful of starter with flour, water and salt, then let the //  without any kneading. Shape the loaf, let it proof overnight in the fridge, and bake it in a very hot //  hot covered pot so that the crust blisters and the steam keeps the inside soft.
+Weather proverbs        | Red sky at night is a shepherd's delight // Red sky in the morning is a shepherd's warning // When the swallows fly low it will rain soon
+;
+
+// Without FUSE every row is one branch's document, so a document both branches found has two rows with the same chunks
+chunksAfterForkWithoutFuse
+required_capability: fn_top_snippets_semantic_chunks_after_fork
+required_capability: semantic_text_field_caps
+required_capability: fork_v9
+
+FROM semantic_chunks
+| FORK (WHERE title == "Sourdough for beginners")
+       (WHERE title == "Sourdough for beginners")
+| EVAL chunks = TOP_SNIPPETS(body_dense, "baking bread in a hot pot", {"num_snippets": 1})
+| KEEP _fork, title, chunks
+| EVAL chunks = TRIM(chunks)
+| SORT _fork
+;
+
+_fork:keyword | title:keyword           | chunks:keyword
+fork1         | Sourdough for beginners | hot covered pot so that the crust blisters and the steam keeps the inside soft.
+fork2         | Sourdough for beginners | hot covered pot so that the crust blisters and the steam keeps the inside soft.
+;
+
+// The first branch keeps no body, so the row only it found has no chunks, as it has no body
+chunksAfterFuseWithABranchWithoutBody
+required_capability: fn_top_snippets_semantic_chunks_after_fork
+required_capability: semantic_text_field_caps
+required_capability: fork_v9
+required_capability: fuse_v6
+
+FROM semantic_chunks METADATA _id, _index, _score
+| FORK (WHERE title == "Sourdough for beginners" | SORT title | LIMIT 3 | KEEP title, _id, _index, _score)
+       (WHERE title == "Weather proverbs" | SORT title | LIMIT 3)
+| FUSE
+| SORT _score DESC, title
+| LIMIT 2
+| EVAL chunks = TOP_SNIPPETS(body_dense, "rain soon", {"num_snippets": 2})
+| KEEP title, chunks
+;
+
+title:keyword           | chunks:keyword
+Sourdough for beginners | null
+Weather proverbs        | [When the swallows fly low it will rain soon, Red sky at night is a shepherd's delight]
+;
+
+// FUSE by another key can put several documents in one group, so the call falls back to lexical snippets and warns why
+lexicalFallbackAfterFuseByAnotherKey
+required_capability: fn_top_snippets_semantic_chunks_after_fork
+required_capability: semantic_text_field_caps
+required_capability: fork_v9
+required_capability: fuse_v6
+
+FROM semantic_chunks METADATA _id, _index, _score
+| FORK (WHERE title == "Sourdough for beginners" | SORT title | LIMIT 3)
+       (WHERE title == "Sourdough for beginners" | SORT title | LIMIT 3)
+| FUSE KEY BY title
+| EVAL snippets = TOP_SNIPPETS(body_dense, "baking bread in a hot pot", {"num_snippets": 1})
+| KEEP title, snippets
+;
+warning:Line 5:19: [TOP_SNIPPETS] returns lexical snippets instead of the stored chunks of [body_dense]: [FUSE] no longer maps each row to one document. Call it before [FUSE].
+
+title:keyword           | snippets:keyword
+Sourdough for beginners | Making sourdough bread starts with a living culture of flour and water that you feed every day. Within a week the mixture begins to bubble and smell pleasantly sour, which tells you the wild yeast and bacteria have taken hold. To bake a loaf you mix a spoonful of starter with flour, water and salt, then let the dough rest for several hours while it slowly rises. Folding the dough gently every thirty minutes builds strength without any kneading. Shape the loaf, let it proof overnight in the fridge, and bake it in a very hot covered pot so that the crust blisters and the steam keeps the inside soft.
+;
+
+// One branch that can't give the chunks makes the whole call fall back, and the warning names that branch
+lexicalFallbackWithAnExpandedForkBranch
+required_capability: fn_top_snippets_semantic_chunks_after_fork
+required_capability: semantic_text_field_caps
+required_capability: fork_v9
+
+FROM semantic_chunks
+| WHERE title == "Sourdough for beginners"
+| FORK (MV_EXPAND body_dense)
+       (WHERE title IS NOT NULL)
+| EVAL snippets = TOP_SNIPPETS(body_dense, "baking bread in a hot pot", {"num_snippets": 1})
+| KEEP _fork, title, snippets
+| SORT _fork
+;
+warning:Line 5:19: [TOP_SNIPPETS] returns lexical snippets instead of the stored chunks of [body_dense]: in the [FORK] branch [fork1], MV_EXPAND splits the values of one document over several rows. Call it before MV_EXPAND.
+
+_fork:keyword | title:keyword           | snippets:keyword
+fork1         | Sourdough for beginners | Making sourdough bread starts with a living culture of flour and water that you feed every day. Within a week the mixture begins to bubble and smell pleasantly sour, which tells you the wild yeast and bacteria have taken hold. To bake a loaf you mix a spoonful of starter with flour, water and salt, then let the dough rest for several hours while it slowly rises. Folding the dough gently every thirty minutes builds strength without any kneading. Shape the loaf, let it proof overnight in the fridge, and bake it in a very hot covered pot so that the crust blisters and the steam keeps the inside soft.
+fork2         | Sourdough for beginners | Making sourdough bread starts with a living culture of flour and water that you feed every day. Within a week the mixture begins to bubble and smell pleasantly sour, which tells you the wild yeast and bacteria have taken hold. To bake a loaf you mix a spoonful of starter with flour, water and salt, then let the dough rest for several hours while it slowly rises. Folding the dough gently every thirty minutes builds strength without any kneading. Shape the loaf, let it proof overnight in the fridge, and bake it in a very hot covered pot so that the crust blisters and the steam keeps the inside soft.
 ;

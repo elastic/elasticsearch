@@ -13,6 +13,7 @@ import org.elasticsearch.client.Request;
 import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.TestClustersThreadFilter;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.elasticsearch.test.rest.ESRestTestCase;
@@ -29,6 +30,7 @@ import org.junit.Rule;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -41,6 +43,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
@@ -338,6 +341,65 @@ public class TopSnippetsChunksParityIT extends ESRestTestCase {
                 );
             }
         }
+    }
+
+    /**
+     * The hybrid search shape: one branch ranks with the {@code semantic} query and the other by id, {@code FUSE} merges them,
+     * and the call returns the chunks of the three winners. Each winner gets the chunks the DSL highlighter returns for it, whether
+     * every branch scores the chunks of its own rows ({@code fetch_phase} off), the fetch phase scores those of the winners (on), or
+     * the planner chooses (unset). Which documents win is up to {@code FUSE}; this compares the chunks of each one.
+     */
+    public void testChunksAfterFuseEqualTheDslChunksOfEachWinner() throws IOException {
+        assumeTrue(
+            "TOP_SNIPPETS chunks after FORK and FUSE",
+            RestEsqlTestCase.hasCapabilities(
+                adminClient(),
+                List.of(
+                    "fn_top_snippets_semantic_chunks_after_fork",
+                    EsqlCapabilities.Cap.FORK_V9.capabilityName(),
+                    EsqlCapabilities.Cap.FUSE_V6.capabilityName()
+                )
+            )
+        );
+        createIndex("hybrid", mapping(SPARSE_ENDPOINT, ""));
+        indexDocuments("hybrid", 0, longAndShortTexts());
+
+        for (String order : ORDERS) {
+            Map<String, List<String>> dsl = dslChunks("hybrid", NUM_SNIPPETS, order);
+            for (Boolean fetchPhase : Arrays.asList(false, true, null)) {
+                Map<String, List<String>> esql = fusedChunks("hybrid", order, fetchPhase);
+
+                String options = "order [" + order + "], fetch_phase [" + fetchPhase + "]";
+                assertThat(options, esql.keySet(), hasSize(3));
+                Map<String, List<String>> expected = new LinkedHashMap<>(dsl);
+                expected.keySet().retainAll(esql.keySet());
+                assertThat(options, esql, equalTo(expected));
+            }
+        }
+    }
+
+    /** The chunks per document id of the three winners of a {@code FORK} and {@code FUSE}, with the {@code fetch_phase} pragma. */
+    private Map<String, List<String>> fusedChunks(String index, String order, @Nullable Boolean fetchPhase) throws IOException {
+        String query = Strings.format("""
+            FROM %s METADATA _id, _index, _score
+            | FORK (WHERE MATCH(body, "%s") | SORT _score DESC | LIMIT 3) (SORT _id | LIMIT 3)
+            | FUSE
+            | SORT _score DESC, _id
+            | LIMIT 3
+            | EVAL chunks = %s
+            | KEEP _id, chunks
+            """, index, QUERY_TEXT, topSnippets("body", semanticOptions(NUM_SNIPPETS, order)));
+        RestEsqlTestCase.RequestObjectBuilder request = RestEsqlTestCase.requestObjectBuilder().query(query);
+        if (fetchPhase != null) {
+            request.pragmasOk().pragmas(Settings.builder().put("fetch_phase", fetchPhase).build());
+        }
+        Map<String, Object> response = RestEsqlTestCase.runEsqlSync(request, new AssertWarnings.NoWarnings(), profileLogger);
+        Map<String, List<String>> chunksById = new LinkedHashMap<>();
+        for (Object row : (List<?>) response.get("values")) {
+            List<?> cells = (List<?>) row;
+            chunksById.put((String) cells.get(0), toStrings(cells.get(1)));
+        }
+        return chunksById;
     }
 
     private static String highlightOptions(String order, String extra) {

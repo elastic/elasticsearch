@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.MapExpression;
 import org.elasticsearch.xpack.esql.core.type.SemanticChunksEsField;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.First;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.TopSnippets;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
@@ -81,6 +82,7 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.startsWith;
 
@@ -219,6 +221,11 @@ public class TopSnippetsChunksLineageTests extends AnalyzerTestCase {
         chunks(MvExpand.class, "MV_EXPAND title"),
         // Inside one FORK branch the column is added to that branch's own relation.
         new Case(Fork.class, "FROM semantic_chunks | FORK (EVAL c = ", "body", ") (EVAL c = \"none\")", null, null),
+        // After a FORK each branch gets a column of its own, which the FORK merges by name. FUSE by the document keeps one copy
+        // per document through FIRST, as it keeps every other column, also past a RENAME.
+        chunks(Fork.class, "FORK (WHERE title IS NOT NULL) (WHERE title IS NULL)"),
+        new Case(Fork.class, FORK_THEN_FUSE + " | EVAL c = ", "body", "", null, null),
+        new Case(Fork.class, FORK_THEN_FUSE + " | RENAME body AS b | EVAL c = ", "b", "", null, null),
         // MV_EXPAND of the field itself: the stored chunks cover every value, not the one on the row.
         lexical(
             MvExpand.class,
@@ -230,10 +237,30 @@ public class TopSnippetsChunksLineageTests extends AnalyzerTestCase {
         // Commands that merge or multiply rows, named as the user wrote them even where the plan node is an Aggregate.
         lexical(Aggregate.class, "body", "STATS n = COUNT(*) BY body", broken("STATS"), true),
         lexical(Join.class, "body", "EVAL language_code = 1 | LOOKUP JOIN languages_lookup ON language_code", broken("LOOKUP JOIN"), true),
-        lexical(Fork.class, "body", "FORK (WHERE title IS NOT NULL) (WHERE title IS NULL)", broken("FORK"), true),
-        // FUSE reads every column through FIRST, which keeps the field of one document, so it warns, also past a RENAME.
-        new Case(Fork.class, FORK_THEN_FUSE + " | EVAL c = ", "body", "", null, new Fallback(broken("FUSE"), true)),
-        new Case(Fork.class, FORK_THEN_FUSE + " | RENAME body AS b | EVAL c = ", "b", "", null, new Fallback(broken("FUSE"), true)),
+        // FUSE by another key can put several documents in one group. Its FIRST keeps the field of one of them, so it warns.
+        new Case(Fork.class, FORK_THEN_FUSE + " KEY BY title | EVAL c = ", "body", "", null, new Fallback(broken("FUSE"), true)),
+        // After a FORK every branch must give the chunks: the reason of the first one that can't names it.
+        lexical(
+            Fork.class,
+            "body",
+            "FORK (MV_EXPAND body) (WHERE title IS NULL)",
+            "in the [FORK] branch [fork1], MV_EXPAND splits the values of one document over several rows. Call it before MV_EXPAND",
+            true
+        ),
+        lexical(
+            Fork.class,
+            "body",
+            "FORK (WHERE title IS NULL) (FILLNULL \"\" ON body)",
+            "in the [FORK] branch [fork2], " + COMPUTED,
+            true
+        ),
+        lexical(
+            Fork.class,
+            "body",
+            "FORK (DROP body | RENAME summary AS body) (WHERE title IS NULL)",
+            "the [FORK] branches read different fields, [summary] and [body]",
+            true
+        ),
         new Case(
             UnionAll.class,
             "FROM semantic_chunks, (FROM semantic_chunks | WHERE title IS NOT NULL) | EVAL c = ",
@@ -421,32 +448,47 @@ public class TopSnippetsChunksLineageTests extends AnalyzerTestCase {
     }
 
     /**
-     * The call is gone and the visible {@code c} reads the one chunk column, which is hidden from the query's output. The column
-     * is the stored {@code body} field of the relation it sits in, and that relation is the one the call's rows come from: below
-     * the {@code EVAL} that defines {@code c}, and in the {@code FORK} branch that holds the call. A rewrite that adds the column
-     * but leaves {@code c} as a null or reads another column fails here.
+     * The call is gone and the visible {@code c} reads the chunks, which are hidden from the query's output. A call over one
+     * relation reads its one chunk column, see {@link #assertOneChunkColumn}. A call after a {@code FORK} reads what the
+     * {@code FORK} merges from a column in each branch, see {@link #assertMergedChunkColumns}.
      */
     private static void assertChunkColumn(String query, LogicalPlan plan) {
         assertFalse(query, plan.anyMatch(p -> p.expressions().stream().anyMatch(e -> e.anyMatch(TopSnippets.class::isInstance))));
         assertThat(query, plan.output().stream().map(a -> a.name()).toList(), everyItem(not(startsWith("$$"))));
-        assertThat(query, chunkColumns(plan), hasSize(1));
-        FieldAttribute chunk = chunkColumns(plan).getFirst();
-        EsRelation relation = relationOutputting(plan, chunk);
+        List<FieldAttribute> chunks = chunkColumns(plan);
+        assertThat(query, chunks, not(empty()));
+        assertThat(query, plan.output().stream().filter(a -> a.name().equals("c")).toList(), hasSize(1));
 
         List<Eval> readers = new ArrayList<>();
         plan.forEachDown(Eval.class, eval -> {
             for (Alias alias : eval.fields()) {
-                if (alias.name().equals("c") && alias.child() instanceof Attribute read && read.id().equals(chunk.id())) {
+                if (alias.name().equals("c") && alias.child() instanceof Attribute) {
                     readers.add(eval);
                 }
             }
         });
-        assertThat(query + " must define c as a read of the chunk column", readers, hasSize(1));
+        assertThat(query + " must define c as a read of a column", readers, hasSize(1));
         Eval reader = readers.getFirst();
+        Alias c = reader.fields().stream().filter(a -> a.name().equals("c")).findFirst().orElseThrow();
+        Attribute read = (Attribute) c.child();
+        if (chunks.stream().anyMatch(chunk -> chunk.id().equals(read.id()))) {
+            assertOneChunkColumn(query, plan, chunks, reader, c);
+        } else {
+            assertMergedChunkColumns(query, plan, chunks, reader, read);
+        }
+    }
+
+    /**
+     * {@code c} reads the one chunk column. The column is the stored {@code body} field of the relation it sits in, and that
+     * relation is the one the call's rows come from: below the {@code EVAL} that defines {@code c}, and in the {@code FORK} branch
+     * that holds the call. A rewrite that adds the column but leaves {@code c} as a null or reads another column fails here.
+     */
+    private static void assertOneChunkColumn(String query, LogicalPlan plan, List<FieldAttribute> chunks, Eval reader, Alias c) {
+        assertThat(query, chunks, hasSize(1));
+        FieldAttribute chunk = chunks.getFirst();
+        EsRelation relation = relationOutputting(plan, chunk);
         assertTrue(query + " must read the chunk column from the relation that holds it", reader.child().anyMatch(n -> n == relation));
-        assertThat(query, plan.output().stream().filter(a -> a.name().equals("c")).toList(), hasSize(1));
         if (plan.anyMatch(Fork.class::isInstance) == false) {
-            Alias c = reader.fields().stream().filter(a -> a.name().equals("c")).findFirst().orElseThrow();
             assertThat(query, plan.output().stream().filter(a -> a.name().equals("c")).findFirst().orElseThrow().id(), equalTo(c.id()));
         }
         plan.forEachDown(Fork.class, fork -> {
@@ -454,8 +496,55 @@ public class TopSnippetsChunksLineageTests extends AnalyzerTestCase {
             assertThat(query + " must hold the chunk column in the branch that calls it", branches, hasSize(1));
             assertTrue(query, branches.getFirst().anyMatch(n -> n == reader));
         });
+        assertIsTheBodyOf(query, chunk, relation);
+    }
 
-        // The stored field the column is derived from: the mapped body of the same relation, not a sibling field.
+    /**
+     * Every branch of these queries reads {@code body}, so each has a chunk column of its own, on its own relation, with one name
+     * and one config. The {@code FORK} outputs that name as a hidden reference, and {@code c} reads that reference, or after
+     * {@code FUSE} the copy {@code FUSE} keeps of it: a hidden alias of the {@code FUSE} aggregation that takes any value of the
+     * reference. A rewrite that adds the column to only one branch, or names the columns apart, fails here.
+     */
+    private static void assertMergedChunkColumns(String query, LogicalPlan plan, List<FieldAttribute> chunks, Eval reader, Attribute read) {
+        List<Fork> forks = plan.collect(Fork.class);
+        assertThat(query, forks, hasSize(1));
+        Fork fork = forks.getFirst();
+        assertTrue(query + " must call it after the FORK", reader.child().anyMatch(n -> n == fork));
+        assertThat(query + " must add a column to every branch", chunks, hasSize(fork.children().size()));
+        for (LogicalPlan branch : fork.children()) {
+            assertThat(query, chunkColumns(branch), hasSize(1));
+            FieldAttribute chunk = chunkColumns(branch).getFirst();
+            assertIsTheBodyOf(query, chunk, relationOutputting(branch, chunk));
+            assertTrue(query, chunk.synthetic());
+        }
+        assertThat(query + " must name every branch column alike", chunks.stream().map(Attribute::name).distinct().toList(), hasSize(1));
+        assertThat(query, chunks.stream().map(FieldAttribute::id).distinct().toList(), hasSize(chunks.size()));
+        assertThat(
+            query + " must give every branch one config",
+            chunks.stream().map(FieldAttribute::field).distinct().toList(),
+            hasSize(1)
+        );
+
+        String name = chunks.getFirst().name();
+        List<Attribute> merged = fork.output().stream().filter(a -> a.name().equals(name)).toList();
+        assertThat(query + " must merge the branch columns", merged, hasSize(1));
+        Attribute forked = merged.getFirst();
+        assertTrue(query, forked.synthetic());
+        if (read.id().equals(forked.id())) {
+            return;
+        }
+        List<Aggregate> fuse = plan.collect(Aggregate.class, aggregate -> aggregate.outputSet().contains(read));
+        assertThat(query + " must read the FORK column or what FUSE keeps of it", fuse, hasSize(1));
+        assertThat(query, fuse.getFirst().child(), instanceOf(FuseScoreEval.class));
+        Alias kept = (Alias) fuse.getFirst().aggregates().stream().filter(a -> a.id().equals(read.id())).findFirst().orElseThrow();
+        assertTrue(query, kept.synthetic());
+        assertThat(query, kept.name(), equalTo(name));
+        First first = (First) kept.child();
+        assertThat(query, ((Attribute) first.field()).id(), equalTo(forked.id()));
+    }
+
+    /** The stored field the column is derived from: the mapped body of the same relation, not a sibling field. */
+    private static void assertIsTheBodyOf(String query, FieldAttribute chunk, EsRelation relation) {
         FieldAttribute body = relation.output()
             .stream()
             .filter(a -> a instanceof FieldAttribute f && f.synthetic() == false && f.fieldName().string().equals("body"))

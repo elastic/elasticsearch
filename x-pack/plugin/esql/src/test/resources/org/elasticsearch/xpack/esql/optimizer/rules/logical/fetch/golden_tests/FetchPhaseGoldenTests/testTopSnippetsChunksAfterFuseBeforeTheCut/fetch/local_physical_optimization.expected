@@ -1,0 +1,38 @@
+ProjectExec[[title{r}#0, $$body$chunks$0{r$}#1 AS chunks#2]]
+\_FetchExec[_doc{r}#3,[$$body$chunks$0{f$}#1],semantic_chunks,{=[]},null]
+  \_TopNExec[[Order[_score{r}#4,DESC,FIRST]],10[INTEGER],null]
+    \_AggregateExec[[_id{r}#5, _index{r}#6],[FIRSTDOCID(_doc{f}#7,true[BOOLEAN],PT0S[TIME_DURATION]) AS _doc#3, SUM(_score{m}#8,true[BOOLEAN],PT0S[TIME_DURATION],compensated[KEYWORD],long_overflow_warn[KEYWORD]) AS _score#4, FIRST(title{r}#9,$$$FIRST$1{r$}#10,ISNOTNULL(title{r}#9),PT0S[TIME_DURATION]) AS title#0],SINGLE,[_id{r}#5, _index{r}#6, $$_doc$_doc{r}#11, $$_score$value{r}#12, $$_score$delta{r}#13, $$_score$seen{r}#14, $$title$observed{r}#15, $$title$values{r}#16],null]
+      \_EvalExec[[null[NULL] AS $$$FIRST$1#10]]
+        \_FuseScoreEvalExec[_score{m}#8,_fork{r}#17,RrfConfig[rankConstant=60.0, weights={}]]
+          \_MergeExec[[_doc{f}#7, title{r}#9, _id{r}#5, _index{r}#6, _score{m}#8, _fork{r}#17],FORK]
+            |_ProjectExec[[_doc{f}#18, title{f}#19, _id{m}#20, _index{m}#21, _score{m}#22, _fork{r}#23]]
+            | \_EvalExec[[fork1[KEYWORD] AS _fork#23]]
+            |   \_TopNExec[[Order[title{f}#19,ASC,LAST]],20[INTEGER],null]
+            |     \_ExchangeExec[[_doc{f}#18, title{f}#19, _id{m}#20, _index{m}#21, _score{m}#22],false]
+            |       \_ProjectExec[[_doc{f}#18, title{f}#19, _id{m}#20, _index{m}#21, _score{m}#22]]
+            |         \_FieldExtractExec[[title{f}#19, _id{m}#20, _index{m}#21]<[],[],[]>,_doc{f}#18]
+            |           \_EsQueryExec[semantic_chunks], indexMode[standard], [_doc{f}#18, _score{m}#22], limit[20], sort[[FieldSort[field=title{f}#19, direction=ASC, nulls=LAST]]] estimatedRowSize[166] queryBuilderAndTags [[QueryBuilderAndTags[query={
+  "exists" : {
+    "field" : "title",
+    "boost" : 0.0
+  }
+}, tags=[]]]]
+            \_ProjectExec[[_doc{f}#24, title{f}#25, _id{m}#26, _index{m}#27, _score{m}#28, _fork{r}#29]]
+              \_EvalExec[[fork2[KEYWORD] AS _fork#29]]
+                \_TopNExec[[Order[title{f}#25,ASC,LAST]],20[INTEGER],null]
+                  \_ExchangeExec[[_doc{f}#24, title{f}#25, _id{m}#26, _index{m}#27, _score{m}#28],false]
+                    \_ProjectExec[[_doc{f}#24, title{f}#25, _id{m}#26, _index{m}#27, _score{m}#28]]
+                      \_FieldExtractExec[[title{f}#25, _id{m}#26, _index{m}#27]<[],[],[]>,_doc{f}#24]
+                        \_EsQueryExec[semantic_chunks], indexMode[standard], [_doc{f}#24, _score{m}#28], limit[20], sort[[FieldSort[field=title{f}#25, direction=ASC, nulls=LAST]]] estimatedRowSize[166] queryBuilderAndTags [[QueryBuilderAndTags[query={
+  "bool" : {
+    "must_not" : [
+      {
+        "exists" : {
+          "field" : "title",
+          "boost" : 0.0
+        }
+      }
+    ],
+    "boost" : 0.0
+  }
+}, tags=[]]]]

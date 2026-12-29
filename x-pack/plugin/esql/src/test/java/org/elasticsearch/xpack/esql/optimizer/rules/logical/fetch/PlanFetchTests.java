@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.core.enrich.EnrichPolicy;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerTests;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlightIndexKey;
 import org.elasticsearch.xpack.esql.approximation.ApproximationPlan;
@@ -42,11 +43,13 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
+import org.elasticsearch.xpack.esql.core.type.SemanticChunksEsField;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.First;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.FirstDocId;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToString;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.TopSnippets;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
@@ -97,6 +100,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
@@ -104,6 +108,7 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.sameInstance;
+import static org.hamcrest.Matchers.startsWith;
 
 public class PlanFetchTests extends ESTestCase {
 
@@ -708,7 +713,8 @@ public class PlanFetchTests extends ESTestCase {
                 "no large column",
                 PlanFetch.class.getCanonicalName(),
                 Level.DEBUG,
-                "fetch phase not planned: the fetch loads no [_source] or [text] field, so it saves too little to pay for its round trip"
+                "fetch phase not planned: the fetch loads no [_source], [text] field or semantic chunks, so it saves too little to pay"
+                    + " for its round trip"
             )
         );
         assertThat("the plan can use the fetch phase", plan(query, ALWAYS).collect(FetchExec.class), hasSize(1));
@@ -738,6 +744,130 @@ public class PlanFetchTests extends ESTestCase {
         );
         assertThat("the plan can use the fetch phase", plan(fewer, ALWAYS).collect(FetchExec.class), hasSize(1));
         assertThat("twice is enough", plan(Strings.format(query, 10), AUTO).collect(FetchExec.class), hasSize(1));
+    }
+
+    /**
+     * {@code TOP_SNIPPETS} chunks after {@code FUSE}: two branches over {@code semantic_chunks} that keep the given rows, a cut of
+     * ten after {@code FUSE}, and the chunks of the winners.
+     */
+    private static final String CHUNKS_AFTER_FUSE = "FROM semantic_chunks METADATA _id, _index, _score"
+        + " | FORK (WHERE title IS NOT NULL | SORT title | LIMIT %s) (WHERE title IS NULL | SORT title | LIMIT %s)"
+        + " | FUSE | SORT _score DESC | LIMIT 10"
+        + " | EVAL chunks = TOP_SNIPPETS(body, \"dragons\") | KEEP title, chunks";
+
+    /**
+     * The rule gives each branch a chunk column and {@code FUSE} keeps any value of it, so the fetch loads the chunks for the ten
+     * winners under the id of that copy, which no relation declares. The branch roots, the {@code FORK} and the aggregation no
+     * longer carry them, so no branch scores its rows.
+     */
+    public void testFuseFetchesTheChunksOfTheWinners() {
+        assumeQuerySnapshot();
+        assumeChunkColumns();
+        LogicalPlan plan = semanticChunksPlan(Strings.format(CHUNKS_AFTER_FUSE, 50, 50), ALWAYS);
+
+        List<Attribute> chunks = chunksOf(single(plan, Fetch.class));
+        assertThat(chunks, hasSize(1));
+        assertThat(chunks.getFirst().name(), equalTo("$$body$chunks$1"));
+        for (EsRelation relation : plan.collect(EsRelation.class)) {
+            assertThat(relation.output().stream().map(Attribute::id).toList(), not(hasItem(chunks.getFirst().id())));
+        }
+        Fork fork = single(plan, Fork.class);
+        assertThat(names(fork.output()), everyItem(not(startsWith("$$"))));
+        for (LogicalPlan branch : fork.children()) {
+            assertThat(names(branch.output()), everyItem(not(startsWith("$$"))));
+        }
+        Aggregate fuse = single(plan, Aggregate.class);
+        assertThat(names(fuse.output()), everyItem(not(startsWith("$$body"))));
+    }
+
+    /** With {@code AUTO}, a {@code FUSE} that fetches the chunks of a {@code semantic_text} field gets the fetch phase. */
+    public void testAutoFetchesAFuseThatDefersSemanticChunks() {
+        assumeQuerySnapshot();
+        assumeChunkColumns();
+        assertThat(chunksOf(single(semanticChunksPlan(Strings.format(CHUNKS_AFTER_FUSE, 50, 50), AUTO), Fetch.class)), hasSize(1));
+    }
+
+    /** The branches still have to keep twice the rows of the cut for {@code AUTO} to fetch the chunks. */
+    public void testAutoKeepsAFuseWithChunksEagerWhenBranchesKeepFewRows() {
+        assumeQuerySnapshot();
+        assumeChunkColumns();
+        String query = Strings.format(CHUNKS_AFTER_FUSE, 4, 5);
+        assertThat(semanticChunksPlan(query, AUTO).collect(Fetch.class), empty());
+        assertThat(chunksOf(single(semanticChunksPlan(query, ALWAYS), Fetch.class)), hasSize(1));
+    }
+
+    /**
+     * The chunks of one field with two configs are two columns of the document: another number of chunks, query or tags gives
+     * other values. A position whose branches hold such columns stays eager, and the other columns are still fetched.
+     */
+    public void testForkChunkColumnsWithAnotherConfigStayEager() {
+        assumeQuerySnapshot();
+        Fetch sameConfig = single(applyTo(forkOfChunks(3, 3)), Fetch.class);
+        assertThat(names(sameConfig.fetchedAttributes()), equalTo(List.of("message", "$$body$chunks$1")));
+
+        Fetch otherConfig = single(applyTo(forkOfChunks(3, 5)), Fetch.class);
+        assertThat(names(otherConfig.fetchedAttributes()), equalTo(List.of("message")));
+    }
+
+    /**
+     * A branch without {@code body} fills the chunk column with nulls once the branches are aligned, so the column is not one the
+     * branches all defer. It stays eager, and {@code FUSE} keeps its copy.
+     */
+    public void testABranchThatNullFillsTheChunksKeepsThemEager() {
+        assumeQuerySnapshot();
+        assumeChunkColumns();
+        LogicalPlan plan = semanticChunksPlan(
+            "FROM semantic_chunks METADATA _id, _index, _score"
+                + " | FORK (WHERE title IS NOT NULL | SORT title | LIMIT 50 | KEEP title, _id, _index, _score)"
+                + " (WHERE title IS NULL | SORT title | LIMIT 50)"
+                + " | FUSE | SORT _score DESC | LIMIT 10"
+                + " | EVAL chunks = TOP_SNIPPETS(body, \"dragons\") | KEEP title, chunks",
+            ALWAYS
+        );
+        assertChunksStayEager(plan);
+    }
+
+    /** A filter on the chunks between {@code FUSE} and the cut reads them before the fetch, so they stay eager. */
+    public void testAChunkColumnReadBetweenFuseAndTheCutStaysEager() {
+        assumeQuerySnapshot();
+        assumeChunkColumns();
+        LogicalPlan plan = semanticChunksPlan(
+            "FROM semantic_chunks METADATA _id, _index, _score"
+                + " | FORK (WHERE title IS NOT NULL | SORT title | LIMIT 50) (WHERE title IS NULL | SORT title | LIMIT 50)"
+                + " | FUSE | EVAL chunks = TOP_SNIPPETS(body, \"dragons\") | WHERE MV_COUNT(chunks) > 0"
+                + " | SORT _score DESC | LIMIT 10 | KEEP title, chunks",
+            ALWAYS
+        );
+        assertChunksStayEager(plan);
+    }
+
+    private static void assertChunksStayEager(LogicalPlan plan) {
+        for (Fetch fetch : plan.collect(Fetch.class)) {
+            assertThat(chunksOf(fetch), empty());
+        }
+        Aggregate fuse = single(plan, Aggregate.class);
+        assertThat("FUSE keeps its copy of the chunks", names(fuse.output()), hasItem("$$body$chunks$1"));
+    }
+
+    /**
+     * A hand-built {@code FORK} of two branches whose chunk columns of {@code body} have the given number of chunks, and that
+     * pass {@code message} and the sort key on. Each branch cuts its rows, and the cut after the merge returns
+     * {@code message} and the chunks.
+     */
+    private static LogicalPlan forkOfChunks(int firstNumChunks, int secondNumChunks) {
+        List<LogicalPlan> branches = new ArrayList<>();
+        for (int numChunks : List.of(firstNumChunks, secondNumChunks)) {
+            FieldAttribute message = field("message", DataType.KEYWORD);
+            FieldAttribute sort = field("sort", DataType.LONG);
+            EsField body = new EsField("body", DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
+            SemanticChunksEsField config = new SemanticChunksEsField(body, numChunks, true, null, "dragons", null, Source.EMPTY);
+            FieldAttribute chunks = new FieldAttribute(Source.EMPTY, null, null, "$$body$chunks$1", config, true);
+            EsRelation relation = relation(List.of(message, chunks, sort), Map.of("", List.of("idx")));
+            branches.add(new Project(Source.EMPTY, topN(relation, sort), List.of(message, chunks, sort)));
+        }
+        Fork fork = new Fork(Source.EMPTY, branches, MergePlan.outputUnion(branches));
+        List<Attribute> merged = fork.output();
+        return new Project(Source.EMPTY, topN(fork, merged.get(2)), List.of(merged.get(0), merged.get(1)));
     }
 
     /**
@@ -1501,6 +1631,26 @@ public class PlanFetchTests extends ESTestCase {
         LogicalPlan topN = logicalPlan(BASIC, ALWAYS);
         assertThat(topN.collect(Fetch.class), hasSize(1));
         assertFalse("the fetch after a plain TopN keeps its own contexts", QuerySnapshots.needed(topN, TransportVersion.current()));
+    }
+
+    private static void assumeChunkColumns() {
+        assumeTrue("semantic chunks columns are snapshot-only", TopSnippets.TYPE_OPTION_ENABLED);
+    }
+
+    /** The chunk columns {@code fetch} loads. */
+    private static List<Attribute> chunksOf(Fetch fetch) {
+        return fetch.fetchedAttributes()
+            .stream()
+            .filter(a -> a instanceof FieldAttribute f && f.field() instanceof SemanticChunksEsField)
+            .toList();
+    }
+
+    /** {@code semantic_chunks}, where {@code body} is {@code semantic_text} and {@code title} is {@code keyword}, on one local shard. */
+    private static LogicalPlan semanticChunksPlan(String query, EsqlFlags flags) {
+        TestAnalyzer analyzer = EsqlTestUtils.analyzer()
+            .addIndex(AnalyzerTestUtils.loadMappingWithSemanticText("mapping-semantic_chunks.json", "semantic_chunks"))
+            .minimumTransportVersion(TransportVersion.current());
+        return new TestPlannerOptimizer(configuration(Settings.EMPTY), analyzer.buildAnalyzer(), flags).logicalPlan(query);
     }
 
     /** The fetch of a {@code FORK} reads the query's snapshot, which exists only behind its feature flag. */

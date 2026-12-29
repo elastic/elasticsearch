@@ -104,6 +104,8 @@ public class TopSnippets extends EsqlScalarFunction
         .ternary(TopSnippets::new)
         // The type option is snapshot-only until released.
         .snapshotCapabilities("semantic_chunks")
+        // Stored chunks after FORK, and after FUSE by the document, instead of a fallback to lexical snippets.
+        .snapshotCapabilities("semantic_chunks_after_fork")
         .name("top_snippets");
 
     static final int DEFAULT_NUM_SNIPPETS = 5;

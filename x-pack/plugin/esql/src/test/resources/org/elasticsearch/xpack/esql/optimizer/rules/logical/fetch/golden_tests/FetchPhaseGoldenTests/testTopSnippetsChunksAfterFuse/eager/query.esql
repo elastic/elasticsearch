@@ -1,0 +1,8 @@
+FROM semantic_chunks METADATA _id, _index, _score
+| FORK ( WHERE title IS NOT NULL | SORT title | LIMIT 20 )
+       ( WHERE title IS NULL | SORT title | LIMIT 20 )
+| FUSE
+| SORT _score DESC
+| LIMIT 10
+| EVAL chunks = TOP_SNIPPETS(body, "dragons", {"num_snippets": 2})
+| KEEP title, chunks

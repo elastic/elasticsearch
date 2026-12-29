@@ -402,11 +402,11 @@ public class RBACEngine implements AuthorizationEngine {
                     return SubscribableListener.newSucceeded(IndexAuthorizationResult.ALLOW_NO_INDICES);
                 }
             } else if (EsqlStreamActionNames.ESQL_STREAM_DELETE_ACTION_NAME.equals(action)) {
-                // The stream delete action has no owner check yet, so no caller may use it. Adding the check has to enable it here.
+                // Enabling cancellation must not also grant permission to delete the stored result.
                 return SubscribableListener.newSucceeded(IndexAuthorizationResult.DENIED);
             } else if (isStreamRelatedAction(action)) {
-                // The request carries a stream id and no indices. The caller needs the privilege for the action on some index, as for the
-                // other ES|QL actions; that it owns the stream is checked by the transport action.
+                // The request carries a stream id and no indices. The caller needs the action on some index. The transport action
+                // checks ownership, which cancel_task can override for cancellation but not for reading the stream.
                 return SubscribableListener.newSucceeded(
                     role.checkIndicesAction(action) ? IndexAuthorizationResult.ALLOW_NO_INDICES : IndexAuthorizationResult.DENIED
                 );
@@ -1188,7 +1188,8 @@ public class RBACEngine implements AuthorizationEngine {
     }
 
     private static boolean isStreamRelatedAction(String action) {
-        return action.equals(EsqlStreamActionNames.ESQL_STREAM_GET_RESULT_ACTION_NAME);
+        return action.equals(EsqlStreamActionNames.ESQL_STREAM_GET_RESULT_ACTION_NAME)
+            || action.equals(EsqlStreamActionNames.ESQL_STREAM_CANCEL_ACTION_NAME);
     }
 
     static final class AuthorizedIndices implements AuthorizationEngine.AuthorizedIndices {

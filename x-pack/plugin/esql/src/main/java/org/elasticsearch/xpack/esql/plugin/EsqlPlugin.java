@@ -105,11 +105,13 @@ import org.elasticsearch.xpack.esql.action.EsqlResolveDatasetAction;
 import org.elasticsearch.xpack.esql.action.EsqlResolveFieldsAction;
 import org.elasticsearch.xpack.esql.action.EsqlResolveViewAction;
 import org.elasticsearch.xpack.esql.action.EsqlSearchShardsAction;
+import org.elasticsearch.xpack.esql.action.EsqlStreamCancelAction;
 import org.elasticsearch.xpack.esql.action.EsqlStreamDeleteAction;
 import org.elasticsearch.xpack.esql.action.EsqlStreamGetResultAction;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryAction;
 import org.elasticsearch.xpack.esql.action.PreparedEsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.RestEsqlAsyncQueryAction;
+import org.elasticsearch.xpack.esql.action.RestEsqlCancelStreamAction;
 import org.elasticsearch.xpack.esql.action.RestEsqlDeleteAsyncResultAction;
 import org.elasticsearch.xpack.esql.action.RestEsqlDeleteStreamResultAction;
 import org.elasticsearch.xpack.esql.action.RestEsqlGetAsyncResultAction;
@@ -993,6 +995,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 new ActionHandler(EsqlStreamQueryAction.INSTANCE, TransportEsqlStreamQueryAction.class),
                 new ActionHandler(EsqlStreamInternalQueryAction.INSTANCE, TransportEsqlStreamInternalQueryAction.class),
                 new ActionHandler(EsqlStreamGetResultAction.INSTANCE, TransportEsqlStreamGetResultsAction.class),
+                new ActionHandler(EsqlStreamCancelAction.INSTANCE, TransportEsqlStreamCancelAction.class),
                 new ActionHandler(EsqlStreamDeleteAction.INSTANCE, TransportEsqlStreamDeleteAction.class),
                 new ActionHandler(EsqlAsyncGetResultAction.INSTANCE, TransportEsqlAsyncGetResultsAction.class),
                 new ActionHandler(EsqlStatsAction.INSTANCE, TransportEsqlStatsAction.class),
@@ -1145,9 +1148,10 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                     streamMetrics.get()
                 )
             );
-            // A stream can be read or deleted only where it can be created, and only when its results are stored.
+            // A stream can be read, cancelled or deleted only where it can be created, and only when its results are stored.
             if (EsqlStreamResultsIndexDescriptor.FEATURE_FLAG.isEnabled()) {
                 handlers.add(new RestEsqlGetStreamResultAction());
+                handlers.add(new RestEsqlCancelStreamAction());
                 handlers.add(new RestEsqlDeleteStreamResultAction());
             }
         }

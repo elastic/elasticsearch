@@ -419,25 +419,54 @@ public abstract class BlockArrowFormatter {
                     int start = block.getFirstValueIndex(position);
                     int end = start + block.getValueCount(position);
                     if (end - start == 1) {
-                        convertAndAppend(builder, block, start, scratch);
+                        BytesRef converted = convert(block, start, scratch);
+                        if (converted == null) {
+                            builder.appendNull();
+                        } else {
+                            builder.appendBytesRef(converted);
+                        }
                         continue;
                     }
-                    builder.beginPositionEntry();
-                    for (int valueIndex = start; valueIndex < end; valueIndex++) {
-                        convertAndAppend(builder, block, valueIndex, scratch);
-                    }
-                    builder.endPositionEntry();
+                    appendMultivaluedPosition(builder, block, start, end, scratch);
                 }
                 return builder.build();
             }
         }
 
-        private void convertAndAppend(BytesRefBlock.Builder builder, BytesRefBlock block, int valueIndex, BytesRef scratch) {
+        /**
+         * Converts one value. Returns {@code null} when the converter has no value to give, for example a {@code _source}
+         * that is not valid content of any supported type; callers must treat that as an absent value.
+         */
+        private BytesRef convert(BytesRefBlock block, int valueIndex, BytesRef scratch) {
             BytesRef bytes = block.getBytesRef(valueIndex, scratch);
-            if (bytes.length != 0) {
-                bytes = valueConverter.apply(bytes, scratch);
+            if (bytes.length == 0) {
+                return bytes;
             }
-            builder.appendBytesRef(bytes);
+            return valueConverter.apply(bytes, scratch);
+        }
+
+        /**
+         * Appends a multivalued position, dropping values the converter returns {@code null} for. A position left with no
+         * values becomes null.
+         */
+        private void appendMultivaluedPosition(BytesRefBlock.Builder builder, BytesRefBlock block, int start, int end, BytesRef scratch) {
+            boolean opened = false;
+            for (int valueIndex = start; valueIndex < end; valueIndex++) {
+                BytesRef converted = convert(block, valueIndex, scratch);
+                if (converted == null) {
+                    continue;
+                }
+                if (opened == false) {
+                    builder.beginPositionEntry();
+                    opened = true;
+                }
+                builder.appendBytesRef(converted);
+            }
+            if (opened) {
+                builder.endPositionEntry();
+            } else {
+                builder.appendNull();
+            }
         }
     }
 

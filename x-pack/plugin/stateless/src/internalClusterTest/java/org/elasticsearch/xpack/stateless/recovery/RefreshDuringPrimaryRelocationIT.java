@@ -9,6 +9,9 @@ package org.elasticsearch.xpack.stateless.recovery;
 
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.action.admin.indices.refresh.TransportUnpromotableShardRefreshAction;
+import org.elasticsearch.action.support.WriteRequest;
+import org.elasticsearch.cluster.action.shard.FailedShardEntry;
+import org.elasticsearch.cluster.action.shard.ShardStateAction;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.xpack.stateless.AbstractStatelessPluginIntegTestCase;
@@ -19,6 +22,7 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitC
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.not;
 
 public class RefreshDuringPrimaryRelocationIT extends AbstractStatelessPluginIntegTestCase {
     private static final String UNPROMOTABLE_REFRESH_ACTION = TransportUnpromotableShardRefreshAction.NAME + "[u]";
@@ -89,5 +93,88 @@ public class RefreshDuringPrimaryRelocationIT extends AbstractStatelessPluginInt
         assertThat(refreshResponse.getSuccessfulShards(), equalTo(1));
         assertThat(refreshResponse.getFailedShards(), equalTo(1));
         assertThat(refreshResponse.getShardFailures().getFirst().reason(), containsString("simulated search shard failure"));
+    }
+
+    public void testWriteWithPendingRefreshDoesNotBlockPrimaryRelocation() {
+        startMasterOnlyNode();
+        final var sourceNode = startIndexNode();
+        final var searchNode = startSearchNode();
+        final var indexName = randomIdentifier();
+        createIndex(indexName, indexSettings(1, 1).build());
+        ensureGreen(indexName);
+
+        final var refreshReachedSearchNode = new CountDownLatch(1);
+        final var releaseRefresh = new CountDownLatch(1);
+        MockTransportService.getInstance(searchNode)
+            .addRequestHandlingBehavior(UNPROMOTABLE_REFRESH_ACTION, (handler, request, channel, task) -> {
+                refreshReachedSearchNode.countDown();
+                safeAwait(releaseRefresh);
+                handler.messageReceived(request, channel, task);
+            });
+        final var bulkFuture = client().prepareBulk()
+            .add(client().prepareIndex(indexName).setSource("field", "value"))
+            .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+            .execute();
+        safeAwait(refreshReachedSearchNode);
+
+        final var targetNode = startIndexNode();
+        updateIndexSettings(Settings.builder().put("index.routing.allocation.exclude._name", sourceNode), indexName);
+        ensureGreen(indexName);
+        assertThat(findIndexShard(indexName).routingEntry().currentNodeId(), equalTo(getNodeId(targetNode)));
+        assertFalse(bulkFuture.isDone());
+
+        releaseRefresh.countDown();
+        final var bulkResponse = safeGet(bulkFuture);
+        assertNoFailures(bulkResponse);
+        assertTrue(bulkResponse.getItems()[0].getResponse().forcedRefresh());
+        assertHitCount(prepareSearch(indexName).setTrackTotalHits(true), 1);
+    }
+
+    public void testWriteWithSearchShardRefreshFailureAfterPrimaryRelocation() throws Exception {
+        startMasterOnlyNode();
+        final var sourceNode = startIndexNode();
+        final var searchNode = startSearchNode();
+        final var indexName = randomIdentifier();
+        createIndex(indexName, indexSettings(1, 1).build());
+        ensureGreen(indexName);
+
+        final var refreshReachedSearchNode = new CountDownLatch(1);
+        final var releaseRefresh = new CountDownLatch(1);
+        MockTransportService.getInstance(searchNode)
+            .addRequestHandlingBehavior(UNPROMOTABLE_REFRESH_ACTION, (handler, request, channel, task) -> {
+                refreshReachedSearchNode.countDown();
+                safeAwait(releaseRefresh);
+                channel.sendResponse(new ElasticsearchException("simulated search shard failure"));
+            });
+        final var bulkFuture = client().prepareBulk()
+            .add(client().prepareIndex(indexName).setSource("field", "value"))
+            .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+            .execute();
+        safeAwait(refreshReachedSearchNode);
+
+        final var targetNode = startIndexNode();
+        updateIndexSettings(Settings.builder().put("index.routing.allocation.exclude._name", sourceNode), indexName);
+        ensureGreen(indexName);
+        assertThat(findIndexShard(indexName).routingEntry().currentNodeId(), equalTo(getNodeId(targetNode)));
+        assertFalse(bulkFuture.isDone());
+        final var searchShardAllocationId = findSearchShard(indexName).routingEntry().allocationId().getId();
+        final var sourceFailedSearchShard = new CountDownLatch(1);
+        MockTransportService.getInstance(sourceNode).addSendBehavior((connection, requestId, action, request, options) -> {
+            if (ShardStateAction.SHARD_FAILED_ACTION_NAME.equals(action)
+                && request instanceof FailedShardEntry entry
+                && entry.getAllocationId().equals(searchShardAllocationId)) {
+                sourceFailedSearchShard.countDown();
+            }
+            connection.sendRequest(requestId, action, request, options);
+        });
+
+        releaseRefresh.countDown();
+        assertNoFailures(safeGet(bulkFuture));
+        safeAwait(sourceFailedSearchShard);
+        // the source node failed the search shard, which is then recovered as a new allocation
+        assertBusy(
+            () -> assertThat(findSearchShard(indexName).routingEntry().allocationId().getId(), not(equalTo(searchShardAllocationId)))
+        );
+        ensureGreen(indexName);
     }
 }

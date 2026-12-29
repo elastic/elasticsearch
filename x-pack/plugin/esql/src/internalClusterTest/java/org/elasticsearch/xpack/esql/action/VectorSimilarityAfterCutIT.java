@@ -474,6 +474,20 @@ public class VectorSimilarityAfterCutIT extends AbstractEsqlIntegTestCase {
         assertScores(run);
     }
 
+    /** A filter between the cut and the score only drops rows, so the fetch still computes the score. */
+    public void testFetchComputesTheScoreBelowAFilter() {
+        String query = scoreAfterFuse(INDEX).replace(" | EVAL s =", " | WHERE unique_sort > 20 | EVAL s =");
+        Settings fetch = Settings.builder().put(QueryPragmas.FETCH_PHASE.getKey(), true).build();
+        Run run = profiled(query, true, fetch);
+        assertThat(run.fetched(), equalTo(10L));
+        assertOnlyTheScoreIsLoaded(run);
+        assertThat(run.rows(), equalTo(profiled(query, false).rows()));
+        for (List<Object> row : run.rows()) {
+            assertThat(((Number) row.get(0)).intValue(), greaterThan(20));
+            assertThat(((Number) row.get(2)).doubleValue(), closeTo(cosine(((Number) row.get(0)).intValue()), 1e-5));
+        }
+    }
+
     /** A shard whose loader can't compute the score leaves it to an evaluator after the load, with the same rows. */
     public void testFetchEvaluatesTheScoreWhereTheLoaderCannot() throws IOException {
         String unindexed = "vector_unindexed";

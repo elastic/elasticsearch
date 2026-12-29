@@ -1279,7 +1279,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * the coordinator never builds them. A column that nothing else reads is no longer fetched.
      */
     private static LogicalPlan computeInTheFetch(LogicalPlan plan) {
-        LogicalPlan computing = plan.transformUp(Eval.class, eval -> eval.child() instanceof Fetch fetch ? absorb(eval, fetch) : eval);
+        LogicalPlan computing = plan.transformUp(Eval.class, PlanFetch::absorbIntoTheFetchBelow);
         if (computing == plan) {
             return plan;
         }
@@ -1298,6 +1298,30 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
                 fetch.originalIndices()
             )
         );
+    }
+
+    /**
+     * The {@code EVAL} computes the same columns above a {@code WHERE} or a {@code LIMIT} as below it, since they only drop rows
+     * and the {@code EVAL} works on one row at a time. So it moves below them, to the fetch.
+     */
+    private static LogicalPlan absorbIntoTheFetchBelow(Eval eval) {
+        List<UnaryPlan> rowDroppers = new ArrayList<>();
+        LogicalPlan below = eval.child();
+        while (below instanceof Filter || below instanceof Limit) {
+            rowDroppers.add((UnaryPlan) below);
+            below = ((UnaryPlan) below).child();
+        }
+        if (below instanceof Fetch fetch == false) {
+            return eval;
+        }
+        LogicalPlan absorbed = absorb(eval, (Fetch) below);
+        if (absorbed == eval) {
+            return eval;
+        }
+        for (int i = rowDroppers.size() - 1; i >= 0; i--) {
+            absorbed = rowDroppers.get(i).replaceChild(absorbed);
+        }
+        return absorbed;
     }
 
     private static LogicalPlan absorb(Eval eval, Fetch fetch) {

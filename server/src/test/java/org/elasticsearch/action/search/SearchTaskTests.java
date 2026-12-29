@@ -9,9 +9,11 @@
 
 package org.elasticsearch.action.search;
 
+import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.search.stats.CoordinatorSearchLoad;
 import org.elasticsearch.index.search.stats.SearchStatsSettings;
@@ -21,48 +23,40 @@ import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESSingleNodeTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
 
-import static org.hamcrest.Matchers.greaterThan;
-
 public class SearchTaskTests extends ESSingleNodeTestCase {
 
     /**
-     * An {@code _msearch} response listener starts the next search on the pool task that completed the previous one: its work is
-     * charged to its own indices, not to those of the search that just completed.
+     * An {@code _msearch} response listener starts the next search on the pool task that completed the previous one: the task is
+     * then charged to the indices of the next search, not to those of the search that just completed.
      */
     public void testASearchStartedByTheCompletionOfAnotherIsChargedToItsOwnIndices() throws Exception {
         CoordinatorSearchLoad node = new CoordinatorSearchLoad(
             new SearchStatsSettings(ClusterSettings.createBuiltInClusterSettings(Settings.EMPTY))
         );
-        Index first = new Index("first", "first-uuid");
-        Index second = new Index("second", "second-uuid");
-        SearchTask firstTask = searchTask(node, first);
-        SearchTask secondTask = searchTask(node, second);
+        SearchTask firstTask = searchTask(node, new Index("first", "first-uuid"));
+        SearchTask secondTask = searchTask(node, new Index("second", "second-uuid"));
         Executor executor = getInstanceFromNode(ThreadPool.class).executor(ThreadPool.Names.SEARCH);
 
-        PlainActionFuture<Void> done = new PlainActionFuture<>();
-        executor.execute(() -> {
-            try {
-                firstTask.attributeCoordinatorLoad();
-                firstTask.completeCoordinatorLoad();
-                // the listener of the first search starts the second one on the same thread
-                secondTask.attributeCoordinatorLoad();
-                secondTask.completeCoordinatorLoad();
-                done.onResponse(null);
-            } catch (Exception e) {
-                done.onFailure(e);
-            }
-        });
-        done.get();
+        PlainActionFuture<List<TaskLoadAttribution.Target>> targets = new PlainActionFuture<>();
+        executor.execute(ActionRunnable.supply(targets, () -> {
+            firstTask.attributeCoordinatorLoad();
+            TaskLoadAttribution.Target whileRunning = TaskLoadAttribution.target();
+            firstTask.completeCoordinatorLoad();
+            TaskLoadAttribution.Target afterCompleted = TaskLoadAttribution.target();
+            // the listener of the first search starts the second one on the same thread
+            secondTask.attributeCoordinatorLoad();
+            return Arrays.asList(whileRunning, afterCompleted, TaskLoadAttribution.target());
+        }));
 
-        assertBusy(() -> {
-            Map<Index, ?> byIndex = node.stats();
-            assertTrue("the second search is charged: " + byIndex, byIndex.containsKey(second));
-            assertThat(node.stats().get(second).getCoordinatorLoadRate(), greaterThan(0.0));
-        });
+        List<TaskLoadAttribution.Target> seen = targets.get();
+        assertSame(firstTask.coordinatorLoad(), seen.get(0));
+        assertNull(seen.get(1));
+        assertSame(secondTask.coordinatorLoad(), seen.get(2));
     }
 
     private static SearchTask searchTask(CoordinatorSearchLoad node, Index index) {

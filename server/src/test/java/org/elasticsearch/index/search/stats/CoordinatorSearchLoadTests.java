@@ -143,21 +143,22 @@ public class CoordinatorSearchLoadTests extends ESTestCase {
 
     public void testRatesBelowTheNoiseStillAddUpToTheLoadOfTheNode() {
         clock.addAndGet(TimeUnit.DAYS.toNanos(30));
+        // each index alone is under the noise, 10 of them are not
         int indices = randomIntBetween(10, 50);
         for (int i = 0; i < indices; i++) {
-            load.charge(
-                new Index("index-" + i, "uuid-" + i),
-                TimeUnit.MILLISECONDS.toNanos(1),
-                TimeUnit.MILLISECONDS.toNanos(1),
-                clock.get()
-            );
+            long nanos = TimeUnit.MILLISECONDS.toNanos(10);
+            load.charge(new Index("index-" + i, "uuid-" + i), nanos, nanos, clock.get());
         }
+        Map<Index, SearchStats.Stats> stats = load.stats();
+        assertThat(stats.size(), equalTo(indices));
+        double each = stats.values().iterator().next().getCoordinatorLoadRate();
+        assertThat(each, lessThan(CoordinatorSearchLoad.NEGLIGIBLE_RATE));
         double sum = 0;
-        for (SearchStats.Stats stats : load.stats().values()) {
-            assertThat(stats.getCoordinatorLoadRate(), lessThan(CoordinatorSearchLoad.NEGLIGIBLE_RATE));
-            sum += stats.getCoordinatorLoadRate();
+        for (SearchStats.Stats indexStats : stats.values()) {
+            assertThat(indexStats.getCoordinatorLoadRate(), closeTo(each, each * 1e-9));
+            sum += indexStats.getCoordinatorLoadRate();
         }
-        assertThat(load.stats().size(), equalTo(indices));
+        assertThat(sum, closeTo(indices * each, indices * each * 1e-9));
         assertThat(sum, greaterThan(CoordinatorSearchLoad.NEGLIGIBLE_RATE));
     }
 

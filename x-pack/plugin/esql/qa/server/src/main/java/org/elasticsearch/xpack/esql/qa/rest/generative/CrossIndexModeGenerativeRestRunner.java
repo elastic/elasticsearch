@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.CsvTestsDataLoader;
 import org.elasticsearch.xpack.esql.generator.Column;
 import org.elasticsearch.xpack.esql.generator.QueryExecuted;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator;
+import org.elasticsearch.xpack.esql.generator.command.pipe.SubqueryJoinGenerator;
 import org.elasticsearch.xpack.esql.generator.command.source.DualModeFromGenerator;
 import org.elasticsearch.xpack.esql.generator.command.source.FromGenerator;
 import org.junit.After;
@@ -582,6 +583,11 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
         }
         // Commands whose output order depends on per-segment or per-shard execution order.
         if ("sample".equals(cmdName) || "fork".equals(cmdName) || "change_point".equals(cmdName)) {
+            return false;
+        }
+        // The right side of a JOIN runs separately for each side. A subquery there always ends in an unsorted LIMIT and can sample,
+        // so the two sides may join different rows.
+        if (SubqueryJoinGenerator.SUBQUERY_JOIN.equals(cmdName)) {
             return false;
         }
         // DEDUP deduplicates rows by all column values. Columnar mode preserves MV fields in

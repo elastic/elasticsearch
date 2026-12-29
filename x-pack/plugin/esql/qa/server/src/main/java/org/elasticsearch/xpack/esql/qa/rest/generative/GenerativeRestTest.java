@@ -44,6 +44,7 @@ import org.elasticsearch.xpack.esql.generator.command.pipe.MvExpandGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.RegisteredDomainGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.RenameGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.StatsGenerator;
+import org.elasticsearch.xpack.esql.generator.command.pipe.SubqueryJoinGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.UriPartsGenerator;
 import org.elasticsearch.xpack.esql.generator.command.source.EqlGenerator;
 import org.elasticsearch.xpack.esql.generator.command.source.FromGenerator;
@@ -151,11 +152,30 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
             // form "[X] function/operator cannot be used after from <pattern>" (explicit index list) or
             // "cannot be used after FROM" (uppercase, when FROM * expands to include parquet indices).
             "(?:(?:\\[(?:KQL|QSTR|MATCH|MATCH_PHRASE|KNN)] function)|(?:\\[:\\] operator)) cannot be used after (?:FROM|from .+)",
+            // A FROM pattern that also matches datasets reads its columns from a union, so a search on a text column can't use
+            // the field's mapped analyzer and is rejected. The generator can't tell whether a wildcard matches datasets.
+            "(?:(?:\\[(?:MATCH|MATCH_PHRASE)] function)|(?:\\[:\\] operator)) cannot search column \\[.*\\] after subqueries in FROM",
             // https://github.com/elastic/elasticsearch/issues/159358
             // CHANGE_POINT + STATS + INLINE STATS causes the physical plan optimizer to lose the
             // $$field$converted_to$type reference that ExternalSourceResolver introduces when merging
             // schemas across heterogeneous sources (external parquet dataset + ES index).
-            ".*Plan \\[AggregateExec\\[.*optimized incorrectly due to missing references.*\\$\\$.*\\$converted_to\\$.*"
+            ".*Plan \\[AggregateExec\\[.*optimized incorrectly due to missing references.*\\$\\$.*\\$converted_to\\$.*",
+            // A LOOKUP JOIN on a dataset can't find its lookup index once a subquery reads an index. Only the lookup indices are
+            // allowed, so a dataset that fails to resolve, which is reported the same way, still fails the test.
+            // https://github.com/elastic/elasticsearch/issues/171753
+            "Unknown index \\[[^\\]]*_lookup\\]"
+        ),
+        GenerativeFeature.METRICS,
+        Set.of(
+            // A JOIN on a subquery can read the TS index with FROM. That isn't supported, but fails with a 500:
+            // https://github.com/elastic/elasticsearch/issues/171752
+            "index pattern '.*' found with different index mode"
+        ),
+        GenerativeFeature.PROMQL,
+        Set.of(
+            // A JOIN on a subquery can read the PROMQL index with FROM. That isn't supported, but fails with a 500:
+            // https://github.com/elastic/elasticsearch/issues/171752
+            "index pattern '.*' found with different index mode"
         ),
         GenerativeFeature.EQL,
         Set.of(
@@ -1242,6 +1262,21 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
                 Object highlightColumns = command.context().get(HighlightGenerator.HIGHLIGHT_COLUMNS);
                 if (highlightColumns instanceof List<?> highlightColumnList) {
                     highlightColumnList.forEach(name -> createdColumns.add((String) name));
+                }
+            }
+            case SubqueryJoinGenerator.SUBQUERY_JOIN -> {
+                // The right side is materialized, even when one of its columns shadows a mapped left column.
+                if (command.context().get(SubqueryJoinGenerator.RIGHT_COLUMNS) instanceof List<?> rightColumns) {
+                    rightColumns.forEach(name -> createdColumns.add((String) name));
+                }
+                // https://github.com/elastic/elasticsearch/issues/170923 adds a flattened sub-field to the right side too, where it
+                // replaces a left column of the same name, though it isn't one of the right columns. That happens even when every
+                // right column is a key, so every sub-field of a flattened field that the JOIN reads is marked.
+                if (command.context().get(SubqueryJoinGenerator.FLATTENED_FIELDS) instanceof List<?> flattened) {
+                    newSchema.stream()
+                        .map(Column::name)
+                        .filter(name -> flattened.stream().anyMatch(field -> name.startsWith(field + ".")))
+                        .forEach(createdColumns::add);
                 }
             }
             case LookupJoinGenerator.LOOKUP_JOIN -> {

@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.generator.command.pipe.LimitGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.MvExpandGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.SortGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.StatsGenerator;
+import org.elasticsearch.xpack.esql.generator.command.pipe.SubqueryJoinGenerator;
 import org.elasticsearch.xpack.esql.generator.command.source.FromGenerator;
 
 import java.util.List;
@@ -56,6 +57,13 @@ public class FullTextFunctionGeneratorTests extends ESTestCase {
 
     public void testFullTextWhenSubqueryHasNoInlineStats() {
         assertThat(FullTextFunctionGenerator.fullTextFunction(COLUMNS, List.of(FROM)), notNullValue());
+    }
+
+    public void testNoMatchAfterForkWhoseKeptBranchHasSubqueryJoin() {
+        assertThat(
+            FullTextFunctionGenerator.fullTextFunction(COLUMNS, List.of(FROM, fork(command(SubqueryJoinGenerator.SUBQUERY_JOIN)))),
+            nullValue()
+        );
     }
 
     private static CommandDescription command(String name) {

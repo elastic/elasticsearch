@@ -17,7 +17,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Builds a parenthesized subquery suitable for embedding in another query, e.g. {@code (FROM idx)}.
+ * Builds a pipeline suitable for embedding in another query.
  * Each command is run incrementally against the cluster; the pipeline stops appending once a result has an empty schema,
  * but the empty-schema subquery is still returned. Inner exceptions propagate unless the executor considers them allowed.
  */
@@ -30,12 +30,18 @@ public final class SubqueryGenerator {
     private SubqueryGenerator() {}
 
     /**
+     * @param sourceSchema the output of the subquery's FROM, before its other commands drop or rename any column
      * @param commands the commands of the subquery, for the outer query to check what it may generate after them
      */
-    public record SubqueryResult(String queryText, List<Column> outputSchema, List<CommandGenerator.CommandDescription> commands) {}
+    public record SubqueryResult(
+        String queryText,
+        List<Column> outputSchema,
+        List<Column> sourceSchema,
+        List<CommandGenerator.CommandDescription> commands
+    ) {}
 
     /**
-     * Returns a parenthesized subquery and its output schema.
+     * Returns the subquery body and its output schema so the caller can append a projection before enclosing it in parentheses.
      * Throws {@link AllowedGeneratorFailureException} if the inner pipeline failed with an allowed/known error
      * (as judged by {@link QueryExecutor#isAllowedFailure}), so callers can detect and propagate the
      * allowed-failure signal rather than silently swallowing it.
@@ -55,7 +61,7 @@ public final class SubqueryGenerator {
             logger.warn(() -> "Subquery generation failed for inner query [" + last.query() + "]", last.exception());
             throw ExceptionsHelper.convertToRuntime(last.exception());
         }
-        return new SubqueryResult("(" + last.query() + ")", inner.currentSchema(), List.copyOf(inner.previousCommands()));
+        return new SubqueryResult(last.query(), inner.currentSchema(), inner.sourceSchema, List.copyOf(inner.previousCommands()));
     }
 
     /**
@@ -67,6 +73,7 @@ public final class SubqueryGenerator {
         private final QueryExecutor queryExecutor;
         private final List<CommandGenerator.CommandDescription> previousCommands = new ArrayList<>();
         private List<Column> currentSchema = List.of();
+        private List<Column> sourceSchema = List.of();
         private QueryExecuted lastResult;
         private boolean continueExecuting = true;
 
@@ -80,11 +87,19 @@ public final class SubqueryGenerator {
             int depth = lastResult == null ? 0 : lastResult.depth();
             QueryExecuted result = queryExecutor.execute(fullQuery, depth);
             lastResult = result;
-            if (result.exception() != null || result.outputSchema() == null || result.outputSchema().isEmpty()) {
+            if (result.exception() != null) {
                 // Stop appending, but keep the last good schema (the columns the failing command operated on) so the
                 // allowed-failure check can resolve non-index-mapped fields, instead of being handed an empty schema.
                 continueExecuting = false;
                 return;
+            }
+            if (result.outputSchema() == null || result.outputSchema().isEmpty()) {
+                currentSchema = List.of();
+                continueExecuting = false;
+                return;
+            }
+            if (previousCommands.isEmpty()) {
+                sourceSchema = result.outputSchema();
             }
             previousCommands.add(current);
             // Track indexMapped flags like the top-level generation loop, so full-text functions inside the subquery

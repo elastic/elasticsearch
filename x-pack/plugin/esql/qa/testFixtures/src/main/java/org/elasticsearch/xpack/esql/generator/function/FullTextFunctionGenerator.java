@@ -17,6 +17,7 @@ import org.elasticsearch.xpack.esql.generator.command.pipe.LimitByGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.LimitGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.MvExpandGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.StatsGenerator;
+import org.elasticsearch.xpack.esql.generator.command.pipe.SubqueryJoinGenerator;
 import org.elasticsearch.xpack.esql.generator.command.source.FromGenerator;
 
 import java.util.ArrayList;
@@ -81,6 +82,15 @@ public final class FullTextFunctionGenerator {
             }
         }
         return true;
+    }
+
+    private static boolean isSubqueryJoin(CommandGenerator.CommandDescription command) {
+        return SubqueryJoinGenerator.SUBQUERY_JOIN.equals(command.commandName());
+    }
+
+    private static boolean forkKeepsSubqueryJoin(CommandGenerator.CommandDescription command) {
+        return ForkGenerator.FORK.equals(command.commandName())
+            && ForkGenerator.keptBranchCommands(command).stream().anyMatch(FullTextFunctionGenerator::isSubqueryJoin);
     }
 
     private static boolean isQstrKqlAllowed(List<CommandGenerator.CommandDescription> previousCommands) {
@@ -331,11 +341,22 @@ public final class FullTextFunctionGenerator {
         // column would return null and drop the whole WHERE, even when qstr/kql could have generated a valid clause.
         List<Supplier<String>> forms = new ArrayList<>();
         if (isMatchOnColumnsAllowed(previousCommands)) {
-            if (columns.stream().anyMatch(FullTextFunctionGenerator::isMatchColumn)) {
-                forms.add(() -> matchFunction(columns));
+            // JOIN payload columns cannot be searched, even as runtime strings. Restrict the choice to mapped
+            // left fields since renames can hide the origin of a materialized column. FORK does not track which
+            // columns its kept branch replaces, so after a JOIN in that branch no column is known to be searchable.
+            List<Column> searchable;
+            if (previousCommands.stream().anyMatch(FullTextFunctionGenerator::forkKeepsSubqueryJoin)) {
+                searchable = List.of();
+            } else if (previousCommands.stream().anyMatch(FullTextFunctionGenerator::isSubqueryJoin)) {
+                searchable = columns.stream().filter(Column::indexMapped).toList();
+            } else {
+                searchable = columns;
             }
-            if (columns.stream().anyMatch(FullTextFunctionGenerator::isMatchPhraseColumn)) {
-                forms.add(() -> matchPhraseFunction(columns));
+            if (searchable.stream().anyMatch(FullTextFunctionGenerator::isMatchColumn)) {
+                forms.add(() -> matchFunction(searchable));
+            }
+            if (searchable.stream().anyMatch(FullTextFunctionGenerator::isMatchPhraseColumn)) {
+                forms.add(() -> matchPhraseFunction(searchable));
             }
         }
         if (isQstrKqlAllowed(previousCommands)) {

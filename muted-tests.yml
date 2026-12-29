@@ -521,3 +521,8 @@ tests:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
   method: test
   issue: https://github.com/elastic/elasticsearch/issues/171765
+- class: org.elasticsearch.xpack.security.authz.microsoft.MicrosoftGraphAuthzPluginIT
+  tasks:
+  - :x-pack:plugin:security:qa:microsoft-graph-authz-tests:javaRestTest
+  method: testAuthenticationSuccessful
+  issue: https://github.com/elastic/elasticsearch/issues/171693

@@ -398,7 +398,14 @@ public class TransportGetTransformStatsActionTests extends ESTestCase {
 
         TransportGetTransformStatsAction.setNodeAttributes(
             stats,
-            tasks("transform-1", new PersistentTasksCustomMetadata.Assignment(node.getId(), "test assignment")),
+            tasks(
+                "transform-1",
+                new PersistentTasksCustomMetadata.Assignment(
+                    node.getId(),
+                    PersistentTasksCustomMetadata.Assignment.Reason.ASSIGNED,
+                    "test assignment"
+                )
+            ),
             clusterState(node)
         );
 
@@ -425,7 +432,14 @@ public class TransportGetTransformStatsActionTests extends ESTestCase {
 
         TransportGetTransformStatsAction.setNodeAttributes(
             stats,
-            tasks("transform-1", new PersistentTasksCustomMetadata.Assignment("node-that-left", "test assignment")),
+            tasks(
+                "transform-1",
+                new PersistentTasksCustomMetadata.Assignment(
+                    "node-that-left",
+                    PersistentTasksCustomMetadata.Assignment.Reason.ASSIGNED,
+                    "test assignment"
+                )
+            ),
             clusterState(DiscoveryNodeUtils.create("node-1"))
         );
 

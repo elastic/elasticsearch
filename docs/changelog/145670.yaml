@@ -1,0 +1,6 @@
+area: Task Management
+issues:
+  - 53711
+pr: 145670
+summary: Add a structured reason to persistent task assignments
+type: enhancement

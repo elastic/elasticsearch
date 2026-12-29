@@ -587,7 +587,14 @@ public class TransportStartDatafeedActionTests extends ESTestCase {
         var predicate = new TransportStartDatafeedAction.DatafeedPredicate("df1");
 
         assertThat(predicate.test(datafeedPersistentTask(INITIAL_ASSIGNMENT)), is(false));
-        assertThat(predicate.test(datafeedPersistentTask(new PersistentTasksCustomMetadata.Assignment("node-1", ""))), is(false));
+        assertThat(
+            predicate.test(
+                datafeedPersistentTask(
+                    new PersistentTasksCustomMetadata.Assignment("node-1", PersistentTasksCustomMetadata.Assignment.Reason.ASSIGNED, "")
+                )
+            ),
+            is(false)
+        );
         assertThat(predicate.test(null), is(true));
 
         assertThat(predicate.getException(), instanceOf(ElasticsearchStatusException.class));
@@ -605,7 +612,14 @@ public class TransportStartDatafeedActionTests extends ESTestCase {
     public void testPredicateGivenTaskReassignedDuringNodeChurnShouldKeepWaiting() {
         var predicate = new TransportStartDatafeedAction.DatafeedPredicate("df1");
 
-        assertThat(predicate.test(datafeedPersistentTask(new PersistentTasksCustomMetadata.Assignment("node-1", ""))), is(false));
+        assertThat(
+            predicate.test(
+                datafeedPersistentTask(
+                    new PersistentTasksCustomMetadata.Assignment("node-1", PersistentTasksCustomMetadata.Assignment.Reason.ASSIGNED, "")
+                )
+            ),
+            is(false)
+        );
         // a drained ML node leaves the task in cluster state with an INITIAL_ASSIGNMENT, never null
         assertThat(predicate.test(datafeedPersistentTask(INITIAL_ASSIGNMENT)), is(false));
         assertThat(predicate.getException(), nullValue());

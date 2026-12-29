@@ -229,6 +229,7 @@ public class TransportSetUpgradeModeAction extends AbstractTransportSetUpgradeMo
                     project.id(),
                     task.getId(),
                     task.getAllocationId(),
+                    AWAITING_UPGRADE.getReason(),
                     AWAITING_UPGRADE.getExplanation(),
                     chainedTask
                 )

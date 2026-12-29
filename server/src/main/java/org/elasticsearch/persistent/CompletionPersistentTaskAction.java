@@ -158,6 +158,7 @@ public class CompletionPersistentTaskAction {
                     projectIdHint,
                     request.taskId,
                     request.allocationId,
+                    PersistentTasksCustomMetadata.Assignment.Reason.LOCALLY_ABORTED,
                     request.localAbortReason,
                     listener.map(PersistentTaskResponse::new)
                 );

@@ -409,6 +409,7 @@ public class PersistentTasksExecutorIT extends ESIntegTestCase {
             Metadata.DEFAULT_PROJECT_ID,
             taskId,
             task.getAllocationId() + 1,
+            PersistentTasksCustomMetadata.Assignment.Reason.LOCALLY_ABORTED,
             "unassignment test",
             unassignmentFuture
         );

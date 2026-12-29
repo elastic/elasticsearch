@@ -47,6 +47,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 
+import static org.elasticsearch.persistent.PersistentTasksCustomMetadata.INITIAL_ASSIGNMENT;
 import static org.elasticsearch.xpack.core.ml.MachineLearningField.USE_AUTO_MACHINE_MEMORY_PERCENT;
 import static org.elasticsearch.xpack.ml.MachineLearning.MAX_MACHINE_MEMORY_PERCENT;
 import static org.elasticsearch.xpack.ml.MachineLearning.MAX_OPEN_JOBS_PER_NODE;
@@ -168,7 +169,9 @@ public class StrandedJobFloorTests extends ESTestCase {
     }
 
     private static PersistentTasksCustomMetadata.Assignment assignment(String nodeId) {
-        return new PersistentTasksCustomMetadata.Assignment(nodeId, "test");
+        return nodeId == null
+            ? INITIAL_ASSIGNMENT
+            : new PersistentTasksCustomMetadata.Assignment(nodeId, PersistentTasksCustomMetadata.Assignment.Reason.ASSIGNED, "test");
     }
 
     private void inferenceDeploymentOnEveryNode(long estimatedMemory) {

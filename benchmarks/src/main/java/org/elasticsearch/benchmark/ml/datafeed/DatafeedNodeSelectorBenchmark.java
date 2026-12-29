@@ -142,7 +142,11 @@ public class DatafeedNodeSelectorBenchmark {
             MlTasks.jobTaskId(JOB_ID),
             MlTasks.JOB_TASK_NAME,
             new OpenJobAction.JobParams(JOB_ID),
-            new PersistentTasksCustomMetadata.Assignment("node_0", "test assignment")
+            new PersistentTasksCustomMetadata.Assignment(
+                "node_0",
+                PersistentTasksCustomMetadata.Assignment.Reason.ASSIGNED,
+                "test assignment"
+            )
         );
         JobState state = jobState.equals("closed") ? JobState.CLOSED : JobState.OPENED;
         boolean stale = jobState.equals("stale");

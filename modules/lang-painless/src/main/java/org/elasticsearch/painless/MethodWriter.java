@@ -78,12 +78,17 @@ import static org.elasticsearch.painless.WriterConstants.LAMBDA_ALLOC_BOOTSTRAP_
 import static org.elasticsearch.painless.WriterConstants.LAMBDA_BOOTSTRAP_HANDLE;
 import static org.elasticsearch.painless.WriterConstants.MAX_STRING_CONCAT_ARGS;
 import static org.elasticsearch.painless.WriterConstants.NOT_INLINED_ARRAY_ACCESS_TYPE;
+import static org.elasticsearch.painless.WriterConstants.NOT_INLINED_METHODS_TYPE;
 import static org.elasticsearch.painless.WriterConstants.PAINLESS_ERROR_TYPE;
 import static org.elasticsearch.painless.WriterConstants.RUNNABLE_RUN;
 import static org.elasticsearch.painless.WriterConstants.RUNNABLE_TYPE;
 import static org.elasticsearch.painless.WriterConstants.STRING_CONCAT_BOOTSTRAP_HANDLE;
 import static org.elasticsearch.painless.WriterConstants.STRING_TO_CHAR;
 import static org.elasticsearch.painless.WriterConstants.STRING_TYPE;
+import static org.elasticsearch.painless.WriterConstants.TO_STRING_BYTE;
+import static org.elasticsearch.painless.WriterConstants.TO_STRING_INT;
+import static org.elasticsearch.painless.WriterConstants.TO_STRING_LONG;
+import static org.elasticsearch.painless.WriterConstants.TO_STRING_SHORT;
 import static org.elasticsearch.painless.WriterConstants.UTILITY_TYPE;
 
 /**
@@ -301,9 +306,6 @@ public final class MethodWriter extends GeneratorAdapter {
         return Type.getType(clazz);
     }
 
-    /** Starts a new string concat.
-     * @return the size of arguments pushed to stack (the object that does string concats, e.g. a StringBuilder)
-     */
     /**
      * Writes a store into an array at an index that the script computes. The stack holds the array, the index and the value.
      *
@@ -325,15 +327,32 @@ public final class MethodWriter extends GeneratorAdapter {
         invokeStatic(NOT_INLINED_ARRAY_ACCESS_TYPE, store);
     }
 
+    /** Starts a new string concat.
+     * @return the size of arguments pushed to stack (the object that does string concats, e.g. a StringBuilder)
+     */
     public List<Type> writeNewStrings() {
         List<Type> list = new ArrayList<>();
         stringConcatArgs.push(list);
         return list;
     }
 
+    /**
+     * Adds the value on top of the stack as an operand of the current string concat. A {@code byte}, {@code short}, {@code int} or
+     * {@code long} operand is converted to a string first, by a method that the JVM does not inline.
+     */
     public void writeAppendStrings(Class<?> clazz) {
         List<Type> currentConcat = stringConcatArgs.peek();
-        currentConcat.add(getType(clazz));
+        Method toString = clazz == byte.class ? TO_STRING_BYTE
+            : clazz == short.class ? TO_STRING_SHORT
+            : clazz == int.class ? TO_STRING_INT
+            : clazz == long.class ? TO_STRING_LONG
+            : null;
+        if (toString == null) {
+            currentConcat.add(getType(clazz));
+        } else {
+            invokeStatic(NOT_INLINED_METHODS_TYPE, toString);
+            currentConcat.add(STRING_TYPE);
+        }
         // prevent too many concat args.
         // If there are too many, do the actual concat:
         if (currentConcat.size() >= MAX_STRING_CONCAT_ARGS) {

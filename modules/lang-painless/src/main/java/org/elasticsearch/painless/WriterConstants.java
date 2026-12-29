@@ -9,6 +9,7 @@
 
 package org.elasticsearch.painless;
 
+import org.elasticsearch.painless.api.NotInlinedMethods;
 import org.elasticsearch.painless.api.ValueIterator;
 import org.objectweb.asm.Handle;
 import org.objectweb.asm.Opcodes;
@@ -107,6 +108,12 @@ public final class WriterConstants {
     public static final Method ARRAY_STORE_FLOAT = getAsmMethod(void.class, "store", float[].class, int.class, float.class);
     public static final Method ARRAY_STORE_DOUBLE = getAsmMethod(void.class, "store", double[].class, int.class, double.class);
     public static final Method ARRAY_STORE_OBJECT = getAsmMethod(void.class, "store", Object[].class, int.class, Object.class);
+
+    public static final Type NOT_INLINED_METHODS_TYPE = Type.getType(NotInlinedMethods.class);
+    public static final Method TO_STRING_BYTE = getAsmMethod(String.class, "toString", byte.class);
+    public static final Method TO_STRING_SHORT = getAsmMethod(String.class, "toString", short.class);
+    public static final Method TO_STRING_INT = getAsmMethod(String.class, "toString", int.class);
+    public static final Method TO_STRING_LONG = getAsmMethod(String.class, "toString", long.class);
 
     public static final Method DEF_TO_P_BOOLEAN = getAsmMethod(boolean.class, "defToboolean", Object.class);
 

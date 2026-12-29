@@ -30,6 +30,38 @@ public final class NotInlinedMethods {
 
     private NotInlinedMethods() {}
 
+    /**
+     * Replaces {@link Byte#toString(byte)}. The code that Painless generates for a string concatenation calls it for a
+     * {@code byte} operand.
+     */
+    public static String toString(byte value) {
+        return Byte.toString(value);
+    }
+
+    /**
+     * Replaces {@link Short#toString(short)}. The code that Painless generates for a string concatenation calls it for a
+     * {@code short} operand.
+     */
+    public static String toString(short value) {
+        return Short.toString(value);
+    }
+
+    /**
+     * Replaces {@link Integer#toString(int)}. The code that Painless generates for a string concatenation calls it for an
+     * {@code int} operand.
+     */
+    public static String toString(int value) {
+        return Integer.toString(value);
+    }
+
+    /**
+     * Replaces {@link Long#toString(long)}. The code that Painless generates for a string concatenation calls it for a
+     * {@code long} operand.
+     */
+    public static String toString(long value) {
+        return Long.toString(value);
+    }
+
     /** Replaces {@link BigInteger#BigInteger(String, int)}. */
     public static BigInteger newBigInteger(String value, int radix) {
         return new BigInteger(value, radix);

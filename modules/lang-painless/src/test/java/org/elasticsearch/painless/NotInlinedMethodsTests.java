@@ -14,6 +14,7 @@ import org.elasticsearch.painless.lookup.PainlessConstructor;
 import org.elasticsearch.painless.lookup.PainlessLookup;
 import org.elasticsearch.painless.lookup.PainlessLookupBuilder;
 import org.elasticsearch.painless.lookup.PainlessMethod;
+import org.elasticsearch.painless.spi.PainlessTestScript;
 
 import java.lang.invoke.MethodHandleInfo;
 import java.lang.invoke.MethodHandles;
@@ -134,6 +135,76 @@ public class NotInlinedMethodsTests extends ScriptTestCase {
 
     public void testReplacedConstructorKeepsItsExceptions() {
         expectScriptThrows(NumberFormatException.class, () -> exec("return new BigInteger('xyz', 16);"));
+    }
+
+    public void testIntegralToStringMethodsAreReplaced() {
+        PainlessLookup lookup = lookup();
+
+        for (Class<?> clazz : List.of(Byte.class, Short.class, Integer.class, Long.class)) {
+            PainlessMethod replaced = lookup.lookupPainlessMethod(clazz, true, "toString", 1);
+            assertThat(clazz.getName(), replaced.javaMethod().getDeclaringClass(), equalTo(NotInlinedMethods.class));
+        }
+    }
+
+    public void testScriptCallsReplacedToString() {
+        assertEquals("-2147483648", exec("return Integer.toString(Integer.MIN_VALUE);"));
+        assertEquals("-9223372036854775808", exec("return Long.toString(Long.MIN_VALUE);"));
+        assertEquals("-128", exec("return Byte.toString((byte) -128);"));
+        assertEquals("32767", exec("return Short.toString((short) 32767);"));
+    }
+
+    public void testStringConcatenationConvertsIntegralOperandsThroughTheReplacedMethods() {
+        for (String type : List.of("byte", "short", "int", "long")) {
+            String source = type + " x = 1; return 'a' + x + 'b';";
+            String bytecode = Debugger.toString(source);
+
+            assertThat(source, bytecode, containsString("INVOKESTATIC org/elasticsearch/painless/api/NotInlinedMethods.toString ("));
+            assertThat(source, bytecode, containsString("INVOKEDYNAMIC concat(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)"));
+            assertEquals(source, "a1b", exec(source));
+        }
+    }
+
+    public void testStringConcatenationOfOtherOperandsIsNotConverted() {
+        for (String declaration : List.of(
+            "char x = (char) 1;",
+            "boolean x = true;",
+            "float x = 1.0f;",
+            "double x = 1.0;",
+            "String x = 's';"
+        )) {
+            String bytecode = Debugger.toString(declaration + " return 'a' + x;");
+
+            assertThat(declaration, bytecode, not(containsString("NotInlinedMethods.toString")));
+        }
+    }
+
+    public void testStringConcatenationConvertsIntegralOperandsWhenAllocationIsTracked() {
+        CompilerSettings settings = new CompilerSettings();
+        settings.setMaxAllocationBytes(1024 * 1024L);
+
+        String bytecode = Debugger.toString(
+            PainlessTestScript.class,
+            "int x = 1; long y = 2; return 'a' + x + y;",
+            settings,
+            PAINLESS_BASE_WHITELIST
+        );
+
+        assertThat(bytecode, containsString("$allocBytes"));
+        assertThat(
+            bytecode,
+            containsString("INVOKESTATIC org/elasticsearch/painless/api/NotInlinedMethods.toString (I)Ljava/lang/String;")
+        );
+        assertThat(
+            bytecode,
+            containsString("INVOKESTATIC org/elasticsearch/painless/api/NotInlinedMethods.toString (J)Ljava/lang/String;")
+        );
+    }
+
+    public void testStringConcatenationResults() {
+        assertEquals("-2147483648:-9223372036854775808", exec("return Integer.MIN_VALUE + ':' + Long.MIN_VALUE;"));
+        assertEquals("ab1", exec("String s = 'ab'; s += 1; return s;"));
+        assertEquals("1x2", exec("int a = 1; long b = 2; return a + 'x' + b;"));
+        assertEquals("3", exec("return '' + (1 + 2);"));
     }
 
     public void testEveryMethodReplacesOneAllowlistedMethod() {

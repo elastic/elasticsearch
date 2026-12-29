@@ -486,13 +486,17 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
 
     public void testDeleteWithCancelTaskPrivilege() throws Exception {
         indexDocs();
-        for (String user : List.of(CANCEL_TASK_USER, SUPERUSER)) {
-            String streamId = storeStreamAndWait(USER_1);
-            // cancel_task lets neither read the stream: one has no index privilege, the other is not the owner
-            assertGetStatus(user.equals(CANCEL_TASK_USER) ? 403 : 404, user, streamId);
-            assertDeleteStatus(200, user, streamId);
-            assertGetStatus(404, USER_1, streamId);
-        }
+        // no index privilege: cancel_task does not let the user read the stream
+        String ofUser1 = storeStreamAndWait(USER_1);
+        assertGetStatus(403, CANCEL_TASK_USER, ofUser1);
+        assertDeleteStatus(200, CANCEL_TASK_USER, ofUser1);
+        assertGetStatus(404, USER_1, ofUser1);
+
+        // not the owner: cancel_task does not let the superuser read the stream
+        String another = storeStreamAndWait(USER_1);
+        assertGetStatus(404, SUPERUSER, another);
+        assertDeleteStatus(200, SUPERUSER, another);
+        assertGetStatus(404, USER_1, another);
     }
 
     public void testDeleteOfARunningStream() throws Exception {

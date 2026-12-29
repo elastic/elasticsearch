@@ -2145,7 +2145,9 @@ public class RBACEngineTests extends ESTestCase {
         assertThat(granted, sameInstance(IndexAuthorizationResult.ALLOW_NO_INDICES));
 
         final Role writer = Role.builder(RESTRICTED_INDICES, "test-role").add(IndexPrivilege.WRITE, "some-index").build();
-        for (Role role : List.of(Role.EMPTY, writer)) {
+        // cancel_task lets a user delete a stream, not read it
+        final Role canceller = Role.builder(RESTRICTED_INDICES, "test-role").cluster(Set.of("cancel_task"), List.of()).build();
+        for (Role role : List.of(Role.EMPTY, writer, canceller)) {
             final IndexAuthorizationResult denied = authorizeEsqlStreamGet(role);
             assertFalse(denied.isGranted());
             assertThat(denied, sameInstance(IndexAuthorizationResult.DENIED));

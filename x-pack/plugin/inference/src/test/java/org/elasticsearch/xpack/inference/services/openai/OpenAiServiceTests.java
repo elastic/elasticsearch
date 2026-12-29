@@ -478,6 +478,45 @@ public class OpenAiServiceTests extends InferenceServiceTestCase {
         assertResponsesStreamError("stream ended before response.completed or response.incomplete");
     }
 
+    /**
+     * A failure that arrives in the same read as earlier deltas must not swallow them: the client sees the text, then the error.
+     * The mock server sends the whole body at once, so every event here lands in one batch.
+     */
+    public void testUnifiedCompletionInfer_ResponsesApi_FailureKeepsEarlierChunksFromTheSameRead() throws Exception {
+        String responseBody = """
+            event: response.created
+            data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-6","status":"in_progress"}}
+
+            event: response.output_text.delta
+            data: {"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"Start"}
+
+            event: response.failed
+            data: {"type":"response.failed","response":{"id":"resp_1","model":"gpt-6","status":"failed",\
+            "error":{"code":"server_error","message":"The model failed"}}}
+
+            """;
+        webServer.enqueue(new MockResponse().setResponseCode(200).setBody(responseBody));
+
+        var senderFactory = HttpRequestSenderTests.createSenderFactory(threadPool, clientManager);
+        try (var service = createOpenAiService(senderFactory, createWithEmptySettings(threadPool), mockClusterServiceEmpty())) {
+            var model = OpenAiChatCompletionModelTests.createResponsesChatCompletionModel(getUrl(webServer), "gpt-6");
+            PlainActionFuture<InferenceServiceResults> listener = new PlainActionFuture<>();
+            service.unifiedCompletionInfer(
+                model,
+                UnifiedCompletionRequest.streaming(
+                    UnifiedCompletionRequestBody.of(List.of(new Message(new ContentString("hello"), "user", null, null)))
+                ),
+                null,
+                listener
+            );
+
+            var result = listener.actionGet(TEST_REQUEST_TIMEOUT);
+            InferenceEventsAssertion.assertThat(result).hasFinishedStream().hasErrorContaining("The model failed").hasEvent("""
+                {"id":"resp_1","choices":[{"delta":{"content":"Start","role":"assistant"},"index":0}],\
+                "model":"gpt-6","object":"chat.completion.chunk"}""");
+        }
+    }
+
     private void assertResponsesStreamError(String expectedMessage) throws Exception {
         var senderFactory = HttpRequestSenderTests.createSenderFactory(threadPool, clientManager);
         try (var service = createOpenAiService(senderFactory, createWithEmptySettings(threadPool), mockClusterServiceEmpty())) {

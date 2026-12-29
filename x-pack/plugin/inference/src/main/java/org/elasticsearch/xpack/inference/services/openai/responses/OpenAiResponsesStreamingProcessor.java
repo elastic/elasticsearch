@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.inference.external.response.streaming.ServerSentE
 
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 
 /**
@@ -32,6 +33,7 @@ public class OpenAiResponsesStreamingProcessor extends DelegatingProcessor<
 
     private final BiFunction<String, Exception, Exception> errorParser;
     private final OpenAiResponsesStreamState state;
+    private final AtomicReference<Exception> pendingFailure = new AtomicReference<>();
 
     /**
      * @param errorParser builds the exception for an error in the OpenAI error shape, with the cause if there is one
@@ -50,15 +52,19 @@ public class OpenAiResponsesStreamingProcessor extends DelegatingProcessor<
             if (event.hasData() == false) {
                 continue;
             }
+            Exception failure;
             try {
                 var map = XContentHelper.convertToMap(JsonXContent.jsonXContent, event.data(), false);
                 results.addAll(state.process(map));
+                continue;
             } catch (OpenAiResponsesOutput.ResponsesFailure e) {
-                throw errorParser.apply(e.toErrorJson(), null);
+                failure = errorParser.apply(e.toErrorJson(), null);
             } catch (Exception e) {
                 logger.warn("Failed to parse event from inference provider: {}", event);
-                throw errorParser.apply(event.data(), e);
+                failure = errorParser.apply(event.data(), e);
             }
+            failAfter(results, failure);
+            return;
         }
 
         if (results.isEmpty()) {
@@ -68,8 +74,47 @@ public class OpenAiResponsesStreamingProcessor extends DelegatingProcessor<
         }
     }
 
+    /**
+     * Ends the stream with {@code failure}, first sending the chunks already translated from the same read. Events arrive in
+     * batches, so a failure event often shares a read with the deltas before it, and the client must still see those deltas.
+     * With chunks to send, the failure waits for the client's next demand (or the end of the upstream stream): cancelling the
+     * upstream first would let that demand complete the stream cleanly and lose the error.
+     */
+    private void failAfter(Deque<ChatCompletionChunkResponse> results, Exception failure) {
+        if (results.isEmpty()) {
+            upstream().cancel();
+            onError(failure);
+            return;
+        }
+        pendingFailure.set(failure);
+        downstream().onNext(new StreamingUnifiedChatCompletionResults.Results(results));
+    }
+
+    /**
+     * Sends the failure held by {@link #failAfter}, if any, and stops reading from the upstream.
+     */
+    private boolean sendPendingFailure() {
+        var failure = pendingFailure.getAndSet(null);
+        if (failure == null) {
+            return false;
+        }
+        onError(failure);
+        upstream().cancel();
+        return true;
+    }
+
+    @Override
+    protected void upstreamRequest(long n) {
+        if (sendPendingFailure() == false) {
+            super.upstreamRequest(n);
+        }
+    }
+
     @Override
     public void onComplete() {
+        if (sendPendingFailure()) {
+            return;
+        }
         try {
             state.onStreamEnd();
         } catch (OpenAiResponsesOutput.ResponsesFailure e) {

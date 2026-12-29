@@ -168,6 +168,18 @@ public class OpenAiResponsesStreamStateTests extends ESTestCase {
             {"error":{"type":"responses_failure","message":"slow down","code":"rate_limit_exceeded"}}"""));
     }
 
+    /**
+     * The live API nests the error, unlike the API reference: this is what OpenAI sent when it could not download an image.
+     */
+    public void testNestedErrorEventThrows() {
+        var state = new OpenAiResponsesStreamState(FORMAT, false);
+        var failure = expectThrows(OpenAiResponsesOutput.ResponsesFailure.class, () -> state.process(parse("""
+            {"type":"error","error":{"message":"Error while downloading file. Upstream status code: 404.",\
+            "type":"invalid_request_error","param":"url","code":"invalid_value"}}""")));
+        assertThat(failure.code(), is("invalid_value"));
+        assertThat(failure.getMessage(), is("Error while downloading file. Upstream status code: 404."));
+    }
+
     public void testTruncatedStreamThrows() throws Exception {
         var state = new OpenAiResponsesStreamState(FORMAT, false);
         state.process(parse(CREATED));

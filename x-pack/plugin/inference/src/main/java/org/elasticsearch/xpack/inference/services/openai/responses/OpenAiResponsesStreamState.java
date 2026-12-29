@@ -209,7 +209,8 @@ final class OpenAiResponsesStreamState {
                 var response = map(event, "response");
                 throw OpenAiResponsesOutput.failure(response == null ? null : map(response, "error"));
             }
-            case "error" -> throw OpenAiResponsesOutput.failure(event);
+            // The API reference puts code and message on the event itself, but the live API nests them in an error object.
+            case "error" -> throw OpenAiResponsesOutput.failure(map(event, "error") != null ? map(event, "error") : event);
             default -> {
                 // OpenAI sends keepalive frames during long reasoning phases. Other unknown events are logged once.
                 if ("keepalive".equals(type) == false && warnedEvents.add(type)) {

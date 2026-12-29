@@ -1152,7 +1152,7 @@ public class GoogleVertexAiServiceTests extends InferenceServiceTestCase {
                                    "supported_task_types": ["text_embedding", "rerank", "completion", "chat_completion"]
                                },
                                "project_id": {
-                                   "description": "The GCP Project ID which has Vertex AI API(s) enabled. For more information on the URL, refer to the {geminiVertexAIDocs}.",
+                                   "description": "The GCP Project ID which has Vertex AI API(s) enabled. For more information on the URL, refer to the {geminiVertexAIDocs}. Ignored for completion and chat completion if a URL and streaming URL are provided.",
                                    "label": "GCP Project",
                                    "required": true,
                                    "sensitive": false,
@@ -1178,8 +1178,26 @@ public class GoogleVertexAiServiceTests extends InferenceServiceTestCase {
                                    "type": "int",
                                    "supported_task_types": ["text_embedding", "rerank", "completion", "chat_completion"]
                                },
+                               "url": {
+                                   "description": "The URL for non-streaming requests. Use it to target endpoints which can't be built from the GCP project, region and model ID, such as multi-region endpoints. For Google models, both URLs must be provided, and they take precedence over the GCP project, region and model ID.",
+                                   "label": "URL",
+                                   "required": false,
+                                   "sensitive": false,
+                                   "updatable": false,
+                                   "type": "str",
+                                   "supported_task_types": ["completion", "chat_completion"]
+                               },
+                               "streaming_url": {
+                                   "description": "The URL for streaming requests. Use it to target endpoints which can't be built from the GCP project, region and model ID, such as multi-region endpoints. For Google models, both URLs must be provided, and they take precedence over the GCP project, region and model ID.",
+                                   "label": "Streaming URL",
+                                   "required": false,
+                                   "sensitive": false,
+                                   "updatable": false,
+                                   "type": "str",
+                                   "supported_task_types": ["completion", "chat_completion"]
+                               },
                                "model_id": {
-                                   "description": "ID of the LLM you're using.",
+                                   "description": "ID of the LLM you're using. For completion and chat completion with a URL and streaming URL, set it to the model targeted by the URLs, as requests may only override the model with this value.",
                                    "label": "Model ID",
                                    "required": true,
                                    "sensitive": false,
@@ -1570,6 +1588,113 @@ public class GoogleVertexAiServiceTests extends InferenceServiceTestCase {
                 }
                 """));
         }
+    }
+
+    public void testUnifiedCompletionInfer_GoogleProviderWithUrls_RejectsDifferentRequestModel() throws Exception {
+        var model = createChatCompletionModelWithUrls(randomFrom(GoogleModelGardenProvider.GOOGLE, null), "configured-model");
+
+        try (var service = createInferenceService()) {
+            var listener = new TestPlainActionFuture<InferenceServiceResults>();
+            service.unifiedCompletionInfer(model, completionRequestWithModel("other-model"), TEST_REQUEST_TIMEOUT, listener);
+
+            var exception = expectThrows(ElasticsearchStatusException.class, () -> listener.actionGet(TEST_REQUEST_TIMEOUT));
+            assertThat(exception.status(), is(RestStatus.BAD_REQUEST));
+            assertThat(
+                exception.getMessage(),
+                is(
+                    "The [googlevertexai] service does not support overriding the model to [other-model] in the request when [url] and "
+                        + "[streaming_url] are configured for Google models, as the model is part of the configured URLs. Omit [model] "
+                        + "from the request or create an inference endpoint with URLs for model [other-model]"
+                )
+            );
+            assertThat(webServer.requests(), empty());
+        }
+    }
+
+    public void testUnifiedCompletionInfer_GoogleProviderWithUrlsWithoutModelId_RejectsRequestModel() throws Exception {
+        var model = createChatCompletionModelWithUrls(GoogleModelGardenProvider.GOOGLE, null);
+
+        try (var service = createInferenceService()) {
+            var listener = new TestPlainActionFuture<InferenceServiceResults>();
+            service.unifiedCompletionInfer(model, completionRequestWithModel("other-model"), TEST_REQUEST_TIMEOUT, listener);
+
+            var exception = expectThrows(ElasticsearchStatusException.class, () -> listener.actionGet(TEST_REQUEST_TIMEOUT));
+            assertThat(exception.status(), is(RestStatus.BAD_REQUEST));
+            assertThat(webServer.requests(), empty());
+        }
+    }
+
+    public void testUnifiedCompletionInfer_GoogleProviderWithUrls_AllowsConfiguredOrNoRequestModel() throws Exception {
+        webServer.enqueue(new MockResponse().setResponseCode(200).setBody(MINIMAL_GOOGLE_STREAMING_RESPONSE));
+        var model = createChatCompletionModelWithUrls(GoogleModelGardenProvider.GOOGLE, "configured-model");
+
+        try (var service = createInferenceService()) {
+            var listener = new TestPlainActionFuture<InferenceServiceResults>();
+            service.unifiedCompletionInfer(
+                model,
+                completionRequestWithModel(randomFrom("configured-model", null)),
+                TEST_REQUEST_TIMEOUT,
+                listener
+            );
+
+            listener.actionGet(TEST_REQUEST_TIMEOUT);
+            assertThat(webServer.requests(), hasSize(1));
+        }
+    }
+
+    /**
+     * Model Garden partner providers send the model in the request body, so overriding it per request is honored and not rejected.
+     */
+    public void testUnifiedCompletionInfer_NonGoogleProviderWithUrls_AllowsDifferentRequestModel() throws Exception {
+        webServer.enqueue(new MockResponse().setResponseCode(200).setBody("data: [DONE]\n\n"));
+        var nonGoogleProvider = randomValueOtherThan(GOOGLE, () -> randomFrom(GoogleModelGardenProvider.values()));
+        var model = createChatCompletionModelWithUrls(nonGoogleProvider, "configured-model");
+
+        try (var service = createInferenceService()) {
+            var listener = new TestPlainActionFuture<InferenceServiceResults>();
+            service.unifiedCompletionInfer(model, completionRequestWithModel("other-model"), TEST_REQUEST_TIMEOUT, listener);
+
+            listener.actionGet(TEST_REQUEST_TIMEOUT);
+            assertThat(webServer.requests(), hasSize(1));
+        }
+    }
+
+    private static final String MINIMAL_GOOGLE_STREAMING_RESPONSE = """
+        data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Hi"}]},"finishReason":"STOP"}],"responseId":"resp-1"}
+
+        """;
+
+    private GoogleVertexAiChatCompletionModel createChatCompletionModelWithUrls(
+        @Nullable GoogleModelGardenProvider provider,
+        @Nullable String modelId
+    ) throws URISyntaxException {
+        return GoogleVertexAiChatCompletionModelTests.createCompletionModel(
+            null,
+            null,
+            modelId,
+            API_KEY_VALUE,
+            null,
+            null,
+            provider,
+            new URI(getUrl(webServer)),
+            null,
+            AUTH_HEADER_VALUE
+        );
+    }
+
+    private static UnifiedCompletionRequest completionRequestWithModel(@Nullable String model) {
+        return UnifiedCompletionRequest.streaming(
+            new UnifiedCompletionRequestBody(
+                List.of(new Message(new ContentString("Hello"), "user", null, null)),
+                model,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null
+            )
+        );
     }
 
     private static UnifiedCompletionRequest reasoningCompletionRequest() {

@@ -34,21 +34,18 @@ import java.util.List;
  */
 public final class NestedContainerPackOperator extends AbstractPageMappingToIteratorOperator {
     /**
-     * Packs the child fields {@code names} of {@code types} of the nested field {@code path}, which {@code children} reads in
-     * that order. A container may take {@code maxBytes}, and an output page ends with the container that brings it to
-     * {@code outputPageBytes}.
+     * Packs the child fields {@code names} of {@code types}, which {@code children} reads in that order. An output page ends
+     * with the container that brings it to {@code outputPageBytes}.
      */
     public record Factory(
         int docChannel,
-        String path,
         @Nullable NestedChildren.Factory children,
         List<String> names,
         List<DataType> types,
-        int maxBytes,
         long outputPageBytes
     ) implements Operator.OperatorFactory {
-        public Factory(int docChannel, String path, @Nullable NestedChildren.Factory children, List<String> names, List<DataType> types) {
-            this(docChannel, path, children, names, types, CollectionContainerCodec.MAX_ENCODED_BYTES, Operator.TARGET_PAGE_SIZE);
+        public Factory(int docChannel, @Nullable NestedChildren.Factory children, List<String> names, List<DataType> types) {
+            this(docChannel, children, names, types, Operator.TARGET_PAGE_SIZE);
         }
 
         @Override
@@ -66,12 +63,10 @@ public final class NestedContainerPackOperator extends AbstractPageMappingToIter
     private final Factory factory;
     @Nullable
     private final NestedChildren children;
-    private final String description;
 
     private NestedContainerPackOperator(DriverContext context, Factory factory) {
         this.context = context;
         this.factory = factory;
-        this.description = "nested field [" + factory.path() + "] in one document";
         this.children = factory.children() == null ? null : factory.children().get(context);
     }
 
@@ -147,7 +142,7 @@ public final class NestedContainerPackOperator extends AbstractPageMappingToIter
                 return 0;
             }
             try (CollectionContainer objects = readChildren(parent)) {
-                return CollectionContainerCodec.append(packed, objects, context.blockFactory(), factory.maxBytes(), description);
+                return CollectionContainerCodec.append(packed, objects, context.blockFactory());
             }
         }
 
@@ -160,13 +155,8 @@ public final class NestedContainerPackOperator extends AbstractPageMappingToIter
                     builders[f] = PlannerUtils.toElementType(factory.types().get(f)).newBlockBuilder(1, context.blockFactory());
                 }
                 int count = 0;
-                long valueBytes = 0;
                 while (hasRowOf(parent)) {
                     int end = endOfRowsOf(parent);
-                    for (Block field : rows.fields()) {
-                        valueBytes += CollectionContainerCodec.valueBytes(field, nextRow, end);
-                    }
-                    CollectionContainerCodec.checkValueBytes(valueBytes, factory.maxBytes(), description);
                     for (int f = 0; f < builders.length; f++) {
                         builders[f].copyFrom(rows.fields()[f], nextRow, end);
                     }

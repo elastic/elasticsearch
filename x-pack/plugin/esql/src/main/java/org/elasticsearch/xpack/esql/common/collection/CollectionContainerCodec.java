@@ -11,11 +11,9 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.ByteBufferStreamInput;
 import org.elasticsearch.common.io.stream.ReleasableBytesStreamOutput;
-import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockStreamInput;
 import org.elasticsearch.compute.data.BytesRefBlock;
-import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 
@@ -48,63 +46,14 @@ public final class CollectionContainerCodec {
 
     public static final TransportVersion VERSION = TransportVersion.fromName("esql_collection_container");
 
-    /** The most bytes the encoding of a single collection may take, which bounds one value of a column of collections. */
-    public static final int MAX_ENCODED_BYTES = 1 << 20;
-
     /** The first byte of every encoding, which names how the rest is laid out. */
     static final byte FORMAT = 1;
 
     /**
-     * The bytes of the variable length values {@code block} holds from {@code beginInclusive} to {@code endExclusive}, or 0 for
-     * a block of another type. The encoding of a block built from these positions takes at least as many. A collection whose
-     * fields hold more than the limit can be {@linkplain #checkValueBytes rejected} before its objects are copied and encoded.
-     */
-    public static long valueBytes(Block block, int beginInclusive, int endExclusive) {
-        if (block.elementType() != ElementType.BYTES_REF) {
-            return 0;
-        }
-        BytesRefBlock values = (BytesRefBlock) block;
-        BytesRef scratch = new BytesRef();
-        long bytes = 0;
-        for (int p = beginInclusive; p < endExclusive; p++) {
-            int first = values.getFirstValueIndex(p);
-            for (int v = first; v < first + values.getValueCount(p); v++) {
-                bytes += values.getBytesRef(v, scratch).length;
-            }
-        }
-        return bytes;
-    }
-
-    /**
-     * Fails if the {@link #valueBytes} of a collection alone are more than {@code maxBytes}. This never rejects a collection that
-     * {@link #append} would take. The memory of the blocks being built is not limited here but by the circuit breaker: it can be
-     * many times the encoding, because each block builder allocates whole memory pages.
-     *
-     * @param description names the collection in the error, for example {@code nested field [items] in one document}
-     * @throws IllegalArgumentException if {@code valueBytes} is more than {@code maxBytes}
-     */
-    public static void checkValueBytes(long valueBytes, int maxBytes, String description) {
-        if (valueBytes > maxBytes) {
-            throw new IllegalArgumentException(
-                "the objects of " + description + " hold at least [" + valueBytes + "] bytes, more than [" + maxBytes + "] bytes"
-            );
-        }
-    }
-
-    /**
      * Appends the encoded {@code collection} as one value of {@code target} and returns the bytes it takes. The encoding is
      * charged to the circuit breaker while it is built.
-     *
-     * @param description names the collection in the error, for example {@code nested field [items] in one document}
-     * @throws IllegalArgumentException if the encoding takes more than {@code maxBytes}
      */
-    public static int append(
-        BytesRefBlock.Builder target,
-        CollectionContainer collection,
-        BlockFactory blockFactory,
-        int maxBytes,
-        String description
-    ) {
+    public static int append(BytesRefBlock.Builder target, CollectionContainer collection, BlockFactory blockFactory) {
         try (ReleasableBytesStreamOutput out = new ReleasableBytesStreamOutput(1024, blockFactory.bigArrays())) {
             out.setTransportVersion(VERSION);
             out.writeByte(FORMAT);
@@ -113,11 +62,6 @@ public final class CollectionContainerCodec {
             out.writeCollection(collection.types(), (o, type) -> o.writeString(type.typeName()));
             collection.page().writeTo(out);
             int length = out.size();
-            if (length > maxBytes) {
-                throw new IllegalArgumentException(
-                    "the objects of " + description + " take [" + length + "] bytes, more than [" + maxBytes + "] bytes"
-                );
-            }
             target.appendBytesReference(out.bytes());
             return length;
         } catch (IOException e) {

@@ -30,7 +30,6 @@ import java.util.List;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class CollectionContainerCodecTests extends ComputeTestCase {
     public void testRoundTripKeepsTypesValuesAndMultivalues() throws IOException {
@@ -55,8 +54,6 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
             }
         }
     }
-
-    private static final String DESCRIPTION = "collection [items]";
 
     private static final List<String> FIELD_NAMES = List.of("qty", "sku");
     private static final List<DataType> FIELD_TYPES = List.of(DataType.LONG, DataType.KEYWORD);
@@ -275,53 +272,24 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
         });
     }
 
-    public void testEncodingOverTheLimitIsRejectedAndReleasesEverything() {
+    public void testAValueOfSeveralMiBIsPacked() throws IOException {
         BlockFactory factory = blockFactory();
-        try (CollectionContainer collection = collection(factory); BytesRefBlock.Builder target = factory.newBytesRefBlockBuilder(1)) {
-            IllegalArgumentException e = expectThrows(
-                IllegalArgumentException.class,
-                () -> CollectionContainerCodec.append(target, collection, factory, 1, DESCRIPTION)
-            );
-            assertThat(e.getMessage(), containsString("the objects of collection [items] take"));
+        int valueLength = between(2 << 20, 9 << 20);
+        try (CollectionContainer collection = oneKeyword(factory, valueLength)) {
+            BytesRef bytes = encode(factory, collection);
+            try (CollectionContainer decoded = CollectionContainerCodec.decode(factory, bytes)) {
+                BytesRefBlock sku = decoded.page().getBlock(0);
+                assertThat(sku.getBytesRef(0, new BytesRef()).length, equalTo(valueLength));
+            }
         }
         assertThat(factory.breaker().getUsed(), equalTo(0L));
     }
 
-    public void testValueBytesOverTheLimitAreRejected() {
-        CollectionContainerCodec.checkValueBytes(100, 100, DESCRIPTION);
-        IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
-            () -> CollectionContainerCodec.checkValueBytes(101, 100, DESCRIPTION)
-        );
-        assertThat(e.getMessage(), containsString("the objects of collection [items] hold at least [101] bytes, more than [100] bytes"));
-    }
-
-    public void testValueBytesCountTheVariableLengthValues() {
-        BlockFactory factory = blockFactory();
-        try (CollectionContainer collection = collection(factory); Block nulls = factory.newConstantNullBlock(3)) {
-            assertThat(CollectionContainerCodec.valueBytes(collection.page().getBlock(0), 0, 3), equalTo(0L));
-            assertThat(CollectionContainerCodec.valueBytes(collection.page().getBlock(1), 0, 3), equalTo(3L));
-            assertThat(CollectionContainerCodec.valueBytes(collection.page().getBlock(1), 1, 3), equalTo(1L));
-            assertThat(CollectionContainerCodec.valueBytes(nulls, 0, 3), equalTo(0L));
-        }
-    }
-
-    /** The early check may only reject what the check of the encoding would, so the value bytes can't be more than the encoding. */
-    public void testValueBytesAreAtMostTheEncoding() {
-        BlockFactory factory = blockFactory();
-        int positions = between(1, 100);
-        Block block = RandomBlock.randomBlock(factory, ElementType.BYTES_REF, positions, true, 1, 3, 0, 0).block();
-        long valueBytes = CollectionContainerCodec.valueBytes(block, 0, positions);
-        try (
-            Block.Builder copy = ElementType.BYTES_REF.newBlockBuilder(positions, factory);
-            Block original = block;
-            CollectionContainer collection = new CollectionContainer(
-                List.of("sku"),
-                List.of(DataType.KEYWORD),
-                new Page(copy.copyFrom(original, 0, positions).build())
-            )
-        ) {
-            assertThat(valueBytes, lessThanOrEqualTo((long) encode(factory, collection).length));
+    /** A collection of one object whose keyword field {@code sku} holds a single value of {@code length} bytes. */
+    private static CollectionContainer oneKeyword(BlockFactory factory, int length) {
+        try (BytesRefBlock.Builder sku = factory.newBytesRefBlockBuilder(1)) {
+            sku.appendBytesRef(new BytesRef(new byte[length]));
+            return new CollectionContainer(List.of("sku"), List.of(DataType.KEYWORD), new Page(sku.build()));
         }
     }
 
@@ -331,10 +299,7 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
             CollectionContainer collection = collection(blockFactory());
             BytesRefBlock.Builder target = factory.newBytesRefBlockBuilder(1)
         ) {
-            expectThrows(
-                CircuitBreakingException.class,
-                () -> CollectionContainerCodec.append(target, collection, factory, CollectionContainerCodec.MAX_ENCODED_BYTES, DESCRIPTION)
-            );
+            expectThrows(CircuitBreakingException.class, () -> CollectionContainerCodec.append(target, collection, factory));
         }
         assertThat(factory.breaker().getUsed(), equalTo(0L));
     }
@@ -343,7 +308,7 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
         try (CollectionContainer collection = collection(blockFactory())) {
             testWithCrankyBlockFactory(factory -> {
                 try (BytesRefBlock.Builder target = factory.newBytesRefBlockBuilder(1)) {
-                    CollectionContainerCodec.append(target, collection, factory, CollectionContainerCodec.MAX_ENCODED_BYTES, DESCRIPTION);
+                    CollectionContainerCodec.append(target, collection, factory);
                     try (BytesRefBlock block = target.build()) {
                         assertThat(block.getPositionCount(), equalTo(1));
                     }
@@ -354,7 +319,7 @@ public class CollectionContainerCodecTests extends ComputeTestCase {
 
     private static BytesRef encode(BlockFactory factory, CollectionContainer collection) {
         try (BytesRefBlock.Builder target = factory.newBytesRefBlockBuilder(1)) {
-            CollectionContainerCodec.append(target, collection, factory, CollectionContainerCodec.MAX_ENCODED_BYTES, DESCRIPTION);
+            CollectionContainerCodec.append(target, collection, factory);
             try (BytesRefBlock block = target.build()) {
                 return BytesRef.deepCopyOf(block.getBytesRef(0, new BytesRef()));
             }

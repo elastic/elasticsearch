@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch;
 import com.carrotsearch.randomizedtesting.annotations.Name;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -290,6 +291,89 @@ public class FetchPhaseGoldenTests extends GoldenTestCase {
             | LIMIT 10
             | KEEP title, chunks
             """);
+    }
+
+    /**
+     * The chunks after {@code FUSE}. With the fetch phase no branch extracts its chunk column and the aggregation keeps no
+     * {@code FIRST} of it: the fetch scores the chunks of the ten winners. Without it each branch extracts its chunk column after
+     * its own cut and the aggregation keeps {@code FIRST(...) WHERE ... IS NOT NULL} of it.
+     */
+    public void testTopSnippetsChunksAfterFuse() {
+        runTopSnippetsChunksAfterFork("""
+            FROM semantic_chunks METADATA _id, _index, _score
+            | FORK ( WHERE title IS NOT NULL | SORT title | LIMIT 20 )
+                   ( WHERE title IS NULL | SORT title | LIMIT 20 )
+            | FUSE
+            | SORT _score DESC
+            | LIMIT 10
+            | EVAL chunks = TOP_SNIPPETS(body, "dragons", {"num_snippets": 2})
+            | KEEP title, chunks
+            """);
+    }
+
+    /** Right after a {@code FORK} the fetch loads the chunks under the id of the merged column, for the ten rows of the cut. */
+    public void testTopSnippetsChunksAfterFork() {
+        runTopSnippetsChunksAfterFork("""
+            FROM semantic_chunks
+            | FORK ( WHERE title IS NOT NULL | SORT title | LIMIT 20 )
+                   ( WHERE title IS NULL | SORT title | LIMIT 20 )
+            | SORT title
+            | LIMIT 10
+            | EVAL chunks = TOP_SNIPPETS(body, "dragons", {"num_snippets": 2})
+            | KEEP _fork, title, chunks
+            """);
+    }
+
+    /**
+     * The call between {@code FUSE} and the cut only renames the copy {@code FUSE} keeps, which nothing reads before the cut. These
+     * files record whether the fetch still loads it.
+     */
+    public void testTopSnippetsChunksAfterFuseBeforeTheCut() {
+        runTopSnippetsChunksAfterFork("""
+            FROM semantic_chunks METADATA _id, _index, _score
+            | FORK ( WHERE title IS NOT NULL | SORT title | LIMIT 20 )
+                   ( WHERE title IS NULL | SORT title | LIMIT 20 )
+            | FUSE
+            | EVAL chunks = TOP_SNIPPETS(body, "dragons", {"num_snippets": 2})
+            | SORT _score DESC
+            | LIMIT 10
+            | KEEP title, chunks
+            """);
+    }
+
+    /** Without a {@code SORT} after {@code FUSE} its {@code LIMIT} is no cut, so both plans score the chunks in every branch. */
+    public void testTopSnippetsChunksAfterFuseWithoutSort() {
+        runTopSnippetsChunksAfterFork("""
+            FROM semantic_chunks METADATA _id, _index, _score
+            | FORK ( WHERE title IS NOT NULL | SORT title | LIMIT 20 )
+                   ( WHERE title IS NULL | SORT title | LIMIT 20 )
+            | FUSE
+            | LIMIT 10
+            | EVAL chunks = TOP_SNIPPETS(body, "dragons", {"num_snippets": 2})
+            | KEEP title, chunks
+            """);
+    }
+
+    /**
+     * The chunks of a {@code FORK} with and without the fetch phase. The fetch reads the readers of the query's snapshot, so the
+     * query reads a concrete index and every node can fetch from a snapshot and return the chunks.
+     */
+    private void runTopSnippetsChunksAfterFork(String query) {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        assumeTrue(
+            "requires capability fn_top_snippets_semantic_chunks_after_fork",
+            EsqlCapabilities.capabilities(TEST_FUNCTION_REGISTRY, false)
+                .capabilities()
+                .contains("fn_top_snippets_semantic_chunks_after_fork")
+        );
+        withFetchPhase(query, unindexedStats()).stages(FORK_STAGES)
+            .singleConcreteIndex()
+            .since(TransportVersion.max(PlanFetch.SNAPSHOT_MINIMUM, SemanticChunksEsField.ESQL_SEMANTIC_CHUNKS_COLUMN))
+            .run();
+        withoutFetchPhase(query, unindexedStats()).stages(FORK_STAGES)
+            .singleConcreteIndex()
+            .since(TransportVersion.max(PlanFetch.PLANNER_MINIMUM, SemanticChunksEsField.ESQL_SEMANTIC_CHUNKS_COLUMN))
+            .run();
     }
 
     private void runTopSnippetsChunks(String query) {

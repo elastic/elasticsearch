@@ -19,7 +19,9 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.type.MissingEsField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
+import org.elasticsearch.xpack.esql.plan.logical.DocLineage.Branch;
 import org.elasticsearch.xpack.esql.plan.logical.DocLineage.Kind;
+import org.elasticsearch.xpack.esql.plan.logical.DocLineage.Merged;
 import org.elasticsearch.xpack.esql.plan.logical.DocLineage.Result;
 import org.elasticsearch.xpack.esql.plan.logical.highlight.HighlightSupport;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
@@ -27,6 +29,7 @@ import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.IntStream;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
@@ -372,10 +375,46 @@ public class DocLineageTests extends ESTestCase {
         assertField(trace(second, "b"), "last_name", only(second, EsRelation.class));
     }
 
-    public void testTraceAfterForkIsBroken() {
+    public void testTraceAfterForkTracesEveryBranch() {
         LogicalPlan plan = basic().query("FROM test | FORK (WHERE emp_no > 1) (WHERE emp_no > 2) | KEEP first_name");
 
-        assertStopped(trace(plan, "first_name"), Kind.BROKEN, Fork.class);
+        Result result = trace(plan, "first_name");
+
+        assertBranchesRead(assertMerged(result, only(plan, Fork.class), null, 0, 1), "first_name");
+    }
+
+    public void testABranchWithoutTheColumnIsLeftOut() {
+        LogicalPlan plan = basic().query("FROM test | FORK (KEEP emp_no) (KEEP emp_no, first_name) | KEEP first_name");
+
+        assertBranchesRead(assertMerged(trace(plan, "first_name"), only(plan, Fork.class), null, 1), "first_name");
+    }
+
+    public void testABranchThatOnlyNullsTheColumnIsLeftOut() {
+        LogicalPlan plan = basic().query(
+            "FROM test | FORK (WHERE emp_no > 1 | EVAL first_name = TO_STRING(null)) (WHERE emp_no > 2) | KEEP first_name"
+        );
+
+        assertBranchesRead(assertMerged(trace(plan, "first_name"), only(plan, Fork.class), null, 1), "first_name");
+    }
+
+    public void testNoBranchWithTheColumnIsComputed() {
+        LogicalPlan plan = basic().query("FROM test | FORK (EVAL x = TO_STRING(null)) (EVAL x = TO_STRING(null)) | KEEP x");
+
+        Result result = trace(plan, "x");
+
+        assertStopped(result, Kind.COMPUTED, Fork.class);
+        assertNull(result.merged());
+    }
+
+    public void testAComputedBranchIsComputedInThatBranch() {
+        LogicalPlan plan = basic().query(
+            "FROM test | FORK (EVAL first_name = CONCAT(first_name, \"x\")) (WHERE emp_no > 2) | KEEP first_name"
+        );
+        Fork fork = only(plan, Fork.class);
+
+        Merged merged = assertMerged(trace(plan, "first_name"), fork, null, 0, 1);
+        assertStopped(merged.branches().get(0).trace(), Kind.COMPUTED, Eval.class);
+        assertField(merged.branches().get(1).trace(), "first_name", only(fork.children().get(1), EsRelation.class));
     }
 
     public void testTraceAfterStatsIsBroken() {
@@ -415,18 +454,134 @@ public class DocLineageTests extends ESTestCase {
         assertStopped(trace(plan, "first_name"), Kind.BROKEN, Join.class);
     }
 
-    public void testTraceAfterFuseIsBroken() {
+    /** {@code FORK} with two limited branches, then {@code fuse}, as {@code FUSE} needs the metadata of the document. */
+    private static String fused(String fuse) {
+        return """
+            FROM test METADATA _id, _index, _score
+            | FORK (WHERE first_name:"foo" | LIMIT 100) (WHERE first_name:"bar" | LIMIT 100)
+            | %s
+            | KEEP first_name, _score, _fork
+            """.formatted(fuse);
+    }
+
+    /** The aggregation the analyzer turns {@code FUSE} into, over its score evaluation. */
+    private static Aggregate fuseOf(LogicalPlan plan) {
+        Aggregate fuse = only(plan, Aggregate.class);
+        assertThat(fuse.sourceText(), startsWith("FUSE"));
+        return fuse;
+    }
+
+    public void testTraceAfterFuseTracesEveryBranch() {
+        LogicalPlan plan = basic().query(fused("FUSE"));
+
+        assertBranchesRead(assertMerged(trace(plan, "first_name"), only(plan, Fork.class), fuseOf(plan), 0, 1), "first_name");
+    }
+
+    public void testFuseKeyedByTheDocumentInAnyOrder() {
+        for (String fuse : List.of("FUSE KEY BY _id, _index", "FUSE KEY BY _index, _id", "FUSE LINEAR")) {
+            LogicalPlan plan = basic().query(fused(fuse));
+
+            assertMerged(trace(plan, "first_name"), only(plan, Fork.class), fuseOf(plan), 0, 1);
+        }
+    }
+
+    /** Another key can put several documents in one group, whose {@code FIRST} is the field of only one of them. */
+    public void testFuseByAnotherKeyIsBroken() {
+        for (String fuse : List.of("FUSE KEY BY first_name", "FUSE KEY BY _id", "FUSE KEY BY _id, _index, first_name")) {
+            LogicalPlan plan = basic().query(fused(fuse));
+
+            Result result = trace(plan, "first_name");
+
+            assertStopped(result, Kind.BROKEN, Aggregate.class);
+            assertSame(fuse, fuseOf(plan), result.stoppedAt());
+        }
+    }
+
+    public void testRenameBetweenForkAndFuseIsFollowed() {
         LogicalPlan plan = basic().query("""
             FROM test METADATA _id, _index, _score
             | FORK (WHERE first_name:"foo" | LIMIT 100) (WHERE first_name:"bar" | LIMIT 100)
+            | RENAME first_name AS name
+            | FUSE
+            | KEEP name
+            """);
+
+        assertBranchesRead(assertMerged(trace(plan, "name"), only(plan, Fork.class), fuseOf(plan), 0, 1), "first_name");
+    }
+
+    /** {@code FUSE} sums the scores and collects the branch names: neither is a column of one document. */
+    public void testTheScoreAndForkColumnsOfFuseAreBroken() {
+        LogicalPlan plan = basic().query(fused("FUSE"));
+
+        for (String column : List.of("_score", "_fork")) {
+            Result result = trace(plan, column);
+            assertStopped(result, Kind.BROKEN, Aggregate.class);
+            assertSame(column, fuseOf(plan), result.stoppedAt());
+        }
+    }
+
+    /** The aggregation of {@code FUSE} only passes on the field of one document when the documents come from a {@code FORK}. */
+    public void testFuseWithoutAForkIsBroken() {
+        LogicalPlan plan = basic().query("""
+            FROM test METADATA _id, _index, _score
+            | EVAL _fork = "fork1"
+            | LIMIT 100
             | FUSE
             | KEEP first_name
             """);
 
-        // the analyzer turns FUSE into an Aggregate over its score evaluation
-        Result result = trace(plan, "first_name");
+        assertStopped(trace(plan, "first_name"), Kind.BROKEN, Aggregate.class);
+    }
 
-        assertStopped(result, Kind.BROKEN, Aggregate.class);
-        assertThat(result.stoppedAt().sourceText(), startsWith("FUSE"));
+    /**
+     * Only one {@code FUSE} is followed. By default a second {@code FUSE} groups by the columns the first one grouped by, which no
+     * longer trace to the metadata of a document. Keyed by copies of {@code _id} and {@code _index} made before the {@code FORK},
+     * which the first {@code FUSE} keeps like any other column, it groups by the document, and still breaks.
+     */
+    public void testASecondFuseIsBroken() {
+        String query = """
+            FROM test METADATA _id, _index, _score
+            | EVAL doc_id = _id, doc_index = _index
+            | FORK (WHERE first_name:"foo" | LIMIT 100) (WHERE first_name:"bar" | LIMIT 100)
+            | FUSE
+            | EVAL _fork = "fork1"
+            | LIMIT 100
+            | %s
+            | KEEP first_name
+            """;
+        for (String secondFuse : List.of("FUSE", "FUSE KEY BY doc_id, doc_index")) {
+            LogicalPlan plan = basic().query(query.formatted(secondFuse));
+            List<Aggregate> fuses = plan.collect(Aggregate.class);
+            assertThat(secondFuse, fuses.size(), equalTo(2));
+            fuses.forEach(fuse -> assertThat(fuse.sourceText(), startsWith("FUSE")));
+
+            Result result = trace(plan, "first_name");
+
+            assertStopped(result, Kind.BROKEN, Aggregate.class);
+            assertSame("the second FUSE, which the plan holds above the first: " + secondFuse, fuses.getFirst(), result.stoppedAt());
+        }
+    }
+
+    /**
+     * Asserts that {@code result} traced a column of {@code fork} into the branches at {@code branchIndices}, through the
+     * aggregation {@code fuse} or right after the {@code FORK} when it is {@code null}.
+     */
+    private static Merged assertMerged(Result result, Fork fork, Aggregate fuse, int... branchIndices) {
+        assertThat(result.kind(), equalTo(Kind.MERGED));
+        assertNull(result.field());
+        assertNull(result.relation());
+        assertSame(fork, result.stoppedAt());
+        Merged merged = result.merged();
+        assertSame(fork, merged.fork());
+        assertSame(fuse, merged.fuse());
+        assertThat(merged.branches().stream().map(Branch::index).toList(), equalTo(IntStream.of(branchIndices).boxed().toList()));
+        return merged;
+    }
+
+    /** Asserts that every branch of {@code merged} traces the column to {@code field} of the branch's own relation. */
+    private static void assertBranchesRead(Merged merged, String field) {
+        for (Branch branch : merged.branches()) {
+            assertField(branch.trace(), field, only(merged.fork().children().get(branch.index()), EsRelation.class));
+        }
     }
 }

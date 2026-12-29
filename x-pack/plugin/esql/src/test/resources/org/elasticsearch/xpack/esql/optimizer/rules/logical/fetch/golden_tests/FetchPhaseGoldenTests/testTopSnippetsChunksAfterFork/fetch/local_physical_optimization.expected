@@ -1,0 +1,35 @@
+ProjectExec[[_fork{r}#0, title{r}#1, $$body$chunks$0{r$}#2 AS chunks#3]]
+\_FetchExec[_doc{f}#4,[$$body$chunks$0{f$}#2],semantic_chunks,{=[]},null]
+  \_TopNExec[[Order[title{r}#1,ASC,LAST]],10[INTEGER],null]
+    \_MergeExec[[_doc{f}#4, title{r}#1, _fork{r}#0],FORK]
+      |_ProjectExec[[_doc{f}#5, title{f}#6, _fork{r}#7]]
+      | \_EvalExec[[fork1[KEYWORD] AS _fork#7]]
+      |   \_TopNExec[[Order[title{f}#6,ASC,LAST]],20[INTEGER],null]
+      |     \_ExchangeExec[[_doc{f}#5, title{f}#6],false]
+      |       \_ProjectExec[[_doc{f}#5, title{f}#6]]
+      |         \_FieldExtractExec[[title{f}#6]<[],[],[]>,_doc{f}#5]
+      |           \_EsQueryExec[semantic_chunks], indexMode[standard], [_doc{f}#5], limit[20], sort[[FieldSort[field=title{f}#6, direction=ASC, nulls=LAST]]] estimatedRowSize[66] queryBuilderAndTags [[QueryBuilderAndTags[query={
+  "exists" : {
+    "field" : "title",
+    "boost" : 0.0
+  }
+}, tags=[]]]]
+      \_ProjectExec[[_doc{f}#8, title{f}#9, _fork{r}#10]]
+        \_EvalExec[[fork2[KEYWORD] AS _fork#10]]
+          \_TopNExec[[Order[title{f}#9,ASC,LAST]],20[INTEGER],null]
+            \_ExchangeExec[[_doc{f}#8, title{f}#9],false]
+              \_ProjectExec[[_doc{f}#8, title{f}#9]]
+                \_FieldExtractExec[[title{f}#9]<[],[],[]>,_doc{f}#8]
+                  \_EsQueryExec[semantic_chunks], indexMode[standard], [_doc{f}#8], limit[20], sort[[FieldSort[field=title{f}#9, direction=ASC, nulls=LAST]]] estimatedRowSize[66] queryBuilderAndTags [[QueryBuilderAndTags[query={
+  "bool" : {
+    "must_not" : [
+      {
+        "exists" : {
+          "field" : "title",
+          "boost" : 0.0
+        }
+      }
+    ],
+    "boost" : 0.0
+  }
+}, tags=[]]]]

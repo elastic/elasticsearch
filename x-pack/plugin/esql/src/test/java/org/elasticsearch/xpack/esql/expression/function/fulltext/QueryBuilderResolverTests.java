@@ -473,6 +473,125 @@ public class QueryBuilderResolverTests extends ESTestCase {
         assertThat(chunkBuilders(plan), contains(sameInstance(builder)));
     }
 
+    /** Two branches that cut their rows, then {@code FUSE}, a cut of its own, and the call on the winners. */
+    private static final String FUSED = """
+        FROM semantic_chunks METADATA _id, _index, _score
+        | FORK (WHERE title IS NOT NULL | SORT title | LIMIT 5) (WHERE title IS NULL | SORT title | LIMIT 5)
+        | FUSE
+        | SORT _score DESC
+        | LIMIT 3
+        """;
+
+    /**
+     * After {@code FUSE} the fetch loads the chunks under the id of the copy {@code FUSE} kept, which no relation declares. The
+     * resolver gives that column, and the projection above the fetch that returns it, the rewritten builder. The branch columns no
+     * longer reach the output, so they are marked and only the fetched column requests an embedding.
+     */
+    public void testFetchAfterFuseLoadsTheRewrittenBuilder() {
+        assumeChunkColumns();
+        assumeQuerySnapshot();
+        assertFetchLoadsTheRewrittenBuilder(FUSED + "| EVAL chunks = TOP_SNIPPETS(body, \"dragons\") | KEEP title, chunks");
+    }
+
+    /** Right after a {@code FORK} the fetch loads the chunks under the id of the {@code FORK}'s merged column. */
+    public void testFetchAfterForkLoadsTheRewrittenBuilder() {
+        assumeChunkColumns();
+        assumeQuerySnapshot();
+        assertFetchLoadsTheRewrittenBuilder("""
+            FROM semantic_chunks
+            | FORK (WHERE title IS NOT NULL | SORT title | LIMIT 5) (WHERE title IS NULL | SORT title | LIMIT 5)
+            | SORT title
+            | LIMIT 3
+            | EVAL chunks = TOP_SNIPPETS(body, "dragons")
+            | KEEP title, chunks
+            """);
+    }
+
+    private void assertFetchLoadsTheRewrittenBuilder(String query) {
+        LogicalPlan plan = resolve(query, EsqlFlags.withFetchPhase(FetchPhaseMode.ALWAYS), TransportVersion.current());
+
+        List<Fetch> fetches = plan.collect(Fetch.class);
+        assertThat(fetches, hasSize(1));
+        List<Attribute> fetched = fetches.getFirst().fetchedAttributes().stream().filter(a -> a.name().startsWith("$$body")).toList();
+        assertThat(fetched, hasSize(1));
+        QueryBuilder builder = builderOf(fetched.getFirst());
+        assertThat(builder, instanceOf(InterceptedQueryBuilderWrapper.class));
+        // The projection above returns the fetched column by its id. A copy of the column there carries the same builder.
+        List<Attribute> returned = new ArrayList<>();
+        as(plan, Project.class).forEachExpression(Attribute.class, a -> {
+            if (a.id().equals(fetched.getFirst().id())) {
+                returned.add(a);
+            }
+        });
+        assertThat(returned, not(empty()));
+        for (Attribute column : returned) {
+            if (column instanceof FieldAttribute) {
+                assertThat(builderOf(column), sameInstance(builder));
+            }
+        }
+        assertThat("the branch columns", chunkBuilders(plan), allOf(hasSize(2), everyItem(instanceOf(MatchNoneQueryBuilder.class))));
+        assertThat(matchedFields, contains("body"));
+    }
+
+    /**
+     * Without the fetch every branch scores the chunks of its own rows, so each branch column gets the builder, rewritten for the
+     * indices of its own relation. The inference plugin sends one request for the same text, endpoint and cluster; this stand-in
+     * counts every builder it intercepts.
+     */
+    public void testEagerFuseGivesEveryBranchColumnABuilder() {
+        assumeChunkColumns();
+        LogicalPlan plan = resolve(
+            FUSED + "| EVAL chunks = TOP_SNIPPETS(body, \"dragons\") | KEEP title, chunks",
+            EsqlFlags.withFetchPhase(FetchPhaseMode.DISABLED)
+        );
+
+        assertThat(plan.collect(Fetch.class), empty());
+        assertThat(chunkBuilders(plan), allOf(hasSize(2), everyItem(instanceOf(InterceptedQueryBuilderWrapper.class))));
+        assertThat(matchedFields, contains("body", "body"));
+    }
+
+    /**
+     * A call after {@code FUSE} whose value the query drops: the optimizer prunes the copy {@code FUSE} kept and the {@code FORK}
+     * column, so nothing reads the branch columns and none requests an embedding.
+     */
+    public void testAnUnusedCallAfterFuse() {
+        assumeChunkColumns();
+        for (FetchPhaseMode mode : List.of(FetchPhaseMode.DISABLED, FetchPhaseMode.ALWAYS)) {
+            LogicalPlan plan = resolve(
+                FUSED + "| EVAL unused = TOP_SNIPPETS(body, \"dragons\") | KEEP title",
+                EsqlFlags.withFetchPhase(mode),
+                TransportVersion.current()
+            );
+            assertThat(mode.toString(), matchedFields, empty());
+            assertThat(mode.toString(), chunkBuilders(plan), everyItem(instanceOf(MatchNoneQueryBuilder.class)));
+        }
+    }
+
+    /**
+     * {@code FUSE} reads a {@code FORK} column in two places: its aggregation keeps any value of it, and its score evaluation
+     * groups the rows by the discriminator. Chunks a branch computes are embedded when either reads them, even when the query then
+     * drops the column, as {@code KEEP title} does after {@code GROUP BY c}.
+     */
+    public void testChunksThatFuseReadsAreEmbedded() {
+        assumeChunkColumns();
+        String forked = """
+            FROM semantic_chunks METADATA _id, _index, _score
+            | FORK (WHERE title IS NOT NULL | EVAL c = TOP_SNIPPETS(body, "dragons") | SORT title | LIMIT 5)
+                   (WHERE title IS NULL | SORT title | LIMIT 5)
+            """;
+        for (String query : List.of(forked + "| FUSE | KEEP title, c", forked + "| FUSE GROUP BY c | KEEP title")) {
+            LogicalPlan plan = resolve(query, EsqlFlags.withFetchPhase(FetchPhaseMode.DISABLED));
+
+            assertThat(query, matchedFields, contains("body"));
+            assertThat(query, chunkBuilders(plan), contains(instanceOf(InterceptedQueryBuilderWrapper.class)));
+        }
+    }
+
+    /** The fetch of a {@code FORK} reads the query snapshot, which exists only behind its feature flag. */
+    private static void assumeQuerySnapshot() {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+    }
+
     /** Release builds never create chunk columns, and the resolver takes the same path as without them. */
     public void testReleaseLeavesChunkColumnsAlone() throws IOException {
         assumeFalse("release builds only", TopSnippets.TYPE_OPTION_ENABLED);
@@ -500,16 +619,19 @@ public class QueryBuilderResolverTests extends ESTestCase {
     }
 
     private LogicalPlan resolve(String query, EsqlFlags flags) {
+        return resolve(query, flags, TransportVersionUtils.randomVersionSupporting(SemanticChunksEsField.ESQL_SEMANTIC_CHUNKS_COLUMN));
+    }
+
+    /**
+     * @param minimumVersion the minimum version of the cluster the optimizer plans for. The fetch of a {@code FORK} needs one that
+     *                       reads the query snapshot.
+     */
+    private LogicalPlan resolve(String query, EsqlFlags flags, TransportVersion minimumVersion) {
         LogicalPlan analyzed = EsqlTestUtils.analyzer()
             .minimumTransportVersion(SemanticChunksEsField.ESQL_SEMANTIC_CHUNKS_COLUMN)
             .addIndex(AnalyzerTestUtils.loadMappingWithSemanticText("mapping-semantic_chunks.json", "semantic_chunks"))
             .query(query);
-        LogicalOptimizerContext context = new LogicalOptimizerContext(
-            EsqlTestUtils.TEST_CFG,
-            FoldContext.small(),
-            TransportVersionUtils.randomVersionSupporting(SemanticChunksEsField.ESQL_SEMANTIC_CHUNKS_COLUMN),
-            flags
-        );
+        LogicalOptimizerContext context = new LogicalOptimizerContext(EsqlTestUtils.TEST_CFG, FoldContext.small(), minimumVersion, flags);
         LogicalPlan optimized = new LogicalPlanOptimizer(context).optimize(analyzed);
         matchedFields.clear();
         PlainActionFuture<LogicalPlan> result = new PlainActionFuture<>();

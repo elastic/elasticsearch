@@ -20,6 +20,7 @@ import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.elasticsearch.test.cluster.local.distribution.DistributionType;
 import org.elasticsearch.test.cluster.util.resource.Resource;
 import org.elasticsearch.test.rest.ESRestTestCase;
+import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.junit.After;
@@ -62,6 +63,11 @@ public class EsqlTopSnippetsChunksSecurityIT extends ESRestTestCase {
     private static final String QUERY_TEXT = "dragons breathe fire";
     /** More chunks than any document has, so every chunk is returned. */
     private static final int ALL_CHUNKS = 100;
+    /** What the loader says when the chunks themselves are hidden. It names the access that would return them. */
+    private static final String NULL_CHUNKS =
+        "Chunk loading returns null for [body]: the user is not allowed to read its chunks; reading them needs access to [body.*]";
+    /** The line of the call in {@link #fusedChunks}. */
+    private static final int FUSED_CALL_LINE = 6;
 
     @ClassRule
     public static ElasticsearchCluster cluster = ElasticsearchCluster.local()
@@ -192,6 +198,56 @@ public class EsqlTopSnippetsChunksSecurityIT extends ESRestTestCase {
         assertThat(chunks.warnings(), empty());
     }
 
+    /**
+     * After {@code FORK} and {@code FUSE} the chunks are hidden just the same, whether each branch loads a chunk column of its own
+     * ({@code fetch_phase} off) or the fetch phase loads one for the winners (on): every row is {@code null}, with one warning. A
+     * user who may read the chunks gets those of an admin. The branches overlap, so some documents come from both.
+     */
+    public void testHiddenChunksAfterFuseGiveNullAndOneWarning() throws IOException {
+        assumeTrue(
+            "TOP_SNIPPETS chunks after FORK and FUSE",
+            hasCapabilities(
+                adminClient(),
+                List.of(
+                    "fn_top_snippets_semantic_chunks_after_fork",
+                    EsqlCapabilities.Cap.FORK_V9.capabilityName(),
+                    EsqlCapabilities.Cap.FUSE_V6.capabilityName()
+                )
+            )
+        );
+        for (boolean fetchPhase : List.of(false, true)) {
+            String pragma = "fetch_phase [" + fetchPhase + "]";
+            Chunks admin = fusedChunks(null, fetchPhase);
+            Chunks hidden = fusedChunks("chunks_body_only", fetchPhase);
+            Chunks visible = fusedChunks("chunks_body_all", fetchPhase);
+
+            assertThat(pragma, admin.byTitle().keySet(), hasSize(8));
+            assertThat(pragma, admin.byTitle().values(), hasItem(hasSize(3)));
+            assertThat(pragma, admin.warnings(), empty());
+            assertThat(pragma, hidden.byTitle().keySet(), equalTo(admin.byTitle().keySet()));
+            hidden.byTitle().forEach((title, value) -> assertThat(pragma + ": chunks of [" + title + "]", value, nullValue()));
+            assertThat(pragma, hidden.warnings(), contains(warning(FUSED_CALL_LINE, 3, NULL_CHUNKS)));
+            assertThat(pragma, visible.byTitle(), equalTo(admin.byTitle()));
+            assertThat(pragma, visible.warnings(), empty());
+        }
+    }
+
+    /**
+     * Every document, from two overlapping branches merged by {@code FUSE}, with its best three chunks, as {@code user} or as the
+     * admin if {@code user} is {@code null}. The call is on line {@link #FUSED_CALL_LINE}.
+     */
+    private Chunks fusedChunks(@Nullable String user, boolean fetchPhase) throws IOException {
+        return chunks(run(user, Strings.format("""
+            FROM %s METADATA _id, _index, _score
+            | FORK (WHERE title < "N" | SORT title | LIMIT 100) (WHERE title >= "D" | SORT title | LIMIT 100)
+            | FUSE
+            | SORT title
+            | LIMIT 100
+            | EVAL chunks = TOP_SNIPPETS(body, "%s", {"type": "semantic", "num_snippets": 3})
+            | KEEP title, chunks
+            """, INDEX, QUERY_TEXT), fetchPhase));
+    }
+
     /** Chunks by title, {@code null} for a document without chunks, and the warnings of the response. */
     private record Chunks(Map<String, List<String>> byTitle, List<String> warnings) {}
 
@@ -202,16 +258,19 @@ public class EsqlTopSnippetsChunksSecurityIT extends ESRestTestCase {
 
     /** The warning when the chunks themselves are hidden, so every row is null. It names the access that would return them. */
     private static String nullChunksWarning(int numChunks) {
-        return warning(
-            numChunks,
-            "Chunk loading returns null for [body]: the user is not allowed to read its chunks; reading them needs access to [body.*]"
-        );
+        return warning(2, numChunks, NULL_CHUNKS);
     }
 
     /** The location and text of the call in {@link #topChunks}, with quotes escaped as in a warning header, then the loader's message. */
     private static String warning(int numChunks, String message) {
+        return warning(2, numChunks, message);
+    }
+
+    /** {@link #warning(int, String)} for a call at column 17 of line {@code line}. */
+    private static String warning(int line, int numChunks, String message) {
         return Strings.format(
-            "Line 2:17 [TOP_SNIPPETS(body, \\\"%s\\\", {\\\"type\\\": \\\"semantic\\\", \\\"num_snippets\\\": %d})]: %s",
+            "Line %d:17 [TOP_SNIPPETS(body, \\\"%s\\\", {\\\"type\\\": \\\"semantic\\\", \\\"num_snippets\\\": %d})]: %s",
+            line,
             QUERY_TEXT,
             numChunks,
             message
@@ -220,13 +279,17 @@ public class EsqlTopSnippetsChunksSecurityIT extends ESRestTestCase {
 
     /** Runs the query as {@code user}, or as the admin the client is authenticated as if {@code user} is {@code null}. */
     private Chunks topChunks(@Nullable String user, int numChunks) throws IOException {
-        Response response = run(user, Strings.format("""
+        return chunks(run(user, Strings.format("""
             FROM %s
             | EVAL chunks = TOP_SNIPPETS(body, "%s", {"type": "semantic", "num_snippets": %d})
             | KEEP title, chunks
             | SORT title
             | LIMIT 100
-            """, INDEX, QUERY_TEXT, numChunks));
+            """, INDEX, QUERY_TEXT, numChunks)));
+    }
+
+    /** The chunks of a response whose columns are the title and the chunks. */
+    private static Chunks chunks(Response response) throws IOException {
         Map<String, List<String>> byTitle = new LinkedHashMap<>();
         for (List<?> row : rows(response)) {
             byTitle.put((String) row.get(0), switch (row.get(1)) {
@@ -255,8 +318,17 @@ public class EsqlTopSnippetsChunksSecurityIT extends ESRestTestCase {
     }
 
     private Response run(@Nullable String user, String query) throws IOException {
+        return run(user, query, null);
+    }
+
+    /** Runs {@code query} with the {@code fetch_phase} pragma, or without it if {@code fetchPhase} is {@code null}. */
+    private Response run(@Nullable String user, String query, @Nullable Boolean fetchPhase) throws IOException {
         Request request = new Request("POST", "/_query");
-        request.setJsonEntity(Strings.toString(JsonXContent.contentBuilder().startObject().field("query", query).endObject()));
+        XContentBuilder body = JsonXContent.contentBuilder().startObject().field("query", query);
+        if (fetchPhase != null) {
+            body.field("accept_pragma_risks", true).startObject("pragma").field("fetch_phase", fetchPhase).endObject();
+        }
+        request.setJsonEntity(Strings.toString(body.endObject()));
         RequestOptions.Builder options = RequestOptions.DEFAULT.toBuilder().setWarningsHandler(WarningsHandler.PERMISSIVE);
         if (user != null) {
             options.addHeader("es-security-runas-user", user);

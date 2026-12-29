@@ -12,6 +12,7 @@ import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.ResolvedIndices;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.query.MatchNoneQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
@@ -32,6 +33,7 @@ import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdow
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.logical.Fetch;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
@@ -43,6 +45,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.Subquery;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.fuse.FuseScoreEval;
 import org.elasticsearch.xpack.esql.planner.TranslatorHandler;
 import org.elasticsearch.xpack.esql.plugin.TransportActionServices;
 import org.elasticsearch.xpack.esql.score.ScoreMapper;
@@ -109,16 +112,24 @@ public final class QueryBuilderResolver {
         });
     }
 
+    /**
+     * The semantic chunks columns of {@code plan}, by id: those its relations declare, and those a {@link Fetch} loads. Over one
+     * relation the fetch loads the relation's column under its own id. After a {@code FORK} it loads the column under the id of
+     * the merged column it replaces, which no relation declares.
+     */
     private static Map<NameId, FieldAttribute> chunkColumns(LogicalPlan plan) {
         Map<NameId, FieldAttribute> columns = new LinkedHashMap<>();
-        plan.forEachDown(EsRelation.class, relation -> {
-            for (Attribute attribute : relation.output()) {
-                if (attribute instanceof FieldAttribute fa && fa.field() instanceof SemanticChunksEsField) {
-                    columns.putIfAbsent(attribute.id(), fa);
-                }
-            }
-        });
+        plan.forEachDown(EsRelation.class, relation -> addChunkColumns(relation.output(), columns));
+        plan.forEachDown(Fetch.class, fetch -> addChunkColumns(fetch.fetchedAttributes(), columns));
         return columns;
+    }
+
+    private static void addChunkColumns(List<Attribute> attributes, Map<NameId, FieldAttribute> columns) {
+        for (Attribute attribute : attributes) {
+            if (attribute instanceof FieldAttribute fa && fa.field() instanceof SemanticChunksEsField) {
+                columns.putIfAbsent(attribute.id(), fa);
+            }
+        }
     }
 
     private static SemanticChunksEsField chunksField(FieldAttribute column) {
@@ -163,8 +174,10 @@ public final class QueryBuilderResolver {
      *     when it is used.</li>
      *     <li>{@link MergePlan} ({@code UnionAll}, {@code BranchPlan}, {@code Fork}): a used column reads the column of the same
      *     name in every branch.</li>
-     *     <li>{@link Filter}, {@link Limit}, {@link OrderBy}, {@link TopN}, {@link Subquery} and {@link Aggregate} itself (not its
-     *     subclasses): pass their input through or replace it, and read only their own expressions.</li>
+     *     <li>{@link Filter}, {@link Limit}, {@link OrderBy}, {@link TopN}, {@link Subquery}, {@link FuseScoreEval} and
+     *     {@link Aggregate} itself (not its subclasses): pass their input through or replace it, and read only their own
+     *     expressions. {@code FUSE} scores rows from their score and branch only, so a {@code FORK} column its aggregation no
+     *     longer reads is not evaluated, though the {@code FORK} still passes it on.</li>
      * </ul>
      * {@code SCORE} reads only what {@link ScoreMapper#forEachScored} evaluates. Any other node, such as {@code INTO}, which writes
      * its whole input, keeps every column of its inputs and everything it references used, so a node this does not know about can
@@ -214,6 +227,7 @@ public final class QueryBuilderResolver {
                 || node instanceof OrderBy
                 || node instanceof TopN
                 || node instanceof Subquery
+                || node instanceof FuseScoreEval
                 || node.getClass() == Aggregate.class;
         }
 
@@ -296,15 +310,13 @@ public final class QueryBuilderResolver {
             throws IOException {
             Map<NameId, FieldAttribute> columns = chunkColumns(plan);
             Map<NameId, Map<String, Set<String>>> columnIndices = new HashMap<>();
-            plan.forEachDown(EsRelation.class, relation -> {
-                for (Attribute attribute : relation.output()) {
-                    if (columns.containsKey(attribute.id())) {
-                        Map<String, Set<String>> indices = columnIndices.computeIfAbsent(attribute.id(), ignored -> new HashMap<>());
-                        relation.concreteIndices()
-                            .forEach((cluster, names) -> indices.computeIfAbsent(cluster, ignored -> new HashSet<>()).addAll(names));
-                    }
+            plan.forEachDown(EsRelation.class, relation -> addIndices(relation.output(), relation, columns, columnIndices));
+            // A fetch loads its documents from the relations under it that read its index pattern, every branch of a FORK alike.
+            plan.forEachDown(Fetch.class, fetch -> fetch.child().forEachDown(EsRelation.class, relation -> {
+                if (relation.indexPattern().equals(fetch.indexPattern())) {
+                    addIndices(fetch.fetchedAttributes(), relation, columns, columnIndices);
                 }
-            });
+            }));
             Map<NameId, SemanticChunksEsField> replacements = new HashMap<>();
             for (FieldAttribute column : columns.values()) {
                 SemanticChunksEsField field = chunksField(column);
@@ -329,9 +341,29 @@ public final class QueryBuilderResolver {
             }));
         }
 
-        private static QueryRewriteContext chunkRewriteContext(QueryRewriteContext ctx, Map<String, Set<String>> indices) {
+        /** Adds the concrete indices of {@code relation} to those of each chunk column among {@code attributes}. */
+        private static void addIndices(
+            List<Attribute> attributes,
+            EsRelation relation,
+            Map<NameId, FieldAttribute> columns,
+            Map<NameId, Map<String, Set<String>>> columnIndices
+        ) {
+            for (Attribute attribute : attributes) {
+                if (columns.containsKey(attribute.id())) {
+                    Map<String, Set<String>> indices = columnIndices.computeIfAbsent(attribute.id(), ignored -> new HashMap<>());
+                    relation.concreteIndices()
+                        .forEach((cluster, names) -> indices.computeIfAbsent(cluster, ignored -> new HashSet<>()).addAll(names));
+                }
+            }
+        }
+
+        /**
+         * {@code ctx} scoped to {@code indices}, the indices the column is read from, so the embedding is computed for each cluster
+         * and inference endpoint those indices use. A column without known indices keeps the whole query's scope.
+         */
+        private static QueryRewriteContext chunkRewriteContext(QueryRewriteContext ctx, @Nullable Map<String, Set<String>> indices) {
             ResolvedIndices resolved = ctx.getResolvedIndices();
-            if (resolved == null) {
+            if (resolved == null || indices == null) {
                 return ctx;
             }
             Set<String> localNames = indices.getOrDefault(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY, Set.of());

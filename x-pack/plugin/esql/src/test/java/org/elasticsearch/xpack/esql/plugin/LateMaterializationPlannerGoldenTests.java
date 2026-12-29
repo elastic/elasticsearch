@@ -293,6 +293,29 @@ public class LateMaterializationPlannerGoldenTests extends GoldenTestCase {
             """, EnumSet.of(Stage.PHYSICAL_OPTIMIZATION));
     }
 
+    /**
+     * After FUSE each branch has a chunk column of its own, and each branch's fragment extracts it after the branch's TopN, as a
+     * plan of one relation does. The aggregation of FUSE keeps any value of it per document. Only the physical plan, as in
+     * {@link #testTopSnippetsChunksInsideForkBranch}.
+     */
+    public void testTopSnippetsChunksAfterFuse() {
+        assumeTrue(
+            "requires capability fn_top_snippets_semantic_chunks_after_fork",
+            EsqlCapabilities.capabilities(TEST_FUNCTION_REGISTRY, false)
+                .capabilities()
+                .contains("fn_top_snippets_semantic_chunks_after_fork")
+        );
+        topSnippetsChunksGoldenTest("""
+            FROM semantic_chunks METADATA _id, _index, _score
+            | FORK (WHERE title IS NOT NULL | SORT title | LIMIT 10)
+                   (WHERE title IS NULL | SORT title | LIMIT 5)
+            | FUSE
+            | LIMIT 10
+            | EVAL chunks = TOP_SNIPPETS(body, "dragons")
+            | KEEP title, chunks
+            """, EnumSet.of(Stage.PHYSICAL_OPTIMIZATION));
+    }
+
     /** A larger expression before the SORT is computed for every row, so the column is loaded before the TopN. */
     public void testTopSnippetsChunksInExpressionBeforeTopN() {
         topSnippetsChunksGoldenTest("""

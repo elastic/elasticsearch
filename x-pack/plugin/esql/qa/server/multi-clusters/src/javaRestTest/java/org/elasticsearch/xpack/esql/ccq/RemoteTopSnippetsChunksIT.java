@@ -20,6 +20,7 @@ import org.elasticsearch.client.RestClient;
 import org.elasticsearch.client.WarningsHandler;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.TestClustersThreadFilter;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.elasticsearch.test.http.MockRequest;
@@ -27,6 +28,7 @@ import org.elasticsearch.test.http.MockResponse;
 import org.elasticsearch.test.http.MockWebServer;
 import org.elasticsearch.test.rest.ESRestTestCase;
 import org.elasticsearch.test.rest.ObjectPath;
+import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.qa.rest.RestEsqlTestCase;
@@ -39,6 +41,7 @@ import org.junit.rules.RuleChain;
 import org.junit.rules.TestRule;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -404,6 +407,59 @@ public class RemoteTopSnippetsChunksIT extends ESRestTestCase {
     }
 
     /**
+     * The hybrid search shape over both clusters: two branches, {@code FUSE} by the document, and the chunks of every document.
+     * {@code local-1} and {@code remote-1} are in both branches, the others in one. Every document keeps its own best chunk, and
+     * each cluster embeds the query once for every chunk column. {@code auto} doesn't fetch across clusters, so each branch scores
+     * the chunks of its own rows on the cluster that holds them and {@code FUSE} keeps one copy per document. The
+     * {@code fetch_phase} pragma fetches the chunks of the winners instead, under one column whose query each cluster embeds
+     * for its own indices.
+     */
+    public void testFuseKeepsTheChunksOfEachDocumentOfBothClusters() throws IOException {
+        assumeBothClustersAreCurrent();
+        assumeTrue(
+            "FORK and FUSE over remote indices, and TOP_SNIPPETS chunks after them",
+            RestEsqlTestCase.hasCapabilities(
+                adminClient(),
+                List.of(
+                    EsqlCapabilities.Cap.ENABLE_FORK_FOR_REMOTE_INDICES_V2.capabilityName(),
+                    EsqlCapabilities.Cap.FORK_V9.capabilityName(),
+                    EsqlCapabilities.Cap.FUSE_V6.capabilityName(),
+                    "fn_top_snippets_semantic_chunks_after_fork"
+                )
+            )
+        );
+        createLocalIndex();
+        createRemoteIndex();
+        String query = "FROM "
+            + LOCAL_INDEX
+            + ","
+            + REMOTE_PREFIX
+            + REMOTE_INDEX
+            + " METADATA _id, _index, _score"
+            + " | FORK (WHERE grp == \"a\" | SORT title | LIMIT 10) (WHERE grp == \"b\" OR title LIKE \"*-1\" | SORT title | LIMIT 10)"
+            + " | FUSE"
+            + " | SORT title"
+            + " | LIMIT 10"
+            + " | EVAL chunks = TOP_SNIPPETS(body, \"dragons\", {\"num_snippets\": 1})"
+            + " | KEEP title, chunks";
+
+        for (Boolean fetchPhase : Arrays.asList(null, true)) {
+            clearRequests();
+            enqueueEmbeddings(localServer);
+            enqueueEmbeddings(remoteServer);
+
+            Rows rows = runEsql(query, fetchPhase);
+
+            String pragma = "fetch_phase [" + fetchPhase + "]: ";
+            assertThat(pragma, rows.titles(), equalTo(allTitles()));
+            assertEveryDocumentReturnsItsBestChunk(rows, allDocs());
+            assertThat(pragma + "no fallback", rows.warnings(), not(hasItem(containsString("returns lexical snippets"))));
+            assertThat(pragma + "requests to the local endpoint", localServer.requests(), hasSize(1));
+            assertThat(pragma + "requests to the remote endpoint", remoteServer.requests(), hasSize(1));
+        }
+    }
+
+    /**
      * The remote has the index but not the endpoint, so it can't embed the query. {@code skip_unavailable} only skips a remote that
      * can't be reached, so the query fails whatever the setting, which both variants of this class check.
      */
@@ -665,8 +721,17 @@ public class RemoteTopSnippetsChunksIT extends ESRestTestCase {
     }
 
     private Rows runEsql(String query) throws IOException {
+        return runEsql(query, null);
+    }
+
+    /** Runs {@code query} with the {@code fetch_phase} pragma, or without it if {@code fetchPhase} is {@code null}. */
+    private Rows runEsql(String query, @Nullable Boolean fetchPhase) throws IOException {
         Request request = new Request("POST", "/_query");
-        request.setJsonEntity(Strings.toString(JsonXContent.contentBuilder().startObject().field("query", query).endObject()));
+        XContentBuilder body = JsonXContent.contentBuilder().startObject().field("query", query);
+        if (fetchPhase != null) {
+            body.field("accept_pragma_risks", true).startObject("pragma").field("fetch_phase", fetchPhase).endObject();
+        }
+        request.setJsonEntity(Strings.toString(body.endObject()));
         request.setOptions(RequestOptions.DEFAULT.toBuilder().setWarningsHandler(WarningsHandler.PERMISSIVE));
         Response response = client().performRequest(request);
         List<List<?>> values = ((List<?>) entityAsMap(response).get("values")).stream().<List<?>>map(row -> (List<?>) row).toList();

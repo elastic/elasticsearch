@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
@@ -23,6 +24,7 @@ import org.elasticsearch.xpack.esql.core.expression.MapExpression;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.SemanticChunksEsField;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.First;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.TopSnippets;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.FieldSemantics;
@@ -30,15 +32,21 @@ import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.parser.QueryParams;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.LinkedIndexPattern;
+import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
+import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ViewShadowRelation;
+import org.elasticsearch.xpack.esql.plan.logical.fuse.FuseScoreEval;
 import org.elasticsearch.xpack.esql.view.ViewResolver;
 import org.junit.Before;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -50,13 +58,16 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils.loadMappingWithSemanticText;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils.semanticTextFields;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.startsWith;
 
@@ -70,6 +81,11 @@ import static org.hamcrest.Matchers.startsWith;
 public class AnalyzerTopSnippetsChunksTests extends AnalyzerTestCase {
 
     private static final String SEMANTIC = "{\"type\": \"semantic\"}";
+    /** The start of a query that forks with the metadata {@code FUSE} needs, followed by the branches. */
+    private static final String FORK_PREFIX = "FROM semantic_chunks METADATA _id, _index, _score | FORK ";
+    /** Two branches that keep at most ten rows each, which {@code FUSE} needs. */
+    private static final String FORK = FORK_PREFIX + "(WHERE title IS NOT NULL | LIMIT 10) (WHERE title IS NULL | LIMIT 10)";
+    private static final String FUSED = FORK + " | FUSE | SORT _score DESC | LIMIT 5";
     private static final String NUM_WORDS_REASON = "[num_words] does not apply to stored chunks, whose size is set by the field's "
         + "chunking_settings. Remove it to get the stored chunks, or set \"type\": \"lexical\" for snippets of a chosen size";
 
@@ -508,27 +524,230 @@ public class AnalyzerTopSnippetsChunksTests extends AnalyzerTestCase {
     public void testAfterCommandsThatMergeRows() {
         assertBrokenBy("STATS", "STATS n = COUNT(*) BY body", true);
         assertBrokenBy("LOOKUP JOIN", "EVAL language_code = 1 | LOOKUP JOIN languages_lookup ON language_code", true);
-        assertBrokenBy("FORK", "FORK (WHERE title IS NOT NULL) (WHERE title IS NULL)", true);
-        // FUSE reads every column through FIRST, which keeps the field of one document, so the fallback warns.
-        assertLexical(
-            semanticChunks(),
-            "FROM semantic_chunks METADATA _id, _index, _score | FORK (WHERE title IS NOT NULL) (WHERE title IS NULL) | LIMIT 10 "
-                + "| FUSE "
-                + "| EVAL c = TOP_SNIPPETS(body, \"q\")",
-            "body",
-            brokenReason("FUSE"),
-            true
-        );
+        // FUSE by another key can put several documents in one group. Its FIRST keeps the field of one of them, so it warns.
+        for (String fuse : List.of("FUSE KEY BY title", "FUSE KEY BY _id", "FUSE KEY BY _id, _index, title")) {
+            assertLexical(
+                semanticChunks(),
+                FORK + " | " + fuse + " | EVAL c = TOP_SNIPPETS(body, \"q\")",
+                "body",
+                brokenReason("FUSE"),
+                true
+            );
+        }
         // A rename after FUSE still reads the field FUSE kept.
         assertLexical(
             semanticChunks(),
-            "FROM semantic_chunks METADATA _id, _index, _score | FORK (WHERE title IS NOT NULL) (WHERE title IS NULL) | LIMIT 10 "
-                + "| FUSE "
-                + "| RENAME body AS b "
-                + "| EVAL c = TOP_SNIPPETS(b, \"q\")",
+            FORK + " | FUSE KEY BY title | RENAME body AS b | EVAL c = TOP_SNIPPETS(b, \"q\")",
             "b",
             brokenReason("FUSE"),
             true
+        );
+    }
+
+    /**
+     * After a {@code FORK} every branch that has the column must give the chunks. The first branch that cannot names the reason,
+     * and branches that read different fields under one name cannot share one column.
+     */
+    public void testFallbacksInAForkBranch() {
+        String expanded = "in the [FORK] branch [fork1], MV_EXPAND splits the values of one document over several rows. "
+            + "Call it before MV_EXPAND";
+        assertLexical("FORK (MV_EXPAND body) (WHERE title IS NULL) | EVAL c = TOP_SNIPPETS(body, \"q\")", "body", expanded, true);
+        assertLexical(
+            "FORK (WHERE title IS NULL) (FILLNULL \"\" ON body) | EVAL c = TOP_SNIPPETS(body, \"q\")",
+            "body",
+            "in the [FORK] branch [fork2], it is computed in the query",
+            true
+        );
+        assertLexical(
+            "FORK (WHERE title IS NULL) (STATS n = COUNT(*) BY body) | EVAL c = TOP_SNIPPETS(body, \"q\")",
+            "body",
+            "in the [FORK] branch [fork2], " + brokenReason("STATS"),
+            true
+        );
+        assertLexical(
+            "FORK (DROP body | RENAME summary AS body) (WHERE title IS NULL) | EVAL c = TOP_SNIPPETS(body, \"q\")",
+            "body",
+            "the [FORK] branches read different fields, [summary] and [body]",
+            true
+        );
+        assertLexical(
+            semanticChunks(),
+            FORK_PREFIX + "(MV_EXPAND body | LIMIT 10) (WHERE title IS NULL | LIMIT 10) | FUSE | EVAL c = TOP_SNIPPETS(body, \"q\")",
+            "body",
+            expanded,
+            true
+        );
+        // lexical never warns
+        LogicalPlan plan = semanticChunks().statement(
+            "FROM semantic_chunks | FORK (MV_EXPAND body) (WHERE title IS NULL) | EVAL c = TOP_SNIPPETS(body, \"q\", {\"type\": \"lexical\"})"
+        );
+        assertThat(chunkColumns(plan), empty());
+        assertWarnings();
+    }
+
+    /**
+     * A call after {@code FUSE} gets one chunk column per branch, with one name and one config, each on its branch's own relation.
+     * The {@code FORK} merges them by name into a hidden reference, and {@code FUSE} keeps one copy per document, as it keeps every
+     * other column. The call reads that copy, and the query's output hides every {@code $$} column.
+     */
+    public void testChunksAfterFuse() {
+        LogicalPlan plan = semanticChunks().statement(
+            FUSED
+                + " | EVAL c = TOP_SNIPPETS(body, \"dragons\", {\"num_snippets\": 2, \"highlight\": true, \"pre_tag\": \"<b>\"})"
+                + " | KEEP title, c"
+        );
+        Fork fork = only(plan, Fork.class);
+        // every branch column has the same config, see assertBranchColumns, so the call's options reach every branch
+        assertBranchColumns(fork, "$$body$chunks$1", 0, 1);
+        SemanticChunksEsField field = (SemanticChunksEsField) chunkColumns(plan).getFirst().field();
+        assertThat(field.numChunks(), equalTo(2));
+        assertThat(field.tags(), equalTo(new HighlightTags("<b>", "</em>", false)));
+        assertThat(field.queryText(), equalTo("dragons"));
+
+        Attribute forked = forkColumn(fork, "$$body$chunks$1");
+        Alias kept = keptByFuse(plan, "$$body$chunks$1");
+        assertThat(((Attribute) ((First) kept.child()).field()).id(), equalTo(forked.id()));
+        assertThat(readOf(plan, "c").id(), equalTo(kept.id()));
+        assertThat(Expressions.names(plan.output()), contains("title", "c"));
+    }
+
+    /**
+     * The copy {@code FUSE} keeps of the chunks is built like the copy it keeps of {@code body}: any value of the merged column,
+     * from a row that has one. A {@code FIRST} without the filter could keep the null of a branch that has no chunks for the
+     * document, and {@code PlanFetch} only fetches a column that {@code FUSE} reads in that shape.
+     */
+    public void testChunkAggregateHasTheShapeOfFusePassthrough() {
+        LogicalPlan plan = semanticChunks().statement(FUSED + " | EVAL c = TOP_SNIPPETS(body, \"dragons\") | KEEP title, body, c");
+        Fork fork = only(plan, Fork.class);
+        Attribute forkedBody = forkColumn(fork, "body");
+        Attribute forkedChunks = forkColumn(fork, "$$body$chunks$1");
+        Alias body = keptByFuse(plan, "body");
+        Alias kept = keptByFuse(plan, "$$body$chunks$1");
+
+        Expression expected = body.child().transformUp(Attribute.class, a -> a.id().equals(forkedBody.id()) ? forkedChunks : a);
+        assertThat(kept.child(), equalTo(expected));
+        assertTrue(((First) kept.child()).hasFilter());
+        assertTrue(kept.synthetic());
+    }
+
+    /** The {@code FORK} output keeps the id and the hidden flag of the chunk reference when it is brought up to date with its branches. */
+    public void testForkOutputKeepsTheChunkReferenceAfterRefresh() {
+        LogicalPlan plan = semanticChunks().statement(FUSED + " | EVAL c = TOP_SNIPPETS(body, \"dragons\") | KEEP title, c");
+        Fork fork = only(plan, Fork.class);
+        Attribute forked = forkColumn(fork, "$$body$chunks$1");
+
+        Attribute refreshed = forkColumn(fork.refreshOutput(), "$$body$chunks$1");
+
+        assertThat(refreshed.id(), equalTo(forked.id()));
+        assertTrue(refreshed.synthetic());
+        assertThat(refreshed.dataType(), equalTo(forked.dataType()));
+    }
+
+    /** Right after a {@code FORK} the call reads the merged reference: each row is one branch's document. */
+    public void testChunksAfterFork() {
+        LogicalPlan plan = semanticChunks().statement(
+            "FROM semantic_chunks | FORK (WHERE title IS NOT NULL | SORT title | LIMIT 5) (WHERE title IS NULL | LIMIT 5)"
+                + " | EVAL c = TOP_SNIPPETS(body, \"dragons\") | KEEP _fork, title, c"
+        );
+        Fork fork = only(plan, Fork.class);
+        assertBranchColumns(fork, "$$body$chunks$1", 0, 1);
+        assertThat(readOf(plan, "c").id(), equalTo(forkColumn(fork, "$$body$chunks$1").id()));
+        assertThat(plan.collect(Aggregate.class), empty());
+    }
+
+    /** A call between {@code FORK} and {@code FUSE} reads the merged reference, and {@code FUSE} keeps its own {@code FIRST} of it. */
+    public void testCallBetweenForkAndFuse() {
+        LogicalPlan plan = semanticChunks().statement(
+            FORK_PREFIX
+                + "(WHERE title IS NOT NULL) (WHERE title IS NULL) | EVAL c = TOP_SNIPPETS(body, \"dragons\") | LIMIT 10 | FUSE"
+                + " | KEEP title, c"
+        );
+        Fork fork = only(plan, Fork.class);
+        assertBranchColumns(fork, "$$body$chunks$1", 0, 1);
+        assertThat(readOf(plan, "c").id(), equalTo(forkColumn(fork, "$$body$chunks$1").id()));
+        Aggregate fuse = only(plan, Aggregate.class);
+        assertThat(Expressions.names(fuse.aggregates()), everyItem(not(startsWith("$$"))));
+        assertThat(Expressions.names(fuse.aggregates()), hasItem("c"));
+    }
+
+    /** Every call gets its own column in every branch, and {@code FUSE} keeps a copy of each. */
+    public void testTwoCallsAfterFuse() {
+        LogicalPlan plan = semanticChunks().statement(
+            FUSED + " | EVAL a = TOP_SNIPPETS(body, \"dragons\"), b = TOP_SNIPPETS(body_dense, \"bread\") | KEEP title, a, b"
+        );
+        Fork fork = only(plan, Fork.class);
+        assertThat(
+            Expressions.names(chunkColumns(plan)),
+            containsInAnyOrder("$$body$chunks$1", "$$body$chunks$1", "$$body_dense$chunks$2", "$$body_dense$chunks$2")
+        );
+        assertThat(readOf(plan, "a").id(), equalTo(keptByFuse(plan, "$$body$chunks$1").id()));
+        assertThat(readOf(plan, "b").id(), equalTo(keptByFuse(plan, "$$body_dense$chunks$2").id()));
+        assertThat(forkColumn(fork, "$$body$chunks$1"), notNullValue());
+        assertThat(forkColumn(fork, "$$body_dense$chunks$2"), notNullValue());
+    }
+
+    /** A {@code KEEP} in a branch passes the branch's chunk column on to the {@code FORK}, so its rows get chunks too. */
+    public void testABranchWithKeepCarriesItsColumn() {
+        LogicalPlan plan = semanticChunks().statement(
+            FORK_PREFIX
+                + "(WHERE title IS NOT NULL | KEEP title, body, _id, _index, _score | LIMIT 10) (WHERE title IS NULL | LIMIT 10)"
+                + " | FUSE | EVAL c = TOP_SNIPPETS(body, \"dragons\") | KEEP title, c"
+        );
+        Fork fork = only(plan, Fork.class);
+        assertBranchColumns(fork, "$$body$chunks$1", 0, 1);
+        assertThat(readOf(plan, "c").id(), equalTo(keptByFuse(plan, "$$body$chunks$1").id()));
+    }
+
+    /** A branch without {@code body} gets no column and gives the rows only it found no chunks, as {@code body} is null there too. */
+    public void testABranchWithoutTheFieldGetsNoColumn() {
+        LogicalPlan plan = semanticChunks().statement(
+            FORK_PREFIX
+                + "(WHERE title IS NOT NULL | KEEP title, _id, _index, _score | LIMIT 10) (WHERE title IS NULL | LIMIT 10)"
+                + " | FUSE | EVAL c = TOP_SNIPPETS(body, \"dragons\", "
+                + SEMANTIC
+                + ") | KEEP title, c"
+        );
+        Fork fork = only(plan, Fork.class);
+        assertBranchColumns(fork, "$$body$chunks$1", 1);
+        assertThat(readOf(plan, "c").id(), equalTo(keptByFuse(plan, "$$body$chunks$1").id()));
+    }
+
+    /** {@code FUSE LINEAR}, an explicit {@code KEY BY} of the document in any order, and a {@code RENAME} between FORK and FUSE. */
+    public void testChunksAfterOtherFuseShapes() {
+        for (String fuse : List.of(
+            "LIMIT 10 | FUSE LINEAR",
+            "LIMIT 10 | FUSE KEY BY _id, _index",
+            "LIMIT 10 | FUSE KEY BY _index, _id",
+            "RENAME body AS text | LIMIT 10 | FUSE | RENAME text AS body"
+        )) {
+            String query = FORK_PREFIX
+                + "(WHERE title IS NOT NULL) (WHERE title IS NULL) | "
+                + fuse
+                + " | EVAL c = TOP_SNIPPETS(body, \"q\")";
+            LogicalPlan plan = semanticChunks().statement(query);
+            Fork fork = only(plan, Fork.class);
+            assertBranchColumns(fork, "$$body$chunks$1", 0, 1);
+            assertThat(query, readOf(plan, "c").id(), equalTo(keptByFuse(plan, "$$body$chunks$1").id()));
+            assertThat(query, Expressions.names(plan.output()), everyItem(not(startsWith("$$"))));
+            assertWarnings();
+        }
+    }
+
+    /**
+     * With {@code unmapped_fields="load"} a {@code KEEP} in a branch stays the projection that keeps its pattern, and carries the
+     * branch's chunk column.
+     */
+    public void testABranchKeepWithUnmappedFieldsLoad() {
+        assumeTrue("requires unmapped_fields=load", EsqlCapabilities.Cap.OPTIONAL_FIELDS_V5.isEnabled());
+        String withoutCall = "SET unmapped_fields=\"load\"; "
+            + FORK_PREFIX
+            + "(WHERE title IS NOT NULL | KEEP title, body, _id, _index, _score | LIMIT 10) (WHERE title IS NULL | LIMIT 10) | FUSE";
+        Fork fork = only(semanticChunks().statement(withoutCall + " | EVAL c = TOP_SNIPPETS(body, \"q\")"), Fork.class);
+        Fork plain = only(semanticChunks().statement(withoutCall), Fork.class);
+        assertBranchColumns(fork, "$$body$chunks$1", 0, 1);
+        assertThat(
+            fork.children().getFirst().collect(Project.class).stream().map(Object::getClass).toList(),
+            equalTo(plain.children().getFirst().collect(Project.class).stream().map(Object::getClass).toList())
         );
     }
 
@@ -904,6 +1123,66 @@ public class AnalyzerTopSnippetsChunksTests extends AnalyzerTestCase {
         List<FieldAttribute> columns = chunkColumns(plan);
         assertThat(columns, hasSize(1));
         return columns.getFirst();
+    }
+
+    /**
+     * Asserts that exactly the branches of {@code fork} at {@code branchIndices} hold one chunk column each, all named
+     * {@code name}, with one config, each on the branch's own relation and passed on by the branch's root.
+     */
+    private static void assertBranchColumns(Fork fork, String name, int... branchIndices) {
+        List<Integer> withColumn = new ArrayList<>();
+        List<FieldAttribute> columns = new ArrayList<>();
+        for (int i = 0; i < fork.children().size(); i++) {
+            LogicalPlan branch = fork.children().get(i);
+            List<FieldAttribute> branchColumns = chunkColumns(branch).stream().filter(c -> c.name().equals(name)).toList();
+            if (branchColumns.isEmpty()) {
+                continue;
+            }
+            assertThat(branchColumns, hasSize(1));
+            FieldAttribute column = branchColumns.getFirst();
+            assertTrue(column.synthetic());
+            assertTrue("the branch passes its column on", branch.outputSet().contains(column));
+            withColumn.add(i);
+            columns.add(column);
+        }
+        assertThat(withColumn, equalTo(Arrays.stream(branchIndices).boxed().toList()));
+        assertThat(columns.stream().map(FieldAttribute::id).distinct().toList(), hasSize(columns.size()));
+        assertThat("one config", columns.stream().map(FieldAttribute::field).distinct().toList(), hasSize(1));
+        Attribute forked = forkColumn(fork, name);
+        assertTrue(forked.synthetic());
+        assertThat(forked.dataType(), equalTo(columns.getFirst().dataType()));
+    }
+
+    private static Attribute forkColumn(MergePlan fork, String name) {
+        List<Attribute> columns = fork.output().stream().filter(a -> a.name().equals(name)).toList();
+        assertThat(Expressions.names(fork.output()).toString(), columns, hasSize(1));
+        return columns.getFirst();
+    }
+
+    /** The column {@code FUSE} keeps of {@code name}: an alias of its aggregation. */
+    private static Alias keptByFuse(LogicalPlan plan, String name) {
+        Aggregate fuse = only(plan, Aggregate.class);
+        assertThat(fuse.child(), instanceOf(FuseScoreEval.class));
+        List<Alias> kept = fuse.aggregates()
+            .stream()
+            .filter(a -> a.name().equals(name) && a instanceof Alias)
+            .map(Alias.class::cast)
+            .toList();
+        assertThat(Expressions.names(fuse.aggregates()).toString(), kept, hasSize(1));
+        assertThat(kept.getFirst().child(), instanceOf(First.class));
+        return kept.getFirst();
+    }
+
+    /** The column the alias {@code name} of the plan's only {@code EVAL} defining it reads. */
+    private static Attribute readOf(LogicalPlan plan, String name) {
+        List<Attribute> reads = new ArrayList<>();
+        plan.forEachDown(Eval.class, eval -> eval.fields().forEach(alias -> {
+            if (alias.name().equals(name) && alias.child() instanceof Attribute read) {
+                reads.add(read);
+            }
+        }));
+        assertThat(reads, hasSize(1));
+        return reads.getFirst();
     }
 
     private static <T extends LogicalPlan> T only(LogicalPlan plan, Class<T> type) {

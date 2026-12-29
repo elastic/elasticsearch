@@ -12,7 +12,9 @@ import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.TestClustersThreadFilter;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.elasticsearch.test.http.MockRequest;
@@ -32,10 +34,12 @@ import org.junit.ClassRule;
 import org.junit.Rule;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.IntStream;
 
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
@@ -235,6 +239,52 @@ public class TopSnippetsChunksInferenceIT extends ESRestTestCase {
         assertThat(sent.get("input"), equalTo(List.of(TEXT)));
     }
 
+    /**
+     * The hybrid search shape: one branch ranks with a {@code MATCH}, the other doesn't, {@code FUSE} merges them, and the call
+     * returns the chunks of the winners. Without the fetch phase each branch has a chunk column of its own; with it one column is
+     * fetched for the winners; unset, the planner chooses. Either way the columns share one request per text and endpoint: the
+     * {@code MATCH}'s for its own text, one more for another text.
+     */
+    public void testFuseSendsOneRequestPerTextWhateverTheFetchPhase() throws IOException {
+        assumeTrue(
+            "TOP_SNIPPETS chunks after FORK and FUSE",
+            RestEsqlTestCase.hasCapabilities(
+                adminClient(),
+                List.of(
+                    "fn_top_snippets_semantic_chunks_after_fork",
+                    EsqlCapabilities.Cap.FORK_V9.capabilityName(),
+                    EsqlCapabilities.Cap.FUSE_V6.capabilityName()
+                )
+            )
+        );
+        createMultiDocIndex();
+        for (Boolean fetchPhase : Arrays.asList(false, true, null)) {
+            for (String chunkText : List.of(TEXT, OTHER_TEXT)) {
+                String query = Strings.format("""
+                    FROM docs-multi METADATA _id, _index, _score
+                    | FORK (WHERE MATCH(body, "%s") | SORT _score DESC | LIMIT 3) (WHERE title != "a" | SORT title | LIMIT 3)
+                    | FUSE
+                    | SORT _score DESC
+                    | LIMIT 3
+                    | EVAL chunks = %s
+                    | KEEP title, chunks
+                    """, TEXT, semantic(chunkText));
+
+                List<?> rows = assertRequests(query, fetchPhase, chunkText.equals(TEXT) ? 1 : 2, 0);
+
+                List<List<String>> cells = rows.stream()
+                    .map(row -> ((List<?>) row).stream().map(c -> String.valueOf(c).strip()).toList())
+                    .toList();
+                assertThat("fetch_phase [" + fetchPhase + "]", cells, containsInAnyOrder(row("a"), row("b"), row("c")));
+            }
+        }
+    }
+
+    /** A row of {@code title} and {@code chunks} for a document of {@code docs-multi}, whose only chunk is its body. */
+    private static List<String> row(String title) {
+        return List.of(title, "body of " + title);
+    }
+
     private static String semantic(String text) {
         return Strings.format("TOP_SNIPPETS(body, \"%s\", {\"type\": \"semantic\", \"num_snippets\": 2})", text);
     }
@@ -280,24 +330,38 @@ public class TopSnippetsChunksInferenceIT extends ESRestTestCase {
 
     /** Runs the query with embeddings queued on both servers, asserts how many requests each received, and returns the rows. */
     private List<?> assertRequests(String query, int expectedRequestsToA, int expectedRequestsToB) throws IOException {
+        return assertRequests(query, null, expectedRequestsToA, expectedRequestsToB);
+    }
+
+    /**
+     * Like {@link #assertRequests(String, int, int)}, with the {@code fetch_phase} pragma, or without it if {@code fetchPhase} is
+     * {@code null}.
+     */
+    private List<?> assertRequests(String query, @Nullable Boolean fetchPhase, int expectedRequestsToA, int expectedRequestsToB)
+        throws IOException {
         serverA.clearRequests();
         serverB.clearRequests();
         enqueueEmbeddings(serverA);
         enqueueEmbeddings(serverB);
 
-        List<?> rows = (List<?>) runQuery(query).get("values");
+        List<?> rows = (List<?>) runQuery(query, fetchPhase).get("values");
 
-        assertThat("requests to " + ENDPOINT_A, serverA.requests(), hasSize(expectedRequestsToA));
-        assertThat("requests to " + ENDPOINT_B, serverB.requests(), hasSize(expectedRequestsToB));
+        String pragma = "fetch_phase [" + fetchPhase + "]: ";
+        assertThat(pragma + "requests to " + ENDPOINT_A, serverA.requests(), hasSize(expectedRequestsToA));
+        assertThat(pragma + "requests to " + ENDPOINT_B, serverB.requests(), hasSize(expectedRequestsToB));
         return rows;
     }
 
     private Map<String, Object> runQuery(String query) throws IOException {
-        return RestEsqlTestCase.runEsqlSync(
-            RestEsqlTestCase.requestObjectBuilder().query(query),
-            new AssertWarnings.NoWarnings(),
-            profileLogger
-        );
+        return runQuery(query, null);
+    }
+
+    private Map<String, Object> runQuery(String query, @Nullable Boolean fetchPhase) throws IOException {
+        RestEsqlTestCase.RequestObjectBuilder request = RestEsqlTestCase.requestObjectBuilder().query(query);
+        if (fetchPhase != null) {
+            request.pragmasOk().pragmas(Settings.builder().put("fetch_phase", fetchPhase).build());
+        }
+        return RestEsqlTestCase.runEsqlSync(request, new AssertWarnings.NoWarnings(), profileLogger);
     }
 
     private static void createEndpointAndIndex(MockWebServer server, String endpoint, String index) throws IOException {

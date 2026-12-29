@@ -9,17 +9,52 @@
 
 package org.elasticsearch.painless.api;
 
+import java.util.Collection;
+import java.util.List;
+import java.util.ListIterator;
+
 /**
- * An augmentation class whose methods replace allowlisted static methods.
+ * An augmentation class whose methods replace allowlisted methods.
  *
- * <p>Each method has the name, parameter types and return type of the static method it replaces, and calls it.
- * Each method replaces exactly one allowlisted static method.
+ * <p>A method that replaces a static method has its name, parameter types and return type, and calls it.
+ * A method that replaces an instance method takes the receiver as its first parameter, followed by the parameters of
+ * the method it replaces, and calls it. Each method replaces exactly one allowlisted method.
  *
  * <p>{@code SystemJvmOptions} tells the JVM not to inline any method of this class.
  */
 public final class NotInlinedMethods {
 
     private NotInlinedMethods() {}
+
+    /** Replaces {@link List#set(int, Object)}. */
+    public static Object set(List<Object> receiver, int index, Object element) {
+        return receiver.set(index, element);
+    }
+
+    /** Replaces {@link List#add(int, Object)}. */
+    public static void add(List<Object> receiver, int index, Object element) {
+        receiver.add(index, element);
+    }
+
+    /** Replaces {@link List#addAll(int, Collection)}. */
+    public static boolean addAll(List<Object> receiver, int index, Collection<Object> source) {
+        return receiver.addAll(index, source);
+    }
+
+    /** Replaces {@link List#remove(int)}. */
+    public static Object remove(List<Object> receiver, int index) {
+        return receiver.remove(index);
+    }
+
+    /** Replaces {@link List#subList(int, int)}. */
+    public static List<Object> subList(List<Object> receiver, int from, int to) {
+        return receiver.subList(from, to);
+    }
+
+    /** Replaces {@link List#listIterator(int)}. */
+    public static ListIterator<Object> listIterator(List<Object> receiver, int index) {
+        return receiver.listIterator(index);
+    }
 
     /** Replaces {@link System#arraycopy(Object, int, Object, int, int)}. */
     public static void arraycopy(Object source, int sourcePosition, Object destination, int destinationPosition, int length) {

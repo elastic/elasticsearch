@@ -101,21 +101,21 @@ class java.util.Iterator {
 }
 
 class java.util.List {
-  void add(int,def) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="listAddBytes"]
-  boolean addAll(int,Collection) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="listAddAllBytes"]
+  void org.elasticsearch.painless.api.NotInlinedMethods add(int,def) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="listAddBytes"]
+  boolean org.elasticsearch.painless.api.NotInlinedMethods addAll(int,Collection) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="listAddAllBytes"]
   boolean equals(Object)
   def get(int)
   int hashCode()
   int indexOf(def)
   int lastIndexOf(def)
   ListIterator listIterator()
-  ListIterator listIterator(int)
-  def remove(int)
+  ListIterator org.elasticsearch.painless.api.NotInlinedMethods listIterator(int)
+  def org.elasticsearch.painless.api.NotInlinedMethods remove(int)
   void org.elasticsearch.painless.api.Augmentation replaceAll(UnaryOperator) @script_aware @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="replaceAllBytes"]
-  def set(int,def)
+  def org.elasticsearch.painless.api.NotInlinedMethods set(int,def)
   int org.elasticsearch.painless.api.Augmentation getLength()
   void sort(Comparator)
-  List subList(int,int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="subListBytes"]
+  List org.elasticsearch.painless.api.NotInlinedMethods subList(int,int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="subListBytes"]
   Object org.elasticsearch.painless.api.Augmentation getByPath(String)
   Object org.elasticsearch.painless.api.Augmentation getByPath(String, Object)
 }

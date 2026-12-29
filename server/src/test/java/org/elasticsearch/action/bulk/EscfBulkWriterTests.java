@@ -65,6 +65,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.action.bulk.EscfBulkWriter.ResponseHandler.FAIL_ON_FAILED_ITEM;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -898,6 +899,28 @@ public class EscfBulkWriterTests extends ESTestCase {
         assertThat(handler.responses, equalTo(List.of(List.of("id-1"))));
         assertNull(completed(done));
         assertNull(writer.failure());
+    }
+
+    /** A bulk that stays rejected as a whole fails the writer with a message that says it was retried. */
+    public void testABulkThatStaysRejectedAsAWholeFailsTheWriterOnceTheBudgetIsUsed() {
+        EscfBulkWriter writer = writer(new EscfBulkWriter.Policy(1, MAX_TARGET), new RecordingHandler());
+        PlainActionFuture<Void> done = new PlainActionFuture<>();
+        try (EscfBulkWriter.Producer producer = writer.newProducer()) {
+            producer.add(page(0, 1), false);
+        }
+        writer.finish(done);
+        while (done.isDone() == false) {
+            client.fail(new EsRejectedExecutionException("write queue is full"));
+            taskQueue.runAllRunnableTasks();
+            if (done.isDone() == false) {
+                taskQueue.advanceTime();
+                taskQueue.runAllRunnableTasks();
+            }
+        }
+        ElasticsearchStatusException failure = expectThrows(ElasticsearchStatusException.class, () -> done.actionGet());
+        assertThat(failure.status(), equalTo(RestStatus.TOO_MANY_REQUESTS));
+        assertThat(failure.getMessage(), containsString("through the retries"));
+        assertThat(failure.getCause(), instanceOf(EsRejectedExecutionException.class));
     }
 
     /** Only 429 is retried. */

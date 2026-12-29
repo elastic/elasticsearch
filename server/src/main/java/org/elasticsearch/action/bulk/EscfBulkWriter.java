@@ -10,6 +10,7 @@
 package org.elasticsearch.action.bulk;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.index.IndexRequest;
@@ -709,8 +710,8 @@ public final class EscfBulkWriter implements Releasable {
         private final Releasable pressure;
         private final boolean tripped;
         private final boolean refresh;
-        // when the first attempt was rejected, or -1, and how many were
-        private long firstRejectedAt = -1;
+        // when the first attempt was rejected, and how many attempts were sent again
+        private long firstRejectedAt;
         private int rejections;
         // guarded by the writer
         @Nullable
@@ -795,7 +796,7 @@ public final class EscfBulkWriter implements Releasable {
 
         private boolean budgetLeft() {
             long now = client.threadPool().relativeTimeInMillis();
-            if (firstRejectedAt < 0) {
+            if (rejections == 0) {
                 firstRejectedAt = now;
             }
             return now - firstRejectedAt < RETRY_BUDGET_MILLIS;
@@ -888,6 +889,14 @@ public final class EscfBulkWriter implements Releasable {
                         if (delay != null || (stopped && this.failure == null)) {
                             retry = new Retry(delay, null);
                             failure = null;
+                        } else {
+                            failure = new ElasticsearchStatusException(
+                                "writes to [{}] were rejected through the retries: {}",
+                                RestStatus.TOO_MANY_REQUESTS,
+                                failure,
+                                index,
+                                failure.getMessage()
+                            );
                         }
                     }
                 } else {

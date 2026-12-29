@@ -40,6 +40,7 @@ public class APMAgentSettings {
         clusterSettings.addSettingsUpdateConsumer(TELEMETRY_TRACING_NAMES_EXCLUDE_SETTING, apmTracer::setExcludeNames);
         clusterSettings.addSettingsUpdateConsumer(TELEMETRY_TRACING_SANITIZE_FIELD_NAMES, apmTracer::setLabelFilters);
         clusterSettings.addSettingsUpdateConsumer(OtelSdkSettings.TELEMETRY_TRACING_MAX_DEPTH, apmTracer::setMaxTraceDepth);
+        clusterSettings.addSettingsUpdateConsumer(OtelSdkSettings.TELEMETRY_TRACING_SAMPLE_RATE, apmTracer::setSampleRate);
         clusterSettings.addSettingsUpdateConsumer(OtelSdkSettings.TELEMETRY_TRACING_MAX_SPANS, apmTracer::setMaxSpans);
         clusterSettings.addSettingsUpdateConsumer(
             OtelSdkSettings.TELEMETRY_TRACING_RECORD_EXCEPTION_STACKS,

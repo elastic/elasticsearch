@@ -19,7 +19,14 @@ public class ForecastJobActionResponseTests extends AbstractWireSerializingTestC
 
     @Override
     protected Response mutateInstance(Response instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        return switch (between(0, 1)) {
+            case 0 -> new Response(instance.isAcknowledged() == false, instance.getForecastId());
+            case 1 -> new Response(
+                instance.isAcknowledged(),
+                randomValueOtherThan(instance.getForecastId(), () -> randomAlphaOfLength(20))
+            );
+            default -> throw new AssertionError("Illegal randomisation branch");
+        };
     }
 
     @Override

@@ -7,12 +7,13 @@
 package org.elasticsearch.xpack.core.ml.action;
 
 import org.elasticsearch.common.io.stream.Writeable;
-import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.AbstractXContentSerializingTestCase;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xpack.core.ml.action.ForecastJobAction.Request;
+
+import java.io.IOException;
 
 import static org.hamcrest.Matchers.equalTo;
 
@@ -33,16 +34,32 @@ public class ForecastJobActionRequestTests extends AbstractXContentSerializingTe
             request.setExpiresIn(TimeValue.timeValueSeconds(randomIntBetween(0, 1_000_000)).getStringRep());
         }
         if (randomBoolean()) {
-            request.setMaxModelMemory(
-                randomLongBetween(ByteSizeValue.of(1, ByteSizeUnit.MB).getBytes(), ByteSizeValue.of(499, ByteSizeUnit.MB).getBytes())
-            );
+            request.setMaxModelMemory(randomMaxModelMemory());
         }
         return request;
     }
 
+    private static long randomMaxModelMemory() {
+        return randomLongBetween(ByteSizeValue.ofMb(1).getBytes(), ByteSizeValue.ofMb(499).getBytes());
+    }
+
     @Override
-    protected Request mutateInstance(Request instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+    protected Request mutateInstance(Request instance) throws IOException {
+        Request mutation = copyInstance(instance);
+        switch (between(0, 3)) {
+            case 0 -> mutation.jobId = randomValueOtherThan(instance.getJobId(), () -> randomAlphaOfLengthBetween(1, 20));
+            case 1 -> mutation.setDuration(
+                randomValueOtherThan(instance.getDuration(), () -> TimeValue.timeValueSeconds(randomIntBetween(1, 1_000_000)))
+            );
+            case 2 -> mutation.setExpiresIn(
+                randomValueOtherThan(instance.getExpiresIn(), () -> TimeValue.timeValueSeconds(randomIntBetween(0, 1_000_000)))
+            );
+            case 3 -> mutation.setMaxModelMemory(
+                randomValueOtherThan(instance.getMaxModelMemory(), ForecastJobActionRequestTests::randomMaxModelMemory)
+            );
+            default -> throw new AssertionError("Illegal randomisation branch");
+        }
+        return mutation;
     }
 
     @Override

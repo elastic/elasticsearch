@@ -113,13 +113,23 @@ public final class CompactInvalidMappedField extends TypeConflictedField {
         boolean isPotentiallyUnmapped,
         TimeSeriesFieldType timeSeriesFieldType
     ) {
-        this(name, new TreeMap<>(), typesToIndices, isPotentiallyUnmapped, timeSeriesFieldType);
+        this(
+            name,
+            new TreeMap<>(),
+            typesToIndices,
+            unsupportedOriginalTypes,
+            firstUnsupportedOriginalType,
+            isPotentiallyUnmapped,
+            timeSeriesFieldType
+        );
     }
 
     private CompactInvalidMappedField(
         String name,
         Map<String, EsField> properties,
         Map<DataType, TruncatedIndices> typesToIndices,
+        Map<String, TruncatedIndices> unsupportedOriginalTypes,
+        @Nullable String firstUnsupportedOriginalType,
         boolean isPotentiallyUnmapped,
         TimeSeriesFieldType timeSeriesFieldType
     ) {
@@ -132,7 +142,15 @@ public final class CompactInvalidMappedField extends TypeConflictedField {
 
     @Override
     public EsField withProperties(Map<String, EsField> newProperties) {
-        return new CompactInvalidMappedField(getName(), newProperties, typesToIndices, isPotentiallyUnmapped, getTimeSeriesFieldType());
+        return new CompactInvalidMappedField(
+            getName(),
+            newProperties,
+            typesToIndices,
+            unsupportedOriginalTypes,
+            firstUnsupportedOriginalType,
+            isPotentiallyUnmapped,
+            getTimeSeriesFieldType()
+        );
     }
 
     @Override

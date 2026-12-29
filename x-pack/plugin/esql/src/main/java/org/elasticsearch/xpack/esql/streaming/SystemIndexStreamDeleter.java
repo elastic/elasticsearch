@@ -244,7 +244,7 @@ public class SystemIndexStreamDeleter {
      * TODO: remove such a stream too, once nothing writes it any more.
      * <p>
      * TODO: decide whether to wait for a while after the expiration, before the reaper runs periodically. A read that found the stream
-     * before it expired ends early, as not complete, once its pages are gone.
+     *  before it expired ends early, as not complete, once its pages are gone.
      *
      * @param streamId  the id of the stream to remove
      * @param expiredBy epoch millis: a stream that expires then or later is left alone. A read at its expiration time still finds a
@@ -269,9 +269,6 @@ public class SystemIndexStreamDeleter {
     /**
      * Writes a tombstone, so that no read with a keep-alive extends the stream while it is removed. Both write only if the metadata has not
      * changed since they read it, so only one of them succeeds.
-     *
-     * @param listener gets the metadata, which has a final status, or {@code null} if the stream has none, has not expired, has changed in
-     *                 between or is not stored
      */
     private void tombstoneIfExpired(String streamId, long expiredBy, ActionListener<StreamMetadata> listener) {
         reader.getStoredStream(streamId, ActionListener.wrap(stored -> {

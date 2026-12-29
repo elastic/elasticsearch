@@ -253,7 +253,6 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         }
     }
 
-    /** The searched fields have doc values only, which some queries refuse with this setting. */
     public void testRemovesExpiredStreamsWithoutExpensiveQueries() {
         List<String> expired = List.of(expiredStream(1), expiredStream(0), expiredStream(2));
         List<String> live = new ArrayList<>();

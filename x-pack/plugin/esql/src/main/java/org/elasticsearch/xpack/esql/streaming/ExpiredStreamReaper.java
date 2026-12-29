@@ -110,10 +110,13 @@ final class ExpiredStreamReaper {
     /** Searches the expired streams after {@code searchAfter}, reaps them, and repeats. */
     private void searchAndReap(Run run, @Nullable Object[] searchAfter, ActionListener<Void> listener) {
         int size = searchPageSize;
-        // pages have no expiration, so only metadata matches. A read at its expiration time still finds a stream, so that one is left
-        SearchSourceBuilder source = new SearchSourceBuilder().query(
-            QueryBuilders.rangeQuery(STREAM_EXPIRATION_TIME_FIELD).lt(run.nowMillis)
-        ).size(size).sort(STREAM_ID_FIELD, SortOrder.ASC).trackTotalHits(false);
+        // Pages have no expiration, so only metadata matches, and the streams that expired first come first. This is not a range query:
+        // the field has doc values only, and a range on it fails when search.allow_expensive_queries is false
+        SearchSourceBuilder source = new SearchSourceBuilder().query(QueryBuilders.existsQuery(STREAM_EXPIRATION_TIME_FIELD))
+            .size(size)
+            .sort(STREAM_EXPIRATION_TIME_FIELD, SortOrder.ASC)
+            .sort(STREAM_ID_FIELD, SortOrder.ASC)
+            .trackTotalHits(false);
         if (searchAfter != null) {
             source.searchAfter(searchAfter);
         }
@@ -121,7 +124,13 @@ final class ExpiredStreamReaper {
             SearchHit[] hits = response.getHits().getHits();
             // the hits are released when this returns
             List<StreamMetadata> streams = new ArrayList<>(hits.length);
+            boolean allExpired = true;
             for (SearchHit hit : hits) {
+                if (((Number) hit.getSortValues()[0]).longValue() >= run.nowMillis) {
+                    // this stream and those after it have not expired: a read at its expiration time still finds a stream
+                    allExpired = false;
+                    break;
+                }
                 try {
                     StreamMetadata stream = StreamMetadataDocument.fromSource(hit.getSourceAsMap());
                     if (stream == null) {
@@ -139,7 +148,7 @@ final class ExpiredStreamReaper {
                 return;
             }
             Object[] last = hits[hits.length - 1].getSortValues();
-            boolean more = hits.length == size;
+            boolean more = allExpired && hits.length == size;
             reapNext(run, streams.iterator(), l.delegateFailureAndWrap((next, ignored) -> {
                 if (more) {
                     searchAndReap(run, last, next);

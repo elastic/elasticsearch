@@ -667,6 +667,18 @@ public class SystemIndexStreamDeleterIT extends AbstractStoredStreamIntegTestCas
         }
     }
 
+    /** The reaper does not ask for this, but the status may have changed since its search. */
+    public void testReapLeavesRunningStreamUntouched() {
+        Writer writer = createStream(streamId(randomNonNegativeLong())).append(1);
+        long expiration = System.currentTimeMillis() - 1;
+        setExpiration(writer.id, expiration);
+
+        assertThat(safeAwait((ActionListener<Boolean> l) -> streamDeleter(client(nodeName)).reap(writer.id, expiration + 1, l)), is(false));
+
+        assertThat("no tombstone", metadata(writer.id).expiration().toEpochMilli(), equalTo(expiration));
+        assertThat("the metadata and one page", storedDocuments(writer.id), equalTo(2L));
+    }
+
     /** A failed delete has the status of its cause, not a 500, whether the cause fails a page or the whole bulk. */
     public void testFailuresHaveTheStatusOfTheirCause() {
         int batchSize = 3;

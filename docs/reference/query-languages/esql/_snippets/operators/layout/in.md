@@ -5,9 +5,13 @@ serverless: ga
 ```
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/operators/in.svg
-:alt: Embedded
+:alt: Syntax diagram for the IN operator
 :class: text-center
 :::
+
+```esql
+field IN (value1[, value2, ...])
+```
 
 The `IN` operator allows testing whether a field or expression equals an element in a list of literals, fields or expressions.
 

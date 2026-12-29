@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_cartesianshape.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_CARTESIANSHAPE function
 :class: text-center
 :::
+
+```esql
+TO_CARTESIANSHAPE(field)
+```
 
 
 :::{include} ../parameters/to_cartesianshape.md

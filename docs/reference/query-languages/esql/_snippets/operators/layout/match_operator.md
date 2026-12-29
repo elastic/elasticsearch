@@ -9,9 +9,13 @@ Use the match operator (`:`) to perform full-text search and filter rows that ma
 **Syntax**
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/operators/match_operator.svg
-:alt: Embedded
+:alt: Syntax diagram for the Match operator
 :class: text-center
 :::
+
+```esql
+field:query
+```
 
 The match operator performs a [match query](/reference/query-languages/query-dsl/query-dsl-match-query.md) on the specified field or expression. Returns true if the provided query matches the row.
 

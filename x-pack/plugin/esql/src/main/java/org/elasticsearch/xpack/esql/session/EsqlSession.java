@@ -36,6 +36,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.TriConsumer;
 import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.logging.HeaderWarning;
+import org.elasticsearch.common.logging.LoggerMessageFormat;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -3956,14 +3957,12 @@ public class EsqlSession {
             // gone. Resurrecting it would drop real data from surviving indices and turn working queries into errors. The retry
             // below stays exception-triggered, so it only fires as a last resort to make an otherwise-failing query valid.
             listener.onResponse(new Versioned<>(plan, result.minimumTransportVersion()));
-        } catch (DestinationIsReadException e) {
-            // Retrying with less filtering only adds indices, so a query that reads its destination still reads it. The marker stays
-            // internal: the REST error type comes from the concrete class, so clients get the VerificationException they always did.
-            listener.onFailure(new VerificationException(e.failures()));
         } catch (VerificationException ve) {
             LOGGER.debug("Analyzing the plan ({}) failed with {}", description, ve.getDetailedMessage());
-            if (usedFilter == false) {
-                // if the initial request didn't have a filter, then just pass the exception back to the user
+            // Retrying with less filtering only adds indices, so a query that reads its destination still reads it.
+            if (usedFilter == false || ve.failures().stream().anyMatch(DestinationIsReadFailure.class::isInstance)) {
+                // if the initial request didn't have a filter, or retrying cannot fix the failure, then just pass the exception back to
+                // the user
                 verifier.recordFillNullRejection(ve);
                 listener.onFailure(ve);
             } else {
@@ -4237,14 +4236,20 @@ public class EsqlSession {
         for (EsRelation source : into.child().collect(EsRelation.class)) {
             if (source.concreteQualifiedIndices().contains(writeIndex)) {
                 String message = "INTO destination [{}] is also read by the query, through [{}]";
-                throw new DestinationIsReadException(List.of(Failure.fail(into, message, into.destination(), source.indexPattern())));
+                throw new VerificationException(
+                    List.of(new DestinationIsReadFailure(into, message, into.destination(), source.indexPattern()))
+                );
             }
         }
     }
 
-    private static class DestinationIsReadException extends VerificationException {
-        DestinationIsReadException(List<Failure> failures) {
-            super(failures);
+    /**
+     * Marks the {@link VerificationException} of an {@code INTO} whose destination is also read by its query as one that analyzing the
+     * query again cannot fix: a retry with less index filtering only adds indices, so the query still reads its destination.
+     */
+    private static final class DestinationIsReadFailure extends Failure {
+        DestinationIsReadFailure(Node<?> node, String message, Object... args) {
+            super(node, LoggerMessageFormat.format(message, args));
         }
     }
 

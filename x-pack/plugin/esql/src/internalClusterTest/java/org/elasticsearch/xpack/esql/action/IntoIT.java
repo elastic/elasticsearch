@@ -860,6 +860,18 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    public void testDestinationCannotAlsoBeReadWithTimeRangeAnalyzesOnce() throws Exception {
+        createDataStream();
+        long into = usageCounter("features.into");
+        VerificationException e = expectThrows(
+            VerificationException.class,
+            () -> run("FROM " + DATA_STREAM + " | WHERE @timestamp >= \"2025-01-01\" | INTO " + DATA_STREAM).close()
+        );
+        assertThat(e.getClass(), equalTo(VerificationException.class));
+        assertThat(e.getMessage(), containsString("INTO destination [" + DATA_STREAM + "] is also read by the query"));
+        assertThat(usageCounter("features.into") - into, equalTo(1L));
+    }
+
     /** Sums a usage counter over every node: the node that coordinated a query counts it. */
     private long usageCounter(String name) throws Exception {
         EsqlStatsRequest request = new EsqlStatsRequest();

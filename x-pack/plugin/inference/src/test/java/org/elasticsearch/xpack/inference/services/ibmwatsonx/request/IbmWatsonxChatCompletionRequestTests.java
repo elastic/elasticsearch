@@ -47,11 +47,10 @@ public class IbmWatsonxChatCompletionRequestTests extends ESTestCase {
 
         var httpPost = httpRequest.httpRequest();
         var requestMap = entityAsMap(httpPost.getBodyText());
-        assertThat(requestMap, aMapWithSize(5));
+        assertThat(requestMap, aMapWithSize(4));
 
         assertThat(requestMap.get("messages"), is(List.of(Map.of("role", "user", "content", input))));
         assertThat(requestMap.get("model"), is(model));
-        assertThat(requestMap.get("n"), is(1));
         assertTrue((Boolean) requestMap.get("stream"));
         assertNull(requestMap.get("stream_options"));
     }

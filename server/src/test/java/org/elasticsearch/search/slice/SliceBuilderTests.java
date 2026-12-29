@@ -169,7 +169,9 @@ public class SliceBuilderTests extends ESTestCase {
         IndexSettings indexSettings = createIndexSettings(indexVersionCreated);
         when(context.getIndexSettings()).thenReturn(indexSettings);
         if (dvType != null) {
+            // Mocked as the real field data is built from a mapper: the slice query is keyed on the name the field data resolves.
             IndexNumericFieldData fd = mock(IndexNumericFieldData.class);
+            when(fd.getFieldName()).thenReturn(fieldName);
             when(context.getForField(fieldType, MappedFieldType.FielddataOperation.SEARCH)).thenReturn(fd);
         }
         return context;

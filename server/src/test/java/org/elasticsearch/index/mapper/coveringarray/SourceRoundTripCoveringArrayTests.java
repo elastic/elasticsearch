@@ -128,8 +128,7 @@ public class SourceRoundTripCoveringArrayTests extends MapperServiceTestCase {
             }
         }
         // the empty object sibling is never rebuilt: an empty object produces no leaf, so nothing is written for it
-        // true maps the unmapped sibling, and flattened absorbs it into the _unmapped sink, which rebuilds it under its own path
-        // (UnmappedSinkSyntheticFieldLoader); strict rejects the document
+        // true maps the unmapped sibling; strict rejects the document
         if (input.source().containsKey(SIBLING)) {
             expected.put(SIBLING, input.source().get(SIBLING));
         }

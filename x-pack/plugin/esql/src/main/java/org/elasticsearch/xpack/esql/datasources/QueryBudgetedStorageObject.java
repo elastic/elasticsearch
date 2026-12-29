@@ -14,6 +14,8 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
+import org.elasticsearch.xpack.esql.datasources.spi.DiskCacheStats;
+import org.elasticsearch.xpack.esql.datasources.spi.DiskCacheStatsCounters;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.RowGroupIo;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
@@ -207,6 +209,16 @@ class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorag
         BooleanSupplier cancel = StorageRetryCancellation.current() == null ? () -> false : StorageRetryCancellation.current();
         AtomicBoolean cancelled = new AtomicBoolean();
         AtomicReference<Releasable> getHandle = new AtomicReference<>();
+        Releasable cancelHandle = () -> {
+            cancelled.set(true);
+            budget.wakeAsyncWaiters();
+            Releasable handle = getHandle.get();
+            if (handle != null) {
+                handle.close();
+            }
+        };
+        Releasable hookReg = StorageRetryCancellation.registerCancel(cancelHandle);
+        ActionListener<DirectReadBuffer> unhookedListener = PermitGuard.runAfter(listener, hookReg::close);
         SubscribableListener<Runnable> ticket = budget.acquireAsync(
             lease,
             countGets,
@@ -218,36 +230,32 @@ class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorag
             public void onResponse(Runnable releaser) {
                 PermitGuard guard = new PermitGuard(releaser);
                 if (cancelled.get()) {
-                    guard.fail(listener, new TaskCancelledException("Cancelled while waiting for query concurrency budget permit"));
+                    guard.fail(unhookedListener, new TaskCancelledException("Cancelled while waiting for query concurrency budget permit"));
                     return;
                 }
                 try {
                     StorageRetryCancellation.runWithCancellation(cancel, () -> {
                         if (scope != null) {
                             try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(lease, countGets)) {
-                                startDelegate(position, length, factory, executor, listener, guard, getHandle, cancelled);
+                                startDelegate(position, length, factory, executor, unhookedListener, guard, getHandle, cancelled);
                             }
                         } else {
-                            startDelegate(position, length, factory, executor, listener, guard, getHandle, cancelled);
+                            startDelegate(position, length, factory, executor, unhookedListener, guard, getHandle, cancelled);
                         }
                     });
                 } catch (Exception e) {
-                    guard.finishSubscriberStartFailure(listener, e);
+                    guard.finishSubscriberStartFailure(unhookedListener, e);
                 }
             }
 
             @Override
             public void onFailure(Exception e) {
-                listener.onFailure(e);
+                unhookedListener.onFailure(e);
             }
         });
         return () -> {
-            cancelled.set(true);
-            budget.wakeAsyncWaiters();
-            Releasable handle = getHandle.get();
-            if (handle != null) {
-                handle.close();
-            }
+            hookReg.close();
+            cancelHandle.close();
         };
     }
 
@@ -326,6 +334,16 @@ class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorag
     @Override
     public StorageObjectMetrics metrics() {
         return delegate.metrics();
+    }
+
+    @Override
+    public DiskCacheStats diskCacheStats() {
+        return delegate.diskCacheStats();
+    }
+
+    @Override
+    public boolean attachDiskCacheStats(DiskCacheStatsCounters target) {
+        return delegate.attachDiskCacheStats(target);
     }
 
     @Override

@@ -47,8 +47,8 @@ import java.util.TreeSet;
  * disjunction of the alternatives (what we built before grouping), when the disjunctions are nested in ordered,
  * unordered and {@code max_gaps} sources. Adapted from Lucene's {@code TestRandomDisjunctionEquivalence}.
  * <p>
- * All alternatives have a fixed width: that is the only case in which the intervals query groups them, see
- * {@link IntervalsSourceProvider.Combine#getSizedSource}. With a variable-width sub-source, grouping can lose matches.
+ * The intervals query only groups alternatives in combinations of fixed-width pieces, see
+ * {@link IntervalsSourceProvider.Combine#getSizedSource}. With a variable-width piece, grouping can lose matches.
  */
 public class DisjunctionWidthGroupingTests extends ESTestCase {
 
@@ -85,6 +85,40 @@ public class DisjunctionWidthGroupingTests extends ESTestCase {
                             minimalMatches(expected, ctx),
                             minimalMatches(actual, ctx)
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * {@link IntervalsSourceProvider.Combine#combineByPieceWidth} keeps combinations of fixed-width alternatives
+     * grouped and expands those with a variable-width one, here a pair of alternatives, with or without a gap limit.
+     */
+    public void testVariableWidthAlternativesKeepMatches() throws IOException {
+        try (Directory dir = newDirectory()) {
+            indexRandomDocs(dir);
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                int iters = atLeast(300);
+                for (int i = 0; i < iters; i++) {
+                    boolean ordered = randomBoolean();
+                    List<SizedSource> sized = new ArrayList<>();
+                    int clauseCount = randomIntBetween(2, 3);
+                    for (int c = 0; c < clauseCount; c++) {
+                        List<SizedSource> alts = randomAlternatives(c);
+                        IntervalsSource pair = Intervals.unordered(randomAlternative(c).source(), randomAlternative(c).source());
+                        alts.add(
+                            randomIntBetween(0, alts.size()),
+                            SizedSource.variable(randomBoolean() ? pair : Intervals.maxgaps(1, pair))
+                        );
+                        sized.add(IntervalsSourceProvider.Disjunction.groupByWidth(alts));
+                    }
+                    // an ordered source without gaps is a block, which is not split
+                    int maxGaps = randomIntBetween(ordered ? 1 : 0, 5);
+                    IntervalsSource actual = IntervalsSourceProvider.Combine.combineByPieceWidth(sized, maxGaps, ordered);
+                    IntervalsSource expected = IntervalBuilder.combineSources(SizedSource.ungrouped(sized), maxGaps, ordered);
+                    for (LeafReaderContext ctx : reader.leaves()) {
+                        assertEquals(minimalMatches(expected, ctx), minimalMatches(actual == null ? expected : actual, ctx));
                     }
                 }
             }

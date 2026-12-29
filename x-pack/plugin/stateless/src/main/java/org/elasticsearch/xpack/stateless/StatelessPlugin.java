@@ -99,7 +99,6 @@ import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.PostRecoveryMerger;
 import org.elasticsearch.indices.breaker.BreakerSettings;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
-import org.elasticsearch.indices.cluster.IndicesClusterStateService;
 import org.elasticsearch.indices.recovery.DataNodeRecoveryThrottlingSettings;
 import org.elasticsearch.indices.recovery.RecoveryGate;
 import org.elasticsearch.indices.recovery.RecoveryGateMonitor;
@@ -778,7 +777,12 @@ public class StatelessPlugin extends Plugin
         );
         var consistencyService = new StatelessClusterConsistencyService(clusterService, statelessElectionStrategy, threadPool, settings);
         components.add(consistencyService);
-        var commitCleaner = new StatelessCommitCleaner(consistencyService, threadPool, objectStoreService);
+        var commitCleaner = new StatelessCommitCleaner(
+            consistencyService,
+            threadPool,
+            objectStoreService,
+            clusterService.getClusterSettings()
+        );
         components.add(commitCleaner);
 
         components.add(new PluginComponentBinding<>(WarmingRatioProviderFactory.class, warmingRatioProviderFactoryRef.get()));
@@ -1392,6 +1396,7 @@ public class StatelessPlugin extends Plugin
             ObjectStoreGCTask.STALE_TRANSLOGS_GC_ENABLED_SETTING,
             ObjectStoreGCTask.STALE_TRANSLOGS_GC_FILES_LIMIT_SETTING,
             ObjectStoreGCTask.GC_INTERVAL_SETTING,
+            StatelessCommitCleaner.DELETED_INDEX_BLOB_DELETION_DELAY_SETTING,
             TransportStatelessPrimaryRelocationAction.SLOW_RELOCATION_THRESHOLD_SETTING,
             TransportStatelessPrimaryRelocationAction.SLOW_HANDOFF_THRESHOLD_SETTING,
             TransportStatelessPrimaryRelocationAction.ID_LOOKUP_RECENCY_THRESHOLD_SETTING,
@@ -1525,9 +1530,7 @@ public class StatelessPlugin extends Plugin
             RecoveryDirectCancellationService.ENABLE_DIRECT_RECOVERY_CANCELLATIONS_SETTING,
             RecoveryDirectCancellationService.ENABLE_DIRECT_CANCELLATIONS_FOR_SNAPSHOTS_SETTING,
             RecoveryGateMonitor.ENABLE_RECOVERY_GATES_SETTING,
-            RecoveryGateMonitor.RECHECK_INTERVAL_SETTING,
-            IndicesClusterStateService.INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING,
-            IndicesClusterStateService.INDICES_RECOVERY_LOCAL_RETRY_MAX_ATTEMPTS_SETTING
+            RecoveryGateMonitor.RECHECK_INTERVAL_SETTING
         );
     }
 

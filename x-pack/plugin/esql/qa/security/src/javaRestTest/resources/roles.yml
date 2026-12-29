@@ -62,6 +62,44 @@ alias_user1:
       privileges:
         - read
 
+# Reads index-user1 through first-alias only, and index-user2 by its name.
+alias_and_index_user:
+  cluster: []
+  indices:
+    - names: [ 'first-alias', 'index-user2' ]
+      privileges:
+        - read
+
+# Reads a hidden rollover alias through the alias only.
+alerts_alias_user:
+  cluster: []
+  indices:
+    - names: [ '.alerts-test' ]
+      privileges:
+        - read
+
+failure_store_user:
+  cluster: []
+  indices:
+    - names: [ 'fs-foo' ]
+      privileges:
+        - read
+        - read_failure_store
+
+alias_view_user:
+  cluster: []
+  indices:
+    - names: [ 'first-alias', 'alias-view' ]
+      privileges:
+        - read
+
+ts_alias_user:
+  cluster: []
+  indices:
+    - names: [ 'ts-alias' ]
+      privileges:
+        - read
+
 alias_user2:
   cluster: []
   indices:

@@ -9,7 +9,6 @@
 
 package org.elasticsearch.index.mapper;
 
-import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.bulk.BulkItemRequest;
 import org.elasticsearch.action.bulk.ShardBatchIndexer;
@@ -58,7 +57,7 @@ import java.util.function.IntPredicate;
  *     outside the v1 support matrix — runtime fields, index-time scripts, dynamic mapping,
  *     unsupported mapper types, etc. — causes the method to return {@code null}, at which point
  *     {@link ShardBatchIndexer} falls back to the sequential path.</li>
- *     <li>{@link #mapColumnBatch(BulkItemRequest[], SourceBatch, BatchMappingShardContext, int, int, BatchMapperResolution,
+ *     <li>{@link #mapColumnBatch(BulkItemRequest[], SourceBatch, BatchMappingShardContext, int, BatchMapperResolution,
  *     Engine.Operation.Origin, Recycler, DocumentParsingProvider)} runs per chunk. It meters the chunk under the provider's
  *     metering model, then invokes each mapper once for the whole chunk — attaching one Lucene column per batch-wide value
  *     (id, source, engine-assigned seq-no/version, ...) via {@link BatchMappingContext}, and assembles {@link Engine.Index}
@@ -697,46 +696,22 @@ public final class ShardBatchMapper {
      * Executes the columnar batch-mapping fast path for one chunk. Returns {@code null} (the
      * fallback signal — same contract as {@link #resolveMappers}) if mapping hits an unexpected
      * exception.
+     *
+     * @param chunkSource the rows of the chunk, already cut from the source batch
+     * @param chunkStart  the index in {@code items} of the item of the chunk's first row; the items of the other rows follow it
      */
     public static EngineBatch mapColumnBatch(
         BulkItemRequest[] items,
-        SourceBatch batch,
+        SourceBatch chunkSource,
         BatchMappingShardContext shard,
         int chunkStart,
-        int chunkEnd,
         BatchMapperResolution resolution,
         Engine.Operation.Origin origin,
         Recycler<BytesRef> recycler,
         DocumentParsingProvider documentParsingProvider
     ) {
-        // TODO: the engine cannot write the nested children yet, so a chunk with nested values goes to the sequential path.
-        return mapColumnBatch(items, batch, shard, chunkStart, chunkEnd, resolution, origin, recycler, documentParsingProvider, false);
-    }
-
-    /**
-     * @param mapNestedChildren whether to map the nested values of the chunk to children of the documents. When {@code false}, a
-     *                          chunk with nested values is refused, as the engine cannot write the children yet; the compatibility
-     *                          tests map them to compare them with the sequential path.
-     */
-    static EngineBatch mapColumnBatch(
-        BulkItemRequest[] items,
-        SourceBatch batch,
-        BatchMappingShardContext shard,
-        int chunkStart,
-        int chunkEnd,
-        BatchMapperResolution resolution,
-        Engine.Operation.Origin origin,
-        Recycler<BytesRef> recycler,
-        DocumentParsingProvider documentParsingProvider,
-        boolean mapNestedChildren
-    ) {
         final MappingLookup mappingLookup = shard.mapperService().mappingLookup();
 
-        final SourceBatch chunkSource = batch.slice(chunkStart, chunkEnd);
-        if (mapNestedChildren == false && hasNestedValues(resolution.nestedGroups(), chunkSource)) {
-            logger.debug("columnar batch mapping disabled: the chunk has values for nested objects");
-            return null;
-        }
         final long[] normalizedSizes;
         try {
             normalizedSizes = meterRows(documentParsingProvider, chunkSource);
@@ -747,7 +722,7 @@ public final class ShardBatchMapper {
         final IndexOperationBatch indexBatch = IndexOperationBatch.initFromBulk(
             items,
             chunkStart,
-            chunkEnd,
+            chunkStart + chunkSource.docCount(),
             chunkSource,
             shard.indexSettings().getMode(),
             origin,
@@ -937,30 +912,6 @@ public final class ShardBatchMapper {
             }
         }
         return null;
-    }
-
-    /** Whether any row of {@code chunk} has a value, also {@code null}, for a leaf that a nested mapper owns. */
-    private static boolean hasNestedValues(NestedGroupResolution[] nestedGroups, SourceBatch chunk) {
-        if (nestedGroups.length == 0) {
-            return false;
-        }
-        if (chunk instanceof EscfBatch == false) {
-            return true;
-        }
-        final EscfBatch escf = (EscfBatch) chunk;
-        for (NestedGroupResolution group : nestedGroups) {
-            for (int leaf : group.valueLeaves()) {
-                if (escf.column(leaf).presentDocs().nextDoc() != DocIdSetIterator.NO_MORE_DOCS) {
-                    return true;
-                }
-            }
-            for (int leaf : group.objectSpellingLeaves()) {
-                if (escf.column(leaf).presentDocs().nextDoc() != DocIdSetIterator.NO_MORE_DOCS) {
-                    return true;
-                }
-            }
-        }
-        return false;
     }
 
     /**

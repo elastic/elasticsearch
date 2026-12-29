@@ -16,6 +16,7 @@ import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.UntypedActionRequest;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.HandledTransportAction;
+import org.elasticsearch.common.Randomness;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.blobstore.BlobContainer;
 import org.elasticsearch.common.blobstore.BlobPath;
@@ -25,7 +26,10 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.common.settings.Setting;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.ByteUtils;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.repositories.RepositoriesService;
 import org.elasticsearch.repositories.Repository;
 import org.elasticsearch.repositories.blobstore.BlobStoreRepository;
@@ -44,23 +48,51 @@ import java.util.concurrent.Executor;
  * An action which atomically increments a register using {@link BlobContainer#compareAndExchangeRegister}. There will be multiple parties
  * accessing the register concurrently in order to test behaviour under contention.
  */
-class ContendedRegisterAnalyzeAction extends HandledTransportAction<ContendedRegisterAnalyzeAction.Request, ActionResponse.Empty> {
+public class ContendedRegisterAnalyzeAction extends HandledTransportAction<ContendedRegisterAnalyzeAction.Request, ActionResponse.Empty> {
 
     private static final Logger logger = LogManager.getLogger(ContendedRegisterAnalyzeAction.class);
 
     static final String NAME = "cluster:admin/repository/analyze/register";
 
+    /**
+     * How long a contender keeps retrying immediately without observing an increment, so that analysis exercises high contention
+     * before staggering retries to help the register make progress.
+     */
+    public static final Setting<TimeValue> REGISTER_CONTENTION_BACKOFF_THRESHOLD = Setting.timeSetting(
+        "repositories.blobstore.testkit.analyze.register_contention_backoff_threshold",
+        TimeValue.timeValueSeconds(1),
+        TimeValue.timeValueMillis(1),
+        Setting.Property.NodeScope
+    );
+
+    /**
+     * Bounds the randomized delay so a stalled contender periodically retries and checks for cancellation.
+     */
+    public static final Setting<TimeValue> REGISTER_CONTENTION_MAX_BACKOFF = Setting.timeSetting(
+        "repositories.blobstore.testkit.analyze.register_contention_max_backoff",
+        TimeValue.timeValueMillis(500),
+        TimeValue.timeValueMillis(1),
+        Setting.Property.NodeScope
+    );
+
     private final RepositoriesService repositoriesService;
+    private final ThreadPool threadPool;
     private final Executor executor;
+    private final long contentionBackoffThresholdMillis;
+    private final long contentionMaxBackoffMillis;
 
     ContendedRegisterAnalyzeAction(
         TransportService transportService,
+        Settings settings,
         ActionFilters actionFilters,
         RepositoriesService repositoriesService
     ) {
         super(NAME, transportService, actionFilters, Request::new, transportService.getThreadPool().executor(ThreadPool.Names.SNAPSHOT));
         this.repositoriesService = repositoriesService;
-        this.executor = transportService.getThreadPool().executor(ThreadPool.Names.SNAPSHOT);
+        this.threadPool = transportService.getThreadPool();
+        this.executor = threadPool.executor(ThreadPool.Names.SNAPSHOT);
+        this.contentionBackoffThresholdMillis = REGISTER_CONTENTION_BACKOFF_THRESHOLD.get(settings).millis();
+        this.contentionMaxBackoffMillis = REGISTER_CONTENTION_MAX_BACKOFF.get(settings).millis();
     }
 
     @Override
@@ -94,13 +126,14 @@ class ContendedRegisterAnalyzeAction extends HandledTransportAction<ContendedReg
 
                     class Execution extends ActionRunnable<Void> {
                         private long currentValue;
+                        private long lastProgressTimeMillis = threadPool.relativeTimeInMillis();
 
                         private final ActionListener<OptionalBytesReference> witnessListener;
 
                         Execution(long currentValue) {
                             super(l);
                             this.currentValue = currentValue;
-                            this.witnessListener = listener.delegateFailure(this::handleWitness);
+                            this.witnessListener = listener.delegateFailureAndWrap(this::handleWitness);
                         }
 
                         @Override
@@ -118,9 +151,17 @@ class ContendedRegisterAnalyzeAction extends HandledTransportAction<ContendedReg
 
                         private void handleWitness(ActionListener<Void> delegate, OptionalBytesReference witnessOrEmpty) {
                             if (witnessOrEmpty.isPresent() == false) {
-                                // Concurrent activity prevented us from updating the value, or even reading the concurrently-updated
-                                // result, so we must just try again.
-                                executor.execute(Execution.this);
+                                if (threadPool.relativeTimeInMillis() - lastProgressTimeMillis < contentionBackoffThresholdMillis) {
+                                    // Still putatively making progress: retry immediately to exercise high contention.
+                                    executor.execute(this);
+                                } else {
+                                    // No progress for a while: back off to reduce contention.
+                                    threadPool.schedule(
+                                        this,
+                                        TimeValue.timeValueMillis(Randomness.get().nextLong(contentionMaxBackoffMillis) + 1),
+                                        executor
+                                    );
+                                }
                                 return;
                             }
 
@@ -131,7 +172,8 @@ class ContendedRegisterAnalyzeAction extends HandledTransportAction<ContendedReg
                                 delegate.onFailure(new IllegalStateException("register holds unexpected value [" + witness + "]"));
                             } else {
                                 currentValue = witness;
-                                executor.execute(Execution.this);
+                                lastProgressTimeMillis = threadPool.relativeTimeInMillis();
+                                executor.execute(this);
                             }
                         }
 

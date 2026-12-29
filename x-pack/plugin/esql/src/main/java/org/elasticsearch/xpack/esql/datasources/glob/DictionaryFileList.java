@@ -31,7 +31,7 @@ final class DictionaryFileList implements FileList {
     private final long[] sizes; // per-file size
     private final long[] mtimesMillis; // per-file mtime
     @Nullable
-    private final String[] versions; // per-file object version, null when no file has one
+    private final ListingVersions versions; // per-file object version, null when no file has one
     @Nullable
     private final String sharedExtension; // common extension (e.g. ".parquet")
     @Nullable
@@ -56,7 +56,7 @@ final class DictionaryFileList implements FileList {
         int[] pathStarts,
         long[] sizes,
         long[] mtimesMillis,
-        @Nullable String[] versions,
+        @Nullable ListingVersions versions,
         @Nullable String sharedExtension,
         @Nullable String originalPattern,
         @Nullable PartitionMetadata partitionMetadata,
@@ -123,7 +123,7 @@ final class DictionaryFileList implements FileList {
     @Override
     @Nullable
     public String version(int i) {
-        return versions == null ? null : versions[i];
+        return versions == null ? null : versions.version(i);
     }
 
     @Override
@@ -169,9 +169,7 @@ final class DictionaryFileList implements FileList {
             bytes += 40 + token.length() * (long) Character.BYTES;
         }
         if (versions != null) {
-            for (String version : versions) {
-                bytes += version == null ? 0 : 40 + version.length() * (long) Character.BYTES;
-            }
+            bytes += versions.ramBytesUsed();
         }
         bytes += pathTokens.length * (long) Short.BYTES;
         bytes += (long) pathStarts.length * Integer.BYTES;
@@ -186,5 +184,47 @@ final class DictionaryFileList implements FileList {
     @Override
     public List<String> listingWarnings() {
         return listingWarnings;
+    }
+
+    String basePath() {
+        return basePath;
+    }
+
+    int tokenCount() {
+        return tokens.length;
+    }
+
+    String tokenAt(int i) {
+        return tokens[i];
+    }
+
+    int pathTokenCount() {
+        return pathTokens.length;
+    }
+
+    short pathTokenAt(int i) {
+        return pathTokens[i];
+    }
+
+    int pathStartAt(int i) {
+        return pathStarts[i];
+    }
+
+    long sizeAt(int i) {
+        return sizes[i];
+    }
+
+    long mtimeAt(int i) {
+        return mtimesMillis[i];
+    }
+
+    @Nullable
+    ListingVersions versions() {
+        return versions;
+    }
+
+    @Nullable
+    String sharedExtension() {
+        return sharedExtension;
     }
 }

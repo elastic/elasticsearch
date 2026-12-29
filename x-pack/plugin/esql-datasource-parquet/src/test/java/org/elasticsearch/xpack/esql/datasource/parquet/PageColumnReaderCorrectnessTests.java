@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.lucene.util.BytesRef;
 import org.apache.parquet.bytes.BytesInput;
+import org.apache.parquet.bytes.HeapByteBufferAllocator;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.ParquetProperties;
@@ -19,6 +20,11 @@ import org.apache.parquet.column.page.DictionaryPage;
 import org.apache.parquet.column.page.PageReadStore;
 import org.apache.parquet.column.page.PageReader;
 import org.apache.parquet.column.statistics.IntStatistics;
+import org.apache.parquet.column.values.ValuesReader;
+import org.apache.parquet.column.values.delta.DeltaBinaryPackingValuesWriterForInteger;
+import org.apache.parquet.column.values.delta.DeltaBinaryPackingValuesWriterForLong;
+import org.apache.parquet.column.values.deltalengthbytearray.DeltaLengthByteArrayValuesWriter;
+import org.apache.parquet.column.values.deltastrings.DeltaByteArrayWriter;
 import org.apache.parquet.compression.CompressionCodecFactory;
 import org.apache.parquet.compression.CompressionCodecFactory.BytesInputDecompressor;
 import org.apache.parquet.conf.PlainParquetConfiguration;
@@ -1132,9 +1138,8 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
     public void testCompressedUniqueStringsAcrossPages() throws IOException {
         // PARQUET_1_0 PLAIN aliases the reused dest. Fixed-width values keep page uncompressed
         // sizes equal so dest is reused rather than grown (a grow would leave the old array
-        // alive and hide a missing copy-out). PARQUET_2_0 DELTA_BYTE_ARRAY copies the page in
-        // initDecoders, so it would not catch a missing copy-out. Loop every dest-reuse codec:
-        // a destLen vs dest.length bug is codec-specific (Zstd).
+        // alive and hide a missing copy-out). Loop every dest-reuse codec: a destLen vs
+        // dest.length bug is codec-specific (Zstd).
         for (CompressionCodecName codec : new CompressionCodecName[] {
             CompressionCodecName.SNAPPY,
             CompressionCodecName.ZSTD,
@@ -1925,9 +1930,10 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
 
     /**
      * With the V2 writer, parquet-mr falls back from dictionary to DELTA_BYTE_ARRAY rather than PLAIN. A batch that
-     * starts on such a page leaves the ordinal path for the required/optional readers, whose slow path decodes the
-     * delta pages. Batches on the dictionary pages stay ordinal, the batch that straddles the switch stays correct,
-     * and so does a sparse read whose first page, past the skipped ones, is a fallback page.
+     * starts on such a page leaves the ordinal path for the required/optional readers, whose native bulk delta path
+     * decodes directly into {@link DirectBytesRefVector}. Batches on the dictionary pages stay ordinal, the batch
+     * that straddles the switch stays correct, and so does a sparse read whose first page, past the skipped ones, is
+     * a fallback page.
      */
     public void testDictionaryFallbackDeltaPagesV2() throws IOException {
         for (boolean optional : new boolean[] { false, true }) {
@@ -1936,10 +1942,10 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
             int dictRows = dictionaryEncodedRows(data, Encoding.DELTA_BYTE_ARRAY);
             assertThat("nulls must stay on the dictionary pages", dictRows, greaterThan(NULLABLE_ROWS));
             IntFunction<BytesRef> expected = row -> asBytesRef(valueFor.apply(row));
-            assertMixedRead(data, dictRows, 0, dictRows, expected, -1, BlockKind.SLOW);
-            assertMixedRead(data, dictRows, 0, randomIntBetween(2, MIXED_ROWS), expected, -1, BlockKind.SLOW);
+            assertMixedRead(data, dictRows, 0, dictRows, expected, -1, BlockKind.DIRECT);
+            assertMixedRead(data, dictRows, 0, randomIntBetween(2, MIXED_ROWS), expected, -1, BlockKind.DIRECT);
             int sparseStart = randomFrom(fallbackPageStarts(data, dictRows));
-            assertMixedRead(data, dictRows, sparseStart, randomIntBetween(2, MIXED_ROWS), expected, -1, BlockKind.SLOW);
+            assertMixedRead(data, dictRows, sparseStart, randomIntBetween(2, MIXED_ROWS), expected, -1, BlockKind.DIRECT);
             assertOptimizedMatchesBaseline(data, List.of("s"));
         }
     }
@@ -3404,6 +3410,562 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
             new IntStatistics(),
             true
         );
+    }
+
+    /**
+     * Verifies {@code fallbackReader} is dropped immediately when advancing from a fallback page
+     * ({@code DELTA_LENGTH_BYTE_ARRAY}) to a native page ({@code PLAIN}) and on {@code close()}, so retired
+     * page buffers are not pinned across subsequent native pages.
+     */
+    public void testFallbackReaderClearedAcrossTransitionToPlainPage() throws IOException {
+        PrimitiveType type = Types.required(BINARY).as(LogicalTypeAnnotation.stringType()).named("s");
+        ColumnDescriptor desc = new ColumnDescriptor(new String[] { "s" }, type, 0, 0);
+        ColumnInfo info = new ColumnInfo(desc, BINARY, DataType.KEYWORD, 0, 0, LogicalTypeAnnotation.stringType());
+
+        String[] page0 = { "delta-00", "delta-01", "reset-a", "reset-b" };
+        String[] page1 = { "plain-0", "plain-1", "plain-2", "plain-3" };
+        String[] page2 = { "delta-10", "delta-11", "delta-12", "delta-13" };
+
+        byte[] delta0Bytes;
+        byte[] delta2Bytes;
+        try (DeltaLengthByteArrayValuesWriter w = new DeltaLengthByteArrayValuesWriter(1024, 1024, HeapByteBufferAllocator.getInstance())) {
+            for (String s : page0) {
+                w.writeBytes(Binary.fromString(s));
+            }
+            delta0Bytes = w.getBytes().toByteArray();
+        }
+        try (DeltaLengthByteArrayValuesWriter w = new DeltaLengthByteArrayValuesWriter(1024, 1024, HeapByteBufferAllocator.getInstance())) {
+            for (String s : page2) {
+                w.writeBytes(Binary.fromString(s));
+            }
+            delta2Bytes = w.getBytes().toByteArray();
+        }
+        ByteArrayOutputStream plainOut = new ByteArrayOutputStream();
+        for (String s : page1) {
+            byte[] utf8 = s.getBytes(StandardCharsets.UTF_8);
+            plainOut.write(ByteBuffer.allocate(Integer.BYTES).order(ByteOrder.LITTLE_ENDIAN).putInt(utf8.length).array());
+            plainOut.write(utf8);
+        }
+        byte[] plainBytes = plainOut.toByteArray();
+
+        List<DataPage> pages = List.of(
+            DataPageV2.uncompressed(
+                page0.length,
+                0,
+                page0.length,
+                BytesInput.empty(),
+                BytesInput.empty(),
+                Encoding.DELTA_LENGTH_BYTE_ARRAY,
+                BytesInput.from(delta0Bytes),
+                new IntStatistics()
+            ),
+            DataPageV2.uncompressed(
+                page1.length,
+                0,
+                page1.length,
+                BytesInput.empty(),
+                BytesInput.empty(),
+                Encoding.PLAIN,
+                BytesInput.from(plainBytes),
+                new IntStatistics()
+            ),
+            DataPageV2.uncompressed(
+                page2.length,
+                0,
+                page2.length,
+                BytesInput.empty(),
+                BytesInput.empty(),
+                Encoding.DELTA_LENGTH_BYTE_ARRAY,
+                BytesInput.from(delta2Bytes),
+                new IntStatistics()
+            )
+        );
+        PageReader pr = new PageReader() {
+            private int idx;
+
+            @Override
+            public DictionaryPage readDictionaryPage() {
+                return null;
+            }
+
+            @Override
+            public long getTotalValueCount() {
+                return page0.length + page1.length + page2.length;
+            }
+
+            @Override
+            public DataPage readPage() {
+                return idx < pages.size() ? pages.get(idx++) : null;
+            }
+        };
+
+        CountingBreaker breaker = new CountingBreaker();
+        BlockFactory factory = BlockFactory.builder(new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, breaker.service()))
+            .breaker(breaker)
+            .build();
+        List<Block> retained = new ArrayList<>();
+        try (PageColumnReader pcr = new PageColumnReader(pr, desc, info, RowRanges.all(12))) {
+            retained.add(pcr.readBatch(2, factory));
+            assertNotNull("DELTA_LENGTH_BYTE_ARRAY page must install fallbackReader", pcr.fallbackReaderForTest());
+
+            retained.add(pcr.readBatch(2, factory));
+            assertNotNull("still on DELTA_LENGTH_BYTE_ARRAY page 0", pcr.fallbackReaderForTest());
+
+            retained.add(pcr.readBatch(2, factory));
+            assertNull("transitioning to PLAIN page must clear fallbackReader", pcr.fallbackReaderForTest());
+
+            retained.add(pcr.readBatch(2, factory));
+            assertNull("remaining PLAIN page must keep fallbackReader cleared", pcr.fallbackReaderForTest());
+
+            retained.add(pcr.readBatch(2, factory));
+            assertNotNull("second DELTA_LENGTH_BYTE_ARRAY page must install fallbackReader", pcr.fallbackReaderForTest());
+
+            pcr.close();
+            assertNull("close() must clear fallbackReader", pcr.fallbackReaderForTest());
+            List<String> expected = new ArrayList<>();
+            expected.addAll(Arrays.asList(page0));
+            expected.addAll(Arrays.asList(page1));
+            expected.addAll(Arrays.asList(page2).subList(0, 2));
+            assertValues("mixed fallback->plain->fallback", retained, expected);
+        } finally {
+            retained.forEach(Block::close);
+        }
+        assertEquals(0L, breaker.used());
+    }
+
+    /**
+     * Directly verifies {@link PageColumnReader#initFallbackReader} respects a true non-zero
+     * {@link ByteBuffer#position()} (alongside non-zero {@code arrayOffset()} on heap and guard
+     * bytes before/after the active slice) on both heap and direct buffers without mutating the
+     * caller's buffer position or limit.
+     */
+    public void testInitFallbackReaderPreservesNonZeroPosition() throws IOException {
+        String[] strings = { "prefix-001", "prefix-002", "reset", "reset-2", "z" };
+        int[] ints = { 10, 14, 19, -50, 0, 1000 };
+
+        byte[] deltaByteArray;
+        byte[] deltaLengthByteArray;
+        byte[] deltaBinaryPacked;
+        try (DeltaByteArrayWriter w = new DeltaByteArrayWriter(1024, 1024, HeapByteBufferAllocator.getInstance())) {
+            for (String s : strings) {
+                w.writeBytes(Binary.fromString(s));
+            }
+            deltaByteArray = w.getBytes().toByteArray();
+        }
+        try (DeltaLengthByteArrayValuesWriter w = new DeltaLengthByteArrayValuesWriter(1024, 1024, HeapByteBufferAllocator.getInstance())) {
+            for (String s : strings) {
+                w.writeBytes(Binary.fromString(s));
+            }
+            deltaLengthByteArray = w.getBytes().toByteArray();
+        }
+        try (
+            DeltaBinaryPackingValuesWriterForInteger w = new DeltaBinaryPackingValuesWriterForInteger(
+                1024,
+                1024,
+                HeapByteBufferAllocator.getInstance()
+            )
+        ) {
+            for (int v : ints) {
+                w.writeInteger(v);
+            }
+            deltaBinaryPacked = w.getBytes().toByteArray();
+        }
+
+        ColumnDescriptor binDesc = new ColumnDescriptor(
+            new String[] { "s" },
+            Types.required(BINARY).as(LogicalTypeAnnotation.stringType()).named("s"),
+            0,
+            0
+        );
+        ColumnDescriptor intDesc = new ColumnDescriptor(new String[] { "i" }, Types.required(INT32).named("i"), 0, 0);
+
+        for (boolean direct : new boolean[] { false, true }) {
+            ByteBuffer dbaBuf = wrapWithNonZeroPosition(deltaByteArray, direct, 13, 7, 11);
+            int dbaPos = dbaBuf.position();
+            int dbaLim = dbaBuf.limit();
+            ValuesReader dbaReader = PageColumnReader.initFallbackReader(Encoding.DELTA_BYTE_ARRAY, binDesc, strings.length, dbaBuf);
+            assertEquals(dbaPos, dbaBuf.position());
+            assertEquals(dbaLim, dbaBuf.limit());
+            for (String expected : strings) {
+                assertEquals(expected, dbaReader.readBytes().toStringUsingUTF8());
+            }
+
+            ByteBuffer dlbaBuf = wrapWithNonZeroPosition(deltaLengthByteArray, direct, 15, 9, 13);
+            int dlbaPos = dlbaBuf.position();
+            int dlbaLim = dlbaBuf.limit();
+            ValuesReader dlbaReader = PageColumnReader.initFallbackReader(
+                Encoding.DELTA_LENGTH_BYTE_ARRAY,
+                binDesc,
+                strings.length,
+                dlbaBuf
+            );
+            assertEquals(dlbaPos, dlbaBuf.position());
+            assertEquals(dlbaLim, dlbaBuf.limit());
+            for (String expected : strings) {
+                assertEquals(expected, dlbaReader.readBytes().toStringUsingUTF8());
+            }
+
+            ByteBuffer dbpBuf = wrapWithNonZeroPosition(deltaBinaryPacked, direct, 17, 5, 19);
+            int dbpPos = dbpBuf.position();
+            int dbpLim = dbpBuf.limit();
+            ValuesReader dbpReader = PageColumnReader.initFallbackReader(Encoding.DELTA_BINARY_PACKED, intDesc, ints.length, dbpBuf);
+            assertEquals(dbpPos, dbpBuf.position());
+            assertEquals(dbpLim, dbpBuf.limit());
+            for (int expected : ints) {
+                assertEquals(expected, dbpReader.readInteger());
+            }
+        }
+    }
+
+    private static ByteBuffer wrapWithNonZeroPosition(byte[] src, boolean direct, int arrayOff, int posOff, int tailPad) {
+        if (direct) {
+            ByteBuffer buf = ByteBuffer.allocateDirect(posOff + src.length + tailPad).order(ByteOrder.LITTLE_ENDIAN);
+            for (int i = 0; i < buf.capacity(); i++) {
+                buf.put(i, (byte) 0x3C);
+            }
+            buf.position(posOff);
+            buf.put(src);
+            buf.position(posOff);
+            buf.limit(posOff + src.length);
+            assertTrue(buf.isDirect() && buf.position() == posOff && buf.limit() < buf.capacity());
+            return buf;
+        }
+        byte[] backing = new byte[arrayOff + posOff + src.length + tailPad];
+        Arrays.fill(backing, (byte) 0x5A);
+        System.arraycopy(src, 0, backing, arrayOff + posOff, src.length);
+        ByteBuffer sliced = ByteBuffer.wrap(backing, arrayOff, posOff + src.length + tailPad).slice().order(ByteOrder.LITTLE_ENDIAN);
+        sliced.position(posOff);
+        sliced.limit(posOff + src.length);
+        assertTrue(
+            sliced.hasArray() && sliced.arrayOffset() == arrayOff && sliced.position() == posOff && sliced.limit() < sliced.capacity()
+        );
+        return sliced;
+    }
+
+    /**
+     * Verifies zero-copy fallback {@code initDecoders()} across multi-page {@code DELTA_BYTE_ARRAY},
+     * {@code DELTA_LENGTH_BYTE_ARRAY}, and {@code DELTA_BINARY_PACKED} (INT32/INT64) streams when the
+     * underlying page buffer is:
+     * <ul>
+     *   <li>a single reused heap {@code byte[]} mutated with poison bytes on every subsequent page read,</li>
+     *   <li>a sliced heap {@code ByteBuffer} with non-zero {@code arrayOffset()} and {@code position()},</li>
+     *   <li>a direct {@code ByteBuffer} with non-zero {@code position()} and guard bytes around the slice.</li>
+     * </ul>
+     */
+    public void testFallbackDeltaEncodingsZeroCopyBufferModes() throws IOException {
+        for (FallbackBufferMode mode : FallbackBufferMode.values()) {
+            assertDeltaByteArrayMultiPage(mode);
+            assertDeltaLengthByteArrayMultiPage(mode);
+            assertDeltaBinaryPackedIntMultiPage(mode);
+            assertDeltaBinaryPackedLongMultiPage(mode);
+        }
+    }
+
+    private enum FallbackBufferMode {
+        REUSED_POISONED_HEAP,
+        SLICED_OFFSET_HEAP,
+        DIRECT_OFFSET
+    }
+
+    private void assertDeltaByteArrayMultiPage(FallbackBufferMode mode) throws IOException {
+        // Mix shared prefixes and disjoint prefixes (prefixLen == 0) so DeltaByteArrayReader exercises
+        // both the byte[]-copy path and the direct ByteBufferBackedBinary suffix-retention path.
+        String[][] pages = {
+            { "alpha-001", "alpha-002", "alpha-003", "zzz-reset-a", "zzz-reset-b", "beta-0" },
+            { "gamma-100", "gamma-101", "delta-reset", "delta-reset-2", "epsilon-9", "a" },
+            { "alpha-999", "alpha-998", "omega-001", "omega-002", "mid-val", "alpha-001" } };
+        byte[][] encodedPages = new byte[pages.length][];
+        for (int p = 0; p < pages.length; p++) {
+            try (DeltaByteArrayWriter w = new DeltaByteArrayWriter(1024, 1024, HeapByteBufferAllocator.getInstance())) {
+                for (String s : pages[p]) {
+                    w.writeBytes(Binary.fromString(s));
+                }
+                encodedPages[p] = w.getBytes().toByteArray();
+            }
+        }
+        assertBinaryFallbackMultiPage(Encoding.DELTA_BYTE_ARRAY, pages, encodedPages, mode);
+    }
+
+    private void assertDeltaLengthByteArrayMultiPage(FallbackBufferMode mode) throws IOException {
+        String[][] pages = {
+            { "first", "second-longer", "3", "four-four", "five", "" },
+            { "page2-a", "page2-bb", "page2-ccc", "x", "page2-eeee", "page2-f" },
+            { "tail-0", "tail-11", "tail-222", "tail-3333", "tail-4", "end" } };
+        byte[][] encodedPages = new byte[pages.length][];
+        for (int p = 0; p < pages.length; p++) {
+            try (
+                DeltaLengthByteArrayValuesWriter w = new DeltaLengthByteArrayValuesWriter(1024, 1024, HeapByteBufferAllocator.getInstance())
+            ) {
+                for (String s : pages[p]) {
+                    w.writeBytes(Binary.fromString(s));
+                }
+                encodedPages[p] = w.getBytes().toByteArray();
+            }
+        }
+        assertBinaryFallbackMultiPage(Encoding.DELTA_LENGTH_BYTE_ARRAY, pages, encodedPages, mode);
+    }
+
+    private void assertBinaryFallbackMultiPage(Encoding encoding, String[][] pages, byte[][] encodedPages, FallbackBufferMode mode)
+        throws IOException {
+        PrimitiveType type = Types.required(BINARY).as(LogicalTypeAnnotation.stringType()).named("s");
+        ColumnDescriptor desc = new ColumnDescriptor(new String[] { "s" }, type, 0, 0);
+        ColumnInfo info = new ColumnInfo(desc, BINARY, DataType.KEYWORD, 0, 0, LogicalTypeAnnotation.stringType());
+
+        List<String> expected = new ArrayList<>();
+        for (String[] page : pages) {
+            expected.addAll(Arrays.asList(page));
+        }
+
+        // Batch size crosses page boundaries (6 rows/page, 8 rows/batch -> 8, 8, 2) and all emitted
+        // blocks stay alive until after the final page has been read and backing buffers poisoned.
+        int[] rowCounts = Arrays.stream(pages).mapToInt(p -> p.length).toArray();
+        List<Block> retained = new ArrayList<>();
+        CountingBreaker breaker = new CountingBreaker();
+        BlockFactory factory = BlockFactory.builder(new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, breaker.service()))
+            .breaker(breaker)
+            .build();
+        try (
+            PoisoningPageReader pr = new PoisoningPageReader(encoding, rowCounts, encodedPages, mode);
+            PageColumnReader pcr = new PageColumnReader(pr, desc, info, RowRanges.all(expected.size()))
+        ) {
+            int remaining = expected.size();
+            while (remaining > 0) {
+                Block block = pcr.readBatch(8, factory);
+                retained.add(block);
+                remaining -= block.getPositionCount();
+            }
+            pr.poisonLastBuffer();
+            assertValues("mode=" + mode + " enc=" + encoding, retained, expected);
+        } finally {
+            retained.forEach(Block::close);
+        }
+        assertEquals(0L, breaker.used());
+    }
+
+    private void assertDeltaBinaryPackedIntMultiPage(FallbackBufferMode mode) throws IOException {
+        int[][] pages = {
+            { 10, 12, 15, 19, 100, -50, 0, 1, 2, 1000 },
+            { -1000, -999, -500, 0, 42, 42, 42, 7, 8, 9 },
+            { Integer.MIN_VALUE + 10, Integer.MIN_VALUE + 11, 0, Integer.MAX_VALUE - 5, Integer.MAX_VALUE } };
+        byte[][] encodedPages = new byte[pages.length][];
+        int[] rowCounts = new int[pages.length];
+        List<Integer> expected = new ArrayList<>();
+        for (int p = 0; p < pages.length; p++) {
+            try (
+                DeltaBinaryPackingValuesWriterForInteger w = new DeltaBinaryPackingValuesWriterForInteger(
+                    1024,
+                    1024,
+                    HeapByteBufferAllocator.getInstance()
+                )
+            ) {
+                for (int v : pages[p]) {
+                    w.writeInteger(v);
+                    expected.add(v);
+                }
+                encodedPages[p] = w.getBytes().toByteArray();
+                rowCounts[p] = pages[p].length;
+            }
+        }
+        PrimitiveType type = Types.required(INT32).named("i");
+        ColumnDescriptor desc = new ColumnDescriptor(new String[] { "i" }, type, 0, 0);
+        ColumnInfo info = new ColumnInfo(desc, INT32, DataType.INTEGER, 0, 0, null);
+        List<Block> retained = new ArrayList<>();
+        CountingBreaker breaker = new CountingBreaker();
+        BlockFactory factory = BlockFactory.builder(new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, breaker.service()))
+            .breaker(breaker)
+            .build();
+        try (
+            PoisoningPageReader pr = new PoisoningPageReader(Encoding.DELTA_BINARY_PACKED, rowCounts, encodedPages, mode);
+            PageColumnReader pcr = new PageColumnReader(pr, desc, info, RowRanges.all(expected.size()))
+        ) {
+            int remaining = expected.size();
+            while (remaining > 0) {
+                Block block = pcr.readBatch(12, factory);
+                retained.add(block);
+                remaining -= block.getPositionCount();
+            }
+            pr.poisonLastBuffer();
+            int idx = 0;
+            for (Block block : retained) {
+                IntBlock ib = (IntBlock) block;
+                for (int i = 0; i < ib.getPositionCount(); i++) {
+                    assertEquals("mode=" + mode + " idx=" + idx, (int) expected.get(idx), ib.getInt(i));
+                    idx++;
+                }
+            }
+            assertEquals(expected.size(), idx);
+        } finally {
+            retained.forEach(Block::close);
+        }
+        assertEquals(0L, breaker.used());
+    }
+
+    private void assertDeltaBinaryPackedLongMultiPage(FallbackBufferMode mode) throws IOException {
+        long[][] pages = {
+            { 1_000_000_000_000L, 1_000_000_000_005L, 1_000_000_000_020L, -5_000_000_000L, 0L, 1L, 2L, 3L },
+            { Long.MAX_VALUE - 100L, Long.MAX_VALUE - 50L, Long.MAX_VALUE, -42L, 123456789012345L, 0L, 7L, 8L } };
+        byte[][] encodedPages = new byte[pages.length][];
+        int[] rowCounts = new int[pages.length];
+        List<Long> expected = new ArrayList<>();
+        for (int p = 0; p < pages.length; p++) {
+            try (
+                DeltaBinaryPackingValuesWriterForLong w = new DeltaBinaryPackingValuesWriterForLong(
+                    1024,
+                    1024,
+                    HeapByteBufferAllocator.getInstance()
+                )
+            ) {
+                for (long v : pages[p]) {
+                    w.writeLong(v);
+                    expected.add(v);
+                }
+                encodedPages[p] = w.getBytes().toByteArray();
+                rowCounts[p] = pages[p].length;
+            }
+        }
+        PrimitiveType type = Types.required(INT64).named("l");
+        ColumnDescriptor desc = new ColumnDescriptor(new String[] { "l" }, type, 0, 0);
+        ColumnInfo info = new ColumnInfo(desc, INT64, DataType.LONG, 0, 0, null);
+        List<Block> retained = new ArrayList<>();
+        CountingBreaker breaker = new CountingBreaker();
+        BlockFactory factory = BlockFactory.builder(new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, breaker.service()))
+            .breaker(breaker)
+            .build();
+        try (
+            PoisoningPageReader pr = new PoisoningPageReader(Encoding.DELTA_BINARY_PACKED, rowCounts, encodedPages, mode);
+            PageColumnReader pcr = new PageColumnReader(pr, desc, info, RowRanges.all(expected.size()))
+        ) {
+            int remaining = expected.size();
+            while (remaining > 0) {
+                Block block = pcr.readBatch(10, factory);
+                retained.add(block);
+                remaining -= block.getPositionCount();
+            }
+            pr.poisonLastBuffer();
+            int idx = 0;
+            for (Block block : retained) {
+                LongBlock lb = (LongBlock) block;
+                for (int i = 0; i < lb.getPositionCount(); i++) {
+                    assertEquals("mode=" + mode + " idx=" + idx, (long) expected.get(idx), lb.getLong(i));
+                    idx++;
+                }
+            }
+            assertEquals(expected.size(), idx);
+        } finally {
+            retained.forEach(Block::close);
+        }
+        assertEquals(0L, breaker.used());
+    }
+
+    private static void assertValues(String ctx, List<Block> blocks, List<String> expected) {
+        int idx = 0;
+        BytesRef scratch = new BytesRef();
+        for (Block block : blocks) {
+            BytesRefBlock brb = (BytesRefBlock) block;
+            for (int i = 0; i < brb.getPositionCount(); i++) {
+                assertEquals(ctx + " idx=" + idx, new BytesRef(expected.get(idx)), brb.getBytesRef(i, scratch));
+                idx++;
+            }
+        }
+        assertEquals(expected.size(), idx);
+    }
+
+    private static final class PoisoningPageReader implements PageReader, Releasable {
+        private final Encoding encoding;
+        private final int[] rowCounts;
+        private final byte[][] encodedPages;
+        private final FallbackBufferMode mode;
+        private final byte[] reusableHeap;
+        private final List<ByteBuffer> issuedBuffers = new ArrayList<>();
+        private int nextPage;
+
+        PoisoningPageReader(Encoding encoding, int[] rowCounts, byte[][] encodedPages, FallbackBufferMode mode) {
+            this.encoding = encoding;
+            this.rowCounts = rowCounts;
+            this.encodedPages = encodedPages;
+            this.mode = mode;
+            int maxLen = 0;
+            for (byte[] page : encodedPages) {
+                maxLen = Math.max(maxLen, page.length);
+            }
+            this.reusableHeap = mode == FallbackBufferMode.REUSED_POISONED_HEAP ? new byte[maxLen + 16] : null;
+        }
+
+        @Override
+        public DictionaryPage readDictionaryPage() {
+            return null;
+        }
+
+        @Override
+        public long getTotalValueCount() {
+            long total = 0;
+            for (int c : rowCounts) {
+                total += c;
+            }
+            return total;
+        }
+
+        @Override
+        public DataPage readPage() {
+            if (nextPage >= encodedPages.length) {
+                poisonLastBuffer();
+                return null;
+            }
+            byte[] src = encodedPages[nextPage];
+            int rows = rowCounts[nextPage];
+            nextPage++;
+
+            ByteBuffer buf = switch (mode) {
+                case REUSED_POISONED_HEAP -> {
+                    Arrays.fill(reusableHeap, (byte) 0x7F);
+                    System.arraycopy(src, 0, reusableHeap, 0, src.length);
+                    yield ByteBuffer.wrap(reusableHeap, 0, src.length).order(ByteOrder.LITTLE_ENDIAN);
+                }
+                case SLICED_OFFSET_HEAP -> {
+                    int arrayOff = 13;
+                    int posOff = 7;
+                    byte[] backing = new byte[arrayOff + posOff + src.length + 11];
+                    Arrays.fill(backing, (byte) 0x5A);
+                    System.arraycopy(src, 0, backing, arrayOff + posOff, src.length);
+                    ByteBuffer sliced = ByteBuffer.wrap(backing, arrayOff, posOff + src.length + 11).slice().order(ByteOrder.LITTLE_ENDIAN);
+                    sliced.position(posOff);
+                    sliced.limit(posOff + src.length);
+                    assertTrue(sliced.hasArray() && sliced.arrayOffset() == arrayOff);
+                    yield sliced;
+                }
+                case DIRECT_OFFSET -> {
+                    int posOff = 9;
+                    ByteBuffer direct = ByteBuffer.allocateDirect(posOff + src.length + 13).order(ByteOrder.LITTLE_ENDIAN);
+                    for (int i = 0; i < direct.capacity(); i++) {
+                        direct.put(i, (byte) 0x3C);
+                    }
+                    direct.position(posOff);
+                    direct.put(src);
+                    direct.position(posOff);
+                    direct.limit(posOff + src.length);
+                    assertTrue(direct.isDirect() && direct.position() == posOff);
+                    yield direct;
+                }
+            };
+            issuedBuffers.add(buf);
+            BytesInput data = BytesInput.from(buf);
+            return DataPageV2.uncompressed(rows, 0, rows, BytesInput.empty(), BytesInput.empty(), encoding, data, new IntStatistics());
+        }
+
+        void poisonLastBuffer() {
+            if (reusableHeap != null) {
+                Arrays.fill(reusableHeap, (byte) 0x7E);
+            }
+            for (ByteBuffer buf : issuedBuffers) {
+                ByteBuffer dup = buf.duplicate();
+                while (dup.hasRemaining()) {
+                    dup.put((byte) 0x7E);
+                }
+            }
+        }
+
+        @Override
+        public void close() {}
     }
 
     private static final class CountingCodecFactory implements CompressionCodecFactory {

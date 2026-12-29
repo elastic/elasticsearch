@@ -12,6 +12,7 @@ package org.elasticsearch.action.admin.indices.stats;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
+import org.elasticsearch.core.Nullable;
 
 import java.io.IOException;
 import java.util.Collections;
@@ -29,7 +30,7 @@ public final class CommonStatsFlags implements Writeable, Cloneable {
     public static final CommonStatsFlags SHARD_LEVEL = new CommonStatsFlags().all().set(Flag.Mappings, false);
     public static final CommonStatsFlags NONE = new CommonStatsFlags().clear();
 
-    private EnumSet<Flag> flags = EnumSet.allOf(Flag.class);
+    private EnumSet<Flag> flags = defaultFlags();
     private String[] groups = null;
     private String[] fieldDataFields = null;
     private String[] completionDataFields = null;
@@ -76,10 +77,19 @@ public final class CommonStatsFlags implements Writeable, Cloneable {
     }
 
     /**
-     * Sets all flags to return all stats.
+     * The flags of all stats but those that are only returned when asked for.
+     */
+    private static EnumSet<Flag> defaultFlags() {
+        EnumSet<Flag> flags = EnumSet.allOf(Flag.class);
+        flags.remove(Flag.CoordinatorLoad);
+        return flags;
+    }
+
+    /**
+     * Sets all flags to return all stats, except {@link Flag#CoordinatorLoad}.
      */
     public CommonStatsFlags all() {
-        flags = EnumSet.allOf(Flag.class);
+        flags = defaultFlags();
         groups = null;
         fieldDataFields = null;
         completionDataFields = null;
@@ -216,16 +226,25 @@ public final class CommonStatsFlags implements Writeable, Cloneable {
         Shards("shard_stats", 18),
         Mappings("mappings", 19),
         DenseVector("dense_vector", 20),
-        SparseVector("sparse_vector", 21);
+        SparseVector("sparse_vector", 21),
+        /**
+         * The coordination load of each index the node coordinates searches for, returned only when asked for and not through REST.
+         */
+        CoordinatorLoad(null, 22);
 
+        @Nullable
         private final String restName;
         private final int index;
 
-        Flag(final String restName, final int index) {
+        Flag(@Nullable final String restName, final int index) {
             this.restName = restName;
             this.index = index;
         }
 
+        /**
+         * The name of the REST metric of the stats, or {@code null} if no REST metric returns them.
+         */
+        @Nullable
         public String getRestName() {
             return restName;
         }

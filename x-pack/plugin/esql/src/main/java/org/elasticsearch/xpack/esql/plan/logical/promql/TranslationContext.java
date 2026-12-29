@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.plan.logical.promql;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.time.DateUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
@@ -211,6 +212,10 @@ public record TranslationContext(
 
     public Configuration configuration() {
         return analyzer.configuration();
+    }
+
+    public TransportVersion minimumVersion() {
+        return analyzer.minimumVersion();
     }
 
     /**

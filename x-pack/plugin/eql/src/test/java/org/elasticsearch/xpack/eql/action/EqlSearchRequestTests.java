@@ -203,6 +203,14 @@ public class EqlSearchRequestTests extends AbstractBWCSerializationTestCase<EqlS
         expectThrows(AssertionError.class, () -> copyInstance(request));
     }
 
+    public void testKeepingTheFetchChargeIsCoordinatorLocal() throws IOException {
+        EqlSearchRequest request = createTestInstance();
+        assertFalse(request.keepFetchCharge());
+        assertFalse(copyInstance(request).keepFetchCharge());
+        request.keepFetchCharge(true);
+        expectThrows(AssertionError.class, () -> copyInstance(request));
+    }
+
     @Override
     protected Writeable.Reader<EqlSearchRequest> instanceReader() {
         return EqlSearchRequest::new;

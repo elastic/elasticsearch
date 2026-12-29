@@ -54,6 +54,8 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicateSerializationTests.analyzedPredicate;
@@ -342,36 +344,96 @@ public class NestedPredicateTests extends ESTestCase {
     public void testSearchingAChildThatIsARuntimeFieldOnTheShardIsRefused() throws IOException {
         NestedPredicate predicate = analyzedPredicate("FROM ne_text | WHERE NESTED_ANY(MATCH(items.note, \"a\")) | LIMIT 10");
         // The shard defines the planned text child as a runtime field, as it does when one is added after the query is planned.
-        MapperService mapperService = mappers.createMapperService("""
-            {
-              "_doc": {
-                "runtime": { "items.note": { "type": "keyword" } },
-                "properties": { "items": { "type": "nested", "properties": { "qty": { "type": "long" } } } }
-              }
-            }
-            """);
+        assertRefusedOnShard(
+            predicate,
+            RUNTIME_NOTE_MAPPING,
+            shard -> "NESTED_ANY cannot search [items.note] with [MATCH]: it is a runtime field in [" + shard + "]"
+        );
+    }
+
+    public void testSearchingAChildThatIsAFlattenedKeyOfAnotherTypeOnTheShardIsRefused() throws IOException {
+        NestedPredicate predicate = analyzedPredicate("FROM ne_attrs | WHERE NESTED_ANY(MATCH(items.attrs.score, \"x\")) | LIMIT 10");
+        assertRefusedOnShard(
+            predicate,
+            FLATTENED_ATTRS_MAPPING,
+            shard -> anotherTypeRefusal("items.attrs.score", "keyword", shard, "long")
+        );
+    }
+
+    public void testSearchingAChildMappedWithAnotherTypeOnTheShardIsRefused() throws IOException {
+        NestedPredicate predicate = analyzedPredicate("FROM ne_attrs | WHERE NESTED_ANY(MATCH(items.attrs.score, \"x\")) | LIMIT 10");
+        // The shard maps the planned long child as a keyword, as it does when the mapping changes after the query is planned.
+        assertRefusedOnShard(predicate, """
+            { "_doc": { "properties": { "items": { "type": "nested", "properties": {
+              "attrs": { "properties": { "score": { "type": "keyword" } } } } } } } }
+            """, shard -> anotherTypeRefusal("items.attrs.score", "keyword", shard, "long"));
+    }
+
+    public void testSearchingATextChildMappedAsAKeywordOnTheShardIsAllowed() throws IOException {
+        NestedPredicate predicate = analyzedPredicate("FROM ne_text | WHERE NESTED_ANY(MATCH(items.note, \"a\")) | LIMIT 10");
+        withShard("""
+            { "_doc": { "properties": { "items": { "type": "nested", "properties": { "note": { "type": "keyword" } } } } } }
+            """, shard -> assertThat(predicate.toEvaluator(toEvaluator(new IndexedByShardIdFromSingleton<>(shard))), is(notNullValue())));
+    }
+
+    private static String anotherTypeRefusal(String field, String shardType, String shard, String columnType) {
+        return "NESTED_ANY cannot search ["
+            + field
+            + "] with [MATCH]: it is a ["
+            + shardType
+            + "] field in ["
+            + shard
+            + "] rather than ["
+            + columnType
+            + "]";
+    }
+
+    public void testSearchingAChildThatIsAFlattenedKeyOfAKeywordColumnOnTheShardIsAllowed() throws IOException {
+        NestedPredicate predicate = analyzedPredicate("FROM ne_attrs | WHERE NESTED_ANY(MATCH(items.attrs.label, \"x\")) | LIMIT 10");
+        withShard(
+            FLATTENED_ATTRS_MAPPING,
+            shard -> assertThat(predicate.toEvaluator(toEvaluator(new IndexedByShardIdFromSingleton<>(shard))), is(notNullValue()))
+        );
+    }
+
+    public void testSearchingAFlattenedKeyOnAShardWhereThePathIsNotNestedIsAllowed() throws IOException {
+        NestedPredicate predicate = analyzedPredicate("FROM ne_attrs | WHERE NESTED_ANY(MATCH(items.attrs.score, \"x\")) | LIMIT 10");
+        // The shard maps no nested objects at the path, so it gives its parents no children to search.
+        withShard("""
+            { "_doc": { "properties": { "items": { "properties": { "attrs": { "type": "flattened" } } } } } }
+            """, shard -> assertThat(predicate.toEvaluator(toEvaluator(new IndexedByShardIdFromSingleton<>(shard))), is(notNullValue())));
+    }
+
+    private static final String RUNTIME_NOTE_MAPPING = """
+        {
+          "_doc": {
+            "runtime": { "items.note": { "type": "keyword" } },
+            "properties": { "items": { "type": "nested", "properties": { "qty": { "type": "long" } } } }
+          }
+        }
+        """;
+
+    private static final String FLATTENED_ATTRS_MAPPING = """
+        { "_doc": { "properties": { "items": { "type": "nested", "properties": { "attrs": { "type": "flattened" } } } } } }
+        """;
+
+    private void assertRefusedOnShard(NestedPredicate predicate, String mapping, Function<String, String> message) throws IOException {
+        withShard(mapping, shard -> {
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> predicate.toEvaluator(toEvaluator(new IndexedByShardIdFromSingleton<>(shard)))
+            );
+            assertThat(e.getMessage(), equalTo(message.apply(shard.shardIdentifier())));
+        });
+    }
+
+    private void withShard(String mapping, Consumer<EsPhysicalOperationProviders.DefaultShardContext> test) throws IOException {
+        MapperService mapperService = mappers.createMapperService(mapping);
         try (Directory directory = newDirectory()) {
             new IndexWriter(directory, new IndexWriterConfig()).close();
             try (DirectoryReader reader = DirectoryReader.open(directory)) {
                 SearchExecutionContext context = mappers.createSearchExecutionContext(mapperService, newSearcher(reader));
-                EsPhysicalOperationProviders.DefaultShardContext shard = new EsPhysicalOperationProviders.DefaultShardContext(
-                    0,
-                    new NoOpReleasable(),
-                    context,
-                    AliasFilter.EMPTY
-                );
-
-                IllegalArgumentException e = expectThrows(
-                    IllegalArgumentException.class,
-                    () -> predicate.toEvaluator(toEvaluator(new IndexedByShardIdFromSingleton<>(shard)))
-                );
-
-                assertThat(
-                    e.getMessage(),
-                    equalTo(
-                        "NESTED_ANY cannot search [items.note] with [MATCH]: it is a runtime field in [" + shard.shardIdentifier() + "]"
-                    )
-                );
+                test.accept(new EsPhysicalOperationProviders.DefaultShardContext(0, new NoOpReleasable(), context, AliasFilter.EMPTY));
             }
         } finally {
             mapperService.close();

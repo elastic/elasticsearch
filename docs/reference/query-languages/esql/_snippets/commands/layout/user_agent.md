@@ -1,8 +1,3 @@
-```yaml {applies_to}
-serverless: preview
-stack: preview 9.4
-```
-
 The `USER_AGENT` processing command parses a user-agent string and extracts its components (name, version, OS, device) into new columns.
 
 ::::{note}

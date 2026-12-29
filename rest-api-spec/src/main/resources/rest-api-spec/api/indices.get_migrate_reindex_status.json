@@ -1,7 +1,7 @@
 {
   "indices.get_migrate_reindex_status": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-migration",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/group/endpoint-migration",
       "description": "Get the migration reindexing status"
     },
     "stability": "stable",

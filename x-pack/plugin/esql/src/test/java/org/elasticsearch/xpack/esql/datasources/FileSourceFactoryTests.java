@@ -25,6 +25,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -60,11 +61,13 @@ import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 
 import java.io.InputStream;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -308,6 +311,70 @@ public class FileSourceFactoryTests extends ESTestCase {
         assertSame(page, limit);
     }
 
+    public void testRefillPageCoalescesWithinAffinityOwnerBuckets() throws Exception {
+        List<String> nodeIds = List.of("node-c", "node-a", "node-b");
+        List<ExternalSplit> splits = new ArrayList<>();
+        Set<String> inputOwners = new HashSet<>();
+        for (int i = 0; i < SplitCoalescer.COALESCING_THRESHOLD + 64; i++) {
+            FileSplit split = new FileSplit(
+                "file",
+                StoragePath.of("s3://bucket/refill/part-" + i + ".parquet"),
+                0L,
+                1024L,
+                ".parquet",
+                Map.of(),
+                Map.of()
+            );
+            splits.add(split);
+            inputOwners.add(RendezvousSplitAssigner.preferredNodeId(split, nodeIds));
+        }
+        assertTrue("refill page must span multiple owners, got " + inputOwners, inputOwners.size() > 1);
+
+        SplitDiscoveryResult page = new SplitDiscoveryResult(splits, splits.size(), false, 0L);
+        SplitDiscoveryResult direct = FileSourceFactory.coalesceRefillPage(page, 4, nodeIds);
+        assertSingleOwnerPerCoalescedGroup(direct.splits(), nodeIds);
+
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "parquet", "s3://bucket/refill/*.parquet"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ListingContinuation cont = new ListingContinuation(seed, new ListingResume("tok-2", 2, 2));
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), cont, 4, 4);
+        queue.setAffinityNodeIds(nodeIds);
+        assertEquals(List.of("node-a", "node-b", "node-c"), queue.affinityNodeIds());
+
+        PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
+        ActionListener<SplitDiscoveryResult> adapter = FileSourceFactory.coalescingRefillListener(cont, queue, future);
+        adapter.onResponse(page);
+        SplitDiscoveryResult viaListener = future.actionGet(5, TimeUnit.SECONDS);
+        assertSingleOwnerPerCoalescedGroup(viaListener.splits(), nodeIds);
+    }
+
+    private static void assertSingleOwnerPerCoalescedGroup(List<ExternalSplit> coalescedSplits, List<String> nodeIds) {
+        int multiChildGroups = 0;
+        for (ExternalSplit split : coalescedSplits) {
+            if (split instanceof CoalescedSplit coalesced) {
+                assertFalse("coalesced split must not be empty", coalesced.children().isEmpty());
+                if (coalesced.children().size() > 1) {
+                    multiChildGroups++;
+                }
+                String expectedOwner = RendezvousSplitAssigner.preferredNodeId(coalesced.children().getFirst(), nodeIds);
+                assertNotNull(expectedOwner);
+                for (ExternalSplit child : coalesced.children()) {
+                    assertEquals(
+                        "every child in a coalesced refill group must share one preferred owner",
+                        expectedOwner,
+                        RendezvousSplitAssigner.preferredNodeId(child, nodeIds)
+                    );
+                }
+            }
+        }
+        assertTrue("expected at least one multi-child coalesced group", multiChildGroups > 0);
+    }
+
     public void testPrefetchCapPriorIsCumulativeForLimitAndZeroForReducers() {
         SplitDiscoveryContext seed = new SplitDiscoveryContext(
             new SimpleSourceMetadata(List.of(), "csv", "s3://bucket/*.csv"),
@@ -321,6 +388,28 @@ public class FileSourceFactoryTests extends ESTestCase {
         ExternalSliceQueue reducer = new ExternalSliceQueue(List.of(), continuation, 1, 1);
         assertEquals(FileSplitProvider.CUMULATIVE_DISCOVERED_CAP, FileSourceFactory.prefetchCapPrior(limit));
         assertEquals(0, FileSourceFactory.prefetchCapPrior(reducer));
+
+        PagedStatsFoldSpec foldSpec = new PagedStatsFoldSpec(
+            List.of(new Count(Source.EMPTY, Literal.keyword(Source.EMPTY, "*"))),
+            List.of(DataType.LONG),
+            true,
+            Set.of(),
+            AttributeSet.EMPTY
+        );
+        ExternalSliceQueue folded = new ExternalSliceQueue(
+            List.of(
+                new FileSplit("file", StoragePath.of("s3://bucket/a.parquet"), 0, 1024, "parquet", Map.of(), Map.of()),
+                new FileSplit("file", StoragePath.of("s3://bucket/b.parquet"), 0, 1024, "parquet", Map.of(), Map.of())
+            ),
+            continuation.withPagedStatsFoldSpec(foldSpec),
+            1,
+            1
+        );
+        assertEquals(2, FileSourceFactory.prefetchCapPrior(folded));
+        assertNotNull(folded.nextSplit());
+        assertNotNull(folded.nextSplit());
+        assertEquals(0, folded.residentFiles());
+        assertEquals("admittedFiles stays cumulative after unservable splits are claimed", 2, FileSourceFactory.prefetchCapPrior(folded));
     }
 
     /**

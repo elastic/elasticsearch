@@ -180,6 +180,7 @@ public class SearchEngine extends Engine {
     private final AtomicBoolean immediateRetryScheduled = new AtomicBoolean();
     private final AtomicLong refreshImmediateRetryCount = new AtomicLong();
     private final RelocatedPITReaderTracker relocatedPITReaderTracker;
+    private final AtomicBoolean reshardWarmingEnabled = new AtomicBoolean();
 
     @SuppressWarnings("this-escape")
     public SearchEngine(
@@ -374,7 +375,7 @@ public class SearchEngine extends Engine {
 
                 @Override
                 public void afterRefresh(boolean didRefresh) {
-                    if (didRefresh) {
+                    if (didRefresh && reshardWarmingEnabled.get()) {
                         warmReaderCacheAfterResharding();
                     }
                 }
@@ -393,7 +394,6 @@ public class SearchEngine extends Engine {
                 prefetcherDynamicSettings,
                 prefetcherMetrics
             );
-            warmReaderCacheAfterResharding();
             success = true;
         } catch (Exception e) {
             throw new EngineCreationFailureException(config.getShardId(), "Failed to create a search engine", e);
@@ -1304,6 +1304,22 @@ public class SearchEngine extends Engine {
     }
 
     /**
+     * Enables resharding unowned-document bitset warming on subsequent refreshes and triggers an initial warm for the
+     * current reader. Idempotent.
+     */
+    public void enableReshardReaderWarming() {
+        // Set the flag before warming so a concurrent refresh cannot slip through unwarmed.
+        if (reshardWarmingEnabled.compareAndSet(false, true)) {
+            warmReaderCacheAfterResharding();
+        }
+    }
+
+    // visible for testing
+    boolean isReshardWarmingEnabled() {
+        return reshardWarmingEnabled.get();
+    }
+
+    /**
      * Schedules warming of the current reader's resharding unowned-document bitsets when this shard is in an active split.
      */
     public void warmReaderCacheAfterResharding() {
@@ -1354,7 +1370,8 @@ public class SearchEngine extends Engine {
         boolean requiredFullRange,
         boolean singleConsumer,
         boolean accessStats,
-        long chunkSize
+        long chunkSize,
+        long maxPreloadedSourceBytes
     ) throws IOException {
         return null;
     }
@@ -1587,6 +1604,7 @@ public class SearchEngine extends Engine {
         } finally {
             engineReadLock.unlock();
         }
+        enableReshardReaderWarming();
     }
 
     /**

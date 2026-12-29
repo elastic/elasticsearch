@@ -233,7 +233,10 @@ public class KnnIndexTester {
         List<String> suffix = new ArrayList<>();
         switch (args.indexType()) {
             case FLAT -> suffix.add("flat");
-            case GPU_HNSW -> suffix.add("gpu_hnsw");
+            case GPU_HNSW -> {
+                suffix.add("gpu_hnsw");
+                suffix.add(Integer.toString(args.hnswEfConstruction()));
+            }
             case IVF -> {
                 boolean isAsh = QuantizationType.fromString(args.quantizationType()) == QuantizationType.ASH;
                 suffix.add(isAsh ? "ash" : "ivf");

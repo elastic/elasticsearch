@@ -11,6 +11,7 @@ serverless: ga
 
 ```esql
 field RLIKE pattern
+field RLIKE (pattern1[, pattern2, ...])
 ```
 
 Use `RLIKE` to filter data based on string patterns using [regular expressions](/reference/query-languages/query-dsl/regexp-syntax.md). `RLIKE` usually acts on a field placed on the left-hand side of the operator, but it can also act on a constant (literal) expression. The right-hand side of the operator represents the pattern.

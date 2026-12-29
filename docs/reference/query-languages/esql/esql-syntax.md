@@ -246,9 +246,11 @@ The reference pages for [commands](/reference/query-languages/esql/esql-commands
 | Notation | Meaning |
 | --- | --- |
 | `UPPERCASE` | A keyword or a function name. Type it as shown. Keywords are case-insensitive. |
-| `lowercase` | A placeholder. Replace it with your own value, such as a column name or a literal. |
+| `lowercase` or `<name>` | A placeholder. Replace it with your own value, such as a column name or a literal. |
 | `[ ]` | An optional part. Don't type the brackets. |
-| `...` | The preceding item can repeat. Don't type the dots. |
+| `/` | A choice between alternatives, such as `[ASC/DESC]`. Type one of them. |
+| `...` or `[ ]*` | The preceding item can repeat. Don't type the dots or the asterisk. |
+| A leading `...` | The commands that come earlier in the query. |
 
 For example, this is the syntax of the [`ROUND`](/reference/query-languages/esql/functions-operators/math-functions/round.md) function:
 
@@ -264,7 +266,8 @@ ROW height = 1.756
 ```
 
 :::{note}
-Some syntax uses literal square brackets.
+Type other punctuation as shown, such as parentheses, commas, quotes, and curly braces.
+Some syntax also uses literal square brackets.
 For example, [`ROW`](/reference/query-languages/esql/commands/row.md) uses them to create a column with multiple values.
 The page says so when brackets are part of the syntax.
 :::

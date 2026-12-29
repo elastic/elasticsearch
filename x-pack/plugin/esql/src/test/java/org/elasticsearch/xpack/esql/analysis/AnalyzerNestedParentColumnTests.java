@@ -51,6 +51,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
+import static org.hamcrest.Matchers.hasEntry;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.hasSize;
@@ -195,12 +196,45 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         }
     }
 
-    /** Whose nested fields a merged column would hold is not decided yet, so branches that disagree on them give no value. */
-    public void testTheCollectionOfAMergeWhoseBranchesHaveDifferentNestedFieldsIsAColumnOfNulls() {
-        String query = "FROM (FROM ne | KEEP id, items), (FROM ne_attrs | KEEP id, items) | KEEP id, items";
-        LogicalPlan plan = nestedAnalyzerWithValues().statement(query);
-        assertThat(names(plan), equalTo(List.of("id", "items")));
-        assertThat(columnsOfNulls(plan), equalTo(List.of("items")));
+    /** Each branch reads the value of its own rows, so the merged column holds it where the branches give different nested fields. */
+    public void testTheCollectionOfAMergeWhoseBranchesHaveDifferentNestedFieldsHoldsAValue() {
+        for (String query : List.of(
+            "FROM (FROM ne | KEEP id, items), (FROM ne_attrs | KEEP id, items) | KEEP id, items",
+            "FROM ne | FORK (EVAL o = items | KEEP id, o) (EVAL o = events | KEEP id, o) | KEEP id, o"
+        )) {
+            LogicalPlan plan = nestedAnalyzerWithValues().statement(query);
+            assertThat(query, types(plan), equalTo(List.of(DataType.KEYWORD, DataType.NESTED)));
+            assertThat(query, columnsOfNulls(plan), is(empty()));
+        }
+    }
+
+    public void testTheCollectionOfAMergeCarriesTheChildrenOfEveryBranch() {
+        LogicalPlan plan = nestedAnalyzerWithValues().statement(
+            "FROM (FROM ne | KEEP id, items), (FROM ne_attrs | KEEP id, items) | KEEP id, items"
+        );
+        assertThat(carriedChildTypes(plan, "items"), hasEntry("qty", DataType.LONG));
+        assertThat(carriedChildTypes(plan, "items"), hasEntry("sku", DataType.KEYWORD));
+        assertThat(carriedChildTypes(plan, "items"), hasEntry("attrs.score", DataType.LONG));
+        assertThat(carriedChildTypes(plan, "items"), hasEntry("attrs.label", DataType.KEYWORD));
+    }
+
+    /** A child the branches give different types is unsupported in the merged column, while each row keeps the value of its branch. */
+    public void testAChildOfDifferentTypesInTheBranchesOfAMergeIsUnsupported() {
+        for (String query : List.of(
+            "FROM (FROM ne | KEEP id, items), (FROM ne_qty_keyword | KEEP id, items) | KEEP id, items",
+            "FROM (FROM ne | KEEP id, items), (FROM ne_qty_keyword | KEEP id, items) | EVAL o = items | KEEP id, o"
+        )) {
+            LogicalPlan plan = nestedAnalyzerWithValues().statement(query);
+            String column = names(plan).getLast();
+            assertThat(query, columnsOfNulls(plan), is(empty()));
+            assertThat(query, carriedChildTypes(plan, column), hasEntry("qty", DataType.UNSUPPORTED));
+            assertThat(query, carriedChildTypes(plan, column), hasEntry("sku", DataType.KEYWORD));
+        }
+    }
+
+    public void testTheCollectionOfAMergeWithABranchThatHoldsNoValueIsAColumnOfNulls() {
+        String query = "FROM (FROM ne | KEEP id, items), (FROM ne_orders | LOOKUP JOIN ne_lookup ON id | KEEP id, items) | KEEP id, items";
+        assertThat(columnsOfNulls(nestedAnalyzerWithValues().statement(query)), equalTo(List.of("items")));
     }
 
     public void testTheCollectionOfALookupIndexIsAColumnOfNullsYet() {
@@ -213,7 +247,8 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
     public void testTheCollectionOfAMergeIsAColumnOfNullsWhereANodeCannotReadItsValue() {
         for (String query : List.of(
             "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | KEEP id, items",
-            "FROM (FROM ne), (FROM ne) | KEEP id, items"
+            "FROM (FROM ne), (FROM ne) | KEEP id, items",
+            "FROM (FROM ne | KEEP id, items), (FROM ne_attrs | KEEP id, items) | KEEP id, items"
         )) {
             assertThat(query, columnsOfNulls(nestedAnalyzerWithoutValues().statement(query)), equalTo(List.of("items")));
         }
@@ -977,6 +1012,20 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
                 )
             )
             .addIndex(
+                "ne_qty_keyword",
+                resolution(
+                    "ne_qty_keyword",
+                    index(
+                        "ne_qty_keyword",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.sku", "keyword"),
+                        field("items.qty", "keyword")
+                    )
+                )
+            )
+            .addIndex(
                 "ne_partial",
                 resolution(
                     "ne_partial",
@@ -1040,6 +1089,17 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
     /** The names of the output columns of {@code plan} that are collection columns of nulls. */
     private static List<String> columnsOfNulls(LogicalPlan plan) {
         return plan.output().stream().filter(a -> a.dataType() == DataType.NESTED && a.isAlwaysNull()).map(Attribute::name).toList();
+    }
+
+    /** The type of each child the output column {@code name} carries, by its path. */
+    private static Map<String, DataType> carriedChildTypes(LogicalPlan plan, String name) {
+        Attribute column = plan.output().stream().filter(a -> a.name().equals(name)).findFirst().orElseThrow();
+        NestedEsField field = column instanceof IndexNestedAttribute nested
+            ? nested.field()
+            : (NestedEsField) ((FieldAttribute) column).field();
+        Map<String, DataType> types = new HashMap<>();
+        field.childFields().forEach((path, child) -> types.put(path, child.getDataType()));
+        return types;
     }
 
     private static boolean carriesChildren(Attribute attribute) {

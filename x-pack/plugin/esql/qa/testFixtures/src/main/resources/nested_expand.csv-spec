@@ -1020,6 +1020,60 @@ with      | 3          | "[{""qty"":5,""sku"":""c""}]"
 without   | 1          | null
 ;
 
+subqueriesReturnTheNestedObjectsOfBranchesWithDifferentNestedFields
+required_capability: nested_expand
+required_capability: fn_nested_any
+required_capability: subquery_in_from_command
+required_capability: nested_collection_value_across_merges
+
+FROM (FROM nested_orders | WHERE id == "1" | WHERE NESTED_ANY(items.qty > 0) | KEEP id, items),
+     (FROM nested_orders | WHERE id == "3" | WHERE NESTED_ANY(events.start > 0) | KEEP id, events | RENAME events AS items)
+| SORT id
+;
+
+id:keyword | items:nested
+1          | "[{""qty"":1,""sku"":""a""},{""qty"":2,""sku"":""b""}]"
+3          | "[{""start"":30},{""start"":31}]"
+;
+
+forkReturnsTheNestedObjectsOfBranchesWithDifferentNestedFields
+required_capability: nested_expand
+required_capability: fn_nested_any
+required_capability: fork_v9
+required_capability: nested_collection_value_across_merges
+
+FROM nested_orders
+| WHERE id == "1"
+| WHERE NESTED_ANY(items.qty > 0)
+| WHERE NESTED_ANY(events.start > 0)
+| FORK (EVAL o = items | KEEP id, o) (EVAL o = events | KEEP id, o)
+| KEEP _fork, id, o
+| SORT _fork
+;
+
+_fork:keyword | id:keyword | o:nested
+fork1         | 1          | "[{""qty"":1,""sku"":""a""},{""qty"":2,""sku"":""b""}]"
+fork2         | 1          | "[{""start"":10}]"
+;
+
+subqueriesReturnTheChildOfEachBranchWhereItsTypeDiffers
+required_capability: nested_expand
+required_capability: fn_nested_any
+required_capability: subquery_in_from_command
+required_capability: nested_collection_value_across_merges
+
+FROM (FROM nested_orders | WHERE id == "1" | WHERE NESTED_ANY(items.qty > 0) | KEEP id, items),
+     (FROM nested_notes | WHERE id == "b" | WHERE NESTED_ANY(items.qty > 0) | KEEP id, items)
+| EVAL o = items
+| KEEP id, o
+| SORT id
+;
+
+id:keyword | o:nested
+1          | "[{""qty"":1,""sku"":""a""},{""qty"":2,""sku"":""b""}]"
+b          | "[{""flag"":true,""note"":""say Hello there"",""qty"":2,""tag"":""x2""}]"
+;
+
 
 describeAfterNestedExpandShowsTheExpandedCollectionAsNested
 required_capability: nested_expand

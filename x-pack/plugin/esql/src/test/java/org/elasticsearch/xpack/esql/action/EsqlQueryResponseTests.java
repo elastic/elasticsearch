@@ -1605,7 +1605,7 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                 for (int field = 0; field < names.size(); field++) {
                     expected.put(names.get(field), renderedAsItsOwnColumn(types.get(field), children.getBlock(field)));
                 }
-                try (EsqlQueryResponse response = responseOfOneNestedValue(blockFactory, new CollectionContainer(names, types, children))) {
+                try (EsqlQueryResponse response = responseOfNestedValues(blockFactory, new CollectionContainer(names, types, children))) {
                     assertThat(expected.get("f"), equalTo(Map.of("key", "value")));
                     Map<String, Object> json = XContentHelper.convertToMap(
                         JsonXContent.jsonXContent,
@@ -1622,12 +1622,41 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
         }
     }
 
+    /** The rows of a merge hold the values of different branches, and each renders the children it holds, by their own types. */
+    public void testNestedValuesOfOneColumnRenderTheChildrenEachHolds() throws IOException {
+        try (
+            Page orders = new Page(
+                blockFactory.newConstantLongBlockWith(1, 1),
+                blockFactory.newConstantBytesRefBlockWith(new BytesRef("a"), 1)
+            );
+            Page notes = new Page(blockFactory.newConstantBooleanBlockWith(true, 1), blockFactory.newConstantIntBlockWith(2, 1));
+            EsqlQueryResponse response = responseOfNestedValues(
+                blockFactory,
+                new CollectionContainer(List.of("qty", "sku"), List.of(DataType.LONG, DataType.KEYWORD), orders),
+                new CollectionContainer(List.of("flag", "qty"), List.of(DataType.BOOLEAN, DataType.INTEGER), notes)
+            )
+        ) {
+            Map<String, Object> json = XContentHelper.convertToMap(
+                JsonXContent.jsonXContent,
+                Strings.toString(wrapAsToXContent(response), false, false),
+                true
+            );
+            assertThat(
+                json.get("values"),
+                equalTo(List.of(List.of(List.of(Map.of("qty", 1, "sku", "a"))), List.of(List.of(Map.of("flag", true, "qty", 2)))))
+            );
+            List<List<Object>> text = getValuesList(response.values());
+            assertThat(text.get(0).get(0), equalTo("[{\"qty\":1,\"sku\":\"a\"}]"));
+            assertThat(text.get(1).get(0), equalTo("[{\"flag\":true,\"qty\":2}]"));
+        }
+    }
+
     public void testNestedXContentAndValuesDecodeUnderTheBreakerOfTheirBlock() {
         TestCircuitBreaker breaker = new TestCircuitBreaker();
         BlockFactory factory = new BlockFactory(breaker, BigArrays.NON_RECYCLING_INSTANCE);
         try (
             Page children = new Page(factory.newConstantLongBlockWith(1, 1));
-            EsqlQueryResponse response = responseOfOneNestedValue(
+            EsqlQueryResponse response = responseOfNestedValues(
                 factory,
                 new CollectionContainer(List.of("n"), List.of(DataType.LONG), children)
             )
@@ -1639,9 +1668,11 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
         }
     }
 
-    private static EsqlQueryResponse responseOfOneNestedValue(BlockFactory factory, CollectionContainer value) {
-        try (BytesRefBlock.Builder column = factory.newBytesRefBlockBuilder(1)) {
-            CollectionContainerCodec.append(column, value, factory);
+    private static EsqlQueryResponse responseOfNestedValues(BlockFactory factory, CollectionContainer... values) {
+        try (BytesRefBlock.Builder column = factory.newBytesRefBlockBuilder(values.length)) {
+            for (CollectionContainer value : values) {
+                CollectionContainerCodec.append(column, value, factory);
+            }
             return new EsqlQueryResponse(
                 List.of(new ColumnInfoImpl("n", DataType.NESTED, null)),
                 List.of(new Page(column.build())),

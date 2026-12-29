@@ -5306,9 +5306,9 @@ public class EsqlCapabilities {
         NESTED_COLLECTION_VALUE(NESTED_EXPAND.isEnabled()),
 
         /**
-         * The nested parent of a {@code FORK} or of subqueries in {@code FROM} holds the nested objects of its row where every branch
-         * gives it the same nested fields, or fills it with nulls. Where branches give it different nested fields it is still an
-         * unsupported column of nulls.
+         * The nested parent of a {@code FORK} or of subqueries in {@code FROM} holds the nested objects of its row, as the row's branch
+         * read them, where every branch gives it nested objects or fills it with nulls. Its children are those of every branch, and a
+         * child the branches give different types is unsupported.
          */
         NESTED_COLLECTION_VALUE_ACROSS_MERGES(NESTED_EXPAND.isEnabled()),
 

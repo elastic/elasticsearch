@@ -37,6 +37,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -51,10 +52,10 @@ import java.util.TreeMap;
  * <p>
  * Where every node reads the value at {@link NestedEsField#ESQL_NESTED_VALUE}, the parent of an index's nested objects and its
  * copies hold the nested objects of their row, which the data node reads from the child documents: the result returns them, and
- * {@code DEDUP} compares them, in each row of a {@code NESTED_EXPAND} too, as does a column of a merge whose branches hold the same
- * nested object. The other collection columns hold no value yet: those of a merge whose branches hold different ones, of a
- * {@code LOOKUP JOIN} index, of a dataset, the rows {@code INTO} writes, and all of them on an older cluster. The result shows them as
- * unsupported columns of nulls, see {@link Attribute#isAlwaysNull}.
+ * {@code DEDUP} compares them, in each row of a {@code NESTED_EXPAND} too, as does a column of a merge whose branches each hold a
+ * nested object. The other collection columns hold no value yet: those of a {@code LOOKUP JOIN} index, of a dataset, the rows
+ * {@code INTO} writes, of a merge with such a branch, and all of them on an older cluster. The result shows them as unsupported
+ * columns of nulls, see {@link Attribute#isAlwaysNull}.
  * <p>
  * The children a collection column carries are read while the plan is analyzed and, for the value, by the data node. This is the last
  * rule that reads them, so it leaves the plan with what the data node reads: the path and type of each child of a column that holds
@@ -99,8 +100,7 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
      * there; a collection that never reaches {@code INTO} keeps its value.
      * <p>
      * Each branch of a merge reads the value of its own rows, so a column of the merge holds one where every branch's column holds
-     * the same nested object, or is filled with nulls. Which nested object a column would hold whose branches hold different ones
-     * is not decided, so such a column holds none.
+     * one, or is filled with nulls, see {@link #mergedValue}.
      */
     private static Map<NameId, IndexNestedAttribute> valueColumns(LogicalPlan plan) {
         Map<NameId, IndexNestedAttribute> values = new HashMap<>();
@@ -140,8 +140,10 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
     }
 
     /**
-     * The nested object {@code column} of {@code merge} holds, or {@code null}: the one every branch's column holds, where each holds
-     * the same or is filled with nulls.
+     * The nested object {@code column} of {@code merge} holds, or {@code null} where a branch's column holds none. A branch's column
+     * filled with nulls is left out. Where the branches hold the same nested object it is that one, else one whose children are those
+     * of every branch, see {@link #unionOfChildren}, at the path of the first branch's. Each row's value is the one its branch read,
+     * which names and types its own children, so the result returns it as it is.
      */
     @Nullable
     private static IndexNestedAttribute mergedValue(
@@ -153,7 +155,7 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
         if (column.dataType() != DataType.NESTED) {
             return null;
         }
-        IndexNestedAttribute merged = null;
+        List<IndexNestedAttribute> branchValues = new ArrayList<>();
         for (LogicalPlan branch : merge.children()) {
             Attribute branchColumn = column(branch.output(), column.name());
             if (branchColumn == null || nullFills.contains(branchColumn.id())) {
@@ -163,13 +165,46 @@ public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPla
             if (value == null) {
                 return null;
             }
-            if (merged == null) {
-                merged = value;
-            } else if (merged.field().equals(value.field()) == false || merged.fieldPath().equals(value.fieldPath()) == false) {
-                return null;
-            }
+            branchValues.add(value);
         }
-        return merged;
+        if (branchValues.isEmpty()) {
+            return null;
+        }
+        IndexNestedAttribute first = branchValues.getFirst();
+        if (branchValues.stream().allMatch(v -> v.field().equals(first.field()) && v.fieldPath().equals(first.fieldPath()))) {
+            return first;
+        }
+        NestedEsField field = new NestedEsField(first.field(), unionOfChildren(branchValues), first.field().parentRuntimeFields());
+        return new IndexNestedAttribute(
+            column.source(),
+            column.qualifier(),
+            column.name(),
+            field,
+            first.fieldPath(),
+            column.nullable(),
+            column.id(),
+            column.synthetic()
+        );
+    }
+
+    /**
+     * The children of the nested objects of {@code branchValues}, by their path. A child the branches give different types is
+     * unsupported, as it is for a read of the merged column's children.
+     */
+    private static Map<String, EsField> unionOfChildren(List<IndexNestedAttribute> branchValues) {
+        Map<String, List<EsField>> byPath = new TreeMap<>();
+        for (IndexNestedAttribute value : branchValues) {
+            value.field().childFields().forEach((path, child) -> byPath.computeIfAbsent(path, p -> new ArrayList<>()).add(child));
+        }
+        Map<String, EsField> children = new TreeMap<>();
+        byPath.forEach((path, fields) -> {
+            boolean conflicting = fields.stream().map(EsField::getDataType).distinct().count() > 1;
+            children.put(
+                path,
+                conflicting ? new EsField(path, DataType.UNSUPPORTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE) : fields.getFirst()
+            );
+        });
+        return children;
     }
 
     /** Whether {@code plan} reads a source that has a collection column, whichever source it is. */

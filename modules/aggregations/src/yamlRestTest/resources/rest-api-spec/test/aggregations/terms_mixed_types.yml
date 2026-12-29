@@ -1,0 +1,140 @@
+setup:
+  - requires:
+      test_runner_features: capabilities
+      capabilities:
+        - method: POST
+          path: /_search
+          capabilities: [ terms_reduce_rejects_incompatible_types ]
+      reason: "terms rejects results that can't be merged with numbers"
+
+  # The first index by name leads the reduction, so a long index sorts both before and after the keyword one
+  - do:
+      indices.create:
+        index: mixed_1_long
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              field:
+                type: long
+
+  - do:
+      indices.create:
+        index: mixed_2_keyword
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              field:
+                type: keyword
+
+  - do:
+      indices.create:
+        index: mixed_3_long
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              field:
+                type: long
+
+  - do:
+      indices.create:
+        index: mixed_4_unmapped
+        body:
+          settings:
+            number_of_shards: 1
+
+  - do:
+      bulk:
+        refresh: true
+        body: |
+          { "index": { "_index": "mixed_1_long" } }
+          { "field": 1 }
+          { "index": { "_index": "mixed_2_keyword" } }
+          { "field": "foo" }
+          { "index": { "_index": "mixed_3_long" } }
+          { "field": 1 }
+          { "index": { "_index": "mixed_4_unmapped" } }
+          { "other": 1 }
+
+---
+"Long and keyword, long leading":
+  - do:
+      catch: bad_request
+      search:
+        index: mixed_1_long,mixed_2_keyword
+        body:
+          size: 0
+          aggs:
+            field_terms:
+              terms:
+                field: field
+
+  - match: { error.caused_by.reason: "/Merging/Reducing\\ the\\ aggregations\\ failed.*/" }
+
+---
+"Long and keyword, keyword leading":
+  - do:
+      catch: bad_request
+      search:
+        index: mixed_2_keyword,mixed_3_long
+        body:
+          size: 0
+          aggs:
+            field_terms:
+              terms:
+                field: field
+
+  - match: { error.caused_by.reason: "/Merging/Reducing\\ the\\ aggregations\\ failed.*/" }
+
+---
+"Unmapped index is merged with long":
+  - do:
+      search:
+        index: mixed_1_long,mixed_4_unmapped
+        body:
+          size: 0
+          aggs:
+            field_terms:
+              terms:
+                field: field
+
+  - length: { aggregations.field_terms.buckets: 1 }
+  - match: { aggregations.field_terms.buckets.0.key: 1 }
+  - match: { aggregations.field_terms.buckets.0.doc_count: 1 }
+
+---
+"Missing value on an unmapped index is a keyword unless value_type says otherwise":
+  - do:
+      catch: bad_request
+      search:
+        index: mixed_1_long,mixed_4_unmapped
+        body:
+          size: 0
+          aggs:
+            field_terms:
+              terms:
+                field: field
+                missing: 2
+
+  - match: { error.caused_by.reason: "/Merging/Reducing\\ the\\ aggregations\\ failed.*/" }
+
+  - do:
+      search:
+        index: mixed_1_long,mixed_4_unmapped
+        body:
+          size: 0
+          aggs:
+            field_terms:
+              terms:
+                field: field
+                value_type: long
+                missing: 2
+
+  - length: { aggregations.field_terms.buckets: 2 }
+  - match: { aggregations.field_terms.buckets.0.key: 1 }
+  - match: { aggregations.field_terms.buckets.1.key: 2 }

@@ -1,0 +1,84 @@
+setup:
+  - requires:
+      test_runner_features: capabilities
+      capabilities:
+        - method: POST
+          path: /_search
+          capabilities: [ terms_reduce_rejects_incompatible_types ]
+      reason: "terms rejects merging dates with unsigned_long"
+
+  # The first index by name leads the reduction, so a date index sorts both before and after the unsigned_long one
+  - do:
+      indices.create:
+        index: mixed_1_date
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              field:
+                type: date
+                format: epoch_millis
+
+  - do:
+      indices.create:
+        index: mixed_2_unsigned_long
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              field:
+                type: unsigned_long
+
+  - do:
+      indices.create:
+        index: mixed_3_date
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              field:
+                type: date
+
+  - do:
+      bulk:
+        refresh: true
+        body: |
+          { "index": { "_index": "mixed_1_date" } }
+          { "field": 1704067200000 }
+          { "index": { "_index": "mixed_2_unsigned_long" } }
+          { "field": 11 }
+          { "index": { "_index": "mixed_3_date" } }
+          { "field": "2024-01-01T00:00:00Z" }
+
+---
+"Date and unsigned_long, date leading":
+  - do:
+      catch: bad_request
+      search:
+        index: mixed_1_date,mixed_2_unsigned_long
+        body:
+          size: 0
+          aggs:
+            field_terms:
+              terms:
+                field: field
+
+  - match: { error.caused_by.reason: "/Merging/Reducing\\ the\\ aggregations\\ failed.*/" }
+
+---
+"Date and unsigned_long, unsigned_long leading":
+  - do:
+      catch: bad_request
+      search:
+        index: mixed_2_unsigned_long,mixed_3_date
+        body:
+          size: 0
+          aggs:
+            field_terms:
+              terms:
+                field: field
+
+  - match: { error.caused_by.reason: "/Merging/Reducing\\ the\\ aggregations\\ failed.*/" }

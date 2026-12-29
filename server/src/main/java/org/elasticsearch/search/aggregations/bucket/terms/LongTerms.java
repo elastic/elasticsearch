@@ -12,6 +12,7 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Predicates;
 import org.elasticsearch.search.DocValueFormat;
+import org.elasticsearch.search.aggregations.AggregationErrors;
 import org.elasticsearch.search.aggregations.AggregationReduceContext;
 import org.elasticsearch.search.aggregations.AggregatorReducer;
 import org.elasticsearch.search.aggregations.BucketOrder;
@@ -24,6 +25,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.Predicate;
 
 /**
@@ -226,6 +228,9 @@ public class LongTerms extends InternalMappedTerms<LongTerms, LongTerms.Bucket> 
                     }
                     aggregations.add(doubleTerms);
                 } else if (aggregation instanceof LongTerms longTerms) {
+                    if (mixesDateAndUnsignedLong(format, longTerms.format)) {
+                        throw AggregationErrors.reduceTypeMismatch(longTerms.getName(), Optional.empty());
+                    }
                     if (isPromotedToDouble || needsPromoting.test(longTerms.format)) {
                         if (isPromotedToDouble == false) {
                             promoteToDouble(aggregations);
@@ -235,6 +240,9 @@ public class LongTerms extends InternalMappedTerms<LongTerms, LongTerms.Bucket> 
                     } else {
                         aggregations.add(aggregation);
                     }
+                } else if (aggregation.canLeadReduction()) {
+                    // Any other result holds keys that can't be merged with numbers. Unmapped results have no keys and are skipped.
+                    throw AggregationErrors.reduceTypeMismatch(aggregation.getName(), Optional.empty());
                 }
             }
 
@@ -256,6 +264,14 @@ public class LongTerms extends InternalMappedTerms<LongTerms, LongTerms.Bucket> 
                 }
             }
         };
+    }
+
+    /**
+     * {@code unsigned_long} keys are stored shifted by {@code 2^63}, so they can't be merged with, or formatted as, dates.
+     */
+    private static boolean mixesDateAndUnsignedLong(DocValueFormat first, DocValueFormat second) {
+        return (first instanceof DocValueFormat.DateTime && second == DocValueFormat.UNSIGNED_LONG_SHIFTED)
+            || (first == DocValueFormat.UNSIGNED_LONG_SHIFTED && second instanceof DocValueFormat.DateTime);
     }
 
     @Override

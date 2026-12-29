@@ -35,15 +35,18 @@ import org.apache.lucene.search.similarities.Similarity;
 import org.apache.lucene.util.Bits;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.lucene.search.BitsIterator;
+import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
 import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.index.search.stats.ShardSearchStats;
 import org.elasticsearch.search.dfs.AggregatedDfs;
 import org.elasticsearch.search.profile.Timer;
 import org.elasticsearch.search.profile.query.ProfileWeight;
 import org.elasticsearch.search.profile.query.QueryProfileBreakdown;
 import org.elasticsearch.search.profile.query.QueryProfiler;
 import org.elasticsearch.search.profile.query.QueryTimingType;
+import org.elasticsearch.search.scheduling.QueryLoad;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -81,6 +84,8 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
     private final boolean ownsExecutionAccounting;
 
     private final MutableQueryTimeout cancellable;
+    @Nullable
+    private ShardSearchStats shardSearchStats;
 
     private final boolean hasExecutor;
     private final int maximumNumberOfSlices;
@@ -634,10 +639,36 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
         private TimeExceededException() {}
     }
 
+    /**
+     * Charges the time spent on each segment to the segment's window, when the segments of the shard span several windows.
+     */
+    public void setShardSearchStats(ShardSearchStats shardSearchStats) {
+        this.shardSearchStats = shardSearchStats;
+    }
+
     @Override
     protected void searchLeaf(LeafReaderContext ctx, int minDocId, int maxDocId, Weight weight, Collector collector) throws IOException {
         cancellable.checkCancelled();
+        ShardSearchStats stats = shardSearchStats;
+        int window = stats == null ? -1 : stats.splitWindowOf(ctx);
+        if (window < 0 || TaskLoadAttribution.chargedByPool() == false) {
+            searchLeafInternal(ctx, minDocId, maxDocId, weight, collector);
+            return;
+        }
+        long start = TaskLoadAttribution.startPart();
+        try {
+            searchLeafInternal(ctx, minDocId, maxDocId, weight, collector);
+        } finally {
+            // the segment's time goes to its window, and the pool charges the rest of the task as usual
+            TaskLoadAttribution.Target target = stats.windowTarget(window);
+            QueryLoad.Charging running = QueryLoad.Charging.running();
+            long now = System.nanoTime();
+            TaskLoadAttribution.charge(running == null ? target : running.load().charging(target), now - start, now);
+        }
+    }
 
+    private void searchLeafInternal(LeafReaderContext ctx, int minDocId, int maxDocId, Weight weight, Collector collector)
+        throws IOException {
         try (Releasable ignored = executionAccounting.enterLeaf(ctx)) {
             final LeafCollector leafCollector;
             try {

@@ -11,6 +11,7 @@ import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
 import org.elasticsearch.compute.Describable;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.ShardContext;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.search.stats.ShardSearchStats;
 import org.elasticsearch.search.scheduling.QueryLoad;
 
@@ -57,7 +58,15 @@ public abstract class SourceOperator implements Operator {
         SourceOperator get(DriverContext driverContext);
     }
 
-    public record ShardLoad(ShardContext context, long processTimeNanos, long rowsEmitted) {}
+    /**
+     * @param windowNanos the time spent on each window of a shard whose segments span several windows, {@code null} for the others,
+     *                    see {@link ShardSearchStats#splitWindowOf}
+     */
+    public record ShardLoad(ShardContext context, long processTimeNanos, long rowsEmitted, @Nullable long[] windowNanos) {
+        public ShardLoad(ShardContext context, long processTimeNanos, long rowsEmitted) {
+            this(context, processTimeNanos, rowsEmitted, null);
+        }
+    }
 
     /**
      * Returns a snapshot of shard load accumulated since the previous invocation.
@@ -123,7 +132,12 @@ public abstract class SourceOperator implements Operator {
             // Single shard: attribute all processing to it
             ShardLoad load = delta.getFirst();
             load.context().addRowsEmitted(load.rowsEmitted());
-            TaskLoadAttribution.charge(driverLoad.charging(load.context().stats().searchLoadTarget()), extraDriverNanos, now);
+            ShardSearchStats stats = load.context().stats();
+            long[] windowNanos = load.windowNanos();
+            TaskLoadAttribution.Target target = windowNanos == null
+                ? stats.searchLoadTarget()
+                : (n, cpu, finish) -> stats.accumulateSearchLoad(n, cpu, finish, windowNanos);
+            TaskLoadAttribution.charge(driverLoad.charging(target), extraDriverNanos, now);
             return true;
         }
 
@@ -142,6 +156,7 @@ public abstract class SourceOperator implements Operator {
 
         final List<ShardSearchStats> shards = new ArrayList<>(size);
         final long[] nanos = new long[size];
+        long[][] windowNanos = null;
         long totalNanos = 0L;
         for (var load : delta) {
             long weightedExtra = load.processTimeNanos();
@@ -150,14 +165,21 @@ public abstract class SourceOperator implements Operator {
                 weightedExtra += Math.round((double) rest * ((double) load.rowsEmitted() / (double) totalRows));
             }
             if (weightedExtra > 0L) {
+                if (load.windowNanos() != null) {
+                    if (windowNanos == null) {
+                        windowNanos = new long[size][];
+                    }
+                    windowNanos[shards.size()] = load.windowNanos();
+                }
                 nanos[shards.size()] = weightedExtra;
                 shards.add(load.context().stats());
                 totalNanos += weightedExtra;
             }
         }
         if (totalNanos > 0L) {
+            final long[][] shardWindowNanos = windowNanos;
             TaskLoadAttribution.charge(
-                driverLoad.charging((n, cpu, finish) -> ShardSearchStats.charge(shards, nanos, n, cpu, finish)),
+                driverLoad.charging((n, cpu, finish) -> ShardSearchStats.charge(shards, nanos, shardWindowNanos, n, cpu, finish)),
                 totalNanos,
                 now
             );

@@ -993,11 +993,12 @@ public class HierarchyCircuitBreakerServiceTests extends ESTestCase {
     }
 
     public void testCustomCircuitBreakers() {
+        ClusterSettings clusterSettings = new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
         CircuitBreakerService service = new HierarchyCircuitBreakerService(
             CircuitBreakerMetrics.NOOP,
             Settings.EMPTY,
             Arrays.asList(new BreakerSettings("foo", 100, 1.2), new BreakerSettings("bar", 200, 0.1)),
-            new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
+            clusterSettings
         );
         assertThat(service.getBreaker("foo"), is(not(nullValue())));
         assertThat(service.getBreaker("foo").getOverhead(), equalTo(1.2));
@@ -1005,6 +1006,43 @@ public class HierarchyCircuitBreakerServiceTests extends ESTestCase {
         assertThat(service.getBreaker("bar"), is(not(nullValue())));
         assertThat(service.getBreaker("bar").getOverhead(), equalTo(0.1));
         assertThat(service.getBreaker("bar").getLimit(), equalTo(200L));
+
+        clusterSettings.applySettings(Settings.builder().put("breaker.foo.limit", "50b").put("breaker.bar.overhead", 1.5).build());
+        assertThat(service.getBreaker("foo").getLimit(), equalTo(50L));
+        assertThat(service.getBreaker("foo").getOverhead(), equalTo(1.2));
+        assertThat(service.getBreaker("bar").getLimit(), equalTo(200L));
+        assertThat(service.getBreaker("bar").getOverhead(), equalTo(1.5));
+
+        clusterSettings.applySettings(Settings.EMPTY);
+        assertThat(service.getBreaker("foo").getLimit(), equalTo(100L));
+        assertThat(service.getBreaker("foo").getOverhead(), equalTo(1.2));
+        assertThat(service.getBreaker("bar").getLimit(), equalTo(200L));
+        assertThat(service.getBreaker("bar").getOverhead(), equalTo(0.1));
+    }
+
+    /**
+     * An explicit value equal to the affix setting's default can still override the plugin's default.
+     */
+    public void testCustomCircuitBreakerExplicitAffixDefault() {
+        ClusterSettings clusterSettings = new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
+        CircuitBreakerService service = new HierarchyCircuitBreakerService(
+            CircuitBreakerMetrics.NOOP,
+            Settings.EMPTY,
+            List.of(new BreakerSettings("foo", 100, 1.2)),
+            clusterSettings
+        );
+        CircuitBreaker breaker = service.getBreaker("foo");
+
+        clusterSettings.applySettings(Settings.builder().put("breaker.foo.limit", "100%").put("breaker.foo.overhead", 2.0).build());
+        assertThat(breaker.getLimit(), equalTo(JvmInfo.jvmInfo().getMem().getHeapMax().getBytes()));
+        assertThat(breaker.getOverhead(), equalTo(2.0));
+
+        clusterSettings.applySettings(Settings.builder().put("breaker.foo.overhead", 2.0).build());
+        assertThat(breaker.getLimit(), equalTo(100L));
+        assertThat(breaker.getOverhead(), equalTo(2.0));
+
+        clusterSettings.applySettings(Settings.EMPTY);
+        assertThat(breaker.getOverhead(), equalTo(1.2));
     }
 
     private static long mb(long size) {

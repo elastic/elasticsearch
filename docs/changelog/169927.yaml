@@ -1,0 +1,6 @@
+area: Infra/Circuit Breakers
+issues:
+ - 169788
+pr: 169927
+summary: Preserve plugin circuit breaker defaults when updating or clearing individual settings
+type: bug

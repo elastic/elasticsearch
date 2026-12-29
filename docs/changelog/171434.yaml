@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171434
+summary: Prefer affinity splits in external pull broker
+type: enhancement

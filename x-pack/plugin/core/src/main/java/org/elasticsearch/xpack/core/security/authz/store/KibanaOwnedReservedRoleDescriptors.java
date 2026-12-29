@@ -124,8 +124,7 @@ class KibanaOwnedReservedRoleDescriptors {
                 "cancel_task",
                 // To toggle logs streams activation
                 "cluster:admin/streams/logs/toggle",
-                // To write usage to the on-prem usage store, and to read its totals
-                "cluster:admin/xpack/metering/usage/write",
+                // To read the totals of the on-prem usage store
                 "cluster:admin/xpack/metering/usage/totals" },
             new RoleDescriptor.IndicesPrivileges[] {
                 // System indices defined in KibanaPlugin
@@ -194,6 +193,12 @@ class KibanaOwnedReservedRoleDescriptors {
                 RoleDescriptor.IndicesPrivileges.builder()
                     .indices(".logs-endpoint.diagnostic.collection-*")
                     .privileges("read", "create_index")
+                    .build(),
+                // To write usage to the on-prem usage store.
+                RoleDescriptor.IndicesPrivileges.builder()
+                    .indices(".metering-usage")
+                    .privileges("indices:data/write/metering/usage")
+                    .allowRestrictedIndices(true)
                     .build(),
                 // Fleet secrets. Kibana can only write to this index.
                 RoleDescriptor.IndicesPrivileges.builder()
@@ -1123,7 +1128,8 @@ class KibanaOwnedReservedRoleDescriptors {
                 .build(),
             RoleDescriptor.IndicesPrivileges.builder()
                 .indices(".internal.alerts-security.alerts-*")
-                .privileges("index", "maintenance")
+                // read: ES|QL opens a point in time on the concrete index for multi-pass queries (INLINE STATS)
+                .privileges("read", "index", "maintenance")
                 .build(),
             RoleDescriptor.IndicesPrivileges.builder()
                 .indices(".preview.alerts-security.alerts-*", ".internal.preview.alerts-security.alerts-*")

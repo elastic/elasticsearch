@@ -1,7 +1,7 @@
 {
   "cat.recovery": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cat-recovery",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-cat-recovery",
       "description": "Get shard recovery information"
     },
     "stability": "stable",

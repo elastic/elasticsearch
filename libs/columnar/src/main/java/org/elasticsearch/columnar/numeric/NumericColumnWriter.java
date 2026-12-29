@@ -13,6 +13,7 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.IOSupplier;
 import org.elasticsearch.columnar.substrate.BlockBytesCodec;
+import org.elasticsearch.columnar.substrate.BlockWindows;
 import org.elasticsearch.columnar.substrate.ColumnIteratorMetadata;
 import org.elasticsearch.columnar.substrate.ColumnIteratorWriter;
 import org.elasticsearch.columnar.substrate.ColumnOutputs;
@@ -52,6 +53,7 @@ public final class NumericColumnWriter {
      * @param blockBytesCodec  terminal byte codec applied to each block
      * @param skipCodec        skip-index codec fed inline during the value-encode pass, or {@code null}
      *                         to write no skip index
+     * @param windows          the block windows the skip index follows
      * @param outputs          value blocks to its data, the iterator and value addresses to its addressing,
      *                         block offsets to its navigation
      * @param skipIndex        skip-index output (the skip region is appended)
@@ -65,6 +67,7 @@ public final class NumericColumnWriter {
         NumericPipeline pipeline,
         BlockBytesCodec blockBytesCodec,
         SkipIndexCodec skipCodec,
+        BlockWindows windows,
         ColumnOutputs outputs,
         IndexOutput skipIndex
     ) throws IOException {
@@ -81,7 +84,7 @@ public final class NumericColumnWriter {
         final MonotonicWriter valueAddresses = tableAddresses ? new MonotonicWriter(outputs.addressing()) : null;
 
         long valueAddress = 0;
-        SkipIndexCodec.Writer skip = skipCodec == null ? null : skipCodec.writer();
+        SkipIndexCodec.Writer skip = skipCodec == null ? null : skipCodec.writer(windows);
         NumericColumnValues values = cursors.get();
         for (int doc = values.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = values.nextDoc()) {
             if (tableAddresses) {
@@ -167,11 +170,18 @@ public final class NumericColumnWriter {
          * @param skipCodec       skip-index codec fed inline, or {@code null} to build no skip index; feeding
          *                        one costs its accumulators, so pass {@code null} where no skipper could be
          *                        wanted
+         * @param windows         the block windows the skip index follows
          * @param outputs         value blocks to its data, block offsets to its navigation
          */
-        public Stream(NumericPipeline pipeline, BlockBytesCodec blockBytesCodec, SkipIndexCodec skipCodec, ColumnOutputs outputs) {
+        public Stream(
+            NumericPipeline pipeline,
+            BlockBytesCodec blockBytesCodec,
+            SkipIndexCodec skipCodec,
+            BlockWindows windows,
+            ColumnOutputs outputs
+        ) {
             this.blocks = new LongBlocks.Writer(pipeline, blockBytesCodec, outputs.data(), outputs.navigation());
-            this.skip = skipCodec == null ? null : skipCodec.writer();
+            this.skip = skipCodec == null ? null : skipCodec.writer(windows);
         }
 
         /** Begins document {@code doc}, whose {@code valueCount} values follow through {@link #add}. */

@@ -14,6 +14,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.bulk.EscfBulkService;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -22,11 +23,13 @@ import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
 import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.common.xcontent.ChunkedToXContent;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
-import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.http.HttpChannel;
 import org.elasticsearch.logging.LogManager;
@@ -85,7 +88,8 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
  *       finish, so there are no statistics, {@code _clusters} or profile. {@code is_partial} reflects the failures recorded
  *       up to the last page the query sent (for example a skipped remote cluster), and {@code warnings} are the ones
  *       reported up to that page, including those of the phases that had already completed; {@code complete: false} is
- *       what signals the truncation. The query is cancelled when the response is released.</li>
+ *       what signals the truncation. When the response is released, the query is cancelled, unless the result is stored and
+ *       storing has not failed: then the query keeps running and stores the rows that follow {@code next_offset}.</li>
  * </ul>
  *
  * <p>{@code complete} is true only when the stream ended with a normal completion signal and, for a stream that is read back from
@@ -137,8 +141,9 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     private final AtomicBoolean terminalEmitted = new AtomicBoolean(false);
     /**
      * How the response ended. It is set once, by whichever path wins {@link #terminalEmitted}, so it names what the response did
-     * and not what the query did afterwards: a response that ends at a limit cancels the query, which fails with a cancellation
-     * that must not overwrite the limit. Still {@code null} when the response is released before any of those paths ran.
+     * and not what the query did afterwards: after a response ends at a limit, the query is cancelled or, if the result is stored,
+     * goes on, and neither its cancellation nor its later end may overwrite the limit. Still {@code null} when the response is
+     * released before any of those paths ran.
      * The exceptions are a failure while encoding a chunk, see {@link #onEncodingFailure()}, and a failed send of the first part,
      * see {@link #onDeferredSendFailure} (a {@code sendResponse} that throws while sending the first part): in both the response
      * fails after an outcome may already have been set.
@@ -179,6 +184,8 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     private ActionListener<ChunkedRestResponseBodyPart> nextBodyPartListener;
     private ChunkedRestResponseBodyPart pendingTerminalPart;
     private ChunkedRestResponseBodyPart pendingPagePart;
+    private boolean released = false;
+    private boolean storeAfterRelease = false;
 
     private volatile List<ColumnInfoImpl> columns;
     private volatile boolean[] nullColumns;
@@ -199,6 +206,8 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     private volatile Exception storeFailure;
     private volatile StreamFooter preStartFooter;
     private volatile String streamId;
+    private volatile boolean streamIdEncoded;
+    private volatile Releasable channelCloseRegistration;
     private final AtomicLong rowsSeen = new AtomicLong();
     private volatile long currentOffset;
     private volatile Supplier<ThreadContext.StoredContext> contextRestorer;
@@ -266,8 +275,8 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
 
     /**
      * Sets how the response ended, unless an outcome was already set. If the connection is already closed, the client went away
-     * before this outcome was picked, so the response is recorded as {@code CLIENT_CLOSED}. The query's cancellation, which the
-     * close requests, arrives asynchronously and may come after a page or the end of the result has already picked an outcome.
+     * before this outcome was picked, so the response is recorded as {@code CLIENT_CLOSED}. A cancellation that the close causes
+     * arrives asynchronously and may come after a page or the end of the result has already picked an outcome.
      * A close after this call does not change the outcome.
      */
     private void decideTermination(StreamMetrics.Termination outcome) {
@@ -344,8 +353,9 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     /**
      * Ends the response at a limit. The caller has already seen that the result has more rows (a page, or the rest of the
      * current page), so the response is incomplete. Only one last line is ever written: if the response already ended some
-     * other way, this does nothing. The query is cancelled when the response is released. If the store failed, the last line is an
-     * error, so the response is recorded as {@code FAILED} (as {@code onComplete} does) and not as ending at a limit.
+     * other way, this does nothing. When the response is released, the query is cancelled unless it keeps storing the rest of the
+     * result (see {@link #keepStoring()}). If the store failed, the last line is an error, so the response is recorded as
+     * {@code FAILED} (as {@code onComplete} does) and not as ending at a limit.
      */
     private void finishAtLimit() {
         if (terminalEmitted.compareAndSet(false, true) == false) {
@@ -457,20 +467,34 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 header.originHeaders(),
                 List.of()
             );
+            // A delete of the stream waits on this, as the stream task ends before its writer. A failed writer writes nothing more,
+            // so its failure completes this too.
+            SubscribableListener<Void> writerCompletion = new SubscribableListener<>();
+            writer.onFinished(ActionListener.running(() -> writerCompletion.onResponse(null)));
+            header.onWriterCreated().accept(writerCompletion);
         }
         subscribed = true;
+        if (writer != null) {
+            channelCloseRegistration = HttpChannelCloseCallbacks.register(httpChannel, this::failUnlessStoring);
+        }
         requestNextPage();
     }
 
     void onStoreFailure(Exception e) {
         logger.warn("Failed to store stream data", e);
         storeFailure = e;
+        boolean stop;
         if (limitReached()) {
             finishAtLimit();
-            EsqlStreamSubscription subscription = this.subscription;
-            if (subscription != null) {
-                subscription.cancel();
+            stop = true;
+        } else {
+            synchronized (continuationMonitor) {
+                stop = released;
             }
+        }
+        EsqlStreamSubscription subscription = this.subscription;
+        if (stop && subscription != null) {
+            subscription.cancel();
         }
     }
 
@@ -486,24 +510,48 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         }
     }
 
+    private boolean keepStoring() {
+        return writer != null
+            && streamIdEncoded
+            && storeFailure == null
+            && (options.store() == StreamOptions.Store.ALL || terminalEmitted.get());
+    }
+
+    private void failUnlessStoring() {
+        if (keepStoring() == false) {
+            subscription.fail(new TaskCancelledException("the client closed the connection"));
+        }
+    }
+
     private void release() {
+        Releasables.close(channelCloseRegistration);
         releasedMillis.compareAndSet(-1, (nanoTime.getAsLong() - startNanos) / 1_000_000L);
         if (deferredSendState.compareAndSet(SendState.IN_PROGRESS, SendState.RELEASED_IN_PROGRESS) == false) {
             recordMetrics();
         }
+        boolean keepStoring;
+        synchronized (continuationMonitor) {
+            released = true;
+            nextBodyPartListener = null;
+            keepStoring = keepStoring();
+            storeAfterRelease = keepStoring;
+        }
         EsqlStreamSubscription subscription = this.subscription;
         try {
-            if (subscription != null && writer == null) {
+            if (subscription != null && keepStoring == false) {
                 subscription.cancel();
+                if (writer != null) {
+                    writer.markCanceled((nanoTime.getAsLong() - startNanos) / 1_000_000L);
+                }
             }
         } finally {
             Page page = inFlightPage.getAndSet(null);
             if (page != null) {
-                if (writer != null) {
+                if (keepStoring) {
                     writer.appendPage(currentOffset, page);
                 }
                 page.releaseBlocks();
-                if (writer != null) {
+                if (keepStoring) {
                     requestNextPage();
                 }
             }
@@ -659,28 +707,31 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             return;
         }
         ActionListener<ChunkedRestResponseBodyPart> next;
+        boolean store;
         synchronized (continuationMonitor) {
-            next = nextBodyPartListener;
+            next = released ? null : nextBodyPartListener;
             nextBodyPartListener = null;
+            store = storeAfterRelease;
+            if (next != null) {
+                Page previous = inFlightPage.getAndSet(page);
+                assert previous == null : "a page is already in flight; demand must be one page at a time";
+            }
         }
         if (next == null) {
-            if (writer != null) {
+            if (store) {
                 writer.appendPage(currentOffset, page);
             }
             page.releaseBlocks();
-            if (writer != null) {
+            if (store) {
                 requestNextPage();
             }
             return;
         }
-        Page previous = inFlightPage.getAndSet(page);
-        assert previous == null : "a page is already in flight; demand must be one page at a time";
         next.onResponse(new NdjsonPageBodyPart(page, columns, nullColumns, zoneId));
     }
 
     @Override
-    public void onError(@Nullable StreamFooter footer, Throwable throwable) {
-        Exception e = throwable instanceof Exception ex ? ex : new RuntimeException(throwable);
+    public void onError(@Nullable StreamFooter footer, Exception e) {
         if (subscribed == false) {
             preStartFooter = footer;
             return;
@@ -789,6 +840,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 });
                 out.write(NEWLINE);
                 encoded = true;
+                streamIdEncoded = streamId != null;
                 bytesWritten.addAndGet(out.size());
                 return out.moveToBytesReference();
             } catch (Exception e) {
@@ -880,6 +932,9 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 encoded = true; // part is dead; never re-enter it
                 IOUtils.closeWhileHandlingException(chunkStream);
                 releasePage();
+                if (writer != null) {
+                    subscription.fail(e);
+                }
                 throw e;
             } finally {
                 if (encoded) {
@@ -976,9 +1031,9 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                             // a failed query reports no stats, but how much memory it held
                             b.field("search_peak_memory_bytes", footer.failedPeakMemoryBytes());
                         }
-                        if (footer.clusters() != null) {
+                        if (footer.executionInfo() != null && footer.executionInfo().hasMetadataToReport()) {
                             b.field("_clusters");
-                            footer.clusters().toXContent(b, p);
+                            ChunkedToXContent.wrapAsToXContent(footer.executionInfo()).toXContent(b, p);
                         }
                         if (footer.error() != null) {
                             ElasticsearchException.generateFailureXContent(

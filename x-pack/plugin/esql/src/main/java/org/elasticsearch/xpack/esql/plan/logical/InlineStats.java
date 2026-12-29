@@ -52,7 +52,8 @@ public class InlineStats extends UnaryPlan
         SortAgnostic,
         SortPreserving,
         PostAnalysisPlanVerificationAware,
-        DocPreserving {
+        DocPreserving,
+        MayNeedSnapshot {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         LogicalPlan.class,
         "InlineStats",

@@ -7,15 +7,19 @@
 
 package org.elasticsearch.xpack.esql.analysis.rules;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
 import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.NestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
@@ -23,9 +27,8 @@ import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
-import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
-import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
-import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
+import org.elasticsearch.xpack.esql.core.type.InvalidMappedRoleField;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
@@ -33,11 +36,9 @@ import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFull
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
-import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
@@ -51,43 +52,168 @@ import java.util.Set;
 import java.util.SortedMap;
 
 /**
- * Binds {@code NESTED_ANY} and lowers it to a {@link NestedPredicate} over an index's private nested schema, or to a
- * {@link DatasetNestedPredicate} over a dataset's list column. Name resolution ignores that schema, so {@link #scope} runs
- * while attributes are still unresolved and this rule runs after implicit casting.
+ * Binds {@code NESTED_ANY} to the collection column it reads and lowers it to a {@link NestedPredicate} over an index's nested
+ * objects, or to a {@link DatasetNestedPredicate} over a dataset's list column. The fields of the nested objects are no
+ * columns, so {@link #scope} binds them while attributes are still unresolved, and this rule runs after implicit casting.
  */
 public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
     /**
-     * Rewrites nested names inside {@code NESTED_ANY} onto the private schema. Leaves every other name unresolved. A column the
-     * query defines with the same name replaces the child, as a later definition does everywhere else, so that is an error. The
-     * parent column of a runtime field that shares the child's name does not: some indices own the name one way and some the other.
+     * The attributes that the {@code NESTED_ANY} calls of {@code plan} read from the nested objects, see {@link #isNestedFieldRead}.
+     * Only a plan with such a call is asked for its input: every node keeps that set, which is as wide as all the columns below it.
      */
-    public static LogicalPlan scope(LogicalPlan plan, List<Attribute> childrenOutput) {
-        if (plan instanceof Eval eval) {
-            return scopeEval(eval, childrenOutput);
-        }
-        return plan.transformExpressionsOnlyUp(NestedAny.class, nested -> scope(nested, childrenOutput, Set.of()));
+    public static Set<NameId> nestedFieldReads(LogicalPlan plan) {
+        Set<NameId> reads = new HashSet<>();
+        plan.forEachExpression(NestedAny.class, nested -> nested.body().forEachDown(FieldAttribute.class, field -> {
+            if (isNestedFieldRead(field, plan.inputSet())) {
+                reads.add(field.id());
+            }
+        }));
+        return reads;
     }
 
-    /** Each assignment sees the columns the earlier assignments of the same {@code EVAL} define. */
-    private static LogicalPlan scopeEval(Eval eval, List<Attribute> childrenOutput) {
-        if (eval.fields().stream().noneMatch(field -> field.anyMatch(NestedAny.class::isInstance))) {
-            return eval;
+    /**
+     * Whether {@code field}, in a {@code NESTED_ANY} body, reads a field of the nested objects: it is no column of the input,
+     * {@code columns}, so {@link #scope} bound it to one, or it is a cast of one.
+     */
+    private static boolean isNestedFieldRead(FieldAttribute field, AttributeSet columns) {
+        return columns.contains(field) == false;
+    }
+
+    /**
+     * Binds the names inside {@code NESTED_ANY} that read a field of the nested objects, and leaves every other name to ordinary
+     * resolution, the collection argument included. A name reads a field of the collection that a column of the input is, or that an
+     * earlier assignment of the same {@code EVAL} copies: the collection argument for a name under it, otherwise the longest leading
+     * part of the name that is such a column. Inside the call it is that field, whatever other columns are called.
+     */
+    public static LogicalPlan scope(LogicalPlan plan, List<Attribute> childrenOutput) {
+        if (plan.expressions().stream().noneMatch(expression -> expression.anyMatch(NestedAny.class::isInstance))) {
+            return plan;
         }
-        Set<String> assigned = new HashSet<>();
+        LogicalPlan input = plan.children().size() == 1 ? plan.children().getFirst() : null;
+        if (plan instanceof Eval eval) {
+            return scopeEval(eval, input, childrenOutput);
+        }
+        return plan.transformExpressionsOnlyUp(NestedAny.class, nested -> scope(nested, input, childrenOutput, Map.of()));
+    }
+
+    /**
+     * Each assignment sees the columns the earlier assignments of the same {@code EVAL} define: a copy of a collection column is
+     * that collection, and any other assignment replaces a column of its name.
+     * <p>
+     * TODO: The scope of a name in #171053 knows what the earlier assignments define, so this tracking goes away with it.
+     */
+    private static LogicalPlan scopeEval(Eval eval, LogicalPlan input, List<Attribute> childrenOutput) {
+        Map<String, Attribute> assigned = new HashMap<>();
         List<Alias> fields = new ArrayList<>();
         for (Alias field : eval.fields()) {
-            fields.add((Alias) field.transformUp(NestedAny.class, nested -> scope(nested, childrenOutput, assigned)));
-            assigned.add(field.name());
+            fields.add((Alias) field.transformUp(NestedAny.class, nested -> scope(nested, input, childrenOutput, assigned)));
+            // An earlier pass may have resolved the copy already
+            Attribute collection = field.child() instanceof UnresolvedAttribute source
+                ? collectionColumn(source.name(), childrenOutput, assigned)
+                : field.child() instanceof Attribute column && CollectionColumnBoundary.namesACollection(column) ? column
+                : null;
+            assigned.put(field.name(), collection);
         }
         return fields.equals(eval.fields()) ? eval : new Eval(eval.source(), eval.child(), fields);
     }
 
-    private static Expression scope(NestedAny nested, List<Attribute> childrenOutput, Set<String> assigned) {
-        String named = nested.collection() instanceof Attribute collection ? collection.name() : null;
+    /**
+     * @param assigned the names earlier assignments of the same {@code EVAL} define, each with the collection column it copies, or
+     *                 {@code null} for any other value
+     */
+    private static Expression scope(NestedAny nested, LogicalPlan input, List<Attribute> output, Map<String, Attribute> assigned) {
+        Expression collection = nested.collection();
+        String argument = collection instanceof NamedExpression named ? named.name() : null;
+        // Each name reads one field, which the predicate loads once, however often the body names it
+        Map<String, NameId> ids = new HashMap<>();
         return nested.transformUp(UnresolvedAttribute.class, attribute -> {
-            Attribute field = nestedField(attribute, childrenOutput, assigned, named);
+            if (attribute == collection) {
+                return attribute;
+            }
+            Attribute datasetChild = datasetChild(attribute, output, assigned.keySet());
+            if (datasetChild != null) {
+                return datasetChild;
+            }
+            Attribute field = input == null ? null : indexChild(attribute, argument, input, output, assigned, ids);
             return field == null ? attribute : field;
         });
+    }
+
+    /**
+     * The collection column called {@code name}: the copy of one that an earlier assignment of the same {@code EVAL} made, or else
+     * the column of the input. {@code null} if there is no such column, or it is no collection.
+     */
+    @Nullable
+    private static Attribute collectionColumn(String name, List<Attribute> output, Map<String, Attribute> assigned) {
+        if (assigned.containsKey(name)) {
+            return assigned.get(name);
+        }
+        Attribute column = CollectionColumnBoundary.column(output, name);
+        return column != null && CollectionColumnBoundary.namesACollection(column) ? column : null;
+    }
+
+    /**
+     * The field of the nested objects {@code attribute} reads, or {@code null} for a name that reads none. A name under the collection
+     * argument reads that collection. Any other name reads the collection of its longest leading part that is a collection column.
+     */
+    @Nullable
+    private static Attribute indexChild(
+        UnresolvedAttribute attribute,
+        @Nullable String argument,
+        LogicalPlan input,
+        List<Attribute> output,
+        Map<String, Attribute> assigned,
+        Map<String, NameId> ids
+    ) {
+        String name = attribute.name();
+        // The collection itself is a column, also where its name holds a dot
+        if (name.equals(argument)) {
+            return null;
+        }
+        if (argument != null && name.startsWith(argument + ".")) {
+            Attribute column = collectionColumn(argument, output, assigned);
+            return column == null ? null : indexChild(attribute, column, name.substring(argument.length() + 1), input, ids);
+        }
+        for (int end = name.lastIndexOf('.'); end > 0; end = name.lastIndexOf('.', end - 1)) {
+            Attribute column = collectionColumn(name.substring(0, end), output, assigned);
+            if (column != null) {
+                return indexChild(attribute, column, name.substring(end + 1), input, ids);
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The field {@code relative} below one nested object of the collection {@code column}, as the column describes it, see
+     * {@link NestedEsField#child}: an attribute of the field as an index maps it, named as the index names it, whatever the query
+     * calls the collection. Errors quote its source text, the name the query gives it. {@code null} if the collection has no such
+     * field.
+     */
+    @Nullable
+    private static Attribute indexChild(
+        UnresolvedAttribute attribute,
+        Attribute column,
+        String relative,
+        LogicalPlan input,
+        Map<String, NameId> ids
+    ) {
+        IndexNestedAttribute collection = NestedRowChecks.collectionOfTheRows(input, column);
+        EsField mapped = collection == null ? null : collection.field().child(relative);
+        if (mapped == null) {
+            return null;
+        }
+        if (NestedRowChecks.collectionOfALookupIndex(input, column)) {
+            throw lookupError(attribute, attribute.name());
+        }
+        EsField read = mapped.withWidenedSmallNumeric();
+        if (read instanceof UnsupportedEsField || read instanceof InvalidMappedRoleField) {
+            return FieldAttribute.ofMappedField(attribute.source(), null, attribute.name(), read, false);
+        }
+        String mappedName = collection.fieldPath() + "." + relative;
+        assert mappedName.endsWith("." + read.getName()) : "a child is named by its path: " + mappedName;
+        String parentName = mappedName.substring(0, mappedName.length() - read.getName().length() - 1);
+        NameId id = ids.computeIfAbsent(mappedName, name -> new NameId());
+        return new FieldAttribute(attribute.source(), parentName, null, mappedName, read, Nullability.TRUE, id, false);
     }
 
     @Override
@@ -97,16 +223,6 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             if (nested == null) {
                 return p;
             }
-            if (context.minimumVersion().supports(NestedPredicate.VERSION) == false) {
-                throw error(nested, "NESTED_ANY requires all nodes to support nested predicates");
-            }
-            if (context.minimumVersion().supports(NestedPredicate.FULL_TEXT) == false) {
-                p.forEachExpression(NestedAny.class, any -> {
-                    if (any.body().anyMatch(FullTextFunction.class::isInstance)) {
-                        throw error(any, "NESTED_ANY requires all nodes to support full-text functions in its predicate");
-                    }
-                });
-            }
             if (p instanceof Filter == false && p instanceof Eval == false) {
                 throw error(nested, "NESTED_ANY is supported in EVAL and WHERE");
             }
@@ -115,7 +231,29 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             }
             LogicalPlan input = p.children().getFirst();
             return p.transformExpressionsOnlyUp(NestedAny.class, any -> {
-                // An aggregate drops the nested documents before the fields can be bound, so report that first.
+                // An index's collection is found through its column, which a node without the nested type gives as unsupported.
+                // That type is newer than the predicate, so this also covers the nodes that cannot run it.
+                if (context.minimumVersion().supports(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE) == false
+                    && readsDataset(any, input) == false
+                    && CollectionColumnBoundary.mapsACollection(input)) {
+                    throw error(any, "NESTED_ANY requires all nodes to support the nested type");
+                }
+                if (context.minimumVersion().supports(NestedPredicate.VERSION) == false) {
+                    throw error(any, "NESTED_ANY requires all nodes to support nested predicates");
+                }
+                if (context.minimumVersion().supports(NestedPredicate.FULL_TEXT) == false
+                    && any.body().anyMatch(FullTextFunction.class::isInstance)) {
+                    throw error(any, "NESTED_ANY requires all nodes to support full-text functions in its predicate");
+                }
+                if (NestedRowChecks.mergeBelow(input) != null
+                    && readsDataset(any, input) == false
+                    && CollectionColumnBoundary.mapsACollection(input)) {
+                    String merged = mergedCollection(any, input.output());
+                    if (merged != null) {
+                        throw error(any, NestedRowChecks.afterAMerge(merged));
+                    }
+                }
+                // An aggregate drops the collection column, so scope leaves its fields unresolved: report the aggregate, not those names.
                 LogicalPlan aggregate = NestedRowChecks.aggregateBelow(input);
                 if (aggregate != null) {
                     throw error(any, "NESTED_ANY reads each row's nested documents, so it cannot follow [" + aggregate.sourceText() + "]");
@@ -132,12 +270,11 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     }
 
     /**
-     * Two paths, one for each source. A dataset's predicate is bound from the {@link NestedAttribute} in the plan. An index's
-     * is bound from the private nested schema, as its parent is no column yet.
+     * Both sources find the collection from its column, and read the fields of its nested objects as the column describes them: a
+     * dataset's {@link NestedAttribute}, and an index's from the children of its field, see {@link NestedEsField#child}.
      * <p>
-     * TODO: Bind both from the {@link NestedAttribute}. What is missing is marked "One path" below: the index's parent as a
-     * column, this code asking the interface, a home for the rules only an index has, and the index's read starting from the
-     * children the column gives.
+     * TODO: One path. The two still bind apart, see {@link #bindDataset} and {@link #checkSearchesChildren}, and
+     * elastic/esql-planning#3239.
      */
     private static Expression bind(NestedAny nested, LogicalPlan input, Configuration configuration) {
         Expression body = nested.body();
@@ -145,16 +282,21 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             return bindDataset(nested, input, configuration);
         }
         String collection = collection(nested, input);
-        Schema schema = Schema.of(input.output());
+        Schema schema = Schema.of(input.output(), input.outputSet());
         Reads reads = readChildren(nested, body, collection, schema);
-        if (schema.paths().stream().anyMatch(path -> reads.path().startsWith(path + "."))) {
+        if (schema.innerPaths().contains(reads.path())) {
             throw error(nested, "NESTED_ANY supports one nesting level");
         }
-        rejectRuntimeFields(nested, reads, schema, input);
-        Inputs inputs = inputs(nested, input, reads, schema);
-        checkSearchesChildren(nested, body);
-        Expression bound = body.transformUp(Attribute.class, attribute -> inputs.replacement().getOrDefault(attribute.id(), attribute));
-        return new NestedPredicate(nested.source(), reads.path(), bound, inputs.channels(), inputs.relativePaths(), null, configuration);
+        rejectRuntimeFields(nested, reads, schema);
+        List<Attribute> channels = new ArrayList<>();
+        List<String> relativePaths = new ArrayList<>();
+        for (Read read : reads.children().values()) {
+            requireValue(nested, read.attribute().sourceText(), read.child().isValue());
+            channels.add(read.attribute());
+            relativePaths.add(read.name().substring(reads.path().length() + 1));
+        }
+        checkSearchesChildren(nested, body, reads);
+        return new NestedPredicate(nested.source(), reads.path(), body, channels, relativePaths, null, configuration);
     }
 
     /**
@@ -162,11 +304,12 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * document. Anything else, such as an expression over a child, is an error.
      * <p>
      * TODO: One path. Only an index has this rule, and a dataset refuses full-text search in {@link #bindDataset}. With one
-     * path, whether a child can be searched is a question for the source of the {@link NestedAttribute}.
+     * path, whether a child can be searched is a question for the source of the {@link NestedAttribute}, see
+     * elastic/esql-planning#3239.
      */
-    private static void checkSearchesChildren(NestedAny nested, Expression body) {
+    private static void checkSearchesChildren(NestedAny nested, Expression body, Reads reads) {
         body.forEachDown(SingleFieldFullTextFunction.class, function -> {
-            if (function.field() instanceof FieldAttribute child && child.field() instanceof NestedScopeField) {
+            if (function.field() instanceof Attribute child && reads.children().containsKey(child.id())) {
                 return;
             }
             throw error(
@@ -182,19 +325,17 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
 
     /**
      * A name that one index maps as a child and another defines as a runtime field is not a nested field in every index. The
-     * runtime field holds one value per parent document, not one per nested document, so the predicate cannot read it.
-     * <p>
-     * TODO: One path. Only an index has this rule, and it reads the private nested schema. With one path, the parent's
-     * {@code NestedEsField} says which names are runtime fields of the parent documents.
+     * runtime field holds one value per parent document, not one per nested document, so the predicate cannot read it. The
+     * collection column says which names those are, so dropping or renaming the runtime field's column does not hide it.
      */
-    private static void rejectRuntimeFields(NestedAny nested, Reads reads, Schema schema, LogicalPlan input) {
-        for (Attribute attribute : reads.children().values()) {
-            String name = publicName(schemaOf((FieldAttribute) attribute, schema.byName()));
-            if (isRuntimeFieldOfTheRows(input, name)) {
+    private static void rejectRuntimeFields(NestedAny nested, Reads reads, Schema schema) {
+        for (Read read : reads.children().values()) {
+            if (schema.parentRuntimeFields().contains(read.name())) {
+                // Named as the query names it, which reads a copy of the collection under another name
                 throw error(
                     nested,
                     "NESTED_ANY cannot read ["
-                        + name
+                        + read.attribute().sourceText()
                         + "]: it is a runtime field in some indices; exclude those indices to read the nested field"
                 );
             }
@@ -202,71 +343,72 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     }
 
     /**
-     * Whether an index whose documents are the rows read defines {@code name} as a runtime field. This looks at the indices
-     * rather than at the columns that reach the predicate, so dropping or renaming the runtime field's column does not hide it.
-     * A LOOKUP JOIN index is resolved without the nested fields, so it never has one. The right side of an independent subquery
-     * join gives values to compare, not rows, so its indices are not looked at.
+     * What the collection columns of the input say of the fields of their nested objects: each field by its name in the index, the
+     * paths of the nested objects inside the nested objects of a collection, the runtime fields named under a collection, and the
+     * columns of the input, which are no fields of the nested objects. A field whose nested objects differ across indices is a role
+     * conflict already, which reading it reports. The fields the predicate reads are bound by {@link #scope}, so this only describes
+     * them.
      */
-    private static boolean isRuntimeFieldOfTheRows(LogicalPlan plan, String name) {
-        if (plan instanceof EsRelation relation) {
-            return namesAParentRuntimeField(relation.output(), name);
-        }
-        for (LogicalPlan child : IndependentSubqueryJoin.mainScopeChildren(plan)) {
-            if (isRuntimeFieldOfTheRows(child, name)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /** Whether a nested collection in {@code output} has a runtime field of its parent documents named {@code name}. */
-    private static boolean namesAParentRuntimeField(List<Attribute> output, String name) {
-        for (Attribute attribute : output) {
-            if (attribute instanceof FieldAttribute field
-                && field.field() instanceof NestedScopeField scope
-                && scope.parentRuntimeFields().contains(name)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * Whether a column the query defined has this name. The column of a runtime field of the parent documents that shares the
-     * child's name is not one: it is beside the child, not a replacement of it.
-     */
-    private static boolean queryColumnReplaces(List<Attribute> output, String name) {
-        for (Attribute column : output) {
-            if (column.synthetic() || column.name().equals(name) == false) {
-                continue;
-            }
-            if (column instanceof FieldAttribute field
-                && field.field() instanceof NestedScopeField == false
-                && namesAParentRuntimeField(output, name)) {
-                continue;
-            }
-            return true;
-        }
-        return false;
-    }
-
-    /** The private nested schema in the plan's output, by name, and the paths of the nested objects it describes. */
-    private record Schema(Map<String, FieldAttribute> byName, Set<String> paths) {
-        static Schema of(List<Attribute> output) {
-            Map<String, FieldAttribute> byName = new HashMap<>();
-            Set<String> paths = new HashSet<>();
-            for (Attribute attribute : output) {
-                if (attribute instanceof FieldAttribute field && field.field() instanceof NestedScopeField scope) {
-                    byName.put(field.name(), field);
-                    paths.add(scope.path());
+    private record Schema(Map<String, Child> byName, Set<String> innerPaths, Set<String> parentRuntimeFields, AttributeSet columns) {
+        static Schema of(List<Attribute> columns, AttributeSet columnSet) {
+            Schema schema = new Schema(new HashMap<>(), new HashSet<>(), new HashSet<>(), columnSet);
+            for (Attribute column : columns) {
+                if (NestedAttribute.of(column) instanceof IndexNestedAttribute collection) {
+                    schema.addCollection(collection.fieldPath(), collection.field());
                 }
             }
-            return new Schema(byName, paths);
+            return schema;
+        }
+
+        private void addCollection(String path, NestedEsField collection) {
+            parentRuntimeFields.addAll(collection.parentRuntimeFields());
+            addChildren(path, path, collection.children());
+        }
+
+        /**
+         * Adds {@code fields}, named under {@code name}, as fields of the nested objects at {@code path}. A nested object inside is
+         * another path, and the fields of its properties are those of {@code path}, as another index maps them.
+         */
+        private void addChildren(String name, String path, Map<String, EsField> fields) {
+            for (Map.Entry<String, EsField> entry : fields.entrySet()) {
+                String childName = name + "." + entry.getKey();
+                EsField field = entry.getValue();
+                byName.putIfAbsent(childName, new Child(field, path));
+                if (field instanceof NestedEsField inner) {
+                    innerPaths.add(childName);
+                    addCollection(childName, inner);
+                }
+                addChildren(childName, path, field.getProperties());
+            }
         }
     }
 
-    /** The nested path the predicate reads and the attributes of its body that read a child of it. */
-    private record Reads(String path, Map<NameId, Attribute> children) {}
+    /** A field of the nested objects: its field, and the nested object that holds it. */
+    private record Child(EsField field, String path) {
+        boolean isValue() {
+            return field.getDataType() != DataType.OBJECT && field instanceof NestedEsField == false;
+        }
+    }
+
+    /** A field of the nested objects that {@code attribute} reads: its name in the index, and what the collection says of it. */
+    private record Read(FieldAttribute attribute, String name, Child child) {}
+
+    /**
+     * The field of the nested objects that a body attribute reads: the one it names, as a cast of a child does too, see
+     * {@link #indexChild}. {@code null} for a column of the input, which is outside the nested scope.
+     */
+    @Nullable
+    private static Read readOf(FieldAttribute field, Schema schema) {
+        if (isNestedFieldRead(field, schema.columns()) == false) {
+            return null;
+        }
+        String name = field.fieldName().string();
+        Child child = schema.byName().get(name);
+        return child == null ? null : new Read(field, name, child);
+    }
+
+    /** The nested path the predicate reads and what its body reads of it, by the id of the attribute that reads it. */
+    private record Reads(String path, Map<NameId, Read> children) {}
 
     /**
      * Finds the attributes of {@code body} that read children of one nested object. Any other attribute, a parent column or an
@@ -275,20 +417,20 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     private static Reads readChildren(NestedAny nested, Expression body, String collection, Schema schema) {
         Map<NameId, Attribute> attributes = new LinkedHashMap<>();
         body.forEachDown(Attribute.class, attribute -> attributes.putIfAbsent(attribute.id(), attribute));
-        Map<NameId, Attribute> children = new LinkedHashMap<>();
+        Map<NameId, Read> children = new LinkedHashMap<>();
         PredicatePath path = new PredicatePath(nested, collection);
         for (Attribute attribute : attributes.values()) {
             FieldAttribute field = attribute instanceof FieldAttribute f ? f : null;
-            FieldAttribute read = field == null ? null : schemaOf(field, schema.byName());
-            if (read != null && read.field() instanceof NestedScopeField scope) {
+            Read read = field == null ? null : readOf(field, schema);
+            if (read != null) {
                 if (field.hasTypeConflicts()) {
-                    throw error(field, ((UnsupportedAttribute) field.flagTypeConflicts()).unresolvedMessage());
+                    FieldAttribute named = (FieldAttribute) field.withName(field.sourceText());
+                    throw error(field, ((UnsupportedAttribute) named.flagTypeConflicts()).unresolvedMessage());
                 }
-                if (scope.conflict() != null) {
-                    throw error(nested, "NESTED_ANY cannot read [" + publicName(read) + "]: " + scope.conflict());
-                }
-                path.read(scope.path(), publicName(read));
-                children.put(attribute.id(), attribute);
+                path.read(read.child().path(), attribute.sourceText());
+                children.put(attribute.id(), read);
+            } else if (CollectionColumnBoundary.namesACollection(attribute)) {
+                requireValue(nested, attribute.name(), false);
             } else {
                 throw outsideScope(nested, attribute);
             }
@@ -296,124 +438,26 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         return new Reads(path.require(), children);
     }
 
-    /** What the predicate loads from each child, and what its body reads in place of the attribute that named it. */
-    private record Inputs(List<Attribute> channels, List<String> relativePaths, Map<NameId, Attribute> replacement) {}
-
     /**
-     * TODO: One path. These are the hidden attributes of the private nested schema, which the read of the nested documents
-     * starts from. With one path they are the children the parent column gives, see {@link NestedAttribute#children}, and the
-     * read is planned from the column's field path and each child's path.
+     * The path of the collection the predicate names, or {@code null} when it names none and its fields name the path. The collection
+     * is the column the argument resolved to.
      */
-    private static Inputs inputs(NestedAny nested, LogicalPlan input, Reads reads, Schema schema) {
-        List<Attribute> channels = new ArrayList<>();
-        List<String> relativePaths = new ArrayList<>();
-        Map<NameId, Attribute> replacement = new HashMap<>();
-        for (Attribute attribute : reads.children().values()) {
-            FieldAttribute field = (FieldAttribute) attribute;
-            FieldAttribute read = schemaOf(field, schema.byName());
-            NestedScopeField scope = (NestedScopeField) read.field();
-            requireValue(nested, publicName(read), scope.kind() == NestedScopeField.Kind.VALUE);
-            if (NestedRowChecks.fromLookupIndex(input, read.id())) {
-                throw lookupError(nested, publicName(read));
-            }
-            relativePaths.add(read.name().substring(NestedScopeField.PREFIX.length() + reads.path().length() + 1));
-            FieldAttribute child = field.field() instanceof UnionTypeEsField
-                ? field
-                : new FieldAttribute(
-                    attribute.source(),
-                    attribute.name().substring(0, attribute.name().lastIndexOf('.')),
-                    null,
-                    attribute.name(),
-                    scope.leaf()
-                );
-            channels.add(child);
-            replacement.put(attribute.id(), child);
-        }
-        return new Inputs(channels, relativePaths, replacement);
-    }
-
-    /** The named collection, or {@code null} when the predicate's fields name the path. */
     private static String collection(NestedAny nested, LogicalPlan input) {
         Expression named = nested.collection();
         if (named == null) {
             return null;
         }
-        if (named instanceof FieldAttribute field
-            && field.field() instanceof NestedScopeField scope
-            && scope.kind() == NestedScopeField.Kind.COLLECTION) {
-            if (scope.conflict() != null) {
-                throw error(nested, "NESTED_ANY cannot read [" + scope.path() + "]: " + scope.conflict());
-            }
-            if (replacedByColumn(input.output(), scope.path())) {
-                throw error(nested, "NESTED_ANY cannot use [" + scope.path() + "]: a column of that name replaces it here");
-            }
-            if (NestedRowChecks.fromLookupIndex(input, field.id())) {
-                throw lookupError(nested, scope.path());
-            }
-            return scope.path();
+        if (named instanceof Attribute column && NestedRowChecks.collectionOfALookupIndex(input, column)) {
+            throw lookupError(nested, column.name());
+        }
+        IndexNestedAttribute collection = named instanceof Attribute column ? NestedRowChecks.collectionOfTheRows(input, column) : null;
+        if (collection != null) {
+            return collection.fieldPath();
+        }
+        if (named instanceof FieldAttribute field && field.hasTypeConflicts()) {
+            throw error(field, ((UnsupportedAttribute) field.flagTypeConflicts()).unresolvedMessage());
         }
         throw notACollection(nested);
-    }
-
-    /** Whether a column of the query, not a private schema entry, has this name. */
-    private static boolean replacedByColumn(List<Attribute> output, String name) {
-        return output.stream().anyMatch(column -> column.synthetic() == false && column.name().equals(name));
-    }
-
-    private static Attribute nestedField(UnresolvedAttribute attribute, List<Attribute> output, Set<String> assigned, String named) {
-        Attribute datasetChild = attribute.name().equals(named) ? null : datasetChild(attribute, output, assigned);
-        if (datasetChild != null) {
-            return datasetChild;
-        }
-        String scopedName = NestedScopeField.PREFIX + attribute.name();
-        for (Attribute candidate : output) {
-            if (candidate instanceof FieldAttribute field
-                && field.name().equals(scopedName)
-                && field.field() instanceof NestedScopeField scope) {
-                if (assigned.contains(attribute.name()) || queryColumnReplaces(output, attribute.name())) {
-                    throw error(attribute, "NESTED_ANY cannot use [" + attribute.name() + "]: a column of that name replaces it here");
-                }
-                if (scope.leaf() instanceof UnsupportedEsField unsupported) {
-                    return new UnsupportedAttribute(attribute.source(), attribute.name(), unsupported);
-                }
-                EsField read = scope.leaf() instanceof TypeConflictedField ? scope.leaf() : field.field();
-                return new FieldAttribute(
-                    attribute.source(),
-                    field.name(),
-                    null,
-                    attribute.name(),
-                    read,
-                    field.nullable(),
-                    field.id(),
-                    true
-                );
-            }
-        }
-        String conflict = null;
-        boolean collection = false;
-        for (Attribute candidate : output) {
-            if (candidate instanceof FieldAttribute field
-                && field.field() instanceof NestedScopeField scope
-                && scope.path().equals(attribute.name())) {
-                collection = true;
-                if (scope.conflict() != null) {
-                    conflict = scope.conflict();
-                }
-            }
-        }
-        if (collection == false) {
-            return null;
-        }
-        NestedScopeField scope = new NestedScopeField(
-            attribute.name(),
-            DataType.SOURCE,
-            Map.of(),
-            attribute.name(),
-            NestedScopeField.Kind.COLLECTION,
-            conflict,
-            null
-        );
-        return new FieldAttribute(attribute.source(), NestedScopeField.NAMESPACE, null, scopedName, scope, true);
     }
 
     /**
@@ -500,6 +544,31 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         return datasetOwner(attribute, input.output());
     }
 
+    /**
+     * The name of the collection column of {@code output} that {@code nested} reads: its collection argument, or the longest leading
+     * part of a name of its body that is one. {@code null} if it reads none.
+     */
+    @Nullable
+    private static String mergedCollection(NestedAny nested, List<Attribute> output) {
+        if (nested.collection() instanceof NamedExpression named && isCollection(CollectionColumnBoundary.column(output, named.name()))) {
+            return named.name();
+        }
+        String[] found = { null };
+        nested.body().forEachDown(UnresolvedAttribute.class, attribute -> {
+            String name = attribute.name();
+            for (int end = name.lastIndexOf('.'); found[0] == null && end > 0; end = name.lastIndexOf('.', end - 1)) {
+                if (isCollection(CollectionColumnBoundary.column(output, name.substring(0, end)))) {
+                    found[0] = name.substring(0, end);
+                }
+            }
+        });
+        return found[0];
+    }
+
+    private static boolean isCollection(@Nullable Attribute column) {
+        return column != null && column.dataType() == DataType.NESTED;
+    }
+
     /** Whether the predicate names a dataset's list column, or reads a field of one. */
     private static boolean readsDataset(NestedAny nested, LogicalPlan input) {
         if (nested.collection() instanceof DatasetNestedAttribute) {
@@ -518,7 +587,8 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * {@code ChildTypes} for the type of each name the predicate reads, so that the same binding also serves a column whose
      * children cannot be listed, as those of {@code flattened} and of a map are. The child fields are for
      * {@code NESTED_EXPAND}, which needs all of them. {@code ChildTypes} cannot yet tell a struct from a path that does not
-     * exist, nor say that a child is a list, a map, or a path two fields share, and this binding asks all three.
+     * exist, nor say that a child is a list, a map, or a path two fields share, and this binding asks all three. See
+     * elastic/esql-planning#3239.
      */
     private static Expression bindDataset(NestedAny nested, LogicalPlan input, Configuration configuration) {
         Expression body = nested.body();
@@ -569,25 +639,9 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         );
     }
 
-    /**
-     * The private schema attribute a body attribute reads: itself, or for a child whose type conflicts across indices, or a cast of
-     * one, the schema attribute named by its parent. {@code null} for a name outside the nested scope.
-     */
-    private static FieldAttribute schemaOf(FieldAttribute field, Map<String, FieldAttribute> schema) {
-        FieldAttribute named = field.parentName() == null ? null : schema.get(field.parentName());
-        if (named != null) {
-            return named;
-        }
-        return field.field() instanceof NestedScopeField ? field : null;
-    }
-
-    private static String publicName(FieldAttribute field) {
-        return field.name().substring(NestedScopeField.PREFIX.length());
-    }
-
-    private static VerificationException lookupError(NestedAny nested, String name) {
+    private static VerificationException lookupError(Expression at, String name) {
         return error(
-            nested,
+            at,
             "NESTED_ANY cannot read [" + name + "] from a LOOKUP JOIN index; that index's documents are not the rows being read"
         );
     }

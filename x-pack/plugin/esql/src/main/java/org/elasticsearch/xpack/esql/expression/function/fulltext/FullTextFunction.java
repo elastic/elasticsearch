@@ -60,6 +60,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
+import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
@@ -429,7 +430,9 @@ public abstract class FullTextFunction extends Function
             && (lp instanceof TopN == false)
             // these return a row per metric or time series, built from the documents
             && (lp instanceof MetricsInfo == false)
-            && (lp instanceof TsInfo == false);
+            && (lp instanceof TsInfo == false)
+            // the rows of an EQL source are built on the coordinator from the EQL response
+            && (lp instanceof EqlRelation == false);
     }
 
     /**
@@ -1123,6 +1126,20 @@ public abstract class FullTextFunction extends Function
                 // the filters left in the aggregate functions are the ones the aggregation evaluates
                 checkFullTextFunctionsInAggFilters(agg, failures, false);
             }
+            // Checked here and not on the analyzed plan, where a renamed column hides the field the optimizer then searches.
+            if (isRuntimeSearch() == false
+                && isInScoreInCurrentNode(logicalPlan, this)
+                && IndependentSubqueryJoin.anyMatchInMainScope(logicalPlan, p -> p instanceof EqlRelation)) {
+                failures.add(
+                    fail(
+                        this,
+                        "[{}] {} cannot be used after EQL{}",
+                        functionName(),
+                        functionType(),
+                        supportsRuntimeSearch() ? " when it targets an indexed field" : ""
+                    )
+                );
+            }
             if (logicalPlan instanceof Filter f) {
                 checkFullTextFunctionsInFilter(f, failures, true);
                 // After optimization, if a coordinator-executed join still sits anywhere beneath this filter
@@ -1178,6 +1195,10 @@ public abstract class FullTextFunction extends Function
      */
     private static boolean isInCurrentNode(LogicalPlan plan, FullTextFunction function) {
         return plan.expressions().stream().anyMatch(e -> e.anyMatch(c -> c == function));
+    }
+
+    private static boolean isInScoreInCurrentNode(LogicalPlan plan, FullTextFunction function) {
+        return plan.expressions().stream().anyMatch(e -> e.anyMatch(s -> s instanceof Score score && score.anyMatch(c -> c == function)));
     }
 
     /**

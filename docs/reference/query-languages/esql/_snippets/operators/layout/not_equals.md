@@ -5,9 +5,13 @@ serverless: ga
 ```
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/operators/not_equals.svg
-:alt: Embedded
+:alt: Syntax diagram for the Inequality operator
 :class: text-center
 :::
+
+```esql
+lhs != rhs
+```
 
 Check if two fields are unequal. If either field is [multivalued](/reference/query-languages/esql/esql-multivalued-fields.md) then the result is `null`.
 

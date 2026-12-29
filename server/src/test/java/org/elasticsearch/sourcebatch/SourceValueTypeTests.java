@@ -56,6 +56,7 @@ public class SourceValueTypeTests extends ESTestCase {
         assertTrue(SourceValueType.isVariable(SourceValueType.UNION_ARRAY));
         assertTrue(SourceValueType.isVariable(SourceValueType.FIXED_ARRAY));
         assertTrue(SourceValueType.isVariable(SourceValueType.KEY_VALUE));
+        assertTrue(SourceValueType.isVariable(SourceValueType.DOUBLE_TEXT));
         assertFalse(SourceValueType.isVariable(SourceValueType.INT));
         assertFalse(SourceValueType.isVariable(SourceValueType.FLOAT));
         assertFalse(SourceValueType.isVariable(SourceValueType.LONG));
@@ -88,6 +89,7 @@ public class SourceValueTypeTests extends ESTestCase {
         assertEquals("KEY_VALUE", SourceValueType.name(SourceValueType.KEY_VALUE));
         assertEquals("LONG", SourceValueType.name(SourceValueType.LONG));
         assertEquals("DOUBLE", SourceValueType.name(SourceValueType.DOUBLE));
+        assertEquals("DOUBLE_TEXT", SourceValueType.name(SourceValueType.DOUBLE_TEXT));
         assertEquals("NONE", SourceValueType.name(SourceValueType.NONE));
     }
 
@@ -109,5 +111,6 @@ public class SourceValueTypeTests extends ESTestCase {
         assertEquals(-1, SourceValueType.elemDataSize(SourceValueType.KEY_VALUE));
         assertEquals(-1, SourceValueType.elemDataSize(SourceValueType.UNION_ARRAY));
         assertEquals(-1, SourceValueType.elemDataSize(SourceValueType.FIXED_ARRAY));
+        assertEquals(-1, SourceValueType.elemDataSize(SourceValueType.DOUBLE_TEXT));
     }
 }

@@ -18,19 +18,17 @@ import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.action.fieldcaps.IndexFieldCapabilities;
 import org.elasticsearch.action.fieldcaps.TransportFieldCapabilitiesAction;
 import org.elasticsearch.action.support.ActionFilters;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.TransportAction;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.logging.activity.QueryInterceptor;
-import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.common.xcontent.ChunkedToXContent;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
-import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.compute.operator.PlanTimeProfile;
-import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.injection.guice.Inject;
@@ -43,7 +41,6 @@ import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.RemoteClusterService;
 import org.elasticsearch.transport.TransportService;
-import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xpack.core.ClientHelper;
 import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
 import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
@@ -54,6 +51,7 @@ import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequest;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequestTask;
 import org.elasticsearch.xpack.esql.action.QueryCost;
 import org.elasticsearch.xpack.esql.action.QueryCpuCap;
+import org.elasticsearch.xpack.esql.action.StreamFooter;
 import org.elasticsearch.xpack.esql.action.StreamHeader;
 import org.elasticsearch.xpack.esql.action.StreamedQueryStats;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerSettings;
@@ -80,7 +78,9 @@ import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.EsqlSession.PlanRunner;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.session.Result;
+import org.elasticsearch.xpack.esql.session.SubPlanResultLimit;
 import org.elasticsearch.xpack.esql.session.Versioned;
+import org.elasticsearch.xpack.esql.streaming.PageStreamPublisher;
 import org.elasticsearch.xpack.esql.streaming.StreamId;
 import org.elasticsearch.xpack.esql.view.ViewResolver;
 
@@ -108,9 +108,11 @@ import static org.elasticsearch.xpack.esql.plugin.TransportEsqlQueryAction.getOr
  * Mirrors {@link TransportEsqlQueryAction} but delivers the schema and pages out-of-band
  * (via {@link EsqlStreamQueryRequest#streamSubscriber()}) before compute finishes, so the
  * transport task stays registered until the stream ends, which is after the consumer gets the footer, cancels or fails the stream,
- * or after the query fails. This keeps {@link org.elasticsearch.rest.action.RestCancellableNodeClient} working correctly: the task
- * remains in its close set until the stream ends, so a client disconnect issues a cancellation
- * and {@code ((CancellableTask) task)::isCancelled} flips as expected.
+ * or after the query fails. With {@code store: none} the REST layer runs it through
+ * {@link org.elasticsearch.rest.action.RestCancellableNodeClient}: the task remains in its close set until the stream ends, so a
+ * client disconnect issues a cancellation and {@code ((CancellableTask) task)::isCancelled} flips as expected. With the other modes
+ * a disconnect cancels the query only when the client cannot resume the stream, see
+ * {@link org.elasticsearch.xpack.esql.action.RestEsqlStreamQueryAction}.
  */
 public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQueryRequest, ActionResponse.Empty> {
 
@@ -281,8 +283,9 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         AtomicBoolean computeDone = new AtomicBoolean(false);
         publisher.addCloseListener(ActionListener.running(() -> {
             if (computeDone.get() == false) {
-                // The response was released while the query was still producing rows, for example because it ended at max_rows
-                // or max_bytes. The connection is still open, so nothing else would stop the query.
+                // The stream was stopped while the query was still producing rows: the response ended at max_rows or max_bytes and
+                // the rest is not stored, or the client went away. Nothing else would stop the query: after a limit the connection
+                // is still open, and a stored stream is not cancelled by the connection.
                 taskManager.cancelTaskAndDescendants(
                     (CancellableTask) task,
                     "the streaming response ended before the query finished",
@@ -305,7 +308,8 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             zoneId,
             streamTask(task).streamId(),
             stats,
-            originHeaders
+            originHeaders,
+            streamTask(task)::onWriterCreated
         );
         // The metrics of the query are reported once, with the first outcome that is decided for it.
         AtomicBoolean metricsCollected = new AtomicBoolean();
@@ -325,7 +329,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                 Configuration configuration,
                 FoldContext foldCtx,
                 PlanTimeProfile planTimeProfile,
-                ByteSizeValue maxResultSize,
+                SubPlanResultLimit resultLimit,
                 ActionListener<Result> resultListener
             ) {
                 if (QuerySettings.UNMAPPED_FIELDS.get(configuration.resolvedSettings()).loadsAllUnmappedFields()) {
@@ -341,7 +345,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                         foldCtx,
                         executionInfo,
                         planTimeProfile,
-                        maxResultSize,
+                        resultLimit,
                         resultListener.map(r -> {
                             completedWork.accumulate(r.completionInfo());
                             return r;
@@ -378,7 +382,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                             foldCtx,
                             executionInfo,
                             planTimeProfile,
-                            maxResultSize,
+                            resultLimit,
                             resultListener
                         );
                     } catch (Exception e) {
@@ -525,7 +529,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                         executionInfo.isPartial(),
                         warnings,
                         result.completionInfo(),
-                        footerClusters(executionInfo),
+                        executionInfo,
                         null,
                         profile,
                         true,
@@ -598,13 +602,6 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         return finalResult != null ? finalResult.completionInfo() : executionInfo.failedWork();
     }
 
-    static ToXContent footerClusters(EsqlExecutionInfo executionInfo) {
-        if (executionInfo.hasMetadataToReport() == false) {
-            return null;
-        }
-        return ChunkedToXContent.wrapAsToXContent(executionInfo);
-    }
-
     /**
      * The task of this action, which {@link EsqlStreamQueryRequest#createTask} creates. It holds the id of the stream.
      */
@@ -633,10 +630,11 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         ZoneId zoneId,
         StreamId streamId,
         Supplier<StreamedQueryStats> stats,
-        Map<String, String> originHeaders
+        Map<String, String> originHeaders,
+        Consumer<SubscribableListener<Void>> onWriterCreated
     ) {
         request.streamSubscriber()
-            .start(new StreamHeader(columns, nullColumns, zoneId, streamId, stats.get(), originHeaders), stats, publisher);
+            .start(new StreamHeader(columns, nullColumns, zoneId, streamId, stats.get(), originHeaders, onWriterCreated), stats, publisher);
         Exception startFailure = publisher.failure();
         if (startFailure != null) {
             return startFailure;

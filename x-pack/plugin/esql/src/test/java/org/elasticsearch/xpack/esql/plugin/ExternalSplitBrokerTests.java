@@ -17,6 +17,7 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.util.concurrent.UncategorizedExecutionException;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelHelper;
@@ -25,19 +26,27 @@ import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.transport.TransportChannel;
 import org.elasticsearch.transport.TransportResponse;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.datasources.DynamicSplitSourceRef;
 import org.elasticsearch.xpack.esql.datasources.ExternalSliceQueue;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.PartitionMetadata;
+import org.elasticsearch.xpack.esql.datasources.RendezvousSplitAssigner;
+import org.elasticsearch.xpack.esql.datasources.StorageEntry;
+import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
+import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 
 import java.io.IOException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -460,6 +469,318 @@ public class ExternalSplitBrokerTests extends ESTestCase {
                 assertTrue(decoded.eof());
                 assertThat(decoded.warnings(), contains("warn-1"));
             }
+        }
+    }
+
+    public void testSetupSplitBrokerTracksDispatchedFirstPageAgainstResidencyAndReleases() {
+        AtomicInteger page1Releases = new AtomicInteger();
+        ListingContinuation continuation = continuation("tok-2", page1Releases::incrementAndGet);
+        ExternalSourceExec source = new ExternalSourceExec(Source.EMPTY, "s3://bucket/*.csv", "csv", List.of(), Map.of(), Map.of(), null)
+            .withListingContinuation(continuation);
+        ExchangeSinkExec plan = new ExchangeSinkExec(Source.EMPTY, List.of(), false, source);
+        ExternalDistributionPlan distributionPlan = new ExternalDistributionPlan(
+            Map.of("n1", List.of(split("p1-a.csv")), "n2", List.of(split("p1-b.csv"))),
+            true
+        );
+        ExternalSplitBrokerRegistry registry = new ExternalSplitBrokerRegistry();
+        AtomicReference<ExternalSplitBroker> brokerRef = new AtomicReference<>();
+
+        ComputeService.SplitBrokerSetup setup = ComputeService.setupSplitBroker(
+            "sess-setup",
+            "coord-0",
+            plan,
+            distributionPlan,
+            1,
+            2,
+            () -> false,
+            null,
+            registry,
+            brokerRef
+        );
+        ExternalSplitBroker broker = brokerRef.get();
+        assertNotNull(broker);
+        assertNotNull(setup.firstPageReservation());
+        assertEquals("dispatch-held page 1 files must count in coordinator residentFiles", 2, broker.queue().residentFiles());
+        assertEquals(0, page1Releases.get());
+
+        // Initial handoff releases the dispatch-held page-1 slot, residentFiles, and reservation once.
+        Releasables.closeExpectNoException(setup.firstPageReservation());
+        assertEquals(0, broker.queue().residentFiles());
+        assertEquals(1, page1Releases.get());
+
+        // Broker/queue cleanup remains idempotent after handoff.
+        ComputeService.cleanupExternalDistribution(
+            "sess-setup",
+            () -> {},
+            new AtomicReference<>(),
+            registry,
+            broker,
+            new AtomicReference<>(setup.firstPageReservation())
+        );
+        assertEquals(1, page1Releases.get());
+        assertFalse(registry.remove("sess-setup", broker));
+    }
+
+    public void testBrokerDefersPullWhileDispatchHoldsExceedActiveCapAndServesOnRelease() throws Exception {
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-3", null), 2, 0);
+        queue.enableStrictResidency();
+        Releasable hold1 = queue.holdDispatchedPage(List.of(split("p1-a.csv")), () -> {});
+        Releasable hold2 = queue.holdDispatchedPage(List.of(split("p2-a.csv")), () -> {});
+        assertNotNull(hold1);
+        assertNotNull(hold2);
+
+        AtomicInteger planCalls = new AtomicInteger();
+        queue.setPrefetch((cont, cancelled, listener) -> {
+            FileList files = GlobExpander.truncatedFileListOf(
+                List.of(new StorageEntry(StoragePath.of("s3://bucket/p3-a.csv"), 10, Instant.EPOCH)),
+                "s3://bucket/*.csv"
+            );
+            listener.onResponse(new ExternalSliceQueue.PrefetchedPage(files, null, List.of(), cont.resume(), null));
+        });
+        queue.setPlanPage((page, cont, cancelled, listener) -> {
+            planCalls.incrementAndGet();
+            listener.onResponse(new SplitDiscoveryResult(List.of(split("p3-a.csv")), 1, false, 0L, null, null, List.of()));
+        });
+        queue.kickPrefetch();
+
+        ExternalSplitBroker broker = new ExternalSplitBroker(queue, 2, () -> false);
+        PlainActionFuture<NextExternalSplitsResponse> pullFuture = new PlainActionFuture<>();
+        broker.nextSplits(1, null, pullFuture);
+        assertFalse("broker pull must stay parked while two dispatch-held pages are active", pullFuture.isDone());
+        assertEquals(0, planCalls.get());
+
+        // Releasing one hold drops active pages below 2, waking the broker pull to plan and serve page 3.
+        hold1.close();
+        NextExternalSplitsResponse resp = pullFuture.actionGet(5, TimeUnit.SECONDS);
+        assertEquals(1, planCalls.get());
+        assertEquals(List.of(split("p3-a.csv")), resp.splits());
+        hold2.close();
+        assertTrue(pull(broker, 1).eof());
+        broker.close();
+    }
+
+    /** Verifies {@link ExternalSplitBroker} records empty waits strictly when a pull genuinely parks. */
+    public void testParkedPullRecordsEmptyWaitAndReadyPullDoesNot() throws Exception {
+        FileSplit p1 = split("p1.csv");
+        FileSplit p2 = split("p2.csv");
+        FileSplit p3 = split("p3.csv");
+        ExternalPlanningIo io = new ExternalPlanningIo();
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(null, FileList.EMPTY, Map.of(), PartitionMetadata.EMPTY, List.of())
+            .withPagedListing(true);
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(p1), new ListingContinuation(seed, new ListingResume("tok-2", 0, 0), io));
+        AtomicInteger refillCalls = new AtomicInteger();
+        AtomicReference<ActionListener<SplitDiscoveryResult>> parkedListener = new AtomicReference<>();
+        queue.setRefill((cont, cancelled, listener) -> {
+            if (refillCalls.getAndIncrement() == 0) {
+                parkedListener.set(listener);
+            } else {
+                listener.onResponse(new SplitDiscoveryResult(List.of(p3), 1, false, 0L, null, null, List.of()));
+            }
+        });
+
+        try (ExternalSplitBroker broker = new ExternalSplitBroker(queue, 1, () -> false)) {
+            // Pull from ready Page 1 splits: no refill, no empty wait.
+            assertThat(pull(broker, 1).splits(), contains(p1));
+            assertEquals(new ExternalPlanningIo.RefillPagingStats(0, 0), io.snapshotAndResetRefillPagingStats());
+
+            // Queue is empty and Page 2 refill stays in flight: broker pull genuinely parks.
+            PlainActionFuture<NextExternalSplitsResponse> parked = new PlainActionFuture<>();
+            broker.nextSplits(1, null, parked);
+            assertFalse(parked.isDone());
+            assertNotNull(parkedListener.get());
+            assertEquals(new ExternalPlanningIo.RefillPagingStats(0, 1), io.snapshotAndResetRefillPagingStats());
+
+            // Completing Page 2 serves p2 and records 1 refill page with no extra wait.
+            parkedListener.get()
+                .onResponse(
+                    new SplitDiscoveryResult(List.of(p2), 1, false, 0L, null, null, List.of()).withResume(new ListingResume("tok-3", 1, 1))
+                );
+            assertThat(parked.actionGet(5, TimeUnit.SECONDS).splits(), contains(p2));
+            assertEquals(new ExternalPlanningIo.RefillPagingStats(1, 0), io.snapshotAndResetRefillPagingStats());
+
+            // Synchronous ready refill serves p3 without parking: 1 refill page, 0 empty waits.
+            assertThat(pull(broker, 1).splits(), contains(p3));
+            assertEquals(new ExternalPlanningIo.RefillPagingStats(1, 0), io.snapshotAndResetRefillPagingStats());
+        }
+    }
+
+    public void testBrokerAffinityPrefersPullerSplitsAndPreservesLeaseRelease() throws Exception {
+        List<String> candidates = List.of("node-a", "node-b");
+        FileSplit forA1 = null;
+        FileSplit forB1 = null;
+        FileSplit forA2 = null;
+        for (int i = 0; i < 100 && (forA1 == null || forB1 == null || forA2 == null); i++) {
+            FileSplit candidate = split("aff-" + i + ".parquet");
+            String owner = RendezvousSplitAssigner.preferredNodeId(candidate, candidates);
+            if ("node-a".equals(owner)) {
+                if (forA1 == null) {
+                    forA1 = candidate;
+                } else if (forA2 == null) {
+                    forA2 = candidate;
+                }
+            } else if ("node-b".equals(owner) && forB1 == null) {
+                forB1 = candidate;
+            }
+        }
+        assertNotNull(forA1);
+        assertNotNull(forA2);
+        assertNotNull(forB1);
+
+        AtomicInteger pageReleased = new AtomicInteger();
+        ExternalSliceQueue queue = new ExternalSliceQueue(
+            List.of(forB1, forA1, forA2),
+            continuation("tok-aff", pageReleased::incrementAndGet),
+            0,
+            0
+        );
+        try (ExternalSplitBroker broker = new ExternalSplitBroker(queue, 2, () -> false, candidates, true)) {
+            PlainActionFuture<NextExternalSplitsResponse> pullA = new PlainActionFuture<>();
+            broker.nextSplits(1, "node-a", null, pullA);
+            assertThat(pullA.actionGet(5, TimeUnit.SECONDS).splits(), contains(forA1));
+            assertEquals("lease stays held until all splits on page are polled", 0, pageReleased.get());
+
+            PlainActionFuture<NextExternalSplitsResponse> pullB = new PlainActionFuture<>();
+            broker.nextSplits(1, "node-b", null, pullB);
+            assertThat(pullB.actionGet(5, TimeUnit.SECONDS).splits(), contains(forB1));
+            assertEquals(0, pageReleased.get());
+
+            PlainActionFuture<NextExternalSplitsResponse> pullLast = new PlainActionFuture<>();
+            broker.nextSplits(1, "node-c", null, pullLast);
+            assertThat(pullLast.actionGet(5, TimeUnit.SECONDS).splits(), contains(forA2));
+            assertEquals("draining final split immediately releases page lease", 1, pageReleased.get());
+            assertEquals(0, queue.residentFiles());
+        }
+    }
+
+    public void testMultiPagePullsReleaseLeasesWithAffinityEnabled() throws Exception {
+        FileSplit p2a = split("p2a.csv");
+        FileSplit p2b = split("p2b.csv");
+        FileSplit p3a = split("p3a.csv");
+        FileSplit p3b = split("p3b.csv");
+        AtomicInteger p1Released = new AtomicInteger();
+        AtomicInteger p2Released = new AtomicInteger();
+        AtomicInteger p3Released = new AtomicInteger();
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-2", p1Released::incrementAndGet), 1, 1);
+        AtomicInteger pageCalls = new AtomicInteger();
+        queue.setRefill((cont, cancelled, listener) -> {
+            if (pageCalls.incrementAndGet() == 1) {
+                listener.onResponse(
+                    new SplitDiscoveryResult(List.of(p2a, p2b), 2, false, 0L, null, null, List.of()).withResume(
+                        new ListingResume("tok-3", 2, 2)
+                    ).withPlanningReservation(p2Released::incrementAndGet)
+                );
+            } else {
+                listener.onResponse(
+                    new SplitDiscoveryResult(List.of(p3a, p3b), 2, false, 0L, null, null, List.of()).withPlanningReservation(
+                        p3Released::incrementAndGet
+                    )
+                );
+            }
+        });
+
+        try (ExternalSplitBroker broker = new ExternalSplitBroker(queue, 2, () -> false, List.of("node-a", "node-b"), true)) {
+            PlainActionFuture<NextExternalSplitsResponse> f1 = new PlainActionFuture<>();
+            broker.nextSplits(1, "node-a", null, f1);
+            assertEquals(1, f1.actionGet(5, TimeUnit.SECONDS).splits().size());
+            assertEquals(0, queue.claimed());
+            assertEquals("page-2 lease must remain held after 1 of 2 splits polled", 0, p2Released.get());
+            assertEquals(3, queue.residentFiles());
+
+            PlainActionFuture<NextExternalSplitsResponse> f2 = new PlainActionFuture<>();
+            broker.nextSplits(1, "node-b", null, f2);
+            assertEquals(1, f2.actionGet(5, TimeUnit.SECONDS).splits().size());
+            assertEquals("draining page 2 must immediately release its lease", 1, p2Released.get());
+            assertEquals(2, queue.residentFiles());
+
+            PlainActionFuture<NextExternalSplitsResponse> f3 = new PlainActionFuture<>();
+            broker.nextSplits(2, "node-a", null, f3);
+            assertEquals("tapering with workerCount=2 serves 1 of 2 remaining", 1, f3.actionGet(5, TimeUnit.SECONDS).splits().size());
+            assertEquals("page-3 lease stays held until final split polled", 0, p3Released.get());
+            assertEquals(1, queue.residentFiles());
+
+            PlainActionFuture<NextExternalSplitsResponse> f4 = new PlainActionFuture<>();
+            broker.nextSplits(2, "node-b", null, f4);
+            assertEquals(1, f4.actionGet(5, TimeUnit.SECONDS).splits().size());
+            assertEquals("draining page 3 must immediately release its lease", 1, p3Released.get());
+            assertEquals(0, queue.residentFiles());
+        }
+    }
+
+    public void testRegistryExtractsPullerNodeIdFromParentTask() throws Exception {
+        List<String> candidates = List.of("node-a", "node-b");
+        FileSplit forA = null;
+        FileSplit forB = null;
+        for (int i = 0; i < 100 && (forA == null || forB == null); i++) {
+            FileSplit candidate = split("reg-" + i + ".parquet");
+            String owner = RendezvousSplitAssigner.preferredNodeId(candidate, candidates);
+            if ("node-a".equals(owner) && forA == null) {
+                forA = candidate;
+            } else if ("node-b".equals(owner) && forB == null) {
+                forB = candidate;
+            }
+        }
+        assertNotNull(forA);
+        assertNotNull(forB);
+
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(forB, forA), continuation("tok-reg", null), 0, 0);
+        ExternalSplitBrokerRegistry registry = new ExternalSplitBrokerRegistry();
+        try (ExternalSplitBroker broker = new ExternalSplitBroker(queue, 2, () -> false, candidates, true)) {
+            registry.register("sess-reg", broker);
+
+            // Task with parent on node-a must pull node-a's preferred split (forA) ahead of head (forB).
+            NextExternalSplitsRequest reqA = new NextExternalSplitsRequest("sess-reg", "hop-a", 1);
+            CancellableTask taskA = (CancellableTask) reqA.createTask(
+                201L,
+                "transport",
+                ComputeService.NEXT_EXTERNAL_SPLITS_ACTION_NAME,
+                new TaskId("node-a", 1L),
+                Map.of()
+            );
+            PlainActionFuture<NextExternalSplitsResponse> futureA = new PlainActionFuture<>();
+            registry.handleRequest(reqA, responseChannel(futureA), taskA);
+            assertThat(futureA.actionGet(5, TimeUnit.SECONDS).splits(), contains(forA));
+
+            // Task with EMPTY_TASK_ID parent falls back cleanly to plain FIFO (forB).
+            NextExternalSplitsRequest reqEmpty = new NextExternalSplitsRequest("sess-reg", "hop-empty", 1);
+            CancellableTask taskEmpty = (CancellableTask) reqEmpty.createTask(
+                202L,
+                "transport",
+                ComputeService.NEXT_EXTERNAL_SPLITS_ACTION_NAME,
+                TaskId.EMPTY_TASK_ID,
+                Map.of()
+            );
+            PlainActionFuture<NextExternalSplitsResponse> futureEmpty = new PlainActionFuture<>();
+            registry.handleRequest(reqEmpty, responseChannel(futureEmpty), taskEmpty);
+            assertThat(futureEmpty.actionGet(5, TimeUnit.SECONDS).splits(), contains(forB));
+        }
+    }
+
+    public void testBrokerAffinityIgnoresUnknownPullerAndUsesFifo() throws Exception {
+        List<String> candidates = List.of("node-a", "node-b");
+        FileSplit forA = null;
+        FileSplit forB = null;
+        for (int i = 0; i < 100 && (forA == null || forB == null); i++) {
+            FileSplit candidate = split("unk-" + i + ".parquet");
+            String owner = RendezvousSplitAssigner.preferredNodeId(candidate, candidates);
+            if ("node-a".equals(owner) && forA == null) {
+                forA = candidate;
+            } else if ("node-b".equals(owner) && forB == null) {
+                forB = candidate;
+            }
+        }
+        assertNotNull(forA);
+        assertNotNull(forB);
+
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(forB, forA), continuation("tok-unk", null), 0, 0);
+        try (ExternalSplitBroker broker = new ExternalSplitBroker(queue, 2, () -> false, candidates, true)) {
+            // Unknown puller takes plain FIFO head (forB) without mutating the candidate set.
+            PlainActionFuture<NextExternalSplitsResponse> pullUnknown = new PlainActionFuture<>();
+            broker.nextSplits(1, "node-unknown", null, pullUnknown);
+            assertThat(pullUnknown.actionGet(5, TimeUnit.SECONDS).splits(), contains(forB));
+
+            PlainActionFuture<NextExternalSplitsResponse> pullA = new PlainActionFuture<>();
+            broker.nextSplits(1, "node-a", null, pullA);
+            assertThat(pullA.actionGet(5, TimeUnit.SECONDS).splits(), contains(forA));
         }
     }
 

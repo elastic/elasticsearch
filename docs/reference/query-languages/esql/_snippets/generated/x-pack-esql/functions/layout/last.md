@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/last.svg
-:alt: Embedded
+:alt: Syntax diagram for the LAST function
 :class: text-center
 :::
+
+```esql
+LAST(field, sortField)
+```
 
 
 :::{include} ../parameters/last.md

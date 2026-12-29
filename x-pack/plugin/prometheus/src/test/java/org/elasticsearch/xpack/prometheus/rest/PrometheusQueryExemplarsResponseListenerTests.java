@@ -46,7 +46,7 @@ public class PrometheusQueryExemplarsResponseListenerTests extends ESTestCase {
         col("trace_id", "keyword"),
         col("span_id", "keyword"),
         col("_timeseries", "keyword"),
-        col("_source", "_source")
+        col("exemplar_source", "_source")
     );
 
     private static final Instant START = Instant.parse("2026-01-01T00:00:00Z");

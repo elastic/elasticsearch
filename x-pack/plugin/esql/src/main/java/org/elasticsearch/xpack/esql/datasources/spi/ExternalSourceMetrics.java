@@ -15,7 +15,6 @@ import org.elasticsearch.telemetry.metric.LongHistogram;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.telemetry.metric.MetricAttributes;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourceTelemetryVocabulary.Type;
-import org.elasticsearch.xpack.esql.telemetry.RestOrigin;
 
 import java.util.Arrays;
 import java.util.HashMap;
@@ -150,6 +149,67 @@ public final class ExternalSourceMetrics {
 
     /** External-source reads rejected by a circuit breaker. */
     public static final String BREAKER_TRIPPED_TOTAL = "es.esql.datasources.breaker.tripped.total";
+
+    /** Cache entries warmed by background external-dataset warming, dimensioned by entry kind. */
+    public static final String WARMING_ENTRIES_TOTAL = "es.esql.datasources.warming.entries.total";
+
+    /** Bytes read from object storage by background external-dataset warming. */
+    public static final String WARMING_BYTES_READ_TOTAL = "es.esql.datasources.warming.bytes_read.total";
+
+    /** Object-store requests issued by background external-dataset warming. */
+    public static final String WARMING_REQUESTS_TOTAL = "es.esql.datasources.warming.requests.total";
+
+    /** Cumulative wall-clock duration of background external-dataset warming runs, in milliseconds. */
+    public static final String WARMING_DURATION_MS_TOTAL = "es.esql.datasources.warming.duration_ms.total";
+
+    /** Background external-dataset warming runs aborted before completion, dimensioned by reason. */
+    public static final String WARMING_ABORTED_TOTAL = "es.esql.datasources.warming.aborted.total";
+
+    public static final String WARMING_ENTRY_ATTRIBUTE = "es_datasource_warming_entry";
+    public static final String WARMING_REASON_ATTRIBUTE = "es_datasource_warming_reason";
+
+    /** Disk-cache hits, dimensioned by {@link #CACHE_KIND_ATTRIBUTE} ({@code data} or {@code metadata}). */
+    public static final String DISK_CACHE_HITS_TOTAL = "es.esql.datasources.cache.disk.hits.total";
+
+    /** Disk-cache misses, dimensioned by {@link #CACHE_KIND_ATTRIBUTE} ({@code data} or {@code metadata}). */
+    public static final String DISK_CACHE_MISSES_TOTAL = "es.esql.datasources.cache.disk.misses.total";
+
+    /** Bytes served from the disk cache, dimensioned by {@link #CACHE_KIND_ATTRIBUTE}. */
+    public static final String DISK_CACHE_BYTES_FROM_CACHE_TOTAL = "es.esql.datasources.cache.disk.bytes_from_cache.total";
+
+    /** Bytes fetched from source storage on disk-cache misses, dimensioned by {@link #CACHE_KIND_ATTRIBUTE}. */
+    public static final String DISK_CACHE_BYTES_FROM_SOURCE_TOTAL = "es.esql.datasources.cache.disk.bytes_from_source.total";
+
+    /** Disk-cache bypasses, dimensioned by {@link #CACHE_BYPASS_REASON_ATTRIBUTE}. */
+    public static final String DISK_CACHE_BYPASS_TOTAL = "es.esql.datasources.cache.disk.bypass.total";
+
+    /** Requested bytes for bypassed disk-cache reads where the length is known, dimensioned by {@link #CACHE_BYPASS_REASON_ATTRIBUTE}. */
+    public static final String DISK_CACHE_BYPASS_BYTES_TOTAL = "es.esql.datasources.cache.disk.bypass_bytes.total";
+
+    /** Disk-cache writes rejected by the admission doorkeeper, dimensioned by {@link #CACHE_KIND_ATTRIBUTE}. */
+    public static final String DISK_CACHE_NOT_ADMITTED_TOTAL = "es.esql.datasources.cache.disk.not_admitted.total";
+
+    /** Successful disk-cache index publications (not raw physical I/O), dimensioned by {@link #CACHE_KIND_ATTRIBUTE}. */
+    public static final String DISK_CACHE_WRITES_TOTAL = "es.esql.datasources.cache.disk.writes.total";
+
+    /** Bytes published to the disk-cache index, dimensioned by {@link #CACHE_KIND_ATTRIBUTE}. */
+    public static final String DISK_CACHE_BYTES_WRITTEN_TOTAL = "es.esql.datasources.cache.disk.bytes_written.total";
+
+    /** Disk-cache writes dropped before publication (e.g. pressure or queue limits), dimensioned by {@link #CACHE_KIND_ATTRIBUTE}. */
+    public static final String DISK_CACHE_DROPPED_TOTAL = "es.esql.datasources.cache.disk.dropped.total";
+
+    /** Disk-cache slab evictions attributed to the triggering write's kind, dimensioned by {@link #CACHE_KIND_ATTRIBUTE}. */
+    public static final String DISK_CACHE_EVICTIONS_TOTAL = "es.esql.datasources.cache.disk.evictions.total";
+
+    public static final String CACHE_KIND_ATTRIBUTE = "es_datasource_cache_kind";
+    public static final String CACHE_KIND_DATA = "data";
+    public static final String CACHE_KIND_METADATA = "metadata";
+
+    public static final String CACHE_BYPASS_REASON_ATTRIBUTE = "es_datasource_cache_bypass_reason";
+    public static final String CACHE_BYPASS_OVERSIZED = "oversized";
+    public static final String CACHE_BYPASS_SYNC = "sync";
+    public static final String CACHE_BYPASS_STREAM = "stream";
+    public static final String CACHE_BYPASS_OTHER = "other";
 
     /**
      * One data-source or dataset CRUD change (create / update / delete / rejected / open / close), dimensioned by
@@ -392,6 +452,42 @@ public final class ExternalSourceMetrics {
     private final LongCounter configChangesTotal;
     private final LongCounter queryCpuTotal;
     private final LongCounter queryUnsuccessfulCpuTotal;
+    private final LongCounter warmingEntriesTotal;
+    private final LongCounter warmingBytesReadTotal;
+    private final LongCounter warmingRequestsTotal;
+    private final LongCounter warmingDurationMsTotal;
+    private final LongCounter warmingAbortedTotal;
+    private final LongCounter diskCacheHitsTotal;
+    private final LongCounter diskCacheMissesTotal;
+    private final LongCounter diskCacheBytesFromCacheTotal;
+    private final LongCounter diskCacheBytesFromSourceTotal;
+    private final LongCounter diskCacheBypassTotal;
+    private final LongCounter diskCacheBypassBytesTotal;
+    private final LongCounter diskCacheNotAdmittedTotal;
+    private final LongCounter diskCacheWritesTotal;
+    private final LongCounter diskCacheBytesWrittenTotal;
+    private final LongCounter diskCacheDroppedTotal;
+    private final LongCounter diskCacheEvictionsTotal;
+
+    private static final Map<String, Object> CACHE_KIND_DATA_ATTRIBUTES = Map.of(CACHE_KIND_ATTRIBUTE, CACHE_KIND_DATA);
+    private static final Map<String, Object> CACHE_KIND_METADATA_ATTRIBUTES = Map.of(CACHE_KIND_ATTRIBUTE, CACHE_KIND_METADATA);
+    private static final Map<String, Map<String, Object>> CACHE_BYPASS_REASON_ATTRIBUTES = Map.of(
+        CACHE_BYPASS_OVERSIZED,
+        Map.of(CACHE_BYPASS_REASON_ATTRIBUTE, CACHE_BYPASS_OVERSIZED),
+        CACHE_BYPASS_SYNC,
+        Map.of(CACHE_BYPASS_REASON_ATTRIBUTE, CACHE_BYPASS_SYNC),
+        CACHE_BYPASS_STREAM,
+        Map.of(CACHE_BYPASS_REASON_ATTRIBUTE, CACHE_BYPASS_STREAM),
+        CACHE_BYPASS_OTHER,
+        Map.of(CACHE_BYPASS_REASON_ATTRIBUTE, CACHE_BYPASS_OTHER)
+    );
+
+    private static final List<Map<String, Object>> WARMING_ENTRY_ATTRIBUTES = DataSourceUsageAccumulator.WARMING_ENTRY_NAMES.stream()
+        .<Map<String, Object>>map(name -> Map.of(WARMING_ENTRY_ATTRIBUTE, name))
+        .toList();
+    private static final List<Map<String, Object>> WARMING_ABORT_ATTRIBUTES = DataSourceUsageAccumulator.WARMING_ABORT_NAMES.stream()
+        .<Map<String, Object>>map(name -> Map.of(WARMING_REASON_ATTRIBUTE, name))
+        .toList();
 
     public ExternalSourceMetrics(MeterRegistry meterRegistry) {
         this(meterRegistry, null);
@@ -544,6 +640,86 @@ public final class ExternalSourceMetrics {
                 + QUERY_CPU_TOTAL
                 + ".",
             "ns"
+        );
+        this.warmingEntriesTotal = meterRegistry.registerLongCounter(
+            WARMING_ENTRIES_TOTAL,
+            "External cache entries warmed by background warming, dimensioned by entry kind",
+            "unit"
+        );
+        this.warmingBytesReadTotal = meterRegistry.registerLongCounter(
+            WARMING_BYTES_READ_TOTAL,
+            "Bytes read from object storage by background external-dataset warming",
+            "bytes"
+        );
+        this.warmingRequestsTotal = meterRegistry.registerLongCounter(
+            WARMING_REQUESTS_TOTAL,
+            "Object-store requests issued by background external-dataset warming",
+            "unit"
+        );
+        this.warmingDurationMsTotal = meterRegistry.registerLongCounter(
+            WARMING_DURATION_MS_TOTAL,
+            "Cumulative wall-clock duration of background external-dataset warming runs",
+            "ms"
+        );
+        this.warmingAbortedTotal = meterRegistry.registerLongCounter(
+            WARMING_ABORTED_TOTAL,
+            "Background external-dataset warming runs aborted before completion, dimensioned by reason",
+            "unit"
+        );
+        this.diskCacheHitsTotal = meterRegistry.registerLongCounter(
+            DISK_CACHE_HITS_TOTAL,
+            "ES|QL disk-cache hits, dimensioned by kind (data or metadata)",
+            "unit"
+        );
+        this.diskCacheMissesTotal = meterRegistry.registerLongCounter(
+            DISK_CACHE_MISSES_TOTAL,
+            "ES|QL disk-cache misses, dimensioned by kind (data or metadata)",
+            "unit"
+        );
+        this.diskCacheBytesFromCacheTotal = meterRegistry.registerLongCounter(
+            DISK_CACHE_BYTES_FROM_CACHE_TOTAL,
+            "Bytes served from the ES|QL disk cache, dimensioned by kind (data or metadata)",
+            "bytes"
+        );
+        this.diskCacheBytesFromSourceTotal = meterRegistry.registerLongCounter(
+            DISK_CACHE_BYTES_FROM_SOURCE_TOTAL,
+            "Bytes fetched from source storage on ES|QL disk-cache misses, dimensioned by kind (data or metadata)",
+            "bytes"
+        );
+        this.diskCacheBypassTotal = meterRegistry.registerLongCounter(
+            DISK_CACHE_BYPASS_TOTAL,
+            "ES|QL disk-cache bypasses, dimensioned by reason (oversized, sync, stream, other)",
+            "unit"
+        );
+        this.diskCacheBypassBytesTotal = meterRegistry.registerLongCounter(
+            DISK_CACHE_BYPASS_BYTES_TOTAL,
+            "Requested bytes for bypassed ES|QL disk-cache reads where the length is known, dimensioned by reason",
+            "bytes"
+        );
+        this.diskCacheNotAdmittedTotal = meterRegistry.registerLongCounter(
+            DISK_CACHE_NOT_ADMITTED_TOTAL,
+            "ES|QL disk-cache writes rejected by the admission doorkeeper, dimensioned by kind",
+            "unit"
+        );
+        this.diskCacheWritesTotal = meterRegistry.registerLongCounter(
+            DISK_CACHE_WRITES_TOTAL,
+            "Successful ES|QL disk-cache index publications (not raw physical I/O), dimensioned by kind",
+            "unit"
+        );
+        this.diskCacheBytesWrittenTotal = meterRegistry.registerLongCounter(
+            DISK_CACHE_BYTES_WRITTEN_TOTAL,
+            "Bytes published to the ES|QL disk-cache index, dimensioned by kind",
+            "bytes"
+        );
+        this.diskCacheDroppedTotal = meterRegistry.registerLongCounter(
+            DISK_CACHE_DROPPED_TOTAL,
+            "ES|QL disk-cache writes dropped before publication, dimensioned by kind",
+            "unit"
+        );
+        this.diskCacheEvictionsTotal = meterRegistry.registerLongCounter(
+            DISK_CACHE_EVICTIONS_TOTAL,
+            "ES|QL disk-cache slab evictions attributed to the triggering write's kind",
+            "unit"
         );
     }
 
@@ -966,6 +1142,150 @@ public final class ExternalSourceMetrics {
         }
     }
 
+    /** Records warmed cache entries for one of {@code DataSourceUsageAccumulator.WARMING_ENTRY_*}. */
+    public void recordWarmingEntry(int entryKindIndex, long count) {
+        try {
+            if (count > 0L) {
+                warmingEntriesTotal.incrementBy(count, WARMING_ENTRY_ATTRIBUTES.get(entryKindIndex));
+            }
+            if (usageAccumulator != null) {
+                usageAccumulator.recordWarmingEntry(entryKindIndex, count);
+            }
+        } catch (Exception e) {
+            logger.trace("telemetry: recordWarmingEntry failed", e);
+        }
+    }
+
+    /** Records object-store bytes, request count, and wall duration for a background warming run. */
+    public void recordWarmingRun(long bytesRead, long requests, long durationMs) {
+        try {
+            if (bytesRead > 0L) {
+                warmingBytesReadTotal.incrementBy(bytesRead);
+            }
+            if (requests > 0L) {
+                warmingRequestsTotal.incrementBy(requests);
+            }
+            if (durationMs > 0L) {
+                warmingDurationMsTotal.incrementBy(durationMs);
+            }
+            if (usageAccumulator != null) {
+                usageAccumulator.recordWarmingRun(bytesRead, requests, durationMs);
+            }
+        } catch (Exception e) {
+            logger.trace("telemetry: recordWarmingRun failed", e);
+        }
+    }
+
+    /** Records an aborted background warming run for one of {@code DataSourceUsageAccumulator.WARMING_ABORT_*}. */
+    public void recordWarmingAborted(int abortReasonIndex) {
+        try {
+            warmingAbortedTotal.incrementBy(1, WARMING_ABORT_ATTRIBUTES.get(abortReasonIndex));
+            if (usageAccumulator != null) {
+                usageAccumulator.recordWarmingAborted(abortReasonIndex);
+            }
+        } catch (Exception e) {
+            logger.trace("telemetry: recordWarmingAborted failed", e);
+        }
+    }
+
+    private static Map<String, Object> cacheKindAttrs(boolean data) {
+        return data ? CACHE_KIND_DATA_ATTRIBUTES : CACHE_KIND_METADATA_ATTRIBUTES;
+    }
+
+    private static Map<String, Object> cacheBypassReasonAttrs(@Nullable String reason) {
+        if (reason == null) {
+            return CACHE_BYPASS_REASON_ATTRIBUTES.get(CACHE_BYPASS_OTHER);
+        }
+        Map<String, Object> attrs = CACHE_BYPASS_REASON_ATTRIBUTES.get(reason);
+        return attrs != null ? attrs : CACHE_BYPASS_REASON_ATTRIBUTES.get(CACHE_BYPASS_OTHER);
+    }
+
+    /** Records one disk-cache hit and (when positive) bytes served from cache. */
+    public void recordDiskCacheHit(boolean data, long bytes) {
+        try {
+            Map<String, Object> attrs = cacheKindAttrs(data);
+            diskCacheHitsTotal.incrementBy(1, attrs);
+            if (bytes > 0L) {
+                diskCacheBytesFromCacheTotal.incrementBy(bytes, attrs);
+            }
+        } catch (Exception e) {
+            logger.trace("telemetry: recordDiskCacheHit failed", e);
+        }
+    }
+
+    /** Records one disk-cache miss. */
+    public void recordDiskCacheMiss(boolean data) {
+        try {
+            diskCacheMissesTotal.incrementBy(1, cacheKindAttrs(data));
+        } catch (Exception e) {
+            logger.trace("telemetry: recordDiskCacheMiss failed", e);
+        }
+    }
+
+    /** Records bytes fetched from source storage on disk-cache misses. */
+    public void recordDiskCacheBytesFromSource(boolean data, long bytes) {
+        try {
+            if (bytes > 0L) {
+                diskCacheBytesFromSourceTotal.incrementBy(bytes, cacheKindAttrs(data));
+            }
+        } catch (Exception e) {
+            logger.trace("telemetry: recordDiskCacheBytesFromSource failed", e);
+        }
+    }
+
+    /** Records one disk-cache bypass and (when positive) requested bytes for that bypassed read. */
+    public void recordDiskCacheBypass(String reason, long bytes) {
+        try {
+            Map<String, Object> attrs = cacheBypassReasonAttrs(reason);
+            diskCacheBypassTotal.incrementBy(1, attrs);
+            if (bytes > 0L) {
+                diskCacheBypassBytesTotal.incrementBy(bytes, attrs);
+            }
+        } catch (Exception e) {
+            logger.trace("telemetry: recordDiskCacheBypass failed", e);
+        }
+    }
+
+    /** Records one disk-cache write rejected by the admission doorkeeper. */
+    public void recordDiskCacheNotAdmitted(boolean data) {
+        try {
+            diskCacheNotAdmittedTotal.incrementBy(1, cacheKindAttrs(data));
+        } catch (Exception e) {
+            logger.trace("telemetry: recordDiskCacheNotAdmitted failed", e);
+        }
+    }
+
+    /** Records one successful disk-cache index publication and (when positive) published bytes. */
+    public void recordDiskCacheWrite(boolean data, long bytes) {
+        try {
+            Map<String, Object> attrs = cacheKindAttrs(data);
+            diskCacheWritesTotal.incrementBy(1, attrs);
+            if (bytes > 0L) {
+                diskCacheBytesWrittenTotal.incrementBy(bytes, attrs);
+            }
+        } catch (Exception e) {
+            logger.trace("telemetry: recordDiskCacheWrite failed", e);
+        }
+    }
+
+    /** Records one disk-cache write dropped before publication. */
+    public void recordDiskCacheDrop(boolean data) {
+        try {
+            diskCacheDroppedTotal.incrementBy(1, cacheKindAttrs(data));
+        } catch (Exception e) {
+            logger.trace("telemetry: recordDiskCacheDrop failed", e);
+        }
+    }
+
+    /** Records one disk-cache slab eviction attributed to the triggering write's kind. */
+    public void recordDiskCacheEviction(boolean data) {
+        try {
+            diskCacheEvictionsTotal.incrementBy(1, cacheKindAttrs(data));
+        } catch (Exception e) {
+            logger.trace("telemetry: recordDiskCacheEviction failed", e);
+        }
+    }
+
     /**
      * Canonicalises {@code scheme} and returns the pre-built {@link #TYPE_ATTRIBUTE} attribute map
      * for that closed {@link Type} token. Thread-safe: immutable maps, no allocation on the record path.
@@ -1099,11 +1419,12 @@ public final class ExternalSourceMetrics {
      * {@link #CLIENT_OTHER}. The header value itself is never returned.
      */
     public static String clientFromOrigin(@Nullable String origin) {
-        return switch (RestOrigin.fromHeader(origin)) {
-            case KIBANA -> CLIENT_KIBANA;
-            case NO_ORIGIN -> CLIENT_NONE;
-            case FLEET, LOGSTASH, OBSERVABILITY, CONNECTORS, ELASTIC_SYNTHETICS, CLOUD, UNKNOWN_ORIGIN -> CLIENT_OTHER;
-        };
+        if (origin == null || origin.isBlank()) {
+            return CLIENT_NONE;
+        }
+        String normalized = origin.strip().toLowerCase(Locale.ROOT);
+        boolean kibana = normalized.equals(CLIENT_KIBANA) || normalized.startsWith(CLIENT_KIBANA + "-");
+        return kibana ? CLIENT_KIBANA : CLIENT_OTHER;
     }
 
     /**

@@ -1,7 +1,7 @@
 {
   "cluster.get_settings": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-cluster-get-settings",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-cluster-get-settings",
       "description": "Get cluster-wide settings"
     },
     "stability": "stable",

@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_datetime.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_DATETIME function
 :class: text-center
 :::
+
+```esql
+TO_DATETIME(field)
+```
 
 
 :::{include} ../parameters/to_datetime.md

@@ -33,10 +33,11 @@ import static org.hamcrest.Matchers.equalTo;
  * old cluster created. While a node that cannot read the nested plans is in the cluster, a query that uses them is sent to every node
  * and each rejects it: an old coordinator does not know the syntax and an upgraded one sees the older nodes. It never runs on the
  * nodes that could and returns fewer rows. Once every node is upgraded the same queries run on the index the old cluster created. A
- * query that does not use them answers the same throughout.
+ * query that does not use them answers the same throughout. Only the upgraded nodes' error message is checked: an old node's comes
+ * from the parser and analyzer of its own version.
  * <p>
  * A cluster upgraded from a detached build of main may already have nested support on its old nodes, so it is only checked to answer
- * correctly wherever every node reports the support.
+ * correctly wherever every node reports the support, and the stages where some node does not are skipped.
  */
 public class EsqlNestedRollingUpgradeIT extends AbstractXpackRollingUpgradeTestCase {
     private static final String INDEX = "esql_nested_upgrade";
@@ -54,8 +55,11 @@ public class EsqlNestedRollingUpgradeIT extends AbstractXpackRollingUpgradeTestC
     @ClassRule
     public static ElasticsearchCluster cluster = buildCluster(builder -> builder.feature(FeatureFlag.ESQL_NESTED));
 
+    private final int upgradedNodes;
+
     public EsqlNestedRollingUpgradeIT(@Name("upgradedNodes") int upgradedNodes) {
         super(upgradedNodes);
+        this.upgradedNodes = upgradedNodes;
     }
 
     @Override
@@ -73,15 +77,23 @@ public class EsqlNestedRollingUpgradeIT extends AbstractXpackRollingUpgradeTestC
             assertThat(count(EXPAND), equalTo(2 * PARENTS));
             assertThat(count(ANY), equalTo(6));
             assertThat(count(ANY_PARTLY_PUSHED), equalTo(6));
-        } else if (isOldClusterDetachedVersion() == false) {
+        } else {
+            assumeFalse("the old nodes of a detached build of main may already support nested", isOldClusterDetachedVersion());
+            int upgradedCoordinators = 0;
             for (int node = 0; node < NODE_NUM; node++) {
                 try (RestClient coordinator = nodeClient(node)) {
-                    boolean upgraded = isUpgraded(coordinator);
-                    assertRejected(coordinator, EXPAND, upgraded ? EXPAND_NEEDS_EVERY_NODE : "mismatched input 'NESTED_EXPAND'");
-                    assertRejected(coordinator, ANY, upgraded ? ANY_NEEDS_EVERY_NODE : "Unknown column [items.qty]");
-                    assertRejected(coordinator, ANY_PARTLY_PUSHED, upgraded ? ANY_NEEDS_EVERY_NODE : "Unknown column [items.sku]");
+                    String expand = rejection(coordinator, EXPAND);
+                    String any = rejection(coordinator, ANY);
+                    String anyPartlyPushed = rejection(coordinator, ANY_PARTLY_PUSHED);
+                    if (isUpgraded(coordinator)) {
+                        upgradedCoordinators++;
+                        assertThat(EXPAND, expand, containsString(EXPAND_NEEDS_EVERY_NODE));
+                        assertThat(ANY, any, containsString(ANY_NEEDS_EVERY_NODE));
+                        assertThat(ANY_PARTLY_PUSHED, anyPartlyPushed, containsString(ANY_NEEDS_EVERY_NODE));
+                    }
                 }
             }
+            assertThat(upgradedCoordinators, equalTo(upgradedNodes));
         }
     }
 
@@ -139,10 +151,10 @@ public class EsqlNestedRollingUpgradeIT extends AbstractXpackRollingUpgradeTestC
         return ((Number) ((List<?>) values.get(0)).get(0)).intValue();
     }
 
-    private static void assertRejected(RestClient coordinator, String query, String message) throws IOException {
+    private static String rejection(RestClient coordinator, String query) throws IOException {
         ResponseException e = expectThrows(ResponseException.class, () -> coordinator.performRequest(queryRequest(query)));
         assertThat(query, e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
-        assertThat(query, EntityUtils.toString(e.getResponse().getEntity()), containsString(message));
+        return EntityUtils.toString(e.getResponse().getEntity());
     }
 
     private static Request queryRequest(String query) {

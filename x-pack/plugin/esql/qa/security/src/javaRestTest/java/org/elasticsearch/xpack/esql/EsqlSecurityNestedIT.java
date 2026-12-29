@@ -386,10 +386,13 @@ public class EsqlSecurityNestedIT extends ESRestTestCase {
         assertThat(rows(DLS_PARENT_FLS_CHILD, count), equalTo(List.of(List.of(3))));
     }
 
-    public void testFromKeepNeverShowsTheNestedChildren() throws IOException {
+    public void testFromKeepDoesNotReturnTheNestedParentYet() throws IOException {
         assertThat(columns(ALL, "FROM nested_sec | KEEP *"), equalTo(List.of("id", "org")));
         assertThat(columns(FLS_CHILD, "FROM nested_sec | KEEP *"), equalTo(List.of("id", "org")));
         assertThat(columns(FLS_NO_NESTED, "FROM nested_sec | KEEP *"), equalTo(List.of("id", "org")));
+    }
+
+    public void testFromKeepAppliesTheFieldAndDocumentSecurityOfTheRole() throws IOException {
         assertRejected(FLS_CHILD, "FROM nested_sec | KEEP id, items.secret", "Unknown column [items.secret]");
         assertThat(rows(DLS_PARENT, "FROM nested_sec | KEEP id | SORT id"), equalTo(List.of(List.of("1"), List.of("3"))));
         assertThat(rows(DLS_PLAIN_CHILD, "FROM nested_sec | KEEP id | SORT id"), equalTo(List.<List<Object>>of()));

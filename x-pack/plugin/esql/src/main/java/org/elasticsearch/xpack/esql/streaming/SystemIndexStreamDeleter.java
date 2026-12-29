@@ -16,6 +16,7 @@ import org.elasticsearch.action.DocWriteResponse;
 import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.delete.DeleteRequest;
+import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.update.UpdateRequest;
 import org.elasticsearch.action.update.UpdateResponse;
@@ -23,10 +24,10 @@ import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.engine.DocumentMissingException;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
-import org.elasticsearch.index.query.QueryBuilders;
-import org.elasticsearch.index.reindex.DeleteByQueryAction;
-import org.elasticsearch.index.reindex.DeleteByQueryRequest;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.search.SearchHit;
+import org.elasticsearch.search.builder.SearchSourceBuilder;
+import org.elasticsearch.search.sort.SortOrder;
 
 import java.time.Instant;
 import java.util.Objects;
@@ -203,6 +204,10 @@ public class SystemIndexStreamDeleter {
         for (long seq = from; seq < to; seq++) {
             bulk.add(new DeleteRequest(INDEX).id(pageId(streamId, seq)).routing(streamId));
         }
+        deleteBatch(streamId, bulk, from, to, listener);
+    }
+
+    private void deleteBatch(String streamId, BulkRequest bulk, long from, long to, ActionListener<Void> listener) {
         storeClient.bulk(bulk, ActionListener.wrap(response -> {
             int failed = 0;
             BulkItemResponse.Failure first = null;
@@ -273,7 +278,7 @@ public class SystemIndexStreamDeleter {
                 SubscribableListener.<Void>newForked(pagesDeleted -> {
                     if (completion == null) {
                         assert searchForPages : "stream [" + streamId + "] has no final status";
-                        deletePagesByStreamId(streamId, pagesDeleted);
+                        searchAndDeletePages(streamId, METADATA_SEQ, pagesDeleted);
                     } else {
                         deletePages(streamId, 0, completion.pages(), pagesDeleted);
                     }
@@ -321,25 +326,49 @@ public class SystemIndexStreamDeleter {
         }));
     }
 
-    /** Deletes the pages of a stream without a page count, by a search. Fails unless every page it found was deleted. */
-    private void deletePagesByStreamId(String streamId, ActionListener<Void> listener) {
-        DeleteByQueryRequest request = new DeleteByQueryRequest(INDEX).setRouting(streamId)
-            .setQuery(
-                QueryBuilders.boolQuery()
-                    .filter(QueryBuilders.termQuery(STREAM_ID_FIELD, streamId))
-                    .mustNot(QueryBuilders.termQuery(PAGE_SEQ_FIELD, METADATA_SEQ))
-            );
-        storeClient.execute(DeleteByQueryAction.INSTANCE, request, ActionListener.wrap(response -> {
-            // a cancelled delete by query answers without any failure
-            if (response.getReasonCancelled() == null
-                && response.getBulkFailures().isEmpty()
-                && response.getSearchFailures().isEmpty()
-                && response.getVersionConflicts() == 0
-                && response.isTimedOut() == false) {
-                listener.onResponse(null);
-            } else {
-                listener.onFailure(new ElasticsearchException("failed to delete the pages of stream [{}]: [{}]", streamId, response));
+    /**
+     * Deletes the pages of a stream without a page count, from the one after {@code afterSeq} on: searches for a batch of them, deletes it
+     * and repeats. Fails if a search may have missed a page or a page was not deleted.
+     */
+    private void searchAndDeletePages(String streamId, long afterSeq, ActionListener<Void> listener) {
+        // In the order of the index, from the metadata on, up to the next stream. This is not a term query on the stream id: the field has
+        // doc values only, and the query fails when search.allow_expensive_queries is false
+        SearchSourceBuilder source = new SearchSourceBuilder().fetchSource(false)
+            .size(deleteBatchSize)
+            .sort(STREAM_ID_FIELD, SortOrder.ASC)
+            .sort(PAGE_SEQ_FIELD, SortOrder.ASC)
+            .searchAfter(new Object[] { streamId, afterSeq })
+            .trackTotalHits(false);
+        storeClient.search(new SearchRequest(INDEX).routing(streamId).source(source), listener.delegateFailureAndWrap((l, response) -> {
+            if (response.isTimedOut() || response.getFailedShards() > 0 || response.getSuccessfulShards() < response.getTotalShards()) {
+                throw new ElasticsearchException("the search for the pages of stream [{}] did not finish", streamId);
             }
-        }, listener::onFailure));
+            BulkRequest bulk = new BulkRequest();
+            long first = -1;
+            long last = -1;
+            for (SearchHit hit : response.getHits().getHits()) {
+                if (streamId.equals(hit.getSortValues()[0]) == false) {
+                    break;
+                }
+                last = ((Number) hit.getSortValues()[1]).longValue();
+                if (bulk.numberOfActions() == 0) {
+                    first = last;
+                }
+                bulk.add(new DeleteRequest(INDEX).id(hit.getId()).routing(streamId));
+            }
+            if (bulk.numberOfActions() == 0) {
+                l.onResponse(null);
+                return;
+            }
+            boolean more = bulk.numberOfActions() == deleteBatchSize;
+            long lastSeq = last;
+            deleteBatch(streamId, bulk, first, last + 1, l.delegateFailureAndWrap((next, ignored) -> {
+                if (more) {
+                    searchAndDeletePages(streamId, lastSeq, next);
+                } else {
+                    next.onResponse(null);
+                }
+            }));
+        }));
     }
 }

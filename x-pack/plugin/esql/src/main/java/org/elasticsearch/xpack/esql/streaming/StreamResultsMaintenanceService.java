@@ -46,7 +46,7 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
  * differences:
  * <ul>
  *     <li>A project has a {@link Cleanup} instead of one delete by query. It is kept between runs, as it remembers the running streams
- *     whose node is gone.</li>
+ *     whose task is gone.</li>
  *     <li>There is no {@code ProjectResolver}: the client of a cleanup is bound to its project.</li>
  *     <li>A run takes many requests and can outlive a stop. {@link #runInFlight} holds back the next one, and {@link #cleanupStopped} ends
  *     it early.</li>

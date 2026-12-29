@@ -10,6 +10,8 @@ package org.elasticsearch.xpack.esql.streaming;
 import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.admin.cluster.node.tasks.list.ListTasksRequest;
+import org.elasticsearch.action.admin.cluster.node.tasks.list.ListTasksResponse;
 import org.elasticsearch.action.admin.indices.refresh.RefreshRequest;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.support.SubscribableListener;
@@ -25,11 +27,12 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.sort.SortOrder;
+import org.elasticsearch.xpack.esql.action.EsqlStreamQueryAction;
 import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 
 import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -39,6 +42,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
+import java.util.stream.Collectors;
 
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_EXPIRATION_TIME_FIELD;
@@ -49,9 +53,8 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
  * them. One delete by query on the expiration, as for async results, would leave the pages, which have no expiration.
  * <p>
  * A {@link StreamMetadata.Status#RUNNING} stream may still have a writer, and pages stored after its removal would stay forever. So it is
- * skipped until the node of its task has been gone for {@link #OWNER_GONE_WAIT}.
- * <p>
- * TODO: remove a running stream whose node is in the cluster but whose writer is gone. Only that node can tell.
+ * skipped until its task has been gone for {@link #TASK_GONE_WAIT}: its node has left the cluster, or runs no stream query with that number
+ * any more, as after a restart or a failure of the writer. The query of a stream is never cancelled, also if it outlives the expiration.
  * <p>
  * A stream that fails, or whose metadata cannot be read, is left for the next run. Runs of one reaper must not overlap.
  */
@@ -69,8 +72,13 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
      * failed removals.
      */
     static final int MAX_STREAMS_PER_RUN = 10_000;
-    /** How long the node of a running stream must be gone: longer than a node that lost the master goes on writing. */
-    static final TimeValue OWNER_GONE_WAIT = TimeValue.timeValueMinutes(5);
+    /**
+     * How long the task of a running stream must be gone. A writer goes on for a while after its task has ended, and so does a node that
+     * lost the master.
+     */
+    static final TimeValue TASK_GONE_WAIT = TimeValue.timeValueMinutes(10);
+    /** How long a node may take to list its stream queries. Without an answer the running streams of the node are left. */
+    static final TimeValue LIST_TASKS_TIMEOUT = TimeValue.timeValueSeconds(30);
 
     private final String description;
     private final Client storeClient;
@@ -83,8 +91,8 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
     private final int searchPageSize;
     private final int maxStreamsPerRun;
 
-    /** The running streams whose node is gone, and the relative time a run first found it so. */
-    private volatile Map<String, Long> ownerGoneSince = Map.of();
+    /** The running streams whose task is gone, and the relative time a run first found it so. */
+    private volatile Map<String, Long> taskGoneSince = Map.of();
 
     /**
      * @param description        names the project in the logs
@@ -92,7 +100,7 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
      * @param nodeInCluster      whether the node with this id is in the cluster
      * @param stopped            whether to end the run before its next search
      * @param currentTimeMillis  the wall clock, for expirations
-     * @param relativeTimeMillis a monotonic clock, for {@link #OWNER_GONE_WAIT}
+     * @param relativeTimeMillis a monotonic clock, for {@link #TASK_GONE_WAIT}
      */
     ExpiredStreamReaper(
         String description,
@@ -159,18 +167,22 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
         final AtomicInteger failed = new AtomicInteger();
         final AtomicReference<Exception> firstFailure = new AtomicReference<>();
         /** Starts with what earlier runs remembered, so that a run that ends early forgets nothing. */
-        final Map<String, Long> ownerGone = new ConcurrentHashMap<>(ownerGoneSince);
+        final Map<String, Long> taskGone = new ConcurrentHashMap<>(taskGoneSince);
+        /** The nodes that were asked for their stream queries. Each is asked once. */
+        final Set<String> askedNodes = ConcurrentHashMap.newKeySet();
+        /** The numbers of the stream queries that run on each of these nodes. A node that did not answer is missing. */
+        final Map<String, Set<Long>> streamTasks = new ConcurrentHashMap<>();
         /** The remembered streams that no search has returned. They are forgotten if the run saw every stream. */
         final Set<String> notFound = ConcurrentHashMap.newKeySet();
         /** A shard did not answer a search, so a stream that was not found may still be there. */
         volatile boolean searchIncomplete;
         /** The run saw every expired stream. */
         volatile boolean searchedToTheEnd;
-        /** A refresh before a delete by query missed a shard copy. The run then skips the other streams that need one. */
+        /** A refresh before a search for pages missed a shard copy. The run then skips the other streams that need one. */
         volatile boolean refreshIncomplete;
 
         Run() {
-            notFound.addAll(ownerGone.keySet());
+            notFound.addAll(taskGone.keySet());
         }
 
         /** Whether the run has removed or left as many streams as it may, or has failed to remove as many. */
@@ -219,9 +231,9 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
 
     private void finish(Run run, @Nullable Exception runFailure) {
         if (run.searchedToTheEnd && run.searchIncomplete == false) {
-            run.ownerGone.keySet().removeAll(run.notFound);
+            run.taskGone.keySet().removeAll(run.notFound);
         }
-        ownerGoneSince = Map.copyOf(run.ownerGone);
+        taskGoneSince = Map.copyOf(run.taskGone);
         Result result = run.result();
         metrics.recordReaped(result.deleted(), result.failed());
         TimeValue took = TimeValue.timeValueMillis(Math.max(0, currentTimeMillis.getAsLong() - run.nowMillis));
@@ -298,7 +310,7 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
             Object[] last = hits.length == 0 ? null : hits[hits.length - 1].getSortValues();
             boolean more = allExpired && hits.length > 0 && hits.length == size;
             boolean timedOut = response.isTimedOut();
-            reapNext(run, streams.iterator(), l.delegateFailureAndWrap((next, ignored) -> {
+            reapNext(run, streams.listIterator(), l.delegateFailureAndWrap((next, ignored) -> {
                 if (timedOut) {
                     // it answered with the hits it had by then, or with none, so there may be more. Those it had are reaped above
                     next.onFailure(new ElasticsearchTimeoutException("the search for the expired streams timed out"));
@@ -312,15 +324,22 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
     }
 
     /** Reaps the streams one after the other. One that fails does not stop the others. */
-    private void reapNext(Run run, Iterator<StreamMetadata> streams, ActionListener<Void> listener) {
+    private void reapNext(Run run, ListIterator<StreamMetadata> streams, ActionListener<Void> listener) {
         while (streams.hasNext() && run.atLimit() == false) {
             StreamMetadata stream = streams.next();
             run.found.incrementAndGet();
             boolean hasFinalStatus = stream.completionInfo() != null;
             boolean writerHasEnded;
             try {
+                if (hasFinalStatus == false && shouldAskNode(run, stream)) {
+                    // comes back to this stream with the answer
+                    run.found.decrementAndGet();
+                    streams.previous();
+                    listStreamTasks(run, stream.taskId().getNodeId(), () -> reapNext(run, streams, listener));
+                    return;
+                }
                 if (hasFinalStatus) {
-                    run.ownerGone.remove(stream.streamId());
+                    run.taskGone.remove(stream.streamId());
                 }
                 writerHasEnded = hasFinalStatus || writerIsDead(run, stream);
             } catch (Exception e) {
@@ -333,12 +352,12 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
                     if (hasFinalStatus) {
                         l.onResponse(true);
                     } else {
-                        refreshBeforeDeleteByQuery(run, l);
+                        refreshBeforePageSearch(run, l);
                     }
                 }).<Boolean>andThen((l, mayReap) -> {
                     if (mayReap) {
                         // the try: once it has answered, the stream counts towards the limit of the run. Only a stream that the search
-                        // returned as running has had the wait for its node and the refresh that a search for its pages needs
+                        // returned as running has had the wait for its task and the refresh that a search for its pages needs
                         deleter.reap(stream.streamId(), run.nowMillis, hasFinalStatus == false, l.map(reaped -> {
                             run.handled.incrementAndGet();
                             return reaped;
@@ -350,7 +369,7 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
                     @Override
                     public void onResponse(Boolean reaped) {
                         if (reaped) {
-                            run.ownerGone.remove(stream.streamId());
+                            run.taskGone.remove(stream.streamId());
                             run.deleted.incrementAndGet();
                         } else {
                             run.skipped.incrementAndGet();
@@ -373,36 +392,74 @@ final class ExpiredStreamReaper implements StreamResultsMaintenanceService.Clean
         listener.onResponse(null);
     }
 
-    /**
-     * Whether an earlier run, at least {@link #OWNER_GONE_WAIT} ago, already found the node of this running stream gone, and it still is.
-     * Remembers a stream whose node is gone, and forgets it when the node is back.
-     */
-    private boolean writerIsDead(Run run, StreamMetadata stream) {
-        if (nodeInCluster.test(stream.taskId().getNodeId())) {
-            run.ownerGone.remove(stream.streamId());
-            return false;
-        }
-        long now = relativeTimeMillis.getAsLong();
-        Long since = run.ownerGone.putIfAbsent(stream.streamId(), now);
-        // after a refresh that missed a shard copy, another one would most likely miss it too
-        return since != null && now - since >= OWNER_GONE_WAIT.millis() && run.refreshIncomplete == false;
+    /** Whether the node of a running stream is in the cluster and this run has not asked it yet. */
+    private boolean shouldAskNode(Run run, StreamMetadata stream) {
+        String nodeId = stream.taskId().getNodeId();
+        return nodeInCluster.test(nodeId) && run.askedNodes.add(nodeId);
     }
 
     /**
-     * Refreshes the index again, so that the delete by query finds every page: the node of the stream may have been back since the run
-     * began. The listener gets {@code false} if a shard copy was missed, as pages the search misses would stay forever.
+     * Asks a node for the stream queries it runs, and then goes on with {@code next}, also if the node does not answer. It is asked for all
+     * of them and not for one task: that a single task is missing is reported as a failure of the node, as if it could not be reached.
      */
-    private void refreshBeforeDeleteByQuery(Run run, ActionListener<Boolean> listener) {
+    private void listStreamTasks(Run run, String nodeId, Runnable next) {
+        ListTasksRequest request = new ListTasksRequest().setNodes(nodeId)
+            .setActions(EsqlStreamQueryAction.NAME)
+            .setTimeout(LIST_TASKS_TIMEOUT);
+        ActionListener.run(ActionListener.runAfter(ActionListener.<ListTasksResponse>wrap(response -> {
+            if (response.getNodeFailures().isEmpty() && response.getTaskFailures().isEmpty()) {
+                run.streamTasks.put(
+                    nodeId,
+                    response.getTasks().stream().map(task -> task.taskId().getId()).collect(Collectors.toUnmodifiableSet())
+                );
+            } else {
+                logger.debug("node [{}] did not list its stream queries: {}", nodeId, response.getNodeFailures());
+            }
+        }, e -> logger.debug(() -> Strings.format("failed to list the stream queries of node [%s]", nodeId), e)), next), l -> {
+            storeClient.admin().cluster().listTasks(request, l);
+        });
+    }
+
+    /**
+     * Whether an earlier run, at least {@link #TASK_GONE_WAIT} ago, already found the task of this running stream gone, and it still is.
+     * Remembers a stream whose task is gone, and forgets it when the task runs. A stream whose node did not answer is left as it is.
+     * <p>
+     * The number of a task may belong to the query of another stream after the node has restarted. That only delays the removal until that
+     * query has ended.
+     */
+    private boolean writerIsDead(Run run, StreamMetadata stream) {
+        String nodeId = stream.taskId().getNodeId();
+        if (nodeInCluster.test(nodeId)) {
+            Set<Long> running = run.streamTasks.get(nodeId);
+            if (running == null) {
+                return false;
+            }
+            if (running.contains(stream.taskId().getId())) {
+                run.taskGone.remove(stream.streamId());
+                return false;
+            }
+        }
+        long now = relativeTimeMillis.getAsLong();
+        Long since = run.taskGone.putIfAbsent(stream.streamId(), now);
+        // after a refresh that missed a shard copy, another one would most likely miss it too
+        return since != null && now - since >= TASK_GONE_WAIT.millis() && run.refreshIncomplete == false;
+    }
+
+    /**
+     * Refreshes the index again, so that the search finds every page: the stream may have been written since the run began.
+     * The listener gets {@code false} if a shard copy was missed, as pages the search misses would stay forever.
+     */
+    private void refreshBeforePageSearch(Run run, ActionListener<Boolean> listener) {
         ActionListener.run(ActionListener.<BroadcastResponse>wrap(refreshed -> {
             // an unavailable shard is not counted as failed, it is only missing from the successful ones
             boolean complete = refreshed.getFailedShards() == 0 && refreshed.getSuccessfulShards() == refreshed.getTotalShards();
             if (complete == false) {
-                logger.debug("a refresh before a delete by query missed a shard copy: [{}]", refreshed);
+                logger.debug("a refresh before a search for pages missed a shard copy: [{}]", refreshed);
                 run.refreshIncomplete = true;
             }
             listener.onResponse(complete);
         }, e -> {
-            logger.debug("failed to refresh before a delete by query", e);
+            logger.debug("failed to refresh before a search for pages", e);
             run.refreshIncomplete = true;
             listener.onResponse(false);
         }), l -> storeClient.admin().indices().refresh(new RefreshRequest(INDEX), l));

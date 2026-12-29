@@ -11,7 +11,6 @@ import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
-import org.elasticsearch.reindex.ReindexPlugin;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.TestTelemetryPlugin;
@@ -46,9 +45,7 @@ public class StreamResultsMaintenanceServiceIT extends AbstractStoredStreamInteg
 
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
-        // without the delete by query, the test would not notice a running stream that is removed too early
         List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
-        plugins.add(ReindexPlugin.class);
         // the meter registry of each node records what the service of the plugin counts
         plugins.add(TestTelemetryPlugin.class);
         return plugins;

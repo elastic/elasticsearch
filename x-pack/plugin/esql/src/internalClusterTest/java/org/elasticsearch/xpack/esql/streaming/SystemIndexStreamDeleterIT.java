@@ -31,6 +31,8 @@ import org.elasticsearch.action.update.UpdateResponse;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.FilterClient;
 import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.cluster.routing.OperationRouting;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
@@ -680,6 +682,58 @@ public class SystemIndexStreamDeleterIT extends AbstractStoredStreamIntegTestCas
 
         assertThat("no tombstone", metadata(writer.id).expiration().toEpochMilli(), equalTo(expiration));
         assertThat("the metadata and one page", storedDocuments(writer.id), equalTo(2L));
+    }
+
+    /** Nothing says how many pages it has. A gap does not end the search for them, and the streams next to it in the index stay. */
+    public void testReapOfARunningStreamDeletesThePagesItFinds() {
+        int batchSize = randomIntBetween(2, 4);
+        int pages = randomIntBetween(batchSize, 4 * batchSize);
+        Writer writer = createStream(streamId(randomNonNegativeLong()));
+        for (int seq = 0; seq < pages; seq++) {
+            writer.append(1);
+        }
+        int missing = randomIntBetween(0, pages - 1);
+        storeClient().prepareDelete(INDEX, pageId(writer.id, missing)).setRouting(writer.id).get();
+        setExpiration(writer.id, 0);
+        List<String> neighbours = List.of(
+            createStream(neighbour(writer.id, true)).append(1).append(1).id,
+            createStream(neighbour(writer.id, false)).append(1).append(1).id
+        );
+        // the caller of reap refreshes
+        indicesAdmin().prepareRefresh(INDEX).get();
+        StreamIndexClient client = new StreamIndexClient();
+
+        assertThat(safeAwait((ActionListener<Boolean> l) -> streamDeleter(client, batchSize).reap(writer.id, 1, true, l)), is(true));
+
+        List<String> deleted = new ArrayList<>();
+        for (BulkRequest bulk : client.bulks()) {
+            assertThat(bulk.requests().size() <= batchSize, is(true));
+            bulk.requests().forEach(item -> deleted.add(item.id()));
+        }
+        List<String> expected = new ArrayList<>();
+        for (int seq = 0; seq < pages; seq++) {
+            if (seq != missing) {
+                expected.add(pageId(writer.id, seq));
+            }
+        }
+        assertThat("every stored page once, in the order of the page numbers", deleted, equalTo(expected));
+        assertThat(storedDocuments(writer.id), equalTo(0L));
+        for (String id : neighbours) {
+            assertThat("the metadata and two pages", storedDocuments(id), equalTo(3L));
+        }
+    }
+
+    /** The id of a stream on the same shard as {@code id}, that comes before or after it in the index. */
+    private StreamId neighbour(String id, boolean before) {
+        ProjectMetadata project = clusterService().state().metadata().getProject(ProjectId.DEFAULT);
+        int shard = OperationRouting.shardId(project, INDEX, id, id).id();
+        while (true) {
+            StreamId candidate = streamId(randomNonNegativeLong());
+            String encoded = candidate.encoded();
+            if (encoded.compareTo(id) < 0 == before && OperationRouting.shardId(project, INDEX, encoded, encoded).id() == shard) {
+                return candidate;
+            }
+        }
     }
 
     /** A failed delete has the status of its cause, not a 500, whether the cause fails a page or the whole bulk. */

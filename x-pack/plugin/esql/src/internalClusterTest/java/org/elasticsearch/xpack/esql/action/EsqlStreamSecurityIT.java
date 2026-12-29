@@ -16,6 +16,7 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
+import org.elasticsearch.action.admin.cluster.node.tasks.list.TransportListTasksAction;
 import org.elasticsearch.action.admin.indices.refresh.RefreshAction;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.EscfBulkService;
@@ -50,10 +51,8 @@ import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.query.QueryBuilders;
-import org.elasticsearch.index.reindex.DeleteByQueryAction;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.plugins.Plugin;
-import org.elasticsearch.reindex.ReindexPlugin;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.telemetry.InstrumentType;
@@ -199,8 +198,6 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
         List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
         plugins.add(TestEncryptionServicePlugin.class);
         plugins.add(EsqlPluginWithEnterpriseOrTrialLicense.class);
-        // for the delete by query
-        plugins.add(ReindexPlugin.class);
         return plugins;
     }
 
@@ -534,13 +531,16 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
         storedHeaders(live);
         Client nodeClient = internalCluster().getInstance(Client.class);
         Client storeClient = new OriginSettingClient(nodeClient, ESQL_ORIGIN);
-        String abandoned = storeExpiredStreamOfANodeThatLeft(storeClient);
+        String abandoned = storeExpiredRunningStream(storeClient, UUIDs.randomBase64UUID(random()));
+        // its node is asked for its tasks
+        String withoutTask = storeExpiredRunningStream(storeClient, clusterService().localNode().getId());
         // not a tombstone, so that the reaper has to write one
         long justExpired = System.currentTimeMillis() - 1;
         storeClient.update(new UpdateRequest(INDEX, expired).routing(expired).doc(Map.of(STREAM_EXPIRATION_TIME_FIELD, justExpired)))
             .actionGet(SAFE_AWAIT_TIMEOUT);
         assertThat("the metadata and at least one page", storedDocuments(storeClient, expired), greaterThan(1L));
         assertThat("the metadata and one page", storedDocuments(storeClient, abandoned), equalTo(2L));
+        assertThat("the metadata and one page", storedDocuments(storeClient, withoutTask), equalTo(2L));
 
         // the internal user of another origin may not even search the index
         expectThrows(
@@ -561,7 +561,7 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
             }
         };
 
-        // moves the monotonic clock, so that the test does not wait until the node has been gone long enough
+        // moves the monotonic clock, so that the test does not wait until the tasks have been gone long enough
         AtomicLong shift = new AtomicLong();
         TestThreadPool threadPool = new TestThreadPool(getTestName()) {
             @Override
@@ -586,8 +586,8 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
             service.clusterChanged(new ClusterChangedEvent(getTestName(), state, ClusterState.EMPTY_STATE));
             assertBusy(() -> {
                 // the wait has passed for every run
-                shift.addAndGet(TimeValue.timeValueMinutes(5).millis());
-                assertThat(counted(registry, StreamMetrics.REAPER_DELETED_TOTAL), equalTo(2L));
+                shift.addAndGet(TimeValue.timeValueMinutes(10).millis());
+                assertThat(counted(registry, StreamMetrics.REAPER_DELETED_TOTAL), equalTo(3L));
             });
         } finally {
             service.close();
@@ -596,6 +596,7 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
 
         assertThat(storedDocuments(storeClient, expired), equalTo(0L));
         assertThat(storedDocuments(storeClient, abandoned), equalTo(0L));
+        assertThat(storedDocuments(storeClient, withoutTask), equalTo(0L));
         Set<String> esql = Set.of(ESQL_ORIGIN);
         assertThat(
             originsOfActions,
@@ -611,7 +612,7 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
                     esql,
                     TransportBulkAction.NAME,
                     esql,
-                    DeleteByQueryAction.NAME,
+                    TransportListTasksAction.TYPE.name(),
                     esql,
                     TransportDeleteAction.NAME,
                     esql
@@ -624,8 +625,8 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
 
     // helpers
 
-    /** An expired running stream with one page, whose node is not in the cluster. */
-    private String storeExpiredStreamOfANodeThatLeft(Client storeClient) throws Exception {
+    /** An expired running stream with one page, and without a task on the node that it names. */
+    private String storeExpiredRunningStream(Client storeClient, String nodeId) throws Exception {
         AtomicReference<Exception> failure = new AtomicReference<>();
         SystemIndexStreamWriter writer = new SystemIndexStreamWriter(
             storeClient,
@@ -634,7 +635,7 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
             TransportVersion.current(),
             failure::set
         );
-        StreamId id = new StreamId(new TaskId(UUIDs.randomBase64UUID(random()), randomNonNegativeLong()), UUIDs.randomBase64UUID(random()));
+        StreamId id = new StreamId(new TaskId(nodeId, randomNonNegativeLong()), UUIDs.randomBase64UUID(random()));
         String streamId = writer.createStarted(
             id,
             Instant.EPOCH,

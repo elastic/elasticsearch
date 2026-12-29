@@ -44,6 +44,12 @@ public final class NestedContainerPackOperator extends AbstractPageMappingToIter
         List<DataType> types,
         long outputPageBytes
     ) implements Operator.OperatorFactory {
+        public Factory {
+            if (outputPageBytes <= 0) {
+                throw new IllegalArgumentException("outputPageBytes must be positive but was [" + outputPageBytes + "]");
+            }
+        }
+
         public Factory(int docChannel, @Nullable NestedChildren.Factory children, List<String> names, List<DataType> types) {
             this(docChannel, children, names, types, Operator.TARGET_PAGE_SIZE);
         }

@@ -130,6 +130,12 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
         assertThat(context.breaker().getUsed(), equalTo(0L));
     }
 
+    public void testANonPositiveOutputPageTargetIsRejected() {
+        long outputPageBytes = randomLongBetween(Long.MIN_VALUE, 0);
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> withOutputPageBytes(outputPageBytes));
+        assertThat(e.getMessage(), equalTo("outputPageBytes must be positive but was [" + outputPageBytes + "]"));
+    }
+
     public void testClosingBetweenOutputPagesReleasesEverything() {
         var context = driverContext();
         try (Operator operator = withOutputPageBytes(1).get(context)) {

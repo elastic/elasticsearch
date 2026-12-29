@@ -149,4 +149,33 @@ public class CoordinatorSearchLoadTests extends ESTestCase {
         assertThat(load.stats().keySet(), equalTo(Set.of(B)));
         assertThat(load.indices(), equalTo(1));
     }
+
+    public void testAnIndexStillBeingChargedBuildsUpAcrossPrunes() {
+        clock.addAndGet(TimeUnit.DAYS.toNanos(30));
+        // each charge alone is far below the threshold, the pruning in between must not reset the entry
+        int charges = randomIntBetween(50, 200);
+        for (int i = 0; i < charges; i++) {
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(1));
+            if (randomBoolean()) {
+                load.charge(A, TimeUnit.MILLISECONDS.toNanos(10), TimeUnit.MILLISECONDS.toNanos(10), clock.get());
+            } else {
+                load.chargeWaiting(A, TimeUnit.MILLISECONDS.toNanos(10), clock.get());
+            }
+            load.prune(index -> false);
+            assertThat(load.indices(), equalTo(1));
+        }
+        assertThat("the charges added up to a rate above the noise", load.stats().keySet(), equalTo(Set.of(A)));
+    }
+
+    public void testAnIdleIndexIsKeptForAHalfLifeBeforeItIsPruned() {
+        clock.addAndGet(TimeUnit.DAYS.toNanos(30));
+        load.charge(A, TimeUnit.MILLISECONDS.toNanos(1), TimeUnit.MILLISECONDS.toNanos(1), clock.get());
+        // the default half-life is 5 minutes
+        clock.addAndGet(TimeUnit.MINUTES.toNanos(5) - 1);
+        load.prune(index -> false);
+        assertThat(load.indices(), equalTo(1));
+        clock.addAndGet(1);
+        load.prune(index -> false);
+        assertThat(load.indices(), equalTo(0));
+    }
 }

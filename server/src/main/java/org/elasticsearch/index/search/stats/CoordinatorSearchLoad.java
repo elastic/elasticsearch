@@ -67,7 +67,7 @@ public final class CoordinatorSearchLoad {
      * Charges the time a query waited while its coordination work was queued to {@code index}, measured up to {@code nowInNanos}.
      */
     public void chargeWaiting(Index index, long waitedInNanos, long nowInNanos) {
-        update(index, rates -> rates.waiting.addIncrement(waitedInNanos, nowInNanos));
+        update(index, rates -> rates.addWaiting(waitedInNanos, nowInNanos));
     }
 
     /**
@@ -82,7 +82,7 @@ public final class CoordinatorSearchLoad {
      * Charges the time a query waited while its coordination work was queued to the work that no index took.
      */
     public void chargeUnattributedWaiting(long waitedInNanos, long nowInNanos) {
-        unattributed.waiting.addIncrement(waitedInNanos, nowInNanos);
+        unattributed.addWaiting(waitedInNanos, nowInNanos);
     }
 
     /**
@@ -100,12 +100,19 @@ public final class CoordinatorSearchLoad {
     }
 
     /**
-     * Forgets the indices that are {@code gone}, and those whose rates decayed to nothing.
+     * Forgets the indices that are {@code gone}, and those whose rates decayed to nothing without a charge for a half-life. An index
+     * that is still being charged keeps its entry, however small its rates are, so that they can build up.
      */
     public void prune(Predicate<Index> gone) {
         long now = nanoClock.getAsLong();
+        long idleInNanos = searchStatsSettings.getRecentReadLoadHalfLifeForNewShards().nanos();
         for (Index index : byIndex.keySet()) {
-            byIndex.computeIfPresent(index, (ignored, rates) -> gone.test(index) || rates.isNegligible(now) ? null : rates);
+            byIndex.computeIfPresent(
+                index,
+                (ignored, rates) -> gone.test(index) || (rates.isNegligible(now) && now - rates.lastChargedInNanos >= idleInNanos)
+                    ? null
+                    : rates
+            );
         }
     }
 
@@ -140,12 +147,15 @@ public final class CoordinatorSearchLoad {
         final ExponentiallyWeightedMovingRate load;
         final ExponentiallyWeightedMovingRate cpu;
         final ExponentiallyWeightedMovingRate waiting;
+        /** Only written while holding the entry of the index, like the rates. */
+        long lastChargedInNanos;
 
         Rates(SearchStatsSettings searchStatsSettings, long startInNanos) {
             double lambdaInInverseNanos = Math.log(2.0) / searchStatsSettings.getRecentReadLoadHalfLifeForNewShards().nanos();
             load = new ExponentiallyWeightedMovingRate(lambdaInInverseNanos, startInNanos);
             cpu = new ExponentiallyWeightedMovingRate(lambdaInInverseNanos, startInNanos);
             waiting = new ExponentiallyWeightedMovingRate(lambdaInInverseNanos, startInNanos);
+            lastChargedInNanos = startInNanos;
         }
 
         void addLoad(long nanos, long cpuNanos, long nowInNanos) {
@@ -153,6 +163,12 @@ public final class CoordinatorSearchLoad {
             if (cpuNanos > 0) {
                 cpu.addIncrement(cpuNanos, nowInNanos);
             }
+            lastChargedInNanos = Math.max(lastChargedInNanos, nowInNanos);
+        }
+
+        void addWaiting(long waitedInNanos, long nowInNanos) {
+            waiting.addIncrement(waitedInNanos, nowInNanos);
+            lastChargedInNanos = Math.max(lastChargedInNanos, nowInNanos);
         }
 
         SearchStats.Stats stats(long now) {

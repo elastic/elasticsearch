@@ -23,8 +23,8 @@ import static org.hamcrest.Matchers.equalTo;
 
 /**
  * {@code NESTED_EXPAND} and {@code NESTED_ANY} over several indices on several nodes, each with several shards: an index that maps
- * more child fields than another gives nulls where the other has none, one that does not map the nested field gives its parents no
- * children, and indices that disagree on what the field is are rejected rather than read as one.
+ * more child fields than another gives nulls where the other has none, one that does not map the nested field or maps it as an object
+ * gives its parents no children, and a child field that the indices map as different types must be cast before it is used.
  */
 @ESIntegTestCase.ClusterScope(numDataNodes = 3)
 public class NestedMultiIndexIT extends AbstractEsqlIntegTestCase {
@@ -104,22 +104,26 @@ public class NestedMultiIndexIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    public void testAnIndexThatMapsTheFieldAsAnObjectIsRejected() {
+    public void testAnIndexThatMapsTheFieldAsAnObjectGivesItsParentsNoChildren() {
         createMapped("mi_object", """
             {"properties": {"id": {"type": "keyword"}, "items": {"properties": {"sku": {"type": "keyword"}, "qty": {"type": "long"}}}}}""");
         index("mi_object", "o1", """
             {"id": "o1", "items": {"sku": "z", "qty": 9}}""");
         refresh("mi_object");
-        VerificationException expand = expectThrows(
-            VerificationException.class,
-            () -> run("FROM mi_a,mi_object | NESTED_EXPAND items").close()
+        assertRows(
+            "FROM mi_a,mi_object | NESTED_EXPAND items | KEEP id, items.sku, items.qty | SORT id, items.sku",
+            List.of(
+                Arrays.asList("a1", "a", 1L),
+                Arrays.asList("a1", "b", 2L),
+                Arrays.asList("a2", null, null),
+                Arrays.asList("o1", null, null)
+            )
         );
-        assertThat(expand.getMessage(), containsString("is [nested] in"));
-        VerificationException any = expectThrows(
-            VerificationException.class,
-            () -> run("FROM mi_a,mi_object | WHERE NESTED_ANY(items.qty > 1) | KEEP id").close()
+        assertRows("FROM mi_a,mi_object | WHERE NESTED_ANY(items.qty > 1) | KEEP id | SORT id", List.of(List.of("a1")));
+        assertRows(
+            "FROM mi_a,mi_object | KEEP id, items.sku, items.qty | SORT id",
+            List.of(Arrays.asList("a1", null, null), Arrays.asList("a2", null, null), Arrays.asList("o1", "z", 9L))
         );
-        assertThat(any.getMessage(), containsString("NESTED_ANY cannot use [items.qty]"));
     }
 
     public void testAChildFieldMappedAsDifferentTypesCannotBeUsed() {

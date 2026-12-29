@@ -48,8 +48,8 @@ public class EsqlNestedRollingUpgradeIT extends AbstractXpackRollingUpgradeTestC
     private static final String ANY_PARTLY_PUSHED = "FROM "
         + INDEX
         + " | WHERE NESTED_ANY(items.sku == \"a\" AND items.qty > LENGTH(items.sku)) | STATS c = COUNT(*)";
-    private static final String EXPAND_NEEDS_EVERY_NODE = "NESTED_EXPAND requires all nodes to support nested expansion";
-    private static final String ANY_NEEDS_EVERY_NODE = "NESTED_ANY requires all nodes to support nested predicates";
+    private static final String EXPAND_NEEDS_EVERY_NODE = "NESTED_EXPAND requires all nodes to support the nested type";
+    private static final String ANY_NEEDS_EVERY_NODE = "NESTED_ANY requires all nodes to support the nested type";
 
     @ClassRule
     public static ElasticsearchCluster cluster = buildCluster(builder -> builder.feature(FeatureFlag.ESQL_NESTED));
@@ -90,8 +90,10 @@ public class EsqlNestedRollingUpgradeIT extends AbstractXpackRollingUpgradeTestC
     }
 
     private static boolean isUpgraded(RestClient node) throws IOException {
-        ObjectPath info = ObjectPath.createFromResponse(node.performRequest(new Request("GET", "/")));
-        return isOldClusterVersion(info.evaluate("version.number"), info.evaluate("version.build_hash")) == false;
+        ObjectPath info = ObjectPath.createFromResponse(node.performRequest(new Request("GET", "/_nodes/_local")));
+        Map<String, Object> nodes = info.evaluate("nodes");
+        String id = nodes.keySet().iterator().next();
+        return isOldClusterVersion(info.evaluate("nodes." + id + ".version"), info.evaluate("nodes." + id + ".build_hash")) == false;
     }
 
     private void createIndex() throws IOException {

@@ -257,6 +257,37 @@ public class EsqlSecurityNestedIT extends ESRestTestCase {
         );
     }
 
+    public void testExpandThroughACopyOrRenameOfTheCollectionKeepsTheRoleSecurity() throws IOException {
+        for (String reference : List.of("EVAL o = items", "RENAME items AS o")) {
+            String visible = "FROM nested_sec | " + reference + " | NESTED_EXPAND o | KEEP id, o.sku, o.qty | SORT id, o.sku";
+            assertThat(reference, rows(FLS_CHILD, visible), equalTo(ALL_ROWS));
+            assertRejected(
+                FLS_CHILD,
+                "FROM nested_sec | " + reference + " | NESTED_EXPAND o | KEEP id, o.secret",
+                "Unknown column [o.secret]"
+            );
+            assertRejected(FLS_NO_NESTED, "FROM nested_sec | " + reference + " | NESTED_EXPAND o | KEEP id", "Unknown column [items]");
+            assertThat(
+                reference,
+                rows(DLS_PARENT, "FROM nested_sec | " + reference + " | NESTED_EXPAND o | KEEP id, o.sku | SORT id, o.sku"),
+                equalTo(List.of(row("1", "a"), row("1", "b"), row("3", null)))
+            );
+            String load = "SET unmapped_fields=\"load\"; FROM nested_sec | "
+                + reference
+                + " | NESTED_EXPAND o | KEEP id, o.secret | SORT id, o.secret";
+            assertThat(
+                reference,
+                rows(ALL, load),
+                equalTo(List.of(row("1", "s-a1"), row("1", "s-b1"), row("2", "s-c1"), row("3", null), row("4", "s-a2"), row("4", "s-d")))
+            );
+            assertThat(
+                reference,
+                rows(FLS_CHILD, load),
+                equalTo(List.of(row("1", null), row("1", null), row("2", null), row("3", null), row("4", null), row("4", null)))
+            );
+        }
+    }
+
     public void testExpandAcrossIndicesDoesNotReadAFieldOnlyOneIndexHides() throws IOException {
         String both = "FROM nested_sec,nested_sec_gap | NESTED_EXPAND items | WHERE id == \"5\""
             + " | KEEP id, items.sku, items.secret, items.note | SORT items.sku";
@@ -437,6 +468,19 @@ public class EsqlSecurityNestedIT extends ESRestTestCase {
         List<String> queries = luceneQueries(user, query);
         assertThat(user, queries, not(empty()));
         assertThat(user, queries, everyItem(not(containsString("ToParentBlockJoinQuery"))));
+    }
+
+    public void testAnyThroughACopyOrRenameOfTheCollectionKeepsTheRoleSecurity() throws IOException {
+        for (String reference : List.of("EVAL o = items", "RENAME items AS o")) {
+            String secret = "FROM nested_sec | " + reference + " | WHERE NESTED_ANY(o, o.secret == \"s-a1\") | KEEP id";
+            assertThat(reference, rows(ALL, secret), equalTo(ids("1")));
+            assertRejected(FLS_CHILD, secret, "Unknown column [o.secret]");
+            assertThat(
+                reference,
+                rows(DLS_PARENT, "FROM nested_sec | " + reference + " | WHERE NESTED_ANY(o, o.qty > 1) | KEEP id | SORT id"),
+                equalTo(ids("1"))
+            );
+        }
     }
 
     public void testAnyOverAHiddenChildDoesNotTellWhichParentsHoldIt() throws IOException {

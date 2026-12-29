@@ -162,22 +162,25 @@ public class NestedCcsIT extends ESRestTestCase {
     public void testExpandOverARemoteThatPredatesNestedIsRejected() throws IOException {
         assumeFalse("the remote cluster supports NESTED_EXPAND", remoteSupportsNested());
         for (String index : List.of("*:" + REMOTE_INDEX, LOCAL_INDEX + ",*:" + REMOTE_INDEX)) {
-            assertRejected("FROM " + index + " | " + EXPAND, "NESTED_EXPAND requires all nodes to support nested expansion");
+            assertRejected("FROM " + index + " | " + EXPAND, "NESTED_EXPAND requires all nodes to support the nested type");
         }
     }
 
     public void testAnyOverARemoteThatPredatesNestedIsRejected() throws IOException {
         assumeFalse("the remote cluster supports NESTED_ANY", remoteSupportsNested());
         for (String index : List.of("*:" + REMOTE_INDEX, LOCAL_INDEX + ",*:" + REMOTE_INDEX)) {
-            assertRejected("FROM " + index + " | " + ANY, "NESTED_ANY requires all nodes to support nested predicates");
+            assertRejected("FROM " + index + " | " + ANY, "NESTED_ANY requires all nodes to support the nested type");
         }
     }
 
-    public void testAMappingThatDiffersAcrossClustersIsRejected() throws IOException {
+    public void testARemoteThatMapsTheFieldAsAnObjectGivesItsParentsNoChildren() throws IOException {
         assumeTrue("the remote cluster must support NESTED_EXPAND", remoteSupportsNested());
         String index = LOCAL_INDEX + ",*:" + REMOTE_OBJECT_INDEX;
-        assertRejected("FROM " + index + " | NESTED_EXPAND items", "is [nested] in");
-        assertRejected("FROM " + index + " | WHERE NESTED_ANY(items.qty > 1)", "NESTED_ANY cannot use [items.qty]");
+        assertThat(
+            values("FROM " + index + " | " + EXPAND),
+            equalTo(List.of(List.of("l1", "a", 1), List.of("l1", "b", 2), Arrays.asList("l2", null, null), Arrays.asList("o1", null, null)))
+        );
+        assertThat(values("FROM " + index + " | " + ANY), equalTo(List.of(List.of("l1"))));
     }
 
     private boolean remoteSupportsNested() throws IOException {

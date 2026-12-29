@@ -27,6 +27,7 @@ import org.apache.arrow.vector.complex.StructVector;
 import org.apache.arrow.vector.complex.impl.UnionListWriter;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
+import org.apache.arrow.vector.ipc.message.ArrowFieldNode;
 import org.apache.arrow.vector.types.Types;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.util.VectorSchemaRootAppender;
@@ -690,6 +691,89 @@ public class ArrowResponseTests extends ESTestCase {
         compareEsqlAndArrow(testCase);
     }
 
+    /** A source that can't be recognised as xcontent has nothing to convert to JSON, so it becomes null, like an empty one. */
+    public void testSourceSingleValuedUndetectableBytesRefBecomesNull() throws IOException {
+        BytesRef undetectable = new BytesRef("not a source");
+        BytesRefBlock block;
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(4)) {
+            block = builder.appendBytesRef(undetectable)
+                .appendBytesRef(new BytesRef("{\"a\":1}"))
+                .appendNull()
+                .appendBytesRef(undetectable)
+                .build();
+        }
+
+        ArrowResponse response = new ArrowResponse(List.of(new ArrowResponse.Column(DataType.SOURCE, "json")), List.of(new Page(block)));
+        try (
+            block;
+            ReleasableBytesReference bytes = serializeBlocksDirectly(response);
+            ArrowStreamReader reader = new ArrowStreamReader(bytes.streamInput(), ALLOCATOR);
+            VectorSchemaRoot root = reader.getVectorSchemaRoot()
+        ) {
+
+            // The nodes must describe the transformed block: two of the four values became null.
+            assertFieldNodes(sourceFieldNodes(block, false), 4, 3);
+
+            assertTrue(reader.loadNextBatch());
+            VarCharVector vector = (VarCharVector) root.getVector("json");
+            assertEquals(4, vector.getValueCount());
+            assertEquals(3, vector.getNullCount());
+            assertTrue(vector.isNull(0));
+            assertFalse(vector.isNull(1));
+            assertEquals("{\"a\":1}", new String(vector.get(1), StandardCharsets.UTF_8));
+            assertTrue(vector.isNull(2));
+            assertTrue(vector.isNull(3));
+
+            assertFalse(reader.loadNextBatch());
+        }
+    }
+
+    /** In a multivalued position, undetectable sources are skipped, and a position left with no values becomes null. */
+    public void testSourceMultivaluedUndetectableBytesRefIsSkipped() throws IOException {
+        BytesRef undetectable = new BytesRef("not a source");
+        BytesRefBlock block;
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(6)) {
+            // Row 0: one undetectable value and one valid -> shrinks to 1 element
+            builder.beginPositionEntry().appendBytesRef(undetectable).appendBytesRef(new BytesRef("{\"a\":1}")).endPositionEntry();
+            // Row 1: only undetectable values -> becomes a null position
+            builder.beginPositionEntry().appendBytesRef(undetectable).appendBytesRef(undetectable).endPositionEntry();
+            // Row 2: single valid value -> 1 element list
+            builder.appendBytesRef(new BytesRef("{\"b\":2}"));
+            // Row 3: single undetectable value -> becomes a null position
+            builder.appendBytesRef(undetectable);
+            block = builder.build();
+        }
+
+        ArrowResponse response = new ArrowResponse(List.of(new ArrowResponse.Column(DataType.SOURCE, "json")), List.of(new Page(block)));
+        try (
+            block;
+            ReleasableBytesReference bytes = serializeBlocksDirectly(response);
+            ArrowStreamReader reader = new ArrowStreamReader(bytes.streamInput(), ALLOCATOR);
+            VectorSchemaRoot root = reader.getVectorSchemaRoot()
+        ) {
+
+            // The nodes must describe the transformed block: two positions are null and only two values are left.
+            assertFieldNodes(sourceFieldNodes(block, true), 4, 2, 2, 0);
+
+            assertTrue(reader.loadNextBatch());
+            ListVector listVector = (ListVector) root.getVector("json");
+            assertEquals(4, listVector.getValueCount());
+            assertEquals(2, listVector.getNullCount());
+            assertListLayout(listVector, 0, 1, 1, 2, 2);
+            assertFalse(listVector.isNull(0));
+            assertTrue(listVector.isNull(1));
+            assertFalse(listVector.isNull(2));
+            assertTrue(listVector.isNull(3));
+
+            VarCharVector dataVector = (VarCharVector) listVector.getDataVector();
+            assertEquals(2, dataVector.getValueCount());
+            assertEquals("{\"a\":1}", new String(dataVector.get(0), StandardCharsets.UTF_8));
+            assertEquals("{\"b\":2}", new String(dataVector.get(1), StandardCharsets.UTF_8));
+
+            assertFalse(reader.loadNextBatch());
+        }
+    }
+
     public void testTransformedColumnsWithRecycledPages() throws IOException {
         int positions = (PageCacheRecycler.INT_PAGE_SIZE / 2) / Integer.BYTES;
         List<TestColumn> columns = Stream.of(DataType.IP, DataType.VERSION, DataType.SOURCE, DataType.FLATTENED)
@@ -800,6 +884,32 @@ public class ArrowResponseTests extends ESTestCase {
         try (testCase; VectorSchemaRoot root = toArrowVectors(testCase)) {
             compareEsqlAndArrow(testCase, root);
             assertListLayout((ListVector) root.getVector("some-field"), 0, 2, 2, 3);
+        }
+    }
+
+    /** The field nodes that {@code _source} conversion produces for a block, as {@link ArrowResponse} would collect them. */
+    private static List<ArrowFieldNode> sourceFieldNodes(Block block, boolean multivalued) {
+        var formatter = new BlockArrowFormatter.TransformedBytesRef(
+            DataType.SOURCE,
+            Types.MinorType.VARCHAR,
+            ValueConversions::sourceToJson
+        );
+        var nodes = new ArrayList<ArrowFieldNode>();
+        var releasables = new ArrayList<Releasable>();
+        try {
+            formatter.convert(block, multivalued, nodes, new ArrayList<>(), new ArrayList<>(), releasables);
+        } finally {
+            Releasables.close(releasables);
+        }
+        return nodes;
+    }
+
+    /** Asserts the nodes, given as alternating expected length and null count. */
+    private static void assertFieldNodes(List<ArrowFieldNode> actual, int... expectedLengthsAndNullCounts) {
+        assertEquals(expectedLengthsAndNullCounts.length / 2, actual.size());
+        for (int i = 0; i < actual.size(); i++) {
+            assertEquals("length of node " + i, expectedLengthsAndNullCounts[2 * i], actual.get(i).getLength());
+            assertEquals("null count of node " + i, expectedLengthsAndNullCounts[2 * i + 1], actual.get(i).getNullCount());
         }
     }
 

@@ -16,6 +16,7 @@ import org.elasticsearch.compute.operator.OperatorStatus;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
+import org.elasticsearch.xpack.esql.fetch.FetchOperator;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.Before;
 
@@ -50,7 +51,7 @@ public class VectorSimilarityAfterCutIT extends AbstractEsqlIntegTestCase {
     private static final String QUERY_VECTOR = "[0.5, 0.2, 0.9]";
 
     /** What a query returned, the vector fields the readers built, and the documents the similarity loaders scored. */
-    private record Run(List<List<Object>> rows, Set<String> loaders, long scored) {
+    private record Run(List<List<Object>> rows, Set<String> loaders, long scored, long fetched) {
         boolean loadedVectors() {
             return loaders.stream().anyMatch(key -> key.startsWith("vec:") && key.contains("V_") == false);
         }
@@ -440,6 +441,17 @@ public class VectorSimilarityAfterCutIT extends AbstractEsqlIntegTestCase {
         assertThat(run.scored(), lessThanOrEqualTo((long) internalCluster().numDataNodes() * 10));
     }
 
+    public void testRescoreWithTheFetchPhase() {
+        String query = cut() + " | EVAL s = V_COSINE(vec, " + QUERY_VECTOR + ") | KEEP unique_sort, payload, s";
+        Settings fetch = Settings.builder().put(QueryPragmas.FETCH_PHASE.getKey(), true).build();
+        Run run = profiled(query, true, fetch);
+        assertThat(run.fetched(), equalTo(20L));
+        assertThat(run.rows(), equalTo(profiled(query, false).rows()));
+        assertThat(run.scored(), greaterThan(0L));
+        assertThat(run.scored(), lessThanOrEqualTo((long) internalCluster().numDataNodes() * 20));
+        assertFalse("a vector was loaded as a value: " + run.loaders(), run.loadedVectors());
+    }
+
     public void testScoreFeedsAnAggregation() {
         Run run = profiled(cut() + " | EVAL s = V_COSINE(vec, " + QUERY_VECTOR + ") | STATS best = MAX(s), n = COUNT(*)");
         assertThat(((Number) run.rows().getFirst().get(1)).longValue(), equalTo(20L));
@@ -723,8 +735,12 @@ public class VectorSimilarityAfterCutIT extends AbstractEsqlIntegTestCase {
         try (EsqlQueryResponse response = client().execute(EsqlQueryAction.INSTANCE, request).actionGet(1, TimeUnit.MINUTES)) {
             Set<String> loaders = new HashSet<>();
             long scored = 0;
+            long fetched = 0;
             for (DriverProfile driver : response.profile().drivers()) {
                 for (OperatorStatus operator : driver.operators()) {
+                    if (operator.status() instanceof FetchOperator.Status status) {
+                        fetched += status.documents();
+                    }
                     if (operator.status() instanceof ValuesSourceReaderOperatorStatus status) {
                         loaders.addAll(status.readersBuilt().keySet());
                         if (status.readersBuilt().isEmpty() == false
@@ -734,7 +750,7 @@ public class VectorSimilarityAfterCutIT extends AbstractEsqlIntegTestCase {
                     }
                 }
             }
-            return new Run(EsqlTestUtils.getValuesList(response), loaders, scored);
+            return new Run(EsqlTestUtils.getValuesList(response), loaders, scored, fetched);
         }
     }
 }

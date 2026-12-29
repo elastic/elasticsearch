@@ -13,6 +13,8 @@ import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.optimizer.GoldenTestCase;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch.PlanFetch;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
 import java.util.EnumSet;
@@ -193,5 +195,23 @@ public class VectorSimilarityAfterCutGoldenTests extends GoldenTestCase {
             | LIMIT 10
             | KEEP long, s
             """);
+    }
+
+    /** The fetch phase loads the other columns for the winners, and the score is still computed below the cut. */
+    public void testRescoreWithTheFetchPhase() {
+        builder("""
+            FROM all_types
+            | SORT long DESC
+            | LIMIT 100
+            | EVAL s = V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265])
+            | KEEP long, keyword, s
+            """).stages(STAGES)
+            .searchStats(new EsqlTestUtils.TestSearchStats())
+            .pragmas(PRAGMAS)
+            .flags(EsqlFlags.withFetchPhase(EsqlFlags.FetchPhaseMode.ALWAYS))
+            // the coordinator plans the fetch only once every node can run it
+            .since(PlanFetch.PLANNER_MINIMUM)
+            .nestedPath("fetch")
+            .run();
     }
 }

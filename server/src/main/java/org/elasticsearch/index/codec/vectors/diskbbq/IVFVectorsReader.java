@@ -35,9 +35,11 @@ import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.index.codec.vectors.GenericFlatVectorReaders;
 import org.elasticsearch.index.codec.vectors.cluster.ClusteringFloatVectorValues;
 import org.elasticsearch.index.codec.vectors.cluster.ClusteringVectorValues;
+import org.elasticsearch.search.vectors.BulkKnnCollector;
 import org.elasticsearch.search.vectors.ESAcceptDocs;
 import org.elasticsearch.search.vectors.IVFKnnSearchStrategy;
 import org.elasticsearch.search.vectors.QueryTransformCache;
+import org.elasticsearch.simdvec.BulkMask;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -832,4 +834,83 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         int visit(KnnCollector collector) throws IOException;
     }
 
+    /**
+     * Reads and filters document IDs for a block, keeping scores in their original slots until collection.
+     * The layout of the vector codes and scoring corrections is specific to each quantization.
+     */
+    public abstract static class BulkPostingVisitor implements PostingVisitor {
+        protected final IndexInput indexInput;
+        protected final Bits acceptDocs;
+        protected final int[] docIdsScratch;
+        protected final float[] scores;
+        protected byte docEncoding;
+        protected int docBase;
+        private final DocIdsWriter idsWriter = new DocIdsWriter();
+
+        protected BulkPostingVisitor(IndexInput indexInput, Bits acceptDocs, int bulkSize) {
+            assert bulkSize <= Integer.SIZE
+                : "bulk size "
+                    + bulkSize
+                    + " exceeds the mask width; split the block into Integer.SIZE-sized parts and call scoreBulkMasked once per part";
+            this.indexInput = indexInput;
+            this.acceptDocs = acceptDocs;
+            this.docIdsScratch = new int[bulkSize];
+            this.scores = new float[bulkSize];
+        }
+
+        /** Decode the deltas, carrying the last document ID across blocks, and return the slots to score. */
+        protected int readDocsToScore(int count) throws IOException {
+            idsWriter.readInts(indexInput, count, docEncoding, docIdsScratch);
+            for (int i = 0; i < count; i++) {
+                docBase += docIdsScratch[i];
+                docIdsScratch[i] = docBase;
+            }
+            return acceptDocs == null ? BulkMask.all(count) : filterAcceptedDocsMask(count);
+        }
+
+        /** Sliced flushes omit document IDs. Here {@code docBase} is the next vector ordinal. */
+        protected final int readSlicedDocsToScore(int count, KnnVectorValues values, int startDocId, int endDocId) {
+            for (int i = 0; i < count; i++) {
+                int doc = values.ordToDoc(docBase++);
+                docIdsScratch[i] = doc >= startDocId && doc < endDocId ? doc : -1;
+            }
+            // Even without a live-docs filter, the first and last blocks may include other slices.
+            return filterAcceptedDocsMask(count);
+        }
+
+        // The scoring corrections and scalar collection use -1 for rejected slots. Masked scorers use the same slots as bits.
+        private int filterAcceptedDocsMask(int count) {
+            int mask = 0;
+            for (int i = 0; i < count; i++) {
+                int doc = docIdsScratch[i];
+                if (doc == -1 || (acceptDocs != null && acceptDocs.get(doc) == false)) {
+                    docIdsScratch[i] = -1;
+                } else {
+                    mask = BulkMask.select(mask, i);
+                }
+            }
+            return mask;
+        }
+
+        /** A bulk collector needs a dense prefix of document IDs and their corresponding scores. */
+        protected final void collectBulk(KnnCollector collector, int count, int mask, int docsToScore, float maxScore) {
+            if (collector instanceof BulkKnnCollector bulkCollector) {
+                if (docsToScore != count) {
+                    int i = 0;
+                    for (int m = mask; m != 0; m = BulkMask.deselectFirst(m), i++) {
+                        int offset = BulkMask.first(m);
+                        docIdsScratch[i] = docIdsScratch[offset];
+                        scores[i] = scores[offset];
+                    }
+                }
+                bulkCollector.bulkCollect(docIdsScratch, scores, docsToScore, maxScore);
+            } else {
+                for (int i = 0; i < count; i++) {
+                    if (docIdsScratch[i] != -1) {
+                        collector.collect(docIdsScratch[i], scores[i]);
+                    }
+                }
+            }
+        }
+    }
 }

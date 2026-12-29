@@ -9,6 +9,13 @@
 
 package org.elasticsearch.search.scheduling;
 
+import org.apache.lucene.document.Document;
+import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.NoMergePolicy;
+import org.apache.lucene.store.Directory;
 import org.elasticsearch.action.search.SearchTask;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
@@ -16,7 +23,10 @@ import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.search.stats.CoordinatorSearchLoad;
+import org.elasticsearch.index.search.stats.SearchLoadWindows;
+import org.elasticsearch.index.search.stats.SearchStats;
 import org.elasticsearch.index.search.stats.SearchStatsSettings;
+import org.elasticsearch.index.search.stats.ShardSearchStats;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.tasks.TaskId;
@@ -24,6 +34,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 
+import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -271,6 +282,30 @@ public class QuerySchedulerTests extends ESTestCase {
         pool.runNext();
         assertThat(other.total(), equalTo(20L));
         assertThat(shared.total(), equalTo(10L));
+    }
+
+    /**
+     * The executors of a query that work on the same shard in different windows charge it the windows of all of them.
+     */
+    public void testSharedShardWaitsOnTheWindowsOfEveryExecutor() {
+        List<Long> windows = new ArrayList<>();
+        QueryScheduler.SearchWaitingAccumulator accumulator = (waited, now, windowsWithWork) -> windows.add(windowsWithWork);
+        var first = scheduler.newExecutor(
+            queryId("q"),
+            pool,
+            List.of(new QueryScheduler.Shard("shard", accumulator, () -> true, () -> 0b01))
+        );
+        var second = scheduler.newExecutor(
+            queryId("q"),
+            pool,
+            List.of(new QueryScheduler.Shard("shard", accumulator, () -> true, () -> 0b10))
+        );
+        first.execute(() -> {});
+        second.execute(() -> {});
+        clock.set(10);
+        pool.runNext();
+        pool.runNext();
+        assertThat(windows, equalTo(List.of(0b11L)));
     }
 
     /**
@@ -816,7 +851,7 @@ public class QuerySchedulerTests extends ESTestCase {
                 for (int s = between(1, 3); s > 0; s--) {
                     String shard = "q" + q + "s" + s;
                     AtomicLong shardWaited = waited.computeIfAbsent(shard, k -> new AtomicLong());
-                    shards.add(new QueryScheduler.Shard(shard, (w, now) -> shardWaited.addAndGet(w), () -> true));
+                    shards.add(new QueryScheduler.Shard(shard, (w, now, windows) -> shardWaited.addAndGet(w), () -> true));
                 }
                 var sharedExecutor = concurrent.newExecutor(queryId, search, shards);
                 for (int t = 0; t < submittersPerQuery; t++) {
@@ -856,7 +891,8 @@ public class QuerySchedulerTests extends ESTestCase {
         scheduler.setMaxInFlightQueries(1);
         TaskId queryId = queryId("q");
         QueryScheduler.QueryPart coordination = scheduler.admit(queryId, searchTask(1));
-        scheduler.newExecutor(queryId, pool, List.of(new QueryScheduler.Shard("s", (waited, now) -> {}, () -> true))).execute(() -> {});
+        scheduler.newExecutor(queryId, pool, List.of(new QueryScheduler.Shard("s", (waited, now, windows) -> {}, () -> true)))
+            .execute(() -> {});
         coordination.close();
         coordination.close();
         assertThat(scheduler.coordinatingQueries(), equalTo(0));
@@ -924,7 +960,7 @@ public class QuerySchedulerTests extends ESTestCase {
         }
 
         @Override
-        public void accumulateSearchWaiting(long waitedInNanos, long nowInNanos) {
+        public void accumulateSearchWaiting(long waitedInNanos, long nowInNanos, long windowsWithWork) {
             values.add(waitedInNanos);
         }
 
@@ -947,6 +983,45 @@ public class QuerySchedulerTests extends ESTestCase {
 
         void runNext() {
             tasks.poll().run();
+        }
+    }
+
+    /**
+     * The waiting of a shard goes to the windows its tasks still have work in, as they are when it is charged.
+     */
+    public void testAShardWaitsOnTheWindowsItHasWorkIn() throws IOException {
+        try (Directory dir = newDirectory()) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE))) {
+                for (int segment = 0; segment < 2; segment++) {
+                    writer.addDocument(new Document());
+                    writer.commit();
+                }
+            }
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                ShardSearchStats stats = new ShardSearchStats(
+                    new SearchStatsSettings(new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS))
+                );
+                // one window per segment
+                stats.setLoadWindows(new SearchLoadWindows() {
+                    @Override
+                    public int count() {
+                        return 2;
+                    }
+
+                    @Override
+                    public int windowOf(LeafReaderContext leaf) {
+                        return leaf.ord;
+                    }
+                });
+                stats.observeReader(reader);
+                AtomicLong windowsWithWork = new AtomicLong(0b10);
+                QueryScheduler.Shard shard = QueryScheduler.shard(stats, () -> true, windowsWithWork::get);
+                shard.searchWaiting().accumulateSearchWaiting(1_000_000, System.nanoTime(), shard.windowsWithWork().getAsLong());
+
+                List<SearchStats.WindowStats> windows = stats.stats().getTotal().getWindows();
+                assertThat(windows.get(1).recentSearchWaiting(), greaterThan(0.0));
+                assertThat(windows.get(0).recentSearchWaiting(), equalTo(0.0));
+            }
         }
     }
 }

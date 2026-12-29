@@ -346,6 +346,7 @@ public abstract class LuceneOperator extends SourceOperator {
                         currentScorer = new LuceneScorer(currentSlice.shardContext(), weight, currentSlice.tags(), leaf);
                         sliceBlocked = currentSlice.leafBlockedOnCaching(currentScorer.leafReaderContext());
                         if (sliceBlocked == null || sliceBlocked.isDone()) {
+                            maybeStartShardClock(currentScorer);
                             currentScorer.reinitialize();
                         }
                     }
@@ -360,6 +361,7 @@ public abstract class LuceneOperator extends SourceOperator {
                 return null;
             }
             if (Thread.currentThread() != currentScorer.executingThread) {
+                maybeStartShardClock(currentScorer);
                 currentScorer.reinitialize();
                 if (currentScorer.isDone()) {
                     continue; // bulk scorer can become null after reinitialize

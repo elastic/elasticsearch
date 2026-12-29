@@ -89,6 +89,14 @@ public interface ShardContext extends RefCounted {
     default void addUnfinishedSlices(int delta) {}
 
     /**
+     * Like {@link #addUnfinishedSlices(int)}, for slices that read {@code windows}, bit {@code w} for window {@code w}, or 0 when
+     * the segments of the shard need no split, see {@link ShardSearchStats#splitWindowOf}.
+     */
+    default void addUnfinishedSlices(int delta, long windows) {
+        addUnfinishedSlices(delta);
+    }
+
+    /**
      * Counts {@code rows} the sources emitted from this shard, to charge the work shared by several shards in proportion to
      * their rows. The drivers that read this shard share its context, so this is called from several threads at once.
      */

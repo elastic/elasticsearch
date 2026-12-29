@@ -370,6 +370,47 @@ public class Netty4HttpPipeliningHandlerTests extends ESTestCase {
         assertThat(messagesSeen, hasSize(chunks + 1));
     }
 
+    /**
+     * The resume must be a scheduled task and not one passed to {@code execute}. The event loop collects its due scheduled tasks once per
+     * pass, so a resume that is scheduled again by the task it ran waits for the next pass. An executed task is picked up in the same
+     * pass, and the loop only checks its time budget every 64 tasks, so the chain could run for a long time.
+     */
+    public void testResumeIsScheduledOnTheEventLoop() {
+        final AtomicInteger rendered = new AtomicInteger();
+        final AtomicInteger renderedWhenWritable = new AtomicInteger(-1);
+        final AtomicInteger renderedAfterScheduledTasks = new AtomicInteger(-1);
+        // After the pipelining handler in the pipeline, so by the time it sees the event the resume has been scheduled. The pending tasks
+        // of an EmbeddedChannel are not run until the outermost flush returns, so running only its scheduled tasks here tells which kind of
+        // task the resume is: one passed to execute would not run.
+        final var runScheduledTasks = new ChannelInboundHandlerAdapter() {
+            @Override
+            public void channelWritabilityChanged(ChannelHandlerContext ctx) throws Exception {
+                if (ctx.channel().isWritable() && renderedWhenWritable.get() == -1) {
+                    renderedWhenWritable.set(rendered.get());
+                    ((EmbeddedChannel) ctx.channel()).runScheduledPendingTasks();
+                    renderedAfterScheduledTasks.set(rendered.get());
+                }
+                super.channelWritabilityChanged(ctx);
+            }
+        };
+        final EmbeddedChannel embeddedChannel = new EmbeddedChannel(getTestHttpHandler(), runScheduledTasks);
+        embeddedChannel.writeInbound(createHttpRequest("/chunked"));
+        final Netty4HttpRequest request = embeddedChannel.readInbound();
+        final BytesReference chunk = new BytesArray(randomByteArrayOfLength(embeddedChannel.config().getWriteBufferHighWaterMark() + 1));
+        final ChunkedRestResponseBodyPart body = countingBody(
+            getRepeatedChunkResponseBody(randomIntBetween(3, 10), chunk),
+            rendered,
+            Integer.MAX_VALUE
+        );
+        embeddedChannel.write(request.createResponse(RestStatus.OK, body), embeddedChannel.newPromise());
+        assertThat(rendered.get(), equalTo(1));
+
+        embeddedChannel.flush();
+
+        assertThat("the next chunk was rendered inside the writability callback", renderedWhenWritable.get(), equalTo(1));
+        assertThat("the resume did not run as a scheduled task", renderedAfterScheduledTasks.get(), greaterThan(1));
+    }
+
     /** The resume is scheduled when the channel becomes writable, and the channel can close before it runs. */
     public void testChannelClosedWhileResumeIsPending() {
         final List<Object> messagesSeen = new ArrayList<>();

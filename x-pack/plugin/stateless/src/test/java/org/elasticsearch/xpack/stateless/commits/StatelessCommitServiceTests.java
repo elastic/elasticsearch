@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.stateless.commits;
 import org.apache.lucene.index.IndexFileNames;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.IOContext;
+import org.apache.lucene.util.StringHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
@@ -54,6 +55,7 @@ import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.shard.GlobalCheckpointListeners;
 import org.elasticsearch.index.shard.IndexShard;
@@ -90,6 +92,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -97,6 +100,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executor;
@@ -113,6 +117,7 @@ import java.util.stream.Stream;
 
 import static org.elasticsearch.cluster.routing.TestShardRouting.newShardRouting;
 import static org.elasticsearch.cluster.routing.TestShardRouting.shardRoutingBuilder;
+import static org.elasticsearch.xpack.stateless.StatelessPlugin.MERGE_BLOBS_ENABLED;
 import static org.elasticsearch.xpack.stateless.commits.BccBlob.blobNameFromGeneration;
 import static org.elasticsearch.xpack.stateless.commits.StatelessCommitService.SHARD_INACTIVITY_DURATION_TIME_SETTING;
 import static org.elasticsearch.xpack.stateless.commits.StatelessCommitService.SHARD_INACTIVITY_MONITOR_INTERVAL_TIME_SETTING;
@@ -126,6 +131,7 @@ import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasItems;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.in;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThan;
@@ -4451,5 +4457,591 @@ public class StatelessCommitServiceTests extends ESTestCase {
         protected Settings nodeSettings() {
             return Settings.builder().put(super.nodeSettings()).put(STATELESS_UPLOAD_MAX_AMOUNT_COMMITS.getKey(), 1).build();
         }
+    }
+
+    /**
+     * An uploaded merge blob is tracked by the commit service as soon as it is created, with the locations of the files of the merged
+     * segment, but it is retained and in no commit until a BCC references it.
+     */
+    public void testCreateBlobReferenceForUploadedMergeBlob() throws Exception {
+        assumeTrue("merge blobs are not enabled", MERGE_BLOBS_ENABLED);
+        Set<String> uploadedBlobs = Collections.newSetFromMap(new ConcurrentHashMap<>());
+        try (var testHarness = createNode(fileCapture(uploadedBlobs), fileCapture(uploadedBlobs), 1)) {
+            final var commitState = testHarness.commitService.getSafe(testHarness.shardId);
+            final var mergeBlob = randomMergeBlob();
+            final var locations = randomMergeBlobLocations(mergeBlob);
+            final var searchNodes = Set.of(randomIdentifier(), randomIdentifier());
+
+            final var reference = commitState.createBlobReference(mergeBlob, locations, searchNodes);
+
+            assertThat(commitState.getBlobReferenceMap().get(mergeBlob), sameInstance(reference));
+            assertThat(commitState.getPendingMergeBlobReferences(), equalTo(Set.of(reference)));
+            assertThat(reference.getSearchNodes(), equalTo(searchNodes));
+            assertThat(reference.ownedFiles(), equalTo(locations.keySet()));
+            // no BCC references the merge blob yet
+            assertThat(reference.getPrimaryTermAndGenerationForUpload(), nullValue());
+            assertThat(reference.hasReferences(), is(true));
+            // the locations of its files are known, and uploaded since the merge blob is uploaded before it is tracked
+            for (var entry : locations.entrySet()) {
+                assertThat(testHarness.commitService.getBlobLocation(testHarness.shardId, entry.getKey()), equalTo(entry.getValue()));
+                assertThat(
+                    testHarness.commitService.getUploadedBlobLocationOrNull(testHarness.shardId, entry.getKey()),
+                    equalTo(entry.getValue())
+                );
+            }
+        }
+    }
+
+    public void testCreateBlobReferenceForMergeBlobAlreadyTracked() throws Exception {
+        assumeTrue("merge blobs are not enabled", MERGE_BLOBS_ENABLED);
+        Set<String> uploadedBlobs = Collections.newSetFromMap(new ConcurrentHashMap<>());
+        try (var testHarness = createNode(fileCapture(uploadedBlobs), fileCapture(uploadedBlobs), 1)) {
+            final var commitState = testHarness.commitService.getSafe(testHarness.shardId);
+            final var mergeBlob = randomMergeBlob();
+            final var reference = commitState.createBlobReference(mergeBlob, randomMergeBlobLocations(mergeBlob), Set.of());
+
+            expectThrows(
+                IllegalArgumentException.class,
+                () -> commitState.createBlobReference(mergeBlob, randomMergeBlobLocations(mergeBlob), Set.of())
+            );
+
+            assertThat(commitState.getBlobReferenceMap().get(mergeBlob), sameInstance(reference));
+            assertThat(commitState.getPendingMergeBlobReferences(), equalTo(Set.of(reference)));
+        }
+    }
+
+    /**
+     * The files of a merge blob that no BCC references yet are tracked but in no commit: uploading a BCC must neither fail because of
+     * them nor report them as uploaded files.
+     */
+    public void testUploadedBccDoesNotIncludeFilesOfPendingMergeBlob() throws Exception {
+        assumeTrue("merge blobs are not enabled", MERGE_BLOBS_ENABLED);
+        Set<String> uploadedBlobs = Collections.newSetFromMap(new ConcurrentHashMap<>());
+        try (var testHarness = createNode(fileCapture(uploadedBlobs), fileCapture(uploadedBlobs), 1)) {
+            final var commitState = testHarness.commitService.getSafe(testHarness.shardId);
+            final var mergeBlob = randomMergeBlob();
+            final var mergeBlobLocations = randomMergeBlobLocations(mergeBlob);
+            final var reference = commitState.createBlobReference(mergeBlob, mergeBlobLocations, Set.of());
+
+            final var uploadedBccInfos = new CopyOnWriteArrayList<StatelessCommitService.UploadedBccInfo>();
+            testHarness.commitService.addConsumerForNewUploadedBcc(testHarness.shardId, uploadedBccInfos::add);
+
+            final var commitRef = testHarness.generateIndexCommits(1).get(0);
+            final var commitFiles = commitRef.getAdditionalFiles()
+                .stream()
+                .filter(file -> file.startsWith(IndexFileNames.SEGMENTS) == false)
+                .collect(Collectors.toSet());
+            assertThat(commitFiles, not(empty()));
+            testHarness.commitService.onCommitCreation(commitRef);
+            testHarness.commitService.ensureMaxGenerationToUploadForFlush(testHarness.shardId, commitRef.getGeneration());
+            final var future = new PlainActionFuture<Void>();
+            testHarness.commitService.addListenerForUploadedGeneration(testHarness.shardId, commitRef.getGeneration(), future);
+            safeGet(future);
+
+            // the files of the uploaded BCC are reported as uploaded, but not the ones of the merge blob
+            assertThat(uploadedBccInfos, hasSize(1));
+            final var uploadedFiles = uploadedBccInfos.get(0).blobFileRanges().keySet();
+            assertThat(uploadedFiles, hasItems(commitFiles.toArray(String[]::new)));
+            assertThat(Sets.intersection(uploadedFiles, mergeBlobLocations.keySet()), empty());
+
+            // the merge blob is still tracked and pending
+            assertThat(commitState.getPendingMergeBlobReferences(), equalTo(Set.of(reference)));
+            assertThat(reference.getPrimaryTermAndGenerationForUpload(), nullValue());
+            assertThat(commitState.getBlobReferenceMap().get(mergeBlob), sameInstance(reference));
+        }
+    }
+
+    /**
+     * The first BCC that references a merge blob takes over the retention of the merge blob: the merge blob is not pending anymore, its
+     * files are reported as uploaded with the BCC, and it is released by the BCC once the commit of the BCC is deleted.
+     */
+    public void testBccReferencingMergeBlobTakesOverItsRetention() throws Exception {
+        assumeTrue("merge blobs are not enabled", MERGE_BLOBS_ENABLED);
+        Set<String> uploadedBlobs = Collections.newSetFromMap(new ConcurrentHashMap<>());
+        try (var testHarness = createNode(fileCapture(uploadedBlobs), fileCapture(uploadedBlobs), 1)) {
+            final var commitState = testHarness.commitService.getSafe(testHarness.shardId);
+            final var uploadedBccInfos = new CopyOnWriteArrayList<StatelessCommitService.UploadedBccInfo>();
+            testHarness.commitService.addConsumerForNewUploadedBcc(testHarness.shardId, uploadedBccInfos::add);
+
+            final var merged = uploadCommitReferencingMergeBlob(testHarness, randomSegmentId());
+            final var mergeBlob = merged.mergeBlob();
+            final var mergeBlobLocations = merged.locations();
+            final var reference = merged.reference();
+
+            // the BCC is the first one to reference the merge blob, which is not pending anymore
+            final var uploadedBcc = testHarness.commitService.getLatestUploadedBcc(testHarness.shardId);
+            assertThat(commitState.getPendingMergeBlobReferences(), empty());
+            assertThat(reference.getPrimaryTermAndGenerationForUpload(), equalTo(uploadedBcc.primaryTermAndGeneration()));
+            assertThat(commitState.getBlobReferenceMap().get(mergeBlob), sameInstance(reference));
+            // the files of the merged segment are still located in the merge blob, and are not copied in the BCC
+            for (var entry : mergeBlobLocations.entrySet()) {
+                assertThat(testHarness.commitService.getBlobLocation(testHarness.shardId, entry.getKey()), equalTo(entry.getValue()));
+                assertThat(uploadedBcc.lastCompoundCommit().commitFiles().get(entry.getKey()), equalTo(entry.getValue()));
+                assertThat(uploadedBcc.getAllInternalFiles(), not(hasItem(entry.getKey())));
+            }
+            // and they are now reported as uploaded files, with the other files of the commit
+            assertThat(uploadedBccInfos, hasSize(1));
+            final var uploadedFiles = uploadedBccInfos.get(0).blobFileRanges();
+            for (var entry : mergeBlobLocations.entrySet()) {
+                assertThat(uploadedFiles.get(entry.getKey()).blobLocation(), equalTo(entry.getValue()));
+            }
+            assertThat(uploadedFiles.keySet(), hasItems(merged.otherFiles().toArray(String[]::new)));
+
+            // the merge blob is now retained by the BCC, instead of its commits ref: readers, search nodes and the BCC
+            assertThat(reference.refCount(), equalTo(3));
+
+            // once the commit of the BCC is deleted, the BCC does not retain the merge blob anymore
+            testHarness.commitService.markCommitDeleted(testHarness.shardId, merged.commitRef().getGeneration());
+            assertThat(reference.refCount(), equalTo(2));
+            assertThat(reference.hasReferences(), is(true));
+        }
+    }
+
+    /**
+     * Releasing the merge blob of a discarded merged segment, for instance because its merge was aborted, stops tracking the blob and
+     * does not locate its files anymore.
+     */
+    public void testReleaseUncommittedMergeBlob() throws Exception {
+        assumeTrue("merge blobs are not enabled", MERGE_BLOBS_ENABLED);
+        Set<String> uploadedBlobs = Collections.newSetFromMap(new ConcurrentHashMap<>());
+        try (var testHarness = createNode(fileCapture(uploadedBlobs), fileCapture(uploadedBlobs), 1)) {
+            final var commitState = testHarness.commitService.getSafe(testHarness.shardId);
+            final byte[] segmentId = randomSegmentId();
+            final var mergeBlob = mergeBlob(segmentId);
+            final var locations = randomMergeBlobLocations(mergeBlob);
+            final var reference = commitState.createBlobReference(mergeBlob, locations, Set.of(randomIdentifier()));
+
+            testHarness.commitService.releaseUncommittedMergeBlob(testHarness.shardId, segmentId);
+
+            assertThat(commitState.getBlobReferenceMap().containsKey(mergeBlob), is(false));
+            assertThat(commitState.getPendingMergeBlobReferences(), empty());
+            assertThat(reference.hasReferences(), is(false));
+            for (String file : locations.keySet()) {
+                assertThat(testHarness.commitService.getBlobLocation(testHarness.shardId, file), nullValue());
+                assertThat(testHarness.commitService.getUploadedBlobLocationOrNull(testHarness.shardId, file), nullValue());
+            }
+        }
+    }
+
+    /** A merge blob that no BCC references yet is released when the shard is deleted and unregistered. */
+    public void testPendingMergeBlobIsReleasedWhenShardIsDeleted() throws Exception {
+        assumeTrue("merge blobs are not enabled", MERGE_BLOBS_ENABLED);
+        Set<String> uploadedBlobs = Collections.newSetFromMap(new ConcurrentHashMap<>());
+        try (var testHarness = createNode(fileCapture(uploadedBlobs), fileCapture(uploadedBlobs), 1)) {
+            final var commitState = testHarness.commitService.getSafe(testHarness.shardId);
+            final var mergeBlob = randomMergeBlob();
+            final var reference = commitState.createBlobReference(
+                mergeBlob,
+                randomMergeBlobLocations(mergeBlob),
+                Set.of(randomIdentifier())
+            );
+            assertThat(commitState.getPendingMergeBlobReferences(), equalTo(Set.of(reference)));
+
+            testHarness.commitService.markIndexDeleting(List.of(testHarness.shardId));
+            testHarness.commitService.delete(testHarness.shardId);
+            testHarness.commitService.closeShard(testHarness.shardId);
+            testHarness.commitService.unregister(testHarness.shardId);
+
+            assertThat(reference.hasReferences(), is(false));
+            assertThat(commitState.getBlobReferenceMap().containsKey(mergeBlob), is(false));
+            assertThat(commitState.getPendingMergeBlobReferences(), empty());
+        }
+    }
+
+    public void testReleaseUncommittedMergeBlobIgnoresOtherBlobsAndIsIdempotent() throws Exception {
+        assumeTrue("merge blobs are not enabled", MERGE_BLOBS_ENABLED);
+        Set<String> uploadedBlobs = Collections.newSetFromMap(new ConcurrentHashMap<>());
+        try (var testHarness = createNode(fileCapture(uploadedBlobs), fileCapture(uploadedBlobs), 1)) {
+            final var commitState = testHarness.commitService.getSafe(testHarness.shardId);
+            final byte[] releasedSegmentId = randomSegmentId();
+            final var releasedBlob = mergeBlob(releasedSegmentId);
+            commitState.createBlobReference(releasedBlob, randomMergeBlobLocations(releasedBlob), Set.of());
+            final var otherBlob = randomMergeBlob();
+            final var otherReference = commitState.createBlobReference(otherBlob, randomMergeBlobLocations(otherBlob), Set.of());
+
+            // a segment with no merge blob, and a shard that is not tracked, are ignored
+            testHarness.commitService.releaseUncommittedMergeBlob(testHarness.shardId, randomSegmentId());
+            testHarness.commitService.releaseUncommittedMergeBlob(StatelessCompoundCommitTestUtils.randomShardId(), releasedSegmentId);
+            assertThat(commitState.getBlobReferenceMap().keySet(), equalTo(Set.of(releasedBlob, otherBlob)));
+
+            testHarness.commitService.releaseUncommittedMergeBlob(testHarness.shardId, releasedSegmentId);
+            // idempotent
+            testHarness.commitService.releaseUncommittedMergeBlob(testHarness.shardId, releasedSegmentId);
+
+            assertThat(commitState.getBlobReferenceMap().keySet(), equalTo(Set.of(otherBlob)));
+            assertThat(commitState.getPendingMergeBlobReferences(), equalTo(Set.of(otherReference)));
+            assertThat(otherReference.hasReferences(), is(true));
+        }
+    }
+
+    /** A merge blob that a BCC references is retained by that BCC and released with it: releasing it as uncommitted does nothing. */
+    public void testReleaseUncommittedMergeBlobDoesNothingOnceABccReferencesIt() throws Exception {
+        assumeTrue("merge blobs are not enabled", MERGE_BLOBS_ENABLED);
+        Set<String> uploadedBlobs = Collections.newSetFromMap(new ConcurrentHashMap<>());
+        try (var testHarness = createNode(fileCapture(uploadedBlobs), fileCapture(uploadedBlobs), 1)) {
+            final var commitState = testHarness.commitService.getSafe(testHarness.shardId);
+            final byte[] segmentId = randomSegmentId();
+            final var merged = uploadCommitReferencingMergeBlob(testHarness, segmentId);
+            assertThat(merged.reference().refCount(), equalTo(3));
+
+            testHarness.commitService.releaseUncommittedMergeBlob(testHarness.shardId, segmentId);
+
+            assertThat(commitState.getBlobReferenceMap().get(merged.mergeBlob()), sameInstance(merged.reference()));
+            assertThat(merged.reference().refCount(), equalTo(3));
+            for (var entry : merged.locations().entrySet()) {
+                assertThat(testHarness.commitService.getBlobLocation(testHarness.shardId, entry.getKey()), equalTo(entry.getValue()));
+            }
+        }
+    }
+
+    /**
+     * When the last local reader that holds a merge blob is closed, the merge blob is not retained by local readers anymore, like for a
+     * BCC. It is still retained by the BCC that references it, and by search nodes.
+     */
+    public void testClosedLocalReaderReleasesMergeBlobReferencedByBcc() throws Exception {
+        assumeTrue("merge blobs are not enabled", MERGE_BLOBS_ENABLED);
+        Set<String> uploadedBlobs = Collections.newSetFromMap(new ConcurrentHashMap<>());
+        try (var testHarness = createNode(fileCapture(uploadedBlobs), fileCapture(uploadedBlobs), 1)) {
+            final var commitState = testHarness.commitService.getSafe(testHarness.shardId);
+            final var merged = uploadCommitReferencingMergeBlob(testHarness, randomSegmentId());
+            final var reference = merged.reference();
+            final long bccGeneration = reference.getPrimaryTermAndGenerationForUpload().generation();
+            assertThat(reference.refCount(), equalTo(3));
+
+            // the commit that references the merge blob is held by a local reader
+            commitState.onLocalReaderClosed(bccGeneration, Set.of(reference.blob()));
+            assertThat(reference.refCount(), equalTo(3));
+
+            // the closed reader held a commit stored in a more recent BCC than the first BCC that references the merge blob
+            commitState.onLocalReaderClosed(bccGeneration + randomIntBetween(1, 5), Set.of());
+            assertThat(reference.refCount(), equalTo(2));
+
+            // idempotent
+            commitState.onLocalReaderClosed(bccGeneration, Set.of());
+            assertThat(reference.refCount(), equalTo(2));
+            assertThat(reference.hasReferences(), is(true));
+        }
+    }
+
+    /**
+     * The first BCC that references a merge blob can also store older commits, whose readers do not reference the merge blob. While the
+     * reader of the commit that references it is not opened yet, closing the reader of such an older commit must not release the blob.
+     */
+    public void testClosedLocalReaderOfSameBccDoesNotReleaseMergeBlob() throws Exception {
+        assumeTrue("merge blobs are not enabled", MERGE_BLOBS_ENABLED);
+        Set<String> uploadedBlobs = Collections.newSetFromMap(new ConcurrentHashMap<>());
+        try (var testHarness = createNode(fileCapture(uploadedBlobs), fileCapture(uploadedBlobs), 1)) {
+            final var commitState = testHarness.commitService.getSafe(testHarness.shardId);
+            final var merged = uploadCommitReferencingMergeBlob(testHarness, randomSegmentId());
+            final var reference = merged.reference();
+            final long bccGeneration = reference.getPrimaryTermAndGenerationForUpload().generation();
+            assertThat(reference.refCount(), equalTo(3));
+
+            // an older commit stored in the same BCC: its reader does not reference the merge blob, and nothing else holds it yet
+            commitState.onLocalReaderClosed(bccGeneration, Set.of(new BccBlob(reference.getPrimaryTermAndGenerationForUpload())));
+            assertThat(reference.refCount(), equalTo(3));
+
+            // once a reader of a more recent BCC is closed, nothing can hold the merge blob anymore
+            commitState.onLocalReaderClosed(bccGeneration + 1, Set.of());
+            assertThat(reference.refCount(), equalTo(2));
+        }
+    }
+
+    /** The closed reader held a commit stored in a BCC that is older than the first BCC that references the merge blob. */
+    public void testClosedLocalReaderOfOlderBccDoesNotReleaseMergeBlob() throws Exception {
+        assumeTrue("merge blobs are not enabled", MERGE_BLOBS_ENABLED);
+        Set<String> uploadedBlobs = Collections.newSetFromMap(new ConcurrentHashMap<>());
+        try (var testHarness = createNode(fileCapture(uploadedBlobs), fileCapture(uploadedBlobs), 1)) {
+            final var commitState = testHarness.commitService.getSafe(testHarness.shardId);
+            final var merged = uploadCommitReferencingMergeBlob(testHarness, randomSegmentId());
+            final var reference = merged.reference();
+            final long bccGeneration = reference.getPrimaryTermAndGenerationForUpload().generation();
+
+            commitState.onLocalReaderClosed(bccGeneration - 1, Set.of());
+
+            assertThat(reference.refCount(), equalTo(3));
+        }
+    }
+
+    /** A merge blob that no BCC references yet is in no commit, so closed local readers never release it. */
+    public void testClosedLocalReaderDoesNotReleasePendingMergeBlob() throws Exception {
+        assumeTrue("merge blobs are not enabled", MERGE_BLOBS_ENABLED);
+        Set<String> uploadedBlobs = Collections.newSetFromMap(new ConcurrentHashMap<>());
+        try (var testHarness = createNode(fileCapture(uploadedBlobs), fileCapture(uploadedBlobs), 1)) {
+            final var commitState = testHarness.commitService.getSafe(testHarness.shardId);
+            final var mergeBlob = randomMergeBlob();
+            final var reference = commitState.createBlobReference(mergeBlob, randomMergeBlobLocations(mergeBlob), Set.of());
+
+            commitState.onLocalReaderClosed(Long.MAX_VALUE, Set.of());
+
+            assertThat(reference.refCount(), equalTo(3));
+            assertThat(commitState.getPendingMergeBlobReferences(), equalTo(Set.of(reference)));
+            assertThat(commitState.getBlobReferenceMap().get(mergeBlob), sameInstance(reference));
+        }
+    }
+
+    /**
+     * A commit notification response releases the search nodes of a merge blob that is not in use anymore, and keeps the ones of a merge
+     * blob that a BCC in use references (search nodes only report the BCCs they use).
+     */
+    public void testNotificationResponseKeepsSearchNodesOfMergeBlobReferencedByBccInUse() throws Exception {
+        assumeTrue("merge blobs are not enabled", MERGE_BLOBS_ENABLED);
+        Set<String> uploadedBlobs = Collections.newSetFromMap(new ConcurrentHashMap<>());
+        try (var testHarness = createNode(fileCapture(uploadedBlobs), fileCapture(uploadedBlobs), 1)) {
+            final var commitState = testHarness.commitService.getSafe(testHarness.shardId);
+            final var merged = uploadCommitReferencingMergeBlob(testHarness, randomSegmentId());
+            final var reference = merged.reference();
+            final var bcc = testHarness.commitService.getLatestUploadedBcc(testHarness.shardId).primaryTermAndGeneration();
+            assertThat(reference.addSearchNodes(Set.of("node-1")), equalTo(Set.of("node-1")));
+
+            // the BCC that stores the commit that references the merge blob is in use
+            commitState.onNewUploadedCommitNotificationResponse(
+                Set.of("node-1"),
+                bcc.generation() + 1,
+                merged.commitRef().getGeneration() + 1,
+                Set.of(reference.blob()),
+                Set.of(bcc)
+            );
+            assertThat(reference.getSearchNodes(), equalTo(Set.of("node-1")));
+
+            // another BCC is in use
+            commitState.onNewUploadedCommitNotificationResponse(
+                Set.of("node-1"),
+                bcc.generation() + 1,
+                merged.commitRef().getGeneration() + 1,
+                Set.of(reference.blob()),
+                Set.of(new PrimaryTermAndGeneration(bcc.primaryTerm(), bcc.generation() + 1))
+            );
+            assertThat(reference.getSearchNodes(), equalTo(Set.of()));
+            // but the notified commit still references the merge blob, so its external readers are still open
+            assertThat(reference.isExternalReadersClosed(), is(false));
+        }
+    }
+
+    public void testNotificationResponseClosesExternalReadersOfMergeBlobThatNotifiedCommitDoesNotReference() throws Exception {
+        assumeTrue("merge blobs are not enabled", MERGE_BLOBS_ENABLED);
+        Set<String> uploadedBlobs = Collections.newSetFromMap(new ConcurrentHashMap<>());
+        try (var testHarness = createNode(fileCapture(uploadedBlobs), fileCapture(uploadedBlobs), 1)) {
+            final var commitState = testHarness.commitService.getSafe(testHarness.shardId);
+            final var merged = uploadCommitReferencingMergeBlob(testHarness, randomSegmentId());
+            final var reference = merged.reference();
+            final var bcc = testHarness.commitService.getLatestUploadedBcc(testHarness.shardId).primaryTermAndGeneration();
+            final var newerBcc = new PrimaryTermAndGeneration(bcc.primaryTerm(), bcc.generation() + 1);
+            assertThat(reference.addSearchNodes(Set.of("node-1")), equalTo(Set.of("node-1")));
+            assertThat(reference.refCount(), equalTo(3));
+
+            // the notified commit is stored in a newer BCC that does not reference the merge blob, and no BCC is in use
+            commitState.onNewUploadedCommitNotificationResponse(
+                Set.of("node-1"),
+                newerBcc.generation(),
+                merged.commitRef().getGeneration() + 1,
+                Set.of(new BccBlob(newerBcc)),
+                Set.of()
+            );
+
+            assertThat(reference.isExternalReadersClosed(), is(true));
+            assertThat(reference.refCount(), equalTo(2));
+        }
+    }
+
+    /** A merge blob that no BCC references yet is in no commit: a commit notification response never releases it. */
+    public void testNotificationResponseDoesNotReleasePendingMergeBlob() throws Exception {
+        assumeTrue("merge blobs are not enabled", MERGE_BLOBS_ENABLED);
+        Set<String> uploadedBlobs = Collections.newSetFromMap(new ConcurrentHashMap<>());
+        try (var testHarness = createNode(fileCapture(uploadedBlobs), fileCapture(uploadedBlobs), 1)) {
+            final var commitState = testHarness.commitService.getSafe(testHarness.shardId);
+            final var mergeBlob = randomMergeBlob();
+            final var searchNodes = Set.of("node-1");
+            final var reference = commitState.createBlobReference(mergeBlob, randomMergeBlobLocations(mergeBlob), searchNodes);
+
+            commitState.onNewUploadedCommitNotificationResponse(Set.of("node-1"), 1_000L, 1_000L, Set.of(), Set.of());
+
+            assertThat(reference.getSearchNodes(), equalTo(searchNodes));
+            assertThat(reference.isExternalReadersClosed(), is(false));
+            assertThat(commitState.getPendingMergeBlobReferences(), equalTo(Set.of(reference)));
+        }
+    }
+
+    /**
+     * The search nodes are registered on the merge blobs that the notified commit references before the notification is sent, and are
+     * released once they responded, unless a BCC that they report as in use references the merge blob.
+     */
+    public void testNotificationRegistersSearchNodesOnMergeBlobsReferencedByNotifiedCommit() throws Exception {
+        assumeTrue("merge blobs are not enabled", MERGE_BLOBS_ENABLED);
+        final var stateRef = new AtomicReference<ClusterState>();
+        final var uploadedNotificationReceived = new CountDownLatch(1);
+        final var respond = new SubscribableListener<Set<PrimaryTermAndGeneration>>();
+        try (var testHarness = new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry(), primaryTerm) {
+            @Override
+            protected Optional<IndexShardRoutingTable> getShardRoutingTable(ShardId shardId) {
+                return Optional.of(stateRef.get().routingTable().shardRoutingTable(shardId));
+            }
+
+            @Override
+            protected NodeClient createClient(Settings nodeSettings, ThreadPool threadPool) {
+                return new NoOpNodeClient(threadPool) {
+                    @Override
+                    @SuppressWarnings("unchecked")
+                    public <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                        ActionType<Response> action,
+                        Request request,
+                        ActionListener<Response> listener
+                    ) {
+                        assert action == TransportNewCommitNotificationAction.TYPE || action == TransportFetchShardCommitsInUseAction.TYPE
+                            : "Unexpected ActionType: " + action;
+                        if (request instanceof NewCommitNotificationRequest notificationRequest && notificationRequest.isUploaded()) {
+                            // the notification of the uploaded BCC is answered once the test decides it
+                            uploadedNotificationReceived.countDown();
+                            respond.addListener(
+                                ActionListener.wrap(
+                                    commitsInUse -> ((ActionListener<NewCommitNotificationResponse>) listener).onResponse(
+                                        new NewCommitNotificationResponse(commitsInUse)
+                                    ),
+                                    listener::onFailure
+                                )
+                            );
+                        } else if (request instanceof NewCommitNotificationRequest) {
+                            ((ActionListener<NewCommitNotificationResponse>) listener).onResponse(
+                                new NewCommitNotificationResponse(Set.of())
+                            );
+                        } else {
+                            ((ActionListener<FetchShardCommitsInUseAction.Response>) listener).onResponse(
+                                new FetchShardCommitsInUseAction.Response(ClusterName.DEFAULT, List.of(), List.of())
+                            );
+                        }
+                    }
+                };
+            }
+        }) {
+            final var shardId = testHarness.shardId;
+            final var commitService = testHarness.commitService;
+            final var commitState = commitService.getSafe(shardId);
+            final var stateWithNoSearchShards = clusterStateWithPrimaryAndSearchShards(shardId, 0);
+            final var stateWithSearchShards = clusterStateWithPrimaryAndSearchShards(shardId, 1);
+            stateRef.set(stateWithSearchShards);
+            commitService.clusterChanged(new ClusterChangedEvent("test", stateWithSearchShards, stateWithNoSearchShards));
+            final String searchNodeId = stateWithSearchShards.routingTable()
+                .shardRoutingTable(shardId)
+                .assignedUnpromotableShards()
+                .get(0)
+                .currentNodeId();
+
+            final var merged = uploadCommitReferencingMergeBlob(testHarness, randomSegmentId());
+            final var reference = merged.reference();
+            safeAwait(uploadedNotificationReceived);
+
+            // the search node is registered on the merge blob that the notified commit references, like on the BCC
+            final var bcc = commitService.getLatestUploadedBcc(shardId).primaryTermAndGeneration();
+            assertThat(reference.getSearchNodes(), equalTo(Set.of(searchNodeId)));
+            assertThat(commitState.getBlobReferenceMap().get(new BccBlob(bcc)).getSearchNodes(), hasItem(searchNodeId));
+
+            // the search node responds, and reports (or not) the BCC that stores the commit as in use
+            final boolean bccInUse = randomBoolean();
+            respond.onResponse(bccInUse ? Set.of(bcc) : Set.of());
+            if (bccInUse) {
+                // the merge blob is in use through the BCC
+                assertThat(reference.getSearchNodes(), equalTo(Set.of(searchNodeId)));
+            } else {
+                assertBusy(() -> assertThat(reference.getSearchNodes(), equalTo(Set.of())));
+            }
+            assertThat(reference.isExternalReadersClosed(), is(false));
+        }
+    }
+
+    /**
+     * @param commitRef  the commit that was uploaded, whose files of a segment are in the merge blob instead of being added to the BCC
+     * @param otherFiles the files of the commit that are not in the merge blob
+     */
+    private record CommitReferencingMergeBlob(
+        StatelessCommitRef commitRef,
+        MergeBlob mergeBlob,
+        Map<String, BlobLocation> locations,
+        Set<String> otherFiles,
+        BlobReference reference
+    ) {}
+
+    /**
+     * Creates the merge blob of the files of a segment of a commit, then uploads that commit as if its files of this segment were
+     * not added to it but referenced from the merge blob (that is, as if the segment was a merged segment).
+     */
+    private CommitReferencingMergeBlob uploadCommitReferencingMergeBlob(FakeStatelessNode testHarness, byte[] segmentId) throws Exception {
+        final var commitState = testHarness.commitService.getSafe(testHarness.shardId);
+        final var commitRef = testHarness.generateIndexCommits(1).get(0);
+        final var mergedFiles = filesOfFirstSegment(commitRef);
+        final var mergeBlob = mergeBlob(segmentId);
+        final var locations = randomMergeBlobLocations(mergeBlob, mergedFiles);
+        final var reference = commitState.createBlobReference(mergeBlob, locations, Set.of());
+        // the merge blob is retained by its commits ref, the local readers and the search nodes
+        assertThat(reference.refCount(), equalTo(3));
+
+        final var otherFiles = Sets.difference(commitRef.getAdditionalFiles(), mergedFiles);
+        final var commitReferencingMergeBlob = new StatelessCommitRef(
+            testHarness.shardId,
+            new Engine.IndexCommitRef(commitRef, commitRef::close),
+            otherFiles,
+            primaryTerm,
+            0,
+            0
+        );
+        testHarness.commitService.onCommitCreation(commitReferencingMergeBlob);
+        testHarness.commitService.ensureMaxGenerationToUploadForFlush(testHarness.shardId, commitRef.getGeneration());
+        final var future = new PlainActionFuture<Void>();
+        testHarness.commitService.addListenerForUploadedGeneration(testHarness.shardId, commitRef.getGeneration(), future);
+        safeGet(future);
+        return new CommitReferencingMergeBlob(commitRef, mergeBlob, locations, otherFiles, reference);
+    }
+
+    /** The segment files of a commit that are not generational, for the segment of the first of them. */
+    private static Set<String> filesOfFirstSegment(StatelessCommitRef commitRef) {
+        final var candidates = commitRef.getAdditionalFiles()
+            .stream()
+            .filter(file -> file.startsWith(IndexFileNames.SEGMENTS) == false)
+            .filter(file -> StatelessCompoundCommit.isGenerationalFile(file) == false)
+            .collect(Collectors.toUnmodifiableSet());
+        assertThat(candidates, not(empty()));
+        final String segmentName = IndexFileNames.parseSegmentName(candidates.iterator().next());
+        return candidates.stream().filter(file -> IndexFileNames.parseSegmentName(file).equals(segmentName)).collect(Collectors.toSet());
+    }
+
+    /** The given files of a segment, stored back to back in the merge blob. */
+    private static Map<String, BlobLocation> randomMergeBlobLocations(MergeBlob mergeBlob, Set<String> files) {
+        final var locations = new HashMap<String, BlobLocation>();
+        long offset = 0L;
+        for (String file : files) {
+            final long length = randomLongBetween(1L, 1024L);
+            locations.put(file, new BlobLocation(mergeBlob, offset, length));
+            offset += length;
+        }
+        return locations;
+    }
+
+    private MergeBlob randomMergeBlob() {
+        return mergeBlob(randomSegmentId());
+    }
+
+    private MergeBlob mergeBlob(byte[] segmentId) {
+        return new MergeBlob(MergeBlob.blobName(segmentId), primaryTerm);
+    }
+
+    private static byte[] randomSegmentId() {
+        final byte[] segmentId = new byte[StringHelper.ID_LENGTH];
+        random().nextBytes(segmentId);
+        return segmentId;
+    }
+
+    /** Source of unique segment names, so that two merge blobs of a same shard never claim the same files. */
+    private static final AtomicInteger MERGED_SEGMENT_ORDINAL = new AtomicInteger(10_000);
+
+    /** The files of a merged segment that are stored back to back in the merge blob. */
+    private static Map<String, BlobLocation> randomMergeBlobLocations(MergeBlob mergeBlob) {
+        final var locations = new HashMap<String, BlobLocation>();
+        final String segmentName = "_" + Integer.toString(MERGED_SEGMENT_ORDINAL.getAndIncrement(), Character.MAX_RADIX);
+        long offset = 0L;
+        for (String extension : List.of(".cfs", ".cfe", ".si")) {
+            final long length = randomLongBetween(1L, 1024L);
+            locations.put(segmentName + extension, new BlobLocation(mergeBlob, offset, length));
+            offset += length;
+        }
+        return locations;
     }
 }

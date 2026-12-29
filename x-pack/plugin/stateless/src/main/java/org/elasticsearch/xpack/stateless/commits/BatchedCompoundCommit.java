@@ -244,7 +244,10 @@ public record BatchedCompoundCommit(PrimaryTermAndGeneration primaryTermAndGener
 
     public static void appendBCCGenerations(Set<PrimaryTermAndGeneration> primaryTermAndGenerations, StatelessCompoundCommit commit) {
         for (BlobLocation blobLocation : commit.commitFiles().values()) {
-            primaryTermAndGenerations.add(blobLocation.getBatchedCompoundCommitTermAndGeneration());
+            // TODO(merge-blobs) Ignoring merge blobs here until the feature is fully supported
+            if (blobLocation.blob() instanceof BccBlob bccBlob) {
+                primaryTermAndGenerations.add(bccBlob.termAndGeneration());
+            }
         }
     }
 }

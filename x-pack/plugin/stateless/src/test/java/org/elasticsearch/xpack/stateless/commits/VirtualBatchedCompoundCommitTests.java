@@ -9,15 +9,18 @@ package org.elasticsearch.xpack.stateless.commits;
 
 import org.apache.lucene.codecs.CodecUtil;
 import org.apache.lucene.index.CorruptIndexException;
+import org.apache.lucene.index.IndexFileNames;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.StringHelper;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.FilterStreamInput;
 import org.elasticsearch.common.lucene.store.BytesReferenceIndexInput;
+import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.CheckedSupplier;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Streams;
@@ -45,8 +48,10 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
+import static org.elasticsearch.xpack.stateless.StatelessPlugin.MERGE_BLOBS_ENABLED;
 import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
@@ -1119,6 +1124,135 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
     private static void assertEquals(BatchedCompoundCommit batchedCompoundCommit, BatchedCompoundCommit deserializedBatchedCompoundCommit) {
         assertNotSame(deserializedBatchedCompoundCommit, batchedCompoundCommit);
         assertThat(deserializedBatchedCompoundCommit, equalTo(batchedCompoundCommit));
+    }
+
+    /**
+     * The files of a merged segment that is already uploaded in a merge blob are referenced by the commit, they are not added to it,
+     * whatever the size of the merged segment is.
+     */
+    public void testFilesOfMergedSegmentUploadedInMergeBlobAreReferencedFromTheMergeBlob() throws IOException {
+        assumeTrue("merge blobs are not enabled", MERGE_BLOBS_ENABLED);
+        final long primaryTerm = randomLongBetween(1, 10);
+        try (var fakeNode = createFakeNode(primaryTerm)) {
+            final var commit = fakeNode.generateIndexCommits(1).getFirst();
+            final var mergedFiles = filesOfFirstSegment(commit);
+            final var mergeBlob = randomMergeBlob(randomLongBetween(1, primaryTerm));
+            final var mergeBlobLocations = mergeBlobLocations(mergeBlob, mergedFiles);
+            final var metadata = mergedSegmentMetadata(mergedFiles, randomLongBetween(1, Long.MAX_VALUE));
+
+            try (var vbcc = newVbccWithUploadedLocations(fakeNode, primaryTerm, commit, mergeBlobLocations::get)) {
+                assertTrue(vbcc.appendCommit(commit, randomBoolean(), metadata));
+
+                final var commitFiles = vbcc.lastCompoundCommit().commitFiles();
+                for (var entry : mergeBlobLocations.entrySet()) {
+                    assertThat(commitFiles.get(entry.getKey()), equalTo(entry.getValue()));
+                    assertThat(vbcc.getInternalLocations().keySet(), not(hasItem(entry.getKey())));
+                    assertThat(vbcc.getLastPendingCompoundCommit().getInternalFilesExcludingCopies(), not(hasItem(entry.getKey())));
+                }
+                // the other new files of the commit are added to it
+                for (String file : Sets.difference(commit.getAdditionalFiles(), mergedFiles)) {
+                    assertThat(vbcc.getInternalLocations().keySet(), hasItem(file));
+                }
+                // and the VBCC can be uploaded without the merged files
+                vbcc.freeze();
+                try (var stream = vbcc.getFrozenInputStreamForUpload()) {
+                    assertThat((long) stream.readAllBytes().length, equalTo(vbcc.getTotalSizeInBytes()));
+                }
+            }
+        }
+    }
+
+    /** The files of a merged segment that is not uploaded in a merge blob (no location is known for them) are added to the commit. */
+    public void testFilesOfMergedSegmentWithoutMergeBlobAreAddedToTheCommit() throws IOException {
+        assumeTrue("merge blobs are not enabled", MERGE_BLOBS_ENABLED);
+        final long primaryTerm = randomLongBetween(1, 10);
+        try (var fakeNode = createFakeNode(primaryTerm)) {
+            final var commit = fakeNode.generateIndexCommits(1).getFirst();
+            final var mergedFiles = filesOfFirstSegment(commit);
+            final var metadata = mergedSegmentMetadata(mergedFiles, randomLongBetween(1, Long.MAX_VALUE));
+
+            try (var vbcc = newVbccWithUploadedLocations(fakeNode, primaryTerm, commit, fileName -> null)) {
+                assertTrue(vbcc.appendCommit(commit, randomBoolean(), metadata));
+
+                for (String file : mergedFiles) {
+                    assertThat(vbcc.getInternalLocations().keySet(), hasItem(file));
+                }
+            }
+        }
+    }
+
+    /** The files of a segment that was not created by a merge are never looked up in a merge blob. */
+    public void testFilesOfSegmentThatIsNotMergedAreAddedToTheCommit() throws IOException {
+        final long primaryTerm = randomLongBetween(1, 10);
+        try (var fakeNode = createFakeNode(primaryTerm)) {
+            final var commit = fakeNode.generateIndexCommits(1).getFirst();
+
+            try (var vbcc = newVbccWithUploadedLocations(fakeNode, primaryTerm, commit, fileName -> {
+                throw new AssertionError("Unexpected call for " + fileName);
+            })) {
+                assertTrue(vbcc.appendCommit(commit, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
+
+                for (String file : commit.getAdditionalFiles()) {
+                    if (file.startsWith(IndexFileNames.SEGMENTS) == false) {
+                        assertThat(vbcc.getInternalLocations().keySet(), hasItem(file));
+                    }
+                }
+            }
+        }
+    }
+
+    private static VirtualBatchedCompoundCommit newVbccWithUploadedLocations(
+        FakeStatelessNode fakeNode,
+        long primaryTerm,
+        StatelessCommitRef commit,
+        Function<String, BlobLocation> uploadedBlobLocationsSupplier
+    ) {
+        return new VirtualBatchedCompoundCommit(
+            fakeNode.shardId,
+            fakeNode.indexingStore.directory(),
+            "node-id",
+            primaryTerm,
+            commit.getGeneration(),
+            uploadedBlobLocationsSupplier,
+            ESTestCase::randomNonNegativeLong,
+            fakeNode.sharedCacheService.getRegionSize(),
+            randomIntBetween(0, fakeNode.sharedCacheService.getRegionSize())
+        );
+    }
+
+    /** The new files of a commit that are not generational and not the segments file, for the segment of the first of them. */
+    private static Set<String> filesOfFirstSegment(StatelessCommitRef commit) {
+        final var candidates = commit.getAdditionalFiles()
+            .stream()
+            .filter(file -> file.startsWith(IndexFileNames.SEGMENTS) == false)
+            .filter(file -> StatelessCompoundCommit.isGenerationalFile(file) == false)
+            .collect(Collectors.toUnmodifiableSet());
+        assertThat(candidates, not(empty()));
+        final String segmentName = IndexFileNames.parseSegmentName(candidates.iterator().next());
+        return candidates.stream().filter(file -> IndexFileNames.parseSegmentName(file).equals(segmentName)).collect(Collectors.toSet());
+    }
+
+    private static LuceneSegmentsMetadata mergedSegmentMetadata(Set<String> segmentFiles, long sizeInBytes) {
+        final String segmentName = IndexFileNames.parseSegmentName(segmentFiles.iterator().next());
+        return new LuceneSegmentsMetadata(null, Map.of(segmentName, sizeInBytes));
+    }
+
+    private static MergeBlob randomMergeBlob(long primaryTerm) {
+        final byte[] segmentId = new byte[StringHelper.ID_LENGTH];
+        random().nextBytes(segmentId);
+        return new MergeBlob(MergeBlob.blobName(segmentId), primaryTerm);
+    }
+
+    /** The given files of a segment, stored back to back in the merge blob. */
+    private static Map<String, BlobLocation> mergeBlobLocations(MergeBlob mergeBlob, Set<String> files) {
+        final var locations = new HashMap<String, BlobLocation>();
+        long offset = 0L;
+        for (String file : files) {
+            final long length = randomLongBetween(1L, 1024L);
+            locations.put(file, new BlobLocation(mergeBlob, offset, length));
+            offset += length;
+        }
+        return locations;
     }
 
 }

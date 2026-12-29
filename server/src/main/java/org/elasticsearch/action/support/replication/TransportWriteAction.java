@@ -11,6 +11,7 @@ package org.elasticsearch.action.support.replication;
 
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.admin.indices.refresh.UnpromotableShardRefreshRequest;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.TransportActions;
 import org.elasticsearch.action.support.WriteRequest;
@@ -285,6 +286,8 @@ public abstract class TransportWriteAction<
         public final IndexShard primary;
         private final Logger logger;
         private final PostWriteRefresh postWriteRefresh;
+        @Nullable
+        private UnpromotableShardRefreshRequest unpromotableRequest;
 
         public WritePrimaryResult(
             ReplicaRequest request,
@@ -309,8 +312,9 @@ public abstract class TransportWriteAction<
              */
             new AsyncAfterWriteAction(primary, replicaRequest(), location, new RespondingWriteResult() {
                 @Override
-                public void onSuccess(boolean forcedRefresh) {
+                public void onSuccess(boolean forcedRefresh, @Nullable UnpromotableShardRefreshRequest unpromotableRequest) {
                     replicationResponse.setForcedRefresh(forcedRefresh);
+                    WritePrimaryResult.this.unpromotableRequest = unpromotableRequest;
                     listener.onResponse(null);
                 }
 
@@ -319,6 +323,15 @@ public abstract class TransportWriteAction<
                     listener.onFailure(ex);
                 }
             }, logger, postWriteRefresh).run();
+        }
+
+        @Override
+        public void runAfterPrimaryPermitReleased(ActionListener<Void> listener) {
+            if (unpromotableRequest == null) {
+                listener.onResponse(null);
+            } else {
+                postWriteRefresh.sendUnpromotableRequests(unpromotableRequest, listener);
+            }
         }
     }
 
@@ -352,7 +365,7 @@ public abstract class TransportWriteAction<
             } else {
                 new AsyncAfterWriteAction(replica, request, location, new RespondingWriteResult() {
                     @Override
-                    public void onSuccess(boolean forcedRefresh) {
+                    public void onSuccess(boolean forcedRefresh, @Nullable UnpromotableShardRefreshRequest unpromotableRequest) {
                         listener.onResponse(null);
                     }
 
@@ -383,8 +396,9 @@ public abstract class TransportWriteAction<
         /**
          * Called on successful processing of all post write actions
          * @param forcedRefresh <code>true</code> iff this write has caused a refresh
+         * @param unpromotableRequest the request for the search shards of a write with `refresh=true`, otherwise it's null
          */
-        void onSuccess(boolean forcedRefresh);
+        void onSuccess(boolean forcedRefresh, @Nullable UnpromotableShardRefreshRequest unpromotableRequest);
 
         /**
          * Called on failure if a post action failed.
@@ -412,6 +426,8 @@ public abstract class TransportWriteAction<
         private final Logger logger;
         private final PostWriteRefresh postWriteRefresh;
         private final TimeValue postWriteRefreshTimeout;
+        @Nullable
+        private UnpromotableShardRefreshRequest unpromotableRequest;
 
         AsyncAfterWriteAction(
             final IndexShard indexShard,
@@ -449,7 +465,7 @@ public abstract class TransportWriteAction<
                     if (refreshFailure.get() != null) {
                         respond.onFailure(refreshFailure.get());
                     } else {
-                        respond.onSuccess(refreshed.get());
+                        respond.onSuccess(refreshed.get(), unpromotableRequest);
                     }
                 }
             }
@@ -490,7 +506,10 @@ public abstract class TransportWriteAction<
                         request.getRefreshPolicy(),
                         indexShard,
                         location,
-                        refreshListener,
+                        refreshListener.delegateFailure((l, r) -> {
+                            unpromotableRequest = r.unpromotableRequest();
+                            l.onResponse(r.forced());
+                        }),
                         postWriteRefreshTimeout
                     );
                 } else {

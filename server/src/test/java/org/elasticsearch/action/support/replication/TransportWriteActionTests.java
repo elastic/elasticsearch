@@ -200,7 +200,9 @@ public class TransportWriteActionTests extends ESTestCase {
             result.runPostReplicationActions(listener.map(ignore -> result.replicationResponse));
 
             @SuppressWarnings({ "unchecked", "rawtypes" })
-            ArgumentCaptor<ActionListener<Boolean>> refreshListener = ArgumentCaptor.forClass((Class) ActionListener.class);
+            ArgumentCaptor<ActionListener<PostWriteRefresh.RefreshShardResult>> refreshListener = ArgumentCaptor.forClass(
+                (Class) ActionListener.class
+            );
             verify(testAction.postWriteRefresh).refreshShard(
                 eq(RefreshPolicy.IMMEDIATE),
                 eq(indexShard),
@@ -210,7 +212,7 @@ public class TransportWriteActionTests extends ESTestCase {
             );
 
             // Now we can fire the listener manually and we'll get a response
-            refreshListener.getValue().onResponse(true);
+            refreshListener.getValue().onResponse(new PostWriteRefresh.RefreshShardResult(true, null));
             assertEquals(true, listener.response.forcedRefresh);
         }));
     }
@@ -246,7 +248,9 @@ public class TransportWriteActionTests extends ESTestCase {
             assertNull(listener.response); // Haven't really responded yet
 
             @SuppressWarnings({ "unchecked", "rawtypes" })
-            ArgumentCaptor<ActionListener<Boolean>> refreshListener = ArgumentCaptor.forClass((Class) ActionListener.class);
+            ArgumentCaptor<ActionListener<PostWriteRefresh.RefreshShardResult>> refreshListener = ArgumentCaptor.forClass(
+                (Class) ActionListener.class
+            );
             verify(testAction.postWriteRefresh).refreshShard(
                 eq(RefreshPolicy.WAIT_UNTIL),
                 eq(indexShard),
@@ -257,7 +261,7 @@ public class TransportWriteActionTests extends ESTestCase {
 
             // Now we can fire the listener manually and we'll get a response
             boolean forcedRefresh = randomBoolean();
-            refreshListener.getValue().onResponse(forcedRefresh);
+            refreshListener.getValue().onResponse(new PostWriteRefresh.RefreshShardResult(forcedRefresh, null));
             assertEquals(forcedRefresh, listener.response.forcedRefresh);
         }));
     }

@@ -40,35 +40,52 @@ public class PostWriteRefresh {
         this.refreshExecutor = transportService.getThreadPool().executor(ThreadPool.Names.REFRESH);
     }
 
+    // `forced` on whether the write caused a refresh, and `unpromotableRequest` is not null for a `refresh=true` write that contains
+    // the request to sent to the search shards
+    record RefreshShardResult(boolean forced, @Nullable UnpromotableShardRefreshRequest unpromotableRequest) {}
+
     public void refreshShard(
         WriteRequest.RefreshPolicy policy,
         IndexShard indexShard,
         @Nullable Translog.Location location,
-        ActionListener<Boolean> listener,
+        ActionListener<RefreshShardResult> listener,
         @Nullable TimeValue postWriteRefreshTimeout
     ) {
         switch (policy) {
-            case NONE -> listener.onResponse(false);
-            case WAIT_UNTIL -> waitUntil(indexShard, location, new ActionListener<>() {
-                @Override
-                public void onResponse(Boolean forced) {
-                    if (location != null && indexShard.routingEntry().isSearchable() == false) {
-                        refreshUnpromotables(indexShard, location, listener, forced, postWriteRefreshTimeout);
-                    } else {
-                        listener.onResponse(forced);
+            case NONE -> listener.onResponse(new RefreshShardResult(false, null));
+            case WAIT_UNTIL -> {
+                final ActionListener<Boolean> forcedListener = listener.map(forced -> new RefreshShardResult(forced, null));
+                waitUntil(indexShard, location, new ActionListener<>() {
+                    @Override
+                    public void onResponse(Boolean forced) {
+                        if (location != null && indexShard.routingEntry().isSearchable() == false) {
+                            refreshUnpromotables(indexShard, location, forcedListener, forced, postWriteRefreshTimeout);
+                        } else {
+                            forcedListener.onResponse(forced);
+                        }
                     }
-                }
 
-                @Override
-                public void onFailure(Exception e) {
-                    listener.onFailure(e);
-                }
-            });
-            case IMMEDIATE -> immediate(indexShard, listener.delegateFailureAndWrap((l, r) -> {
+                    @Override
+                    public void onFailure(Exception e) {
+                        forcedListener.onFailure(e);
+                    }
+                });
+            }
+            case IMMEDIATE -> immediate(indexShard, listener.map(refreshResult -> {
                 if (indexShard.getReplicationGroup().getRoutingTable().unpromotableShards().size() > 0) {
-                    sendUnpromotableRequests(indexShard, r.generation(), true, l, postWriteRefreshTimeout);
+                    // built while we hold the primary permit because `getReplicationGroup` requires primary mode
+                    return new RefreshShardResult(
+                        true,
+                        new UnpromotableShardRefreshRequest(
+                            indexShard.getReplicationGroup().getRoutingTable(),
+                            refreshResult.primaryTerm(),
+                            refreshResult.generation(),
+                            true,
+                            postWriteRefreshTimeout
+                        )
+                    );
                 } else {
-                    l.onResponse(true);
+                    return new RefreshShardResult(true, null);
                 }
             }));
             default -> throw new IllegalArgumentException("unknown refresh policy: " + policy);
@@ -120,36 +137,32 @@ public class PostWriteRefresh {
                     .getThreadContext()
                     .stashWithOrigin(POST_WRITE_REFRESH_ORIGIN)
             ) {
-                sendUnpromotableRequests(indexShard, generation, forced, l, postWriteRefreshTimeout);
+                sendUnpromotableRequests(
+                    new UnpromotableShardRefreshRequest(
+                        indexShard.getReplicationGroup().getRoutingTable(),
+                        indexShard.getOperationPrimaryTerm(),
+                        generation,
+                        true,
+                        postWriteRefreshTimeout
+                    ),
+                    l.map(ignored -> forced)
+                );
             }
         }));
     }
 
-    private void sendUnpromotableRequests(
-        IndexShard indexShard,
-        long generation,
-        boolean wasForced,
-        ActionListener<Boolean> listener,
-        @Nullable TimeValue postWriteRefreshTimeout
-    ) {
-        UnpromotableShardRefreshRequest unpromotableReplicaRequest = new UnpromotableShardRefreshRequest(
-            indexShard.getReplicationGroup().getRoutingTable(),
-            indexShard.getOperationPrimaryTerm(),
-            generation,
-            true,
-            postWriteRefreshTimeout
-        );
+    void sendUnpromotableRequests(UnpromotableShardRefreshRequest request, ActionListener<Void> listener) {
         transportService.sendRequest(
             transportService.getLocalNode(),
             TransportUnpromotableShardRefreshAction.NAME,
-            unpromotableReplicaRequest,
+            request,
             TransportRequestOptions.EMPTY,
             new ActionListenerResponseHandler<>(
                 ActionListener.addTimeout(
-                    postWriteRefreshTimeout,
+                    request.getTimeout(),
                     transportService.getThreadPool(),
                     refreshExecutor,
-                    listener.safeMap(r -> wasForced)
+                    listener.safeMap(r -> null)
                 ),
                 in -> ActionResponse.Empty.INSTANCE,
                 refreshExecutor

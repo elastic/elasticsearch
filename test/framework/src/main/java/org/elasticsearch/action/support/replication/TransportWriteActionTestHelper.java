@@ -9,6 +9,7 @@
 package org.elasticsearch.action.support.replication;
 
 import org.apache.logging.log4j.Logger;
+import org.elasticsearch.action.admin.indices.refresh.UnpromotableShardRefreshRequest;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.translog.Translog;
@@ -32,7 +33,7 @@ public abstract class TransportWriteActionTestHelper {
         final CountDownLatch latch = new CountDownLatch(1);
         TransportWriteAction.RespondingWriteResult writerResult = new TransportWriteAction.RespondingWriteResult() {
             @Override
-            public void onSuccess(boolean forcedRefresh) {
+            public void onSuccess(boolean forcedRefresh, @Nullable UnpromotableShardRefreshRequest unpromotableRequest) {
                 latch.countDown();
             }
 

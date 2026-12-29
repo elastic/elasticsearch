@@ -411,6 +411,78 @@ public class Netty4HttpPipeliningHandlerTests extends ESTestCase {
         assertThat("the resume did not run as a scheduled task", renderedAfterScheduledTasks.get(), greaterThan(1));
     }
 
+    /**
+     * The watchdog must see a chunk that is rendered by the resumed write, as it did when the resume ran inside the writability callback
+     * of the write throttling handler.
+     */
+    public void testResumedRenderIsTrackedByTheWatchdog() {
+        final var watchdog = new ThreadWatchdog();
+        final var activityTracker = watchdog.getActivityTrackerForCurrentThread();
+        final var handler = new Netty4HttpPipeliningHandler(Integer.MAX_VALUE, httpServerTransport(), activityTracker, "http") {
+            @Override
+            protected void handlePipelinedRequest(ChannelHandlerContext ctx, Netty4HttpRequest pipelinedRequest) {
+                ctx.fireChannelRead(pipelinedRequest);
+            }
+        };
+        final EmbeddedChannel embeddedChannel = new EmbeddedChannel(handler);
+        embeddedChannel.writeInbound(createHttpRequest("/chunked"));
+        final Netty4HttpRequest request = embeddedChannel.readInbound();
+        final BytesReference chunk = new BytesArray(randomByteArrayOfLength(embeddedChannel.config().getWriteBufferHighWaterMark() + 1));
+        final ChunkedRestResponseBodyPart repeated = getRepeatedChunkResponseBody(randomIntBetween(3, 10), chunk);
+        final AtomicInteger rendered = new AtomicInteger();
+        // The names of the threads that the watchdog finds stuck, checked twice as a thread is only stuck if it made no progress in
+        // between.
+        final List<List<String>> stuckAtFirstCheck = new ArrayList<>();
+        final List<List<String>> stuckAtSecondCheck = new ArrayList<>();
+        final ChunkedRestResponseBodyPart body = new ChunkedRestResponseBodyPart() {
+            @Override
+            public boolean isPartComplete() {
+                return repeated.isPartComplete();
+            }
+
+            @Override
+            public boolean isLastPart() {
+                return repeated.isLastPart();
+            }
+
+            @Override
+            public void getNextPart(ActionListener<ChunkedRestResponseBodyPart> listener) {
+                repeated.getNextPart(listener);
+            }
+
+            @Override
+            public ReleasableBytesReference encodeChunk(int sizeHint, Recycler<BytesRef> recycler) throws IOException {
+                if (rendered.incrementAndGet() == 2) {
+                    // The first chunk after the one of the first write, so it is rendered by the resumed write. Only this one is checked:
+                    // the
+                    // watchdog keeps what it observed, so the next chunk of the same activity would be reported as stuck at the first
+                    // check.
+                    stuckAtFirstCheck.add(ThreadWatchdogHelper.getStuckThreadNames(watchdog));
+                    stuckAtSecondCheck.add(ThreadWatchdogHelper.getStuckThreadNames(watchdog));
+                }
+                return repeated.encodeChunk(sizeHint, recycler);
+            }
+
+            @Override
+            public String getResponseContentTypeString() {
+                return repeated.getResponseContentTypeString();
+            }
+        };
+        embeddedChannel.write(request.createResponse(RestStatus.OK, body), embeddedChannel.newPromise());
+        embeddedChannel.flush();
+
+        assertThat("the resumed write rendered a chunk", stuckAtSecondCheck, not(empty()));
+        for (var stuck : stuckAtFirstCheck) {
+            assertThat(stuck, empty());
+        }
+        for (var stuck : stuckAtSecondCheck) {
+            assertThat("the thread is active while the resumed write renders", stuck, equalTo(List.of(Thread.currentThread().getName())));
+        }
+        // thread is idle again
+        assertThat(ThreadWatchdogHelper.getStuckThreadNames(watchdog), empty());
+        assertThat(ThreadWatchdogHelper.getStuckThreadNames(watchdog), empty());
+    }
+
     /** The resume is scheduled when the channel becomes writable, and the channel can close before it runs. */
     public void testChannelClosedWhileResumeIsPending() {
         final List<Object> messagesSeen = new ArrayList<>();

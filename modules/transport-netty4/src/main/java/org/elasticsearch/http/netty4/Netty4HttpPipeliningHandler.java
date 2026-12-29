@@ -393,10 +393,18 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
             flushScheduled = true;
             ctx.executor().schedule(() -> {
                 flushScheduled = false;
+                // Tracked like the writability callback of the write throttling handler, so that the watchdog sees a render that stops
+                // making
+                // progress.
+                final boolean startedActivity = activityTracker.maybeStartActivity();
                 try {
                     doFlush(ctx);
                 } catch (IOException e) {
                     exceptionCaught(ctx, e);
+                } finally {
+                    if (startedActivity) {
+                        activityTracker.stopActivity();
+                    }
                 }
             }, 0, TimeUnit.NANOSECONDS);
         }

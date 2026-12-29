@@ -4377,6 +4377,65 @@ public class ExternalSourceResolverTests extends ESTestCase {
     }
 
     /**
+     * {@link ResolutionDemand#FULL_LISTING} (spec present only in {@code specsRequiringUnboundedListing}) keeps
+     * unbounded listing enumeration and warm unbounded-cache reuse without collecting eager per-file stats.
+     */
+    public void testFullListingDemandKeepsUnboundedListingAndDefersEagerStats() throws Exception {
+        String flatGlob = "s3://bucket/fulllisting/*/*.csv";
+        List<StorageEntry> flatFiles = new ArrayList<>();
+        Map<String, List<DatasetField>> schemas = new HashMap<>();
+        List<DatasetField> schema = List.of(attr("x", DataType.INTEGER));
+        for (int folder = 0; folder < 4; folder++) {
+            for (int f = 0; f < 3; f++) {
+                String path = String.format(Locale.ROOT, "s3://bucket/fulllisting/f%02d/part-%02d.csv", folder, f);
+                flatFiles.add(entry(path, 100));
+                schemas.put(path, schema);
+            }
+        }
+        CountingStorageProvider countingProvider = new CountingStorageProvider(Map.of("s3://bucket/fulllisting/", flatFiles), schemas);
+        AtomicInteger csvReads = new AtomicInteger();
+        StubFormatReader csvReader = csvStatsStubReader(schemas, csvReads);
+        CircuitBreaker wide = requestBreaker("1gb");
+        DataSourceModule module = csvDataSourceModule(countingProvider, csvReader, wide, false);
+
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            ExternalSourceResolver resolver = new ExternalSourceResolver(
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                module,
+                Settings.EMPTY,
+                cacheService
+            );
+            ExternalSourceSpec spec = new ExternalSourceSpec(
+                flatGlob,
+                Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+            );
+
+            // Cold unpaged FULL_LISTING lists all 12 files instead of the 1-file sample, while reading only the
+            // anchor file's metadata and marking stats partial.
+            PlainActionFuture<ExternalSourceResolution> coldFut = new PlainActionFuture<>();
+            resolver.resolve(List.of(spec), null, null, Set.of(), Set.of(spec), Set.of(), null, false, coldFut);
+            ExternalSourceResolution.ResolvedSource coldSrc = soleResolvedSource(coldFut.actionGet(), flatGlob);
+            assertEquals(12, coldSrc.fileList().fileCount());
+            assertFalse(coldSrc.fileList().isTruncated());
+            assertEquals(Boolean.TRUE, coldSrc.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
+            assertEquals("FULL_LISTING must not eagerly read every file's metadata", 1, csvReads.get());
+
+            // Warm paged FULL_LISTING reuses the cached UNBOUNDED listing with 0 extra list calls and 0 extra reads,
+            // and still leaves stats partial.
+            int listsBeforeWarm = countingProvider.listCallCount.get();
+            int readsBeforeWarm = csvReads.get();
+            PlainActionFuture<ExternalSourceResolution> warmFut = new PlainActionFuture<>();
+            resolver.resolve(List.of(spec), null, null, Set.of(), Set.of(spec), Set.of(), null, true, warmFut);
+            ExternalSourceResolution.ResolvedSource warmSrc = soleResolvedSource(warmFut.actionGet(), flatGlob);
+            assertEquals(12, warmSrc.fileList().fileCount());
+            assertFalse(warmSrc.fileList().isTruncated());
+            assertEquals(Boolean.TRUE, warmSrc.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
+            assertEquals("warm FULL_LISTING must reuse cached UNBOUNDED listing", listsBeforeWarm, countingProvider.listCallCount.get());
+            assertEquals("warm FULL_LISTING must not trigger eager metadata reads", readsBeforeWarm, csvReads.get());
+        }
+    }
+
+    /**
      * Two Phase-1 bounding refinements for paged text {@code EAGER_STATS}:
      * (1) When an {@code UNBOUNDED} listing is already cached, Phase 1 backs off to
      * {@code ListingExtents#UNBOUNDED} so warm dataset-aggregate cache hits stay intact with zero

@@ -2190,6 +2190,85 @@ public class ArrowResponseTests extends ESTestCase {
         }
     }
 
+    /** A source that can't be recognised as xcontent has nothing to convert to JSON, so it becomes null, like an empty one. */
+    public void testSourceSingleValuedUndetectableBytesRefBecomesNull() throws IOException {
+        BytesRef undetectable = new BytesRef("not a source");
+        BytesRefBlock block;
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(4)) {
+            block = builder.appendBytesRef(undetectable)
+                .appendBytesRef(new BytesRef("{\"a\":1}"))
+                .appendNull()
+                .appendBytesRef(undetectable)
+                .build();
+        }
+
+        ArrowResponse response = new ArrowResponse(List.of(new ArrowResponse.Column(DataType.SOURCE, "json")), List.of(new Page(block)));
+        try (
+            block;
+            ReleasableBytesReference bytes = serializeBlocksDirectly(response);
+            ArrowStreamReader reader = new ArrowStreamReader(bytes.streamInput(), ALLOCATOR);
+            VectorSchemaRoot root = reader.getVectorSchemaRoot()
+        ) {
+            assertFieldNodes(ArrowResponse.newFormatter(DataType.SOURCE), block, false, new ArrowFieldNode(4, 3));
+
+            assertTrue(reader.loadNextBatch());
+            VarCharVector vector = (VarCharVector) root.getVector("json");
+            assertEquals(4, vector.getValueCount());
+            assertEquals(3, vector.getNullCount());
+            assertTrue(vector.isNull(0));
+            assertFalse(vector.isNull(1));
+            assertEquals("{\"a\":1}", new String(vector.get(1), StandardCharsets.UTF_8));
+            assertTrue(vector.isNull(2));
+            assertTrue(vector.isNull(3));
+
+            assertFalse(reader.loadNextBatch());
+        }
+    }
+
+    /** In a multivalued position, undetectable sources are skipped, and a position left with no values becomes null. */
+    public void testSourceMultivaluedUndetectableBytesRefIsSkipped() throws IOException {
+        BytesRef undetectable = new BytesRef("not a source");
+        BytesRefBlock block;
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(6)) {
+            // Row 0: one undetectable value and one valid -> shrinks to 1 element
+            builder.beginPositionEntry().appendBytesRef(undetectable).appendBytesRef(new BytesRef("{\"a\":1}")).endPositionEntry();
+            // Row 1: only undetectable values -> becomes a null position
+            builder.beginPositionEntry().appendBytesRef(undetectable).appendBytesRef(undetectable).endPositionEntry();
+            // Row 2: single valid value -> 1 element list
+            builder.appendBytesRef(new BytesRef("{\"b\":2}"));
+            // Row 3: single undetectable value -> becomes a null position
+            builder.appendBytesRef(undetectable);
+            block = builder.build();
+        }
+
+        ArrowResponse response = new ArrowResponse(List.of(new ArrowResponse.Column(DataType.SOURCE, "json")), List.of(new Page(block)));
+        try (
+            block;
+            ReleasableBytesReference bytes = serializeBlocksDirectly(response);
+            ArrowStreamReader reader = new ArrowStreamReader(bytes.streamInput(), ALLOCATOR);
+            VectorSchemaRoot root = reader.getVectorSchemaRoot()
+        ) {
+            assertFieldNodes(ArrowResponse.newFormatter(DataType.SOURCE), block, true, new ArrowFieldNode(4, 2), new ArrowFieldNode(2, 0));
+
+            assertTrue(reader.loadNextBatch());
+            ListVector listVector = (ListVector) root.getVector("json");
+            assertEquals(4, listVector.getValueCount());
+            assertEquals(2, listVector.getNullCount());
+            assertListLayout(listVector, 0, 1, 1, 2, 2);
+            assertFalse(listVector.isNull(0));
+            assertTrue(listVector.isNull(1));
+            assertFalse(listVector.isNull(2));
+            assertTrue(listVector.isNull(3));
+
+            VarCharVector dataVector = (VarCharVector) listVector.getDataVector();
+            assertEquals(2, dataVector.getValueCount());
+            assertEquals("{\"a\":1}", new String(dataVector.get(0), StandardCharsets.UTF_8));
+            assertEquals("{\"b\":2}", new String(dataVector.get(1), StandardCharsets.UTF_8));
+
+            assertFalse(reader.loadNextBatch());
+        }
+    }
+
     public void testTransformedBytesRefSkipsConverterOnEmptyValues() {
         AtomicInteger conversionCount = new AtomicInteger();
         var formatter = new BytesRefArrowFormatter.TransformedBytesRef(

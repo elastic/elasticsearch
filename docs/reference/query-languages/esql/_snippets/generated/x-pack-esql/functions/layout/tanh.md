@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/tanh.svg
-:alt: Embedded
+:alt: Syntax diagram for the TANH function
 :class: text-center
 :::
+
+```esql
+TANH(number)
+```
 
 
 :::{include} ../parameters/tanh.md

@@ -38,9 +38,9 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
@@ -49,6 +49,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.NodeByteBudgetService;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
@@ -84,6 +85,8 @@ import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
@@ -113,6 +116,8 @@ public class ParquetPreWarmReleaseTests extends ESTestCase {
     private static final List<String> CATEGORY = List.of("category");
     /** {@code id} is projection-only and much larger than the predicate column, so the iterator reads in two phases. */
     private static final List<String> CATEGORY_AND_ID = List.of("category", "id");
+    /** The cap {@code ExternalSourceDrainUtils#tryAdvanceOrPark} asserts on: a reader that reaches it is stuck, not slow. */
+    private static final int MAX_EMPTY_READS_IN_A_ROW = 64;
 
     private ExecutorService asyncIo;
     private LimitedBreaker breaker;
@@ -247,7 +252,7 @@ public class ParquetPreWarmReleaseTests extends ESTestCase {
         byte[] file = parquetFile(57_344, 512 * 1024);
         ParquetIoWatermark watermark = new ParquetIoWatermark(1024L * 1024 * 1024);
         CountingAsyncStorage storage = new CountingAsyncStorage(file, asyncIo);
-        ReferenceAttribute category = keyword("category");
+        DatasetField category = datasetColumn("category", DataType.KEYWORD, false);
         long rangeEnd = ParquetFormatReader.DEFAULT_ROW_GROUP_MACRO_SPLIT_TARGET_BYTES;
         long used;
         try (
@@ -394,6 +399,118 @@ public class ParquetPreWarmReleaseTests extends ESTestCase {
             consumeOnePage(iter);
         }
         assertLedgerClear(watermark, budget);
+    }
+
+    /**
+     * An iterator that is ready but empty twice in a row has not ended: only {@link CloseableIterator#isExhausted()} says so.
+     */
+    public void testReadyButEmptyTwiceIsNotEndOfStream() throws Exception {
+        AtomicIntegerArray rows = new AtomicIntegerArray(1);
+        consume(readyButEmptyTwice(), rows, new AtomicLongArray(1), false, 0, new AtomicBoolean(), new AtomicLong(), "scripted");
+        assertEquals(EXPECTED_ROWS, rows.get(0));
+        assertEquals(EXPECTED_ROWS, drain(readyButEmptyTwice()).rows());
+        consumeOnePage(readyButEmptyTwice());
+    }
+
+    /**
+     * A ready iterator that returns nothing for as many reads as the cap allows fails the drain. Its page comes one read
+     * later, so a drain without the cap returns and this test fails instead of spinning.
+     */
+    public void testStuckIteratorFailsTheDrain() {
+        int pageAfterCap = MAX_EMPTY_READS_IN_A_ROW + 1;
+        AssertionError e = expectThrows(AssertionError.class, () -> drain(emptyUntilAdvance(pageAfterCap)));
+        assertThat(e.getMessage(), containsString("ready, empty and not exhausted"));
+        e = expectThrows(AssertionError.class, () -> consumeOnePage(emptyUntilAdvance(pageAfterCap)));
+        assertThat(e.getMessage(), containsString("ready, empty and not exhausted"));
+    }
+
+    /**
+     * A wait on I/O starts the count again: two runs of empty reads, each one short of the cap, with pending I/O between
+     * them still reach the page.
+     */
+    public void testWaitOnIoRestartsTheCount() {
+        int waitAt = MAX_EMPTY_READS_IN_A_ROW;
+        int pageAt = 2 * MAX_EMPTY_READS_IN_A_ROW;
+        assertEquals(EXPECTED_ROWS, drain(emptyUntilAdvance(pageAt, waitAt)).rows());
+        consumeOnePage(emptyUntilAdvance(pageAt, waitAt));
+    }
+
+    /**
+     * No read comes while I/O that lands on another thread is pending: the scripted iterator fails such a read.
+     */
+    public void testNoReadWhileIoIsPending() {
+        assertEquals(EXPECTED_ROWS, drain(emptyUntilAdvance(2, 1, asyncIo)).rows());
+        consumeOnePage(emptyUntilAdvance(2, 1, asyncIo));
+    }
+
+    private static CloseableIterator<Page> readyButEmptyTwice() {
+        return emptyUntilAdvance(3);
+    }
+
+    /** Always ready; {@code tryAdvance()} number {@code pageAt} returns the only page, of {@link #EXPECTED_ROWS} rows. */
+    private static CloseableIterator<Page> emptyUntilAdvance(int pageAt) {
+        return emptyUntilAdvance(pageAt, 0);
+    }
+
+    /** {@code tryAdvance()} number {@code waitAt} leaves it not ready for one {@code waitForReady()} call; 0 for never. */
+    private static CloseableIterator<Page> emptyUntilAdvance(int pageAt, int waitAt) {
+        return emptyUntilAdvance(pageAt, waitAt, null);
+    }
+
+    /** With an {@code io}, that wait ends when the task given to {@code io} runs, not on a {@code waitForReady()} call. */
+    private static CloseableIterator<Page> emptyUntilAdvance(int pageAt, int waitAt, @Nullable Executor io) {
+        return new CloseableIterator<>() {
+            private int advances;
+            private SubscribableListener<Void> ready = SubscribableListener.newSucceeded(null);
+            private boolean askedOnce;
+
+            @Override
+            public SubscribableListener<Void> waitForReady() {
+                if (io == null && ready.isDone() == false) {
+                    if (askedOnce) {
+                        // the I/O lands by the second call
+                        ready.onResponse(null);
+                    }
+                    askedOnce = true;
+                }
+                return ready;
+            }
+
+            @Override
+            public Page tryAdvance() {
+                if (ready.isDone() == false) {
+                    throw new AssertionError("read while waiting on I/O");
+                }
+                advances++;
+                if (advances == waitAt) {
+                    SubscribableListener<Void> pending = new SubscribableListener<>();
+                    ready = pending;
+                    askedOnce = false;
+                    if (io != null) {
+                        io.execute(() -> pending.onResponse(null));
+                    }
+                }
+                return advances == pageAt ? new Page(EXPECTED_ROWS) : null;
+            }
+
+            @Override
+            public boolean isExhausted() {
+                return advances >= pageAt;
+            }
+
+            @Override
+            public boolean hasNext() {
+                throw new AssertionError("drain loops must not call hasNext");
+            }
+
+            @Override
+            public Page next() {
+                throw new AssertionError("drain loops must not call next");
+            }
+
+            @Override
+            public void close() {}
+        };
     }
 
     private record RunResult(
@@ -564,19 +681,13 @@ public class ParquetPreWarmReleaseTests extends ESTestCase {
             }
             Page page = iter.tryAdvance();
             if (page == null) {
-                if (iter.waitForReady().isDone() == false) {
-                    continue;
-                }
-                page = iter.tryAdvance();
-                if (page == null) {
-                    if (iter.waitForReady().isDone() == false) {
-                        continue;
-                    }
+                if (iter.waitForReady().isDone() && iter.isExhausted()) {
                     if (rows.get(idx) != EXPECTED_ROWS) {
                         throw new AssertionError(label + " iterator " + idx + " ended after " + rows.get(idx) + " rows");
                     }
                     return;
                 }
+                continue;
             }
             rows.addAndGet(idx, page.getPositionCount());
             peakBreaker.accumulateAndGet(breaker.getUsed(), Math::max);
@@ -595,25 +706,27 @@ public class ParquetPreWarmReleaseTests extends ESTestCase {
     private static DrainResult drain(CloseableIterator<Page> iter, boolean sumId) {
         int rows = 0;
         long idSum = 0L;
+        int emptyReads = 0;
         while (true) {
             SubscribableListener<Void> ready = iter.waitForReady();
             if (ready.isDone() == false) {
                 safeAwait(ready, TimeValue.timeValueSeconds(30));
+                emptyReads = 0;
                 continue;
             }
             Page page = iter.tryAdvance();
             if (page == null) {
                 if (iter.waitForReady().isDone() == false) {
+                    emptyReads = 0;
                     continue;
                 }
-                page = iter.tryAdvance();
-                if (page == null) {
-                    if (iter.waitForReady().isDone() == false) {
-                        continue;
-                    }
+                if (iter.isExhausted()) {
                     return new DrainResult(rows, idSum);
                 }
+                failIfStuck(++emptyReads);
+                continue;
             }
+            emptyReads = 0;
             rows += page.getPositionCount();
             if (sumId) {
                 idSum += sumIdColumn(page);
@@ -631,27 +744,34 @@ public class ParquetPreWarmReleaseTests extends ESTestCase {
     }
 
     private static void consumeOnePage(CloseableIterator<Page> iter) {
+        int emptyReads = 0;
         while (true) {
             SubscribableListener<Void> ready = iter.waitForReady();
             if (ready.isDone() == false) {
                 safeAwait(ready, TimeValue.timeValueSeconds(30));
+                emptyReads = 0;
                 continue;
             }
             Page page = iter.tryAdvance();
             if (page == null) {
                 if (iter.waitForReady().isDone() == false) {
+                    emptyReads = 0;
                     continue;
                 }
-                page = iter.tryAdvance();
-                if (page == null) {
-                    if (iter.waitForReady().isDone() == false) {
-                        continue;
-                    }
+                if (iter.isExhausted()) {
                     throw new AssertionError("expected at least one page");
                 }
+                failIfStuck(++emptyReads);
+                continue;
             }
             page.releaseBlocks();
             return;
+        }
+    }
+
+    private static void failIfStuck(int emptyReadsInARow) {
+        if (emptyReadsInARow >= MAX_EMPTY_READS_IN_A_ROW) {
+            throw new AssertionError("iterator stayed ready, empty and not exhausted for " + emptyReadsInARow + " reads in a row");
         }
     }
 
@@ -693,10 +813,10 @@ public class ParquetPreWarmReleaseTests extends ESTestCase {
         ParquetReaderCounters counters,
         boolean extraPredicate
     ) throws IOException {
-        ReferenceAttribute category = keyword("category");
-        List<Attribute> schema = new ArrayList<>();
+        DatasetField category = datasetColumn("category", DataType.KEYWORD, false);
+        List<DatasetField> schema = new ArrayList<>();
         for (String name : projection) {
-            schema.add(name.equals("id") ? new ReferenceAttribute(Source.EMPTY, "id", DataType.INTEGER) : category);
+            schema.add(name.equals("id") ? datasetColumn("id", DataType.INTEGER, false) : category);
         }
         var builder = FormatReadContext.builder().projectedColumns(projection).readSchema(schema).batchSize(64);
         if (counters != null) {

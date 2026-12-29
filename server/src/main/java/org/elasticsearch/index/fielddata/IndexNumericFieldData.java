@@ -9,6 +9,7 @@
 
 package org.elasticsearch.index.fielddata;
 
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.SortedNumericSelector;
 import org.apache.lucene.search.SortedNumericSortField;
@@ -81,6 +82,15 @@ public abstract class IndexNumericFieldData implements IndexFieldData<LeafNumeri
     public abstract NumericType getNumericType();
 
     /**
+     * The longs the segment stores for this field, as {@code SORTED_NUMERIC} doc values would hold them, without converting
+     * them to the field's value type. Slicing hashes these, so a field's layout must not change which slice a document lands in.
+     * Override when the field's doc values are not {@code SORTED_NUMERIC}.
+     */
+    public SortedNumericLongValues storedLongValues(LeafReader reader) throws IOException {
+        return SortedNumericLongValues.getLongValues(getFieldName(), reader);
+    }
+
+    /**
      * Returns the {@link SortField} to used for sorting.
      * Values are casted to the provided <code>targetNumericType</code> type if it doesn't
      * match the field's <code>numericType</code>.
@@ -118,7 +128,7 @@ public abstract class IndexNumericFieldData implements IndexFieldData<LeafNumeri
         XFieldComparatorSource source = comparatorSource(targetNumericType, missingValue, sortMode, nested);
         if (useNativeSortField == false || sortRequiresCustomComparator()) {
             SortField sortField = new SortField(getFieldName(), source, reverse);
-            sortField.setOptimizeSortWithPoints(optimizeSortWithPoints && canUseOptimizedSort(indexType()));
+            sortField.setOptimizeSortWithPoints(optimizeSortWithPoints && canUseOptimizedSort());
             return sortField;
         }
 
@@ -145,12 +155,13 @@ public abstract class IndexNumericFieldData implements IndexFieldData<LeafNumeri
             selectorType,
             missingObject
         );
-        sortField.setOptimizeSortWithPoints(optimizeSortWithPoints && canUseOptimizedSort(indexType()));
+        sortField.setOptimizeSortWithPoints(optimizeSortWithPoints && canUseOptimizedSort());
         return sortField;
     }
 
-    private static boolean canUseOptimizedSort(IndexType indexType) {
-        return indexType.hasPoints() || indexType.hasDocValuesSkipper();
+    /** Whether a sort on the field can skip the documents that can't compete, which takes points or a doc values skipper. */
+    protected boolean canUseOptimizedSort() {
+        return indexType().hasPoints() || indexType().hasDocValuesSkipper();
     }
 
     /**

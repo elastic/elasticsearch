@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.apache.logging.log4j.Level;
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.cluster.ClusterStateApplier;
@@ -93,7 +94,7 @@ public class ExternalWorkerFirstStateIT extends AbstractExternalDataSourceIT {
      */
     public static class ParkFirstApplyPlugin extends Plugin {
         private static final Logger PARK_LOGGER = LogManager.getLogger(ParkFirstApplyPlugin.class);
-        static final Setting<Boolean> PARK = Setting.boolSetting(
+        public static final Setting<Boolean> PARK = Setting.boolSetting(
             "test.esql.park_first_cluster_state_apply",
             false,
             Setting.Property.NodeScope
@@ -102,16 +103,16 @@ public class ExternalWorkerFirstStateIT extends AbstractExternalDataSourceIT {
         private static volatile CountDownLatch parked = new CountDownLatch(1);
         private static volatile CountDownLatch release = new CountDownLatch(1);
 
-        static void arm() {
+        public static void arm() {
             parked = new CountDownLatch(1);
             release = new CountDownLatch(1);
         }
 
-        static void awaitParked() {
+        public static void awaitParked() {
             safeAwait(parked);
         }
 
-        static void releaseApplier() {
+        public static void releaseApplier() {
             release.countDown();
         }
 
@@ -423,6 +424,9 @@ public class ExternalWorkerFirstStateIT extends AbstractExternalDataSourceIT {
                 TestDataSourceConnectionAction.INSTANCE,
                 new TestDataSourceConnectionAction.Request("test", Map.of())
             ).actionGet(TIMEOUT);
+        } catch (ElasticsearchStatusException e) {
+            // The "test" type has no probe factory, so every node reports a failure and the call is a 400. Only the fan-out matters here.
+            assertEquals(RestStatus.BAD_REQUEST, e.status());
         } finally {
             transport.clearAllRules();
         }

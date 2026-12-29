@@ -56,6 +56,12 @@ public abstract class PositionToXContent {
     }
 
     public XContentBuilder positionToXContent(XContentBuilder builder, ToXContent.Params params, int position) throws IOException {
+        if (builder.isFilteredOut()) {
+            // A response filtered with filter_path drops this value. Do not render it: for a _source or _unmapped_fields value that would
+            // be
+            // parsing it token by token on the network thread only to drop it.
+            return builder;
+        }
         if (block.isNull(position)) {
             return builder.nullValue();
         }
@@ -295,8 +301,10 @@ public abstract class PositionToXContent {
                     return builder.value(TimeSeriesIdFieldMapper.encodeTsid(bytesRef));
                 }
             };
-            case DATE_PERIOD, TIME_DURATION, DOC_DATA_TYPE, SHORT, BYTE, OBJECT, FLOAT, HALF_FLOAT, SCALED_FLOAT, PARTIAL_AGG ->
-                throw new IllegalArgumentException("can't convert values of type [" + columnInfo.type() + "]");
+            case DATE_PERIOD, TIME_DURATION, DOC_DATA_TYPE, SHORT, BYTE, OBJECT, FLOAT, HALF_FLOAT, SCALED_FLOAT, PARTIAL_AGG,
+                TIME_SERIES_METADATA_DATA_TYPE, NESTED -> throw new IllegalArgumentException(
+                    "can't convert values of type [" + columnInfo.type() + "]"
+                );
         };
     }
 }

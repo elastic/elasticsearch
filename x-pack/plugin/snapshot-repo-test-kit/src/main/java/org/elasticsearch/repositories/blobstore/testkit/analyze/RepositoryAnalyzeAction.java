@@ -129,7 +129,7 @@ public class RepositoryAnalyzeAction extends HandledTransportAction<RepositoryAn
         new BlobAnalyzeAction(transportService, clusterService.getSettings(), actionFilters, repositoriesService);
         new BlobOverwriteAction(transportService, actionFilters, repositoriesService);
         new GetBlobChecksumAction(transportService, actionFilters, repositoriesService);
-        new ContendedRegisterAnalyzeAction(transportService, actionFilters, repositoriesService);
+        new ContendedRegisterAnalyzeAction(transportService, clusterService.getSettings(), actionFilters, repositoriesService);
         new UncontendedRegisterAnalyzeAction(transportService, actionFilters, repositoriesService);
     }
 

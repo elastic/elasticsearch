@@ -67,6 +67,7 @@ public class Values extends UnaryAggregateFunction implements ToAggregator, AnyN
         Map.entry(DataType.GEO_SHAPE, ValuesBytesRefAggregatorFunctionSupplier::new),
         Map.entry(DataType.CARTESIAN_SHAPE, ValuesBytesRefAggregatorFunctionSupplier::new),
         Map.entry(DataType.FLATTENED, ValuesBytesRefAggregatorFunctionSupplier::new),
+        Map.entry(DataType.TIME_SERIES_METADATA_DATA_TYPE, ValuesBytesRefAggregatorFunctionSupplier::new),
         Map.entry(DataType.GEOHASH, ValuesLongAggregatorFunctionSupplier::new),
         Map.entry(DataType.GEOTILE, ValuesLongAggregatorFunctionSupplier::new),
         Map.entry(DataType.GEOHEX, ValuesLongAggregatorFunctionSupplier::new),
@@ -98,7 +99,7 @@ public class Values extends UnaryAggregateFunction implements ToAggregator, AnyN
             "unsigned_long",
             "version" },
         appliesTo = {
-            @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.PREVIEW, version = "8.14.0"),
+            @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.PREVIEW, version = "9.0.0"),
             @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.GA, version = "9.4.0"), },
         briefSummary = "Returns unique deduplicated values as a multivalued field.",
         description = """

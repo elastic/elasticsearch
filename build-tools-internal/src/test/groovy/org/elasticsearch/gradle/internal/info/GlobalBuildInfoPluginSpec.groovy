@@ -121,6 +121,18 @@ class GlobalBuildInfoPluginSpec extends AbstractProjectBuilderPluginSpec {
         ex.message.contains("org.elasticsearch.build.branches-file-location")
     }
 
+    def "runtime.java '#runtimeJava' resolves to '#expected' with bundled JDK 27"() {
+        expect:
+        GlobalBuildInfoPlugin.resolveNextRuntimeJava(runtimeJava, "27") == expected
+
+        where:
+        runtimeJava | expected
+        "next"      | "28"
+        "next-pre"  | "28-pre"
+        "25"        | "25"
+        "28-pre"    | "28-pre"
+    }
+
     String branchesJson(List<DevelopmentBranch> branches) {
         Map<String, Object> branchesFileContent = [
             branches: branches.collect { branch ->

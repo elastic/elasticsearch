@@ -951,6 +951,7 @@ public class OpenAiServiceTests extends InferenceServiceTestCase {
                             },
                             "configurations": {
                                 "api_key": {
+                                    "authentication_method": "api_key",
                                     "description": "The OpenAI API authentication key. For more details about generating OpenAI API keys, refer to the https://platform.openai.com/account/api-keys. You must provide exactly one of API key or OAuth2 client secret.",
                                     "label": "API Key",
                                     "required": false,
@@ -969,6 +970,7 @@ public class OpenAiServiceTests extends InferenceServiceTestCase {
                                     "supported_task_types": ["text_embedding", "completion", "chat_completion", "embedding"]
                                 },
                                 "token_url": {
+                                    "authentication_method": "oauth2",
                                     "description": "The absolute URL of the OAuth2 token endpoint.",
                                     "label": "OAuth2 Token URL",
                                     "required": false,
@@ -1023,6 +1025,7 @@ public class OpenAiServiceTests extends InferenceServiceTestCase {
                                     "supported_task_types": ["text_embedding", "completion", "chat_completion", "embedding"]
                                 },
                                 "client_secret": {
+                                    "authentication_method": "oauth2",
                                     "description": "You must provide exactly one of API key or OAuth2 client secret.",
                                     "label": "OAuth2 Client Secret",
                                     "required": false,
@@ -1032,6 +1035,7 @@ public class OpenAiServiceTests extends InferenceServiceTestCase {
                                     "supported_task_types": ["text_embedding", "completion", "chat_completion", "embedding"]
                                 },
                                 "client_id": {
+                                    "authentication_method": "oauth2",
                                     "description": "ID of application registered with the authorization server.",
                                     "label": "OAuth2 Client ID",
                                     "required": false,
@@ -1046,6 +1050,7 @@ public class OpenAiServiceTests extends InferenceServiceTestCase {
                                     ]
                                 },
                                 "scopes": {
+                                    "authentication_method": "oauth2",
                                     "description": "The permissions that the application is requesting.",
                                     "label": "OAuth2 Scopes",
                                     "required": false,

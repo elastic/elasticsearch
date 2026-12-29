@@ -64,6 +64,12 @@
         "created_by": {
           "type": "keyword"
         },
+        "created_by_id": {
+          "type": "keyword"
+        },
+        "created_by_api_key_id": {
+          "type": "keyword"
+        },
         "created_at": {
           "type": "date"
         },

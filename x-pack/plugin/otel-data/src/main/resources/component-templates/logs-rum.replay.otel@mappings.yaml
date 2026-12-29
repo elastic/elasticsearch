@@ -1,0 +1,20 @@
+---
+version: ${xpack.oteldata.template.version}
+_meta:
+  description: Default mappings for OpenTelemetry RUM session replay logs
+  managed: true
+template:
+  mappings:
+    # otel@mappings sets dynamic: false, which columnar modes ignore with a warning.
+    # Unmapped fields are mapped either way to keep them in synthetic _source.
+    dynamic: true
+    properties:
+      # Replay payloads are read back through the message alias but never searched.
+      # Object notation matches logs-otel@mappings, so @custom can override it with
+      # either body.properties.text or a dotted body.text key.
+      body:
+        type: object
+        properties:
+          text:
+            type: text
+            index: false

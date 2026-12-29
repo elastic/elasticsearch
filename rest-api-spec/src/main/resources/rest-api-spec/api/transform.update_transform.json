@@ -1,7 +1,7 @@
 {
   "transform.update_transform": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-transform-update-transform",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-transform-update-transform",
       "description": "Update a transform"
     },
     "stability": "stable",

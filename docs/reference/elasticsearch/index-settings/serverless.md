@@ -35,6 +35,10 @@ This page lists the {{es}} index settings available in {{serverless-full}} proje
 * [`index.blocks.write`](./index-block.md#index-blocks-write)
 * [`index.blocks.metadata`](./index-block.md#index-blocks-metadata)
 
+### Merge settings
+
+* [`index.merge.policy.type`](./merge.md#index-merge-policy-type)
+
 ### Field and mapping related settings
 
 * [`index.mapping.coerce`](../mapping-reference/coerce.md#coerce-setting)

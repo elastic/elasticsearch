@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168163
+summary: Plan pushed-filter LIMIT as a full scan
+type: enhancement

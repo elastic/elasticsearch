@@ -242,23 +242,13 @@ final class AshUtils {
         return refineSubspace(c, n, k, bT, MAX_MULTIPLIES, executor);
     }
 
-    /**
-     * Extends {@code have} orthonormal rows to {@code want} orthonormal rows: the extra rows are random directions
-     * orthogonal to the first ones, which keep their span.
-     *
-     * @param bT   the {@code have} orthonormal vectors, one per row, row-major {@code (have x n)}
-     * @param n    the length of each vector
-     * @param have the number of vectors supplied
-     * @param want the number of vectors required, at most {@code n}
-     * @return the {@code want} orthonormal vectors, row-major {@code (want x n)}
-     */
-    public static float[] completeBasis(float[] bT, int n, int have, int want, Random random, TaskExecutor executor) {
-        assert bT.length == have * n;
-        assert have <= want && want <= n;
-        float[] full = Arrays.copyOf(bT, want * n);
-        randomGaussians(random, full, have * n, (want - have) * n);
-        orthonormalizeRows(full, n, want, executor);
-        return full;
+    /** The sum of the diagonal of a square row-major matrix: the total energy, for a second-moment matrix. */
+    static double trace(float[] matrix, int n) {
+        double trace = 0;
+        for (int i = 0; i < n; i++) {
+            trace += matrix[i * n + i];
+        }
+        return trace;
     }
 
     /**
@@ -278,18 +268,17 @@ final class AshUtils {
      * @param n             the matrix dimension
      * @param k             the size of the subspace
      * @param bT            the starting orthonormal basis, row-major {@code (k x n)}. Overwritten with the result
-     * @param maxMultiplies the most multiplications by {@code c} to perform
-     * @return {@code bT}, refined, and orthonormal; or {@code bT} as it was given if the matrix has no energy
+     * @param maxMultiplies the most multiplications by {@code c} to perform, at least one
+     * @return {@code bT}, refined, and orthonormal, or as it was given if the matrix has no energy
      */
     public static float[] refineSubspace(float[] c, int n, int k, float[] bT, int maxMultiplies, TaskExecutor executor) {
         assert c.length == n * n;
         assert bT.length == n * k;
-        double trace = 0;
-        for (int i = 0; i < n; i++) {
-            trace += c[i * n + i];
-        }
+        assert maxMultiplies > 0;
+        double trace = trace(c, n);
         if (trace <= 0) {
-            return bT; // the matrix is zero, so every subspace captures the same (no) energy and there is nothing to refine
+            // the matrix is zero, so every subspace captures the same (no) energy and there is nothing to refine
+            return bT;
         }
         float[] b = new float[n * k];
         float[] cb = new float[n * k];
@@ -300,14 +289,8 @@ final class AshUtils {
             ESVectorUtil.matrixMultiply(c, b, n, n, k, cb, executor);   // C @ B (n x k)
             multiplies++;
 
-            // tr(B^T C B), as a fraction of tr(C): the dot product of B and C B, a row at a time. Each row is a dot
-            // product on the vectorized primitive, in float; the rows are summed in double. A single float dot product
-            // over all n * k terms is not accurate enough, since the stopping tolerance is finer than its error
-            double energy = 0;
-            for (int i = 0; i < n; i++) {
-                energy += ESVectorUtil.dotProduct(b, i * k, cb, i * k, k);
-            }
-            energy /= trace;
+            double captured = capturedEnergy(b, cb, n, k);
+            double energy = captured / trace;
             if (energy - previousEnergy < ENERGY_GAIN_TOLERANCE) {
                 break; // bT is orthonormal, and the last cycle did not improve it enough to matter
             }
@@ -324,6 +307,30 @@ final class AshUtils {
             orthonormalizeRows(bT, n, k, executor);
         }
         return bT;
+    }
+
+    /**
+     * The energy {@code tr(B^T C B)} of the symmetric matrix {@code c} that the subspace spanned by the orthonormal rows of
+     * {@code bT}, row-major {@code (k x n)}, retains.
+     */
+    static double retainedEnergy(float[] c, float[] bT, int n, int k, TaskExecutor executor) {
+        float[] b = new float[n * k];
+        ESVectorUtil.transposeMatrix(bT, k, n, b);
+        float[] cb = new float[n * k];
+        ESVectorUtil.matrixMultiply(c, b, n, n, k, cb, executor);
+        return capturedEnergy(b, cb, n, k);
+    }
+
+    /**
+     * {@code tr(B^T C B)} from {@code B} and {@code C B}, both (n x k) row-major: a float dot product per row, summed in
+     * double, as one float dot product over all n * k terms is less accurate than the tolerances it is compared with.
+     */
+    private static double capturedEnergy(float[] b, float[] cb, int n, int k) {
+        double energy = 0;
+        for (int i = 0; i < n; i++) {
+            energy += ESVectorUtil.dotProduct(b, i * k, cb, i * k, k);
+        }
+        return energy;
     }
 
     /**

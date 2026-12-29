@@ -1,0 +1,8 @@
+FROM all_types
+| SORT long DESC
+| LIMIT 100
+| EVAL k = integer * 2
+| EVAL s = V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265]) + k
+| SORT s DESC, long
+| LIMIT 10
+| KEEP long, s

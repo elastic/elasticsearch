@@ -11,6 +11,7 @@ import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.datasources.cache.CountingInputStream;
 import org.elasticsearch.xpack.esql.datasources.spi.RecordSplitter;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -41,8 +42,20 @@ final class RecordBoundaryProbe {
 
     private RecordBoundaryProbe() {}
 
-    /** Message for the {@link TaskCancelledException} thrown when a probe observes the originating query cancelled. */
+    /**
+     * Cancel reason thrown when a probe observes cancellation during coordinator split discovery.
+     * {@link FileSplitProvider} uses this, and it is the default for the probe helpers that discovery
+     * calls. Read-time segmentation uses {@link #READ_CANCELLED_MESSAGE} instead: the same probe
+     * implementation runs in both phases, so the reason string has to come from the caller.
+     */
     static final String CANCELLED_MESSAGE = "ES|QL external split discovery cancelled";
+
+    /**
+     * Cancel reason thrown when a probe observes cancellation while a data node is segmenting a split
+     * it is about to parse. That walk is not split discovery; naming it as such made testers treat the
+     * reason as a phase signal it was not.
+     */
+    static final String READ_CANCELLED_MESSAGE = RecordSplitter.RECORD_WALK_CANCELLED_MESSAGE;
 
     /**
      * With more than this many bytes of a probe's window left to transfer, reconnecting on the next probe is
@@ -62,6 +75,25 @@ final class RecordBoundaryProbe {
      * a query cut at a wide stride should not be expected to see it.
      */
     static final long MAX_DRAIN_BYTES = 128 * 1024;
+
+    /**
+     * Initial probe window for {@link #advancingBoundaries} before doubling up to {@code maxRecordBytes}.
+     * Tied directly to {@link #MAX_DRAIN_BYTES} so the two cannot drift: 128 KiB is the largest window that
+     * {@link ProbeStream} still drains to keep the pooled connection reusable after a typical short record,
+     * while resolving large records (such as NDJSON lines) up to 128 KiB in a single request. Doubling from
+     * 128 KiB (128 KiB, 256 KiB, 512 KiB, 1 MiB) reaches the default 1 MiB record cap in at most four requests.
+     */
+    static final long INITIAL_ADVANCING_PROBE_WINDOW = MAX_DRAIN_BYTES;
+
+    /**
+     * Whether closing a probe stream should drain up to {@link #MAX_DRAIN_BYTES} to keep a pooled
+     * connection reusable. Local {@code file} backends have no connection pool, so draining would
+     * only read past the splitter's 8 KiB buffer for no benefit.
+     */
+    static boolean drainsForConnectionReuse(StorageObject storageObject) {
+        StoragePath path = storageObject.path();
+        return path != null && "file".equalsIgnoreCase(path.scheme()) == false;
+    }
 
     /**
      * The outcome of probing one offset: a record boundary to cut at, {@link #NONE} when none lies within its
@@ -200,9 +232,25 @@ final class RecordBoundaryProbe {
         long windowBytes,
         BooleanSupplier isCancelled
     ) throws IOException {
-        if (isCancelled.getAsBoolean()) {
-            throw new TaskCancelledException(CANCELLED_MESSAGE);
-        }
+        return probeAt(splitter, storageObject, pos, fileLength, minSegment, maxRecordBytes, windowBytes, isCancelled, CANCELLED_MESSAGE);
+    }
+
+    /**
+     * As {@link #probeAt(RecordSplitter, StorageObject, long, long, long, int, long, BooleanSupplier)}, throwing
+     * {@code cancelledMessage} so the caller can name the phase that was cancelled.
+     */
+    static Outcome probeAt(
+        RecordSplitter splitter,
+        StorageObject storageObject,
+        long pos,
+        long fileLength,
+        long minSegment,
+        int maxRecordBytes,
+        long windowBytes,
+        BooleanSupplier isCancelled,
+        String cancelledMessage
+    ) throws IOException {
+        throwIfCancelled(isCancelled, cancelledMessage);
         long window = probeWindow(pos, fileLength, maxRecordBytes, windowBytes);
         long skipped;
         InputStream stream = storageObject.newStream(pos, window);
@@ -210,10 +258,8 @@ final class RecordBoundaryProbe {
             skipped = splitter.findNextRecordBoundary(probe.forSplitter());
             // A query cancelled while this probe was scanning has no follow-up probe to hand the pooled
             // connection to, so there is nothing to buy by draining the rest of the window.
-            if (isCancelled.getAsBoolean()) {
-                throw new TaskCancelledException(CANCELLED_MESSAGE);
-            }
-            if (probe.remaining() <= MAX_DRAIN_BYTES) {
+            throwIfCancelled(isCancelled, cancelledMessage);
+            if (drainsForConnectionReuse(storageObject) && probe.remaining() <= MAX_DRAIN_BYTES) {
                 probe.drain();
             }
         }
@@ -300,7 +346,7 @@ final class RecordBoundaryProbe {
             if (drained) {
                 stream.close();
             } else {
-                storageObject.abortStream(stream);
+                stream.close();
             }
         }
     }
@@ -389,8 +435,11 @@ final class RecordBoundaryProbe {
      * is cut into far fewer pieces than its offsets asked for, and one whose record width divides the stride is
      * not cut at all. Resuming from the boundary gets the same bound out of the walk itself. A probe reads from
      * its offset to the boundary it finds, and the next offset is the first grid multiple at or after that
-     * boundary, so no two probes read the same byte however wide the windows are. That is what lets the window
-     * here be the record cap, the widest record any split could usefully start after anyway.
+     * boundary, so distinct offsets never read the same byte however wide the windows are. When one offset
+     * misses in {@link #INITIAL_ADVANCING_PROBE_WINDOW}, it retries from that same offset with doubled windows
+     * up to the record cap, so that offset rereads its prefix while ordinary rows finish in a single GET
+     * that still drains and keeps the pooled connection. That is what lets the ceiling here be the record cap,
+     * the widest record any split could usefully start after anyway.
      * <p>
      * Staying on the grid rather than advancing a full stride past each boundary is what keeps the segments as
      * small as the caller asked for. Records narrower than a stride resolve to the same offsets, and so the
@@ -415,6 +464,7 @@ final class RecordBoundaryProbe {
      * cancel at all.
      *
      * @param strideBytes the grid the offsets sit on, i.e., how small a span the caller is asking for
+     * @param cancelledMessage reason string for a cancel observed during this walk; the caller names the phase
      */
     static List<Long> advancingBoundaries(
         RecordSplitter splitter,
@@ -423,15 +473,34 @@ final class RecordBoundaryProbe {
         long strideBytes,
         long minSegment,
         int maxRecordBytes,
-        BooleanSupplier isCancelled
+        BooleanSupplier isCancelled,
+        String cancelledMessage
     ) throws IOException {
         assert strideBytes > 0 : "stride must be positive, was " + strideBytes;
         List<Long> boundaries = new ArrayList<>();
         boundaries.add(0L);
         long pos = strideBytes;
         while (pos < fileLength && fileLength - pos >= minSegment) {
-            long window = probeWindow(pos, fileLength, maxRecordBytes, maxRecordBytes);
-            Outcome outcome = probeAt(splitter, storageObject, pos, fileLength, minSegment, maxRecordBytes, maxRecordBytes, isCancelled);
+            long maxWindow = probeWindow(pos, fileLength, maxRecordBytes, maxRecordBytes);
+            long window = drainsForConnectionReuse(storageObject) ? Math.min(INITIAL_ADVANCING_PROBE_WINDOW, maxWindow) : maxWindow;
+            Outcome outcome;
+            while (true) {
+                outcome = probeAt(
+                    splitter,
+                    storageObject,
+                    pos,
+                    fileLength,
+                    minSegment,
+                    maxRecordBytes,
+                    window,
+                    isCancelled,
+                    cancelledMessage
+                );
+                if (outcome.kind() != Outcome.Kind.NONE || window >= maxWindow) {
+                    break;
+                }
+                window = Math.min(window * 2L, maxWindow);
+            }
             switch (outcome.kind()) {
                 case FOUND -> {
                     assert outcome.boundary() > boundaries.get(boundaries.size() - 1) : "record boundary must be strictly increasing";
@@ -443,7 +512,7 @@ final class RecordBoundaryProbe {
                 case TAIL_TOO_SHORT -> {
                     return boundaries;
                 }
-                case NONE -> pos = onGridAtOrAfter(pos + window, strideBytes);
+                case NONE -> pos = onGridAtOrAfter(pos + maxWindow, strideBytes);
             }
         }
         return boundaries;
@@ -494,6 +563,27 @@ final class RecordBoundaryProbe {
         return provenBoundaries(splitter, storageObject, fileLength, strideBytes, minSegment, isCancelled, Integer.MAX_VALUE);
     }
 
+    static ProvenWalk provenBoundaries(
+        RecordSplitter splitter,
+        StorageObject storageObject,
+        long fileLength,
+        long strideBytes,
+        long minSegment,
+        BooleanSupplier isCancelled,
+        String cancelledMessage
+    ) throws IOException {
+        return provenBoundaries(
+            splitter,
+            storageObject,
+            fileLength,
+            strideBytes,
+            minSegment,
+            isCancelled,
+            Integer.MAX_VALUE,
+            cancelledMessage
+        );
+    }
+
     /**
      * As {@link #provenBoundaries(RecordSplitter, StorageObject, long, long, long, BooleanSupplier)}, stopping
      * once {@code maxBoundaries} starts (including the file start at 0) have been collected. A walk that
@@ -508,6 +598,28 @@ final class RecordBoundaryProbe {
         long minSegment,
         BooleanSupplier isCancelled,
         int maxBoundaries
+    ) throws IOException {
+        return provenBoundaries(
+            splitter,
+            storageObject,
+            fileLength,
+            strideBytes,
+            minSegment,
+            isCancelled,
+            maxBoundaries,
+            CANCELLED_MESSAGE
+        );
+    }
+
+    static ProvenWalk provenBoundaries(
+        RecordSplitter splitter,
+        StorageObject storageObject,
+        long fileLength,
+        long strideBytes,
+        long minSegment,
+        BooleanSupplier isCancelled,
+        int maxBoundaries,
+        String cancelledMessage
     ) throws IOException {
         List<Long> boundaries = new ArrayList<>();
         boundaries.add(0L);
@@ -525,7 +637,7 @@ final class RecordBoundaryProbe {
             long probed;
             InputStream probeStream = storageObject.newStream(pos, remaining);
             getsIssued++;
-            try (Closeable abortOnExit = () -> storageObject.abortStream(probeStream)) {
+            try (probeStream) {
                 probed = splitter.findProvenRecordBoundary(probeStream);
             }
             if (probed >= 0) {
@@ -537,8 +649,13 @@ final class RecordBoundaryProbe {
                 InputStream walkStream = storageObject.newStream(exactCursor, walkRemaining);
                 getsIssued++;
                 long start;
-                try (Closeable abortOnExit = () -> storageObject.abortStream(walkStream)) {
-                    start = splitter.findRecordStartAtOrAfter(walkStream, pos - exactCursor, isCancelled);
+                try (walkStream) {
+                    // The splitter polls this supplier and throws its own reason when it is true. Wrap so a
+                    // cancel observed mid-walk carries the caller's phase message instead of the splitter's.
+                    start = splitter.findRecordStartAtOrAfter(walkStream, pos - exactCursor, () -> {
+                        throwIfCancelled(isCancelled, cancelledMessage);
+                        return false;
+                    });
                 }
                 if (start == RecordSplitter.RECORD_TOO_LARGE || start < 0) {
                     // Either a record longer than the splitter will read, or no record start left before
@@ -564,10 +681,14 @@ final class RecordBoundaryProbe {
             // Every emitted boundary is a proven record start, so it becomes the next exact-walk base.
             exactCursor = boundary;
             pos = boundary + strideBytes;
-            if (isCancelled.getAsBoolean()) {
-                throw new TaskCancelledException(CANCELLED_MESSAGE);
-            }
+            throwIfCancelled(isCancelled, cancelledMessage);
         }
         return new ProvenWalk(boundaries, false, getsIssued);
+    }
+
+    private static void throwIfCancelled(BooleanSupplier isCancelled, String cancelledMessage) {
+        if (isCancelled.getAsBoolean()) {
+            throw new TaskCancelledException(cancelledMessage);
+        }
     }
 }

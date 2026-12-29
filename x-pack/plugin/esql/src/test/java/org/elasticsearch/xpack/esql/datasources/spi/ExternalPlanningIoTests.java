@@ -113,4 +113,49 @@ public class ExternalPlanningIoTests extends ESTestCase {
         assertEquals(1L, inner.requestCount());
         assertNull(ExternalPlanningIo.current());
     }
+
+    public void testRefillScanStatsAccumulatesAndResets() {
+        ExternalPlanningIo io = new ExternalPlanningIo();
+        io.addRefillScanStats(2, 3, 512L);
+        io.addRefillScanStats(0, 1, 0L);
+        io.addRefillScanStats(4, 5, 1024L);
+
+        assertEquals(new ExternalPlanningIo.RefillScanStats(6, 9, 1536L), io.snapshotAndResetRefillScanStats());
+        assertEquals(new ExternalPlanningIo.RefillScanStats(0, 0, 0L), io.snapshotAndResetRefillScanStats());
+    }
+
+    public void testRefillScanStatsSaturatesOnIntOverflow() {
+        ExternalPlanningIo io = new ExternalPlanningIo();
+        io.addRefillScanStats(Integer.MAX_VALUE, Integer.MAX_VALUE, 100L);
+        io.addRefillScanStats(5, 7, 50L);
+
+        assertEquals(
+            new ExternalPlanningIo.RefillScanStats(Integer.MAX_VALUE, Integer.MAX_VALUE, 150L),
+            io.snapshotAndResetRefillScanStats()
+        );
+        assertEquals(new ExternalPlanningIo.RefillScanStats(0, 0, 0L), io.snapshotAndResetRefillScanStats());
+    }
+
+    public void testRefillScanStatsSaturatesBytesPlannedWithoutWrapping() {
+        ExternalPlanningIo io = new ExternalPlanningIo();
+        io.addRefillScanStats(1, 1, Long.MAX_VALUE);
+        io.addRefillScanStats(1, 1, Long.MAX_VALUE);
+        io.addRefillScanStats(1, 1, 2L);
+
+        assertEquals(new ExternalPlanningIo.RefillScanStats(3, 3, Long.MAX_VALUE), io.snapshotAndResetRefillScanStats());
+        assertEquals(new ExternalPlanningIo.RefillScanStats(0, 0, 0L), io.snapshotAndResetRefillScanStats());
+    }
+
+    public void testPlanningBytesReadSaturatesWithoutWrapping() {
+        ExternalPlanningIo io = new ExternalPlanningIo();
+        try (var ignored = ExternalPlanningIo.activate(io)) {
+            ExternalPlanningIo.addMetadataGet(Long.MAX_VALUE);
+            ExternalPlanningIo.addMetadataGet(Long.MAX_VALUE);
+            ExternalPlanningIo.addStreamBytes(2L);
+        }
+
+        long[] snap = io.snapshotAndReset();
+        assertEquals(Long.MAX_VALUE, snap[0]);
+        assertEquals(2L, snap[1]);
+    }
 }

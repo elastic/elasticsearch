@@ -20,6 +20,7 @@ import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.metadata.DataStreamAction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.RangeQueryBuilder;
@@ -41,6 +42,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.datastreams.DataStreamsPlugin.LOOK_AHEAD_TIME_DEFAULT;
+import static org.elasticsearch.datastreams.DataStreamsPlugin.TIME_SERIES_POLL_INTERVAL_DEFAULT;
 import static org.elasticsearch.index.query.QueryBuilders.boolQuery;
 import static org.elasticsearch.index.query.QueryBuilders.existsQuery;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
@@ -52,6 +54,18 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThan;
 
 public class DownsampleIT extends DownsamplingIntegTestCase {
+
+    /**
+     * A new backing index ends at the creation time plus the look ahead time and the poll interval, so documents for the next backing index
+     * must start after that. The next backing index ends at the end of the first one plus the look ahead time and the poll interval.
+     * We use +-1 to ensure that the documents will fall reliably within the index.
+     */
+    private static final long NEXT_BACKING_INDEX_FROM = TimeValue.timeValueMinutes(
+        LOOK_AHEAD_TIME_DEFAULT + TIME_SERIES_POLL_INTERVAL_DEFAULT + 1
+    ).millis();
+    private static final long NEXT_BACKING_INDEX_TO = TimeValue.timeValueMinutes(
+        2 * LOOK_AHEAD_TIME_DEFAULT + TIME_SERIES_POLL_INTERVAL_DEFAULT - 1
+    ).millis();
 
     public void testDownsamplingPassthroughDimensions() throws Exception {
         String dataStreamName = "metrics-foo";
@@ -404,13 +418,10 @@ public class DownsampleIT extends DownsamplingIntegTestCase {
         DownsampleConfig downsampleConfig = new DownsampleConfig(new DateHistogramInterval("5m"), randomSamplingMethod());
         String secondBackingIndex = rolloverAndDownsample(dataStreamName, downsampleConfig);
 
-        // index to the next backing index; random time between 31 and 59m in the future to because default look_ahead_time is 30m and we
-        // don't want to conflict with the previous backing index
+        // index to the next backing index; use timestamps after the end of the first backing index, which is replaced by a read-only
+        // downsampled index at this point
         Supplier<XContentBuilder> nextSourceSupplier = () -> {
-            String ts = randomDateForRange(
-                now.plusSeconds(60 * (LOOK_AHEAD_TIME_DEFAULT + 1)).toEpochMilli(),
-                now.plusSeconds(60 * (2 * LOOK_AHEAD_TIME_DEFAULT - 1)).toEpochMilli()
-            );
+            String ts = randomDateForRange(now.toEpochMilli() + NEXT_BACKING_INDEX_FROM, now.toEpochMilli() + NEXT_BACKING_INDEX_TO);
             try {
                 return XContentFactory.jsonBuilder()
                     .startObject()
@@ -526,10 +537,7 @@ public class DownsampleIT extends DownsamplingIntegTestCase {
         String secondBackingIndex = rolloverAndDownsample(dataStreamName, downsampleConfig);
 
         Supplier<XContentBuilder> nextSourceSupplier = () -> {
-            String ts = randomDateForRange(
-                now.plusSeconds(60 * (LOOK_AHEAD_TIME_DEFAULT + 1)).toEpochMilli(),
-                now.plusSeconds(60 * ((2 * LOOK_AHEAD_TIME_DEFAULT - 1))).toEpochMilli()
-            );
+            String ts = randomDateForRange(now.toEpochMilli() + NEXT_BACKING_INDEX_FROM, now.toEpochMilli() + NEXT_BACKING_INDEX_TO);
             try {
                 return XContentFactory.jsonBuilder()
                     .startObject()
@@ -579,14 +587,7 @@ public class DownsampleIT extends DownsamplingIntegTestCase {
             dataStreamName,
             new DownsampleConfig(new DateHistogramInterval("5m"), DownsampleConfig.SamplingMethod.AGGREGATE)
         );
-        bulkIndex(
-            dataStreamName,
-            () -> buildInfoDoc(
-                now.plusSeconds(60 * (LOOK_AHEAD_TIME_DEFAULT + 1)),
-                now.plusSeconds(60 * (2 * LOOK_AHEAD_TIME_DEFAULT - 1))
-            ),
-            50
-        );
+        bulkIndex(dataStreamName, () -> buildInfoDoc(now.plusMillis(NEXT_BACKING_INDEX_FROM), now.plusMillis(NEXT_BACKING_INDEX_TO)), 50);
         var response = clusterAdmin().nodesCapabilities(
             new NodesCapabilitiesRequest().method(RestRequest.Method.POST)
                 .path("/_query")

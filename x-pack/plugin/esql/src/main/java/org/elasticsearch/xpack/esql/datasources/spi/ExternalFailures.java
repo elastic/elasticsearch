@@ -24,6 +24,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 
 /**
@@ -63,9 +64,15 @@ import java.util.regex.Pattern;
  *     decoding exceptions in {@link #MALFORMED_DATA_EXCEPTIONS}, means we could not read or interpret
  *     the resource — a client-class {@link ExternalClientException} (400). Retryable transport failures
  *     never reach here as plain I/O errors: the storage layer raises them as {@link ExternalException}
- *     (503) first.</li>
+ *     (503) first. When the cause chain wraps an {@link ExternalException}, a
+ *     {@link CircuitBreakingException}, or an {@link EsRejectedExecutionException}, that cause is
+ *     unwrapped and keeps its own status (detached/sanitized); a wrapped {@link TimeoutException} is
+ *     unwrapped and mapped to {@link ExternalUnavailableException} (503). Any other
+ *     {@link ElasticsearchException} in the chain acts as a status barrier and stops unwrapping deeper
+ *     causes.</li>
  *     <li>Anything else ({@link IllegalStateException}, {@link NullPointerException}, an unrecognized
- *     {@link RuntimeException}) indicates a broken invariant in our own code rather than bad input,
+ *     {@link RuntimeException}, or a bare {@link TimeoutException} not wrapped in an I/O failure) indicates a
+ *     broken invariant in our own code rather than bad input,
  *     so it surfaces as an {@link ExternalServerException} (500) to keep the bug visible. It is not chained:
  *     unchecked storage-client failures (e.g. AWS {@code SdkClientException}) land here too.</li>
  * </ul>
@@ -306,6 +313,35 @@ public final class ExternalFailures {
         }
         RuntimeException result;
         if (t instanceof IOException || t instanceof UncheckedIOException || isMalformedDataException(t)) {
+            Throwable wrappedTyped = unwrapTypedCause(t);
+            if (wrappedTyped instanceof ExternalException ee) {
+                if (ee.getCause() == null) {
+                    logger.debug("External failure unwrapped from I/O wrapper (cause logged, not forwarded)", t);
+                }
+                ExternalException detached = detach(ee, failureLevel);
+                assert noStoragePathLeaked(detached) : "storage path leaked in ExternalException: " + detached.getMessage();
+                return detached;
+            }
+            if (wrappedTyped instanceof CircuitBreakingException cbe) {
+                logger.debug("Circuit breaking failure unwrapped from I/O wrapper (cause logged, not forwarded)", t);
+                // Breaker messages legitimately carry the reference-docs URL; see the direct ElasticsearchException branch above.
+                return detach(cbe, failureLevel);
+            }
+            if (wrappedTyped instanceof EsRejectedExecutionException rejected) {
+                logger.debug("Rejected execution unwrapped from I/O wrapper (cause logged, not forwarded)", t);
+                EsRejectedExecutionException sanitized = sanitizeRejected(rejected);
+                assert noStoragePathLeaked(sanitized) : "storage path leaked in EsRejectedExecutionException: " + sanitized.getMessage();
+                return sanitized;
+            }
+            if (wrappedTyped instanceof TimeoutException timeout) {
+                logger.log(failureLevel, () -> "External read timed out (wrapped in I/O failure; cause logged, not forwarded)", t);
+                ExternalUnavailableException timeoutResult = new ExternalUnavailableException(
+                    "Timed out reading external source: {}",
+                    safeDetail(timeout)
+                );
+                assert noStoragePathLeaked(timeoutResult) : "storage path leaked in ExternalException: " + timeoutResult.getMessage();
+                return timeoutResult;
+            }
             // IOException messages from storage clients may embed full storage URIs. Log on this node
             // for debugging; do not chain t into the exception so its message and cause chain never
             // cross the wire.
@@ -441,6 +477,25 @@ public final class ExternalFailures {
     }
 
     /**
+     * Attaches {@code recorded} onto {@code surface} as suppressed when they are different objects and
+     * {@code recorded} already carries an HTTP status. A terminal external read reports two facts: the
+     * <em>surface</em> type (why retrying stopped — HTTP status and query {@code error_type}) and the
+     * <em>recorded</em> type (what was failing — {@code storage.errors} / {@code storage.throttled}).
+     * Query telemetry walks the cause chain and ignores suppressed failures, so putting the store fault
+     * in the cause of a 429 would mislabel the query {@code storage_unavailable}. {@link #classify} copies
+     * suppressed {@link ElasticsearchException}s and drops everything else, including a raw
+     * {@link IOException}: do not convert raw I/O just to keep it on the wire.
+     *
+     * @return {@code surface}, possibly with {@code recorded} suppressed on it
+     */
+    public static Exception attachRecorded(Exception surface, Throwable recorded) {
+        if (recorded instanceof ElasticsearchException ese && recorded != surface) {
+            surface.addSuppressed(ese);
+        }
+        return surface;
+    }
+
+    /**
      * Surfaces a worker-side stored failure as a typed ES|QL exception that already carries the right HTTP
      * status, instead of a status-neutral {@link RuntimeException} wrapper. Called at the throw site inside
      * parallel parsing coordinators and page iterators (the boundary between the worker that stored the
@@ -533,6 +588,44 @@ public final class ExternalFailures {
     private static String safeDetail(Throwable failure) {
         String forwardable = forwardableDetail(failure);
         return forwardable != null ? forwardable : rootCause(failure).getClass().getSimpleName();
+    }
+
+    private static EsRejectedExecutionException sanitizeRejected(EsRejectedExecutionException rejected) {
+        String message = forwardableDetail(rejected);
+        if (message == null) {
+            message = rejected.getClass().getSimpleName();
+        }
+        EsRejectedExecutionException copy = new EsRejectedExecutionException(message, rejected.isExecutorShutdown());
+        copy.setStackTrace(rejected.getStackTrace());
+        for (Throwable suppressed : rejected.getSuppressed()) {
+            if (suppressed instanceof ElasticsearchException ese) {
+                copy.addSuppressed(detach(ese, Level.DEBUG));
+            }
+        }
+        return copy;
+    }
+
+    @Nullable
+    private static Throwable unwrapTypedCause(Throwable t) {
+        Throwable current = t.getCause();
+        for (int depth = 0; current != null && depth < MAX_CAUSE_DEPTH; depth++) {
+            if (current instanceof ExternalException
+                || current instanceof CircuitBreakingException
+                || current instanceof EsRejectedExecutionException
+                || current instanceof TimeoutException) {
+                return current;
+            }
+            if (current instanceof ElasticsearchException) {
+                // Explicit status barrier (e.g. ElasticsearchStatusException(4xx)): never promote deeper causes past it.
+                return null;
+            }
+            Throwable cause = current.getCause();
+            if (cause == null || cause == current) {
+                break;
+            }
+            current = cause;
+        }
+        return null;
     }
 
     private static boolean isMalformedDataException(Throwable t) {

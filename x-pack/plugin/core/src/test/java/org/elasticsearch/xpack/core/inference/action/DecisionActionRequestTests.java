@@ -7,13 +7,16 @@
 
 package org.elasticsearch.xpack.core.inference.action;
 
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.inference.DecisionRequest;
 import org.elasticsearch.inference.DecisionRequestTests;
 import org.elasticsearch.inference.InferenceString;
+import org.elasticsearch.inference.InferenceStringGroup;
 import org.elasticsearch.inference.TaskType;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.core.inference.InferenceContext;
@@ -21,9 +24,13 @@ import org.elasticsearch.xpack.core.ml.AbstractBWCWireSerializationTestCase;
 
 import java.io.IOException;
 import java.util.Collection;
+import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 
+import static org.elasticsearch.inference.DecisionRequest.INFERENCE_API_DECISION_MULTI_PART_INPUT;
 import static org.elasticsearch.inference.InferenceString.URL_INPUT_FORMAT_SUPPORT_ADDED;
+import static org.elasticsearch.test.BWCVersions.DEFAULT_BWC_VERSIONS;
 import static org.elasticsearch.xpack.core.inference.action.BaseInferenceActionRequest.TIMEOUT_NOT_DETERMINED;
 import static org.elasticsearch.xpack.core.inference.action.DecisionAction.Request.parseRequest;
 import static org.hamcrest.Matchers.hasSize;
@@ -66,7 +73,7 @@ public class DecisionActionRequestTests extends AbstractBWCWireSerializationTest
             var expectedRequest = new DecisionAction.Request(
                 inferenceId,
                 new DecisionRequest(
-                    InferenceString.ofText("I was charged twice for my order."),
+                    new InferenceStringGroup("I was charged twice for my order."),
                     Map.of(
                         "questions",
                         Map.of("is_urgent", Map.of("type", "predicate", "instructions", "Does this need a response within the hour?"))
@@ -99,17 +106,62 @@ public class DecisionActionRequestTests extends AbstractBWCWireSerializationTest
         assertThat(validationException.validationErrors().getFirst(), is("Field [input] cannot be empty"));
     }
 
+    public void testValidate_WithBlankPartOfMultiPartInput_ReturnsValidationExceptionNamingTheIndex() {
+        var request = new DecisionAction.Request(
+            randomAlphanumericOfLength(8),
+            new DecisionRequest(
+                new InferenceStringGroup(List.of(InferenceString.ofText("first part"), InferenceString.ofText(randomFrom("", " ")))),
+                null
+            ),
+            new InferenceContext(randomAlphaOfLength(10)),
+            TimeValue.timeValueMillis(randomLongBetween(1, 2048))
+        );
+
+        var validationException = request.validate();
+        assertThat(validationException.validationErrors(), hasSize(1));
+        assertThat(
+            validationException.validationErrors().getFirst(),
+            is("Field [input.content] cannot contain an empty [value], found one at index [1]")
+        );
+    }
+
+    /**
+     * Nodes that only know a single input can still be sent one, but they cannot be sent an input with several parts. Versions before
+     * {@link InferenceString#URL_INPUT_FORMAT_SUPPORT_ADDED} are left out, as they also reject URL-format inputs.
+     */
+    public void testBwcSerialization_BeforeMultiPartInput() throws IOException {
+        var versions = DEFAULT_BWC_VERSIONS.stream()
+            .filter(version -> version.supports(URL_INPUT_FORMAT_SUPPORT_ADDED))
+            .filter(Predicate.not(version -> version.supports(INFERENCE_API_DECISION_MULTI_PART_INPUT)))
+            .toList();
+        for (int runs = 0; runs < NUMBER_OF_TEST_RUNS; runs++) {
+            var request = createTestInstance();
+            for (var version : versions) {
+                if (request.getDecisionRequest().input().containsMultipleInferenceStrings()) {
+                    var exception = expectThrows(
+                        ElasticsearchStatusException.class,
+                        () -> copyWriteable(request, getNamedWriteableRegistry(), instanceReader(), version)
+                    );
+                    assertThat(exception.status(), is(RestStatus.BAD_REQUEST));
+                } else {
+                    assertBwcSerialization(request, version);
+                }
+            }
+        }
+    }
+
     public void testValidate_WithValidRequest_ReturnsNull() {
         assertThat(createRandom().validate(), is(nullValue()));
     }
 
     /**
-     * Versions before {@link InferenceString#URL_INPUT_FORMAT_SUPPORT_ADDED} throw an exception when serializing URL-format inputs, so
-     * we filter those out of the bwc versions to avoid test failures. The guard lives in {@link InferenceString} and is tested there.
+     * Versions before {@link DecisionRequest#INFERENCE_API_DECISION_MULTI_PART_INPUT} throw an exception when serializing an input with
+     * several parts, so we filter those out of the bwc versions to avoid test failures. Serialization to those versions is tested
+     * by {@link #testBwcSerialization_BeforeMultiPartInput}.
      */
     @Override
     protected Collection<TransportVersion> bwcVersions() {
-        return super.bwcVersions().stream().filter(version -> version.supports(URL_INPUT_FORMAT_SUPPORT_ADDED)).toList();
+        return super.bwcVersions().stream().filter(version -> version.supports(INFERENCE_API_DECISION_MULTI_PART_INPUT)).toList();
     }
 
     @Override

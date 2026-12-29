@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170366
+summary: Skip flat Parquet pages before decompression
+type: enhancement

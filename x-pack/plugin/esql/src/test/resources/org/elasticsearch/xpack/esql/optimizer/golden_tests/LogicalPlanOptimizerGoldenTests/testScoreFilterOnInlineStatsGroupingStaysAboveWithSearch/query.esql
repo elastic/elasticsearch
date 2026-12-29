@@ -1,0 +1,3 @@
+FROM employees METADATA _score
+| INLINE STATS c = COUNT(*) BY _score, gender
+| WHERE MATCH(TO_TEXT(first_name), "Georgi") AND _score > 0 AND gender == "M"

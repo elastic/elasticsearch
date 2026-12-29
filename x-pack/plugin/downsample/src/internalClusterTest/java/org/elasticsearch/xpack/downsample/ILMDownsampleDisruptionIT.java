@@ -7,26 +7,20 @@
 
 package org.elasticsearch.xpack.downsample;
 
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
-import org.elasticsearch.action.admin.indices.get.GetIndexRequest;
-import org.elasticsearch.action.admin.indices.get.GetIndexResponse;
-import org.elasticsearch.action.admin.indices.settings.get.GetSettingsRequest;
-import org.elasticsearch.action.admin.indices.settings.put.UpdateSettingsRequest;
+import org.elasticsearch.action.admin.indices.flush.FlushAction;
+import org.elasticsearch.action.admin.indices.refresh.RefreshAction;
+import org.elasticsearch.action.downsample.DownsampleAction;
 import org.elasticsearch.action.downsample.DownsampleConfig;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.routing.allocation.decider.EnableAllocationDecider;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
-import org.elasticsearch.index.IndexMode;
-import org.elasticsearch.index.IndexSettings;
-import org.elasticsearch.index.mapper.DateFieldMapper;
-import org.elasticsearch.index.query.MatchAllQueryBuilder;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.aggregations.bucket.histogram.DateHistogramInterval;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.InternalTestCluster;
-import org.elasticsearch.xcontent.XContentBuilder;
-import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xpack.aggregatemetric.AggregateMetricMapperPlugin;
 import org.elasticsearch.xpack.ccr.Ccr;
 import org.elasticsearch.xpack.core.LocalStateCompositeXPackPlugin;
@@ -37,32 +31,26 @@ import org.elasticsearch.xpack.core.ilm.PhaseCompleteStep;
 import org.elasticsearch.xpack.core.ilm.action.ILMActions;
 import org.elasticsearch.xpack.core.ilm.action.PutLifecycleRequest;
 import org.elasticsearch.xpack.ilm.IndexLifecycle;
+import org.junit.After;
 
-import java.io.IOException;
-import java.time.Instant;
-import java.time.LocalDateTime;
-import java.time.ZoneId;
-import java.util.ArrayList;
 import java.util.Collection;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
-import java.util.Objects;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Supplier;
 
-import static org.elasticsearch.core.Strings.format;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
-import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
-import static org.elasticsearch.xcontent.XContentFactory.jsonBuilder;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.notNullValue;
 
-@ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 0, numClientNodes = 4)
+@ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 0, numClientNodes = 0)
 public class ILMDownsampleDisruptionIT extends DownsamplingIntegTestCase {
     private static final Logger logger = LogManager.getLogger(ILMDownsampleDisruptionIT.class);
     private static final String POLICY_NAME = "mypolicy";
     public static final int DOC_COUNT = 10_000;
+    private static final String SOURCE = "source";
+    private static final String TARGET = "downsample-1h-" + SOURCE;
+    private static final String REFERENCE = "reference";
+    private static final int DATA_NODES = 3;
 
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
@@ -70,173 +58,177 @@ public class ILMDownsampleDisruptionIT extends DownsamplingIntegTestCase {
             LocalStateCompositeXPackPlugin.class,
             Downsample.class,
             AggregateMetricMapperPlugin.class,
-            LocalStateCompositeXPackPlugin.class,
             IndexLifecycle.class,
-            Ccr.class
+            Ccr.class,
+            DownsampleDisruptionPlugin.class
         );
     }
 
     @Override
     protected Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {
-        Settings.Builder nodeSettings = Settings.builder().put(super.nodeSettings(nodeOrdinal, otherSettings));
-        nodeSettings.put(LifecycleSettings.LIFECYCLE_POLL_INTERVAL, "1s");
-
-        // This is necessary to prevent ILM installing a lifecycle policy, these tests assume a blank slate
-        nodeSettings.put(LifecycleSettings.LIFECYCLE_HISTORY_INDEX_ENABLED, false);
-        return nodeSettings.build();
+        return Settings.builder()
+            .put(super.nodeSettings(nodeOrdinal, otherSettings))
+            .put(LifecycleSettings.LIFECYCLE_POLL_INTERVAL, "1s")
+            // This is necessary to prevent ILM installing a lifecycle policy, these tests assume a blank slate
+            .put(LifecycleSettings.LIFECYCLE_HISTORY_INDEX_ENABLED, false)
+            // A shard-level downsample task fails when its source shard relocates, see DownsampleResilienceIT#testSourceShardRelocation.
+            // Rebalancing is disabled so that each test exercises only the disruption it applies.
+            .put(EnableAllocationDecider.CLUSTER_ROUTING_REBALANCE_ENABLE_SETTING.getKey(), "none")
+            .build();
     }
 
-    public void setup(final String sourceIndex, int numOfShards, int numOfReplicas, long startTime, DownsampleConfig config)
-        throws IOException {
-        final Settings.Builder settings = indexSettings(numOfShards, numOfReplicas).put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES)
-            .putList(IndexMetadata.INDEX_ROUTING_PATH.getKey(), List.of(FIELD_DIMENSION_KEYWORD))
-            .put(
-                IndexSettings.TIME_SERIES_START_TIME.getKey(),
-                DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER.formatMillis(Instant.ofEpochMilli(startTime).toEpochMilli())
-            )
-            .put(IndexSettings.TIME_SERIES_END_TIME.getKey(), "2022-01-08T23:40:53.384Z");
+    @After
+    public void resetDisruptionPlugin() {
+        DownsampleDisruptionPlugin.reset();
+    }
 
+    /**
+     * Restarts every node, one at a time, while the shard-level downsample tasks are running.
+     */
+    public void testILMDownsampleRollingRestart() throws Exception {
+        internalCluster().startMasterOnlyNodes(1);
+        internalCluster().startDataOnlyNodes(DATA_NODES);
+        ensureStableCluster(internalCluster().size());
+        final int shards = between(1, 3);
+        createReadOnlyTimeSeriesIndex(SOURCE, shards, between(0, 1), DOC_COUNT);
         if (randomBoolean()) {
-            settings.put(IndexMetadata.SETTING_INDEX_HIDDEN, randomBoolean());
+            updateIndexSettings(Settings.builder().put(IndexMetadata.SETTING_INDEX_HIDDEN, randomBoolean()), SOURCE);
         }
+        final DownsampleConfig config = new DownsampleConfig(DateHistogramInterval.HOUR, randomSamplingMethod());
+        createReferenceIndex(SOURCE, REFERENCE, config);
 
-        final XContentBuilder mapping = jsonBuilder().startObject().startObject("_doc").startObject("properties");
-        mapping.startObject(FIELD_TIMESTAMP).field("type", "date").endObject();
+        DownsampleDisruptionPlugin.parkAll(DownsampleDisruptionPlugin.downsamplingShardTask(SOURCE));
+        setDownsampleIlmPolicy(config);
+        awaitParked(shards);
 
-        mapping.startObject(FIELD_DIMENSION_KEYWORD).field("type", "keyword").field("time_series_dimension", true).endObject();
-        mapping.startObject(FIELD_DIMENSION_LONG).field("type", "long").field("time_series_dimension", true).endObject();
+        logger.info("-> restarting all nodes while the shard downsample tasks are running");
+        internalCluster().rollingRestart(new InternalTestCluster.RestartCallback());
+        ensureStableCluster(internalCluster().size());
+        awaitParked(shards);
 
-        mapping.startObject(FIELD_METRIC_COUNTER_DOUBLE)
-            .field("type", "double") /* numeric label indexed as a metric */
-            .field("time_series_metric", "counter")
-            .endObject();
+        DownsampleDisruptionPlugin.release();
+        assertIlmDownsampleCompleted(config);
+    }
 
-        mapping.endObject().endObject().endObject();
-        assertAcked(indicesAdmin().prepareCreate(sourceIndex).setSettings(settings.build()).setMapping(mapping).get());
+    /**
+     * Fails over the master while ILM's downsample step is in progress. The new master has to resume the step.
+     */
+    public void testILMDownsampleMasterFailover() throws Exception {
+        internalCluster().startMasterOnlyNodes(3);
+        internalCluster().startDataOnlyNodes(DATA_NODES);
+        ensureStableCluster(internalCluster().size());
+        final int shards = between(1, 3);
+        createReadOnlyTimeSeriesIndex(SOURCE, shards, between(0, 1), DOC_COUNT);
+        if (randomBoolean()) {
+            updateIndexSettings(Settings.builder().put(IndexMetadata.SETTING_INDEX_HIDDEN, randomBoolean()), SOURCE);
+        }
+        final DownsampleConfig config = new DownsampleConfig(DateHistogramInterval.HOUR, randomSamplingMethod());
+        createReferenceIndex(SOURCE, REFERENCE, config);
 
-        Map<String, Phase> phases = new HashMap<>();
-        phases.put(
-            "warm",
-            new Phase(
+        final MasterFailoverPoint failoverPoint = randomFrom(MasterFailoverPoint.values());
+        logger.info("-> failing over the master at [{}]", failoverPoint);
+        final int parked = switch (failoverPoint) {
+            case SHARD_TASKS -> {
+                DownsampleDisruptionPlugin.parkAll(DownsampleDisruptionPlugin.downsamplingShardTask(SOURCE));
+                yield shards;
+            }
+            case REFRESH_TARGET -> {
+                DownsampleDisruptionPlugin.park(1, DownsampleDisruptionPlugin.actionOnIndex(RefreshAction.NAME, TARGET));
+                yield 1;
+            }
+            case FLUSH_TARGET -> {
+                DownsampleDisruptionPlugin.park(1, DownsampleDisruptionPlugin.actionOnIndex(FlushAction.NAME, TARGET));
+                yield 1;
+            }
+        };
+        setDownsampleIlmPolicy(config);
+        awaitParked(parked);
+
+        final String master = internalCluster().getMasterName();
+        if (randomBoolean()) {
+            logger.info("-> stopping master node [{}]", master);
+            internalCluster().stopCurrentMasterNode();
+        } else {
+            logger.info("-> restarting master node [{}]", master);
+            internalCluster().restartNode(master);
+        }
+        ensureStableCluster(internalCluster().size());
+
+        DownsampleDisruptionPlugin.release();
+        assertIlmDownsampleCompleted(config);
+    }
+
+    private void createReferenceIndex(String sourceIndex, String referenceIndex, DownsampleConfig config) {
+        assertAcked(
+            client().execute(
+                DownsampleAction.INSTANCE,
+                new DownsampleAction.Request(TEST_REQUEST_TIMEOUT, sourceIndex, referenceIndex, TimeValue.timeValueMinutes(1), config)
+            )
+        );
+    }
+
+    private void setDownsampleIlmPolicy(DownsampleConfig config) {
+        final boolean forceMerge = randomBoolean();
+        logger.info("-> creating ILM policy downsampling with [{}], force merge [{}]", config, forceMerge);
+        final LifecyclePolicy policy = new LifecyclePolicy(
+            POLICY_NAME,
+            Map.of(
                 "warm",
-                TimeValue.ZERO,
-                Map.of(
-                    "downsample",
-                    new org.elasticsearch.xpack.core.ilm.DownsampleAction(
-                        config.getFixedInterval(),
-                        null,
-                        randomBoolean(),
-                        config.getSamplingMethod()
+                new Phase(
+                    "warm",
+                    TimeValue.ZERO,
+                    Map.of(
+                        "downsample",
+                        new org.elasticsearch.xpack.core.ilm.DownsampleAction(
+                            config.getFixedInterval(),
+                            null,
+                            forceMerge,
+                            config.getSamplingMethod()
+                        )
                     )
                 )
             )
         );
-        LifecyclePolicy policy = new LifecyclePolicy(POLICY_NAME, phases);
-        PutLifecycleRequest putLifecycleRequest = new PutLifecycleRequest(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, policy);
-        assertAcked(client().execute(ILMActions.PUT, putLifecycleRequest).actionGet());
-    }
-
-    public void testILMDownsampleRollingRestart() throws Exception {
-        final InternalTestCluster cluster = internalCluster();
-        cluster.startMasterOnlyNodes(1);
-        cluster.startDataOnlyNodes(3);
-        ensureStableCluster(cluster.size());
-        ensureGreen();
-
-        final String sourceIndex = randomAlphaOfLength(10).toLowerCase(Locale.ROOT);
-        long startTime = LocalDateTime.parse("1993-09-09T18:00:00").atZone(ZoneId.of("UTC")).toInstant().toEpochMilli();
-        DownsampleConfig.SamplingMethod samplingMethod = randomSamplingMethod();
-        final DownsampleConfig config = new DownsampleConfig(DateHistogramInterval.HOUR, samplingMethod);
-        setup(sourceIndex, 1, 0, startTime, config);
-        final Supplier<XContentBuilder> sourceSupplier = () -> {
-            final String ts = randomDateForInterval(config.getInterval(), startTime);
-            double counterValue = DATE_FORMATTER.parseMillis(ts);
-            final List<String> dimensionValues = new ArrayList<>(5);
-            for (int j = 0; j < randomIntBetween(1, 5); j++) {
-                dimensionValues.add(randomAlphaOfLength(6));
-            }
-            try {
-                return XContentFactory.jsonBuilder()
-                    .startObject()
-                    .field(FIELD_TIMESTAMP, ts)
-                    .field(FIELD_DIMENSION_KEYWORD, randomFrom(dimensionValues))
-                    .field(FIELD_DIMENSION_LONG, randomIntBetween(1, 10))
-                    .field(FIELD_METRIC_COUNTER_DOUBLE, counterValue)
-                    .endObject();
-            } catch (IOException e) {
-                throw new RuntimeException(e);
-            }
-        };
-        int indexedDocs = bulkIndex(sourceIndex, sourceSupplier, DOC_COUNT);
-
-        cluster.rollingRestart(new InternalTestCluster.RestartCallback());
-
-        final String targetIndex = "downsample-1h-" + sourceIndex;
-        startDownsampleTaskViaIlm(sourceIndex, targetIndex);
-        assertBusy(() -> assertTargetIndex(cluster, targetIndex, indexedDocs, samplingMethod));
-        ensureGreen(targetIndex);
-        // We wait for ILM to successfully complete the phase
-        logger.info("Waiting for ILM to complete the phase for index [{}]", targetIndex);
-        awaitClusterState(clusterState -> {
-            IndexMetadata indexMetadata = clusterState.metadata().getProject().index(targetIndex);
-            return indexMetadata.getLifecycleExecutionState() != null
-                && Objects.equals(indexMetadata.getLifecycleExecutionState().step(), PhaseCompleteStep.NAME);
-        });
-    }
-
-    private void startDownsampleTaskViaIlm(String sourceIndex, String targetIndex) throws Exception {
-        var request = new UpdateSettingsRequest(sourceIndex).settings(
-            Settings.builder().put(LifecycleSettings.LIFECYCLE_NAME, POLICY_NAME)
+        assertAcked(
+            client().execute(ILMActions.PUT, new PutLifecycleRequest(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, policy)).actionGet()
         );
-        // Updating index.lifecycle.name setting may fail due to the rolling restart itself,
-        // we need to attempt it in a assertBusy(...)
+        logger.info("-> attaching ILM policy [{}] to [{}]", POLICY_NAME, SOURCE);
+        updateIndexSettings(Settings.builder().put(LifecycleSettings.LIFECYCLE_NAME, POLICY_NAME), SOURCE);
+    }
+
+    /**
+     * Waits for ILM to complete the phase, which deletes the source index, and asserts that the downsample index is complete and
+     * identical to the reference.
+     */
+    private void assertIlmDownsampleCompleted(DownsampleConfig config) throws Exception {
+        logger.info("-> waiting for ILM to complete the phase for index [{}]", TARGET);
         assertBusy(() -> {
-            try {
-                if (indexExists(sourceIndex) == false) {
-                    logger.info("The source index [{}] no longer exists, downsampling likely completed", sourceIndex);
-                    return;
-                }
-                client().admin().indices().updateSettings(request).actionGet(TimeValue.timeValueSeconds(10));
-            } catch (Exception e) {
-                logger.warn(() -> format("encountered failure while updating [%s] index's ilm policy", sourceIndex), e);
-                throw new AssertionError(e);
-            }
-        }, 1, TimeUnit.MINUTES);
-        awaitIndexExists(targetIndex, TimeValue.timeValueSeconds(60));
-        assertBusy(() -> {
-            var getSettingsResponse = client().admin()
-                .indices()
-                .getSettings(new GetSettingsRequest(TEST_REQUEST_TIMEOUT).indices(targetIndex))
-                .actionGet();
-            assertThat(getSettingsResponse.getSetting(targetIndex, IndexMetadata.INDEX_DOWNSAMPLE_STATUS.getKey()), equalTo("success"));
-        }, 60, TimeUnit.SECONDS);
+            final IndexMetadata target = indexMetadata(TARGET);
+            assertThat(target, notNullValue());
+            assertThat(target.getLifecycleExecutionState().step(), equalTo(PhaseCompleteStep.NAME));
+            assertFalse(indexExists(SOURCE));
+        }, 2, TimeUnit.MINUTES);
+
+        final IndexMetadata target = indexMetadata(TARGET);
+        assertThat(IndexMetadata.INDEX_DOWNSAMPLE_STATUS.get(target.getSettings()), equalTo(IndexMetadata.DownsampleTaskStatus.SUCCESS));
+        assertThat(
+            target.getSettings().get(IndexMetadata.INDEX_DOWNSAMPLE_METHOD_KEY),
+            equalTo(DownsampleConfig.SamplingMethod.getOrDefault(config.getSamplingMethod()).toString())
+        );
+        ensureGreen(TARGET);
+        assertSameDocuments(REFERENCE, TARGET);
     }
 
-    private void assertTargetIndex(
-        final InternalTestCluster cluster,
-        final String targetIndex,
-        int indexedDocs,
-        DownsampleConfig.SamplingMethod samplingMethod
-    ) {
-        final GetIndexResponse getIndexResponse = cluster.client()
-            .admin()
-            .indices()
-            .getIndex(new GetIndexRequest(TEST_REQUEST_TIMEOUT).indices(targetIndex))
-            .actionGet();
-        assertEquals(1, getIndexResponse.indices().length);
-        assertEquals(
-            getIndexResponse.getSetting(targetIndex, IndexMetadata.INDEX_DOWNSAMPLE_METHOD_KEY),
-            DownsampleConfig.SamplingMethod.getOrDefault(samplingMethod).toString()
-        );
-        assertResponse(
-            cluster.client()
-                .prepareSearch(targetIndex)
-                .setQuery(new MatchAllQueryBuilder())
-                .setSize(Math.min(DOC_COUNT, indexedDocs))
-                .setTrackTotalHitsUpTo(Integer.MAX_VALUE),
-            targetIndexSearch -> {
-                assertTrue(targetIndexSearch.getHits().getHits().length > 0);
-            }
-        );
+    private static IndexMetadata indexMetadata(String index) {
+        return clusterAdmin().prepareState(TEST_REQUEST_TIMEOUT).get().getState().metadata().getProject().index(index);
+    }
+
+    private enum MasterFailoverPoint {
+        /** The shard-level downsample tasks are running. */
+        SHARD_TASKS,
+        /** All shard-level tasks completed, the downsample index is being refreshed before it is marked as successfully downsampled. */
+        REFRESH_TARGET,
+        /** The downsample index is marked as successfully downsampled, but the downsample step has not completed. */
+        FLUSH_TARGET
     }
 }

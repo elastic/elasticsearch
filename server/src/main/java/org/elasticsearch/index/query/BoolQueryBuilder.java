@@ -358,8 +358,7 @@ public class BoolQueryBuilder extends AbstractQueryBuilder<BoolQueryBuilder> {
             IndexSearcher.getMaxClauseCount(),
             context.getCircuitBreaker(),
             context::isQueryMemoryPreCharged,
-            MaxClauseCountQueryVisitor.segmentCountOrDefault(context.getIndexReader()),
-            context.getIndexReader()
+            MaxClauseCountQueryVisitor.segmentCountOrDefault(context.getIndexReader())
         );
         Set<Query> deduplicate = new HashSet<>();
         for (QueryBuilder query : clauses) {

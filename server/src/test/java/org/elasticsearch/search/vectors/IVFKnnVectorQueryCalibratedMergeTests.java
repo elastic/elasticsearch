@@ -10,9 +10,11 @@
 package org.elasticsearch.search.vectors;
 
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TopDocs;
+import org.apache.lucene.search.Weight;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.VectorUtil;
 import org.elasticsearch.core.CheckedConsumer;
@@ -23,6 +25,7 @@ import org.elasticsearch.index.codec.vectors.diskbbq.IvfSegmentConfig;
 import org.elasticsearch.index.codec.vectors.diskbbq.QuantEncoding;
 import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextRescoreOversampleTestFixture;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
+import org.elasticsearch.search.profile.query.QueryProfiler;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
@@ -32,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -64,7 +68,7 @@ public class IVFKnnVectorQueryCalibratedMergeTests extends ESTestCase {
             ) {
                 ESNextRescoreOversampleTestFixture.assertLeafOversamples(reader, oversampleA, oversampleB);
 
-                IndexSearcher searcher = newSearcher(reader);
+                IndexSearcher searcher = newUnwrappedSearcher(reader);
 
                 float[] queryVector = new float[4];
                 for (int i = 0; i < queryVector.length; i++) {
@@ -110,7 +114,7 @@ public class IVFKnnVectorQueryCalibratedMergeTests extends ESTestCase {
                     IvfMergeConfigResolver.useCodecDefault()
                 )
             ) {
-                IndexSearcher searcher = newSearcher(reader);
+                IndexSearcher searcher = newUnwrappedSearcher(reader);
 
                 float[] queryVector = new float[4];
                 for (int i = 0; i < queryVector.length; i++) {
@@ -156,7 +160,7 @@ public class IVFKnnVectorQueryCalibratedMergeTests extends ESTestCase {
                     IvfMergeConfigResolver.useCodecDefault()
                 )
             ) {
-                IndexSearcher searcher = newSearcher(reader);
+                IndexSearcher searcher = newUnwrappedSearcher(reader);
 
                 float[] queryVector = new float[4];
                 for (int i = 0; i < queryVector.length; i++) {
@@ -214,7 +218,7 @@ public class IVFKnnVectorQueryCalibratedMergeTests extends ESTestCase {
                 // the two segments must genuinely disagree, otherwise the regression path is not exercised
                 assertNotEquals(p0, p1);
 
-                IndexSearcher searcher = newSearcher(reader);
+                IndexSearcher searcher = newUnwrappedSearcher(reader);
 
                 float[] queryVector = new float[dims];
                 for (int i = 0; i < queryVector.length; i++) {
@@ -262,7 +266,7 @@ public class IVFKnnVectorQueryCalibratedMergeTests extends ESTestCase {
                     IvfMergeConfigResolver.useCodecDefault()
                 )
             ) {
-                IndexSearcher searcher = newSearcher(reader);
+                IndexSearcher searcher = newUnwrappedSearcher(reader);
 
                 float[] queryVector = new float[4];
                 for (int i = 0; i < queryVector.length; i++) {
@@ -293,6 +297,77 @@ public class IVFKnnVectorQueryCalibratedMergeTests extends ESTestCase {
                 TopDocs hits = searcher.search(rewritten, k);
                 assertThat(hits.scoreDocs.length, lessThanOrEqualTo(k));
             }
+        }
+    }
+
+    /** Vector ops must include the exact rescore, which runs in the rewritten query that is never profiled. */
+    public void testAutoCalibrateRescoreIsCountedInVectorOps() throws IOException {
+        final int k = 10;
+
+        try (Directory dir = newDirectory()) {
+            try (
+                DirectoryReader reader = ESNextRescoreOversampleTestFixture.buildTwoCommitsTwoSegments(
+                    dir,
+                    4,
+                    64,
+                    2f,
+                    5f,
+                    IvfMergeConfigResolver.useCodecDefault()
+                )
+            ) {
+                IndexSearcher searcher = newUnwrappedSearcher(reader);
+
+                float[] queryVector = new float[4];
+                for (int i = 0; i < queryVector.length; i++) {
+                    queryVector[i] = randomFloat();
+                }
+                VectorUtil.l2normalize(queryVector);
+
+                var resolver = IvfQueryConfigResolver.from(true, false, 4, DenseVectorFieldMapper.DEFAULT_OVERSAMPLE, null);
+                VisitCountingQuery ivfQuery = new VisitCountingQuery(queryVector, k, resolver);
+
+                // As in DfsPhase.singleKnnSearch: search, then profile the original query.
+                TopDocs results = searcher.search(ivfQuery, k);
+                assertThat(results.scoreDocs.length, equalTo(k));
+                assertThat(ivfQuery.rescored.get(), greaterThan((long) k));
+
+                QueryProfiler profiler = new QueryProfiler();
+                ivfQuery.profile(profiler);
+                assertThat(profiler.getVectorOpsCount(), equalTo(ivfQuery.visited.get() + ivfQuery.rescored.get()));
+            }
+        }
+    }
+
+    /** Counts approximate visits and the pool handed to the exact pass, independently of the code under test. */
+    private static class VisitCountingQuery extends IVFKnnFloatVectorQuery {
+        private final AtomicLong visited = new AtomicLong();
+        private final AtomicLong rescored = new AtomicLong();
+
+        VisitCountingQuery(float[] query, int k, IvfQueryConfigResolver resolver) {
+            super(ESNextRescoreOversampleTestFixture.FIELD_NAME, query, k, 500, null, 1f, resolver);
+        }
+
+        @Override
+        TopDocs getLeafResults(
+            LeafReaderContext ctx,
+            Weight filterWeight,
+            IVFCollectorManager knnCollectorManager,
+            float visitRatio,
+            boolean usePrecondition
+        ) throws IOException {
+            TopDocs results = super.getLeafResults(ctx, filterWeight, knnCollectorManager, visitRatio, usePrecondition);
+            visited.addAndGet(results.totalHits.value());
+            return results;
+        }
+
+        @Override
+        Query getAutoRescoreQuery(IndexSearcher indexSearcher, Query approxTopN, int finalK, int rescoreK) {
+            try {
+                rescored.set(indexSearcher.count(approxTopN));
+            } catch (IOException e) {
+                throw new AssertionError(e);
+            }
+            return super.getAutoRescoreQuery(indexSearcher, approxTopN, finalK, rescoreK);
         }
     }
 
@@ -340,7 +415,7 @@ public class IVFKnnVectorQueryCalibratedMergeTests extends ESTestCase {
 
                     var resolver = IvfQueryConfigResolver.from(true, false, 4, mappingOversample, null);
                     List<CollectorManagerArgs> captured = Collections.synchronizedList(new ArrayList<>());
-                    new CollectorManagerCapturingQuery(queryVector, k, resolver, captured).rewrite(newSearcher(reader));
+                    new CollectorManagerCapturingQuery(queryVector, k, resolver, captured).rewrite(newUnwrappedSearcher(reader));
 
                     assertThat(
                         Set.copyOf(captured.stream().map(args -> Map.entry(args.k(), args.sharedScore().canPublish())).toList()),
@@ -359,6 +434,14 @@ public class IVFKnnVectorQueryCalibratedMergeTests extends ESTestCase {
         assertOnlyMaxBudgetLeafPublishes.accept(6f);
     }
 
+    /**
+     * {@link IvfQueryConfigResolver} reads persisted calibration from the raw {@code SegmentReader}, and the random reader wrapping
+     * done by {@code newSearcher(reader)} (e.g. {@code ParallelCompositeReader}) hides it, so wrapping is disabled here.
+     */
+    private static IndexSearcher newUnwrappedSearcher(DirectoryReader reader) {
+        return newSearcher(reader, false);
+    }
+
     private record CollectorManagerArgs(int k, SharedMinCompetitiveScore sharedScore) {}
 
     /** Records the arguments {@code rewrite()} passes to each leaf's collector manager. */
@@ -371,9 +454,13 @@ public class IVFKnnVectorQueryCalibratedMergeTests extends ESTestCase {
         }
 
         @Override
-        protected IVFCollectorManager getKnnCollectorManager(int k, SharedMinCompetitiveScore sharedScore) {
+        protected IVFCollectorManager getKnnCollectorManager(
+            int k,
+            SharedMinCompetitiveScore sharedScore,
+            QueryTransformCache queryTransformCache
+        ) {
             captured.add(new CollectorManagerArgs(k, sharedScore));
-            return super.getKnnCollectorManager(k, sharedScore);
+            return super.getKnnCollectorManager(k, sharedScore, queryTransformCache);
         }
     }
 }

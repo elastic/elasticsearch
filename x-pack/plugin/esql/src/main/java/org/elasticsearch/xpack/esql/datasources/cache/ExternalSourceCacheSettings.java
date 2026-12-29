@@ -10,7 +10,9 @@ package org.elasticsearch.xpack.esql.datasources.cache;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.unit.MemorySizeValue;
+import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
 
 import java.util.List;
@@ -59,6 +61,16 @@ public final class ExternalSourceCacheSettings {
         Setting.Property.NodeScope
     );
 
+    /**
+     * Whether this node serves reads from the external-source cache. With it off, a read planned while it is off
+     * neither reads the cache nor collects statistics for it in the formats that harvest them, and planning pays
+     * more: the schema and file-metadata loaders run on every resolve, not only on a miss. A scan already
+     * running keeps the scope it was built with, so turning this off does not stop its collection.
+     * <p>
+     * Off also clears the cache, so switching it back on leaves the node cold. Node-scoped, so a node left off
+     * harvests nothing and the coordinator never warms for its files. The Parquet and ORC footer caches are
+     * separate, with their own budgets: this setting neither clears nor bypasses them.
+     */
     public static final Setting<Boolean> CACHE_ENABLED = Setting.boolSetting(
         "esql.external.cache.enabled",
         CACHE_ENABLED_OLD,
@@ -178,6 +190,22 @@ public final class ExternalSourceCacheSettings {
     );
 
     /**
+     * The widest text extremum a CSV, TSV or NDJSON read publishes, in bytes. A wider one is withheld: the
+     * column keeps its counts and {@code MIN}/{@code MAX} over it scans.
+     * <p>
+     * Not part of stripe identity, so changing it invalidates no cached entry; what changes is what later
+     * reads publish. Restart-only for the reason
+     * {@link #STRIPE_COLUMNS} is: its consumer reads it from the node's startup {@code Settings}.
+     */
+    public static final Setting<ByteSizeValue> STATS_MAX_EXTREMUM_SIZE = Setting.byteSizeSetting(
+        "esql.external.cache.stats.max_extremum_size",
+        ByteSizeValue.ofBytes(FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES),
+        ByteSizeValue.ZERO,
+        ByteSizeValue.ofMb(1),
+        Setting.Property.NodeScope
+    );
+
+    /**
      * Rejects a non-positive footer cache budget at settings-parse time. Both footer caches are
      * built lazily, when a format reader is first constructed, so without this the node would
      * accept {@code 0b}/{@code 0%} at startup and only fail on the first Parquet or ORC query.
@@ -197,7 +225,7 @@ public final class ExternalSourceCacheSettings {
      * <p>
      * This is a <em>working-set</em> LRU, not a function of
      * {@link org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings#MAX_DISCOVERED_FILES}
-     * (25k default, up to 1M allowed). The
+     * (heap-derived default, up to 10M allowed). The
      * weigher is {@code byte[].length} only — a few KiB of uncounted object overhead per entry at
      * capacity is fine; do not size this so the cache would admit on the order of a million
      * entries. 0.5% of an 8 GB heap is ~41 MiB, enough for a typical working set of tiny-file
@@ -222,7 +250,8 @@ public final class ExternalSourceCacheSettings {
      * Byte budget for a columnar format reader's parsed-footer cache ({@link ParsedFooterCache}):
      * deserialized footer structures (Parquet {@code ParquetMetadata}, ORC {@code OrcTail}),
      * weighed by a per-format structural estimate. Like {@link #FOOTER_CACHE_SIZE} the budget is
-     * per reader instance, so the node-wide worst case is twice this value.
+     * per reader instance, so the byte cache and the parsed cache together can hold twice this value.
+     * Parquet also keeps a derived split-range cache of the same budget, which makes three.
      * <p>
      * A parsed footer costs several times its serialized form and scales with column count rather
      * than file size (at Parquet's estimate a single-row-group file weighs ~13 KiB at 15 columns
@@ -286,6 +315,105 @@ public final class ExternalSourceCacheSettings {
         Setting.Property.NodeScope
     );
 
+    /**
+     * Tail prefetch size used to size internal warming byte budgets against {@link #WARMING_MAX_REQUESTS}.
+     */
+    public static final long FOOTER_TAIL_PREFETCH_BYTES = 64L * 1024L;
+
+    /**
+     * Feature flag gating background external dataset cache warming (snapshot-on, release-off).
+     */
+    public static final FeatureFlag WARMING_FEATURE_FLAG = new FeatureFlag("esql_external_cache_warming");
+
+    /**
+     * Enables background warming of external dataset listings, schemas, and columnar footers on
+     * startup, first query use, and refreshed listings.
+     */
+    public static final Setting<Boolean> WARMING_ENABLED = Setting.boolSetting(
+        "esql.external.cache.warming.enabled",
+        false,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
+     * Optional periodic polling interval for checking active recently-used datasets once their
+     * listing TTL has elapsed ({@code 0s} disables polling).
+     */
+    public static final Setting<TimeValue> WARMING_POLL_INTERVAL = Setting.timeSetting(
+        "esql.external.cache.warming.poll_interval",
+        TimeValue.ZERO,
+        TimeValue.ZERO,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
+     * Maximum number of newest versioned files per dataset whose footers are warmed in one pass.
+     */
+    public static final Setting<Integer> WARMING_MAX_FILES_PER_DATASET = Setting.intSetting(
+        "esql.external.cache.warming.max_files_per_dataset",
+        128,
+        1,
+        10_000,
+        Setting.Property.NodeScope
+    );
+
+    /**
+     * Maximum number of storage requests a warming pass may issue before stopping.
+     */
+    public static final Setting<Integer> WARMING_MAX_REQUESTS = Setting.intSetting(
+        "esql.external.cache.warming.max_requests",
+        500,
+        1,
+        100_000,
+        Setting.Property.NodeScope
+    );
+
+    /**
+     * Enables the node-local SSD/disk {@link DiskSlabByteCache} backing {@link ExternalByteCache}
+     * under {@code <data>/esql-cache}. When enabled with a positive {@link #DISK_CACHE_MAX_SIZE},
+     * raw footer bytes are delegated off-heap so zero raw bytes are admitted to JVM heap.
+     */
+    public static final Setting<Boolean> DISK_CACHE_ENABLED = Setting.boolSetting(
+        "esql.external.cache.disk.enabled",
+        false,
+        Setting.Property.NodeScope
+    );
+
+    /**
+     * Maximum disk budget for {@link DiskSlabByteCache} under {@code <data>/esql-cache}
+     * ({@code 0b} disables disk caching even if {@link #DISK_CACHE_ENABLED} is {@code true}).
+     */
+    public static final Setting<ByteSizeValue> DISK_CACHE_MAX_SIZE = Setting.byteSizeSetting(
+        "esql.external.cache.disk.max_size",
+        ByteSizeValue.ZERO,
+        ByteSizeValue.ZERO,
+        ByteSizeValue.ofTb(16),
+        Setting.Property.NodeScope
+    );
+
+    /**
+     * Whether {@link DiskSlabByteCache} also caches immutable, versioned remote range reads via
+     * {@link CachingStorageProvider}. Disabling allows footers-only benchmarking on the same binary.
+     */
+    public static final Setting<Boolean> DISK_CACHE_RANGE_READS_ENABLED = Setting.boolSetting(
+        "esql.external.cache.disk.range_reads.enabled",
+        true,
+        Setting.Property.NodeScope
+    );
+
+    /**
+     * Admission policy for {@link DiskSlabByteCache.Kind#DATA} range reads: {@code "second_touch"}
+     * (default, gated by the 256 KiB rotating Bloom doorkeeper) or {@code "always"}.
+     */
+    public static final Setting<String> DISK_CACHE_DATA_ADMISSION = Setting.simpleString(
+        "esql.external.cache.disk.data_admission",
+        "second_touch",
+        value -> DiskSlabByteCache.DataAdmission.parse(value),
+        Setting.Property.NodeScope
+    );
+
     public static List<Setting<?>> settings() {
         return List.of(
             CACHE_SIZE,
@@ -298,10 +426,19 @@ public final class ExternalSourceCacheSettings {
             LISTING_TTL_OLD,
             STRIPE_SIZE,
             STRIPE_COLUMNS,
+            STATS_MAX_EXTREMUM_SIZE,
             FOOTER_CACHE_SIZE,
             FOOTER_PARSED_CACHE_SIZE,
             FOOTER_CACHE_TTL,
-            FOOTER_COALESCE
+            FOOTER_COALESCE,
+            WARMING_ENABLED,
+            WARMING_POLL_INTERVAL,
+            WARMING_MAX_FILES_PER_DATASET,
+            WARMING_MAX_REQUESTS,
+            DISK_CACHE_ENABLED,
+            DISK_CACHE_MAX_SIZE,
+            DISK_CACHE_RANGE_READS_ENABLED,
+            DISK_CACHE_DATA_ADMISSION
         );
     }
 }

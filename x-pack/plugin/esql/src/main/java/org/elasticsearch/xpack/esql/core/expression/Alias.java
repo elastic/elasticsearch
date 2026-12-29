@@ -129,12 +129,18 @@ public final class Alias extends NamedExpression {
 
     @Override
     public Attribute toAttribute() {
-        if (lazyAttribute == null) {
-            lazyAttribute = resolved()
+        Attribute attribute = lazyAttribute;
+        if (attribute == null) {
+            if (resolved() == false) {
+                attribute = new UnresolvedAttribute(source(), name());
+            } else if (child instanceof Attribute column && NestedAttribute.of(column) instanceof NestedAttribute<?> nested) {
+                // a renamed or copied nested column is a reference that still carries its field
+                attribute = nested.asReference(source(), name(), nullable(), id(), synthetic());
+            } else {
                 // the values analyzer carries across the aliasing boundary just like the data type: covers
                 // EVAL t = TO_TEXT(...) (child is the TO_TEXT) as well as RENAME t AS u and EVAL u = t (child is an
                 // already-carrying reference)
-                ? new ReferenceAttribute(
+                attribute = new ReferenceAttribute(
                     source(),
                     null,
                     name(),
@@ -143,10 +149,11 @@ public final class Alias extends NamedExpression {
                     id(),
                     synthetic(),
                     AnalyzedTextExpression.valuesAnalyzerOf(child)
-                )
-                : new UnresolvedAttribute(source(), name());
+                );
+            }
+            lazyAttribute = attribute;
         }
-        return lazyAttribute;
+        return attribute;
     }
 
     @Override

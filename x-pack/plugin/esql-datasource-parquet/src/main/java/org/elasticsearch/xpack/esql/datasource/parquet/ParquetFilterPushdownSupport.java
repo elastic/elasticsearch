@@ -11,11 +11,13 @@ import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
+import org.elasticsearch.xpack.esql.expression.function.scalar.ip.CIDRMatch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvCompare;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
@@ -37,6 +39,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Not
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Predicate;
 
 import static org.elasticsearch.xpack.esql.expression.Foldables.literalValueOf;
@@ -64,21 +67,47 @@ import static org.elasticsearch.xpack.esql.expression.Foldables.literalValueOf;
  * <p>
  * <b>Pushability semantics.</b> Most pushed filters use {@link Pushability#RECHECK}: the original
  * filter remains in {@code FilterExec} for per-row correctness because the per-row evaluator
- * (see {@link ParquetPushedExpressions#evaluateFilter}) is two-valued — nulls and unknowns map
- * to bit {@code 0}, which is correct for the predicate itself but not for a wrapping {@code Not}.
+ * (see {@link ParquetPushedExpressions#evaluateFilter}) is two-valued for compound shapes —
+ * nulls and unknowns map to bit {@code 0}, which is correct for the predicate itself but not
+ * for arbitrary enclosing negations or disjunctions.
  * <p>
- * {@link WildcardLike} (and {@code Not(WildcardLike)}, and conjunctions thereof) are exceptions:
- * they push as {@link Pushability#YES} so {@code FilterExec} can be dropped entirely. The late-mat
- * evaluator handles {@code NOT (col LIKE p)} with three-valued logic by AND-ing out nulls before
- * negation (see {@link ParquetPushedExpressions#evaluateNot}'s {@code Not(WildcardLike)}
- * special case), so removing the safety net does not change result semantics. The motivation: with
- * {@code RECHECK}, every surviving row pays the LIKE cost twice — once in the reader's late-mat
- * filter, once again in {@code FilterExec}. On large keyword scans (e.g. {@code URL LIKE
- * "*google*"} on the public hits dataset) this duplicate evaluation is the dominant CPU cost.
+ * Two families push as {@link Pushability#YES} so {@code FilterExec} can be dropped entirely:
+ * <ul>
+ *   <li>The LIKE family ({@link WildcardLike}, {@link StartsWith}, {@link EndsWith},
+ *       {@link Contains}), {@code Not} over it, and {@code And} thereof, provided every
+ *       {@link WildcardLike} pattern determinizes at plan time.</li>
+ *   <li>Single-column scalar comparisons ({@link EsqlBinaryComparison}) and null-free {@link In}
+ *       over {@code INTEGER}, {@code LONG}, {@code DOUBLE}, {@code KEYWORD}, {@code BOOLEAN},
+ *       {@code DATETIME}, and {@code DATE_NANOS}, {@code Not} over those, and {@code And} thereof.</li>
+ * </ul>
+ * The late-mat evaluator handles {@code Not} over both families with SQL three-valued logic by
+ * AND-ing out null and multivalued positions before negating (see
+ * {@link ParquetPushedExpressions#evaluateNot}'s LIKE-family branches and {@code tvlNegate} via
+ * {@code valueColumnBlockForNot}), and maps missing physical columns to an all-zero survivor mask
+ * (never {@code null} / all-survive) for both bare and negated forms. Dropping {@code FilterExec}
+ * avoids duplicate per-row evaluation across surviving rows.
  */
 public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
 
     private static final Logger logger = LogManager.getLogger(ParquetFilterPushdownSupport.class);
+
+    private final Set<String> multivaluedColumns;
+
+    public ParquetFilterPushdownSupport() {
+        this(Set.of());
+    }
+
+    ParquetFilterPushdownSupport(Set<String> multivaluedColumns) {
+        this.multivaluedColumns = multivaluedColumns == null || multivaluedColumns.isEmpty() ? Set.of() : Set.copyOf(multivaluedColumns);
+    }
+
+    @Override
+    public FilterPushdownSupport withMultivaluedColumns(Set<String> multivaluedColumns) {
+        if (multivaluedColumns == null || multivaluedColumns.isEmpty()) {
+            return this.multivaluedColumns.isEmpty() ? this : new ParquetFilterPushdownSupport();
+        }
+        return new ParquetFilterPushdownSupport(multivaluedColumns);
+    }
 
     static final Predicate<DataType> TYPE_SUPPORTED = dt -> dt == DataType.INTEGER
         || dt == DataType.LONG
@@ -87,7 +116,8 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
         || dt == DataType.KEYWORD
         || dt == DataType.BOOLEAN
         || dt == DataType.DATETIME
-        || dt == DataType.DATE_NANOS;
+        || dt == DataType.DATE_NANOS
+        || dt == DataType.IP;
 
     @Override
     public PushdownResult pushFilters(List<Expression> filters) {
@@ -101,7 +131,7 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
             // Rewrite only the pushed side so late-mat / FilterPredicate see column-typed bounds.
             // Remainder keeps the original expression — FilterExec re-checks the user's predicate.
             Expression rewritten = PushdownLiteralConversion.rewrite(filter);
-            Pushability p = pushabilityOfRewritten(rewritten);
+            Pushability p = pushabilityOfRewritten(rewritten, multivaluedColumns);
             if (p == Pushability.YES) {
                 pushed.add(rewritten);
             } else if (p == Pushability.RECHECK) {
@@ -122,20 +152,29 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
             filters.size(),
             remainder.size()
         );
-        return new PushdownResult(new ParquetPushedExpressions(pushed), pushed, remainder);
+        return new PushdownResult(new ParquetPushedExpressions(pushed, multivaluedColumns), pushed, remainder);
     }
 
     @Override
     public Pushability canPush(Expression expr) {
-        return pushabilityOfRewritten(PushdownLiteralConversion.rewrite(expr));
+        return pushabilityOfRewritten(PushdownLiteralConversion.rewrite(expr), multivaluedColumns);
     }
 
     /** Pushability for an expression that has already been through {@link PushdownLiteralConversion#rewrite}. */
-    private static Pushability pushabilityOfRewritten(Expression expr) {
+    static Pushability pushabilityOfRewritten(Expression expr) {
+        return pushabilityOfRewritten(expr, Set.of());
+    }
+
+    /**
+     * Pushability for an already-rewritten expression, excluding predicates that reference known
+     * physically multivalued / {@code LIST}-backed columns from {@link Pushability#YES} promotion
+     * so {@code FilterExec} stays in the plan and preserves ES|QL multi-value warnings.
+     */
+    static Pushability pushabilityOfRewritten(Expression expr, Set<String> multivaluedColumns) {
         if (canConvert(expr) == false) {
             return Pushability.NO;
         }
-        if (isFullyEvaluable(expr) == false) {
+        if (isFullyEvaluable(expr) == false || referencesAnyColumn(expr, multivaluedColumns)) {
             return Pushability.RECHECK;
         }
         // YES requires the late-mat evaluator to be exactly equivalent to FilterExec for this
@@ -146,6 +185,26 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
         // The probe cost is negligible — it is a single per-pattern automaton build done once
         // per query at plan time, and the result is cached for runtime via the evaluator's
         // own per-instance cache (different cache, same cost class).
+        return canCompileAllPatterns(expr) ? Pushability.YES : Pushability.RECHECK;
+    }
+
+    private static boolean referencesAnyColumn(Expression expr, Set<String> columns) {
+        return columns.isEmpty() == false && expr.references().stream().anyMatch(a -> columns.contains(a.name()));
+    }
+
+    /**
+     * Nested-predicate pushability for a child conjunct that has already been through
+     * {@link PushdownLiteralConversion#rewrite}. Preserves the pre-scalar-promotion rule where
+     * only the LIKE family (and {@code Not}/{@code And} thereof) is {@link Pushability#YES} on
+     * repeated nested element blocks.
+     */
+    static Pushability canPushForNested(Expression expr) {
+        if (canConvert(expr) == false) {
+            return Pushability.NO;
+        }
+        if (isLikeFullyEvaluable(expr) == false) {
+            return Pushability.RECHECK;
+        }
         return canCompileAllPatterns(expr) ? Pushability.YES : Pushability.RECHECK;
     }
 
@@ -180,21 +239,23 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
      * re-checked downstream ({@link Pushability#RECHECK}).
      *
      * <p>The two-valued bitmask path is TVL-correct by construction for predicates that map
-     * nulls to bit {@code 0}. The LIKE-family — {@link WildcardLike}, {@link StartsWith},
-     * {@code EndsWith}, {@code Contains} — satisfies this on the positive side and is also
-     * routed through a TVL-aware {@code Not} branch in
-     * {@link ParquetPushedExpressions#evaluateNot} that AND-s out the null mask before
-     * negating, so both bare and negated forms are YES.
+     * nulls to bit {@code 0}. Both the LIKE-family — {@link WildcardLike}, {@link StartsWith},
+     * {@code EndsWith}, {@code Contains} — and single-column scalar predicates
+     * ({@link EsqlBinaryComparison} and null-free {@link In} over supported types) satisfy this on
+     * the positive side and negate with SQL TVL in {@link ParquetPushedExpressions#evaluateNot}:
+     * LIKE-family via its {@code tvlNegate} helpers, and scalar comparisons / {@code In} via
+     * {@code valueColumnBlockForNot} + {@code tvlNegate}, which AND-s out null and multivalued
+     * positions before negating. Missing physical columns map to an all-zero survivor mask for
+     * both bare and negated forms.
      *
-     * <p>{@code Not(EsqlBinaryComparison)}, {@code Not(In)}, and {@code Not(Range)} on a single
-     * column are now also TVL-correct: {@code valueColumnBlockForNot} extracts the column block
-     * so that {@code tvlNegate} can AND-out null/MV positions before negating, exactly as the
-     * LIKE-family does. These predicates could therefore be promoted to {@link Pushability#YES}
-     * (dropping the double-evaluation RECHECK cost), but that promotion is left as a follow-up.
-     * {@code IsNull}/{@code IsNotNull} and {@code Not(And(...))} stay {@link Pushability#RECHECK}:
-     * the null/MV gate can't be derived from a single column block for those forms, and
-     * {@code Not(And)} De Morgan-expands to an {@code Or} of Nots, inheriting OR's hazard that
-     * an unevaluable arm at runtime (e.g. {@code Range} over keyword) yields all-survive.
+     * <p>{@code Range} (including {@code Not(Range)}), {@code UNSIGNED_LONG}, {@code IP},
+     * {@code CIDRMatch}, {@code mv_*}, {@code IsNull}/{@code IsNotNull}, null-bearing {@code In},
+     * {@code Not(Not(...))}, and {@code Not(And(...))} stay {@link Pushability#RECHECK}:
+     * {@code IsNull}/{@code IsNotNull} have no single-column null/MV gate, {@code UNSIGNED_LONG}/
+     * {@code IP}/{@code Range} have distinct representation or bounds semantics, null-bearing
+     * {@code In} can turn {@code Not(In(..., null))} into SQL-UNKNOWN even when the non-null
+     * items do not match, and {@code Not(And)} De Morgan-expands to an {@code Or} of Nots,
+     * inheriting OR's hazard that an unevaluable arm at runtime yields all-survive.
      *
      * <p>{@code AND} of YES-eligible predicates is YES (a {@code 0} on either side blocks the
      * row regardless of provenance). {@code OR} is excluded: {@code evaluateExpression}'s
@@ -203,19 +264,87 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
      * because De Morgan is exact when both arms evaluate; the unevaluable-arm case is not.
      */
     static boolean isFullyEvaluable(Expression expr) {
-        if (isLikeFamily(expr)) {
+        if (isLikeFamily(expr) || isExactScalarPredicate(expr)) {
             return true;
         }
         if (expr instanceof Not not) {
-            // LIKE-family is TVL-correct in evaluateNot. Comparisons use valueColumnBlockForNot
-            // + tvlNegate. Promoting those to YES is a follow-up TODO. Not(And) must stay
-            // RECHECK: De Morgan inherits Or's unevaluable-arm hazard (see method javadoc).
-            return isLikeFamily(not.field());
+            return isLikeFamily(not.field()) || isExactScalarPredicate(not.field());
         }
         if (expr instanceof And and) {
             return isFullyEvaluable(and.left()) && isFullyEvaluable(and.right());
         }
         return false;
+    }
+
+    private static boolean isLikeFullyEvaluable(Expression expr) {
+        if (isLikeFamily(expr)) {
+            return true;
+        }
+        if (expr instanceof Not not) {
+            return isLikeFamily(not.field());
+        }
+        if (expr instanceof And and) {
+            return isLikeFullyEvaluable(and.left()) && isLikeFullyEvaluable(and.right());
+        }
+        return false;
+    }
+
+    /**
+     * Returns {@code true} when {@code e} is a single-column scalar comparison or null-free
+     * {@link In} over a type whose late-mat evaluator is guaranteed non-null and TVL-exact for both
+     * {@code e} and {@code Not(e)}.
+     */
+    static boolean isExactScalarPredicate(Expression e) {
+        if (e instanceof In in && in.list().stream().anyMatch(item -> item instanceof Literal == false)) {
+            return false;
+        }
+        if (canConvert(e) == false) {
+            return false;
+        }
+        if (e instanceof EsqlBinaryComparison bc && bc.left() instanceof NamedExpression ne) {
+            if (PushdownPredicates.isVirtualColumn(ne) || isExactScalarType(ne.dataType()) == false || bc.right().foldable() == false) {
+                return false;
+            }
+            return isCompatibleNonNullLiteral(ne.dataType(), literalValueOf(bc.right()));
+        }
+        if (e instanceof In in && in.value() instanceof NamedExpression ne) {
+            if (PushdownPredicates.isVirtualColumn(ne) || isExactScalarType(ne.dataType()) == false || in.list().isEmpty()) {
+                return false;
+            }
+            for (Expression item : in.list()) {
+                if (item instanceof Literal lit) {
+                    if (isCompatibleNonNullLiteral(ne.dataType(), lit.value()) == false) {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean isExactScalarType(DataType dt) {
+        return dt == DataType.INTEGER
+            || dt == DataType.LONG
+            || dt == DataType.DOUBLE
+            || dt == DataType.KEYWORD
+            || dt == DataType.BOOLEAN
+            || dt == DataType.DATETIME
+            || dt == DataType.DATE_NANOS;
+    }
+
+    private static boolean isCompatibleNonNullLiteral(DataType dt, Object value) {
+        if (value == null || value instanceof List<?>) {
+            return false;
+        }
+        return switch (dt) {
+            case INTEGER, LONG, DOUBLE, DATETIME, DATE_NANOS -> value instanceof Number;
+            case BOOLEAN -> value instanceof Boolean;
+            case KEYWORD -> true;
+            default -> false;
+        };
     }
 
     /**
@@ -261,11 +390,40 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
      * a raw plan expression must rewrite first.
      */
     static boolean canConvert(Expression expr) {
+        return canConvert(expr, TYPE_SUPPORTED);
+    }
+
+    /** True if {@code expr} was already admissible before {@link DataType#IP} support. */
+    static boolean canConvertWithoutIp(Expression expr) {
+        return canConvert(expr, dt -> dt != DataType.IP && TYPE_SUPPORTED.test(dt));
+    }
+
+    /** True when {@code expr} is structurally a bare {@code CIDR_MATCH} or {@code NOT(CIDR_MATCH)}. */
+    static boolean isRootCidrStructure(Expression expr) {
+        return (expr instanceof Not not ? not.field() : expr) instanceof CIDRMatch;
+    }
+
+    /** True when {@code expr} is a root {@code CIDR_MATCH} or {@code NOT(CIDR_MATCH)} with valid intervals. */
+    static boolean isRootCidr(Expression expr) {
+        Expression inner = expr instanceof Not not ? not.field() : expr;
+        return inner instanceof CIDRMatch cm && ParquetPushedExpressions.parseCidrIntervals(cm) != null;
+    }
+
+    private static boolean canConvert(Expression expr, Predicate<DataType> typeSupported) {
+        return canConvert(expr, typeSupported, true);
+    }
+
+    private static boolean canConvert(Expression expr, Predicate<DataType> typeSupported, boolean atRoot) {
         if (PushdownPredicates.allPushdownLiteralsAgree(expr) == false) {
             return false;
         }
+        // CIDR_MATCH is pushed only at a conjunct root (bare or direct NOT) so nested CIDR leaves
+        // inside compounds stay RECHECK without pulling extra columns into earlier cast stages.
+        if (atRoot && isRootCidr(expr)) {
+            return typeSupported.test(DataType.IP);
+        }
         if (expr instanceof EsqlBinaryComparison bc) {
-            if (PushdownPredicates.isComparison(bc, TYPE_SUPPORTED) == false) {
+            if (PushdownPredicates.isComparison(bc, typeSupported) == false) {
                 return false;
             }
             // SQL null comparisons are always UNKNOWN — only IsNull/IsNotNull handle nulls
@@ -279,54 +437,49 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
             return true;
         }
         if (expr instanceof In inExpr) {
-            return PushdownPredicates.isIn(inExpr, TYPE_SUPPORTED);
+            return PushdownPredicates.isIn(inExpr, typeSupported);
         }
         if (expr instanceof IsNull isNull) {
-            return PushdownPredicates.isIsNull(isNull, TYPE_SUPPORTED);
+            return PushdownPredicates.isIsNull(isNull, typeSupported);
         }
         if (expr instanceof IsNotNull isNotNull) {
-            return PushdownPredicates.isIsNotNull(isNotNull, TYPE_SUPPORTED);
+            return PushdownPredicates.isIsNotNull(isNotNull, typeSupported);
         }
         if (expr instanceof Range range) {
-            // BooleanColumn doesn't implement SupportsLtGt — Range requires ordered comparisons
-            if (range.value() instanceof NamedExpression ne && ne.dataType() == DataType.BOOLEAN) {
+            if (declinesRange(range.value())) {
                 return false;
             }
-            return PushdownPredicates.isRange(range, TYPE_SUPPORTED);
+            return PushdownPredicates.isRange(range, typeSupported);
         }
         // The multivalue comparison functions are any-value existentials, so each carries the same statistics bound as
-        // its scalar sibling and pushes as RECHECK. isFullyEvaluable accepts only the LIKE family, Not over it and And
-        // of those, so it rejects these and canPush answers RECHECK. The exact predicate stays in the retained
-        // FilterExec.
+        // its scalar sibling and pushes as RECHECK. isFullyEvaluable rejects mv_* forms, so canPush answers
+        // RECHECK and the exact predicate stays in the retained FilterExec.
         if (expr instanceof MvContains mvContains) {
-            return PushdownPredicates.isMvContains(mvContains, TYPE_SUPPORTED);
+            return PushdownPredicates.isMvContains(mvContains, typeSupported);
         }
         if (expr instanceof MvIntersects mvIntersects) {
-            return PushdownPredicates.isMvIntersects(mvIntersects, TYPE_SUPPORTED);
+            return PushdownPredicates.isMvIntersects(mvIntersects, typeSupported);
         }
         if (expr instanceof MvInRange mvInRange) {
-            // BooleanColumn doesn't implement SupportsLtGt, so an ordered bound on one cannot be built. Unreachable
-            // through the analyzer — MvInRange.isSupportedRangeType already excludes BOOLEAN — and kept for the same
-            // reason the Range arm above keeps its own boolean check.
-            if (declinesOrderedBoolean(mvInRange.field())) {
+            if (declinesRange(mvInRange.field())) {
                 return false;
             }
-            return PushdownPredicates.isMvInRange(mvInRange, TYPE_SUPPORTED);
+            return PushdownPredicates.isMvInRange(mvInRange, typeSupported);
         }
         if (expr instanceof MvCompare mvCompare) {
             if (declinesOrderedBoolean(mvCompare.field())) {
                 return false;
             }
-            return PushdownPredicates.isMvCompare(mvCompare, TYPE_SUPPORTED);
+            return PushdownPredicates.isMvCompare(mvCompare, typeSupported);
         }
         if (expr instanceof And and) {
-            return canConvert(and.left()) || canConvert(and.right());
+            return canConvert(and.left(), typeSupported, false) || canConvert(and.right(), typeSupported, false);
         }
         if (expr instanceof Or or) {
-            return canConvert(or.left()) && canConvert(or.right());
+            return canConvert(or.left(), typeSupported, false) && canConvert(or.right(), typeSupported, false);
         }
         if (expr instanceof Not not) {
-            return canConvert(not.field());
+            return canConvert(not.field(), typeSupported, false);
         }
         if (expr instanceof StartsWith sw) {
             return PushdownPredicates.isStartsWith(sw, dt -> dt == DataType.KEYWORD) && literalValueOf(sw.prefix()) != null;
@@ -361,5 +514,14 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
     /** BooleanColumn implements SupportsEqNotEq but not SupportsLtGt, so an ordered bound on it cannot be built. */
     private static boolean declinesOrderedBoolean(Expression field) {
         return field instanceof NamedExpression ne && ne.dataType() == DataType.BOOLEAN;
+    }
+
+    /**
+     * Range / mv_in_range decline BOOLEAN (BooleanColumn has no SupportsLtGt) and IP (late-mat
+     * {@code evaluateRange} returns {@code null} for {@code BytesRefBlock}, so pushing would trigger
+     * two-phase I/O without skipping any projection pages).
+     */
+    private static boolean declinesRange(Expression field) {
+        return field instanceof NamedExpression ne && (ne.dataType() == DataType.BOOLEAN || ne.dataType() == DataType.IP);
     }
 }

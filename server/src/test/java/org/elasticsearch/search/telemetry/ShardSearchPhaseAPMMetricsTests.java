@@ -22,6 +22,7 @@ import org.elasticsearch.indices.SystemIndexDescriptor;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.plugins.SystemIndexPlugin;
+import org.elasticsearch.rest.action.search.SearchResponseMetrics;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.rescore.QueryRescorerBuilder;
 import org.elasticsearch.search.retriever.RescorerRetrieverBuilder;
@@ -51,11 +52,13 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResp
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertScrollResponsesAndHitCount;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertSearchHits;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertSearchHitsWithoutFailures;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasSize;
 
 public class ShardSearchPhaseAPMMetricsTests extends ESSingleNodeTestCase {
 
     private static final String indexName = "test_search_metrics2";
+    private static final String singleShardIndexName = "test_search_metrics_single_shard";
     private final int num_primaries = randomIntBetween(2, 7);
 
     @Override
@@ -76,6 +79,16 @@ public class ShardSearchPhaseAPMMetricsTests extends ESSingleNodeTestCase {
 
         prepareIndex(indexName).setId("1").setSource("body", "doc1", "@timestamp", "2024-11-01").setRefreshPolicy(IMMEDIATE).get();
         prepareIndex(indexName).setId("2").setSource("body", "doc2", "@timestamp", "2024-12-01").setRefreshPolicy(IMMEDIATE).get();
+
+        createIndex(singleShardIndexName, indexSettings(1, 0).build());
+        prepareIndex(singleShardIndexName).setId("1")
+            .setSource("body", "doc1", "@timestamp", "2024-11-01")
+            .setRefreshPolicy(IMMEDIATE)
+            .get();
+        prepareIndex(singleShardIndexName).setId("2")
+            .setSource("body", "doc2", "@timestamp", "2024-12-01")
+            .setRefreshPolicy(IMMEDIATE)
+            .get();
 
         prepareIndex(TestSystemIndexPlugin.INDEX_NAME).setId("1")
             .setSource("body", "doc1", "@timestamp", "2024-11-01")
@@ -118,14 +131,7 @@ public class ShardSearchPhaseAPMMetricsTests extends ESSingleNodeTestCase {
                 .setQuery(simpleQueryStringQuery("doc1")),
             "1"
         );
-        final List<Measurement> dfsMeasurements = getTestTelemetryPlugin().getLongHistogramMeasurement(DFS_SEARCH_PHASE_METRIC);
-        assertEquals(0, dfsMeasurements.size()); // DFS phase not done for index with single shard
-        assertAttributes(dfsMeasurements, true, false);
-        final List<Measurement> queryMeasurements = getTestTelemetryPlugin().getLongHistogramMeasurement(QUERY_SEARCH_PHASE_METRIC);
-        assertEquals(1, queryMeasurements.size());
-        assertAttributes(queryMeasurements, true, false);
-        final List<Measurement> fetchMeasurements = getFetchMeasurementsEventually(1);
-        assertAttributes(fetchMeasurements, true, false);
+        assertNoSystemMeasurements();
     }
 
     public void testSearchTransportMetricsQueryThenFetch() {
@@ -147,11 +153,7 @@ public class ShardSearchPhaseAPMMetricsTests extends ESSingleNodeTestCase {
                 .setQuery(simpleQueryStringQuery("doc1")),
             "1"
         );
-        final List<Measurement> queryMeasurements = getTestTelemetryPlugin().getLongHistogramMeasurement(QUERY_SEARCH_PHASE_METRIC);
-        assertEquals(1, queryMeasurements.size());
-        assertAttributes(queryMeasurements, true, false);
-        final List<Measurement> fetchMeasurements = getFetchMeasurementsEventually(1);
-        assertAttributes(fetchMeasurements, true, false);
+        assertNoSystemMeasurements();
     }
 
     public void testSearchMultipleIndices() {
@@ -164,7 +166,8 @@ public class ShardSearchPhaseAPMMetricsTests extends ESSingleNodeTestCase {
         );
         {
             final List<Measurement> queryMeasurements = getTestTelemetryPlugin().getLongHistogramMeasurement(QUERY_SEARCH_PHASE_METRIC);
-            assertEquals(num_primaries + 1, queryMeasurements.size());
+            // the system index is not recorded
+            assertEquals(num_primaries, queryMeasurements.size());
             int userTarget = 0;
             int systemTarget = 0;
             for (Measurement measurement : queryMeasurements) {
@@ -183,10 +186,10 @@ public class ShardSearchPhaseAPMMetricsTests extends ESSingleNodeTestCase {
                 assertEquals("_score", attributes.get("sort"));
             }
             assertEquals(num_primaries, userTarget);
-            assertEquals(1, systemTarget);
+            assertEquals(0, systemTarget);
         }
         {
-            final List<Measurement> fetchMeasurements = getFetchMeasurementsEventually(2);
+            final List<Measurement> fetchMeasurements = getFetchMeasurementsEventually(1);
             int userTarget = 0;
             int systemTarget = 0;
             for (Measurement measurement : fetchMeasurements) {
@@ -205,7 +208,7 @@ public class ShardSearchPhaseAPMMetricsTests extends ESSingleNodeTestCase {
                 assertEquals("_score", attributes.get("sort"));
             }
             assertEquals(1, userTarget);
-            assertEquals(1, systemTarget);
+            assertEquals(0, systemTarget);
         }
     }
 
@@ -257,11 +260,7 @@ public class ShardSearchPhaseAPMMetricsTests extends ESSingleNodeTestCase {
             client().prepareSearch(TestSystemIndexPlugin.INDEX_NAME).setSize(1).setQuery(simpleQueryStringQuery("doc1 doc2")),
             2,
             (respNum, response) -> {
-                final List<Measurement> queryMeasurements = getTestTelemetryPlugin().getLongHistogramMeasurement(QUERY_SEARCH_PHASE_METRIC);
-                assertEquals(1, queryMeasurements.size());
-                assertAttributes(queryMeasurements, true, true);
-                final List<Measurement> fetchMeasurements = getFetchMeasurementsEventually(1);
-                assertAttributes(fetchMeasurements, true, true);
+                assertNoSystemMeasurements();
                 resetMeter();
             }
         );
@@ -285,6 +284,49 @@ public class ShardSearchPhaseAPMMetricsTests extends ESSingleNodeTestCase {
         assertAttributes(fetchMeasurements, false, false);
     }
 
+    public void testCoordinatorMetricsSystemSearch() {
+        assertSearchHitsWithoutFailures(
+            client().prepareSearch(TestSystemIndexPlugin.INDEX_NAME)
+                .setSearchType(SearchType.QUERY_THEN_FETCH)
+                .setQuery(simpleQueryStringQuery("doc1")),
+            "1"
+        );
+        for (String metric : List.of(
+            SearchResponseMetrics.TOOK_DURATION_TOTAL_HISTOGRAM_NAME,
+            SearchResponseMetrics.QUERY_SHARD_RESULT_BYTES_HISTOGRAM_NAME,
+            "es.search_response.took_durations.query.histogram"
+        )) {
+            assertThat(metric, getTestTelemetryPlugin().getLongHistogramMeasurement(metric), empty());
+        }
+        assertThat(getTestTelemetryPlugin().getLongCounterMeasurement(SearchResponseMetrics.RESPONSE_COUNT_TOTAL_COUNTER_NAME), empty());
+    }
+
+    public void testCanMatchMultipleIndices() {
+        assertSearchHitsWithoutFailures(
+            client().prepareSearch(indexName, TestSystemIndexPlugin.INDEX_NAME)
+                .setSearchType(SearchType.QUERY_THEN_FETCH)
+                .setPreFilterShardSize(1)
+                .setQuery(simpleQueryStringQuery("doc1")),
+            "1",
+            "1"
+        );
+        // the shards of both indices are checked in one request, only the user index is recorded
+        final List<Measurement> canMatchMeasurements = getTestTelemetryPlugin().getLongHistogramMeasurement(CAN_MATCH_SEARCH_PHASE_METRIC);
+        assertEquals(num_primaries, canMatchMeasurements.size());
+        for (Measurement measurement : canMatchMeasurements) {
+            assertEquals("user", measurement.attributes().get("target"));
+        }
+    }
+
+    /**
+     * Searches of system indices are not recorded.
+     */
+    private void assertNoSystemMeasurements() {
+        for (String metric : List.of(DFS_SEARCH_PHASE_METRIC, QUERY_SEARCH_PHASE_METRIC, FETCH_SEARCH_PHASE_METRIC)) {
+            assertThat(metric, getTestTelemetryPlugin().getLongHistogramMeasurement(metric), empty());
+        }
+    }
+
     private static void assertAttributes(List<Measurement> measurements, boolean isSystem, boolean isScroll) {
         for (Measurement measurement : measurements) {
             Map<String, Object> attributes = measurement.attributes();
@@ -305,27 +347,27 @@ public class ShardSearchPhaseAPMMetricsTests extends ESSingleNodeTestCase {
 
     public void testTimeRangeFilterOneResult() {
         RangeQueryBuilder rangeQueryBuilder = new RangeQueryBuilder("@timestamp").from("2024-12-01");
-        // target the system index because it has one shard, that simplifies testing. Otherwise, only when the two docs end up indexed
-        // on the same shard do you get the time range as attribute.
-        assertSearchHitsWithoutFailures(client().prepareSearch(TestSystemIndexPlugin.INDEX_NAME).setQuery(rangeQueryBuilder), "2");
+        // target an index with one shard, that simplifies testing. Otherwise, only when the two docs end up indexed on the same shard
+        // do you get the time range as attribute.
+        assertSearchHitsWithoutFailures(client().prepareSearch(singleShardIndexName).setQuery(rangeQueryBuilder), "2");
         final List<Measurement> queryMeasurements = getTestTelemetryPlugin().getLongHistogramMeasurement(QUERY_SEARCH_PHASE_METRIC);
         assertEquals(1, queryMeasurements.size());
-        assertTimeRangeAttributes(queryMeasurements, ".others", true, false);
+        assertTimeRangeAttributes(queryMeasurements, "user", false, false);
         final List<Measurement> fetchMeasurements = getFetchMeasurementsEventually(1);
-        assertTimeRangeAttributes(fetchMeasurements, ".others", true, false);
+        assertTimeRangeAttributes(fetchMeasurements, "user", false, false);
     }
 
     public void testTimeRangeFilterRetrieverOneResult() {
         SearchSourceBuilder searchSourceBuilder = new SearchSourceBuilder();
         searchSourceBuilder.retriever(new StandardRetrieverBuilder(new RangeQueryBuilder("@timestamp").from("2024-12-01")));
-        // target the system index because it has one shard, that simplifies testing. Otherwise, only when the two docs end up indexed
-        // on the same shard do you get the time range as attribute.
-        assertSearchHitsWithoutFailures(client().prepareSearch(TestSystemIndexPlugin.INDEX_NAME).setSource(searchSourceBuilder), "2");
+        // target an index with one shard, that simplifies testing. Otherwise, only when the two docs end up indexed on the same shard
+        // do you get the time range as attribute.
+        assertSearchHitsWithoutFailures(client().prepareSearch(singleShardIndexName).setSource(searchSourceBuilder), "2");
         final List<Measurement> queryMeasurements = getTestTelemetryPlugin().getLongHistogramMeasurement(QUERY_SEARCH_PHASE_METRIC);
         assertEquals(1, queryMeasurements.size());
-        assertTimeRangeAttributes(queryMeasurements, ".others", true, false);
+        assertTimeRangeAttributes(queryMeasurements, "user", false, false);
         final List<Measurement> fetchMeasurements = getFetchMeasurementsEventually(1);
-        assertTimeRangeAttributes(fetchMeasurements, ".others", true, false);
+        assertTimeRangeAttributes(fetchMeasurements, "user", false, false);
     }
 
     public void testTimeRangeFilterCompoundRetrieverOneResult() {
@@ -336,15 +378,15 @@ public class ShardSearchPhaseAPMMetricsTests extends ESSingleNodeTestCase {
                 List.of(new QueryRescorerBuilder(new MatchAllQueryBuilder()))
             )
         );
-        // target the system index because it has one shard, that simplifies testing. Otherwise, only when the two docs end up indexed
-        // on the same shard do you get the time range as attribute.
-        assertSearchHitsWithoutFailures(client().prepareSearch(TestSystemIndexPlugin.INDEX_NAME).setSource(searchSourceBuilder), "2");
+        // target an index with one shard, that simplifies testing. Otherwise, only when the two docs end up indexed on the same shard
+        // do you get the time range as attribute.
+        assertSearchHitsWithoutFailures(client().prepareSearch(singleShardIndexName).setSource(searchSourceBuilder), "2");
         final List<Measurement> queryMeasurements = getTestTelemetryPlugin().getLongHistogramMeasurement(QUERY_SEARCH_PHASE_METRIC);
         // compound retriever does its own search as an async action, whose metrics are recorded separately
         assertEquals(2, queryMeasurements.size());
-        assertTimeRangeAttributes(queryMeasurements, ".others", true, true);
+        assertTimeRangeAttributes(queryMeasurements, "user", false, true);
         final List<Measurement> fetchMeasurements = getFetchMeasurementsEventually(2);
-        assertTimeRangeAttributes(fetchMeasurements, ".others", true, true);
+        assertTimeRangeAttributes(fetchMeasurements, "user", false, true);
     }
 
     private static void assertTimeRangeAttributes(List<Measurement> measurements, String target, boolean isSystem, boolean isPit) {

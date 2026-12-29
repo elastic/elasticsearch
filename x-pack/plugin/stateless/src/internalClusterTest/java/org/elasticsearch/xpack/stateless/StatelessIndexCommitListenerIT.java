@@ -30,7 +30,8 @@ import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
-import org.elasticsearch.xpack.stateless.commits.CommitBCCResolver;
+import org.elasticsearch.xpack.stateless.commits.BccBlob;
+import org.elasticsearch.xpack.stateless.commits.CommitBlobsDependenciesResolver;
 import org.elasticsearch.xpack.stateless.commits.IndexEngineLocalReaderListener;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitCleaner;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
@@ -139,8 +140,8 @@ public class StatelessIndexCommitListenerIT extends AbstractStatelessPluginInteg
             }
 
             @Override
-            public CommitBCCResolver getCommitBCCResolverForShard(ShardId shardId) {
-                return generation -> Set.of(new PrimaryTermAndGeneration(1, generation));
+            public CommitBlobsDependenciesResolver getCommitBlobsDependenciesResolverForShard(ShardId shardId) {
+                return generation -> Set.of(new BccBlob(new PrimaryTermAndGeneration(1, generation)));
             }
 
             @Override

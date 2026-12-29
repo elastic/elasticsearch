@@ -57,6 +57,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.index.mapper.DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER;
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.hamcrest.Matchers.aMapWithSize;
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -73,6 +74,7 @@ import static org.hamcrest.Matchers.startsWith;
 
 @LuceneTestCase.SuppressCodecs("*") // require production codecs
 public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
+    private static final String PROMQL_QUERY_TIME = "2024-05-10T00:01:00Z";
 
     public void testEmpty() {
         Settings settings = Settings.builder().put("mode", "time_series").putList("routing_path", List.of("host")).build();
@@ -210,10 +212,12 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
      * {@code esql.time_series.target_chunk_rows} (so the final output is split into many pages) must produce the same
      * result set as the default (single-page) run. The queries route the chunked final output through downstream
      * operators — {@code SORT} (TopN) and a following {@code STATS ... BY <dimension>} — so this also covers downstream
-     * multi-page consumption. Results are compared as canonicalized multisets because chunking only changes pagination,
+     * multi-page consumption. Rows are matched by their non-floating-point cells because chunking only changes pagination,
      * not the rows produced (row ordering for tied sort keys is not guaranteed to match across two independent runs).
-     * Floating-point values are rounded before comparison: chunking changes the order in which partial sums are combined
+     * Floating-point values are compared with a tolerance: chunking changes the order in which partial sums are combined
      * (e.g. {@code sum(rate(...))}), so results may differ in the last ULP, which is expected and not a correctness issue.
+     * Rounding both sides to a fixed number of decimals would not absorb this, because a value next to a rounding midpoint
+     * can round in different directions after a one-ULP change.
      */
     public void testFinalChunkingMatchesUnchunked() {
         assumeTrue("query pragmas require a snapshot build", canUseQueryPragmas());
@@ -224,13 +228,23 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
             "TS hosts | STATS load=avg(cpu) BY host, tbucket=bucket(@timestamp, 1 minute) | STATS peak=max(load) BY host | SORT host"
         );
         for (String query : queries) {
-            List<List<Object>> unchunked = runWithChunkRows(query, 100_000);
-            List<List<Object>> chunked = runWithChunkRows(query, 1);
-            assertThat(
-                "chunked final output must match unchunked for [" + query + "]",
-                canonicalize(chunked),
-                equalTo(canonicalize(unchunked))
-            );
+            List<List<Object>> unchunked = sortByNonDoubleCells(runWithChunkRows(query, 100_000));
+            List<List<Object>> chunked = sortByNonDoubleCells(runWithChunkRows(query, 1));
+            String message = "chunked final output must match unchunked for [" + query + "]";
+            assertThat(message, chunked, hasSize(unchunked.size()));
+            for (int r = 0; r < unchunked.size(); r++) {
+                List<Object> expectedRow = unchunked.get(r);
+                List<Object> actualRow = chunked.get(r);
+                String rowMessage = message + ", expected row " + expectedRow + " but was " + actualRow;
+                assertThat(rowMessage, actualRow, hasSize(expectedRow.size()));
+                for (int c = 0; c < expectedRow.size(); c++) {
+                    if (expectedRow.get(c) instanceof Double expected && actualRow.get(c) instanceof Double actual) {
+                        assertThat(rowMessage, actual, closeTo(expected, 1e-9 * Math.max(1, Math.abs(expected))));
+                    } else {
+                        assertThat(rowMessage, actualRow.get(c), equalTo(expectedRow.get(c)));
+                    }
+                }
+            }
         }
     }
 
@@ -247,15 +261,13 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * Rounds floating-point cells (to absorb summation-order differences) and sorts rows into a stable order, so two runs
-     * are compared as multisets independent of tied-sort-key row ordering.
+     * Sorts rows by their non-floating-point cells, so two runs line up row by row independent of tied-sort-key ordering.
+     * The grouping keys in {@link #testFinalChunkingMatchesUnchunked} are unique per row, so this order is total.
      */
-    private static List<List<Object>> canonicalize(List<List<Object>> rows) {
-        return rows.stream().map(TimeSeriesIT::roundDoubles).sorted(Comparator.comparing(Objects::toString)).toList();
-    }
-
-    private static List<Object> roundDoubles(List<Object> row) {
-        return row.stream().map(v -> v instanceof Double d ? (Object) (Math.round(d * 1_000_000d) / 1_000_000d) : v).toList();
+    private static List<List<Object>> sortByNonDoubleCells(List<List<Object>> rows) {
+        return rows.stream()
+            .sorted(Comparator.comparing(row -> row.stream().filter(v -> v instanceof Double == false).toList().toString()))
+            .toList();
     }
 
     public void testWithoutStats() {
@@ -1169,7 +1181,7 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
 
     public void testLoadId() {
         Map<String, Tuple<String, String>> fromEsql = new HashMap<>();
-        try (var resp = run("FROM hosts* METADATA _id, _tsid | KEEP _id, _tsid, @timestamp | LIMIT 1000")) {
+        try (var resp = run("FROM hosts* METADATA _id, _tsid | KEEP _id, _tsid, @timestamp | LIMIT " + docs.size())) {
             List<List<Object>> rows = EsqlTestUtils.getValuesList(resp);
             for (List<Object> row : rows) {
                 String id = row.get(0).toString();
@@ -1181,7 +1193,7 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
         var searchResponse = client().prepareSearch("hosts*")
             .addFetchField("_tsid")
             .addFetchField("@timestamp")
-            .setSize(1000)
+            .setSize(docs.size())
             .setFetchSource(false)
             .get();
         Map<String, Tuple<String, String>> fromSearch = new HashMap<>();
@@ -1400,6 +1412,8 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
             Settings.builder()
                 .put(PlannerSettings.TS_INFO_SAMPLE_MIN_ROWS.getKey(), minRows)
                 .put(PlannerSettings.TS_INFO_SAMPLE_LIMIT_MULTIPLIER.getKey(), multiplier)
+                // the documents are older than the most recent day that TS_INFO reads by default
+                .put(EsqlFlags.ESQL_METRICS_INFO_MAX_TIME_RANGE.getKey(), TimeValue.MINUS_ONE)
         );
         try {
             EsqlQueryRequest request = new EsqlQueryRequest();
@@ -1460,6 +1474,7 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
                 Settings.builder()
                     .putNull(PlannerSettings.TS_INFO_SAMPLE_MIN_ROWS.getKey())
                     .putNull(PlannerSettings.TS_INFO_SAMPLE_LIMIT_MULTIPLIER.getKey())
+                    .putNull(EsqlFlags.ESQL_METRICS_INFO_MAX_TIME_RANGE.getKey())
             );
         }
     }
@@ -1479,7 +1494,7 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
                         .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
                         .put(
                             IndexSettings.TIME_SERIES_START_TIME.getKey(),
-                            Instant.ofEpochMilli(now - TimeValue.timeValueHours(6).millis()).toString()
+                            Instant.ofEpochMilli(now - TimeValue.timeValueDays(3).millis()).toString()
                         )
                         .put(
                             IndexSettings.TIME_SERIES_END_TIME.getKey(),
@@ -1491,25 +1506,42 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
                     "type=" + timestampType,
                     "host",
                     "type=keyword,time_series_dimension=true",
+                    "stale_metric",
+                    "type=double,time_series_metric=gauge",
                     "old_metric",
                     "type=double,time_series_metric=gauge",
                     "new_metric",
                     "type=double,time_series_metric=gauge"
                 )
                 .get();
+            long twoDaysAgo = now - TimeValue.timeValueDays(2).millis();
             long threeHoursAgo = now - TimeValue.timeValueHours(3).millis();
             long tenMinutesAgo = now - TimeValue.timeValueMinutes(10).millis();
             var bulk = client().prepareBulk();
+            bulk.add(client().prepareIndex(index).setSource("@timestamp", twoDaysAgo, "host", "h0", "stale_metric", 0.0));
             bulk.add(client().prepareIndex(index).setSource("@timestamp", threeHoursAgo, "host", "h1", "old_metric", 1.0));
             bulk.add(client().prepareIndex(index).setSource("@timestamp", tenMinutesAgo, "host", "h2", "new_metric", 2.0));
             var bulkResponse = bulk.get();
             assertFalse(bulkResponse.buildFailureMessage(), bulkResponse.hasFailures());
             client().admin().indices().prepareRefresh(index).get();
 
+            // The cap is a day by default, so no time range in the request reads the last day
             assertInfo(index, null, "old_metric", "new_metric");
+            // A range wider than a day is narrowed to its most recent day
+            assertInfo(index, timestampRange(now - TimeValue.timeValueDays(3).millis(), now + 60_000), "old_metric", "new_metric");
+            // A range within a day is kept, however far back it is
+            long sixtyHoursAgo = now - TimeValue.timeValueHours(60).millis();
+            long fortyHoursAgo = now - TimeValue.timeValueHours(40).millis();
+            assertInfo(index, timestampRange(sixtyHoursAgo, fortyHoursAgo), "stale_metric");
+            // and so is one that a WHERE on @timestamp asks for
+            assertInfoWhere(index, timestampWhere(sixtyHoursAgo, fortyHoursAgo), null, "stale_metric");
 
-            updateClusterSettings(Settings.builder().put(EsqlFlags.ESQL_METRICS_INFO_MAX_TIME_RANGE.getKey(), "1h"));
             try {
+                // Without a cap, everything is read
+                updateClusterSettings(Settings.builder().put(EsqlFlags.ESQL_METRICS_INFO_MAX_TIME_RANGE.getKey(), TimeValue.MINUS_ONE));
+                assertInfo(index, null, "stale_metric", "old_metric", "new_metric");
+
+                updateClusterSettings(Settings.builder().put(EsqlFlags.ESQL_METRICS_INFO_MAX_TIME_RANGE.getKey(), "1h"));
                 // No time range in the request reads the last hour
                 assertInfo(index, null, "new_metric");
                 // A range wider than the cap is narrowed to its most recent hour
@@ -1522,6 +1554,22 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
                 assertInfo(index, QueryBuilders.rangeQuery("@timestamp").gte("now-1d"), "new_metric");
                 assertInfo(index, QueryBuilders.rangeQuery("@timestamp").gte("now-1d").lte("now"), "new_metric");
                 assertInfo(index, timestampRange(now - TimeValue.timeValueMinutes(30).millis(), now + 60_000), "new_metric");
+
+                // A WHERE on @timestamp asks for a time range the same way that the request filter does
+                long fiveHoursAgo = now - TimeValue.timeValueHours(5).millis();
+                long twoAndAHalfHoursAgo = now - TimeValue.timeValueMinutes(150).millis();
+                assertInfoWhere(index, timestampWhere(fiveHoursAgo, twoAndAHalfHoursAgo), null, "old_metric");
+                assertInfoWhere(index, timestampWhere(now - TimeValue.timeValueHours(4).millis(), now + 60_000), null, "new_metric");
+                // Without an end the range ends now, and without a start it goes back further than the cap
+                assertInfoWhere(index, "@timestamp >= NOW() - 4 hours", null, "new_metric");
+                assertInfoWhere(index, "@timestamp <= \"" + Instant.ofEpochMilli(twoAndAHalfHoursAgo) + "\"", null, "old_metric");
+                // With a request filter too, the range is the one that both allow
+                assertInfoWhere(
+                    index,
+                    timestampWhere(fiveHoursAgo, twoAndAHalfHoursAgo),
+                    timestampRange(now - TimeValue.timeValueHours(6).millis(), now + 60_000),
+                    "old_metric"
+                );
 
                 EsqlQueryRequest request = new EsqlQueryRequest();
                 request.query("TS " + index + " | METRICS_INFO");
@@ -1550,10 +1598,18 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
             .lte(Instant.ofEpochMilli(toMillis).toString());
     }
 
+    private static String timestampWhere(long fromMillis, long toMillis) {
+        return "@timestamp >= \"" + Instant.ofEpochMilli(fromMillis) + "\" AND @timestamp <= \"" + Instant.ofEpochMilli(toMillis) + "\"";
+    }
+
     private void assertInfo(String index, QueryBuilder filter, String... metrics) {
+        assertInfoWhere(index, null, filter, metrics);
+    }
+
+    private void assertInfoWhere(String index, String where, QueryBuilder filter, String... metrics) {
         for (String command : List.of("METRICS_INFO", "TS_INFO")) {
             EsqlQueryRequest request = new EsqlQueryRequest();
-            request.query("TS " + index + " | " + command);
+            request.query("TS " + index + (where == null ? "" : " | WHERE " + where) + " | " + command);
             if (filter != null) {
                 request.filter(filter);
             }
@@ -1566,6 +1622,58 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
                 }
             }
         }
+    }
+
+    /** Removing the metric name from the output must not merge histogram families before their quantiles. */
+    public void testPromqlHistogramMetricNameIsAnInternalGroupingDependency() {
+        String index = "promql-histogram-families";
+        assertAcked(
+            indicesAdmin().prepareCreate(index)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.mode", "time_series")
+                        .putList("index.routing_path", "cluster", "host")
+                        .put("index.time_series.start_time", "2024-05-10T00:00:00Z")
+                        .put("index.time_series.end_time", "2024-05-10T01:00:00Z")
+                )
+                .setMapping(
+                    "@timestamp",
+                    "type=date",
+                    "cluster",
+                    "type=keyword,time_series_dimension=true",
+                    "host",
+                    "type=keyword,time_series_dimension=true",
+                    "__name__",
+                    "type=keyword,time_series_dimension=true",
+                    "le",
+                    "type=keyword,time_series_dimension=true",
+                    "tx",
+                    "type=double,time_series_metric=gauge"
+                )
+        );
+        ensureGreen(index);
+        indexHistogramSample(index, "m1", "1", 2.0);
+        indexHistogramSample(index, "m1", "+Inf", 4.0);
+        indexHistogramSample(index, "m2", "1", 6.0);
+        indexHistogramSample(index, "m2", "+Inf", 8.0);
+        refresh(index);
+        String query = "PROMQL index="
+            + index
+            + " start=\""
+            + PROMQL_QUERY_TIME
+            + "\" end=\""
+            + PROMQL_QUERY_TIME
+            + "\" step=1m result=(histogram_quantile(0.5,sum by(le,__name__,cluster)(tx))) | KEEP result";
+        // m1: target count 2 in a bucket of count 2 gives 1. m2: target 4 in a bucket of count 6 gives 2/3.
+        try (EsqlQueryResponse response = run(query)) {
+            assertThat(EsqlTestUtils.getValuesList(response), containsInAnyOrder(List.of(1.0), List.of(2.0 / 3.0)));
+        }
+    }
+
+    private void indexHistogramSample(String index, String name, String le, double tx) {
+        client().prepareIndex(index)
+            .setSource("@timestamp", PROMQL_QUERY_TIME, "cluster", "prod", "host", "a", "__name__", name, "le", le, "tx", tx)
+            .get();
     }
 
     private static double round(double value) {

@@ -48,7 +48,7 @@ public class RoleMappingFileBootstrapCheckTests extends AbstractBootstrapCheckTe
         final BootstrapCheck check = RoleMappingFileBootstrapCheck.create(config);
         assertThat(check, notNullValue());
         assertThat(check.alwaysEnforce(), equalTo(true));
-        assertFalse(check.check(createTestContext(settings, null)).isFailure());
+        assertFalse(check.check(createTestContext(settings)).isFailure());
     }
 
     private static RealmConfig getRealmConfig(Settings settings) {
@@ -68,7 +68,7 @@ public class RoleMappingFileBootstrapCheckTests extends AbstractBootstrapCheckTe
         final BootstrapCheck check = RoleMappingFileBootstrapCheck.create(config);
         assertThat(check, notNullValue());
         assertThat(check.alwaysEnforce(), equalTo(true));
-        final BootstrapCheck.BootstrapCheckResult result = check.check(createTestContext(settings, null));
+        final BootstrapCheck.BootstrapCheckResult result = check.check(createTestContext(settings));
         assertTrue(result.isFailure());
         assertThat(result.getMessage(), containsString(REALM_ID.getName()));
         assertThat(result.getMessage(), containsString(fileName));
@@ -85,7 +85,7 @@ public class RoleMappingFileBootstrapCheckTests extends AbstractBootstrapCheckTe
         final BootstrapCheck check = RoleMappingFileBootstrapCheck.create(config);
         assertThat(check, notNullValue());
         assertThat(check.alwaysEnforce(), equalTo(true));
-        final BootstrapCheck.BootstrapCheckResult result = check.check(createTestContext(settings, null));
+        final BootstrapCheck.BootstrapCheckResult result = check.check(createTestContext(settings));
         assertTrue(result.isFailure());
         assertThat(result.getMessage(), containsString(REALM_ID.getName()));
         assertThat(result.getMessage(), containsString(file.toString()));
@@ -102,7 +102,7 @@ public class RoleMappingFileBootstrapCheckTests extends AbstractBootstrapCheckTe
         final BootstrapCheck check = RoleMappingFileBootstrapCheck.create(config);
         assertThat(check, notNullValue());
         assertThat(check.alwaysEnforce(), equalTo(true));
-        final BootstrapCheck.BootstrapCheckResult result = check.check(createTestContext(settings, null));
+        final BootstrapCheck.BootstrapCheckResult result = check.check(createTestContext(settings));
         assertTrue(result.isFailure());
         assertThat(result.getMessage(), containsString(REALM_ID.getName()));
         assertThat(result.getMessage(), containsString(file.toString()));

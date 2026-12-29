@@ -87,12 +87,21 @@ public class TextFormatTests extends ESTestCase {
         assertEscapedCorrectly("\"", TSV, null, "\"");
         assertEscapedCorrectly("\t", TSV, null, "\\t");
         assertEscapedCorrectly("\n\"\t", TSV, null, "\\n\"\\t");
+        assertEscapedCorrectly("\\", TSV, null, "\\\\");
+        // a backslash followed by "t" must stay distinguishable from a tab
+        assertEscapedCorrectly("x\\ty", TSV, null, "x\\\\ty");
+        assertEscapedCorrectly("x\ty", TSV, null, "x\\ty");
+        // a backslash followed by "n" must stay distinguishable from a newline
+        assertEscapedCorrectly("x\\ny", TSV, null, "x\\\\ny");
+        assertEscapedCorrectly("x\ny", TSV, null, "x\\ny");
+        assertEscapedCorrectly("\\\t\\\n", TSV, null, "\\\\\\t\\\\\\n");
 
         final var inputString = randomStringForEscaping();
         final var expectedResult = new StringBuilder();
         for (int i = 0; i < inputString.length(); i++) {
             final var c = inputString.charAt(i);
             switch (c) {
+                case '\\' -> expectedResult.append("\\\\");
                 case '\n' -> expectedResult.append("\\n");
                 case '\t' -> expectedResult.append("\\t");
                 default -> expectedResult.append(c);
@@ -111,7 +120,7 @@ public class TextFormatTests extends ESTestCase {
     }
 
     private static String randomStringForEscaping() {
-        return String.join("", randomList(20, () -> randomFrom("a", "b", ",", ";", "\n", "\r", "\t", "\"")));
+        return String.join("", randomList(20, () -> randomFrom("a", "b", ",", ";", "\n", "\r", "\t", "\"", "\\")));
     }
 
     private static void assertEscapedCorrectly(String inputString, TextFormat format, Character delimiter, String expectedString) {

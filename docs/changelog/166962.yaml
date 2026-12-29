@@ -1,0 +1,5 @@
+area: Vector Search
+issues: []
+pr: 166962
+summary: Do not share the leaf cutoff across segments in post-filtered IVF kNN
+type: bug

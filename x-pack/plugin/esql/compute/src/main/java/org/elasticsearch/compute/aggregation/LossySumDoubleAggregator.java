@@ -139,6 +139,28 @@ class LossySumDoubleAggregator {
             }
 
             @Override
+            public void addRuns(int positionOffset, GroupRuns runs) {
+                if (runs.isSingleRun()) {
+                    // One group for the whole page: the constant vector the runs expand to, which adds the page in a local.
+                    try (IntVector groupIds = runs.toVector()) {
+                        add(positionOffset, groupIds);
+                    }
+                    return;
+                }
+                // Several runs expand to ids that take the row by row path, which adds every value to its group's sum in order.
+                // Start from the group's current sum and add the values in order, so a run gives the same sum, and the same
+                // overflow to infinity, while it still touches the state once.
+                for (int run = 0; run < runs.runCount(); run++) {
+                    int groupId = runs.groupId(run);
+                    double sum = state.getOrDefault(groupId);
+                    for (int p = positionOffset + runs.start(run), end = positionOffset + runs.end(run); p < end; p++) {
+                        sum += values.getDouble(p);
+                    }
+                    state.set(groupId, sum);
+                }
+            }
+
+            @Override
             public void close() {
                 Releasables.close(delegate);
             }

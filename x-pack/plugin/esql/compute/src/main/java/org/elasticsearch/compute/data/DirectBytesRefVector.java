@@ -32,6 +32,25 @@ public final class DirectBytesRefVector extends AbstractVector implements BytesR
         this.startOffsets = startOffsets;
     }
 
+    /**
+     * Returns the backing packed byte buffer for read-only access. Callers must not mutate the
+     * returned array and must bound each position {@code i} with {@code 0 <= i < getPositionCount()}
+     * using {@link #rawStartOffsets()}.
+     */
+    public byte[] rawBytes() {
+        return bytes;
+    }
+
+    /**
+     * Returns the backing start-offset array of length at least {@code getPositionCount() + 1} for
+     * read-only access. Position {@code i} occupies
+     * {@code [rawStartOffsets()[i], rawStartOffsets()[i + 1])} in {@link #rawBytes()}. Callers must
+     * not mutate the returned array.
+     */
+    public int[] rawStartOffsets() {
+        return startOffsets;
+    }
+
     @Override
     public BytesRef getBytesRef(int position, BytesRef dest) {
         dest.bytes = bytes;

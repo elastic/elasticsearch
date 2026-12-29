@@ -9,10 +9,12 @@ package org.elasticsearch.xpack.esql.datasources.spi;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
+import org.elasticsearch.xpack.esql.datasources.ExternalLimitSplits;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ExternalSliceQueue;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
@@ -41,6 +43,8 @@ import java.util.concurrent.Executor;
  * during optimization. Since external sources execute on coordinator only, this filter
  * is never serialized - it's created during local physical optimization and consumed
  * immediately by the operator factory in the same JVM.
+ *
+ * <p>{@link #queryId()} is the coordinator task of the query, or {@code null} when the planner did not supply one.
  */
 public record SourceOperatorContext(
     String sourceType,
@@ -66,14 +70,17 @@ public record SourceOperatorContext(
     int maxConcurrentOpenSegments,
     int maxRecordBytes,
     int parallelism,
+    int filteredLimitRampStart,
     boolean deferredExtraction,
     DeclaredReadSpec declaredReadSpec,
-    TransportVersion minTransportVersion
+    TransportVersion minTransportVersion,
+    @Nullable TaskId queryId,
+    List<Expression> pruningConditions,
+    List<DatasetField> expandedColumns
 ) {
     /**
-     * Single source of truth for the {@code external_max_concurrent_open_segments} default. Lives in this SPI (leaf)
-     * layer so both the {@code QueryPragmas} setting and the datasources-side fallback defaults reference it
-     * without {@code datasources} having to depend on {@code plugin}. Change here and it propagates.
+     * Datasources-side fallback for {@code external_max_concurrent_open_segments} when the planner did not
+     * pass a pragma-resolved value. {@code QueryPragmas} holds the matching Setting default independently.
      */
     public static final int DEFAULT_MAX_CONCURRENT_OPEN_SEGMENTS = 4;
 
@@ -91,6 +98,8 @@ public record SourceOperatorContext(
             : Set.of();
         declaredReadSpec = declaredReadSpec != null ? declaredReadSpec : DeclaredReadSpec.NONE;
         minTransportVersion = minTransportVersion != null ? minTransportVersion : TransportVersion.current();
+        pruningConditions = pruningConditions != null ? List.copyOf(pruningConditions) : List.of();
+        expandedColumns = expandedColumns != null ? List.copyOf(expandedColumns) : List.of();
 
         if (batchSize <= 0) {
             throw new IllegalArgumentException("batchSize must be positive, got: " + batchSize);
@@ -106,6 +115,9 @@ public record SourceOperatorContext(
         }
         if (parallelism < 1) {
             throw new IllegalArgumentException("parallelism must be >= 1, got: " + parallelism);
+        }
+        if (filteredLimitRampStart < 1) {
+            throw new IllegalArgumentException("filteredLimitRampStart must be >= 1, got: " + filteredLimitRampStart);
         }
     }
 
@@ -147,9 +159,13 @@ public record SourceOperatorContext(
             DEFAULT_MAX_CONCURRENT_OPEN_SEGMENTS,
             SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
             1,
+            1,
             false,
             DeclaredReadSpec.NONE,
-            TransportVersion.current()
+            TransportVersion.current(),
+            null,
+            List.of(),
+            List.of()
         );
     }
 
@@ -190,9 +206,13 @@ public record SourceOperatorContext(
             DEFAULT_MAX_CONCURRENT_OPEN_SEGMENTS,
             SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
             1,
+            1,
             false,
             DeclaredReadSpec.NONE,
-            TransportVersion.current()
+            TransportVersion.current(),
+            null,
+            List.of(),
+            List.of()
         );
     }
 
@@ -232,9 +252,13 @@ public record SourceOperatorContext(
             DEFAULT_MAX_CONCURRENT_OPEN_SEGMENTS,
             SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
             1,
+            1,
             false,
             DeclaredReadSpec.NONE,
-            TransportVersion.current()
+            TransportVersion.current(),
+            null,
+            List.of(),
+            List.of()
         );
     }
 
@@ -272,9 +296,13 @@ public record SourceOperatorContext(
             DEFAULT_MAX_CONCURRENT_OPEN_SEGMENTS,
             SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
             1,
+            1,
             false,
             DeclaredReadSpec.NONE,
-            TransportVersion.current()
+            TransportVersion.current(),
+            null,
+            List.of(),
+            List.of()
         );
     }
 
@@ -287,7 +315,7 @@ public record SourceOperatorContext(
         private StoragePath path;
         private List<String> projectedColumns;
         private List<Attribute> attributes;
-        private int batchSize = 1000;
+        private int batchSize = ExternalLimitSplits.DEFAULT_PAGE_SIZE_ROWS;
         private int maxBufferSize = 10;
         private int rowLimit = FormatReader.NO_LIMIT;
         private Executor executor;
@@ -310,9 +338,14 @@ public record SourceOperatorContext(
         // overrides it from the external_max_record_size query pragma.
         private int maxRecordBytes = SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES;
         private int parallelism = 1;
+        private int filteredLimitRampStart = 1;
         private boolean deferredExtraction;
         private DeclaredReadSpec declaredReadSpec = DeclaredReadSpec.NONE;
         private TransportVersion minTransportVersion = TransportVersion.current();
+        @Nullable
+        private TaskId queryId;
+        private List<Expression> pruningConditions;
+        private List<DatasetField> expandedColumns;
 
         public Builder sourceType(String sourceType) {
             this.sourceType = sourceType;
@@ -436,6 +469,15 @@ public record SourceOperatorContext(
         }
 
         /**
+         * Readers a LIMIT pushed together with a filter starts with before its reader ramp grows: the drivers the same
+         * LIMIT would start without the filter, so a large LIMIT does not start below that. Defaults to one.
+         */
+        public Builder filteredLimitRampStart(int filteredLimitRampStart) {
+            this.filteredLimitRampStart = filteredLimitRampStart;
+            return this;
+        }
+
+        /**
          * Whether the plan pairs this source with an {@code ExternalFieldExtractExec} consuming
          * deferred-encoded columns. The operator factory keys deferred extraction off this flag,
          * not off {@code _rowPosition} presence in the projection — the latter is also produced
@@ -475,6 +517,25 @@ public record SourceOperatorContext(
             return this;
         }
 
+        public Builder queryId(@Nullable TaskId queryId) {
+            this.queryId = queryId;
+            return this;
+        }
+
+        public Builder pruningConditions(List<Expression> pruningConditions) {
+            this.pruningConditions = pruningConditions;
+            return this;
+        }
+
+        /**
+         * The columns the reader expands into one row per element. Each element keeps only the fields the scan reads.
+         * Empty when the scan expands nothing. The file source hands them to {@link FormatReader#withExpansion}.
+         */
+        public Builder expandedColumns(List<DatasetField> expandedColumns) {
+            this.expandedColumns = expandedColumns;
+            return this;
+        }
+
         public SourceOperatorContext build() {
             return new SourceOperatorContext(
                 sourceType,
@@ -500,9 +561,13 @@ public record SourceOperatorContext(
                 maxConcurrentOpenSegments,
                 maxRecordBytes,
                 parallelism,
+                filteredLimitRampStart,
                 deferredExtraction,
                 declaredReadSpec,
-                minTransportVersion
+                minTransportVersion,
+                queryId,
+                pruningConditions,
+                expandedColumns
             );
         }
     }

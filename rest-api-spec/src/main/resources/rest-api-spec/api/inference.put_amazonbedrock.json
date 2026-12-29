@@ -1,7 +1,7 @@
 {
   "inference.put_amazonbedrock": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-inference-put-amazonbedrock",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-inference-put-amazonbedrock",
       "description": "Create an Amazon Bedrock inference endpoint"
     },
     "stability": "stable",

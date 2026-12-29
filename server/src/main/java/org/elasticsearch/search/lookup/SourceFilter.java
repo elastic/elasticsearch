@@ -167,6 +167,14 @@ public final class SourceFilter {
     }
 
     /**
+     * Whether {@link #filterBytes} filters the stream of tokens of the source, which keeps the order of its keys. If not it filters
+     * a map, which does not.
+     */
+    public boolean canFilterBytes() {
+        return canFilterBytes;
+    }
+
+    /**
      * Filter a Source using its bytes representation
      */
     public Source filterBytes(Source in) {

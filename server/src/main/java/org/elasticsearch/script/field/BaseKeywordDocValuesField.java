@@ -77,8 +77,8 @@ public abstract class BaseKeywordDocValuesField extends AbstractScriptFieldFacto
     }
 
     @Override
-    public long maxDecodeBytes() {
-        return input.maxDecodeBytes();
+    public long bytesToCharge() {
+        return input.bytesToCharge();
     }
 
     // this method is required to support the Boolean return values

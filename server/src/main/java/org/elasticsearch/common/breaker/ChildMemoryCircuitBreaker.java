@@ -55,7 +55,7 @@ public class ChildMemoryCircuitBreaker implements CircuitBreaker {
     public static final String BREAKER_METRIC_TYPE_ATTRIBUTE = "es_breaker_type";
 
     /**
-     * Attribute key on the memory gauges identifying the (bounded) category a charge was admitted/released under. The value is
+     * Attribute key on the memory gauges and the trip counter identifying the (bounded) category of a charge. The value is
      * derived from the caller-supplied label via {@link #categoryFor(String)} and is always one of {@link #KNOWN_CATEGORIES} or
      * {@link #CATEGORY_UNCATEGORIZED}, so this dimension can never explode the metric's time-series cardinality.
      */
@@ -69,6 +69,12 @@ public class ChildMemoryCircuitBreaker implements CircuitBreaker {
 
     /** Per-phase retained query memory charged by {@link org.elasticsearch.index.query.AbstractQueryBuilder#toQuery}. */
     public static final String CATEGORY_QUERY = "query";
+
+    /**
+     * Analyzed query text a query parser buffers while it builds the query (label is {@code query_tokens:<field>}), see
+     * {@link org.elasticsearch.index.search.QueryTokenCacheAccountingFilter}.
+     */
+    public static final String CATEGORY_QUERY_TOKENS = "query_tokens";
 
     /** Fetch-phase retained memory. */
     public static final String CATEGORY_FETCH = "fetch";
@@ -97,8 +103,20 @@ public class ChildMemoryCircuitBreaker implements CircuitBreaker {
     /** Heap taken by parsing request content, see {@link org.elasticsearch.common.xcontent.ParsedContentReservation}. */
     public static final String CATEGORY_PARSED_REQUEST = "parsed_request";
 
+    /** Large chunks of REST responses waiting to be written to the client, see {@link org.elasticsearch.rest.RestController}. */
+    public static final String CATEGORY_REST_RESPONSE = "rest_response";
+
+    /** Sources of the documents in multi-get shard responses (label is {@code mget[<detail>]}). */
+    public static final String CATEGORY_MGET = "mget";
+
+    /**
+     * Temporary memory the ingest attachment processor needs to extract the text of one attachment.
+     */
+    public static final String CATEGORY_INGEST_ATTACHMENT = "ingest_attachment";
+
     private static final Set<String> KNOWN_CATEGORIES = Set.of(
         CATEGORY_QUERY,
+        CATEGORY_QUERY_TOKENS,
         CATEGORY_FETCH,
         CATEGORY_WILDCARD,
         CATEGORY_REGEXP,
@@ -106,7 +124,10 @@ public class ChildMemoryCircuitBreaker implements CircuitBreaker {
         CATEGORY_PREALLOCATE,
         CATEGORY_MSEARCH,
         CATEGORY_TERMS,
-        CATEGORY_PARSED_REQUEST
+        CATEGORY_PARSED_REQUEST,
+        CATEGORY_REST_RESPONSE,
+        CATEGORY_MGET,
+        CATEGORY_INGEST_ATTACHMENT
     );
 
     /**
@@ -172,7 +193,10 @@ public class ChildMemoryCircuitBreaker implements CircuitBreaker {
     public void circuitBreak(String fieldName, long bytesNeeded) {
         final long memoryBytesLimit = this.limitAndOverhead.limit;
         this.trippedCount.incrementAndGet();
-        this.trippedCountMeter.incrementBy(1L, Map.of(CIRCUIT_BREAKER_TYPE_ATTRIBUTE, this.name));
+        this.trippedCountMeter.incrementBy(
+            1L,
+            Map.of(CIRCUIT_BREAKER_TYPE_ATTRIBUTE, this.name, CIRCUIT_BREAKER_CATEGORY_ATTRIBUTE, categoryFor(fieldName))
+        );
         final String message = "["
             + this.name
             + "] Data too large, data for ["
@@ -338,7 +362,7 @@ public class ChildMemoryCircuitBreaker implements CircuitBreaker {
      * {@code preallocate[aggregations]}) or {@code <category>:<detail>} (e.g. {@code range:my_field}) only the {@code <category>}
      * prefix - the text before the first {@code '['} or {@code ':'} - is matched, so the per-detail suffix adds no cardinality.
      */
-    static String categoryFor(String label) {
+    public static String categoryFor(String label) {
         if (label == null) {
             return CATEGORY_UNCATEGORIZED;
         }
@@ -362,6 +386,15 @@ public class ChildMemoryCircuitBreaker implements CircuitBreaker {
 
     void recordHeldDelta(long bytes, String label) {
         this.memoryHeldMeter.add(bytes, heldAttributes(label));
+    }
+
+    /**
+     * Moves the bytes in the held gauge only. The used bytes do not change, not even briefly.
+     */
+    @Override
+    public void moveHeld(long bytes, String fromLabel, String toLabel) {
+        recordHeldDelta(bytes, toLabel);
+        recordHeldDelta(-bytes, fromLabel);
     }
 
     private void adjustUsedBytes(long bytes) {

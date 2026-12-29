@@ -20,6 +20,7 @@ import org.junit.rules.ExternalResource;
 
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 
@@ -28,14 +29,21 @@ public class GoogleCloudStorageHttpFixture extends ExternalResource {
     private final boolean enabled;
     private final String bucket;
     private final String token;
+    private final GoogleCloudStorageHttpHandler.ListFieldsMode listFieldsMode;
     private HttpServer server;
     private ExecutorService executorService;
     private GoogleCloudStorageHttpHandler handler;
 
-    public GoogleCloudStorageHttpFixture(boolean enabled, final String bucket, final String token) {
+    public GoogleCloudStorageHttpFixture(
+        boolean enabled,
+        final String bucket,
+        final String token,
+        final GoogleCloudStorageHttpHandler.ListFieldsMode listFieldsMode
+    ) {
         this.enabled = enabled;
         this.bucket = bucket;
         this.token = token;
+        this.listFieldsMode = Objects.requireNonNull(listFieldsMode);
     }
 
     public String getAddress() {
@@ -72,7 +80,7 @@ public class GoogleCloudStorageHttpFixture extends ExternalResource {
             );
 
             this.server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
-            this.handler = new GoogleCloudStorageHttpHandler(bucket);
+            this.handler = new GoogleCloudStorageHttpHandler(bucket, listFieldsMode);
             server.createContext("/" + token, new FakeOAuth2HttpHandler());
             server.createContext("/computeMetadata/v1/project/project-id", new FakeProjectIdHttpHandler());
             server.createContext("/", handler);

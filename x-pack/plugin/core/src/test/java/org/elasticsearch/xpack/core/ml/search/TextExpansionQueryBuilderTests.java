@@ -13,26 +13,36 @@ import org.apache.lucene.document.FloatDocValuesField;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
+import org.elasticsearch.ElasticsearchParseException;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.admin.indices.mapping.put.PutMappingRequest;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.compress.CompressedXContent;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.extras.MapperExtrasPlugin;
 import org.elasticsearch.index.mapper.vectors.TokenPruningConfig;
-import org.elasticsearch.index.query.BoolQueryBuilder;
+import org.elasticsearch.index.query.MatchNoneQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.inference.WeightedToken;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.vectors.SparseVectorQueryWrapper;
 import org.elasticsearch.test.AbstractQueryTestCase;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xpack.core.XPackClientPlugin;
 import org.elasticsearch.xpack.core.ml.action.CoordinatedInferenceAction;
 import org.elasticsearch.xpack.core.ml.action.InferModelAction;
@@ -46,12 +56,14 @@ import java.util.Collection;
 import java.util.List;
 
 import static org.hamcrest.CoreMatchers.instanceOf;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.either;
 import static org.hamcrest.Matchers.hasSize;
 
 public class TextExpansionQueryBuilderTests extends AbstractQueryTestCase<TextExpansionQueryBuilder> {
 
     private static final String RANK_FEATURES_FIELD = "rank";
+    private static final String SPARSE_VECTOR_FIELD = "sparse";
     private static final int NUM_TOKENS = 10;
 
     @Override
@@ -74,9 +86,104 @@ public class TextExpansionQueryBuilderTests extends AbstractQueryTestCase<TextEx
         return builder;
     }
 
+    /**
+     * The query needs a non-null {@link IndexReader}.
+     * The query rewrites to a weighted_tokens query, whose token pruning reads token document frequencies from the reader.
+     */
+    @Override
+    protected IndexReaderManager getIndexReaderManager() {
+        return new IndexReaderManager() {
+            @Override
+            protected void initIndexWriter(RandomIndexWriter indexWriter) throws IOException {
+                Document document = new Document();
+                document.add(new FloatDocValuesField(RANK_FEATURES_FIELD, 1.0f));
+                indexWriter.addDocument(document);
+            }
+        };
+    }
+
     @Override
     protected Collection<Class<? extends Plugin>> getPlugins() {
         return List.of(MapperExtrasPlugin.class, XPackClientPlugin.class);
+    }
+
+    @Override
+    protected Settings createTestIndexSettings() {
+        // The sparse_vector mapping was reintroduced during 8.x.
+        return Settings.builder()
+            .put(
+                IndexMetadata.SETTING_VERSION_CREATED,
+                IndexVersionUtils.randomVersionBetween(IndexVersions.NEW_SPARSE_VECTOR, IndexVersion.current())
+            )
+            .build();
+    }
+
+    public void testUnprunedTextExpansionOnTextFieldShouldRejectFieldType() {
+        SearchExecutionContext context = createSearchExecutionContext();
+        assertEquals("text", context.getFieldType(TEXT_FIELD_NAME).typeName());
+        var builder = new TextExpansionQueryBuilder(TEXT_FIELD_NAME, "model text", "model id");
+        var failure = expectThrows(ElasticsearchParseException.class, () -> rewriteAndFetch(builder, context));
+        assertThat(failure.getMessage(), containsString("[" + TEXT_FIELD_NAME + "]"));
+        assertThat(failure.getMessage(), containsString("[text]"));
+    }
+
+    public void testUnprunedTextExpansionOnSupportedFieldsShouldRewrite() throws IOException {
+        for (String field : List.of(RANK_FEATURES_FIELD, SPARSE_VECTOR_FIELD)) {
+            var builder = new TextExpansionQueryBuilder(field, "model text", "model id");
+            SearchExecutionContext context = createSearchExecutionContext();
+            QueryBuilder rewritten = rewriteQuery(builder, createQueryRewriteContext(), context);
+            assertNotSame(builder, rewritten);
+            assertThat(rewritten.toQuery(context), instanceOf(SparseVectorQueryWrapper.class));
+        }
+    }
+
+    public void testCoordinatorRewriteOfTextExpansionShouldValidateFieldTypeOnShard() throws IOException {
+        for (boolean prune : new boolean[] { false, true }) {
+            SearchExecutionContext context = createSearchExecutionContext();
+            var coordinator = createCoordinatorRewriteContext((DateFieldMapper.DateFieldType) context.getFieldType(DATE_FIELD_NAME), 0, 0);
+            var builder = new TextExpansionQueryBuilder(
+                TEXT_FIELD_NAME,
+                "model text",
+                "model id",
+                prune ? new TokenPruningConfig(4, 0.3f, false) : null
+            );
+            QueryBuilder weighted = assertSerialization(rewriteAndFetch(builder, coordinator), TransportVersion.minimumCompatible());
+            var failure = expectThrows(ElasticsearchParseException.class, () -> rewriteAndFetch(weighted, context));
+            assertThat(failure.getMessage(), containsString("[text] is not an appropriate field type"));
+            assertThat(failure.getMessage(), containsString("[" + TEXT_FIELD_NAME + "]"));
+        }
+    }
+
+    public void testUnmappedTextExpansionFieldShouldRewriteToMatchNoneDuringCanMatch() throws IOException {
+        SearchExecutionContext searchContext = createSearchExecutionContext();
+        var coordinator = createCoordinatorRewriteContext(
+            (DateFieldMapper.DateFieldType) searchContext.getFieldType(DATE_FIELD_NAME),
+            0,
+            0
+        );
+        var builder = new TextExpansionQueryBuilder("unmapped", "model text", "model id");
+        QueryBuilder weighted = assertSerialization(rewriteAndFetch(builder, coordinator), TransportVersion.minimumCompatible());
+        assertThat(weighted, instanceOf(WeightedTokensQueryBuilder.class));
+
+        QueryRewriteContext indexMetadata = createQueryRewriteContext();
+        assertNull(indexMetadata.convertToSearchExecutionContext());
+        assertNotNull(indexMetadata.convertToIndexMetadataContext());
+        assertNull(indexMetadata.getFieldType("unmapped"));
+        assertThat(rewriteAndFetch(weighted, indexMetadata), instanceOf(MatchNoneQueryBuilder.class));
+    }
+
+    public void testTextExpansionOnUnmappedFieldShouldMatchNoDocuments() throws IOException {
+        for (boolean prune : new boolean[] { false, true }) {
+            var builder = new TextExpansionQueryBuilder(
+                "unmapped",
+                "model text",
+                "model id",
+                prune ? new TokenPruningConfig(4, 0.3f, false) : null
+            );
+            SearchExecutionContext context = createSearchExecutionContext();
+            QueryBuilder rewritten = rewriteQuery(builder, createQueryRewriteContext(), context);
+            assertThat(rewritten.toQuery(context), instanceOf(MatchNoDocsQuery.class));
+        }
     }
 
     @Override
@@ -121,7 +228,11 @@ public class TextExpansionQueryBuilderTests extends AbstractQueryTestCase<TextEx
     protected void initializeAdditionalMappings(MapperService mapperService) throws IOException {
         mapperService.merge(
             "_doc",
-            new CompressedXContent(Strings.toString(PutMappingRequest.simpleMapping(RANK_FEATURES_FIELD, "type=rank_features"))),
+            new CompressedXContent(
+                Strings.toString(
+                    PutMappingRequest.simpleMapping(RANK_FEATURES_FIELD, "type=rank_features", SPARSE_VECTOR_FIELD, "type=sparse_vector")
+                )
+            ),
             MapperService.MergeReason.MAPPING_UPDATE
         );
     }
@@ -284,14 +395,9 @@ public class TextExpansionQueryBuilderTests extends AbstractQueryTestCase<TextEx
         return new String[] { WeightedTokensQueryBuilder.TOKENS_FIELD.getPreferredName() };
     }
 
-    public void testThatTokensAreCorrectlyPruned() {
-        SearchExecutionContext searchExecutionContext = createSearchExecutionContext();
-        TextExpansionQueryBuilder queryBuilder = createTestQueryBuilder();
-        QueryBuilder rewrittenQueryBuilder = rewriteAndFetch(queryBuilder, searchExecutionContext);
-        if (queryBuilder.getTokenPruningConfig() == null) {
-            assertTrue(rewrittenQueryBuilder instanceof BoolQueryBuilder);
-        } else {
-            assertTrue(rewrittenQueryBuilder instanceof WeightedTokensQueryBuilder);
-        }
+    public void testTextExpansionWithPruningConfigShouldRewriteToWeightedTokens() {
+        var builder = new TextExpansionQueryBuilder(RANK_FEATURES_FIELD, "model text", "model id", new TokenPruningConfig(4, 0.3f, false));
+        QueryBuilder rewritten = rewriteAndFetch(builder, createSearchExecutionContext());
+        assertThat(rewritten, instanceOf(WeightedTokensQueryBuilder.class));
     }
 }

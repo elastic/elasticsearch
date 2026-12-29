@@ -1,0 +1,258 @@
+// Query parameters with the value reserved to stand for "Any" (param_any_value, "__ANY__" by default).
+
+anyGroupKeyIsDropped
+required_capability: param_any_value
+param: g = "__ANY__"
+FROM employees
+| STATS c = COUNT(*) BY ??g
+;
+
+c:long
+100
+;
+
+anyGroupKeyIsDroppedNextToAggregates
+required_capability: param_any_value
+param: g = "__ANY__"
+FROM employees
+| WHERE emp_no < 10003
+| STATS c = COUNT(*), m = MAX(emp_no) BY ??g
+;
+
+c:long | m:integer
+2      | 10002
+;
+
+anyGroupKeyIsDroppedNextToAnotherKey
+required_capability: param_any_value
+param: g = "__ANY__"
+FROM employees
+| WHERE emp_no < 10003
+| STATS c = COUNT(*) BY emp_no, ??g
+| SORT emp_no
+;
+
+c:long | emp_no:integer
+1      | 10001
+1      | 10002
+;
+
+// With no group key left, an input without rows gives the one row of a global aggregation, and not the no rows of an empty grouping
+anyGroupKeyIsDroppedOnEmptyInput
+required_capability: param_any_value
+param: g = "__ANY__"
+FROM employees
+| WHERE null
+| STATS c = COUNT(*) BY ??g
+;
+
+c:long
+0
+;
+
+groupKeyWithAnotherValueOnEmptyInputGivesNoRows
+required_capability: param_any_value
+param: g = "emp_no"
+FROM employees
+| WHERE null
+| STATS c = COUNT(*) BY ??g
+;
+
+c:long | emp_no:integer
+;
+
+anyIdentifierGroupKeyIsDropped
+required_capability: param_any_value
+param: g = {"identifier": "__ANY__"}
+FROM employees
+| STATS c = COUNT(*) BY ?g
+;
+
+c:long
+100
+;
+
+anyGroupKeysAreAllDropped
+required_capability: param_any_value
+param: g = "__ANY__"
+param: h = "__ANY__"
+FROM employees
+| STATS c = COUNT(*) BY ??g, ??h
+;
+
+c:long
+100
+;
+
+anyGroupKeyIsDroppedInInlineStats
+required_capability: param_any_value
+required_capability: inline_stats
+param: g = "__ANY__"
+FROM employees
+| WHERE emp_no < 10003
+| KEEP emp_no
+| INLINE STATS c = COUNT(*) BY ??g
+| SORT emp_no
+;
+
+emp_no:integer | c:long
+10001          | 2
+10002          | 2
+;
+
+groupKeyWithAnotherValueIsKept
+required_capability: param_any_value
+param: g = "emp_no"
+FROM employees
+| WHERE emp_no < 10003
+| STATS c = COUNT(*) BY ??g
+| SORT emp_no
+;
+
+c:long | emp_no:integer
+1      | 10001
+1      | 10002
+;
+
+literalWithTheReservedValueIsAnOrdinaryString
+required_capability: param_any_value
+ROW a = "__ANY__"
+| STATS c = COUNT(*) BY a
+;
+
+c:long | a:keyword
+1      | __ANY__
+;
+
+anyConditionsMatchEverythingIncludingMissingValues
+required_capability: param_any_value
+param: n = "__ANY__"
+FROM employees
+| WHERE first_name == ?n
+| STATS total = COUNT(*), withName = COUNT(first_name)
+;
+
+total:long | withName:long
+100        | 90
+;
+
+everySupportedConditionMatchesEverything
+required_capability: param_any_value
+param: n = "__ANY__"
+FROM employees
+| WHERE first_name == ?n
+    AND ?n == first_name
+    AND first_name IN ("Georgi", ?n)
+    AND MV_CONTAINS(job_positions, ?n)
+    AND MV_INTERSECTS(job_positions, ?n)
+    AND ?n IS NULL
+| STATS c = COUNT(*)
+;
+
+c:long
+100
+;
+anyIdentifierParametersMatchEverything
+required_capability: param_any_value
+param: f = "__ANY__"
+param: i = {"identifier": "__ANY__"}
+FROM employees
+| WHERE ??f == ?f AND ?i == "Georgi"
+| STATS c = COUNT(*)
+;
+
+c:long
+100
+;
+
+anyConditionNextToOthersKeepsTheOthers
+required_capability: param_any_value
+param: n = "__ANY__"
+FROM employees
+| WHERE first_name == ?n AND emp_no < 10003 AND languages IN (?n)
+| KEEP emp_no
+| SORT emp_no
+;
+
+emp_no:integer
+10001
+10002
+;
+
+theOldGuardMatchesEverythingOrTheValue
+required_capability: param_any_value
+param: job = "__ANY__"
+FROM employees
+| WHERE ?job IS NULL OR MV_INTERSECTS(job_positions, ?job)
+| STATS c = COUNT(*)
+;
+
+c:long
+100
+;
+
+theOldGuardWithAValue
+required_capability: param_any_value
+param: job = "Accountant"
+FROM employees
+| WHERE ?job IS NULL OR MV_INTERSECTS(job_positions, ?job)
+| STATS c = COUNT(*)
+;
+
+c:long
+18
+;
+
+anyMatchesMissingFields
+required_capability: param_any_value
+required_capability: optional_fields_nullify_tech_preview
+param: n = "__ANY__"
+
+SET unmapped_fields="nullify"\;
+FROM employees
+| WHERE missing_field == ?n
+| STATS c = COUNT(*)
+;
+
+c:long
+100
+;
+
+aLiteralWithTheReservedValueIsNotAny
+required_capability: param_any_value
+FROM employees
+| WHERE first_name == "__ANY__" OR first_name IN ("__ANY__")
+| STATS c = COUNT(*)
+;
+
+c:long
+0
+;
+
+aCustomReservedValueIsAny
+required_capability: param_any_value
+param: n = "ALL"
+
+SET param_any_value="ALL"\;
+FROM employees
+| WHERE first_name == ?n
+| STATS c = COUNT(*)
+;
+
+c:long
+100
+;
+
+theDefaultReservedValueIsAnOrdinaryValueWithACustomOne
+required_capability: param_any_value
+param: n = "__ANY__"
+
+SET param_any_value="ALL"\;
+FROM employees
+| WHERE first_name == ?n
+| STATS c = COUNT(*)
+;
+
+c:long
+0
+;

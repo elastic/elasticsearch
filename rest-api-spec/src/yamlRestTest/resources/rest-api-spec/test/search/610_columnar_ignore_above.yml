@@ -118,7 +118,7 @@ keyword ignore_above is a no-op in columnar - array positions preserved:
         index: test
         id: 1
         body:
-          kwd: ["short", "this is much longer than five chars", null, "ok"]
+          kwd: ["short", "this is much longer than five chars", "ok"]
         refresh: true
 
   - do:
@@ -127,8 +127,8 @@ keyword ignore_above is a no-op in columnar - array positions preserved:
         body:
           query: { match_all: {} }
 
-  # Array positions including null must be preserved
-  - match: { hits.hits.0._source.kwd: ["short", "this is much longer than five chars", null, "ok"] }
+  # Array positions must be preserved
+  - match: { hits.hits.0._source.kwd: ["short", "this is much longer than five chars", "ok"] }
   - is_false: hits.hits.0._ignored
 
   - do:

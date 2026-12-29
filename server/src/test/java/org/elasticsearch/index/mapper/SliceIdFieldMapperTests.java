@@ -12,15 +12,19 @@ package org.elasticsearch.index.mapper;
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.IndexableField;
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermInSetQuery;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.index.IndexSettings;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.fielddata.FieldDataContext;
+import org.elasticsearch.index.fieldvisitor.StoredFieldLoader;
 import org.elasticsearch.index.mapper.IdFieldMapper.AbstractIdFieldType;
 import org.elasticsearch.index.query.SearchExecutionContext;
+import org.elasticsearch.search.fetch.StoredFieldsSpec;
 
 import java.util.Arrays;
 import java.util.Base64;
@@ -69,7 +73,6 @@ public class SliceIdFieldMapperTests extends MapperServiceTestCase {
     }
 
     public void testDocumentModeStoresCompoundId() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Settings settings = Settings.builder().put(IndexSettings.SLICE_ENABLED.getKey(), true).build();
         MapperService mapperService = createMapperService(settings, mapping(b -> {}));
         assertFalse(sliceIdMapper(mapperService).isColumnarMode());
@@ -93,7 +96,6 @@ public class SliceIdFieldMapperTests extends MapperServiceTestCase {
      * through the field type to expose the plain id.
      */
     public void testStoredIdDecodesToPlainIdNotCompound() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Settings settings = Settings.builder().put(IndexSettings.SLICE_ENABLED.getKey(), true).build();
         MapperService mapperService = createMapperService(settings, mapping(b -> {}));
 
@@ -114,7 +116,6 @@ public class SliceIdFieldMapperTests extends MapperServiceTestCase {
     }
 
     public void testColumnarModeStoresCompoundIdInBinaryDocValues() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Settings settings = Settings.builder()
             .put(IndexSettings.SLICE_ENABLED.getKey(), true)
             .put(IndexSettings.USE_COLUMNAR_ID_BY_DEFAULT.getKey(), true)
@@ -144,7 +145,6 @@ public class SliceIdFieldMapperTests extends MapperServiceTestCase {
      * field schema, so every non-root document carries the root's compound {@code _id} doc values.
      */
     public void testColumnarModeAddsCompoundIdToNestedDocuments() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Settings settings = Settings.builder()
             .put(IndexSettings.SLICE_ENABLED.getKey(), true)
             .put(IndexSettings.USE_COLUMNAR_ID_BY_DEFAULT.getKey(), true)
@@ -184,7 +184,6 @@ public class SliceIdFieldMapperTests extends MapperServiceTestCase {
      * carry the compound identity term.
      */
     public void testNestedDocumentsCarryCompoundIdentityTerm() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Settings settings = Settings.builder().put(IndexSettings.SLICE_ENABLED.getKey(), true).build();
         MapperService mapperService = createMapperService(
             settings,
@@ -207,6 +206,55 @@ public class SliceIdFieldMapperTests extends MapperServiceTestCase {
             }
             assertThat(nested.getFields(IdFieldMapper.NAME), hasItem(indexedTerm(compound)));
         }
+    }
+
+    /**
+     * The {@code _id} block loader of a slice-enabled index in document mode reads the stored compound {@code id#slice}; it
+     * must expose the plain {@code _id}, as search, get and mget do, instead of leaking the slice through {@code _id}.
+     */
+    public void testBlockLoaderExposesPlainIdInDocumentMode() throws Exception {
+        Settings settings = Settings.builder().put(IndexSettings.SLICE_ENABLED.getKey(), true).build();
+        assertBlockLoaderReadsPlainId(settings, false);
+    }
+
+    /** As {@link #testBlockLoaderExposesPlainIdInDocumentMode} for columnar mode, where the compound is in doc values. */
+    public void testBlockLoaderExposesPlainIdInColumnarMode() throws Exception {
+        Settings settings = Settings.builder()
+            .put(IndexSettings.SLICE_ENABLED.getKey(), true)
+            .put(IndexSettings.USE_COLUMNAR_ID_BY_DEFAULT.getKey(), true)
+            .build();
+        assertBlockLoaderReadsPlainId(settings, true);
+    }
+
+    private void assertBlockLoaderReadsPlainId(Settings settings, boolean columnar) throws Exception {
+        MapperService mapperService = createMapperService(settings, mapping(b -> {}));
+        assertThat(sliceIdMapper(mapperService).isColumnarMode(), equalTo(columnar));
+        String id = randomAlphaOfLengthBetween(1, 16);
+        ParsedDocument doc = mapperService.documentMapper().parse(source(id, b -> {}, "slice-1"));
+        BlockLoader loader = mapperService.fieldType(IdFieldMapper.NAME)
+            .blockLoader(new DummyBlockLoaderContext.MapperServiceBlockLoaderContext(mapperService));
+        withLuceneIndex(mapperService, writer -> writer.addDocument(doc.rootDoc()), reader -> {
+            LeafReaderContext ctx = reader.leaves().get(0);
+            CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+            if (columnar) {
+                try (BlockLoader.ColumnAtATimeReader r = loader.columnAtATimeReader(ctx).apply(breaker)) {
+                    TestBlock block = (TestBlock) r.read(TestBlock.factory(), TestBlock.docs(0), 0, false);
+                    assertThat(((BytesRef) block.get(0)).utf8ToString(), equalTo(id));
+                }
+            } else {
+                StoredFieldsSpec spec = loader.rowStrideStoredFieldSpec();
+                BlockLoader.Builder builder = loader.builder(TestBlock.factory(), 1);
+                try (BlockLoader.RowStrideReader r = loader.rowStrideReader(breaker, ctx)) {
+                    BlockLoaderStoredFieldsFromLeafLoader storedFields = new BlockLoaderStoredFieldsFromLeafLoader(
+                        StoredFieldLoader.fromSpec(spec).getLoader(ctx, null),
+                        null
+                    );
+                    storedFields.advanceTo(0);
+                    r.read(0, storedFields, builder);
+                    assertThat(((BytesRef) ((TestBlock) builder.build()).get(0)).utf8ToString(), equalTo(id));
+                }
+            }
+        });
     }
 
     private static SliceIdFieldMapper sliceIdMapper(MapperService mapperService) {

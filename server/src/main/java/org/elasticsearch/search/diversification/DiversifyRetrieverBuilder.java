@@ -29,8 +29,10 @@ import org.elasticsearch.search.rank.RankDoc;
 import org.elasticsearch.search.retriever.CompoundRetrieverBuilder;
 import org.elasticsearch.search.retriever.RetrieverBuilder;
 import org.elasticsearch.search.retriever.RetrieverParserContext;
+import org.elasticsearch.search.sort.ScoreSortBuilder;
 import org.elasticsearch.search.vectors.QueryVectorBuilder;
 import org.elasticsearch.search.vectors.VectorData;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.ConstructingObjectParser;
 import org.elasticsearch.xcontent.ObjectParser;
 import org.elasticsearch.xcontent.ParseField;
@@ -44,6 +46,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.Executor;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.action.ValidateActions.addValidationError;
@@ -326,13 +329,31 @@ public final class DiversifyRetrieverBuilder extends CompoundRetrieverBuilder<Di
     protected SearchSourceBuilder finalizeSourceBuilder(SearchSourceBuilder sourceBuilder) {
         // Diversification only needs each hit's score and the embeddings from the diversification field. The source builder created by
         // the base class already suppresses _source and stored fields, so nothing else has to be turned off here.
-        return super.finalizeSourceBuilder(
-            sourceBuilder.trackScores(true).fetchEmbeddingsField(diversificationField, VectorType.DENSE_VECTOR)
-        );
+        // With _score in the sort, hits take their scores from the sort values. Tracking scores would only re-run the query in the
+        // fetch phase, which fails the shard if an approximate kNN no longer matches a collected hit.
+        if (sortsByScore(sourceBuilder) == false) {
+            sourceBuilder.trackScores(true);
+        }
+        return super.finalizeSourceBuilder(sourceBuilder.fetchEmbeddingsField(diversificationField, VectorType.DENSE_VECTOR));
+    }
+
+    private static boolean sortsByScore(SearchSourceBuilder sourceBuilder) {
+        return sourceBuilder.sorts() != null && sourceBuilder.sorts().stream().anyMatch(sort -> sort instanceof ScoreSortBuilder);
+    }
+
+    @Override
+    protected Executor combineExecutor(ThreadPool threadPool) {
+        // diversification compares the vectors of all candidates, which is too expensive to run on a transport thread
+        return threadPool.executor(ThreadPool.Names.SEARCH_COORDINATION);
     }
 
     @Override
     protected RankDoc[] combineInnerRetrieverResults(List<ScoreDoc[]> rankResults, boolean explain) {
+        return combineInnerRetrieverResults(rankResults, explain, () -> {});
+    }
+
+    @Override
+    protected RankDoc[] combineInnerRetrieverResults(List<ScoreDoc[]> rankResults, boolean explain, Runnable cancellationCheck) {
         if (rankResults.isEmpty()) {
             return new RankDoc[0];
         }
@@ -363,6 +384,7 @@ public final class DiversifyRetrieverBuilder extends CompoundRetrieverBuilder<Di
         }
 
         diversificationContext.setFieldVectors(fieldVectors);
+        diversificationContext.setCancellationCheck(cancellationCheck);
 
         try {
             ResultDiversification<?> diversification = ResultDiversificationFactory.getDiversifier(
@@ -396,17 +418,17 @@ public final class DiversifyRetrieverBuilder extends CompoundRetrieverBuilder<Di
 
     @Override
     protected void doToXContent(XContentBuilder builder, Params params) throws IOException {
-        builder.field(RETRIEVER_FIELD.getPreferredName(), innerRetrievers.getFirst().retriever());
+        builder.field(RETRIEVER_FIELD.getPreferredName(), innerRetrievers.getFirst().retriever(), params);
         builder.field(TYPE_FIELD.getPreferredName(), diversificationType.value);
         builder.field(FIELD_FIELD.getPreferredName(), diversificationField);
         builder.field(RANK_WINDOW_SIZE_FIELD.getPreferredName(), rankWindowSize);
 
         if (queryVector != null) {
-            builder.field(QUERY_VECTOR_FIELD.getPreferredName(), queryVector.get());
+            builder.field(QUERY_VECTOR_FIELD.getPreferredName(), queryVector.get(), params);
         }
 
         if (queryVectorBuilder != null) {
-            builder.field(QUERY_VECTOR_BUILDER_FIELD.getPreferredName(), queryVectorBuilder);
+            builder.field(QUERY_VECTOR_BUILDER_FIELD.getPreferredName(), queryVectorBuilder, params);
         }
 
         if (lambda != null) {

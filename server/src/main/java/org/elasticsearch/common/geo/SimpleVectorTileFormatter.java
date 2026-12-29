@@ -84,4 +84,29 @@ public class SimpleVectorTileFormatter implements GeoFormatterFactory.FormatterF
         final int bufferPixels = matcher.group(5) == null ? DEFAULT_BUFFER_PIXELS : Integer.parseInt(matcher.group(5).substring(1));
         return new int[] { z, x, y, extent, bufferPixels };
     }
+
+    /**
+     * Whether coordinates quantized to steps of {@code lonStep} and {@code latStep} degrees move by at most a pixel
+     * in the tile described by {@code param}, which has the same form as for {@link #parse(String)}. A longitude step
+     * spans {@code 2^zoom * extent * lonStep / 360} pixels everywhere, while Mercator stretches a latitude step by
+     * {@code 1 / cos(lat)}, so it is bounded at the latitude closest to the pole that the tile, including its buffer, renders.
+     */
+    public static boolean hasPixelPrecision(String param, double lonStep, double latStep) {
+        final int[] parsed = parse(param);
+        final int y = parsed[2];
+        final int extent = parsed[3];
+        final double buffer = (double) parsed[4] / extent;
+        final double tiles = 1L << parsed[0];
+        final double maxLat = Math.max(Math.abs(tileYToLat(y - buffer, tiles)), Math.abs(tileYToLat(y + 1 + buffer, tiles)));
+        final double pixelsPerDegree = tiles * extent / 360;
+        final double lonStepPixels = lonStep * pixelsPerDegree;
+        final double latStepPixels = latStep * pixelsPerDegree / Math.cos(Math.toRadians(maxLat));
+        return Math.max(lonStepPixels, latStepPixels) <= 1;
+    }
+
+    private static double tileYToLat(double tileY, double tiles) {
+        // Not clamped to the world: the clip envelope is widened by the buffer in Mercator space,
+        // so a buffered polar tile renders latitudes past ±85.05°
+        return Math.toDegrees(Math.atan(Math.sinh(Math.PI * (1 - 2 * tileY / tiles))));
+    }
 }

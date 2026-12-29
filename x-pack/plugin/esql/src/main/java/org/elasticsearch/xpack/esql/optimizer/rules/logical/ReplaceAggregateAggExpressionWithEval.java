@@ -12,20 +12,30 @@ import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeMap;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.grouping.GroupingFunction;
+import org.elasticsearch.xpack.esql.plan.GeneratingPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.DocPreserving;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
+import org.elasticsearch.xpack.esql.plan.logical.Row;
+import org.elasticsearch.xpack.esql.plan.logical.join.Join;
+import org.elasticsearch.xpack.esql.plan.logical.join.JoinType;
+import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * Replace nested expressions over aggregates with synthetic eval post the aggregation
@@ -64,13 +74,23 @@ public class ReplaceAggregateAggExpressionWithEval extends OptimizerRules.Optimi
         Map<GroupingFunction.NonEvaluatableGroupingFunction, Attribute> nonEvalGroupingAttributes = new HashMap<>(
             aggregate.groupings().size()
         );
-        aggregate.forEachExpressionUp(Alias.class, a -> {
+        Consumer<Alias> collectAlias = a -> {
             if (a.child() instanceof GroupingFunction.NonEvaluatableGroupingFunction groupingFunction) {
                 nonEvalGroupingAttributes.put(groupingFunction, a.toAttribute());
             } else {
                 aliasesBuilder.put(a.toAttribute(), a.child());
             }
-        });
+        };
+        // The aggregate functions read the aggregate's input and its groupings, never its own output, so of the aggregate's aliases
+        // only those of its groupings can matter to them.
+        Set<NameId> boundAbove = new HashSet<>();
+        for (Expression grouping : aggregate.groupings()) {
+            grouping.forEachDown(Alias.class, a -> {
+                collectAlias.accept(a);
+                boundAbove.add(a.id());
+            });
+        }
+        collectAliases(aggregate.child(), collectAlias, boundAbove);
         var aliases = aliasesBuilder.build();
 
         // break down each aggregate into AggregateFunction and/or grouping key
@@ -169,6 +189,95 @@ public class ReplaceAggregateAggExpressionWithEval extends OptimizerRules.Optimi
         }
 
         return plan;
+    }
+
+    /**
+     * Collects the aliases that hold on every row reaching the aggregate being optimized, the only ones safe for comparing its
+     * aggregate functions. The walk only follows the plans that {@link #passThroughInput} accepts; any other plan stops it, which
+     * at worst computes a duplicate aggregate function twice. A {@link Row} ends the walk with its own fields, which hold on its
+     * only row.
+     * <p>
+     * An attribute id can be given a value more than once on the way down. Rules that move a plan below a projection rename a
+     * column back under the id it has below: {@code MV_EXPAND} of a column that copies another one keeps the original under a
+     * temporary name below the expansion and renames it back above it, and a pushed-down {@code RERANK} has its score renamed back
+     * to {@code _score}. {@code RERANK} also writes its score into an existing {@code _score}. The plan directly below may no
+     * longer output that id, so its output cannot tell.
+     * <p>
+     * The aggregate functions read the value given nearest to the aggregate. {@code boundAbove} holds the ids that the plans
+     * already visited give a value to, as an alias or as a generated attribute. An alias that defines one of them again, or reads
+     * one, is about another value and is left out. Every id then has at most one alias here and no alias reads an id that is
+     * defined above it, so following the aliases from an aggregate function always ends, on the value the function reads.
+     */
+    private static void collectAliases(LogicalPlan plan, Consumer<Alias> consumer, Set<NameId> boundAbove) {
+        LogicalPlan input = null;
+        List<Alias> aliases = new ArrayList<>();
+        if (plan instanceof Row row) {
+            aliases.addAll(row.fields());
+        } else {
+            input = passThroughInput(plan);
+            if (input == null) {
+                return;
+            }
+            plan.forEachExpression(Alias.class, aliases::add);
+        }
+        Set<NameId> boundHere = new HashSet<>();
+        for (Alias alias : aliases) {
+            boundHere.add(alias.id());
+        }
+        if (plan instanceof GeneratingPlan<?> generatingPlan) {
+            for (Attribute generated : generatingPlan.generatedAttributes()) {
+                boundHere.add(generated.id());
+            }
+        }
+        // The fields of an Eval or a Row can read the fields before them; the aliases of any other plan all read its input.
+        boolean readsEarlierFields = plan instanceof Eval || plan instanceof Row;
+        Set<NameId> earlierFields = new HashSet<>();
+        for (Alias alias : aliases) {
+            if (boundAbove.contains(alias.id()) == false
+                && readsBoundId(alias, boundAbove, boundHere, readsEarlierFields, earlierFields) == false) {
+                consumer.accept(alias);
+            }
+            earlierFields.add(alias.id());
+        }
+        boundAbove.addAll(boundHere);
+        if (input != null) {
+            collectAliases(input, consumer, boundAbove);
+        }
+    }
+
+    /**
+     * Whether {@code alias} reads an id that a plan above gives a value to, or one that its own plan gives a value to without
+     * {@code alias} being able to read that value.
+     */
+    private static boolean readsBoundId(
+        Alias alias,
+        Set<NameId> boundAbove,
+        Set<NameId> boundHere,
+        boolean readsEarlierFields,
+        Set<NameId> earlierFields
+    ) {
+        for (Attribute read : alias.child().references()) {
+            NameId id = read.id();
+            if (boundAbove.contains(id) || (boundHere.contains(id) && (readsEarlierFields && earlierFields.contains(id)) == false)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns the input whose rows pass through {@code plan}, or {@code null} if there is none. A join keeps
+     * the values of its left-hand side even when it is not {@link DocPreserving}, such as {@code LOOKUP JOIN}: it may duplicate or
+     * drop left rows, but does not change their values. Its right-hand side never qualifies, since it is null-filled on unmatched
+     * rows or, for {@code INLINE STATS}, computed per group, and neither does the left-hand side of a {@code RIGHT} or {@code FULL}
+     * join.
+     */
+    private static LogicalPlan passThroughInput(LogicalPlan plan) {
+        if (plan instanceof Join join) {
+            JoinType type = join.config().type();
+            return JoinTypes.RIGHT.equals(type) || JoinTypes.FULL.equals(type) ? null : join.left();
+        }
+        return plan instanceof DocPreserving docPreserving ? docPreserving.preservingInput() : null;
     }
 
     private static AggregateFunction getCannonical(AggregateFunction af, AttributeMap<Expression> aliases) {

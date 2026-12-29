@@ -19,8 +19,11 @@ import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.transport.RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 
 public class InterceptedInferenceMatchQueryBuilderTests extends AbstractInterceptedInferenceQueryBuilderTestCase<MatchQueryBuilder> {
@@ -28,7 +31,8 @@ public class InterceptedInferenceMatchQueryBuilderTests extends AbstractIntercep
     private static final TransportVersion NEW_SEMANTIC_QUERY_INTERCEPTORS = TransportVersion.fromName("new_semantic_query_interceptors");
 
     @Override
-    protected MatchQueryBuilder createQueryBuilder(String field) {
+    protected MatchQueryBuilder createQueryBuilder(String field, boolean explicitInferenceId) {
+        // A match query has no inference ID, so the flag is ignored
         return new MatchQueryBuilder(field, "foo").boost(randomFloatBetween(0.1f, 4.0f, true)).queryName(randomAlphanumericOfLength(5));
     }
 
@@ -63,8 +67,8 @@ public class InterceptedInferenceMatchQueryBuilderTests extends AbstractIntercep
 
             InterceptedInferenceMatchQueryBuilder intercepted = (InterceptedInferenceMatchQueryBuilder) rewritten;
             assertThat(intercepted.originalQuery, equalTo(original));
-            assertThat(intercepted.inferenceResultsMap, notNullValue());
-            assertFalse(intercepted.inferenceResultsMap.isEmpty());
+            assertThat(intercepted.getInferenceResults(), notNullValue());
+            assertThat(intercepted.getInferenceResults().keySet(), not(empty()));
         } else {
             // Rewrite using the query rewrite context to populate the inference results
             @SuppressWarnings("deprecation")
@@ -123,15 +127,17 @@ public class InterceptedInferenceMatchQueryBuilderTests extends AbstractIntercep
         assertThat(coordinatorIntercepted.originalQuery, equalTo(matchQuery));
         assertThat(coordinatorIntercepted.inferenceResultsMap, notNullValue());
         assertThat(coordinatorIntercepted.inferenceResultsMap.size(), equalTo(2));
-        assertTrue(
+        assertThat(
             coordinatorIntercepted.inferenceResultsMap.containsKey(
                 new FullyQualifiedInferenceId(LOCAL_CLUSTER_GROUP_KEY, DENSE_INFERENCE_ID)
-            )
+            ),
+            is(true)
         );
-        assertTrue(
+        assertThat(
             coordinatorIntercepted.inferenceResultsMap.containsKey(
                 new FullyQualifiedInferenceId(LOCAL_CLUSTER_GROUP_KEY, SPARSE_INFERENCE_ID)
-            )
+            ),
+            is(true)
         );
 
         final SemanticQueryBuilder expectedSemanticQuery = new SemanticQueryBuilder(

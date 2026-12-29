@@ -118,8 +118,9 @@ public class MvInRange extends EsqlScalarFunction implements OptionalArgument, T
                 file = "ints",
                 tag = "mv_in_range_open"
             ) },
-        preview = true,
-        appliesTo = { @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.PREVIEW, version = "9.6.0") }
+        appliesTo = {
+            @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.PREVIEW, version = "=9.6"),
+            @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.GA, version = "9.7+") }
     )
     public MvInRange(
         Source source,
@@ -166,6 +167,15 @@ public class MvInRange extends EsqlScalarFunction implements OptionalArgument, T
 
     public MvInRange(Source source, Expression field, Expression lower, Expression upper) {
         this(source, field, lower, upper, null);
+    }
+
+    /** The half-open range {@code [lower, upper)}: inclusive lower bound, exclusive upper bound. */
+    public static MvInRange halfOpen(Source source, Expression field, Expression lower, Expression upper) {
+        Expression options = new MapExpression(
+            source,
+            List.of(Literal.keyword(source, INCLUDE_UPPER), new Literal(source, false, DataType.BOOLEAN))
+        );
+        return new MvInRange(source, field, lower, upper, options);
     }
 
     private MvInRange(StreamInput in) throws IOException {

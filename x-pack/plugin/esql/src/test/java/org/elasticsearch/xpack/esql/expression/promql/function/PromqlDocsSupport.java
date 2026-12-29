@@ -80,6 +80,9 @@ public final class PromqlDocsSupport {
     private static final String COMPARISON_NOT_SUPPORTED_YET = "Comparing two instant vectors, such as `x > y`, a scalar as "
         + "the first operand, such as `100 < x`, a second operand that isn't a number literal, such as `x > time()`, and a "
         + "comparison inside another expression, such as `(x > 100) + 1` or `count(x > 100)`, aren't supported yet. "
+        + "{applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga` The exception is a comparison between two aggregated "
+        + "instant vectors with `on(...)` or `ignoring(...)`, such as `sum by (job) (x) > on(job) sum by (job) (y)`, also "
+        + "inside another expression. "
         + "Refer to [{{prom}} compatibility]("
         + DOCS_ROOT
         + "/prometheus-compatibility.md#prometheus-compatibility-comparison-binary-operators).";

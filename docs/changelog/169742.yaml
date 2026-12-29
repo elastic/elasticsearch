@@ -1,0 +1,5 @@
+area: Aggregations
+issues: []
+pr: 169742
+summary: Skip global ordinals on shards that match nothing
+type: enhancement

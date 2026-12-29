@@ -7,8 +7,6 @@
 
 package org.elasticsearch.xpack.esql.datasources.spi;
 
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -20,7 +18,7 @@ import java.util.Optional;
  */
 public final class SimpleSourceMetadata implements SourceMetadata {
 
-    private final List<Attribute> schema;
+    private final List<DatasetField> schema;
     private final String sourceType;
     private final String location;
     private final SourceStatistics statistics;
@@ -38,7 +36,7 @@ public final class SimpleSourceMetadata implements SourceMetadata {
     /**
      * Creates a SimpleSourceMetadata with required fields only.
      */
-    public SimpleSourceMetadata(List<Attribute> schema, String sourceType, String location) {
+    public SimpleSourceMetadata(List<DatasetField> schema, String sourceType, String location) {
         this(schema, sourceType, location, null, null, null, null);
     }
 
@@ -46,7 +44,7 @@ public final class SimpleSourceMetadata implements SourceMetadata {
      * Creates a SimpleSourceMetadata with statistics and partition columns.
      */
     public SimpleSourceMetadata(
-        List<Attribute> schema,
+        List<DatasetField> schema,
         String sourceType,
         String location,
         SourceStatistics statistics,
@@ -59,7 +57,7 @@ public final class SimpleSourceMetadata implements SourceMetadata {
      * Creates a SimpleSourceMetadata with all fields including opaque metadata and config.
      */
     public SimpleSourceMetadata(
-        List<Attribute> schema,
+        List<DatasetField> schema,
         String sourceType,
         String location,
         SourceStatistics statistics,
@@ -71,7 +69,7 @@ public final class SimpleSourceMetadata implements SourceMetadata {
     }
 
     private SimpleSourceMetadata(
-        List<Attribute> schema,
+        List<DatasetField> schema,
         String sourceType,
         String location,
         SourceStatistics statistics,
@@ -132,7 +130,7 @@ public final class SimpleSourceMetadata implements SourceMetadata {
     }
 
     @Override
-    public List<Attribute> schema() {
+    public List<DatasetField> schema() {
         return schema;
     }
 
@@ -215,7 +213,7 @@ public final class SimpleSourceMetadata implements SourceMetadata {
      * Builder for SimpleSourceMetadata.
      */
     public static class Builder {
-        private List<Attribute> schema;
+        private List<DatasetField> schema;
         private String sourceType;
         private String location;
         private SourceStatistics statistics;
@@ -223,7 +221,7 @@ public final class SimpleSourceMetadata implements SourceMetadata {
         private Map<String, Object> sourceMetadata;
         private Map<String, Object> config;
 
-        public Builder schema(List<Attribute> schema) {
+        public Builder schema(List<DatasetField> schema) {
             this.schema = schema;
             return this;
         }

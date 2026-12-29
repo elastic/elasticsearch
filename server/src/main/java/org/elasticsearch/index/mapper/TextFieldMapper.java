@@ -59,6 +59,7 @@ import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IOFunction;
 import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.Automaton;
+import org.apache.lucene.util.automaton.CompiledAutomaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.columnar.string.DictionaryPolicy;
@@ -78,6 +79,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.ColumnarPayloadColumn;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfColumnBuilder;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.EscfColumnData;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfColumnTransforms;
@@ -132,6 +134,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.IntPredicate;
 
 import static org.elasticsearch.search.SearchService.ALLOW_EXPENSIVE_QUERIES;
@@ -806,16 +809,31 @@ public final class TextFieldMapper extends FieldMapper {
             if (getTextSearchInfo().hasPositions() == false) {
                 throw new IllegalArgumentException("Cannot create intervals over a field [" + name() + "] without indexed positions");
             }
-            if (term.length > maxChars) {
-                return Intervals.prefix(term);
+            // similar to how the prefix subfield is built, count characters (code points)
+            String prefix = term.utf8ToString();
+            int length = prefix.codePointCount(0, prefix.length());
+            int maxExpansions = IndexSearcher.getMaxClauseCount();
+            if (length > maxChars) {
+                return Intervals.prefix(term, maxExpansions);
             }
-            if (term.length >= minChars) {
+            if (length >= minChars) {
                 return Intervals.fixField(name(), Intervals.term(term));
             }
-            String wildcardTerm = term.utf8ToString() + "?".repeat(Math.max(0, minChars - term.length));
+            // escape wildcard characters to match the prefix literally
+            String escaped = prefix.replaceAll("[*?\\\\]", "\\\\$0");
+            // tokens of at least min_chars, by their min_chars long prefix in the prefix subfield
+            int missing = minChars - length;
+            String wildcardTerm = escaped + "?".repeat(missing);
+            IntervalsSource indexedPrefixes = Intervals.fixField(name(), Intervals.wildcard(new BytesRef(wildcardTerm), maxExpansions));
+            if (missing == 1) {
+                return Intervals.or(indexedPrefixes, Intervals.term(term));
+            }
+            // Match all shorter tokens in a single clause on the parent field.
+            Automaton suffix = Operations.repeat(Automata.makeAnyChar(), 0, missing - 1);
+            Automaton shortTokens = Operations.concatenate(List.of(Automata.makeString(prefix), suffix));
             return Intervals.or(
-                Intervals.fixField(name(), Intervals.wildcard(new BytesRef(wildcardTerm), IndexSearcher.getMaxClauseCount())),
-                Intervals.term(term)
+                indexedPrefixes,
+                Intervals.multiterm(new CompiledAutomaton(shortTokens, true, false), maxExpansions, prefix + "*")
             );
         }
 
@@ -1129,7 +1147,7 @@ public final class TextFieldMapper extends FieldMapper {
 
             List<BytesRef> bytesRefs = values.stream().map(this::indexedValueForSearch).toList();
             if (usesBinaryDocValues) {
-                return binaryQueries().terms(name(), bytesRefs);
+                return chargeTermsQuery(binaryQueries().terms(name(), bytesRefs), context);
             } else {
                 return SortedSetDocValuesField.newSlowSetQuery(name(), bytesRefs);
             }
@@ -1161,7 +1179,7 @@ public final class TextFieldMapper extends FieldMapper {
             }
             failIfNotIndexedNorDocValuesFallback(context);
             if (usesBinaryDocValues) {
-                return binaryQueries().prefix(name(), value, caseInsensitive);
+                return chargePrefixQuery(binaryQueries().prefix(name(), value, caseInsensitive), context);
             }
             if (caseInsensitive == false) {
                 return new PrefixQuery(new Term(name(), value), MultiTermQuery.DOC_VALUES_REWRITE);
@@ -1367,7 +1385,23 @@ public final class TextFieldMapper extends FieldMapper {
 
         @Override
         protected Query readingValues(Query query, SearchExecutionContext context) {
-            return new ReanalyzingTextQuery(query, valueFetcherProvider(context), context.getIndexAnalyzer(f -> null), true);
+            return new ReanalyzingTextQuery(
+                query,
+                valueFetcherProvider(context, readsValueBytes(query, context)),
+                context.getIndexAnalyzer(f -> null),
+                true,
+                valuesAnalyzer(context)
+            );
+        }
+
+        /**
+         * This field's analyzer if {@link CandidateValues} supports it, otherwise null. This is the field's own
+         * analyzer, not the index-wide per-field wrapper that queries are built with.
+         */
+        @Nullable
+        private NamedAnalyzer valuesAnalyzer(SearchExecutionContext context) {
+            final NamedAnalyzer analyzer = context.getIndexAnalyzer(name());
+            return CandidateValues.valuesSpellTheirTokens(analyzer) ? analyzer : null;
         }
 
         /** Whether this field can read its parent's values, which a multi-field keeping none of its own does. */
@@ -1385,15 +1419,24 @@ public final class TextFieldMapper extends FieldMapper {
             return parent.hasDocValues();
         }
 
-        /** Reads this field's values back, for the queries that analyze them again. */
+        /**
+         * Reads this field's values back, for the queries that analyze them again. With {@code keepBytes}, values are
+         * returned as copied {@link BytesRef}s rather than strings, for queries that scan the bytes first.
+         */
         private IOFunction<LeafReaderContext, CheckedIntFunction<List<Object>, IOException>> valueFetcherProvider(
-            SearchExecutionContext context
+            SearchExecutionContext context,
+            boolean keepBytes
         ) {
             if (hasDocValues()) {
                 assert usesBinaryDocValues() : "a strictly columnar text field keeps its values in a binary column";
-                return FieldValueFetchers.fromBinaryDocValues(name(), binaryFormat());
+                return FieldValueFetchers.fromBinaryDocValues(name(), binaryFormat(), keepBytes);
             }
             return FieldValueFetchers.fromParent(context, name());
+        }
+
+        /** Whether {@code query} scans the values' bytes with {@link CandidateValues} before analyzing them. */
+        private boolean readsValueBytes(Query query, SearchExecutionContext context) {
+            return scansEveryDocument() && valuesAnalyzer(context) != null && CandidateValues.of(query, name()).reads();
         }
 
         /** {@code query} as it stands where the field indexed positions, confirmed against its values where it did not. */
@@ -1403,9 +1446,10 @@ public final class TextFieldMapper extends FieldMapper {
             }
             return new ReanalyzingTextQuery(
                 query,
-                valueFetcherProvider(context),
+                valueFetcherProvider(context, readsValueBytes(query, context)),
                 context.getIndexAnalyzer(f -> null),
-                scansEveryDocument()
+                scansEveryDocument(),
+                valuesAnalyzer(context)
             );
         }
 
@@ -1424,7 +1468,8 @@ public final class TextFieldMapper extends FieldMapper {
             return new ReanalyzingIntervalsSource(
                 source,
                 scansEveryDocument() ? Queries.ALL_DOCS_INSTANCE : approximation,
-                valueFetcherProvider(context),
+                // Intervals do not use the prefilter, so strings are enough.
+                valueFetcherProvider(context, false),
                 context.getIndexAnalyzer(f -> null)
             );
         }
@@ -2034,15 +2079,6 @@ public final class TextFieldMapper extends FieldMapper {
     }
 
     @Override
-    public void recordEmptyArrayInOrder(LuceneDocument doc) {
-        if (fieldType().usesColumnarPayload()) {
-            ColumnarBinaryDocValuesField.recordEmptyArray(doc, fieldType().name(), payloadTypeWhenValueless);
-        } else {
-            super.recordEmptyArrayInOrder(doc);
-        }
-    }
-
-    @Override
     public StringColumnOptions columnarStringOptions() {
         // Text values are long and mostly all different, so surveying for a dictionary reads the column only to
         // conclude that nothing repeats often enough to name.
@@ -2087,7 +2123,7 @@ public final class TextFieldMapper extends FieldMapper {
     }
 
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings) {
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
         return fieldType().usesBinaryDocValues()
             && (fieldType().usesColumnarPayload()
                 || fieldType().usesArrayOrderBinaryDocValues()
@@ -2148,6 +2184,9 @@ public final class TextFieldMapper extends FieldMapper {
             // The documents that carry the field but indexed nothing under it, and so need its index options stated separately.
             final FixedBitSet valuelessDocs = columnar && payloadTypeWhenValueless != null ? new FixedBitSet(docCount) : null;
             final boolean strictColumnar = indexSettings.getMode().isStrictColumnar();
+            final boolean dropsNulls = ColumnarNullPolicy.dropsNulls(indexSettings);
+            // Follows the value cursor to each finished document, to tell whether its field was a bare null.
+            final EscfColumnCursor columnCursor = strictColumnar ? source.cursor() : null;
 
             while (true) {
                 final int nextDoc = cursor.nextDoc();
@@ -2155,7 +2194,10 @@ public final class TextFieldMapper extends FieldMapper {
                     if (binaryDvs != null && docSlotCount > 0) {
                         // A bare null is the field being absent, matching the row path, and whichever layout is writing: the
                         // document keeps no slot for it. Only a null written inside the field's own array keeps its place.
-                        final boolean bareNull = strictColumnar && hasNonNull == false && source.isNull(currentDoc);
+                        final boolean bareNull = strictColumnar
+                            && hasNonNull == false
+                            && columnCursor.advanceTo(currentDoc)
+                            && columnCursor.isNull();
                         if (columnar) {
                             if (bareNull == false) {
                                 // An all-null document is a payload like any other, which is why no companion count
@@ -2189,6 +2231,10 @@ public final class TextFieldMapper extends FieldMapper {
                 final BytesRef value = cursor.value();
 
                 if (value == null) {
+                    if (dropsNulls) {
+                        // A null is dropped, as ColumnarNullPolicy does on the row path.
+                        continue;
+                    }
                     if (binaryDvs != null) {
                         if (columnar) {
                             payload.appendSlot(null);
@@ -2313,7 +2359,7 @@ public final class TextFieldMapper extends FieldMapper {
 
         if (value == null) {
             // Record the null slot so synthetic source can rebuild the array with its nulls in the original positions (columnar mode).
-            final boolean keepsNullSlot = MultiValuedBinaryDocValuesField.keepsNullSlot(context, indexSettings.getMode());
+            final boolean keepsNullSlot = ColumnarNullPolicy.keepsNullSlot(context);
             if (fieldType().usesColumnarPayload()) {
                 if (keepsNullSlot) {
                     ColumnarBinaryDocValuesField.recordNull(context.doc(), fieldType().name(), payloadTypeWhenValueless);

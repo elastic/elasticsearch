@@ -134,6 +134,8 @@ public class ExternalErrorSurfaceIT extends ESRestTestCase {
     private static final String EMPTY_CSV = "data/empty.csv";
     private static final String EMPTY_TSV = "data/empty.tsv";
     private static final String GARBAGE_PARQUET = "data/garbage.parquet";
+    private static final String BINARY_CSV = "data/binary.csv";
+    private static final String BINARY_NDJSON = "data/binary.ndjson";
     private static final String TRUNCATED_PARQUET = "data/truncated.parquet";
     private static final String RAGGED_CSV = "data/ragged.csv";
     private static final String GLOB_A = "glob/a.csv";
@@ -158,6 +160,9 @@ public class ExternalErrorSurfaceIT extends ESRestTestCase {
         seed(EMPTY_TSV, "");
         // Long enough that a footer read has bytes to work with, but structurally not Parquet.
         seed(GARBAGE_PARQUET, "this is plain text pretending to be a parquet file, repeated to give it some length.\n".repeat(8));
+        // A PNG-like line, control bytes and a comma: not text, whatever the key's extension says.
+        s3HttpFixture.seedBlob(BINARY_CSV, new byte[] { (byte) 0x89, 'P', 'N', 'G', '\n', 0x1a, 0x00, ',', 0x01, '\n' });
+        s3HttpFixture.seedBlob(BINARY_NDJSON, new byte[] { (byte) 0x89, 'P', 'N', 'G', '\n', 0x1a, 0x00, '{', 0x01, '\n' });
         // Correct leading magic, nothing else — the shape a half-uploaded file has.
         seed(TRUNCATED_PARQUET, "PAR1" + "x".repeat(64));
         // Row 2 has one field too many for the declared header.
@@ -221,6 +226,8 @@ public class ExternalErrorSurfaceIT extends ESRestTestCase {
         // keep the exact user-reported shape visible in the report, not to add a new condition.
         Set.of("tsv object does not exist", "object key does not exist"),
         Set.of("tsv object is empty", "zero-byte object"),
+        // Same object, same refusal: error_mode does not reach it.
+        Set.of("csv extension over non-text bytes", "csv extension over non-text bytes under skip_row"),
         Set.of("tsv declared as parquet", "explicit format contradicts the bytes (parquet declared, CSV content)"),
         // The fixture answers all three with an identical 403 AccessDenied, so the message cannot tell them apart
         // from the response alone. (Real S3 answers a wrong key with InvalidAccessKeyId or SignatureDoesNotMatch,
@@ -286,6 +293,9 @@ public class ExternalErrorSurfaceIT extends ESRestTestCase {
         entry("parquet extension over non-parquet bytes", 400),
         entry("parquet with correct magic but truncated body", 400),
         entry("zero-byte object", 400),
+        entry("csv extension over non-text bytes", 400),
+        entry("csv extension over non-text bytes under skip_row", 400),
+        entry("ndjson extension over non-text bytes", 400),
         entry("unknown setting key on the dataset", 400),
         entry("multi-character delimiter", 400),
         entry("invalid encoding name", 400),
@@ -362,6 +372,9 @@ public class ExternalErrorSurfaceIT extends ESRestTestCase {
         entry("parquet extension over non-parquet bytes", "illegal_argument_exception"),
         entry("parquet with correct magic but truncated body", "illegal_argument_exception"),
         entry("zero-byte object", "illegal_argument_exception"),
+        entry("csv extension over non-text bytes", "external_client_exception"),
+        entry("csv extension over non-text bytes under skip_row", "external_client_exception"),
+        entry("ndjson extension over non-text bytes", "external_client_exception"),
         entry("unknown setting key on the dataset", "validation_exception"),
         entry("multi-character delimiter", "validation_exception"),
         entry("invalid encoding name", "validation_exception"),
@@ -785,6 +798,33 @@ public class ExternalErrorSurfaceIT extends ESRestTestCase {
             "truncated_parquet",
             "good_ds",
             s3(TRUNCATED_PARQUET),
+            null
+        );
+        queryProbe(
+            "format",
+            "csv extension over non-text bytes",
+            "say the object is not a CSV file",
+            "binary_csv",
+            "good_ds",
+            s3(BINARY_CSV),
+            null
+        );
+        queryProbeWithSettings(
+            "format",
+            "csv extension over non-text bytes under skip_row",
+            "say the object is not a CSV file; error_mode does not reach it",
+            "binary_csv_skip",
+            "good_ds",
+            s3(BINARY_CSV),
+            Map.of("error_mode", "skip_row")
+        );
+        queryProbe(
+            "format",
+            "ndjson extension over non-text bytes",
+            "say the object is not an NDJSON file",
+            "binary_ndjson",
+            "good_ds",
+            s3(BINARY_NDJSON),
             null
         );
         queryProbe("format", "zero-byte object", "say the object is empty", "empty_csv", "good_ds", s3(EMPTY_CSV), null);

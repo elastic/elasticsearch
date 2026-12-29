@@ -49,6 +49,7 @@ import static org.elasticsearch.compute.gen.Methods.requireStaticMethod;
 import static org.elasticsearch.compute.gen.Methods.requireType;
 import static org.elasticsearch.compute.gen.Methods.requireVoidType;
 import static org.elasticsearch.compute.gen.Methods.vectorAccessorName;
+import static org.elasticsearch.compute.gen.Types.AGGREGATOR_MODE;
 import static org.elasticsearch.compute.gen.Types.BIG_ARRAYS;
 import static org.elasticsearch.compute.gen.Types.BLOCK;
 import static org.elasticsearch.compute.gen.Types.BLOCK_ARRAY;
@@ -111,6 +112,7 @@ public class GroupingAggregatorImplementer {
     private final boolean processNulls;
     private final boolean supportsPartitioning;
     private final boolean hasCombinePartition;
+    private final boolean hasEstimatedStateBytes;
     /**
      * True when partition values are {@code BytesRefSequence} and must be merged via
      * {@code combineIntermediate} rather than {@code combine}. This applies when the state
@@ -196,6 +198,12 @@ public class GroupingAggregatorImplementer {
                 requireType(ArrayTypeName.of(TypeName.INT)),
                 requireType(TypeName.INT)
             )
+        ) != null;
+        this.hasEstimatedStateBytes = optionalStaticMethod(
+            declarationType,
+            requireType(TypeName.LONG),
+            requireName("estimatedStateBytesForPartitioning"),
+            requireArgs(requireType(aggState.type()))
         ) != null;
         this.useIntermediateForPartitions = supportsPartitioning
             && aggState.declaredType().isPrimitive() == false
@@ -317,6 +325,9 @@ public class GroupingAggregatorImplementer {
             builder.addMethod(supportPartitioning());
             builder.addMethod(createPartitioningSplitter());
             builder.addMethod(combinePartition());
+            if (hasEstimatedStateBytes) {
+                builder.addMethod(estimatedStateBytesForPartitioning());
+            }
         }
         builder.addMethod(toStringMethod());
         builder.addMethod(close());
@@ -929,6 +940,7 @@ public class GroupingAggregatorImplementer {
         return MethodSpec.methodBuilder("supportPartitioning")
             .addAnnotation(Override.class)
             .addModifiers(Modifier.PUBLIC)
+            .addParameter(AGGREGATOR_MODE, "mode")
             .returns(TypeName.BOOLEAN)
             .addStatement("return true")
             .build();
@@ -950,6 +962,15 @@ public class GroupingAggregatorImplementer {
             .addModifiers(Modifier.PUBLIC)
             .addParameter(TypeName.INT, "size")
             .addStatement("state.ensureCapacity(size)")
+            .build();
+    }
+
+    private MethodSpec estimatedStateBytesForPartitioning() {
+        return MethodSpec.methodBuilder("estimatedStateBytesForPartitioning")
+            .addAnnotation(Override.class)
+            .addModifiers(Modifier.PUBLIC)
+            .returns(TypeName.LONG)
+            .addStatement("return $T.estimatedStateBytesForPartitioning(state)", declarationType)
             .build();
     }
 

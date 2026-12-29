@@ -56,6 +56,7 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexNotFoundException;
+import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndexClosedException;
@@ -109,10 +110,12 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
     private final Set<Integer> failedRolloverRequests = ConcurrentCollections.newConcurrentSet();
     private final Map<ShardId, Exception> shortCircuitShardFailures = ConcurrentCollections.newConcurrentMap();
     private final FailureStoreMetrics failureStoreMetrics;
+    private final TimeSeriesRoutingMetrics timeSeriesRoutingMetrics;
     private final DataStreamFailureStoreSettings dataStreamFailureStoreSettings;
     private final boolean clusterHasFailureStoreFeature;
     @Nullable
-    private final BatchModeRouter router;
+    private final BatchRouterSet router;
+    private final IndexingPressure indexingPressure;
 
     BulkOperation(
         Task task,
@@ -128,10 +131,12 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
         long startTimeNanos,
         ActionListener<BulkResponse> listener,
         FailureStoreMetrics failureStoreMetrics,
+        TimeSeriesRoutingMetrics timeSeriesRoutingMetrics,
         DataStreamFailureStoreSettings dataStreamFailureStoreSettings,
         boolean clusterHasFailureStoreFeature,
         BatchIndexingEnabled batchIndexingEnabled,
-        Recycler<BytesRef> recycler
+        Recycler<BytesRef> recycler,
+        IndexingPressure indexingPressure
     ) {
         this(
             task,
@@ -149,10 +154,12 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
             new ClusterStateObserver(clusterService, bulkRequest.timeout(), logger, threadPool.getThreadContext()),
             new FailureStoreDocumentConverter(),
             failureStoreMetrics,
+            timeSeriesRoutingMetrics,
             dataStreamFailureStoreSettings,
             clusterHasFailureStoreFeature,
             batchIndexingEnabled,
-            recycler
+            recycler,
+            indexingPressure
         );
     }
 
@@ -172,10 +179,12 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
         ClusterStateObserver observer,
         FailureStoreDocumentConverter failureStoreDocumentConverter,
         FailureStoreMetrics failureStoreMetrics,
+        TimeSeriesRoutingMetrics timeSeriesRoutingMetrics,
         DataStreamFailureStoreSettings dataStreamFailureStoreSettings,
         boolean clusterHasFailureStoreFeature,
         BatchIndexingEnabled batchIndexingEnabled,
-        Recycler<BytesRef> recycler
+        Recycler<BytesRef> recycler,
+        IndexingPressure indexingPressure
     ) {
         super(listener);
         this.task = task;
@@ -195,13 +204,47 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
         this.rolloverClient = new OriginSettingClient(client, LAZY_ROLLOVER_ORIGIN);
         this.shortCircuitShardFailures.putAll(bulkRequest.incrementalState().shardLevelFailures());
         this.failureStoreMetrics = failureStoreMetrics;
+        this.timeSeriesRoutingMetrics = timeSeriesRoutingMetrics;
         this.dataStreamFailureStoreSettings = dataStreamFailureStoreSettings;
         this.clusterHasFailureStoreFeature = clusterHasFailureStoreFeature;
-        this.router = BatchModeRouter.create(
+        this.indexingPressure = indexingPressure;
+        this.router = BatchRouterSet.create(
             bulkRequest,
-            ShardBatchIndexer.isBatchIndexingSupported(batchIndexingEnabled, clusterService),
+            batchIndexingSupported(bulkRequest, batchIndexingEnabled, clusterService),
+            BulkBatchEncoders.supportsFloatArrayColumns(clusterService.state()),
             recycler
         );
+    }
+
+    /**
+     * Whether {@link BatchRouterSet#create} may use batch indexing for this bulk.
+     *
+     * <p>Batch indexing has an on/off cluster setting, {@code indices.batch_indexing}, that an operator can change at any time, for
+     * example to stop using batches while troubleshooting. A bulk can reach this point holding batches that were built while the
+     * setting was on, by a producer such as the OTLP endpoint or an ES|QL writer that checked the setting before it built them.
+     * If the setting is turned off in between, failing the bulk would turn a change meant to get people out of trouble into
+     * rejected writes. So for such a bulk the setting is not consulted again: the batches already exist, and the shards index
+     * the rows of a batch one document at a time when the setting is off on their node, reading them in place.
+     *
+     * <p>What can still prevent a bulk with batches from being routed is a cluster in which a node is too old to receive a batch
+     * (see {@link ShardBatchIndexer#clusterSupportsBatches}), as the batch cannot be sent to it.
+     *
+     * <p>The {@code batch_indexing} feature flag is not consulted for such a bulk either. A batch is held in memory by the node
+     * that built it and is never sent to another coordinating node, and the producers that build them check the flag first, so a
+     * node with the flag off is never handed one.
+     *
+     * <p>A bulk without batches is different: the setting decides whether its items are converted into batches here, so it is
+     * checked, along with the node versions.
+     */
+    private static boolean batchIndexingSupported(
+        BulkRequest bulkRequest,
+        BatchIndexingEnabled batchIndexingEnabled,
+        ClusterService clusterService
+    ) {
+        if (bulkRequest.hasPreBuiltBatches()) {
+            return ShardBatchIndexer.clusterSupportsBatches(clusterService);
+        }
+        return ShardBatchIndexer.isBatchIndexingSupported(batchIndexingEnabled, clusterService);
     }
 
     @Override
@@ -338,7 +381,7 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
         ClusterState clusterState,
         Iterator<BulkItemRequest> it,
         BiConsumer<IndexAbstraction, DocWriteRequest<?>> indexOperationValidator,
-        @Nullable BatchModeRouter batchRouter
+        @Nullable BatchRouterSet batchRouter
     ) {
         ProjectMetadata project = projectResolver.getProjectMetadata(clusterState);
         final ConcreteIndices concreteIndices = new ConcreteIndices(project, indexNameExpressionResolver);
@@ -394,6 +437,12 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
                     requestsByShard.computeIfAbsent(new ShardId(concreteIndex, shardId), shard -> new ArrayList<>()).add(bulkItemRequest);
                 }
             } catch (DataStream.TimestampError timestampError) {
+                // DataStream#getWriteIndex also serves simulate bulk. Record the metric here to count only actual writes
+                // and classify the timestamp using the coordinating node's clock.
+                DataStream.TimestampOutOfBounds outOfBounds = timestampError.outOfBounds();
+                if (outOfBounds != null) {
+                    timeSeriesRoutingMetrics.recordTimestampOutOfBounds(outOfBounds, threadPool.absoluteTimeInMillis());
+                }
                 String name = ia != null ? ia.getName() : docWriteRequest.index();
                 BulkItemResponse.Failure failure = new BulkItemResponse.Failure(name, docWriteRequest.id(), timestampError);
                 IndexDocFailureStoreStatus failureStoreStatus = processFailure(bulkItemRequest, project, failure);
@@ -445,7 +494,8 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
 
     /**
      * Sends one shard request per entry of {@code requestsByShard}. Takes ownership of {@code shardBatches}: each batch is released
-     * when its shard request completes, or before returning if it is never dispatched.
+     * when its shard request completes, or before returning if it is never dispatched. Each batch counts as coordinating bytes until
+     * it is released.
      */
     private void executeBulkRequestsByShard(
         Map<ShardId, List<BulkItemRequest>> requestsByShard,
@@ -459,7 +509,12 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
             return;
         }
 
-        Map<ShardId, SourceBatch> undispatchedBatches = new HashMap<>(shardBatches);
+        Map<ShardId, Releasable> undispatchedBatches = new HashMap<>(shardBatches.size());
+        shardBatches.forEach((shardId, batch) -> {
+            IndexingPressure.Coordinating batchPressure = indexingPressure.createCoordinatingOperation(true);
+            batchPressure.addBytes(batch.ramBytesUsed());
+            undispatchedBatches.put(shardId, Releasables.wrap(batch, batchPressure));
+        });
         try {
             BatchModeRouter.validateBatchAlignment(requestsByShard, shardBatches);
 
@@ -478,16 +533,9 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
                     }
 
                     boolean redactSeqNo = indexMetadata.sequenceNumbersDisabled(clusterService.getSettings());
-                    // Releases the batch when its shard request completes, ahead of the ref that may start the next phase.
-                    undispatchedBatches.remove(shardId);
+                    Releasable heldBatch = undispatchedBatches.remove(shardId);
                     Releasable ref = bulkItemRequestCompleteRefCount.acquire();
-                    Releasable releaseOnFinish = () -> {
-                        try {
-                            Releasables.close(shardBatch);
-                        } finally {
-                            ref.close();
-                        }
-                    };
+                    Releasable releaseOnFinish = () -> Releasables.closeExpectNoException(heldBatch, ref);
                     executeBulkShardRequest(bulkShardRequest, project.id(), releaseOnFinish, redactSeqNo);
                 }
             }
@@ -943,12 +991,12 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
     }
 
     /**
-     * Per-item failure handler passed to {@link BatchModeRouter#buildGrouping} for the columnar routing
+     * Per-item failure handler passed to {@link BatchRouterSet#buildGrouping} for the columnar routing
      * path. Mirrors the {@code catch (IllegalArgumentException | ...)} block in
      * {@link #groupRequestsByShards}: marks the item failed and discards it from the working request
-     * list. All items in the deferred batch receive the same exception because the columnar routing
-     * trio ({@link org.elasticsearch.cluster.routing.IndexRouting#indexShard}) does not expose which
-     * row caused the failure.
+     * list. All items of a batch whose rows could not be routed receive the same exception because the
+     * columnar routing trio ({@link org.elasticsearch.cluster.routing.IndexRouting#indexShard}) does not
+     * expose which row caused the failure; the items of the other batches of the bulk are not affected.
      */
     private void onBatchRoutingFailure(BulkItemRequest item, Exception e) {
         DocWriteRequest<?> request = item.request();

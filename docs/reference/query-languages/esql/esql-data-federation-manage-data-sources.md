@@ -3,15 +3,12 @@ navigation_title: "Manage data sources"
 description: "Connect, view, edit, and delete ES|QL Data Federation data sources in Kibana or with the Elasticsearch API."
 applies_to:
   stack: preview 9.6+, experimental =9.5
-  serverless: unavailable
+  serverless: preview
 products:
   - id: elasticsearch
 ---
 
 # Connect and manage data sources for {{esql}} Data Federation
-
-:::{include} _snippets/data-federation/experimental-warning.md
-:::
 
 You can manage data sources in the {{kib}} UI or with the {{es}} API.
 
@@ -43,7 +40,7 @@ To connect a data source:
 2. Enter a **Name** and an optional **Description**.
 3. In **Preferred method**, choose how {{es}} [authenticates](esql-data-federation-sources.md#authentication) to your storage:
    - Your bucket is public: select **Anonymous**. No credentials are stored.
-   - Your bucket is private and your deployment runs on {{ech}} on AWS, Azure, or Google Cloud: select **Federated Identity**. It's the recommended method because no keys are stored, and it's the default when it's available. Refer to [connect with federated identity](esql-data-federation-federated-identity.md).
+   - Your bucket is private and your deployment or project runs on {{ech}} or {{serverless-short}} on AWS, Azure, or Google Cloud: select **Federated Identity**. It's the recommended method because no keys are stored, and it's the default when it's available. Refer to [connect with federated identity](esql-data-federation-federated-identity.md).
    - Your bucket is private and federated identity isn't available: select **Access and Secret Keys**, then enter the key pair. Refer to [connect with static credentials](esql-data-federation-static-credentials.md).
 4. Click **Connect**.
 
@@ -59,7 +56,7 @@ Some connection options are available only with the [API](#manage-data-sources-u
 Connecting a data source doesn't test whether it can read your files. To check the connection, [create a dataset](esql-data-federation-manage-datasets.md) that reads from it and query the dataset.
 
 <!--
-{applies_to}`stack: preview 9.7+` You can also check the connection with the [test a connection](#test-a-connection) API.
+{applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` You can also check the connection with the [test a connection](#test-a-connection) API.
 -->
 
 ### Edit a data source
@@ -90,12 +87,14 @@ Data sources are managed under the `/_query/data_source` endpoint. All data sour
 | [Create or update](#create-or-update-a-data-source) | `PUT /_query/data_source/{name}` | [Create or update an ES\|QL data source]({{es-apis}}operation/operation-esql-put-data-source) |
 | [Get](#get-a-data-source) | `GET /_query/data_source/{name}` | [Get ES\|QL data sources]({{es-apis}}operation/operation-esql-get-data-source) |
 | [List all](#list-all-data-sources) | `GET /_query/data_source` | [Get ES\|QL data sources]({{es-apis}}operation/operation-esql-get-data-source) |
+| [Open](#close-or-open-a-data-source) {applies_to}`stack: preview 9.7+` | `POST /_query/data_source/{name}/_open` | Open an ES\|QL data source |
+| [Close](#close-or-open-a-data-source) {applies_to}`stack: preview 9.7+` | `POST /_query/data_source/{name}/_close` | Close an ES\|QL data source |
 | [Delete](#delete-a-data-source) | `DELETE /_query/data_source/{name}` | [Delete ES\|QL data sources]({{es-apis}}operation/operation-esql-delete-data-source) |
 
 This section is a quick reference for each operation. For the complete request and response details, follow the API reference links in the table.
 
 <!-- Restore this table row when the test connection API is released:
-| [Test connection](#test-a-connection) {applies_to}`stack: preview 9.7+` | `POST /_query/data_source/_test` | [Test an ES\|QL data source connection]({{es-apis}}operation/operation-esql-data-source-test-connection) |
+| [Test connection](#test-a-connection) {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` | `POST /_query/data_source/_test` | [Test an ES\|QL data source connection]({{es-apis}}operation/operation-esql-data-source-test-connection) |
 -->
 
 ### Create or update a data source [create-or-update-a-data-source]
@@ -105,7 +104,7 @@ This section is a quick reference for each operation. For the complete request a
 The create request does not validate connectivity to the external system.
 
 <!--
-{applies_to}`stack: preview 9.7+` To verify that credentials and endpoint are correct before saving, use the [test connection](#test-a-connection) endpoint.
+{applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` To verify that credentials and endpoint are correct before saving, use the [test connection](#test-a-connection) endpoint.
 -->
 
 ::::{tab-set}
@@ -207,6 +206,27 @@ curl -X GET "${ELASTICSEARCH_URL}/_query/data_source" \
 
 ::::
 
+### Close or open a data source [close-or-open-a-data-source]
+
+{applies_to}`stack: preview 9.7+` Close a data source to stop queries from reading any of its datasets, for example to control cost, then open it again after investigation. Requires `global.data_source` `manage` (or cluster `manage`). GET responses include a `state` field, `open` or `closed`. Creating a data source opens it, and replacing one keeps its current state, so use these endpoints to change it. Closing a closed data source, or opening an open one, succeeds and changes nothing.
+
+A closed data source behaves as follows:
+
+* Its datasets are closed too: a query that names one fails with a `400` error, and a `FROM` wildcard skips it silently. Refer to [close or open a dataset](esql-data-federation-manage-datasets-api.md#close-or-open-a-dataset). The error names the dataset, not the data source. The datasets themselves are not changed: their `state` stays as it was, and their `effective_state` is `closed`.
+* You cannot create a dataset on it, or move an existing dataset onto it. Replacing a dataset that is already on it works.
+* A query that is already running may finish, or fail if the node that reads one of the datasets starts after you close the data source.
+* You can still get, list, and replace the data source.
+
+Closing and opening are refused until every node in the cluster supports them, for example during a rolling upgrade. Both actions are recorded in the [audit log](esql-data-federation-sources.md#audit-logging).
+
+```console
+POST /_query/data_source/prod_s3_logs/_close
+```
+
+```console
+POST /_query/data_source/prod_s3_logs/_open
+```
+
 ### Delete a data source [delete-a-data-source]
 
 Deletes one or more data sources by name. You can pass a comma-separated list. If any named data source does not exist, the request returns a `404` and nothing is deleted.
@@ -244,15 +264,16 @@ stack: preview 9.7+
 
 Use `POST /_query/data_source/_test` to verify that a configuration can reach its backend before saving it. The data source does not need to exist in cluster state — the endpoint accepts the same `type` and `settings` fields as the `PUT` request.
 
-The response contains a `status` field with one of three values:
+The test either succeeds or fails:
 
-| Status | Meaning |
+| Result | Response |
 |---|---|
-| `success` | The probe ran on every eligible node and the backend is reachable with the given credentials. |
-| `failure` | The probe ran but the backend was unreachable or rejected the credentials. An `error` field contains a human-readable reason. |
-| `untestable` | The configuration cannot be verified at the data source level. An optional `message` field, when present, explains why. Common reasons: the backend type has no connectivity probe; credentials are scoped to a container or bucket rather than the account; authentication uses anonymous or managed-identity access that requires a dataset path to resolve the endpoint; or no eligible node could complete the probe. The configuration may still be correct — create a dataset and run a query to validate access. |
+| Success | `200 OK` with an empty object, `{}`. |
+| Failure | `400 Bad Request` with a standard {{es}} error. The reason is the message of the probe, which for S3, GCS and Azure is the cloud provider library's message. |
 
-The probe runs on every eligible node in parallel, with a 30-second timeout per node. If any node cannot complete the probe, the result is `untestable` rather than `success`.
+The probe runs on every eligible node in parallel, with a 30-second timeout per node. Any failing node fails the test, including a node that doesn't answer in time.
+
+A success means the settings are valid and the credentials were accepted, or that there was nothing to verify: anonymous access, credentials scoped narrower than the probe, and types without a probe all succeed. It doesn't mean a particular bucket or container is reachable. Network or egress problems usually show up when you first query a dataset. The exception is S3: the test calls the Security Token Service, so every node must be able to reach it, in addition to S3, for the test to succeed.
 
 ::::{tab-set}
 :group: api-ref
@@ -294,19 +315,21 @@ curl -X POST "${ELASTICSEARCH_URL}/_query/data_source/_test" \
 Example responses:
 
 ```json
-{ "status": "success" }
+{}
 ```
 
 ```json
-{ "status": "failure", "error": "The AWS Access Key Id you provided does not exist in our records." }
-```
-
-```json
-{ "status": "untestable", "message": "Anonymous access targets public buckets; create a dataset to validate read access." }
+{
+  "error": {
+    "type": "status_exception",
+    "reason": "The security token included in the request is invalid."
+  },
+  "status": 400
+}
 ```
 
 :::{note}
-An unknown `type` value returns a `400 Bad Request` rather than a `failure` status, because the type is not registered — it is a client error, not a connectivity problem.
+An unknown `type` value, invalid settings and a malformed body also return a `400 Bad Request`.
 :::
 -->
 

@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170602
+summary: Harden paged listing close and lease races
+type: bug

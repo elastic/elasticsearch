@@ -22,12 +22,15 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -39,6 +42,8 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.nullValue;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assume.assumeFalse;
+import static org.junit.Assume.assumeTrue;
 
 public class RolledLogReaderTests {
 
@@ -121,11 +126,14 @@ public class RolledLogReaderTests {
     public void testWaitsForLiveFileRecreatedAfterRename() throws Exception {
         Path logs = tmp.getRoot().toPath();
         write(logs.resolve("test-cluster_audit-2026-10-18-1.json"), "rolled");
+        // Written beside the log and moved into place, so the reader cannot find the live file before its line is written.
+        Path replacement = logs.resolve("replacement.tmp");
+        write(replacement, "live");
         // Log4j renames the live file and creates its replacement right after.
         Thread creator = new Thread(() -> {
             try {
                 Thread.sleep(50);
-                write(logs.resolve("test-cluster_audit.json"), "live");
+                Files.move(replacement, logs.resolve("test-cluster_audit.json"), StandardCopyOption.ATOMIC_MOVE);
             } catch (Exception e) {
                 throw new AssertionError(e);
             }
@@ -164,6 +172,33 @@ public class RolledLogReaderTests {
         }));
 
         assertThat(lines, is(List.of("before midnight", "after midnight")));
+    }
+
+    @Test
+    public void testRetriesWhileDeletedRolledFileIsStillListed() throws IOException {
+        assumeTrue(FileSystems.getDefault().supportedFileAttributeViews().contains("posix"));
+        Path logs = tmp.getRoot().toPath();
+        Path renamed = logs.resolve("test-cluster_audit-2026-10-18-1.json");
+        write(renamed, "rolled");
+        writeGzip(logs.resolve("test-cluster_audit-2026-10-18-1.json.gz"), "rolled");
+        write(logs.resolve("test-cluster_audit.json"), "live");
+        // On Windows a file log4j deletes after compressing it stays listed, and opening it is denied, until every handle to
+        // it is closed. An unreadable file gives the same AccessDeniedException here.
+        Files.setPosixFilePermissions(renamed, Set.of());
+        assumeFalse("running as a user that can read any file", Files.isReadable(renamed));
+        AtomicInteger checkpoints = new AtomicInteger();
+
+        List<String> lines = readLines(RolledLogReader.open(logs, CLUSTER, LogType.AUDIT, 3, NO_WAIT, () -> {
+            if (checkpoints.incrementAndGet() == 2) {
+                try {
+                    Files.delete(renamed);
+                } catch (IOException e) {
+                    throw new AssertionError(e);
+                }
+            }
+        }));
+
+        assertThat(lines, is(List.of("rolled", "live")));
     }
 
     @Test

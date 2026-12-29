@@ -80,7 +80,7 @@ distinct_emp:long | gender:keyword
 // include_empty_buckets and PushAggregateThroughUnionAll
 emptyBucketsMergedAcrossDatasets
 required_capability: external_command
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 dataset: emp_a: "{{employees_no_mv}}"
 dataset: emp_b: "{{employees_no_mv}}"
 

@@ -455,12 +455,16 @@ public class RemoteClusterServiceTests extends ESTestCase {
                     options,
                     "y"
                 );
-                var indexExclusion = service.groupIndices(remotes, options, new String[] { "foo:-*" }, returnLocalAll);
-                assertOnlyGroup(indexExclusion, "foo", options, "-*");
+                assertOnlyGroup(service.groupIndices(remotes, options, new String[] { "foo:-*" }, returnLocalAll), "foo", options, "-*");
+
+                var noWildcardsOptions = IndicesOptions.fromOptions(false, true, false, false);
+                assertMutableEmptyGroups(service.groupIndices(Set.of(), noWildcardsOptions, MATCH_NONE, returnLocalAll));
+                assertMutableEmptyGroups(service.groupIndices(remotes, noWildcardsOptions, MATCH_NONE, returnLocalAll));
             }
 
-            var options = IndicesOptions.fromOptions(false, true, false, false);
-            assertMutableEmptyGroups(service.groupIndices(Set.of(), options, MATCH_NONE, true));
+            var strict = IndicesOptions.fromOptions(false, false, false, false);
+            assertOnlyGroup(service.groupIndices(remotes, strict, MATCH_NONE, true), local, strict, MATCH_NONE);
+            assertMutableEmptyGroups(service.groupIndices(remotes, strict, MATCH_NONE, false));
         }
     }
 

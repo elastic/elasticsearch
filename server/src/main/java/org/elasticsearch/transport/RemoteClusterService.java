@@ -136,6 +136,7 @@ public final class RemoteClusterService extends RemoteClusterAware
         // Search & field-caps expect *,-* when returnLocalAll is true because this will throw IndexNotFoundException when
         // allow_no_indices=false.
         // If we returned empty here, it would pass the check which is incorrect, so we preserve none-expression for that case.
+        // We can't return *,-* if expandWildcardExpressions is false, because it will treat it literally as index names.
         if (IndexNameExpressionResolver.isNoneExpression(indices)
             && (returnLocalAll == false || (indicesOptions.expandWildcardExpressions() == false && indicesOptions.allowNoIndices()))) {
             // Security can rewrite a request to match none even when wildcard expansion is disabled.

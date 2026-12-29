@@ -1613,3 +1613,192 @@ id:keyword | o:nested
 1          | "[{""qty"":1,""sku"":""a""},{""qty"":2,""sku"":""b""}]"
 3          | "[{""qty"":5,""sku"":""c""}]"
 ;
+
+// The value of a nested parent: how it is displayed, and that the commands between the index and the result pass it through.
+
+valueShowsEveryTypeOfChildField
+required_capability: nested_collection_column
+required_capability: fn_nested_any
+required_capability: nested_collection_value
+
+FROM nested_notes
+| WHERE NESTED_ANY(items.qty > 0)
+| KEEP id, items
+| SORT id
+;
+
+id:keyword | items:nested
+a          | "[{""flag"":true,""note"":""hello world"",""qty"":1,""tag"":""x1""},{""flag"":false,""note"":""goodbye"",""qty"":2,""tag"":""y""}]"
+b          | "[{""flag"":true,""note"":""say Hello there"",""qty"":2,""tag"":""x2""}]"
+d          | "[{""flag"":false,""note"":""nothing"",""qty"":1,""tag"":""x1""}]"
+;
+
+valueLeavesOutAChildFieldWithoutAValue
+required_capability: nested_collection_column
+required_capability: fn_nested_any
+required_capability: nested_collection_value
+
+FROM nested_any_nulls
+| WHERE id IS NOT NULL OR NESTED_ANY(items.qty > 0)
+| KEEP id, items
+| SORT id
+;
+
+id:keyword | items:nested
+1          | "[{""qty"":1,""sku"":""a""},{""qty"":5,""sku"":""a""}]"
+2          | "[{""qty"":1,""sku"":""a""},{""sku"":""a""}]"
+3          | "[{""sku"":""a""},{""sku"":""a""}]"
+4          | "[{""qty"":5,""sku"":""a""},{""sku"":""a""}]"
+5          | "[{""qty"":1,""sku"":""a""},{""qty"":2,""sku"":""a""}]"
+6          | null
+7          | null
+;
+
+valueOfAParentUnderAnObject
+required_capability: nested_collection_column
+required_capability: fn_nested_any
+required_capability: nested_collection_value
+
+FROM nested_paths_mapped
+| WHERE NESTED_ANY(order.items.name == "a")
+| KEEP id, order.items
+;
+
+id:keyword | order.items:nested
+m          | "[{""name"":""a""},{""name"":""b""}]"
+;
+
+sortAndLimitPassTheValue
+required_capability: nested_collection_column
+required_capability: fn_nested_any
+required_capability: nested_collection_value
+
+FROM nested_orders
+| WHERE id IS NOT NULL OR NESTED_ANY(items.qty > 0)
+| SORT id DESC
+| LIMIT 2
+| KEEP id, items
+;
+
+id:keyword | items:nested
+3          | "[{""qty"":5,""sku"":""c""}]"
+2          | null
+;
+
+whereOnAnotherColumnPassesTheValue
+required_capability: nested_collection_column
+required_capability: fn_nested_any
+required_capability: nested_collection_value
+
+FROM nested_notes
+| WHERE rank == 1 AND NESTED_ANY(items.flag == false)
+| KEEP id, rank, items
+| SORT id
+;
+
+id:keyword | rank:integer | items:nested
+a          | 1            | "[{""flag"":true,""note"":""hello world"",""qty"":1,""tag"":""x1""},{""flag"":false,""note"":""goodbye"",""qty"":2,""tag"":""y""}]"
+d          | 1            | "[{""flag"":false,""note"":""nothing"",""qty"":1,""tag"":""x1""}]"
+;
+
+evalOfOtherColumnsPassesTheValue
+required_capability: nested_collection_column
+required_capability: fn_nested_any
+required_capability: nested_collection_value
+
+FROM nested_orders
+| WHERE NESTED_ANY(events.start > 20)
+| EVAL label = CONCAT("order ", id)
+| KEEP label, events, items
+;
+
+label:keyword | events:nested                     | items:nested
+order 3       | "[{""start"":30},{""start"":31}]" | "[{""qty"":5,""sku"":""c""}]"
+;
+
+renameAndCopyOfTheParentBothHoldTheValue
+required_capability: nested_collection_column
+required_capability: nested_collection_reference
+required_capability: fn_nested_any
+required_capability: nested_collection_value
+
+FROM nested_orders
+| WHERE NESTED_ANY(items.sku == "c")
+| EVAL copy = items
+| RENAME items AS renamed
+| KEEP id, copy, renamed
+;
+
+id:keyword | copy:nested                   | renamed:nested
+3          | "[{""qty"":5,""sku"":""c""}]" | "[{""qty"":5,""sku"":""c""}]"
+;
+
+dropOfOtherColumnsPassesTheValue
+required_capability: nested_collection_column
+required_capability: fn_nested_any
+required_capability: nested_collection_value
+
+FROM nested_orders
+| WHERE NESTED_ANY(items.qty > 1)
+| DROP events
+| SORT id
+;
+
+id:keyword | items:nested
+1          | "[{""qty"":1,""sku"":""a""},{""qty"":2,""sku"":""b""}]"
+3          | "[{""qty"":5,""sku"":""c""}]"
+;
+
+inlineStatsPassesTheValue
+required_capability: nested_collection_column
+required_capability: fn_nested_any
+required_capability: nested_collection_value
+required_capability: inline_stats
+
+FROM nested_notes
+| WHERE NESTED_ANY(items.qty > 0)
+| INLINE STATS orders = COUNT(*) BY rank
+| KEEP id, rank, orders, items
+| SORT id
+;
+
+id:keyword | rank:integer | orders:long | items:nested
+a          | 1            | 2           | "[{""flag"":true,""note"":""hello world"",""qty"":1,""tag"":""x1""},{""flag"":false,""note"":""goodbye"",""qty"":2,""tag"":""y""}]"
+b          | 2            | 1           | "[{""flag"":true,""note"":""say Hello there"",""qty"":2,""tag"":""x2""}]"
+d          | 1            | 2           | "[{""flag"":false,""note"":""nothing"",""qty"":1,""tag"":""x1""}]"
+;
+
+dedupKeepsOneRowPerValue
+required_capability: nested_expand
+required_capability: nested_collection_value
+required_capability: dedup_command
+
+FROM nested_orders
+| NESTED_EXPAND items
+| KEEP id, events
+| DEDUP
+| SORT id
+;
+
+id:keyword | events:nested
+1          | "[{""start"":10}]"
+2          | null
+3          | "[{""start"":30},{""start"":31}]"
+;
+
+mvExpandOfAnotherColumnRepeatsTheValue
+required_capability: nested_collection_column
+required_capability: fn_nested_any
+required_capability: nested_collection_value
+
+FROM nested_orders
+| WHERE NESTED_ANY(items.sku == "c")
+| EVAL n = [1, 2]
+| MV_EXPAND n
+| KEEP id, n, items
+;
+
+id:keyword | n:integer | items:nested
+3          | 1         | "[{""qty"":5,""sku"":""c""}]"
+3          | 2         | "[{""qty"":5,""sku"":""c""}]"
+;

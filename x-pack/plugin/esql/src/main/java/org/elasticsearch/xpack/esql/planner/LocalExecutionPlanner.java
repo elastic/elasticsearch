@@ -1116,11 +1116,26 @@ public class LocalExecutionPlanner {
     }
 
     private PhysicalOperation planFieldExtractNode(FieldExtractExec fieldExtractExec, LocalExecutionPlannerContext context) {
+        if (fieldExtractExec.attributesToExtract().stream().anyMatch(LocalExecutionPlanner::isNestedParent)) {
+            return planFieldExtractWithNestedParents(fieldExtractExec, context);
+        }
+        return physicalOperationProviders.fieldExtractPhysicalOperation(fieldExtractExec, plan(fieldExtractExec.child(), context), context);
+    }
+
+    private static boolean isNestedParent(Attribute attribute) {
+        return attribute instanceof FieldAttribute field && field.dataType() == DataType.NESTED;
+    }
+
+    /**
+     * Extracts the other fields as usual, then the value of each nested parent with {@link #planNestedValue}, which reads it from the
+     * child documents of the row's document rather than from a field of that document.
+     */
+    private PhysicalOperation planFieldExtractWithNestedParents(FieldExtractExec fieldExtractExec, LocalExecutionPlannerContext context) {
         List<FieldAttribute> nested = new ArrayList<>();
         List<Attribute> others = new ArrayList<>();
         for (Attribute attribute : fieldExtractExec.attributesToExtract()) {
-            if (attribute instanceof FieldAttribute field && field.dataType() == DataType.NESTED) {
-                nested.add(field);
+            if (isNestedParent(attribute)) {
+                nested.add((FieldAttribute) attribute);
             } else {
                 others.add(attribute);
             }
@@ -1128,7 +1143,7 @@ public class LocalExecutionPlanner {
         PhysicalOperation source = plan(fieldExtractExec.child(), context);
         if (others.isEmpty() == false) {
             source = physicalOperationProviders.fieldExtractPhysicalOperation(
-                nested.isEmpty() ? fieldExtractExec : fieldExtractExec.withAttributesToExtract(others),
+                fieldExtractExec.withAttributesToExtract(others),
                 source,
                 context
             );

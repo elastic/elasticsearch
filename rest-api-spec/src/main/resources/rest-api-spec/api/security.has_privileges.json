@@ -1,7 +1,7 @@
 {
   "security.has_privileges": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-has-privileges",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-has-privileges",
       "description": "Check user privileges"
     },
     "stability": "stable",

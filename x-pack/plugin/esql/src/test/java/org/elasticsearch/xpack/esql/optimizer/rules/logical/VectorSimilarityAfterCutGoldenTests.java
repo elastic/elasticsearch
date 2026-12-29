@@ -1,0 +1,197 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.optimizer.rules.logical;
+
+import com.carrotsearch.randomizedtesting.annotations.Name;
+import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
+
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.xpack.esql.EsqlTestUtils;
+import org.elasticsearch.xpack.esql.optimizer.GoldenTestCase;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+
+import java.util.EnumSet;
+
+/**
+ * Plans of vector similarity functions after a cut: the function runs below the global cut, in the node reduce driver, which
+ * reads the vectors of the rows its {@code TopN} keeps.
+ */
+public class VectorSimilarityAfterCutGoldenTests extends GoldenTestCase {
+    private static final QueryPragmas PRAGMAS = new QueryPragmas(
+        Settings.builder().put(QueryPragmas.EVALUATE_ON_DATA_NODES.getKey(), true).build()
+    );
+    private static final EnumSet<Stage> STAGES = EnumSet.of(Stage.LOGICAL_OPTIMIZATION, Stage.NODE_REDUCE);
+
+    @ParametersFactory(argumentFormatting = "%1$s")
+    public static Iterable<Object[]> parameters() {
+        return goldenModes();
+    }
+
+    public VectorSimilarityAfterCutGoldenTests(@Name("mode") String mode) {
+        super(mode);
+    }
+
+    private void run(String query) {
+        builder(query).stages(STAGES).searchStats(new EsqlTestUtils.TestSearchStats()).pragmas(PRAGMAS).run();
+    }
+
+    /** The rescoring of the survivors of a sort: each data node scores the rows of its own cut. */
+    public void testRescoreAfterASort() {
+        run("""
+            FROM all_types
+            | SORT long DESC
+            | LIMIT 100
+            | EVAL s = V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265])
+            | SORT s DESC, long
+            | LIMIT 10
+            | KEEP long, s
+            """);
+    }
+
+    /** A plain {@code LIMIT} is a cut too. */
+    public void testRescoreAfterALimit() {
+        run("""
+            FROM all_types
+            | LIMIT 100
+            | EVAL s = V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265])
+            | SORT s DESC, long
+            | LIMIT 10
+            | KEEP long, s
+            """);
+    }
+
+    /** The whole combined score moves below the cut, and the filter stays above it. */
+    public void testCombinedScoreBelowAFilter() {
+        run("""
+            FROM all_types
+            | SORT long DESC
+            | LIMIT 100
+            | WHERE long > 10
+            | EVAL s = V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265]) * 0.7 + integer * 0.01
+            | SORT s DESC, long
+            | LIMIT 10
+            | KEEP long, s
+            """);
+    }
+
+    /** A function in a filter after the cut. */
+    public void testFunctionInAFilter() {
+        run("""
+            FROM all_types
+            | SORT long DESC
+            | LIMIT 100
+            | WHERE V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265]) > 0.5
+            | KEEP long
+            """);
+    }
+
+    /** An {@code EVAL} the score reads moves with it. */
+    public void testScoreReadingAnotherEval() {
+        run("""
+            FROM all_types
+            | SORT long DESC
+            | LIMIT 100
+            | EVAL k = integer * 2
+            | EVAL s = V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265]) + k
+            | SORT s DESC, long
+            | LIMIT 10
+            | KEEP long, s
+            """);
+    }
+
+    /** An alias that replaces a column of the cut stays above the cut. */
+    public void testAliasReplacingAColumnOfTheCut() {
+        run("""
+            FROM all_types
+            | SORT long DESC
+            | LIMIT 100
+            | EVAL long = V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265])
+            | SORT long DESC
+            | LIMIT 10
+            | KEEP long
+            """);
+    }
+
+    /** A command that isn't an {@code EVAL} or a {@code WHERE} ends the run that moves. */
+    public void testCommandBetweenTheCutAndTheFunction() {
+        run("""
+            FROM all_types
+            | SORT long DESC
+            | LIMIT 100
+            | EVAL t = [1, 2]
+            | MV_EXPAND t
+            | EVAL s = V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265])
+            | KEEP long, s
+            """);
+    }
+
+    /** A call in a {@code CASE} arm stays in the evaluator, so the data driver loads the vector. */
+    public void testCallInALazyArm() {
+        run("""
+            FROM all_types
+            | SORT long DESC
+            | LIMIT 100
+            | EVAL s = CASE(long >= 0, V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265]), 0.0)
+            | SORT s DESC, long
+            | LIMIT 10
+            | KEEP long, s
+            """);
+    }
+
+    /** A {@code LIMIT .. BY} is not a cut the rules move across. */
+    public void testGroupedLimitIsNotMoved() {
+        run("""
+            FROM all_types
+            | SORT long DESC
+            | LIMIT 2 BY keyword
+            | EVAL s = V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265])
+            | SORT s DESC, long
+            | LIMIT 5
+            | KEEP long, s
+            """);
+    }
+
+    /** Without a cut below it the function stays where it is. */
+    public void testNoCut() {
+        run("""
+            FROM all_types
+            | EVAL s = V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265])
+            | SORT s DESC
+            | LIMIT 10
+            | KEEP long, s
+            """);
+    }
+
+    /** A search before the cut is part of the query to the shards, so the rescoring after the cut moves. */
+    public void testRescoreAfterAFullTextSearch() {
+        run("""
+            FROM all_types METADATA _score
+            | WHERE MATCH(text, "hello")
+            | SORT _score DESC, long
+            | LIMIT 100
+            | EVAL s = V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265])
+            | SORT s DESC, long
+            | LIMIT 10
+            | KEEP long, s
+            """);
+    }
+
+    /** A search after the cut adds to {@code _score} once it has filtered, so nothing moves. */
+    public void testSearchAfterTheCut() {
+        run("""
+            FROM all_types METADATA _score
+            | SORT long DESC
+            | LIMIT 100
+            | WHERE MATCH(TO_TEXT(CONCAT(keyword, " hello")), "hello")
+            | EVAL s = _score + V_DOT_PRODUCT(dense_vector, [0.78354394, 0.089722395, 0.88437265])
+            | SORT s DESC, long
+            | LIMIT 10
+            | KEEP long, s
+            """);
+    }
+}

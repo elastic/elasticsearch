@@ -17,7 +17,6 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.CsvSpecReader.CsvTestCase;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 
@@ -58,8 +57,11 @@ import static org.hamcrest.Matchers.empty;
  *       either fail to be created in columnar mode or produce legitimately different results by
  *       design (e.g. {@code index:false} becomes a no-op, geo_point precision differs). Each
  *       entry carries a comment naming the reason.</li>
- *   <li>Datasets with {@code index.mode: time_series} are excluded: the dimension, routing, and
- *       counter field requirements of TSDB cannot simply be re-moded to columnar.</li>
+ *   <li>Tests with a {@code TS} or {@code PROMQL} source (directly or through a view) are excluded:
+ *       those commands only accept {@code time_series} indices. Other tests over time-series
+ *       datasets run against a columnar copy without {@code routing_path} and
+ *       {@code index.time_series.*}. Counter, gauge and dimension metadata only exists in TSDB
+ *       indices, so tests relying on it carry {@code skip_columnar}.</li>
  *   <li>Individual tests may carry a {@code skip_columnar: <reason>} preamble directive (parsed
  *       by {@link CsvSpecReader}) to silence a known per-test limitation without excluding the
  *       whole dataset.</li>
@@ -208,7 +210,7 @@ public class CsvColumnarIT extends CsvIT {
      * Filters the csv-spec corpus to the tests this columnar variant can actually exercise.
      *
      * <p>Drops tests whose resolved dataset set intersects {@link #COLUMNAR_INCOMPATIBLE_DATASETS}
-     * or contains a {@code time_series} dataset. Both are diagnosed at generation time (rather than
+     * or that read a {@code time_series} dataset through {@code TS} or {@code PROMQL}. Both are diagnosed at generation time (rather than
      * at run time) because {@link CsvIT} loads datasets lazily via {@code assertAcked}: an
      * incompatible dataset would produce a hard test error on whichever test first touches it, not
      * a skip.
@@ -303,10 +305,25 @@ public class CsvColumnarIT extends CsvIT {
         );
 
     /**
-     * Names of ES views that wrap time-series ({@code TS}) subqueries and are therefore
-     * incompatible with columnar mode for the same reason as their backing {@code k8s} dataset:
-     * columnar mode rejects {@code index.routing_path} settings, which are required by the
-     * underlying time-series indices.
+     * Matches a {@code TS} or {@code PROMQL} source command at the start of the input or after a
+     * {@code |}, {@code (} or {@code ;}. Those commands only accept {@code time_series} indices, so
+     * a query using one cannot run against a columnar copy of the dataset.
+     *
+     * <p>Declared before {@link #TS_BACKED_VIEWS}, whose static initializer calls {@link #usesTsSource}.
+     */
+    private static final Pattern TS_SOURCE = Pattern.compile(
+        "(?:^|[|(;])\\s*(?:TS|PROMQL)\\b",
+        Pattern.CASE_INSENSITIVE | Pattern.MULTILINE
+    );
+
+    private static boolean usesTsSource(String query) {
+        return TS_SOURCE.matcher(stripLeadingSetStatements(query)).find();
+    }
+
+    /**
+     * Names of ES views whose body reads through a {@code TS} or {@code PROMQL} source command. Those
+     * commands only accept {@code time_series} indices, so the views cannot run against columnar
+     * copies of the datasets behind them.
      *
      * <p>Used by {@link #touchesTsBackedView} to catch wildcard patterns like
      * {@code view_k8s_max_*} that would not resolve via {@link #VIEW_BACKING_DATASETS} (the
@@ -314,7 +331,7 @@ public class CsvColumnarIT extends CsvIT {
      */
     private static final Set<String> TS_BACKED_VIEWS = VIEW_CONFIGS.entrySet()
         .stream()
-        .filter(e -> e.getValue().requiredCapabilities().contains(EsqlCapabilities.Cap.SUBQUERY_WITH_TS))
+        .filter(e -> usesTsSource(e.getValue().loadQuery()))
         .map(Map.Entry::getKey)
         .collect(java.util.stream.Collectors.toUnmodifiableSet());
 
@@ -493,7 +510,7 @@ public class CsvColumnarIT extends CsvIT {
                 EXCLUDED_INCOMPATIBLE_COUNT.incrementAndGet();
                 return true;
             }
-            if (isTimeSeries(dataset)) {
+            if (isTimeSeries(dataset) && usesTsSource(testCase.query)) {
                 EXCLUDED_TIME_SERIES_COUNT.incrementAndGet();
                 return true;
             }
@@ -519,7 +536,7 @@ public class CsvColumnarIT extends CsvIT {
 
     /**
      * Datasets that reached {@link ColumnarStrategy#transformSettings} but could not safely be
-     * columnar-ized — because they are time-series or in {@link #COLUMNAR_INCOMPATIBLE_DATASETS} —
+     * columnar-ized — because they are in {@link #COLUMNAR_INCOMPATIBLE_DATASETS} —
      * and were therefore loaded in their original mode. These represent coverage gaps where
      * {@link #shouldExclude} failed to exclude the test at generation time.
      *
@@ -617,12 +634,11 @@ public class CsvColumnarIT extends CsvIT {
      * <p>The strategy:
      * <ul>
      *   <li>Stamps {@link #modeSettings()} on top of the dataset's own index settings — except for
-     *       lookup-mode datasets (must stay in {@code lookup} for LOOKUP JOIN), time-series datasets
-     *       (ES|QL's {@code TS} source command hard-filters on {@code _index_mode == time_series} at
-     *       field-caps resolution, so a columnar-ized {@code k8s} would fail every {@code TS k8s}
-     *       test with "is not a time series index"), and datasets in
-     *       {@link #COLUMNAR_INCOMPATIBLE_DATASETS} (they produce wrong results by design, unrelated
-     *       to {@code routing_path}).</li>
+     *       lookup-mode datasets (must stay in {@code lookup} for LOOKUP JOIN) and datasets in
+     *       {@link #COLUMNAR_INCOMPATIBLE_DATASETS} (they produce wrong results by design). Time-series
+     *       datasets are columnar-ized after dropping {@code routing_path} and
+     *       {@code index.time_series.*}; tests using {@code TS} or {@code PROMQL} need
+     *       {@code _index_mode == time_series} and are excluded by {@link #shouldExclude}.</li>
      *   <li>Removes mapping-level runtime fields (strict columnar requires all fields to be
      *       reconstructable from doc values, and runtime fields are not).</li>
      *   <li>Honours the {@code skip_columnar:} preamble directive to silence individual tests.</li>
@@ -650,19 +666,13 @@ public class CsvColumnarIT extends CsvIT {
                     return settings;
                 }
                 if (isTimeSeries(dataset)) {
-                    // IndexMode.COLUMNAR rejects index.routing_path — that is the only setting-level
-                    // blocker. But removing routing_path deliberately is not done: ES|QL's TS source
-                    // command hard-filters field-caps resolution on _index_mode == time_series
-                    // (EsqlSession.createQueryFilter). A columnar-ized k8s would fail every
-                    // "TS k8s" test ("is not a time series index; use FROM instead") and silently
-                    // return empty for wildcard forms. Keeping the original settings is the only safe
-                    // choice. Both categories below are excluded at generation time by shouldExclude,
-                    // but a query not matched by the index-pattern extractor may slip through; the guard
-                    // keeps any such miss from poisoning the cluster and FORCED_STANDARD_DATASETS makes
-                    // the coverage loss visible.
-                    FORCED_STANDARD_DATASETS.add(dataset.indexName());
-                    logger.warn("columnar: [{}] is time-series; keeping original mode", dataset.indexName());
-                    return settings;
+                    // Columnar rejects index.routing_path, and index.time_series.* only applies to TSDB. Tests
+                    // with a TS or PROMQL source never get here: they need _index_mode == time_series and are
+                    // excluded by shouldExclude.
+                    return Settings.builder()
+                        .put(settings.filter(k -> k.equals("index.routing_path") == false && k.startsWith("index.time_series.") == false))
+                        .put(extraSettings)
+                        .build();
                 }
                 if (COLUMNAR_INCOMPATIBLE_DATASETS.contains(dataset.indexName())) {
                     // These datasets produce wrong results by design (geo_point precision,
@@ -751,10 +761,9 @@ public class CsvColumnarIT extends CsvIT {
         }
 
         /**
-         * Multi-value fields in columnar mode are returned in source insertion order rather than
-         * the doc-values order (sorted) that standard mode produces. Since ESQL does not guarantee
-         * multi-value ordering, we compare MV result lists as unordered sets so that the columnar
-         * variant validates value presence without being sensitive to this storage-layer difference.
+         * Columnar returns multi-value fields in source insertion order, standard mode in sorted doc-values order, and
+         * ES|QL does not guarantee MV order. So MV cells are compared as multisets.
+         * Measured with ordered comparison: 166 of 7,783 tests failed, all pure in-cell permutations, so no value bug is hidden.
          */
         @Override
         public boolean ignoreValueOrder() {

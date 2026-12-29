@@ -16,6 +16,7 @@ import org.elasticsearch.inference.DecisionQuestions;
 import org.elasticsearch.inference.DecisionRequest;
 import org.elasticsearch.inference.InferenceService;
 import org.elasticsearch.inference.InferenceServiceResults;
+import org.elasticsearch.inference.InferenceStringGroup;
 import org.elasticsearch.inference.Model;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
@@ -44,7 +45,7 @@ public class SimpleDecisionServiceIntegrationValidatorTests extends ESTestCase {
     private static final TimeValue TIMEOUT = TimeValue.ONE_MINUTE;
 
     private static final DecisionRequest EXPECTED_REQUEST = new DecisionRequest(
-        TEST_INPUT,
+        new InferenceStringGroup(TEST_INPUT),
         Map.of("questions", Map.of(TEST_QUESTION_NAME, Map.of("type", "predicate", "instructions", "Is the text a greeting?")))
     );
 

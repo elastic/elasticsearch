@@ -13,8 +13,7 @@ import org.elasticsearch.xpack.core.esql.EsqlStreamActionNames;
 
 /**
  * Deletes a stored ES|QL stream and cancels the task that writes the results of a stream query to the stream system index if it is still
- * running, the counterpart of the async delete ({@code TransportDeleteAsyncResultAction#TYPE}). For now nothing is stored, so every id is
- * not found.
+ * running, the counterpart of the async delete ({@code TransportDeleteAsyncResultAction#TYPE}).
  */
 public class EsqlStreamDeleteAction extends ActionType<AcknowledgedResponse> {
 

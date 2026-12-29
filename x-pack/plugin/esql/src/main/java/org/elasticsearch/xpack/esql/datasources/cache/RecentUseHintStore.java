@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources.cache;
 
+import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
@@ -98,13 +99,17 @@ public final class RecentUseHintStore implements Releasable {
     }
 
     /** Structured deduplication key for a dataset or sanitized ad-hoc URI hint. */
-    record HintKey(Kind kind, @Nullable String datasetOrDataSource, @Nullable String uri, Map<String, Object> config)
+    record HintKey(Kind kind, ProjectId projectId, @Nullable String datasetOrDataSource, @Nullable String uri, Map<String, Object> config)
         implements
             Comparable<HintKey> {
 
         @Override
         public int compareTo(HintKey other) {
             int cmp = kind.compareTo(other.kind);
+            if (cmp != 0) {
+                return cmp;
+            }
+            cmp = projectId.id().compareTo(other.projectId.id());
             if (cmp != 0) {
                 return cmp;
             }
@@ -151,6 +156,7 @@ public final class RecentUseHintStore implements Releasable {
     /** One recent-use hint entry persisted in MRU order. */
     public record HintEntry(
         Kind kind,
+        ProjectId projectId,
         @Nullable String dataset,
         @Nullable String dataSource,
         @Nullable String uri,
@@ -161,6 +167,7 @@ public final class RecentUseHintStore implements Releasable {
     ) {
         public HintEntry {
             Objects.requireNonNull(kind, "kind");
+            projectId = projectId == null ? ProjectId.DEFAULT : projectId;
             config = normalizeConfig(config);
             if (hitCount < 1) {
                 throw new IllegalArgumentException("hitCount must be >= 1");
@@ -179,7 +186,7 @@ public final class RecentUseHintStore implements Releasable {
         }
 
         HintKey key() {
-            return new HintKey(kind, kind == Kind.DATASET ? dataset : dataSource, uri, config);
+            return new HintKey(kind, projectId, kind == Kind.DATASET ? dataset : dataSource, uri, config);
         }
     }
 
@@ -212,10 +219,20 @@ public final class RecentUseHintStore implements Releasable {
      * {@code EsqlPlugin#dataSourceSecretSettingNames}) has been fully populated.
      */
     public RecentUseHintStore(@Nullable NodeEnvironment nodeEnvironment, ThreadPool threadPool, Set<String> secretSettingNames) {
+        this(nodeEnvironment, threadPool, secretSettingNames, System::currentTimeMillis);
+    }
+
+    /** Creates a hint store using the supplied millisecond clock (intended for deterministic testing). */
+    public RecentUseHintStore(
+        @Nullable NodeEnvironment nodeEnvironment,
+        ThreadPool threadPool,
+        Set<String> secretSettingNames,
+        LongSupplier clockMillis
+    ) {
         this(
             resolveHintFile(nodeEnvironment),
             secretSettingNames,
-            System::currentTimeMillis,
+            clockMillis,
             DEFAULT_DEBOUNCE_DELAY,
             threadPool == null ? null : (task, delay) -> {
                 try {
@@ -280,17 +297,51 @@ public final class RecentUseHintStore implements Releasable {
         }
     }
 
+    /** Returns {@code true} if the given declared dataset is currently tracked in the MRU store. */
+    public boolean containsDataset(String dataset) {
+        return containsDataset(ProjectId.DEFAULT, dataset);
+    }
+
+    /** Returns {@code true} if the given project-scoped dataset is currently tracked in the MRU store. */
+    public boolean containsDataset(ProjectId projectId, String dataset) {
+        if (dataset == null || dataset.isBlank()) {
+            return false;
+        }
+        ProjectId owner = projectId == null ? ProjectId.DEFAULT : projectId;
+        HintKey key = new HintKey(Kind.DATASET, owner, dataset, null, Map.of());
+        synchronized (lock) {
+            return entries.containsKey(key);
+        }
+    }
+
+    /** Returns {@code true} if the given sanitized ad-hoc URI is currently tracked in the MRU store. */
+    public boolean containsUri(@Nullable String dataSource, String rawUri, @Nullable Map<String, Object> config) {
+        HintEntry candidate = uriEntry(ProjectId.DEFAULT, dataSource, rawUri, config, 0L, 1L, null);
+        if (candidate == null) {
+            return false;
+        }
+        synchronized (lock) {
+            return entries.containsKey(candidate.key());
+        }
+    }
+
     public boolean isPersistenceEnabled() {
         return hintFile != null;
     }
 
-    /** Records use of a declared dataset and schedules a debounced flush. */
+    /** Records use of a declared dataset in {@link ProjectId#DEFAULT} and schedules a debounced flush. */
     public boolean recordDataset(String dataset, @Nullable String formatHint) {
+        return recordDataset(ProjectId.DEFAULT, dataset, formatHint);
+    }
+
+    /** Records use of a declared dataset in {@code projectId} and schedules a debounced flush. */
+    public boolean recordDataset(ProjectId projectId, String dataset, @Nullable String formatHint) {
         if (dataset == null || dataset.isBlank()) {
             return false;
         }
+        ProjectId owner = projectId == null ? ProjectId.DEFAULT : projectId;
         String cleanFmt = formatHint == null || formatHint.isBlank() ? null : formatHint;
-        HintEntry candidate = new HintEntry(Kind.DATASET, dataset, null, null, Map.of(), clockMillis.getAsLong(), 1L, cleanFmt);
+        HintEntry candidate = new HintEntry(Kind.DATASET, owner, dataset, null, null, Map.of(), clockMillis.getAsLong(), 1L, cleanFmt);
         if (exceedsEntrySizeCap(candidate)) {
             return false;
         }
@@ -313,7 +364,26 @@ public final class RecentUseHintStore implements Releasable {
         @Nullable Map<String, Object> config,
         @Nullable String formatHint
     ) {
-        HintEntry candidate = uriEntry(dataSource, rawUri, config, clockMillis.getAsLong(), 1L, formatHint);
+        return recordUri(ProjectId.DEFAULT, dataSource, rawUri, config, formatHint);
+    }
+
+    /** Project-scoped variant of {@link #recordUri(String, String, Map, String)}. */
+    public boolean recordUri(
+        ProjectId projectId,
+        @Nullable String dataSource,
+        String rawUri,
+        @Nullable Map<String, Object> config,
+        @Nullable String formatHint
+    ) {
+        HintEntry candidate = uriEntry(
+            projectId == null ? ProjectId.DEFAULT : projectId,
+            dataSource,
+            rawUri,
+            config,
+            clockMillis.getAsLong(),
+            1L,
+            formatHint
+        );
         if (candidate == null) {
             return false;
         }
@@ -326,11 +396,17 @@ public final class RecentUseHintStore implements Releasable {
         }
     }
 
-    /** Prunes any dataset entry matching {@code datasetsToRemove} and schedules a debounced flush if changed. */
+    /** Prunes any dataset entry matching {@code datasetsToRemove} in {@link ProjectId#DEFAULT}. */
     public int pruneDatasets(Set<String> datasetsToRemove) {
+        return pruneDatasets(ProjectId.DEFAULT, datasetsToRemove);
+    }
+
+    /** Prunes any dataset entry matching {@code datasetsToRemove} in {@code projectId} and schedules a debounced flush if changed. */
+    public int pruneDatasets(ProjectId projectId, Set<String> datasetsToRemove) {
         if (datasetsToRemove == null || datasetsToRemove.isEmpty()) {
             return 0;
         }
+        ProjectId owner = projectId == null ? ProjectId.DEFAULT : projectId;
         synchronized (lock) {
             if (closed || entries.isEmpty()) {
                 return 0;
@@ -339,7 +415,7 @@ public final class RecentUseHintStore implements Releasable {
             var it = entries.entrySet().iterator();
             while (it.hasNext()) {
                 HintEntry entry = it.next().getValue();
-                if (entry.kind() == Kind.DATASET && datasetsToRemove.contains(entry.dataset())) {
+                if (entry.kind() == Kind.DATASET && entry.projectId().equals(owner) && datasetsToRemove.contains(entry.dataset())) {
                     it.remove();
                     removed++;
                 }
@@ -353,6 +429,7 @@ public final class RecentUseHintStore implements Releasable {
 
     @Nullable
     private HintEntry uriEntry(
+        ProjectId projectId,
         @Nullable String dataSource,
         String rawUri,
         @Nullable Map<?, ?> rawConfig,
@@ -370,7 +447,7 @@ public final class RecentUseHintStore implements Releasable {
         }
         String cleanDs = dataSource == null || dataSource.isBlank() ? null : dataSource;
         String cleanFmt = formatHint == null || formatHint.isBlank() ? null : formatHint;
-        HintEntry entry = new HintEntry(Kind.URI, null, cleanDs, cleanUri, safeCfg, lastUsedEpochMs, hitCount, cleanFmt);
+        HintEntry entry = new HintEntry(Kind.URI, projectId, null, cleanDs, cleanUri, safeCfg, lastUsedEpochMs, hitCount, cleanFmt);
         return exceedsEntrySizeCap(entry) ? null : entry;
     }
 
@@ -384,6 +461,7 @@ public final class RecentUseHintStore implements Releasable {
             String fmt = candidate.formatHint() != null ? candidate.formatHint() : existing.formatHint();
             updated = new HintEntry(
                 candidate.kind(),
+                candidate.projectId(),
                 candidate.dataset(),
                 candidate.dataSource(),
                 candidate.uri(),
@@ -614,6 +692,9 @@ public final class RecentUseHintStore implements Releasable {
         try (XContentBuilder builder = JsonXContent.contentBuilder()) {
             builder.startObject();
             builder.field("kind", entry.kind().name().toLowerCase(Locale.ROOT));
+            if (entry.projectId().equals(ProjectId.DEFAULT) == false) {
+                builder.field("projectId", entry.projectId().id());
+            }
             if (entry.dataset() != null) {
                 builder.field("dataset", entry.dataset());
             }
@@ -772,6 +853,15 @@ public final class RecentUseHintStore implements Releasable {
             return null;
         }
         String formatHint = (String) formatObj;
+        Object projectObj = rawMap.get("projectId");
+        ProjectId projectId;
+        if (projectObj == null) {
+            projectId = ProjectId.DEFAULT;
+        } else if (projectObj instanceof String p && ProjectId.isValidFormatId(p)) {
+            projectId = ProjectId.fromId(p);
+        } else {
+            return null;
+        }
 
         if (kind == Kind.DATASET) {
             Object datasetObj = rawMap.get("dataset");
@@ -779,7 +869,7 @@ public final class RecentUseHintStore implements Releasable {
                 return null;
             }
             String cleanFmt = formatHint == null || formatHint.isBlank() ? null : formatHint;
-            HintEntry entry = new HintEntry(Kind.DATASET, ds, null, null, Map.of(), lastUsed, hitCount, cleanFmt);
+            HintEntry entry = new HintEntry(Kind.DATASET, projectId, ds, null, null, Map.of(), lastUsed, hitCount, cleanFmt);
             return exceedsEntrySizeCap(entry) ? null : entry;
         }
 
@@ -799,7 +889,7 @@ public final class RecentUseHintStore implements Releasable {
             }
             rawCfg = m;
         }
-        return uriEntry((String) dsObj, rawUri, rawCfg, lastUsed, hitCount, formatHint);
+        return uriEntry(projectId, (String) dsObj, rawUri, rawCfg, lastUsed, hitCount, formatHint);
     }
 
     /**

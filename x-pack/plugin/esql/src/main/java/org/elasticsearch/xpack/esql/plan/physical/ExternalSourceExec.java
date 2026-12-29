@@ -718,6 +718,14 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     }
 
     /**
+     * Names of columns that are physically multivalued / list-backed in at least one file of the
+     * source, read from {@link #sourceMetadata()}. Empty when no multivalued columns were observed.
+     */
+    public Set<String> multivaluedColumnNames() {
+        return SourceStatisticsSerializer.multivaluedColumnNames(sourceMetadata);
+    }
+
+    /**
      * The subset of {@code candidates} that at least one file read by this exec stores at a type other than the
      * query's, i.e. columns whose values a reconciliation cast ({@code union_by_name} widening) produces
      * <em>above</em> the reader, in {@code SchemaAdaptingIterator}. A reader sees such a column at the file's

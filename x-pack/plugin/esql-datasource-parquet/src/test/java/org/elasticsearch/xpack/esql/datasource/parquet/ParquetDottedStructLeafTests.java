@@ -188,9 +188,13 @@ public class ParquetDottedStructLeafTests extends ESTestCase {
                 ParquetFormatReader reader = new ParquetFormatReader(blockFactory, optimized);
                 String msg = fields + " optimized=" + optimized;
                 assertEquals(msg, range(0, ROWS_PER_GROUP), readInts(reader, data, name));
-                // The read may keep whole pages; FilterExec rechecks what it returns.
-                List<Integer> filtered = readInts(pushed(filter, optimized), data, name);
-                assertEquals(msg, range(0, 5), filtered.stream().filter(v -> v < 5).toList());
+                if (optimized && fields.size() > 1) {
+                    // LessThan is pushed as YES (FilterExec no longer evaluates it), so a nested collision is refused.
+                    assertRefused(() -> readInts(pushed(filter, true), data, name));
+                } else {
+                    List<Integer> filtered = readInts(pushed(filter, optimized), data, name);
+                    assertEquals(msg, range(0, 5), filtered.stream().filter(v -> v < 5).toList());
+                }
                 List<Integer> topN;
                 try (DynamicThreshold threshold = ascendingThreshold(name, 9)) {
                     topN = readInts((ParquetFormatReader) reader.withDynamicThreshold(threshold), data, name);

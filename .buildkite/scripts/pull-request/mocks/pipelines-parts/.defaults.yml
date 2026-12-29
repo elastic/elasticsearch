@@ -1,0 +1,3 @@
+config:
+  skip-labels:
+    - ">test-mute"

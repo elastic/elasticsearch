@@ -13,6 +13,7 @@ import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.SerializationTestUtils.TestNameIdMapper;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
@@ -308,6 +309,43 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
                 )
             );
         }
+    }
+
+    /**
+     * A list of structs that a query plans with as a nested column reads back as a nested reference, while the schema slot keeps
+     * the type the source gives it, which is what a reader reads.
+     */
+    public void testNestedListColumnReadsBackNestedWithItsSourceTypeInTheSchema() throws IOException {
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        DatasetField items = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("e", true, Map.of("v", datasetColumn("v", DataType.LONG, true)))
+        );
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false), items);
+        List<Attribute> output = Analyzer.datasetFieldsAsAttributes(Source.EMPTY, schema, true);
+        assertThat(output.get(1).dataType(), equalTo(DataType.NESTED));
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(schema, "parquet", "s3://b/x.parquet", null, null, Map.of(), Map.of());
+        ExternalRelation original = new ExternalRelation(
+            Source.EMPTY,
+            metadata.location(),
+            metadata,
+            output,
+            FileList.UNRESOLVED,
+            Map.of()
+        );
+
+        ExternalRelation roundTripped = copyInstance(original, TransportVersion.current());
+
+        assertThat(
+            roundTripped.output().get(1),
+            equalTo(new ReferenceAttribute(Source.EMPTY, null, "items", DataType.NESTED, Nullability.TRUE, output.get(1).id(), false))
+        );
+        assertThat(
+            roundTripped.metadata().schema(),
+            equalTo(List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("items", DataType.UNSUPPORTED, true)))
+        );
+        assertThat(ExternalSchema.fieldsOf(roundTripped.output()), equalTo(roundTripped.metadata().schema()));
     }
 
     /**

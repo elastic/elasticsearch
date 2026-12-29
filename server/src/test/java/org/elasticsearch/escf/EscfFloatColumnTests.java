@@ -19,6 +19,8 @@ import org.elasticsearch.test.ESTestCase;
 import java.util.ArrayList;
 import java.util.List;
 
+import static org.elasticsearch.sourcebatch.SliceTestUtils.slice;
+
 public class EscfFloatColumnTests extends ESTestCase {
 
     /**
@@ -65,7 +67,7 @@ public class EscfFloatColumnTests extends ESTestCase {
         EscfFloatColumn column = new EscfFloatColumn(values.length, null, new BytesArray(bytes(values)));
         int from = between(0, values.length - 1);
         int count = between(0, values.length - from);
-        EscfColumn slice = column.sliceInternal(from, count);
+        EscfColumn slice = slice(column, from, from + count);
         assertEquals(count, slice.docCount());
         for (int i = 0; i < count; i++) {
             assertEquals(values[from + i], slice.getFloatValue(i), 0f);

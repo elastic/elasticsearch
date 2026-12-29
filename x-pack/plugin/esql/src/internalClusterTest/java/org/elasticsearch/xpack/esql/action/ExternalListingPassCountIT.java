@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.action;
 
-import org.elasticsearch.Build;
 import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
@@ -275,7 +274,8 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
         String dataset = registerCountingDataset("pass_wider", 0, Map.of("partition_sample_size", 3));
         String coordinator = internalCluster().getNodeNames()[0];
 
-        query(coordinator, "FROM " + dataset + " | STATS c = COUNT(*)").close();
+        // Use eager STATS so only the UNBOUNDED entry is cached (not the 3-file Phase-1 sample).
+        query(coordinator, "FROM " + dataset + " | STATS c = COUNT(*)", eagerPragmas()).close();
 
         CountingStorageProvider.reset();
         try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | LIMIT 0")) {
@@ -410,15 +410,16 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
         String small = registerCountingDataset("agg_small", 0);
         String large = registerCountingDataset("agg_large", PADDING_FOLDERS);
         String coordinator = internalCluster().getNodeNames()[0];
+        QueryPragmas eager = eagerPragmas();
 
         CountingStorageProvider.reset();
-        try (EsqlQueryResponse response = query(coordinator, "FROM " + small + " | STATS c = COUNT(*)")) {
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + small + " | STATS c = COUNT(*)", eager)) {
             assertThat(getValuesList(response).get(0).get(0), equalTo((long) MATCHING_FOLDERS));
         }
         long smallPasses = CountingStorageProvider.listingPasses();
 
         CountingStorageProvider.reset();
-        try (EsqlQueryResponse response = query(coordinator, "FROM " + large + " | STATS c = COUNT(*)")) {
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + large + " | STATS c = COUNT(*)", eager)) {
             assertThat(
                 "the padding holds no matching file, so the answer is the same",
                 getValuesList(response).get(0).get(0),
@@ -430,7 +431,7 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
         long largeChildListings = CountingStorageProvider.childListings();
 
         CountingStorageProvider.reset();
-        query(coordinator, "FROM " + large + " | STATS c = COUNT(*)").close();
+        query(coordinator, "FROM " + large + " | STATS c = COUNT(*)", eager).close();
         long largeWarm = CountingStorageProvider.listingPasses();
         long largeWarmChildListings = CountingStorageProvider.childListings();
 
@@ -448,12 +449,15 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
         assertThat("and a repeat asks for none", largeWarmChildListings, equalTo(0L));
     }
 
+    private static QueryPragmas eagerPragmas() {
+        return new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), false).build());
+    }
+
     /**
      * A coordinator-only paged STATS after a warm Phase 1 UNBOUNDED listing reuses that complete
      * listing without issuing Phase 2 LIST pages.
      */
     public void testPagedStatsListsOncePerPage() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         Path dir = createTempDir();
         int files = 6;
         for (int f = 0; f < files; f++) {
@@ -485,7 +489,6 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
      * LIST page per matching folder.
      */
     public void testPagedSortFansOutAcrossMatchingFolders() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCountingDataset("paged_sort_fanout", PADDING_FOLDERS, Map.of("partition_sample_size", 1));
         String coordinator = internalCluster().getNodeNames()[0];
         query(coordinator, "FROM " + dataset + " | LIMIT 0").close();
@@ -515,7 +518,6 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
      * listing (which already skipped padding via Phase 1 fan-out) with zero Phase 2 LISTs.
      */
     public void testPagedStatsFansOutAcrossMatchingFolders() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCountingDataset("paged_stats_fanout", PADDING_FOLDERS);
         String coordinator = internalCluster().getNodeNames()[0];
         query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
@@ -539,7 +541,6 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
      * sample keeps {@code filteredLimit} false and still fans out across matching folders only.
      */
     public void testPagedFilteredStatsFansOutAcrossMatchingFolders() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCountingDataset("paged_filtered_stats_fanout", PADDING_FOLDERS, Map.of("partition_sample_size", 1));
         String coordinator = internalCluster().getNodeNames()[0];
         query(coordinator, "FROM " + dataset + " | LIMIT 0").close();
@@ -569,7 +570,6 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
      * matching folder without mixing tokens across slots and return every row.
      */
     public void testPagedStatsFansOutAcrossMultiPageFolders() throws Exception {
-        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         Path dir = createTempDir();
         for (int f = 0; f < PADDING_FOLDERS; f++) {
             Path folder = dir.resolve(String.format(Locale.ROOT, "date=2023-%06d", f));
@@ -618,13 +618,17 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
         assertThat(CountingStorageProvider.childListings(), greaterThan(0L));
 
         QueryPragmas eager = new QueryPragmas(
-            Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only").build()
+            Settings.builder()
+                .put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), false)
+                .put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only")
+                .build()
         );
         EsqlQueryProfile eagerProfile;
         try (EsqlQueryResponse response = queryWithProfile(coordinator, q, eager)) {
             assertThat(getValuesList(response), equalTo(pagedRows));
             eagerProfile = response.getExecutionInfo().queryProfile();
         }
+        assertThat(eagerProfile.externalListingMode(), equalTo(EsqlQueryProfile.ExternalListingMode.EAGER));
         assertThat(eagerProfile.filesScanned(), equalTo(MATCHING_FOLDERS * filesPerFolder));
         assertThat(eagerProfile.splitsScanned(), equalTo(MATCHING_FOLDERS * filesPerFolder));
         assertThat(eagerProfile.bytesPlanned(), greaterThan(0L));

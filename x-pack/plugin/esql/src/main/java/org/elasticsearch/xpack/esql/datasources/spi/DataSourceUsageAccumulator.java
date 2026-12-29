@@ -148,6 +148,24 @@ public final class DataSourceUsageAccumulator {
     public static final int CPU_COMPONENT_COUNT = 4;
     public static final List<String> CPU_COMPONENT_NAMES = List.of("execution", "read", "planning", "split_discovery");
 
+    // ---- background cache warming vocabulary ----
+
+    public static final int WARMING_ENTRY_LISTING = 0;
+    public static final int WARMING_ENTRY_FOOTER_BYTES = 1;
+    public static final int WARMING_ENTRY_PARSED_FOOTER = 2;
+    public static final int WARMING_ENTRY_SCHEMA = 3;
+    public static final int WARMING_ENTRY_COUNT = 4;
+    public static final List<String> WARMING_ENTRY_NAMES = List.of("listing", "footer_bytes", "parsed_footer", "schema");
+
+    public static final int WARMING_ABORT_DISABLED = 0;
+    public static final int WARMING_ABORT_DATASET_CLOSED = 1;
+    public static final int WARMING_ABORT_BUDGET = 2;
+    public static final int WARMING_ABORT_BREAKER = 3;
+    public static final int WARMING_ABORT_TTL = 4;
+    public static final int WARMING_ABORT_ERROR = 5;
+    public static final int WARMING_ABORT_COUNT = 6;
+    public static final List<String> WARMING_ABORT_NAMES = List.of("disabled", "dataset_closed", "budget", "breaker", "ttl", "error");
+
     // ---- bucket definitions (10 buckets each, matching ThresholdBucketer conventions) ----
 
     /** Time ladder (ms), mirrors TookMetrics thresholds. */
@@ -242,6 +260,14 @@ public final class DataSourceUsageAccumulator {
     private final LongAdder[][] configRejectedByReason = new LongAdder[KIND_COUNT][];
     /** All changes (any op, including rejected) by [kind][type ordinal]. */
     private final LongAdder[][] configChangesByType = new LongAdder[KIND_COUNT][];
+
+    // ---- background cache warming counters ----
+
+    private final LongAdder[] warmingEntries = adders(WARMING_ENTRY_COUNT);
+    private final LongAdder warmingBytesRead = new LongAdder();
+    private final LongAdder warmingRequests = new LongAdder();
+    private final LongAdder warmingDurationMs = new LongAdder();
+    private final LongAdder[] warmingAborted = adders(WARMING_ABORT_COUNT);
     {
         for (int k = 0; k < KIND_COUNT; k++) {
             configChanges[k] = adders(OP_COUNT);
@@ -442,6 +468,30 @@ public final class DataSourceUsageAccumulator {
         }
     }
 
+    public void recordWarmingEntry(int entryKindIndex, long count) {
+        checkWarmingEntryIndex(entryKindIndex);
+        if (count > 0L) {
+            warmingEntries[entryKindIndex].add(count);
+        }
+    }
+
+    public void recordWarmingRun(long bytesRead, long requests, long durationMs) {
+        if (bytesRead > 0L) {
+            warmingBytesRead.add(bytesRead);
+        }
+        if (requests > 0L) {
+            warmingRequests.add(requests);
+        }
+        if (durationMs > 0L) {
+            warmingDurationMs.add(durationMs);
+        }
+    }
+
+    public void recordWarmingAborted(int abortReasonIndex) {
+        checkWarmingAbortIndex(abortReasonIndex);
+        warmingAborted[abortReasonIndex].increment();
+    }
+
     // ---- snapshot accessors (read by the stats/conversion layer) ----
 
     public long storageRequests(Type type) {
@@ -470,6 +520,28 @@ public final class DataSourceUsageAccumulator {
 
     public long storageRetries() {
         return storageRetries.sum();
+    }
+
+    public long warmingEntries(int entryKindIndex) {
+        checkWarmingEntryIndex(entryKindIndex);
+        return warmingEntries[entryKindIndex].sum();
+    }
+
+    public long warmingBytesRead() {
+        return warmingBytesRead.sum();
+    }
+
+    public long warmingRequests() {
+        return warmingRequests.sum();
+    }
+
+    public long warmingDurationMs() {
+        return warmingDurationMs.sum();
+    }
+
+    public long warmingAborted(int abortReasonIndex) {
+        checkWarmingAbortIndex(abortReasonIndex);
+        return warmingAborted[abortReasonIndex].sum();
     }
 
     /** @param outcomeIndex one of the {@code OUTCOME_*} constants */
@@ -826,6 +898,22 @@ public final class DataSourceUsageAccumulator {
         if (idx < 0 || idx >= CPU_COMPONENT_COUNT) {
             throw new IllegalArgumentException(
                 "componentIndex out of range: " + idx + "; use CPU_* constants (0.." + (CPU_COMPONENT_COUNT - 1) + ")"
+            );
+        }
+    }
+
+    private static void checkWarmingEntryIndex(int idx) {
+        if (idx < 0 || idx >= WARMING_ENTRY_COUNT) {
+            throw new IllegalArgumentException(
+                "warmingEntryIndex out of range: " + idx + "; use WARMING_ENTRY_* constants (0.." + (WARMING_ENTRY_COUNT - 1) + ")"
+            );
+        }
+    }
+
+    private static void checkWarmingAbortIndex(int idx) {
+        if (idx < 0 || idx >= WARMING_ABORT_COUNT) {
+            throw new IllegalArgumentException(
+                "warmingAbortIndex out of range: " + idx + "; use WARMING_ABORT_* constants (0.." + (WARMING_ABORT_COUNT - 1) + ")"
             );
         }
     }

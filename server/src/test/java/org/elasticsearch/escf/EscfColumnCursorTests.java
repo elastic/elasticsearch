@@ -19,6 +19,8 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.sourcebatch.ArrayReader;
 import org.elasticsearch.sourcebatch.KeyValueReader;
+import org.elasticsearch.sourcebatch.Slicer;
+import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.test.ESTestCase;
@@ -40,6 +42,7 @@ import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
+import static org.elasticsearch.sourcebatch.SliceTestUtils.slice;
 import static org.hamcrest.Matchers.containsString;
 
 /**
@@ -109,6 +112,7 @@ public class EscfColumnCursorTests extends ESTestCase {
         try (EscfBatch batch = encodeRandomDocs()) {
             for (EscfColumn column : columnsToCheck(batch)) {
                 final EscfColumnCursor cursor = column.cursor();
+                assertEquals(column.docCount() == 0, cursor.endReached());
                 int expected = -1;
                 while (true) {
                     final boolean onRow;
@@ -135,6 +139,7 @@ public class EscfColumnCursorTests extends ESTestCase {
                     expected = Math.min(expected, column.docCount());
                     assertEquals(expected, cursor.row());
                     assertEquals(expected < column.docCount(), onRow);
+                    assertEquals(onRow == false, cursor.endReached());
                     if (onRow == false) {
                         break;
                     }
@@ -429,6 +434,102 @@ public class EscfColumnCursorTests extends ESTestCase {
         return randomFrom("1.50", "1e3", "-0.0", "2.5E-3", "100.0", Double.toString(randomDouble()), Float.toString(randomFloat()));
     }
 
+    /** Consecutive slices between a copy of the cursor and the cursor, which may have read values on its way, cover the column. */
+    public void testConsecutiveSlicesMatchRows() throws IOException {
+        try (EscfBatch batch = encodeRandomDocs()) {
+            for (EscfColumn column : columnsToCheck(batch)) {
+                final EscfColumnCursor cursor = column.cursor();
+                cursor.advanceTo(0);
+                EscfColumnCursor start = cursor.copy();
+                int from = 0;
+                while (cursor.endReached() == false) {
+                    final int to = between(from, column.docCount());
+                    if (randomBoolean()) {
+                        while (cursor.row() < to) {
+                            cursor.next();
+                            if (cursor.endReached() == false) {
+                                describe(cursor);
+                            }
+                        }
+                    }
+                    cursor.advanceTo(to);
+                    assertWindow(column, from, to, cursor.slice(start));
+                    start = cursor.copy();
+                    from = to;
+                }
+                cursor.advanceTo(column.docCount());
+                assertEquals("nothing is left past the last row", 0, cursor.slice(start).docCount());
+            }
+        }
+    }
+
+    /** A slice without a start begins at the first row, as one from a cursor on that row does. */
+    public void testSliceFromTheStartMatchesRows() throws IOException {
+        try (EscfBatch batch = encodeRandomDocs()) {
+            for (EscfColumn column : columnsToCheck(batch)) {
+                final EscfColumnCursor cursor = column.cursor();
+                final int to = between(0, column.docCount());
+                cursor.advanceTo(to);
+                assertWindow(column, 0, to, cursor.slice());
+                final EscfColumnCursor start = column.cursor();
+                start.advanceTo(0);
+                assertWindow(column, 0, to, cursor.slice(start));
+            }
+        }
+    }
+
+    public void testSliceRejectsCursorThatHasNotMoved() {
+        final EscfColumnCursor cursor = new EscfLongColumn(3, null, new BytesArray(new byte[3 * Long.BYTES])).cursor();
+        expectThrows(IllegalStateException.class, cursor::slice);
+        final EscfColumnCursor start = cursor.copy();
+        cursor.advanceTo(2);
+        final IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> cursor.slice(start));
+        assertThat(e.getMessage(), containsString("has not moved yet"));
+    }
+
+    public void testSliceRejectsForeignAndLaterCursors() {
+        final EscfColumn column = new EscfLongColumn(3, null, new BytesArray(new byte[3 * Long.BYTES]));
+        final EscfColumn other = new EscfLongColumn(3, null, new BytesArray(new byte[3 * Long.BYTES]));
+        final EscfColumnCursor cursor = column.cursor();
+        cursor.advanceTo(1);
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> cursor.slice(other.cursor()));
+        assertThat(e.getMessage(), containsString("cursor of another column"));
+        final EscfColumnCursor later = cursor.copy();
+        later.advanceTo(2);
+        e = expectThrows(IllegalArgumentException.class, () -> cursor.slice(later));
+        assertThat(e.getMessage(), containsString("cannot slice from row [2] back to row [1]"));
+    }
+
+    /** The slicer of a batch moves the cursors of all columns in step. */
+    public void testBatchSlicerCutsConsecutiveWindows() throws IOException {
+        try (EscfBatch batch = encodeRandomDocs()) {
+            final Slicer<SourceBatch> slicer = batch.slicer();
+            int from = 0;
+            while (from < batch.docCount()) {
+                final int to = between(from, batch.docCount());
+                if (randomBoolean()) {
+                    slicer.skip(to - from);
+                } else {
+                    final EscfBatch window = (EscfBatch) slicer.slice(to - from);
+                    assertEquals(to - from, window.docCount());
+                    for (int c = 0; c < batch.columnCount(); c++) {
+                        assertWindow(batch.column(c), from, to, window.column(c));
+                    }
+                }
+                from = to;
+            }
+            expectThrows(IndexOutOfBoundsException.class, () -> slicer.slice(1));
+            expectThrows(IllegalArgumentException.class, () -> slicer.skip(-1));
+        }
+    }
+
+    private static void assertWindow(EscfColumn column, int from, int to, EscfColumn window) {
+        assertEquals(to - from, window.docCount());
+        for (int row = from; row < to; row++) {
+            assertEquals(describe(column, row), describe(window, row - from));
+        }
+    }
+
     /**
      * The columns of {@code batch}, the element columns of its arrays, a random window of each, columns built row by row, and a
      * copy of each whose payload is cut into pages of a few bytes, so values span pages, along with a random window of that copy,
@@ -443,7 +544,7 @@ public class EscfColumnCursorTests extends ESTestCase {
                 columns.add(array.child());
             }
             final int from = between(0, column.docCount());
-            columns.add((EscfColumn) column.slice(from, between(0, column.docCount() - from)));
+            columns.add(slice(column, from, between(from, column.docCount())));
         }
         columns.addAll(builtColumns());
         final int count = columns.size();
@@ -451,7 +552,7 @@ public class EscfColumnCursorTests extends ESTestCase {
             final EscfColumn inSmallPages = EscfColumn.from(inSmallPages(columns.get(i).columnData()));
             columns.add(inSmallPages);
             final int from = between(0, inSmallPages.docCount());
-            columns.add((EscfColumn) inSmallPages.slice(from, between(0, inSmallPages.docCount() - from)));
+            columns.add(slice(inSmallPages, from, between(from, inSmallPages.docCount())));
         }
         return columns;
     }
@@ -771,7 +872,7 @@ public class EscfColumnCursorTests extends ESTestCase {
 
             @Override
             public BytesRef binaryValue() {
-                return cursor.binaryValue(new BytesRef());
+                return cursor.binaryValue(new BytesRef(), randomBoolean());
             }
 
             @Override

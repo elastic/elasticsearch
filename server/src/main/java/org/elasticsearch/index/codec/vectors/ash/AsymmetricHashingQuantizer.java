@@ -988,6 +988,7 @@ public final class AsymmetricHashingQuantizer {
         /** The block projected into latent space, row-major (maxBlockSize x nDims). Rows are only proportional to centered @ W. */
         protected final float[] latent;
         private final float[][] codes;
+        private final byte[][] levels;
         private final float[] normSqs;
         private final float[] vecCentroidDots;
         private final float[] scales;
@@ -1002,6 +1003,7 @@ public final class AsymmetricHashingQuantizer {
             this.maxBlockSize = maxBlockSize;
             this.latent = new float[maxBlockSize * nDims];
             this.codes = new float[maxBlockSize][nDims];
+            this.levels = new byte[maxBlockSize][nDims];
             this.normSqs = new float[maxBlockSize];
             this.vecCentroidDots = new float[maxBlockSize];
             this.scales = new float[maxBlockSize];
@@ -1052,7 +1054,7 @@ public final class AsymmetricHashingQuantizer {
             for (int i = 0; i < size; i++) {
                 float[] code = codes[i];
                 int base = i * nDims;
-                float codeNorm = quantizer.quantizeExact(latent, base, code, 0, nDims);
+                float codeNorm = quantizer.quantizeExact(latent, base, code, 0, nDims, levels[i]);
                 float latentNormSq = ESVectorUtil.dotProduct(latent, base, latent, base, nDims);
                 // a vector with no projection, one orthogonal to the subspace of W, contributes nothing to the projected
                 // inner product, so it gets no scale
@@ -1073,6 +1075,12 @@ public final class AsymmetricHashingQuantizer {
         public float[] code(int i) {
             assert i < size;
             return codes[i];
+        }
+
+        /** The unsigned levels for packing row {@code i}, valid until the block is reused. */
+        public byte[] levels(int i) {
+            assert i < size;
+            return levels[i];
         }
 
         public float scale(int i) {

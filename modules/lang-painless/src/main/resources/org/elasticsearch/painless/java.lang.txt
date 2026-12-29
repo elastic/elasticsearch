@@ -834,7 +834,7 @@ class java.lang.StringBuilder {
 }
 
 class java.lang.System {
-  void arraycopy(Object,int,Object,int,int)
+  void org.elasticsearch.painless.api.NotInlinedMethods arraycopy(Object,int,Object,int,int)
   long currentTimeMillis() @nondeterministic
   long nanoTime() @nondeterministic
 }

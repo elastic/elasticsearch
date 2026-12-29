@@ -177,7 +177,9 @@ final class SystemJvmOptions {
             "-XX:CompileCommand=quiet",
             "-XX:CompileCommand=dontinline,java.nio.*::putArray",
             "-XX:CompileCommand=dontinline,java.nio.*::putBuffer",
-            "-XX:CompileCommand=dontinline,java.nio.*::getArray"
+            "-XX:CompileCommand=dontinline,java.nio.*::getArray",
+            // Painless scripts call the methods of this class in place of some allowlisted static methods
+            "-XX:CompileCommand=dontinline,org.elasticsearch.painless.api.NotInlinedMethods::*"
         );
     }
 

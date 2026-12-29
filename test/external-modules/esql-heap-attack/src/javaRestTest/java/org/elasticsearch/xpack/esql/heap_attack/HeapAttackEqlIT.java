@@ -12,7 +12,6 @@ import com.carrotsearch.randomizedtesting.annotations.TimeoutSuite;
 import org.apache.lucene.tests.util.TimeUnits;
 import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 
 import java.io.IOException;
 import java.util.List;
@@ -58,7 +57,6 @@ public class HeapAttackEqlIT extends HeapAttackEqlTestCase {
     }
 
     public void testSequenceSourceCircuitBreaksWhileConverted() throws IOException {
-        assumeTrue("METADATA on the EQL command is snapshot-only", EsqlCapabilities.Cap.EQL_COMMAND_METADATA.isEnabled());
         initEvents(4_000, 4096, 10);
         setRequestBreakerLimit(LOWERED_REQUEST_BREAKER);
         String esql = "EQL " + EVENTS_INDEX + " \"" + TEN_STAGES + "\" METADATA _source WITH {\"size\": 2000} | KEEP _source | LIMIT 10000";
@@ -73,7 +71,6 @@ public class HeapAttackEqlIT extends HeapAttackEqlTestCase {
     }
 
     public void testLimitStopsTheConversionOfSequenceSource() throws IOException {
-        assumeTrue("METADATA on the EQL command is snapshot-only", EsqlCapabilities.Cap.EQL_COMMAND_METADATA.isEnabled());
         initEvents(4_000, 2048, 10);
         setRequestBreakerLimit(LOWERED_REQUEST_BREAKER);
         String esql = "EQL " + EVENTS_INDEX + " \"" + TEN_STAGES + "\" METADATA _source WITH {\"size\": 2000} | KEEP _source | LIMIT 1000";

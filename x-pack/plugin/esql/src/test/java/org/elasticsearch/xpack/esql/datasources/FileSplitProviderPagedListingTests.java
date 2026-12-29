@@ -2909,6 +2909,121 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         }
     }
 
+    /**
+     * Deterministic regression for #171572: {@code finishAppend} must keep {@code inFlight} set
+     * until {@code startPrefetch} returns, otherwise a concurrent {@code refill()} sees
+     * {@code inFlight == null} with {@code pending > lowWater}, returns {@code nullSuccess()},
+     * and {@code queue.close()} races with the synchronous warm prefetch reservation (1400 bytes).
+     */
+    public void testFinishAppendKeepsInFlightUntilStartPrefetchCompletes() throws Exception {
+        List<DatasetField> schema = new ArrayList<>();
+        schema.add(DatasetField.value("id", DataType.INTEGER, false));
+        Map<String, DataType> pTypes = new java.util.LinkedHashMap<>();
+        StringBuilder prefix = new StringBuilder();
+        for (int k = 0; k < 26; k++) {
+            String c = "p" + k;
+            pTypes.put(c, DataType.INTEGER);
+            schema.add(DatasetField.value(c, DataType.INTEGER, true));
+            prefix.append('/').append(c).append("=0");
+        }
+        int totalFiles = FileSplitProvider.SYNTHETIC_PAGE_SIZE + 4;
+        List<StorageEntry> files = IntStream.range(0, totalFiles)
+            .mapToObj(i -> entry("s3://bucket/logs" + prefix + "/part-" + i + ".csv"))
+            .toList();
+        PartitionMetadata pm = HivePartitionDetector.INSTANCE.detect(files, WarningSinks.FAILING);
+        String pat = "s3://bucket/logs" + "/p*=*".repeat(26) + "/*";
+        ListingWalkHarness harness = new ListingWalkHarness(files, totalFiles);
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        CountDownLatch planGate = new CountDownLatch(1);
+        CountDownLatch prefetchReserved = new CountDownLatch(1);
+        CountDownLatch allowPrefetchReturn = new CountDownLatch(1);
+        AtomicBoolean gateTrailingPrefetch = new AtomicBoolean();
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+            StorageProviderRegistry reg = registry(harness)
+        ) {
+            DatasetListingService ls = new DatasetListingService(CACHE_SETTINGS, cache, null, null, null);
+            ListingCacheKey key = publishWarm(cache, pat, "", "", files, pm);
+            long snapshotBytes = cache.getListingIfPresent(key).planningBytes();
+            FileSplitProvider p = warmProvider(reg, ls, csvFormats(), FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE);
+            SourceMetadata meta = new SimpleSourceMetadata(schema, "csv", pat);
+            AtomicLong cap = new AtomicLong(Long.MAX_VALUE), held = new AtomicLong();
+            AtomicInteger trips = new AtomicInteger();
+            PlanningMemory mem = cappedPageMemory(cap::get, held, trips);
+            SplitDiscoveryContext ctx = new SplitDiscoveryContext(
+                meta,
+                FileList.EMPTY,
+                Map.of(),
+                FFW,
+                new PartitionMetadata(pTypes, Map.of()),
+                List.of(),
+                new ExternalSchema(schema)
+            ).withPagedListing(true).withLive(() -> false, mem);
+
+            SplitDiscoveryResult p1 = p.discoverSplits(ctx);
+            assertNotNull(p1.resume());
+
+            ExternalSliceQueue queue = new ExternalSliceQueue(
+                p1.splits(),
+                new ListingContinuation(ctx, p1.resume(), null, p1.planningReservation(), false),
+                1,
+                0
+            );
+            queue.setPrefetch(
+                (cont, cancelled, listener) -> p.listListingPageAsync(
+                    cont.refillContext(cancelled, cont.seed().listingMemory()),
+                    0,
+                    io,
+                    null,
+                    null,
+                    ActionListener.wrap(listed -> {
+                        if (gateTrailingPrefetch.get()) {
+                            prefetchReserved.countDown();
+                            awaitQuietly(allowPrefetchReturn);
+                        }
+                        listener.onResponse(listed.toPrefetch(cont.resume()));
+                    }, listener::onFailure)
+                )
+            );
+            queue.setPlanPage((page, cont, cancelled, listener) -> io.execute(() -> {
+                try {
+                    planGate.await();
+                    p.planListedPageAsync(cont.refillContext(cancelled, cont.seed().listingMemory()), page, io, listener);
+                } catch (Exception e) {
+                    listener.onFailure(e);
+                }
+            }));
+            queue.kickPrefetch();
+            assertBusy(() -> assertTrue(queue.hasPrefetchedPage()));
+
+            for (int i = 0; i < p1.splits().size(); i++) {
+                assertNotNull(queue.nextSplit());
+            }
+            long retryListingBytes = 2L * FileList.LISTING_BYTES_PER_ENTRY;
+            long retryPhase2Bytes = 2L * (Phase2Reservation.perMap(26) + Phase2Reservation.SHELL_BYTES);
+            cap.set(snapshotBytes + retryListingBytes + retryPhase2Bytes);
+            gateTrailingPrefetch.set(true);
+            planGate.countDown();
+
+            assertTrue("startPrefetch must reserve trailing slice before refill settles", prefetchReserved.await(10, TimeUnit.SECONDS));
+            assertEquals(1, trips.get());
+            SubscribableListener<Void> refill = queue.refill(() -> false);
+            assertFalse("refill must stay in flight until finishAppend finishes startPrefetch", refill.isDone());
+
+            allowPrefetchReturn.countDown();
+            PlainActionFuture<Void> refillDone = new PlainActionFuture<>();
+            refill.addListener(refillDone);
+            refillDone.actionGet(10, TimeUnit.SECONDS);
+
+            queue.close();
+            assertEquals(0L, held.get());
+        } finally {
+            planGate.countDown();
+            allowPrefetchReturn.countDown();
+            terminate(io);
+        }
+    }
+
     public void testWarmPageOneAdmitsSnapshotBeforeFormatCheckAndHonorsCancel() throws Exception {
         List<StorageEntry> files = csvFiles(FileSplitProvider.SYNTHETIC_PAGE_SIZE + 5);
         ListingWalkHarness harness = new ListingWalkHarness(files, 1);
@@ -5648,7 +5763,11 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                     paths.add(((FileSplit) split).path().toString());
                     continue;
                 }
-                if (queue.needsRefill() == false) {
+                ExternalSliceQueue.ListingState state = queue.listingState();
+                if (state.remaining() > 0) {
+                    continue;
+                }
+                if (state.needsRefill() == false) {
                     break;
                 }
                 PlainActionFuture<Void> refill = new PlainActionFuture<>();

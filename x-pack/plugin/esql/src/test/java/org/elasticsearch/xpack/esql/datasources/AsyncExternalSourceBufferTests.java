@@ -25,6 +25,8 @@ import org.elasticsearch.xpack.esql.datasource.ndjson.NdJsonReaderStatus;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractMeteredStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DiskCacheStats;
+import org.elasticsearch.xpack.esql.datasources.spi.DiskCacheStatsCounters;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
@@ -1103,6 +1105,81 @@ public class AsyncExternalSourceBufferTests extends ESTestCase {
         @Override
         public StoragePath path() {
             return StoragePath.of("s3://bucket/test");
+        }
+    }
+
+    public void testLateDiskCacheWriteAndEvictionRetainedAfterObjectTurnover() {
+        AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(1024 * 1024);
+        DiskCacheStatsCounters obj1Counters = new DiskCacheStatsCounters();
+        StorageObject obj1 = new AttachableDiskCacheStorageObject(obj1Counters);
+        StorageObject obj2 = new AttachableDiskCacheStorageObject(new DiskCacheStatsCounters());
+
+        buffer.trackStorageObject(obj1);
+        obj1Counters.recordDataMiss();
+        obj1Counters.recordDataBytesFromSource(1024L);
+        // Simulate object close/turnover before queued background cache write completes.
+        buffer.finishInFlightBytes();
+        buffer.trackStorageObject(obj2);
+
+        // Background writer finishes old object's task after turnover.
+        obj1Counters.recordDataWrite(1024L);
+        obj1Counters.recordDataEviction();
+
+        DiskCacheStats stats = buffer.diskCacheStats();
+        assertEquals(1L, stats.dataMisses());
+        assertEquals(1024L, stats.dataBytesFromSource());
+        assertEquals(1L, stats.dataWrites());
+        assertEquals(1024L, stats.dataBytesWritten());
+        assertEquals(1L, stats.dataEvictions());
+        assertTrue(obj1.diskCacheStats().isZero());
+    }
+
+    private static final class AttachableDiskCacheStorageObject extends AbstractTestStorageObject {
+        private final DiskCacheStatsCounters counters;
+
+        AttachableDiskCacheStorageObject(DiskCacheStatsCounters counters) {
+            this.counters = counters;
+        }
+
+        @Override
+        public boolean attachDiskCacheStats(DiskCacheStatsCounters target) {
+            counters.attachSink(target);
+            return true;
+        }
+
+        @Override
+        public DiskCacheStats diskCacheStats() {
+            return counters.snapshot();
+        }
+
+        @Override
+        public StorageIdentity storageIdentity() {
+            return StorageIdentity.unique();
+        }
+
+        @Override
+        public InputStream newStream(long position, long length) {
+            return InputStream.nullInputStream();
+        }
+
+        @Override
+        public long length() {
+            return 0;
+        }
+
+        @Override
+        public Instant lastModified() {
+            return Instant.EPOCH;
+        }
+
+        @Override
+        public boolean exists() {
+            return true;
+        }
+
+        @Override
+        public StoragePath path() {
+            return StoragePath.of("s3://bucket/turnover.parquet");
         }
     }
 

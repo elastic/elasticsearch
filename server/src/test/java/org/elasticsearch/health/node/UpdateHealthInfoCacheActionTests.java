@@ -18,8 +18,9 @@ import org.elasticsearch.action.support.replication.ClusterStateCreationUtils;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
-import org.elasticsearch.cluster.routing.allocation.shards.LocalRecoveryRetriesHealthInfo;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.health.HealthStatus;
 import org.elasticsearch.health.node.UpdateHealthInfoCacheAction.Request;
 import org.elasticsearch.test.ESTestCase;
@@ -35,12 +36,12 @@ import org.junit.Before;
 import org.junit.BeforeClass;
 
 import java.util.Collections;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
 import static org.elasticsearch.health.node.HealthInfoTests.randomDataRecoveryHealthInfo;
+import static org.elasticsearch.indices.recovery.RecoveryState.RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION;
 import static org.elasticsearch.test.ClusterServiceUtils.createClusterService;
 import static org.elasticsearch.test.ClusterServiceUtils.setState;
 import static org.hamcrest.Matchers.equalTo;
@@ -93,11 +94,7 @@ public class UpdateHealthInfoCacheActionTests extends ESTestCase {
 
     public void testAction() throws ExecutionException, InterruptedException {
         DiskHealthInfo diskHealthInfo = new DiskHealthInfo(HealthStatus.GREEN, null);
-        LocalRecoveryRetriesHealthInfo localRecoveryRetriesHealthInfo = HealthInfoTests.randomLocalRecoveryRetriesHealthInfo();
-        Request request = new Request.Builder().nodeId(localNode.getId())
-            .diskHealthInfo(diskHealthInfo)
-            .localRecoveryRetriesHealthInfo(localRecoveryRetriesHealthInfo)
-            .build();
+        Request request = new Request.Builder().nodeId(localNode.getId()).diskHealthInfo(diskHealthInfo).build();
         PlainActionFuture<AcknowledgedResponse> listener = new PlainActionFuture<>();
         setState(clusterService, ClusterStateCreationUtils.state(localNode, localNode, localNode, allNodes));
         HealthInfoCache healthInfoCache = HealthInfoCache.create(clusterService);
@@ -117,25 +114,32 @@ public class UpdateHealthInfoCacheActionTests extends ESTestCase {
         AcknowledgedResponse actualResponse = listener.get();
         assertThat(actualResponse, equalTo(expectedResponse));
         assertThat(healthInfoCache.getHealthInfo().diskInfoByNode().get(localNode.getId()), equalTo(diskHealthInfo));
-        assertThat(
-            healthInfoCache.getHealthInfo().localRecoveryRetriesHealthInfoByNode(),
-            equalTo(Map.of(localNode.getId(), localRecoveryRetriesHealthInfo))
-        );
     }
 
-    public void testOlderTransportVersionOmitsLocalRecoveryRetriesHealthInfo() throws Exception {
+    /**
+     * Local recovery retries are no longer tracked, so {@code Request} no longer carries that field at all. The read/write
+     * is still gated behind {@code local_recovery_retries_health_info} / {@code recovery_local_retry_count_removed}
+     * so that a peer whose negotiated transport version predates the removal is sent (and can send) a wire-compatible
+     * absent value instead of desyncing the stream. Verify this round-trips cleanly and leaves nothing unread.
+     */
+    public void testRoundTripsCleanlyBeforeLocalRecoveryRetriesHealthInfoRemoval() throws Exception {
         Request request = new Request.Builder().nodeId(randomAlphaOfLength(10))
             .dlmFrozenTransitionsHealthInfo(HealthInfoTests.randomDlmFrozenTransitionsHealthInfo())
             .dataRecoveryHealthInfo(randomDataRecoveryHealthInfo())
             .build();
-        // Version that supports data_recovery_health_info but not local_recovery_retries_health_info:
-        TransportVersion oldVersion = TransportVersionUtils.getPreviousVersion(
-            TransportVersion.fromName("local_recovery_retries_health_info")
+        TransportVersion versionBeforeRemoval = TransportVersionUtils.getPreviousVersion(
+            RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION
         );
-        Request copy = copyWriteable(request, writableRegistry(), Request::new, oldVersion);
-        assertThat(copy.getLocalRecoveryRetriesHealthInfo(), nullValue());
-        assertThat(copy.getDataRecoveryHealthInfo(), equalTo(request.getDataRecoveryHealthInfo()));
-        assertThat(copy.getNodeId(), equalTo(request.getNodeId()));
+
+        BytesStreamOutput out = new BytesStreamOutput();
+        out.setTransportVersion(versionBeforeRemoval);
+        request.writeTo(out);
+
+        StreamInput in = out.bytes().streamInput();
+        in.setTransportVersion(versionBeforeRemoval);
+        Request copy = new Request(in);
+        assertThat(in.available(), equalTo(0));
+        assertThat(copy, equalTo(request));
     }
 
     public void testOlderTransportVersionOmitsDlmFrozenTransitionsHealthInfo() throws Exception {
@@ -180,8 +184,7 @@ public class UpdateHealthInfoCacheActionTests extends ESTestCase {
         var fileSettingsHealthInfo = request.getFileSettingsHealthInfo();
         var dlmFrozenTransitionsHealthInfo = request.getDlmFrozenTransitionsHealthInfo();
         var dataRecoveryHealthInfo = request.getDataRecoveryHealthInfo();
-        var localRecoveryRetriesHealthInfo = request.getLocalRecoveryRetriesHealthInfo();
-        switch (randomInt(7)) {
+        switch (randomInt(6)) {
             case 0 -> nodeId = randomAlphaOfLength(10);
             case 1 -> diskHealthInfo = randomValueOtherThan(diskHealthInfo, HealthInfoTests::randomDiskHealthInfo);
             case 2 -> dslHealthInfo = randomValueOtherThan(dslHealthInfo, HealthInfoTests::randomDslHealthInfo);
@@ -194,10 +197,6 @@ public class UpdateHealthInfoCacheActionTests extends ESTestCase {
                 HealthInfoTests::randomDlmFrozenTransitionsHealthInfo
             );
             case 6 -> dataRecoveryHealthInfo = randomValueOtherThan(dataRecoveryHealthInfo, HealthInfoTests::randomDataRecoveryHealthInfo);
-            case 7 -> localRecoveryRetriesHealthInfo = randomValueOtherThan(
-                localRecoveryRetriesHealthInfo,
-                HealthInfoTests::randomLocalRecoveryRetriesHealthInfo
-            );
             default -> throw new IllegalStateException();
         }
         return new Request.Builder().nodeId(nodeId)
@@ -207,7 +206,6 @@ public class UpdateHealthInfoCacheActionTests extends ESTestCase {
             .fileSettingsHealthInfo(fileSettingsHealthInfo)
             .dlmFrozenTransitionsHealthInfo(dlmFrozenTransitionsHealthInfo)
             .dataRecoveryHealthInfo(dataRecoveryHealthInfo)
-            .localRecoveryRetriesHealthInfo(localRecoveryRetriesHealthInfo)
             .build();
     }
 }

@@ -16,7 +16,9 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.InstrumentedThrottledTaskRunner;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
@@ -437,14 +439,9 @@ public class SearchCommitPrefetcher {
         // fork, because we might be here on a transport thread, more as a precaution to not leave any footguns lying around.
         threadPool.generic().execute(ActionRunnable.wrap(ActionListener.assertOnce(listener), l -> {
             assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.GENERIC);
-            final var prefetchedBytes = new AtomicLong();
-            final var cacheKey = new FileCacheKey(shardId, mergeBlob);
             final long timestampMillis = regionTimestampResolver.resolveRegionTimestampMillis(
                 BlobFileRanges.midpointMillisOrUnknownForCache(timestampFieldValueRange)
             );
-            // merge blobs are always uploaded in object store
-            final var cacheBlobReader = cacheBlobReaderSupplier.getCacheBlobReaderForPreFetching(mergeBlob, true);
-
             logger.debug(
                 "{} prefetching merge blob [{}] of length [{}], timestamp range [{}], region timestamp [{}]",
                 shardId,
@@ -453,43 +450,18 @@ public class SearchCommitPrefetcher {
                 timestampFieldValueRange,
                 timestampMillis
             );
-            try (var listeners = new RefCountingListener(new ActionListener<>() {
-                @Override
-                public void onResponse(Void ignored) {
-                    onCompletion(null);
-                    l.onResponse(null);
-                }
-
-                @Override
-                public void onFailure(Exception e) {
-                    onCompletion(e);
-                    l.onFailure(e);
-                }
-
-                private void onCompletion(@Nullable Exception e) {
-                    // must not throw, so that the listener is always completed
-                    try {
-                        totalPrefetchedMergeBlobBytes.addAndGet(prefetchedBytes.get());
-                        // todo(merge-blobs): ignore AlreadyClosedException
-                        logger.log(
-                            e == null ? Level.DEBUG : Level.INFO,
-                            () -> Strings.format(
-                                "%s %s merge blob [%s] of length [%d], took [%d ms] and fetched [%s]",
-                                shardId,
-                                e == null ? "prefetched" : "failed to prefetch",
-                                mergeBlob,
-                                mergeBlobLengthBytes,
-                                threadPool.relativeTimeInMillis() - prefetchingStarted,
-                                ByteSizeValue.ofBytes(prefetchedBytes.get())
-                            ),
-                            e
-                        );
-                    } catch (Exception unexpected) {
-                        assert false : unexpected;
-                        logger.warn("unexpected exception thrown, ignoring", unexpected);
-                    }
-                }
-            })) {
+            final var cacheKey = new FileCacheKey(shardId, mergeBlob);
+            // merge blobs are always uploaded in object store
+            final var cacheBlobReader = cacheBlobReaderSupplier.getCacheBlobReaderForPreFetching(mergeBlob, true);
+            final var prefetchedBytes = new AtomicLong();
+            final var completionListener = mergeBlobPrefetchCompletionListener(
+                mergeBlob,
+                mergeBlobLengthBytes,
+                prefetchingStarted,
+                prefetchedBytes,
+                l
+            );
+            try (var listeners = new RefCountingListener(completionListener)) {
                 // todo(merge-blobs): good duplicate code candidate to put into cacheService?
                 final var rangeToPrefetch = ByteRange.of(0L, mergeBlobLengthBytes);
                 final var startRegion = cacheService.getRegion(rangeToPrefetch.start());
@@ -519,6 +491,52 @@ public class SearchCommitPrefetcher {
                 }
             }
         }));
+    }
+
+    private ActionListener<Void> mergeBlobPrefetchCompletionListener(
+        MergeBlob mergeBlob,
+        long mergeBlobLengthBytes,
+        long prefetchingStarted,
+        AtomicLong prefetchedBytes,
+        ActionListener<Void> listener
+    ) {
+        return new ActionListener<>() {
+            @Override
+            public void onResponse(Void ignored) {
+                onCompletion(null);
+                listener.onResponse(null);
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                onCompletion(e);
+                listener.onFailure(e);
+            }
+
+            private void onCompletion(@Nullable Exception e) {
+                // must not throw, so that the listener is always completed
+                try {
+                    totalPrefetchedMergeBlobBytes.addAndGet(prefetchedBytes.get());
+                    // todo(merge-blobs): ignore AlreadyClosedException
+                    logger.log(
+                        e == null ? Level.DEBUG : Level.INFO,
+                        () -> Strings.format(
+                            "%s %s merge blob [%s] of length [%d], took [%d ms] and fetched [%s]",
+                            shardId,
+                            e == null ? "prefetched" : "failed to prefetch",
+                            mergeBlob,
+                            mergeBlobLengthBytes,
+                            threadPool.relativeTimeInMillis() - prefetchingStarted,
+                            ByteSizeValue.ofBytes(prefetchedBytes.get())
+                        ),
+                        e
+                    );
+                } catch (Exception unexpected) {
+                    assert false : unexpected;
+                    logger.warn("unexpected exception thrown, ignoring", unexpected);
+                }
+            }
+        };
     }
 
     private void recordPrefetchResult(PrefetchResult result, boolean uploaded) {
@@ -762,9 +780,19 @@ public class SearchCommitPrefetcher {
 
                 @Override
                 public void onFailure(Exception e) {
-                    // todo(merge-blobs): the command is dropped on rejection, so an AbstractRunnable never gets onRejection and its
-                    // listener is never completed; call onRejection(e) when command is an AbstractRunnable
-                    logger.warn("Failed to execute search commit prefetch task", e);
+                    if (command instanceof AbstractRunnable ar) {
+                        assert e instanceof EsRejectedExecutionException : e;
+                        try {
+                            ar.onRejection(e);
+                        } catch (Exception unexpected) {
+                            assert false : unexpected;
+                            logger.warn("unexpected exception thrown, ignoring", unexpected);
+                        } finally {
+                            ar.onAfter();
+                        }
+                    } else {
+                        logger.warn("Failed to execute search prefetch task", e);
+                    }
                 }
 
                 @Override

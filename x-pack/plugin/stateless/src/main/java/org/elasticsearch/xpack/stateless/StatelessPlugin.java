@@ -1087,7 +1087,8 @@ public class StatelessPlugin extends Plugin
                 this.mergeBlobRegionPrefetchRunner,
                 new MergeBlobRegionPrefetchRunner(
                     this.prefetchExecutor.get(),
-                    this.prefetchExecutor.get().maxRunningTasks(),
+                    // todo(merge-blobs): introduce setting to cap the number of max running tasks to a ratio of the prefetch executor's
+                    Math.max(1, (int) (this.prefetchExecutor.get().maxRunningTasks() * 0.4)),
                     threadPool,
                     meterRegistry
                 )

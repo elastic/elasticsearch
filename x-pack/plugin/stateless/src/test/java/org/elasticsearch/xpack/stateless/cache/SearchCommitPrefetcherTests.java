@@ -19,8 +19,10 @@ import org.elasticsearch.blobcache.shared.SharedBlobCacheService;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
@@ -86,6 +88,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
@@ -706,6 +709,49 @@ public class SearchCommitPrefetcherTests extends ESTestCase {
         taskQueue.runAllRunnableTasks();
         assertThat(executed.get(), equalTo(total));
         assertPrefetchExecutorMetrics(meterRegistry, 0, 0, total - maxRunningTasks);
+    }
+
+    /// A task rejected because the prewarm pool has shut down is notified, so a merge blob region prefetch still completes its listener.
+    public void testPrefetchExecutorNotifiesRejectedTasks() {
+        final var threadPool = new TestThreadPool(getTestName(), StatelessPlugin.statelessExecutorBuilders(Settings.EMPTY, true));
+        try {
+            final var prefetchExecutor = new SearchCommitPrefetcher.PrefetchExecutor(threadPool, MeterRegistry.NOOP);
+            final var runner = new MergeBlobRegionPrefetchRunner(prefetchExecutor, between(1, 5), threadPool, MeterRegistry.NOOP);
+            threadPool.shutdown();
+
+            final var regionFuture = new PlainActionFuture<Void>();
+            runner.enqueue(regionListener -> fail("region fetch should have been rejected"), regionFuture);
+            assertTrue("listener of the rejected region prefetch was never completed", regionFuture.isDone());
+            expectThrows(EsRejectedExecutionException.class, regionFuture::actionGet);
+
+            final var rejection = new AtomicReference<Exception>();
+            final var afterCalls = new AtomicInteger();
+            prefetchExecutor.execute(new AbstractRunnable() {
+                @Override
+                protected void doRun() {
+                    fail("task should have been rejected");
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    fail(e, "rejection should go through onRejection");
+                }
+
+                @Override
+                public void onRejection(Exception e) {
+                    assertTrue(rejection.compareAndSet(null, e));
+                }
+
+                @Override
+                public void onAfter() {
+                    afterCalls.incrementAndGet();
+                }
+            });
+            assertThat(rejection.get(), instanceOf(EsRejectedExecutionException.class));
+            assertThat(afterCalls.get(), equalTo(1));
+        } finally {
+            terminate(threadPool);
+        }
     }
 
     /// Checks the queue and running gauges of the prefetch executor, and the number of queue latency samples since the previous call.

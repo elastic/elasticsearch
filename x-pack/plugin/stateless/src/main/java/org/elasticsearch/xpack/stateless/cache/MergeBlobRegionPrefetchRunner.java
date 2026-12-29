@@ -30,14 +30,13 @@ public class MergeBlobRegionPrefetchRunner {
 
     public MergeBlobRegionPrefetchRunner(
         Executor prefetchExecutor,
-        int prefetchExecutorMaxRunningTasks,
+        int maxRunningTasks,
         ThreadPool threadPool,
         MeterRegistry meterRegistry
     ) {
         this.runner = new InstrumentedThrottledTaskRunner<>(
             "merge_blob_region_prefetch",
-            // todo(merge-blobs): introduce setting to cap the number of max running tasks to a ratio of prefetchExecutorMaxRunningTasks
-            prefetchExecutorMaxRunningTasks,
+            maxRunningTasks,
             prefetchExecutor,
             meterRegistry,
             threadPool::relativeTimeInNanos

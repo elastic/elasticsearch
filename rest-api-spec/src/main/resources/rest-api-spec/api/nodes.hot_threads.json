@@ -1,7 +1,7 @@
 {
   "nodes.hot_threads": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-nodes-hot-threads",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-nodes-hot-threads",
       "description": "Get the hot threads for nodes"
     },
     "stability": "stable",

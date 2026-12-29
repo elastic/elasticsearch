@@ -421,6 +421,26 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
         return caps;
     }
 
+    /**
+     * Whether this request's supplied field-caps will be used, see {@link #reusesPreResolvedFieldCaps(FieldCapabilitiesResponse, Map)}.
+     * Reported as {@code field_caps_reused} in the ES|QL {@code EQL} command's profile output. Read it before the search runs:
+     * {@link #takePreResolvedFieldCaps()} clears the field-caps.
+     */
+    public boolean reusesPreResolvedFieldCaps() {
+        return reusesPreResolvedFieldCaps(preResolvedFieldCaps, runtimeMappings);
+    }
+
+    /**
+     * Whether the engine plans against supplied field-caps instead of resolving its own. Runtime mappings change the mapping it must
+     * plan against, so a request that defines them always resolves its own field-caps.
+     */
+    public static boolean reusesPreResolvedFieldCaps(
+        @Nullable FieldCapabilitiesResponse preResolvedFieldCaps,
+        @Nullable Map<String, Object> runtimeMappings
+    ) {
+        return preResolvedFieldCaps != null && (runtimeMappings == null || runtimeMappings.isEmpty());
+    }
+
     public EqlSearchRequest externalPointInTime(ExternalPointInTime externalPointInTime) {
         this.externalPointInTime = externalPointInTime;
         return this;

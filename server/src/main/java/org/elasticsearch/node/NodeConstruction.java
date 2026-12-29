@@ -75,7 +75,6 @@ import org.elasticsearch.cluster.routing.allocation.WriteLoadConstraintMonitor;
 import org.elasticsearch.cluster.routing.allocation.WriteLoadConstraintSettings;
 import org.elasticsearch.cluster.routing.allocation.WriteLoadForecaster;
 import org.elasticsearch.cluster.routing.allocation.WriteLoadMetrics;
-import org.elasticsearch.cluster.routing.allocation.shards.LocalRecoveryRetriesHealthTracker;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.cluster.version.CompatibilityVersions;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -150,6 +149,7 @@ import org.elasticsearch.index.mapper.MapperMetrics;
 import org.elasticsearch.index.mapper.RootObjectMapperNamespaceValidator;
 import org.elasticsearch.index.mapper.SourceFieldMetrics;
 import org.elasticsearch.index.search.stats.ShardSearchPhaseAPMMetrics;
+import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.SearchOperationListener;
 import org.elasticsearch.indices.ExecutorSelector;
 import org.elasticsearch.indices.IndicesModule;
@@ -164,7 +164,6 @@ import org.elasticsearch.indices.breaker.CircuitBreakerMetrics;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.indices.breaker.NoneCircuitBreakerService;
-import org.elasticsearch.indices.cluster.IndicesClusterStateService;
 import org.elasticsearch.indices.recovery.CompositeRecoverySchedulingListener;
 import org.elasticsearch.indices.recovery.PeerRecoverySourceService;
 import org.elasticsearch.indices.recovery.PeerRecoveryTargetService;
@@ -306,7 +305,6 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
-import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -1076,7 +1074,12 @@ class NodeConstruction {
         );
 
         final IndexingPressure indexingLimits = new IndexingPressure(settings);
-        final EscfBulkService escfBulkService = new EscfBulkService(indexingLimits, threadPool.generic(), bigArrays.bytesRefRecycler());
+        final EscfBulkService escfBulkService = new EscfBulkService(
+            indexingLimits,
+            threadPool.generic(),
+            bigArrays.bytesRefRecycler(),
+            threadPool.info(ThreadPool.Names.WRITE).getMax()
+        );
 
         final var linkedProjectConfigService = pluginsService.loadSingletonServiceProvider(
             LinkedProjectConfigService.Provider.class,
@@ -1119,6 +1122,26 @@ class NodeConstruction {
         modules.bindToInstance(TimeSeriesEligibleWriteWindowLocator.class, timeSeriesEligibleWriteWindowLocator);
 
         final UsageService usageService = createUsageService();
+        AtomicReference<OnlinePrewarmingService> onlinePrewarmingServiceRef = new AtomicReference<>();
+        OnlinePrewarmingService pluginOnlinePrewarmingService = new OnlinePrewarmingService() {
+            private OnlinePrewarmingService delegate() {
+                OnlinePrewarmingService service = onlinePrewarmingServiceRef.get();
+                if (service == null) {
+                    throw new AssertionError("OnlinePrewarmingService is not initialized yet");
+                }
+                return service;
+            }
+
+            @Override
+            public void prewarm(IndexShard indexShard) {
+                delegate().prewarm(indexShard);
+            }
+
+            @Override
+            public void prewarmResource(String resourceType, String resourceId, Runnable trigger) {
+                delegate().prewarmResource(resourceType, resourceId, trigger);
+            }
+        };
 
         PluginServiceInstances pluginServices = new PluginServiceInstances(
             client,
@@ -1152,7 +1175,8 @@ class NodeConstruction {
             taskLifecycleManager,
             dlmErrorStore,
             ipLocationService,
-            usageService
+            usageService,
+            pluginOnlinePrewarmingService
         );
 
         Collection<?> pluginComponents = pluginsService.flatMap(plugin -> {
@@ -1399,6 +1423,7 @@ class NodeConstruction {
             OnlinePrewarmingServiceProvider.class,
             () -> OnlinePrewarmingServiceProvider.DEFAULT
         ).create(clusterService.getSettings(), threadPool, clusterService, telemetryProvider);
+        onlinePrewarmingServiceRef.set(onlinePrewarmingService);
         final SearchService searchService = serviceProvider.newSearchService(
             pluginsService,
             clusterService,
@@ -1440,7 +1465,6 @@ class NodeConstruction {
             )
         );
 
-        final SetOnce<IndicesClusterStateService> indicesClusterStateServiceRef = new SetOnce<>();
         modules.add(
             loadPluginShutdownService(clusterService),
             loadDiagnosticServices(
@@ -1452,8 +1476,7 @@ class NodeConstruction {
                 telemetryProvider,
                 repositoriesService,
                 fileSettingsHealthTracker,
-                projectResolver,
-                indicesClusterStateServiceRef::get
+                projectResolver
             )
         );
 
@@ -1594,7 +1617,6 @@ class NodeConstruction {
         }
 
         injector = modules.createInjector();
-        indicesClusterStateServiceRef.set(injector.getInstance(IndicesClusterStateService.class));
 
         postInjection(clusterModule, actionModule, clusterService, transportService, featureService);
     }
@@ -1692,8 +1714,7 @@ class NodeConstruction {
         TelemetryProvider telemetryProvider,
         RepositoriesService repositoriesService,
         FileSettingsHealthTracker fileSettingsHealthTracker,
-        ProjectResolver projectResolver,
-        Supplier<IndicesClusterStateService> indicesClusterStateService
+        ProjectResolver projectResolver
     ) {
 
         MasterHistoryService masterHistoryService = new MasterHistoryService(transportService, threadPool, clusterService);
@@ -1730,8 +1751,7 @@ class NodeConstruction {
         List<HealthTracker<?>> healthTrackers = List.of(
             new DiskHealthTracker(nodeService, clusterService),
             new RepositoriesHealthTracker(repositoriesService, projectResolver),
-            fileSettingsHealthTracker,
-            new LocalRecoveryRetriesHealthTracker(clusterService, indicesClusterStateService)
+            fileSettingsHealthTracker
         );
         LocalHealthMonitor localHealthMonitor = LocalHealthMonitor.create(settings, clusterService, threadPool, client, healthTrackers);
         HealthInfoCache nodeHealthOverview = HealthInfoCache.create(clusterService);

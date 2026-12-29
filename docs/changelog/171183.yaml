@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171183
+summary: Partition grouped VALUES aggregations in parallel
+type: enhancement

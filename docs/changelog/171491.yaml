@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 171394
+pr: 171491
+summary: Reuse complete listing across scan phases
+type: bug

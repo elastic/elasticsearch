@@ -37,6 +37,57 @@ public class LogicalPlanOptimizerGoldenTests extends UnmappedGoldenTestCase {
             """, STAGES);
     }
 
+    /**
+     * The runtime {@code MATCH} on a column of the lookup index stays above the join and adds to {@code _score} there, so the
+     * {@code _score} filter stays above the join with it to see that score.
+     */
+    public void testScoreFilterStaysAboveLookupJoinWithSearch() {
+        runGoldenTest("""
+            FROM employees METADATA _score
+            | EVAL language_code = languages
+            | LOOKUP JOIN languages_lookup ON language_code
+            | WHERE MATCH(TO_TEXT(language_name), "French") AND _score > 0
+            """, STAGES);
+    }
+
+    /**
+     * Without a search above the join, nothing adds to {@code _score} there, so the {@code _score} filter is still pushed below it.
+     */
+    public void testScoreFilterIsPushedBelowLookupJoinWithoutSearch() {
+        runGoldenTest("""
+            FROM employees METADATA _score
+            | EVAL language_code = languages
+            | LOOKUP JOIN languages_lookup ON language_code
+            | WHERE language_name == "French" AND _score > 0
+            """, STAGES);
+    }
+
+    /**
+     * Only the {@code _score} filter stays above the join with the search: the other filters on the left side are still pushed below
+     * the join, and the filter on the lookup index is still copied into its side.
+     */
+    public void testOnlyScoreFilterStaysAboveLookupJoinWithSearch() {
+        runGoldenTest("""
+            FROM employees METADATA _score
+            | EVAL language_code = languages
+            | LOOKUP JOIN languages_lookup ON language_code
+            | WHERE MATCH(TO_TEXT(language_name), "French") AND _score > 0
+                AND emp_no > 10003 AND gender == "M" AND language_name != "German"
+            """, STAGES);
+    }
+
+    /**
+     * Filters on the INLINE STATS groupings can be pushed below the join, but the runtime {@code MATCH} stays above it, so the
+     * {@code _score} filter stays above with it to see that score. The filter on the other grouping is still pushed below.
+     */
+    public void testScoreFilterOnInlineStatsGroupingStaysAboveWithSearch() {
+        runGoldenTest("""
+            FROM employees METADATA _score
+            | INLINE STATS c = COUNT(*) BY _score, gender
+            | WHERE MATCH(TO_TEXT(first_name), "Georgi") AND _score > 0 AND gender == "M"
+            """, STAGES);
+    }
+
     public void testEnrichNullMatchField() throws Exception {
         runTestsNullifyOnly("""
             FROM employees

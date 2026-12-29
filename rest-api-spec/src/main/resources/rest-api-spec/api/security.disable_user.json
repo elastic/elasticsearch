@@ -1,7 +1,7 @@
 {
   "security.disable_user": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-disable-user",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-disable-user",
       "description": "Disable users"
     },
     "stability": "stable",

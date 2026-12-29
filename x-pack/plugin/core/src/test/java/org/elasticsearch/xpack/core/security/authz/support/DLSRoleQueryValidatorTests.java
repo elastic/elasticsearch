@@ -17,6 +17,8 @@ import org.elasticsearch.index.query.GeoShapeQueryBuilder;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.TermsQueryBuilder;
+import org.elasticsearch.index.query.bitmapterms.BitmapPlugin;
+import org.elasticsearch.index.query.bitmapterms.BitmapTermsQueryBuilder;
 import org.elasticsearch.index.query.functionscore.FunctionScoreQueryBuilder;
 import org.elasticsearch.indices.TermsLookup;
 import org.elasticsearch.join.ParentJoinPlugin;
@@ -35,7 +37,7 @@ import static org.hamcrest.Matchers.is;
 public class DLSRoleQueryValidatorTests extends ESTestCase {
 
     private static final NamedXContentRegistry XCONTENT_REGISTRY = new NamedXContentRegistry(
-        new SearchModule(Settings.EMPTY, List.of(new ParentJoinPlugin())).getNamedXContents()
+        new SearchModule(Settings.EMPTY, List.of(new ParentJoinPlugin(), new BitmapPlugin())).getNamedXContents()
     );
 
     public void testVerifyRoleQuery() throws Exception {
@@ -100,6 +102,27 @@ public class DLSRoleQueryValidatorTests extends ESTestCase {
             () -> DLSRoleQueryValidator.evaluateAndVerifyRoleQuery(Strings.toString(queryBuilder9), XCONTENT_REGISTRY)
         );
         assertThat(e.getMessage(), equalTo("geoshape query referring to indexed shapes isn't supported as part of a role query"));
+    }
+
+    public void testBitmapTermsLookupIsRejected() throws Exception {
+        // an inline bitmap is allowed in a role query
+        QueryBuilder inline = new BitmapTermsQueryBuilder("field", "OjAAAAEAAAAAAAAAEAAAAAEA");
+        DLSRoleQueryValidator.evaluateAndVerifyRoleQuery(Strings.toString(inline), XCONTENT_REGISTRY);
+
+        // a lookup needs a fetch during rewrite, which role queries don't have
+        QueryBuilder lookup = new BitmapTermsQueryBuilder("field", new TermsLookup("_index", "_id", "_path", BitmapTermsQueryBuilder.NAME));
+        Exception e = expectThrows(
+            IllegalArgumentException.class,
+            () -> DLSRoleQueryValidator.evaluateAndVerifyRoleQuery(Strings.toString(lookup), XCONTENT_REGISTRY)
+        );
+        assertThat(e.getMessage(), equalTo("bitmap_terms query with lookup isn't supported as part of a role query"));
+
+        QueryBuilder nested = new BoolQueryBuilder().filter(lookup);
+        e = expectThrows(
+            IllegalArgumentException.class,
+            () -> DLSRoleQueryValidator.evaluateAndVerifyRoleQuery(Strings.toString(nested), XCONTENT_REGISTRY)
+        );
+        assertThat(e.getCause().getMessage(), equalTo("bitmap_terms query with lookup isn't supported as part of a role query"));
     }
 
     public void testHasStoredScript() throws IOException {

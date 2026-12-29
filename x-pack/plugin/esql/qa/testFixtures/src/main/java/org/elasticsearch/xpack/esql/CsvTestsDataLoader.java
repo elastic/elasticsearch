@@ -173,6 +173,7 @@ public class CsvTestsDataLoader {
             "lookup-settings.json"
         ),
         new TestDataset("ul_logs"),
+        new TestDataset("mv_ports"),
         new TestDataset("sample_data"),
         new TestDataset("sample_data").withIndex("cloned_sample_data"),
         new TestDataset("partial_mapping_sample_data"),
@@ -213,6 +214,7 @@ public class CsvTestsDataLoader {
         new TestDataset("flattened_paths_lookup", "mapping-flattened_paths_lookup.json", "flattened_paths_lookup.csv").withSetting(
             "lookup-settings.json"
         ),
+        new TestDataset("flattened_odd_keys", "mapping-flattened_odd_keys.json", "flattened_odd_keys.csv"),
         new TestDataset("unmapped_compound_outputs", "mapping-unmapped_compound_outputs.json", "unmapped_compound_outputs.csv"),
         new TestDataset("unmapped_compound_inputs", "mapping-unmapped_compound_inputs.json", "unmapped_compound_inputs.csv"),
         // Four indices that give the same conceptual "unmapped" field a different shape each, for LOAD_ALL multi-index expansion:
@@ -482,6 +484,7 @@ public class CsvTestsDataLoader {
             "multi_column_joinable_lookup.csv",
             "lookup-settings.json"
         ),
+        new TestDataset("range_bounds_lookup").withSetting("lookup-settings.json"),
         new TestDataset("exp_histo_sample", "exp_histo_sample-mappings.json", "exp_histo_sample.csv", "exp_histo_sample-settings.json")
             .withRequiredCapabilities(EsqlCapabilities.Cap.EXPONENTIAL_HISTOGRAM_TECH_PREVIEW),
         new TestDataset("tdigest_standard_index").withRequiredCapabilities(EsqlCapabilities.Cap.TDIGEST_TECH_PREVIEW),
@@ -513,6 +516,7 @@ public class CsvTestsDataLoader {
             "settings-histogram_time_series_index.json"
         ).withRequiredCapabilities(EsqlCapabilities.Cap.HISTOGRAM_RELEASE_VERSION),
         new TestDataset("many_numbers").withSetting("many_numbers-settings.json"),
+        new TestDataset("few_series").withSetting("few_series-settings.json").withGeneratedData(FewSeriesData::generate),
         new TestDataset("many_series").withSetting("many_series-settings.json").withGeneratedData(ManySeriesData::generate),
         new TestDataset("mmr_text_vector_keyword"),
         new TestDataset("json_logs"),
@@ -571,7 +575,8 @@ public class CsvTestsDataLoader {
         new EnrichConfig("city_boundaries", "enrich-policy-city_boundaries.json", "airport_city_boundaries"),
         new EnrichConfig("city_airports", "enrich-policy-city_airports.json", "airport_city_boundaries"),
         new EnrichConfig("city_locations", "enrich-policy-city_locations.json", "airport_city_boundaries"),
-        new EnrichConfig("colors_policy", "enrich-policy-colors_cmyk.json", "colors_cmyk")
+        new EnrichConfig("colors_policy", "enrich-policy-colors_cmyk.json", "colors_cmyk"),
+        new EnrichConfig("flattened_attributes_policy", "enrich-policy-flattened_attributes.json", "flattened_paths_lookup")
     ).collect(toMap(EnrichConfig::policyName, Function.identity()));
 
     public static final Map<String, InferenceConfig> INFERENCE_CONFIGS = Stream.of(
@@ -579,7 +584,8 @@ public class CsvTestsDataLoader {
         new InferenceConfig("test_dense_inference", TaskType.TEXT_EMBEDDING),
         new InferenceConfig("test_embedding_inference", TaskType.EMBEDDING),
         new InferenceConfig("test_reranker", TaskType.RERANK),
-        new InferenceConfig("test_completion", TaskType.COMPLETION)
+        new InferenceConfig("test_completion", TaskType.COMPLETION),
+        new InferenceConfig("test_decision", TaskType.DECISION)
     ).collect(toMap(InferenceConfig::id, Function.identity()));
 
     public static final Map<String, ViewConfig> VIEW_CONFIGS = Stream.of(
@@ -591,6 +597,7 @@ public class CsvTestsDataLoader {
         new ViewConfig("employees_not_rehired"),
         new ViewConfig("employees_all"),
         new ViewConfig("fillnull_employees", List.of(EsqlCapabilities.Cap.FILLNULL)),
+        new ViewConfig("eql_test_processes", List.of(EsqlCapabilities.Cap.EQL_COMMAND)),
         new ViewConfig("employees_extra"),
         new ViewConfig("employees_via_alias"),
         new ViewConfig("partial_mapping_view"),

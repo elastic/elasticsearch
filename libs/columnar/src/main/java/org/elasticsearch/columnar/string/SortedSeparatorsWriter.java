@@ -11,11 +11,8 @@ package org.elasticsearch.columnar.string;
 
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
-import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.BytesRef;
-import org.apache.lucene.util.BytesRefBuilder;
-import org.apache.lucene.util.IOUtils;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -27,102 +24,74 @@ import java.util.Arrays;
  */
 final class SortedSeparatorsWriter implements PlainSkipKind.Writer {
 
-    private final Directory directory;
-    private final IndexOutput directoryOutput;
-    private final IndexOutput payloadOutput;
+    private final StagedRegionFiles staged;
+    private final SlotSequence slots = new SlotSequence();
     private final long numValues;
-    private final BytesRefBuilder previous = new BytesRefBuilder();
+    private final ValueOrder order = new ValueOrder();
     private long[] waitingSlots = new long[8];
     private int[] waitingDocs = new int[8];
     private int waiting;
-    private boolean hasPrevious;
-    private int direction;
-    private boolean unordered;
-    private int ownerChunk = -1;
-    private long nextAddress;
     private int entriesWritten;
-    private boolean outputsClosed;
 
     SortedSeparatorsWriter(Directory directory, IOContext context, String dataName, long numValues) throws IOException {
-        this.directory = directory;
         this.numValues = numValues;
-        this.directoryOutput = directory.createTempOutput(dataName, "columnar-plain-separators-directory", context);
-        IndexOutput payload = null;
-        try {
-            payload = directory.createTempOutput(dataName, "columnar-plain-separators-payload", context);
-        } finally {
-            if (payload == null) {
-                IOUtils.closeWhileHandlingException(directoryOutput);
-                IOUtils.deleteFilesIgnoringExceptions(directory, directoryOutput.getName());
-            }
-        }
-        this.payloadOutput = payload;
+        this.staged = StagedRegionFiles.create(
+            directory,
+            context,
+            dataName,
+            "columnar-plain-separators-directory",
+            "columnar-plain-separators-payload"
+        );
     }
 
     @Override
     public void add(long address, int doc, int chunk, BytesRef value, boolean repeat) throws IOException {
-        if (address != nextAddress) {
-            throw new IllegalStateException("slot [" + address + "] arrived when [" + nextAddress + "] was expected");
-        }
-        if (chunk < ownerChunk) {
-            throw new IllegalStateException("slot [" + address + "] is owned by the chunk [" + chunk + "] after [" + ownerChunk + "]");
-        }
-        nextAddress++;
-        if (unordered) {
+        final boolean opensChunk = slots.take(address, chunk);
+        if (order.ordered() == false) {
             return;
         }
-        if (chunk != ownerChunk) {
+        if (opensChunk) {
             startEntry(address, doc);
-            ownerChunk = chunk;
         }
         if (value == null) {
             return;
         }
-        if (repeat == false && inOrder(value) == false) {
-            unordered = true;
+        if (repeat == false && order.accept(value) == false) {
             waiting = 0;
             return;
         }
         if (waiting > 0) {
             flushWaiting(writeSeparator(value));
         }
-        if (repeat == false) {
-            previous.copyBytes(value);
-            hasPrevious = true;
-        }
     }
 
     @Override
-    public void addRepeat(long address, int doc, int chunk) throws IOException {
-        assert hasPrevious : "only a value can be repeated";
-        add(address, doc, chunk, previous.get(), true);
+    public void addRepeat(long address, int doc, int chunk, BytesRef previous) throws IOException {
+        assert order.ordered() == false || (order.hasValue() && order.last().bytesEquals(previous)) : "not the value before";
+        add(address, doc, chunk, previous, true);
     }
 
     @Override
     public boolean ascending() {
-        return unordered == false && direction >= 0;
+        return order.ascending();
     }
 
     @Override
-    public StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex) throws IOException {
-        if (nextAddress != numValues) {
-            throw new IllegalStateException("took [" + nextAddress + "] slots for [" + numValues + "] expected");
-        }
-        if (unordered || hasPrevious == false) {
+    public StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex, boolean searchBisects) throws IOException {
+        slots.requireAll(numValues);
+        if (order.ordered() == false || order.hasValue() == false) {
             close();
             return null;
         }
-        final long endOffset = writeSeparator(previous.get());
+        final long endOffset = writeSeparator(order.last());
         flushWaiting(endOffset);
         assert entriesWritten > 0 : "a column with a value has an entry";
-        final long payloadLength = payloadOutput.getFilePointer();
-        closeOutputs();
+        final long payloadLength = staged.payload().getFilePointer();
         final long offset = skipIndex.getFilePointer();
         try {
-            skipIndex.writeByte(direction < 0 ? SortedSeparatorsSkip.DESCENDING : SortedSeparatorsSkip.ASCENDING);
+            skipIndex.writeByte(order.descending() ? SortedSeparatorsSkip.DESCENDING : SortedSeparatorsSkip.ASCENDING);
             skipIndex.writeLong(endOffset);
-            append(directoryOutput.getName(), skipIndex);
-            append(payloadOutput.getName(), skipIndex);
+            staged.appendTo(skipIndex);
         } finally {
             close();
         }
@@ -131,27 +100,7 @@ final class SortedSeparatorsWriter implements PlainSkipKind.Writer {
 
     @Override
     public void close() throws IOException {
-        try {
-            closeOutputs();
-        } finally {
-            IOUtils.deleteFilesIgnoringExceptions(directory, directoryOutput.getName(), payloadOutput.getName());
-        }
-    }
-
-    /** Whether {@code value} keeps the values seen so far in one order, which it fixes the first time they differ. */
-    private boolean inOrder(BytesRef value) {
-        if (hasPrevious == false) {
-            return true;
-        }
-        final int comparison = value.compareTo(previous.get());
-        if (comparison == 0) {
-            return true;
-        }
-        final int step = comparison > 0 ? 1 : -1;
-        if (direction == 0) {
-            direction = step;
-        }
-        return direction == step;
+        staged.close();
     }
 
     private void startEntry(long slot, int doc) {
@@ -165,32 +114,20 @@ final class SortedSeparatorsWriter implements PlainSkipKind.Writer {
     }
 
     private long writeSeparator(BytesRef value) throws IOException {
-        final long offset = payloadOutput.getFilePointer();
-        payloadOutput.writeInt(value.length);
-        payloadOutput.writeBytes(value.bytes, value.offset, value.length);
+        final long offset = staged.payload().getFilePointer();
+        staged.payload().writeInt(value.length);
+        staged.payload().writeBytes(value.bytes, value.offset, value.length);
         return offset;
     }
 
     private void flushWaiting(long separatorOffset) throws IOException {
         for (int i = 0; i < waiting; i++) {
-            directoryOutput.writeLong(waitingSlots[i]);
-            directoryOutput.writeInt(waitingDocs[i]);
-            directoryOutput.writeLong(separatorOffset);
+            staged.directory().writeLong(waitingSlots[i]);
+            staged.directory().writeInt(waitingDocs[i]);
+            staged.directory().writeLong(separatorOffset);
             entriesWritten++;
         }
         waiting = 0;
     }
 
-    private void append(String staged, IndexOutput skipIndex) throws IOException {
-        try (IndexInput in = directory.openInput(staged, IOContext.READONCE)) {
-            skipIndex.copyBytes(in, in.length());
-        }
-    }
-
-    private void closeOutputs() throws IOException {
-        if (outputsClosed == false) {
-            outputsClosed = true;
-            IOUtils.close(directoryOutput, payloadOutput);
-        }
-    }
 }

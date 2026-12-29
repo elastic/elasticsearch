@@ -186,7 +186,8 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     /** A copy of a collection made in the same EVAL as the predicate is the collection the predicate reads. */
     public void testPredicateAfterAMergeReadsACopyMadeInTheSameEval() {
         LogicalPlan plan = nestedAnalyzer().query(
-            "FROM ne | FORK (WHERE id == \"1\") (WHERE id != \"1\") | EVAL items = events, hit = NESTED_ANY(items.start > 20) | KEEP id, hit"
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id != \"1\")"
+                + " | EVAL items = events, hit = NESTED_ANY(items.start > 20) | KEEP id, hit"
         );
         List<MergedNestedPredicate> predicates = new ArrayList<>();
         plan.forEachExpressionDown(MergedNestedPredicate.class, predicates::add);

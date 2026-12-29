@@ -25,6 +25,10 @@ setup:
 
 ---
 "regexp query reads ~ as complement by default":
+  - requires:
+      cluster_features: "gte_v9.0.0"
+      reason: "8.x nodes send the Lucene 9 complement flag, which newer nodes do not read"
+
   # ~ applies to the next item, so a~bc matches a, anything but b, then c
   - do:
       search:

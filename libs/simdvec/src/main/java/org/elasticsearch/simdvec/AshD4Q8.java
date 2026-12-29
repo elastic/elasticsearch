@@ -62,22 +62,7 @@ public final class AshD4Q8 {
      * padded copy of the levels.
      */
     public static void packRow(byte[] levels, int offset, int nDims, byte[] out, int outOffset) {
-        int half = rowBytes(nDims);
-        // byte i: dimension i in the high nibble, half + i in the low nibble
-        for (int i = 0; i < half; i++) {
-            int hi = level(levels, offset, nDims, i);
-            int lo = level(levels, offset, nDims, half + i);
-            out[outOffset + i] = (byte) ((hi << BITS_PER_DIM) | lo);
-        }
-    }
-
-    private static int level(byte[] levels, int offset, int nDims, int dim) {
-        if (dim >= nDims) {
-            return 0;
-        }
-        int level = levels[offset + dim] & 0xFF;
-        assert level <= MAX_LEVEL : "level " + level + " does not fit in " + BITS_PER_DIM + " bits";
-        return level;
+        ESVectorUtil.packD4Q8Row(levels, offset, nDims, out, outOffset);
     }
 
     /** Quantizes the projected query {@code q} of {@code nDims} dimensions, see the class documentation. */

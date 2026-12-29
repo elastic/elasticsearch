@@ -14,6 +14,7 @@ import org.apache.lucene.util.BitUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.Constants;
 import org.apache.lucene.util.VectorUtil;
+import org.elasticsearch.simdvec.AshD4Q8;
 import org.elasticsearch.simdvec.BFloat16Support;
 import org.elasticsearch.simdvec.MathUtils;
 import org.elasticsearch.simdvec.MultiBFloat16VectorsSource;
@@ -555,6 +556,42 @@ public final class DefaultESVectorUtilSupport implements ESVectorUtilSupport {
         }
         packed[index] = (byte) lowerByte;
         packed[index + packed.length / 2] = (byte) upperByte;
+    }
+
+    @Override
+    public void packD4Q8Row(byte[] levels, int offset, int nDims, byte[] out, int outOffset) {
+        packD4Q8Row(levels, offset, nDims, out, outOffset, 0);
+    }
+
+    static void packD4Q8Row(byte[] levels, int offset, int nDims, byte[] out, int outOffset, int start) {
+        int half = AshD4Q8.rowBytes(nDims);
+        int i = start;
+        for (; i < nDims / 2; i++) {
+            out[outOffset + i] = (byte) ((levels[offset + i] << 4) | levels[offset + half + i]);
+        }
+        if (i < half) {
+            out[outOffset + i] = (byte) (levels[offset + i] << 4);
+        }
+    }
+
+    @Override
+    public void packFastScanBlock(byte[] levels, int count, int nDims, int bitsPerDim, byte[] out) {
+        for (int i = 0; i < count; i++) {
+            packFastScanTail(levels, i * nDims, nDims, bitsPerDim, out, i, count);
+        }
+    }
+
+    static void packFastScanTail(byte[] levels, int offset, int length, int bitsPerDim, byte[] out, int outOffset, int stride) {
+        // Each pair holds 8 one-bit or 4 two-bit levels, least significant first. Missing levels stay zero.
+        int dimsPerPair = Byte.SIZE / bitsPerDim;
+        for (int d = 0; d < length; d += dimsPerPair) {
+            int pair = 0;
+            for (int j = 0; j < dimsPerPair && d + j < length; j++) {
+                pair |= levels[offset + d + j] << (j * bitsPerDim);
+            }
+            out[outOffset] = (byte) pair;
+            outOffset += stride;
+        }
     }
 
     @Override

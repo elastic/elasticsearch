@@ -25,6 +25,7 @@ import org.apache.lucene.util.BitUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.Constants;
 import org.apache.lucene.util.VectorUtil;
+import org.elasticsearch.simdvec.AshD4Q8;
 import org.elasticsearch.simdvec.MathUtils;
 import org.elasticsearch.simdvec.MultiBFloat16VectorsSource;
 import org.elasticsearch.simdvec.MultiByteVectorsSource;
@@ -1929,6 +1930,48 @@ public sealed class PanamaESVectorUtilSupport implements ESVectorUtilSupport per
         distances[1] = sqDist1 + soarLambda * proj1 * proj1 / rnorm;
         distances[2] = sqDist2 + soarLambda * proj2 * proj2 / rnorm;
         distances[3] = sqDist3 + soarLambda * proj3 * proj3 / rnorm;
+    }
+
+    @Override
+    public void packD4Q8Row(byte[] levels, int offset, int nDims, byte[] out, int outOffset) {
+        int half = AshD4Q8.rowBytes(nDims);
+        int limit = HAS_FAST_INTEGER_VECTORS ? BYTE_SPECIES.loopBound(nDims / 2) : 0;
+        for (int i = 0; i < limit; i += BYTE_SPECIES.length()) {
+            ByteVector hi = ByteVector.fromArray(BYTE_SPECIES, levels, offset + i);
+            ByteVector lo = ByteVector.fromArray(BYTE_SPECIES, levels, offset + half + i);
+            hi.lanewise(LSHL, 4).or(lo).intoArray(out, outOffset + i);
+        }
+        DefaultESVectorUtilSupport.packD4Q8Row(levels, offset, nDims, out, outOffset, limit);
+    }
+
+    @Override
+    public void packFastScanBlock(byte[] levels, int count, int nDims, int bitsPerDim, byte[] out) {
+        // At most 32 two-bit levels fit in a long.
+        var species = VECTOR_BITSIZE >= 256 ? BYTE_SPECIES_256 : BYTE_SPECIES_128;
+        int limit = HAS_FAST_INTEGER_VECTORS ? species.loopBound(nDims) : 0;
+        int pairs = species.length() * bitsPerDim / Byte.SIZE;
+        for (int i = 0; i < count; i++) {
+            int base = i * nDims;
+            int dest = i;
+            for (int d = 0; d < limit; d += species.length()) {
+                ByteVector v = ByteVector.fromArray(species, levels, base + d);
+                long packed;
+                if (bitsPerDim == 1) {
+                    packed = v.eq((byte) 1).toLong();
+                } else {
+                    // Interleave the two bit planes, with dimension zero in the least significant bits.
+                    long low = v.and((byte) 1).eq((byte) 1).toLong();
+                    long high = v.and((byte) 2).eq((byte) 2).toLong();
+                    packed = Long.expand(low, 0x5555555555555555L) | Long.expand(high, 0xAAAAAAAAAAAAAAAAL);
+                }
+                for (int p = 0; p < pairs; p++) {
+                    out[dest] = (byte) packed;
+                    dest += count;
+                    packed >>>= Byte.SIZE;
+                }
+            }
+            DefaultESVectorUtilSupport.packFastScanTail(levels, base + limit, nDims - limit, bitsPerDim, out, dest, count);
+        }
     }
 
     private static final IntVector SHIFTS_256;

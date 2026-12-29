@@ -786,6 +786,24 @@ public class ESVectorUtil {
         }
     }
 
+    static void packD4Q8Row(byte[] levels, int offset, int nDims, byte[] out, int outOffset) {
+        assert validLevels(levels, offset, nDims, AshD4Q8.BITS_PER_DIM);
+        IMPL.packD4Q8Row(levels, offset, nDims, out, outOffset);
+    }
+
+    static void packFastScanBlock(byte[] levels, int count, int nDims, int bitsPerDim, byte[] out) {
+        assert validLevels(levels, 0, count * nDims, bitsPerDim);
+        IMPL.packFastScanBlock(levels, count, nDims, bitsPerDim, out);
+    }
+
+    private static boolean validLevels(byte[] levels, int offset, int length, int bitsPerDim) {
+        for (int i = 0; i < length; i++) {
+            int level = Byte.toUnsignedInt(levels[offset + i]);
+            assert level < (1 << bitsPerDim) : "level " + level + " does not fit in " + bitsPerDim + " bits";
+        }
+        return true;
+    }
+
     /**
      * Packs the provided int array populated with "0" and "1" values into a byte array.
      *

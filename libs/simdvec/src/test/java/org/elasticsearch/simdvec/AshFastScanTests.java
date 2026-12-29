@@ -17,6 +17,27 @@ import static org.hamcrest.Matchers.equalTo;
 
 public class AshFastScanTests extends ESTestCase {
 
+    /** Construct the interleaved codes one dimension at a time, including partially filled pairs and blocks. */
+    public void testPackBlock() {
+        for (int bits : new int[] { 1, 2 }) {
+            for (int count : new int[] { 1, randomIntBetween(2, AshFastScan.BLOCK_SIZE - 1), AshFastScan.BLOCK_SIZE }) {
+                for (int nDims : new int[] { 1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, randomIntBetween(66, 1024) }) {
+                    byte[] levels = AshTestUtils.randomLevels(random(), count * nDims, bits);
+                    byte[] expected = new byte[count * AshFastScan.pairs(nDims, bits)];
+                    for (int i = 0; i < count; i++) {
+                        for (int d = 0; d < nDims; d++) {
+                            int bit = d * bits;
+                            expected[bit / Byte.SIZE * count + i] |= (byte) (levels[i * nDims + d] << (bit % Byte.SIZE));
+                        }
+                    }
+                    byte[] block = randomByteArrayOfLength(expected.length);
+                    AshFastScan.packBlock(levels, count, nDims, bits, block);
+                    assertArrayEquals(expected, block);
+                }
+            }
+        }
+    }
+
     /** A vector's raw score maps back to the dot product of the query with its centered levels, to within the table rounding. */
     public void testTablesApproximateDotProduct() {
         int bitsPerDim = randomFrom(1, 2);

@@ -147,6 +147,12 @@ public interface ESVectorUtilSupport {
         float[] distances
     );
 
+    /** Packs the two halves of a D4Q8 row into high and low nibbles, padding the final low nibble with zero. */
+    void packD4Q8Row(byte[] levels, int offset, int nDims, byte[] out, int outOffset);
+
+    /** Packs one- or two-bit levels into FastScan codes, interleaved by pair across the vectors in a block. */
+    void packFastScanBlock(byte[] levels, int count, int nDims, int bitsPerDim, byte[] out);
+
     void pack1BitValues(int[] vector, byte[] packed);
 
     void stride2BitValues(int[] vector, byte[] packed);

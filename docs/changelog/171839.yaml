@@ -1,0 +1,5 @@
+area: Inference
+issues: []
+pr: 171839
+summary: Add OpenAI Responses API support to the openai inference service
+type: enhancement

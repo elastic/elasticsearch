@@ -1,0 +1,4 @@
+area: Search
+pr: 170661
+summary: Reject slice indices with `index.routing_partition_size` above 1
+type: bug

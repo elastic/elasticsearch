@@ -507,6 +507,10 @@ public final class DataStream implements SimpleDiffable<DataStream>, ToXContentO
      * {@code index.slice.enabled} is final per index, and a data stream mixing indices with and without slices breaks slice writes
      * and searches. So when the template disagrees with the write index, the next backing index keeps the write index's value and
      * its routing requirement, which slices tie to {@code allow_custom_routing}.
+     * <p>
+     * New slice indices also reject {@code index.routing_partition_size} above 1, but a template stored before that rejection can still
+     * combine the two. So when the write index has slices, the next backing index uses a routing partition size of 1, or rollover
+     * would fail to create it.
      */
     public static ComposableIndexTemplate templateForNextBackingIndex(
         ProjectMetadata projectMetadata,
@@ -521,16 +525,28 @@ public final class DataStream implements SimpleDiffable<DataStream>, ToXContentO
             return template;
         }
         final boolean writeIndexSliceEnabled = IndexSettings.SLICE_ENABLED.get(writeIndexMetadata.getSettings());
-        final boolean templateSliceEnabled = IndexSettings.SLICE_ENABLED.get(
-            MetadataIndexTemplateService.resolveSettings(template, projectMetadata.componentTemplates())
-        );
-        if (writeIndexSliceEnabled == templateSliceEnabled) {
+        final Settings templateSettings = MetadataIndexTemplateService.resolveSettings(template, projectMetadata.componentTemplates());
+        final boolean templateSliceEnabled = IndexSettings.SLICE_ENABLED.get(templateSettings);
+        final boolean overrideSlice = writeIndexSliceEnabled != templateSliceEnabled;
+        final boolean overridePartitionSize = writeIndexSliceEnabled
+            && IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.get(templateSettings) > 1;
+        if (overrideSlice == false && overridePartitionSize == false) {
             return template;
+        }
+        final Settings.Builder overrides = Settings.builder();
+        if (overrideSlice) {
+            overrides.put(IndexSettings.SLICE_ENABLED.getKey(), writeIndexSliceEnabled);
+        }
+        if (overridePartitionSize) {
+            overrides.put(IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.getKey(), 1);
+        }
+        final ComposableIndexTemplate merged = template.mergeSettings(overrides.build());
+        if (overrideSlice == false) {
+            return merged;
         }
         final boolean writeIndexRequiresRouting = writeIndexMetadata.isRoutingRequired();
         final ComposableIndexTemplate.DataStreamTemplate dataStreamTemplate = template.getDataStreamTemplate();
-        return template.mergeSettings(Settings.builder().put(IndexSettings.SLICE_ENABLED.getKey(), writeIndexSliceEnabled).build())
-            .toBuilder()
+        return merged.toBuilder()
             .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate(dataStreamTemplate.isHidden(), writeIndexRequiresRouting))
             .build();
     }

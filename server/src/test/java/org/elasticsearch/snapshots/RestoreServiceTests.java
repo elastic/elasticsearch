@@ -42,6 +42,7 @@ import org.elasticsearch.cluster.routing.UnassignedInfo;
 import org.elasticsearch.cluster.routing.allocation.AllocationService;
 import org.elasticsearch.cluster.routing.allocation.decider.MaxRetryAllocationDecider;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
@@ -53,6 +54,7 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.index.Index;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.EmptySystemIndices;
@@ -156,6 +158,59 @@ public class RestoreServiceTests extends ESTestCase {
                 dataStreamName
             )
         );
+    }
+
+    /**
+     * Restore does not reject the settings of a snapshot index, so an index created before slices rejected routing partitioning
+     * restores as is. Restore settings that add the combination are rejected.
+     */
+    public void testRestoreSliceWithRoutingPartitionSize() {
+        Snapshot snapshot = new Snapshot(randomProjectIdOrDefault(), "repository", new SnapshotId("name", "uuid"));
+        IndexMetadata oldIndex = partitionedIndex(true);
+        IndexMetadata restored = RestoreService.updateIndexSettings(snapshot, oldIndex, Settings.EMPTY, Strings.EMPTY_ARRAY);
+        assertThat(restored.getRoutingPartitionSize(), equalTo(2));
+        assertThat(IndexSettings.SLICE_ENABLED.get(restored.getSettings()), equalTo(true));
+
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> RestoreService.updateIndexSettings(
+                snapshot,
+                partitionedIndex(false),
+                Settings.builder().put(IndexSettings.SLICE_ENABLED.getKey(), true).build(),
+                Strings.EMPTY_ARRAY
+            )
+        );
+        assertThat(e.getMessage(), containsString("[index.slice.enabled] is not supported together with [index.routing_partition_size=2]"));
+
+        // an old snapshot keeps its combination, but a restore request cannot change the routing partition size of it
+        e = expectThrows(
+            IllegalArgumentException.class,
+            () -> RestoreService.updateIndexSettings(
+                snapshot,
+                oldIndex,
+                Settings.builder().put(IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.getKey(), 3).build(),
+                Strings.EMPTY_ARRAY
+            )
+        );
+        assertThat(e.getMessage(), containsString("[index.slice.enabled] is not supported together with [index.routing_partition_size=3]"));
+
+        // ignoring either setting of the old snapshot removes the combination
+        restored = RestoreService.updateIndexSettings(
+            snapshot,
+            oldIndex,
+            Settings.EMPTY,
+            new String[] { IndexSettings.SLICE_ENABLED.getKey() }
+        );
+        assertThat(IndexSettings.SLICE_ENABLED.get(restored.getSettings()), equalTo(false));
+    }
+
+    private static IndexMetadata partitionedIndex(boolean sliceEnabled) {
+        return IndexMetadata.builder("partitioned")
+            .settings(
+                indexSettings(IndexVersion.current(), 3, 0).put(IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.getKey(), 2)
+                    .put(IndexSettings.SLICE_ENABLED.getKey(), sliceEnabled)
+            )
+            .build();
     }
 
     public void testKeepAliasesOfReplacedDataStreams() {

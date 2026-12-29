@@ -2248,7 +2248,8 @@ public final class RestoreService implements ClusterStateApplier {
      * Optionally updates index settings in indexMetadata by removing settings listed in ignoreSettings and
      * merging them with settings in changeSettings.
      */
-    private static IndexMetadata updateIndexSettings(
+    // package-private for unit testing
+    static IndexMetadata updateIndexSettings(
         Snapshot snapshot,
         IndexMetadata indexMetadata,
         Settings changeSettings,
@@ -2343,6 +2344,9 @@ public final class RestoreService implements ClusterStateApplier {
             }
         }
         settingsBuilder.remove(MetadataIndexStateService.VERIFIED_BEFORE_CLOSE_SETTING.getKey());
+        // The snapshot's own settings restore as is, even from an index created before slices rejected routing partitioning: only a
+        // combination that the restore request adds is rejected.
+        MetadataCreateIndexService.validateSliceRoutingPartitionSize(settingsBuilder.build(), settings);
         return builder.settings(settingsBuilder).build();
     }
 

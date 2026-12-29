@@ -3298,6 +3298,115 @@ public class DataStreamTests extends AbstractXContentSerializingTestCase<DataStr
         assertThat(dataStream.getEffectiveIndexTemplate(projectMetadataBuilder.build()), equalTo(expectedEffectiveTemplate));
     }
 
+    /**
+     * A template stored before slice indices rejected a routing partition size above 1 can still combine the two. When the write
+     * index has slices, the next backing index uses a routing partition size of 1, whether the template agrees with the write index
+     * on slices or not, and whether the partition size comes from the index template or a component template.
+     */
+    public void testTemplateForNextBackingIndexDropsRoutingPartitionSizeForSliceWriteIndex() {
+        for (boolean templateSliceEnabled : new boolean[] { true, false }) {
+            for (boolean partitionInComponentTemplate : new boolean[] { true, false }) {
+                ComposableIndexTemplate next = templateForNextBackingIndex(true, templateSliceEnabled, partitionInComponentTemplate);
+                Settings resolved = MetadataIndexTemplateService.resolveSettings(next, nextBackingIndexComponentTemplates());
+                String reason = "template slice [" + templateSliceEnabled + "], component [" + partitionInComponentTemplate + "]";
+                assertThat(reason, IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.get(resolved), equalTo(1));
+                assertThat(reason, IndexSettings.SLICE_ENABLED.get(resolved), is(true));
+                assertThat(reason, next.getDataStreamTemplate().isAllowCustomRouting(), is(true));
+            }
+        }
+    }
+
+    /**
+     * Without slices on the write index, the next backing index keeps the template's routing partition size.
+     */
+    public void testTemplateForNextBackingIndexKeepsRoutingPartitionSizeWithoutSliceWriteIndex() {
+        ComposableIndexTemplate template = nextBackingIndexTemplate(false, randomBoolean());
+        ComposableIndexTemplate next = DataStream.templateForNextBackingIndex(
+            nextBackingIndexProject(false, template),
+            nextBackingIndexDataStream(),
+            template
+        );
+        assertThat(next, sameInstance(template));
+
+        // a template with slices still loses them to match the write index, and keeps its partition size
+        next = templateForNextBackingIndex(false, true, randomBoolean());
+        Settings resolved = MetadataIndexTemplateService.resolveSettings(next, nextBackingIndexComponentTemplates());
+        assertThat(IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.get(resolved), equalTo(2));
+        assertThat(IndexSettings.SLICE_ENABLED.get(resolved), is(false));
+    }
+
+    private static ComposableIndexTemplate templateForNextBackingIndex(
+        boolean writeIndexSliceEnabled,
+        boolean templateSliceEnabled,
+        boolean partitionInComponentTemplate
+    ) {
+        ComposableIndexTemplate template = nextBackingIndexTemplate(templateSliceEnabled, partitionInComponentTemplate);
+        return DataStream.templateForNextBackingIndex(
+            nextBackingIndexProject(writeIndexSliceEnabled, template),
+            nextBackingIndexDataStream(),
+            template
+        );
+    }
+
+    private static final String NEXT_BACKING_INDEX_DATA_STREAM = "next-backing-index-ds";
+    private static final String NEXT_BACKING_INDEX_COMPONENT = "partitioned";
+
+    /**
+     * A template with {@code index.routing_partition_size: 2}, as stored before slice indices rejected it, in the index template itself
+     * or in a component template.
+     */
+    private static ComposableIndexTemplate nextBackingIndexTemplate(boolean templateSliceEnabled, boolean partitionInComponentTemplate) {
+        Settings.Builder settings = Settings.builder()
+            .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 3)
+            .put(IndexSettings.SLICE_ENABLED.getKey(), templateSliceEnabled);
+        if (partitionInComponentTemplate == false) {
+            settings.put(IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.getKey(), 2);
+        }
+        return ComposableIndexTemplate.builder()
+            .indexPatterns(List.of(NEXT_BACKING_INDEX_DATA_STREAM + "*"))
+            .template(Template.builder().settings(settings))
+            .componentTemplates(partitionInComponentTemplate ? List.of(NEXT_BACKING_INDEX_COMPONENT) : List.of())
+            .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate(false, templateSliceEnabled))
+            .build();
+    }
+
+    private static Map<String, ComponentTemplate> nextBackingIndexComponentTemplates() {
+        return Map.of(
+            NEXT_BACKING_INDEX_COMPONENT,
+            new ComponentTemplate(
+                Template.builder().settings(Settings.builder().put(IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.getKey(), 2)).build(),
+                null,
+                null
+            )
+        );
+    }
+
+    private static DataStream nextBackingIndexDataStream() {
+        return DataStreamTestHelper.newInstance(NEXT_BACKING_INDEX_DATA_STREAM, List.of(nextBackingIndexWriteIndex()));
+    }
+
+    private static Index nextBackingIndexWriteIndex() {
+        return new Index(DataStream.getDefaultBackingIndexName(NEXT_BACKING_INDEX_DATA_STREAM, 1), "write-index-uuid");
+    }
+
+    private static ProjectMetadata nextBackingIndexProject(boolean writeIndexSliceEnabled, ComposableIndexTemplate template) {
+        Index writeIndex = nextBackingIndexWriteIndex();
+        IndexMetadata writeIndexMetadata = IndexMetadata.builder(writeIndex.getName())
+            .settings(
+                settings(IndexVersion.current()).put(IndexMetadata.SETTING_INDEX_UUID, writeIndex.getUUID())
+                    .put(IndexSettings.SLICE_ENABLED.getKey(), writeIndexSliceEnabled)
+            )
+            .numberOfShards(3)
+            .numberOfReplicas(0)
+            .build();
+        return ProjectMetadata.builder(randomProjectIdOrDefault())
+            .put(writeIndexMetadata, false)
+            .indexTemplates(Map.of("template", template))
+            .componentTemplates(nextBackingIndexComponentTemplates())
+            .put(nextBackingIndexDataStream())
+            .build();
+    }
+
     private static CompressedXContent randomMappings() {
         try {
             return new CompressedXContent("{\"_doc\": {\"properties\":{\"" + randomAlphaOfLength(5) + "\":{\"type\":\"keyword\"}}}}");

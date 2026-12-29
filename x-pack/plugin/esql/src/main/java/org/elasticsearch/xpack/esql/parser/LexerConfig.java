@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.parser;
 
 import org.antlr.v4.runtime.CharStream;
+import org.antlr.v4.runtime.IntStream;
 import org.antlr.v4.runtime.Lexer;
 
 /**
@@ -84,5 +85,26 @@ public abstract class LexerConfig extends Lexer {
         _input.seek(_tokenStartCharIndex + charsToKeep);
         getInterpreter().setLine(_tokenStartLine);
         getInterpreter().setCharPositionInLine(_tokenStartCharPositionInLine + charsToKeep);
+    }
+
+    boolean startsSourceCommand() {
+        int next = _input.LA(1);
+        if (next == '(' || next == '[') {
+            return true;
+        }
+        if (next == '/') {
+            int afterNext = _input.LA(2);
+            return afterNext == '/' || afterNext == '*';
+        }
+        int i = 1;
+        while (isWhitespace(_input.LA(i))) {
+            i++;
+        }
+        int afterWhitespace = _input.LA(i);
+        return i > 1 && afterWhitespace != ',' && afterWhitespace != ')' && afterWhitespace != IntStream.EOF;
+    }
+
+    private static boolean isWhitespace(int c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
     }
 }

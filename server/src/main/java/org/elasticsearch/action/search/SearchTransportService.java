@@ -1043,14 +1043,8 @@ public class SearchTransportService {
             if (hasCoordinator && chunkWriter == null) {
                 final TransportVersion bwcVersion = channelVersion;
                 responseListener = responseListener.map(result -> {
-                    try {
-                        populateBwcLastChunkBytes(result, bwcVersion, searchService.getCircuitBreaker());
-                    } catch (Exception e) {
-                        // The mapped listener does not release the result when this fails, and a breaker trip can make it fail,
-                        // so release it here.
-                        result.decRef();
-                        throw e;
-                    }
+                    // The result is borrowed: the search service releases it once this listener completes, even if this throws
+                    populateBwcLastChunkBytes(result, bwcVersion, searchService.getCircuitBreaker());
                     return result;
                 });
             }

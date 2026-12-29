@@ -388,9 +388,10 @@ public class SearchTransportServiceTests extends ESTestCase {
 
     /**
      * When a coordinator asked for a chunked fetch but this node does a classic one, the hits are serialized a second time and that copy
-     * is charged to the request breaker. If the charge trips, the shard result is never sent, so the handler must release it itself.
+     * is charged to the request breaker. If the charge trips, the shard result is never sent and the failure goes back to the coordinator.
+     * The search service owns the result's reference, so the handler must not release it as well.
      */
-    public void testBreakerTripChargingBwcLastChunkReleasesShardResult() throws Exception {
+    public void testBreakerTripChargingBwcLastChunkFailsWithoutDoubleRelease() throws Exception {
         ThreadPool threadPool = new TestThreadPool(getTestName());
         MockTransportService transportService = MockTransportService.createNewService(
             Settings.EMPTY,
@@ -414,7 +415,8 @@ public class SearchTransportServiceTests extends ESTestCase {
             when(searchService.getFreeContextExecutor()).thenReturn(EsExecutors.DIRECT_EXECUTOR_SERVICE);
             doAnswer(invocation -> {
                 ActionListener<FetchSearchResult> listener = invocation.getArgument(3);
-                listener.onResponse(result);
+                // As SearchService does: the result is borrowed by the handler and released by the service once the listener completes
+                ActionListener.releaseAfter(listener, result::decRef).onResponse(result);
                 return null;
             }).when(searchService).executeFetchPhase(any(ShardFetchRequest.class), any(), any(), any());
             SearchTransportService.registerRequestHandler(
@@ -465,6 +467,7 @@ public class SearchTransportServiceTests extends ESTestCase {
                 );
 
             assertThat(failure.get(), instanceOf(CircuitBreakingException.class));
+            // Released once, by the search service; a second release by the handler would fail the ref count
             assertFalse("the shard result must be released", result.hasReferences());
         } finally {
             if (result.hasReferences()) {

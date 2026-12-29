@@ -54,6 +54,8 @@ import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
+import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorProducer;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
@@ -72,12 +74,17 @@ import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.IntFunction;
+import java.util.function.IntToLongFunction;
 import java.util.function.ObjIntConsumer;
+import java.util.stream.LongStream;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.equalTo;
@@ -1337,6 +1344,163 @@ public class OptimizedParquetDynamicThresholdTests extends ESTestCase {
             .as(LogicalTypeAnnotation.timestampType(true, unit))
             .named("id")
             .named("threshold_test");
+    }
+
+    /**
+     * Key {@code k} pages and value {@code v} pages break at different rows. The bound keeps the key pages around rows
+     * 700..759, in the middle of the only row group: every returned row must pair a key with its own value.
+     */
+    public void testPageLevelSkipKeepsRowsWhole() throws Exception {
+        IntToLongFunction key = i -> i >= 700 && i < 760 ? i - 700 : 1_000_000L + i;
+        byte[] data = writeKeyValueParquet(key, KEY_VALUE_ROWS, i -> String.format(Locale.ROOT, "%020d-value-padding", key.applyAsLong(i)));
+        List<long[]> rows = readKeysWithThreshold(data, List.of("k", "v"));
+        assertThat(rows.size(), lessThan(KEY_VALUE_ROWS));
+        List<Long> keys = new ArrayList<>();
+        for (long[] row : rows) {
+            assertEquals(row[0], row[1]);
+            keys.add(row[0]);
+        }
+        assertTrue(keys.containsAll(List.of(0L, 9L)));
+    }
+
+    /**
+     * In two row groups of 1000 rows, the bound keeps two non-adjacent key pages of the first and one of the second: each
+     * {@code _rowPosition} names the row of the key returned next to it, across batches that span several runs.
+     */
+    public void testPageLevelSkipRowPositionsNameTheirRows() throws Exception {
+        IntToLongFunction key = i -> i >= 300 && i < 303 ? i - 300
+            : i >= 700 && i < 703 ? i - 697
+            : i >= 1500 && i < 1504 ? i - 1494
+            : 1_000_000L + i;
+        byte[] data = writeKeyValueParquet(key, 1000, i -> String.format(Locale.ROOT, "%020d-value-padding", key.applyAsLong(i)));
+        List<long[]> rows = readKeysWithThreshold(data, List.of("k", ColumnExtractor.ROW_POSITION_COLUMN, "v"));
+        assertThat(rows.size(), lessThan(KEY_VALUE_ROWS));
+        List<Long> keys = new ArrayList<>();
+        for (long[] row : rows) {
+            assertEquals(row[0], key.applyAsLong((int) row[1]));
+            assertEquals(row[0], row[2]);
+            keys.add(row[0]);
+        }
+        assertTrue(keys.containsAll(LongStream.range(0, 10).boxed().toList()));
+    }
+
+    /**
+     * Under {@code skip_row}, a date that fails to parse in the second run of selected rows of a batch drops its own row:
+     * each run of a sparse read reports its failures from the run's first row.
+     */
+    public void testPageLevelSkipDropsTheFailedRow() throws Exception {
+        IntToLongFunction key = i -> i >= 300 && i < 305 ? i - 300 : i >= 1500 && i < 1505 ? i - 1495 : 1_000_000L + i;
+        byte[] data = writeKeyValueParquet(key, KEY_VALUE_ROWS, i -> i == 1502 ? "bad" : date(key.applyAsLong(i)));
+        FormatReadContext context = FormatReadContext.builder()
+            .projectedColumns(List.of("k", "v"))
+            .batchSize(1024)
+            .readSchema(List.of(datasetColumn("k", DataType.LONG, false), datasetColumn("v", DataType.DATETIME, false)))
+            .errorPolicy(ErrorPolicy.LENIENT)
+            .informationalWarningSink(ignored -> {})
+            .build();
+        DynamicThreshold threshold = keyThreshold();
+        ParquetFormatReader reader = (ParquetFormatReader) ((ParquetFormatReader) reader(threshold).withDeclaredTypeColumns(Set.of("v")))
+            .withDeclaredDateFormats(Map.of("v", "yyyy-MM-dd"));
+        List<Long> keys = new ArrayList<>();
+        try (threshold; CloseableIterator<Page> iterator = reader.read(storageObject(data), context)) {
+            while (iterator.hasNext()) {
+                Page page = iterator.next();
+                try {
+                    LongBlock ks = page.getBlock(0);
+                    LongBlock vs = page.getBlock(1);
+                    for (int p = 0; p < page.getPositionCount(); p++) {
+                        long k = ks.getLong(p);
+                        assertFalse("row of key " + k, vs.isNull(p));
+                        assertEquals(LocalDate.parse(date(k)).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli(), vs.getLong(p));
+                        keys.add(k);
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        assertThat(keys.size(), lessThan(KEY_VALUE_ROWS));
+        assertTrue(keys.containsAll(List.of(0L, 4L, 5L, 6L, 8L, 9L)));
+        assertFalse(keys.contains(7L));
+    }
+
+    private static String date(long key) {
+        return LocalDate.ofEpochDay(key % 20_000).toString();
+    }
+
+    private static final int KEY_VALUE_ROWS = 2_000;
+
+    /** {@code k} (8 bytes a row) and a padded {@code v} (~40 bytes), in ~1KB pages and row groups of {@code groupRows}. */
+    private byte[] writeKeyValueParquet(IntToLongFunction key, int groupRows, IntFunction<String> value) throws IOException {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("k")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("v")
+            .named("key_value");
+        ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(output(outputStream))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withRowGroupSize(64L * 1024 * 1024)
+                .withRowGroupRowCountLimit(groupRows)
+                .withPageSize(1024)
+                .withMinRowCountForPageSizeCheck(1)
+                .withMaxRowCountForPageSizeCheck(1)
+                .withDictionaryEncoding(false)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .build()
+        ) {
+            for (int i = 0; i < KEY_VALUE_ROWS; i++) {
+                writer.write(factory.newGroup().append("k", key.applyAsLong(i)).append("v", value.apply(i)));
+            }
+        }
+        return outputStream.toByteArray();
+    }
+
+    /** An ascending bound of 9 on {@code k}. */
+    private static DynamicThreshold keyThreshold() {
+        SharedNumericThreshold channel = new SharedNumericThreshold.Supplier(true, false).get();
+        channel.offer(9L);
+        return new DynamicThreshold("k", ElementType.LONG, true, false, channel);
+    }
+
+    /** Reads under {@link #keyThreshold}; each row holds the longs of the projection, {@code v} parsed back. */
+    private List<long[]> readKeysWithThreshold(byte[] data, List<String> projection) throws IOException {
+        DynamicThreshold threshold = keyThreshold();
+        try (
+            threshold;
+            CloseableIterator<Page> iterator = reader(threshold).read(storageObject(data), FormatReadContext.of(projection, 100))
+        ) {
+            if (projection.contains(ColumnExtractor.ROW_POSITION_COLUMN)) {
+                ((ColumnExtractorProducer) iterator).setExtractorId(0);
+            }
+            List<long[]> rows = new ArrayList<>();
+            while (iterator.hasNext()) {
+                Page page = iterator.next();
+                try {
+                    for (int p = 0; p < page.getPositionCount(); p++) {
+                        long[] row = new long[projection.size()];
+                        for (int c = 0; c < row.length; c++) {
+                            if (page.getBlock(c) instanceof BytesRefBlock strings) {
+                                String v = strings.getBytesRef(p, new BytesRef()).utf8ToString();
+                                row[c] = Long.parseLong(v.substring(0, v.indexOf('-')));
+                            } else {
+                                row[c] = ((LongBlock) page.getBlock(c)).getLong(p);
+                            }
+                        }
+                        rows.add(row);
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+            return rows;
+        }
     }
 
     private DynamicThreshold threshold(long value, boolean ascending, boolean nullsFirst) {

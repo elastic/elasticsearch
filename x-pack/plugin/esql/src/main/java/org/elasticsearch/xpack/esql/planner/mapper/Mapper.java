@@ -11,6 +11,7 @@ import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.VerificationException;
+import org.elasticsearch.xpack.esql.analysis.rules.MergedNestedReads;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
@@ -241,13 +242,16 @@ public class Mapper {
         if (unary instanceof NestedExpand) {
             throw new VerificationException(
                 "NESTED_EXPAND must run on the data nodes, so it cannot follow [{}]",
-                unary.child().sourceText()
+                MergedNestedReads.blocker(unary.child())
             );
         }
 
         // A nested predicate reads the elements of each row, so its WHERE or EVAL has to stay inside the data-node fragment.
         if ((unary instanceof Filter || unary instanceof Eval) && AbstractNestedPredicate.usedBy(unary)) {
-            throw new VerificationException("NESTED_ANY must run on the data nodes, so it cannot follow [{}]", unary.child().sourceText());
+            throw new VerificationException(
+                "NESTED_ANY must run on the data nodes, so it cannot follow [{}]",
+                MergedNestedReads.blocker(unary.child())
+            );
         }
 
         // Into: two-phase WRITE (data nodes, or coordinator when the rows are already there or come from a remote cluster) then

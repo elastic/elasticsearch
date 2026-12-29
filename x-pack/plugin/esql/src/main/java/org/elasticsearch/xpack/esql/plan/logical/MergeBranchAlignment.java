@@ -112,7 +112,7 @@ public final class MergeBranchAlignment {
      * Preserves {@link Attribute#synthetic()}, so a fill of a synthetic merge column (e.g. a union-type
      * {@code $$field$converted_to$type} cast) stays invisible to the removal of synthetic attributes from the query's output.
      */
-    private static Alias nullFill(Source source, Attribute column) {
+    public static Alias nullFill(Source source, Attribute column) {
         return new Alias(source, column.name(), new Literal(source, null, nullFillType(column)), null, column.synthetic());
     }
 

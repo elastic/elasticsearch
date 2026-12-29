@@ -860,6 +860,147 @@ order:keyword
 3
 ;
 
+anyAfterFork
+required_capability: fn_nested_any
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id != "1")
+| WHERE NESTED_ANY(items.qty > 1)
+| KEEP _fork, id
+| SORT _fork, id
+;
+
+_fork:keyword | id:keyword
+fork1         | 1
+fork2         | 3
+;
+
+negatedAnyAfterFork
+required_capability: fn_nested_any
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id != "1")
+| WHERE NOT NESTED_ANY(items.qty > 1)
+| KEEP _fork, id
+| SORT _fork, id
+;
+
+_fork:keyword | id:keyword
+fork2         | 2
+;
+
+anyOrAConditionOnAComputedColumnAfterFork
+required_capability: fn_nested_any
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id != "1")
+| EVAL order = CONCAT("#", id)
+| WHERE NESTED_ANY(items.sku == "a") OR order == "#2"
+| KEEP _fork, order
+| SORT _fork, order
+;
+
+_fork:keyword | order:keyword
+fork1         | #1
+fork2         | #2
+;
+
+anyAfterForkWithABranchWithoutTheCollection
+required_capability: fn_nested_any
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (STATS orders = COUNT(*))
+| WHERE NESTED_ANY(items.qty > 1) OR orders IS NOT NULL
+| KEEP _fork, id, orders
+| SORT _fork, id
+;
+
+_fork:keyword | id:keyword | orders:long
+fork1         | 1          | null
+fork2         | null       | 3
+;
+
+anyInEvalAfterSubquery
+required_capability: fn_nested_any
+required_capability: subquery_in_from_command
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders, (FROM nested_orders | WHERE id == "3")
+| EVAL big = NESTED_ANY(items.qty > 1)
+| KEEP id, big
+| SORT id
+;
+
+id:keyword | big:boolean
+1          | true
+2          | false
+3          | true
+3          | true
+;
+
+anyAfterSubqueriesOfIndicesWithDifferentChildren
+required_capability: fn_nested_any
+required_capability: subquery_in_from_command
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders, (FROM nested_notes)
+| WHERE NESTED_ANY(items.tag == "x1" OR items.sku == "c")
+| KEEP id
+| SORT id
+;
+
+id:keyword
+3
+a
+d
+;
+
+matchInAnyAfterFork
+required_capability: fn_nested_any_full_text
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_notes
+| FORK (WHERE rank == 1) (WHERE rank == 2)
+| WHERE NESTED_ANY(MATCH(items.note, "hello"))
+| KEEP _fork, id
+| SORT _fork, id
+;
+
+_fork:keyword | id:keyword
+fork1         | a
+fork2         | b
+;
+
+matchInAnyAfterSubqueryOfAnIndexWithoutTheChild
+required_capability: fn_nested_any_full_text
+required_capability: subquery_in_from_command
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_notes, (FROM nested_orders)
+| EVAL hit = NESTED_ANY(MATCH(items.note, "hello"))
+| KEEP id, hit
+| SORT id
+;
+
+id:keyword | hit:boolean
+1          | false
+2          | false
+3          | false
+a          | true
+b          | true
+c          | false
+d          | false
+;
+
 // A node below NESTED_ANY that is unresolved until an unmapped field is loaded must not make a name under the collection look like one.
 dropUnmappedBeforeNestedAnyNullify
 required_capability: fn_nested_any

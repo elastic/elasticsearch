@@ -793,6 +793,23 @@ i:integer | l:long | d:double
 10        | 10     | 10.0
 ;
 
+roundUnsignedLongUnderLongMaxRoundsPastIt
+required_capability: fn_round_ul_no_false_overflow
+// the values fit into a long, but only fit into an unsigned long once rounded
+row x = to_ul(9223350000000000000), y = to_ul(6000000000000000000) | eval x = round(x, -14), y = round(y, -19);
+
+x:ul                | y:ul
+9223400000000000000 | 10000000000000000000
+;
+
+roundUnsignedLongAtPrecisionZero
+required_capability: fn_round_precision_zero_is_identity
+row x = to_ul(18000000000000000000) | eval x = round(x, 0);
+
+x:ul
+18000000000000000000
+;
+
 roundUL
 row x = round(9223372036854775808, -1);
 

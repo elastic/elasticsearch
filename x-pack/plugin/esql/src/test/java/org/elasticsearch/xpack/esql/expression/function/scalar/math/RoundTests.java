@@ -220,6 +220,55 @@ public class RoundTests extends AbstractScalarFunctionTestCase {
             )
         );
 
+        // Values that fit into a long, but only fit into an unsigned long once rounded
+        suppliers.add(
+            new TestCaseSupplier(
+                "<unsigned_long under 2^63>, <-14>",
+                List.of(DataType.UNSIGNED_LONG, DataType.LONG),
+                () -> new TestCaseSupplier.TestCase(
+                    List.of(
+                        new TestCaseSupplier.TypedData(new BigInteger("9223350000000000000"), DataType.UNSIGNED_LONG, "number"),
+                        new TestCaseSupplier.TypedData(-14L, DataType.LONG, "decimals")
+                    ),
+                    "RoundUnsignedLongEvaluator[val=Attribute[channel=0], decimals=Attribute[channel=1]]",
+                    DataType.UNSIGNED_LONG,
+                    equalTo(new BigInteger("9223400000000000000"))
+                )
+            )
+        );
+        suppliers.add(
+            new TestCaseSupplier(
+                "<unsigned_long under 2^63>, <-19>",
+                List.of(DataType.UNSIGNED_LONG, DataType.LONG),
+                () -> new TestCaseSupplier.TestCase(
+                    List.of(
+                        new TestCaseSupplier.TypedData(new BigInteger("6000000000000000000"), DataType.UNSIGNED_LONG, "number"),
+                        new TestCaseSupplier.TypedData(-19L, DataType.LONG, "decimals")
+                    ),
+                    "RoundUnsignedLongEvaluator[val=Attribute[channel=0], decimals=Attribute[channel=1]]",
+                    DataType.UNSIGNED_LONG,
+                    equalTo(new BigInteger("10000000000000000000"))
+                )
+            )
+        );
+
+        // rounding at a precision of zero leaves a whole number alone
+        suppliers.add(
+            new TestCaseSupplier(
+                "<big unsigned_long>, <0>",
+                List.of(DataType.UNSIGNED_LONG, DataType.LONG),
+                () -> new TestCaseSupplier.TestCase(
+                    List.of(
+                        new TestCaseSupplier.TypedData(new BigInteger("18000000000000000000"), DataType.UNSIGNED_LONG, "number"),
+                        new TestCaseSupplier.TypedData(0L, DataType.LONG, "decimals")
+                    ),
+                    "RoundUnsignedLongEvaluator[val=Attribute[channel=0], decimals=Attribute[channel=1]]",
+                    DataType.UNSIGNED_LONG,
+                    equalTo(new BigInteger("18000000000000000000"))
+                )
+            )
+        );
+
         // Integer overflows
         suppliers.add(
             new TestCaseSupplier(
@@ -303,8 +352,7 @@ public class RoundTests extends AbstractScalarFunctionTestCase {
         );
         suppliers.add(
             new TestCaseSupplier(
-                // rounds up to 10^19, which does not fit into a long, so it overflows rather than
-                // dropping to zero - compare with <max unsigned_long>, <-19> above, where 10^19 fits
+                // rounds up to 10^19, which does not fit into a long
                 "<max long>, <-19>",
                 List.of(DataType.LONG, DataType.LONG),
                 () -> new TestCaseSupplier.TestCase(

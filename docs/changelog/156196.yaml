@@ -2,5 +2,5 @@ area: ES|QL
 issues:
  - 156195
 pr: 156196
-summary: Fix ROUND of whole numbers with negative decimals
+summary: Fix ROUND of whole numbers with a negative or zero precision
 type: bug

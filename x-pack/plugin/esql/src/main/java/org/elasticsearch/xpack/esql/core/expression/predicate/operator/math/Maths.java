@@ -56,7 +56,7 @@ public final class Maths {
     }
 
     public static BigInteger round(BigInteger n, long precision) throws ArithmeticException {
-        if (n.signum() == 0 || precision > 0) {
+        if (n.signum() == 0 || precision >= 0) {
             return n;
         }
 
@@ -77,10 +77,6 @@ public final class Maths {
 
     /**
      * Rounds {@code n} half away from zero at a scale of {@code 10^-precision}.
-     * <p>
-     * Note there is deliberately no shortcut for numbers with fewer digits than the scale: a leading
-     * digit of 5 or more rounds up to the next power of ten rather than to zero, so {@code ROUND(5, -1)}
-     * is 10 and not 0. Only truncation may take that shortcut, and {@link #truncate} still does.
      *
      * @throws ArithmeticException if the rounded value does not fit into a long
      */

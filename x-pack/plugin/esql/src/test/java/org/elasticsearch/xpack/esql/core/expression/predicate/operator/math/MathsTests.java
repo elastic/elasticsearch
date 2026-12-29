@@ -15,11 +15,6 @@ import java.math.RoundingMode;
 
 /**
  * Tests {@link Maths#round} and {@link Maths#truncate} for whole numbers with a negative precision.
- *
- * <p>Rounding at a negative precision used to take a truncation shortcut: a number with no more digits
- * than the scale was assumed to round to zero. That holds for truncation, but not for rounding, because
- * a leading digit of 5 or more rounds up to the next power of ten. {@code ROUND(5, -1)} returned 0
- * rather than 10, while {@code ROUND(5.0, -1)} - which never used that shortcut - returned 10.0.
  */
 public class MathsTests extends ESTestCase {
 
@@ -47,10 +42,6 @@ public class MathsTests extends ESTestCase {
         assertEquals(0L, (long) Maths.round(-4L, -1));
     }
 
-    /**
-     * Values with more digits than the scale never took the shortcut and were already correct. They are
-     * covered here because the fix reworked the arithmetic they run through.
-     */
     public void testRoundsValuesLongerThanTheScale() {
         assertEquals(20L, (long) Maths.round(15L, -1));
         assertEquals(12000L, (long) Maths.round(12345L, -3));
@@ -60,7 +51,6 @@ public class MathsTests extends ESTestCase {
 
     /**
      * The same value must round identically whether it arrives as a whole number or as a double.
-     * These disagreed before the fix: the long path returned 0 and the double path returned 10.0.
      */
     public void testWholeNumbersAgreeWithDoubles() {
         for (long value : new long[] { 5L, 9L, 50L, 99L, 999L, -5L, -50L, 4L, 15L }) {
@@ -86,9 +76,7 @@ public class MathsTests extends ESTestCase {
     }
 
     /**
-     * {@code -Long.MIN_VALUE} overflows back to {@code Long.MIN_VALUE}, which used to leave the scale
-     * negative: rounding then skipped its zero shortcut and returned a value built from a wrapped scale,
-     * and truncating divided by zero.
+     * {@code -Long.MIN_VALUE} overflows back to {@code Long.MIN_VALUE}, so the precision cannot simply be negated.
      */
     public void testHandlesPrecisionOfLongMinValue() {
         assertEquals(0L, (long) Maths.round(12345L, Long.MIN_VALUE));
@@ -99,14 +87,19 @@ public class MathsTests extends ESTestCase {
     }
 
     /**
-     * Truncation genuinely does drop to zero once the scale covers every digit, so the shortcut the
-     * rounding path lost is still correct here.
+     * Unlike rounding, truncation always drops to zero once the scale covers every digit.
      */
     public void testTruncateStillDropsToZero() {
         assertEquals(0L, (Maths.truncate(5L, -1)).longValue());
         assertEquals(0L, (Maths.truncate(9L, -1)).longValue());
         assertEquals(0L, (Maths.truncate(99L, -2)).longValue());
         assertEquals(12000L, (Maths.truncate(12345L, -3)).longValue());
+    }
+
+    public void testBigIntegerIsUnchangedAtAPrecisionOfZero() {
+        BigInteger big = new BigInteger("18000000000000000000");
+        assertEquals(big, Maths.round(big, 0));
+        assertEquals(big, Maths.round(big, 1));
     }
 
     /**

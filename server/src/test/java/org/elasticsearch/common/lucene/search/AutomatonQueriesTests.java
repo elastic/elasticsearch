@@ -308,6 +308,21 @@ public class AutomatonQueriesTests extends ESTestCase {
         assertEquals(new RegexpQuery(new Term("field", "a.c")).toString(), plain.toString());
     }
 
+    /** The query cache keys on {@code equals} and {@code hashCode}, so the same {@code ~} pattern must give equal queries. */
+    public void testRegexpQueryWithComplementEquality() {
+        AutomatonQuery query = AutomatonQueries.regexpQuery(new Term("field", "a~bc"), RegexpComplement.ALL, 0, null);
+        AutomatonQuery same = AutomatonQueries.regexpQuery(new Term("field", "a~bc"), RegexpComplement.ALL, 0, null);
+        assertEquals(query, same);
+        assertEquals(query.hashCode(), same.hashCode());
+
+        assertNotEquals(query, AutomatonQueries.regexpQuery(new Term("field", "a~bd"), RegexpComplement.ALL, 0, null));
+        assertNotEquals(query, AutomatonQueries.regexpQuery(new Term("other", "a~bc"), RegexpComplement.ALL, 0, null));
+        assertNotEquals(
+            query,
+            AutomatonQueries.regexpQuery(new Term("field", "a~bc"), RegexpComplement.ALL, 0, MultiTermQuery.DOC_VALUES_REWRITE)
+        );
+    }
+
     private static void assertComplementOfB(Automaton dfa) {
         assertTrue(Operations.run(dfa, "adc"));
         assertTrue(Operations.run(dfa, "ac"));

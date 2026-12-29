@@ -20,6 +20,7 @@ import org.apache.lucene.search.RegexpQuery;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.Accountable;
+import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.core.Strings;
@@ -147,13 +148,46 @@ public class RegexpQueryBuilderTests extends AbstractQueryTestCase<RegexpQueryBu
                 IndexSearcher searcher = newSearcher(reader);
                 SearchExecutionContext noBreaker = createSearchExecutionContext();
                 SearchExecutionContext withBreaker = new SearchExecutionContext(noBreaker, createCircuitBreakerService());
-                for (SearchExecutionContext context : List.of(noBreaker, withBreaker)) {
-                    RegexpQueryBuilder complement = new RegexpQueryBuilder(TEXT_FIELD_NAME, "a~bc");
-                    assertEquals(Set.of("adc", "a~bc"), matchingValues(searcher, complement.toQuery(context)));
-                    RegexpQueryBuilder literal = new RegexpQueryBuilder(TEXT_FIELD_NAME, "a~bc").flags(RegexpFlag.INTERSECTION);
-                    assertEquals(Set.of("a~bc"), matchingValues(searcher, literal.toQuery(context)));
+                try {
+                    for (SearchExecutionContext context : List.of(noBreaker, withBreaker)) {
+                        RegexpQueryBuilder complement = new RegexpQueryBuilder(TEXT_FIELD_NAME, "a~bc");
+                        assertEquals(Set.of("adc", "a~bc"), matchingValues(searcher, complement.toQuery(context)));
+                        RegexpQueryBuilder literal = new RegexpQueryBuilder(TEXT_FIELD_NAME, "a~bc").flags(RegexpFlag.INTERSECTION);
+                        assertEquals(Set.of("a~bc"), matchingValues(searcher, literal.toQuery(context)));
+                    }
+                } finally {
+                    withBreaker.releaseQueryConstructionMemory();
                 }
             }
+        }
+    }
+
+    /** With a breaker, a {@code ~} pattern is built by the charged build, so a big one trips the breaker. */
+    public void testComplementTripsBreaker() {
+        assertCircuitBreakerTripsOnQueryConstruction("2mb", () -> new RegexpQueryBuilder(TEXT_FIELD_NAME, "[ab]{200}&~((a|b)*b(a|b){10})"));
+    }
+
+    /**
+     * {@code max_determinized_states} does not change the fixed limit of a {@code ~} operand. It only applies with a
+     * breaker, which determinizes the whole pattern.
+     */
+    public void testComplementOperandLimitIsFixed() throws IOException {
+        SearchExecutionContext noBreaker = createSearchExecutionContext();
+        SearchExecutionContext withBreaker = new SearchExecutionContext(noBreaker, createCircuitBreakerService());
+        try {
+            // .*a.{n} needs a DFA of 2^(n+1) states, so the fixed operand limit fits n = 12 but not n = 13
+            for (SearchExecutionContext context : List.of(noBreaker, withBreaker)) {
+                RegexpQueryBuilder tooComplex = new RegexpQueryBuilder(TEXT_FIELD_NAME, "~(.*a.{13})").maxDeterminizedStates(
+                    Integer.MAX_VALUE
+                );
+                expectThrows(TooComplexToDeterminizeException.class, () -> tooComplex.toQuery(context));
+            }
+            // the |x keeps the pattern an NFA; a DFA is returned as is, so the limit of 10 would never be checked
+            RegexpQueryBuilder lowLimit = new RegexpQueryBuilder(TEXT_FIELD_NAME, "~(.*a.{12})|x").maxDeterminizedStates(10);
+            assertNotNull(lowLimit.toQuery(noBreaker));
+            expectThrows(TooComplexToDeterminizeException.class, () -> lowLimit.toQuery(withBreaker));
+        } finally {
+            withBreaker.releaseQueryConstructionMemory();
         }
     }
 

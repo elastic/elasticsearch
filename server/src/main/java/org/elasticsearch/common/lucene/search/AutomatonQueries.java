@@ -202,10 +202,12 @@ public class AutomatonQueries {
     }
 
     /**
-     * Builds a regexp query that, like Lucene's {@link RegexpQuery}, does not determinize the pattern, and reads
-     * {@code ~} as complement when {@code syntaxFlags} has {@link RegexpComplement#COMPLEMENT}. Only each {@code ~}
-     * operand is determinized, with the fixed limit Lucene 10 used. Lucene 11 has no {@code ~}, so a pattern that may
-     * use it is built by {@link RegexpComplement}; any other pattern gets Lucene's own query.
+     * Builds a regexp query that reads {@code ~} as complement when {@code syntaxFlags} has
+     * {@link RegexpComplement#COMPLEMENT}. Lucene 11 has no {@code ~}, so a pattern that may use it is built by
+     * {@link RegexpComplement}; any other pattern gets Lucene's own query.
+     * <p>
+     * This path does not determinize the whole pattern, as Lucene 11's {@link RegexpQuery} does not; only each {@code ~}
+     * operand is determinized, with the fixed limit Lucene 10 used. So {@code max_determinized_states} does not apply here.
      *
      * @param method the rewrite method, or {@code null} for Lucene's default
      */

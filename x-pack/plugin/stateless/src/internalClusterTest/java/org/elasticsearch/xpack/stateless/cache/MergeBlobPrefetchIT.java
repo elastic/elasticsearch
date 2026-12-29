@@ -493,7 +493,7 @@ public class MergeBlobPrefetchIT extends AbstractStatelessPluginIntegTestCase {
             WarmingRatioProvider warmingRatioProvider,
             @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
             Runnable onShardOpenReady,
-            SubscribableListener<Map<String, Object>> warmDurationAttributes,
+            SubscribableListener<SearchRecoveryMetricAttributes> warmDurationAttributes,
             BooleanSupplier recoveryCancelled,
             ActionListener<Void> fullWarmingListener
         ) {

@@ -13,6 +13,7 @@ import org.elasticsearch.search.fetch.subphase.highlight.FieldHighlightContext;
 import org.elasticsearch.xpack.inference.common.chunks.SemanticTextChunkUtils;
 import org.elasticsearch.xpack.inference.mapper.OffsetSourceFieldMapper;
 import org.elasticsearch.xpack.inference.mapper.SemanticFieldContent;
+import org.elasticsearch.xpack.inference.mapper.SemanticFieldMapper.SemanticFieldType;
 import org.elasticsearch.xpack.inference.mapper.SemanticTextUtils;
 
 import java.io.IOException;
@@ -64,12 +65,15 @@ class SemanticChunkContentExtractor implements ChunkContentExtractor {
             throw new IllegalStateException("Field [" + sourceField + "] is not mapped");
         }
 
-        return SemanticFieldContent.load(
+        var contentSource = SemanticFieldContent.chunkContentSource(
+            (SemanticFieldType) context.fieldType,
             sourceFieldType,
-            searchContext,
+            searchContext.getMappingLookup(),
+            searchContext.getIndexSettings(),
             hitContext.readerContext(),
-            hitContext.source(),
             hitContext.docId()
         );
+
+        return contentSource.load(searchContext, hitContext.readerContext(), hitContext.source(), hitContext.docId());
     }
 }

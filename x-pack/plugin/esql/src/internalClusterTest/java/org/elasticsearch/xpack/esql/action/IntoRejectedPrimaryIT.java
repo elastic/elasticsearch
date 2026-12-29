@@ -37,6 +37,14 @@ public class IntoRejectedPrimaryIT extends AbstractEsqlIntegTestCase {
     private static final String SOURCE = "src-into-rejected";
     private static final String DESTINATION = "dest-into-rejected";
     private static final int ROWS = 3000;
+    private static final String MAPPING = """
+        {
+          "properties": {
+            "@timestamp": { "type": "date" },
+            "host.name": { "type": "keyword" },
+            "message": { "type": "keyword" }
+          }
+        }""";
     private static final long FIRST_TIMESTAMP = 1_767_225_600_000L;
 
     @Override
@@ -69,14 +77,7 @@ public class IntoRejectedPrimaryIT extends AbstractEsqlIntegTestCase {
     }
 
     private void assertRejectedRowsAreWrittenOnce() {
-        assertAcked(
-            indicesAdmin().prepareCreate(SOURCE)
-                .setSettings(indexSettings(between(1, 3), 0))
-                .setMapping(
-                    """
-                        { "properties": { "@timestamp": { "type": "date" }, "host.name": { "type": "keyword" }, "message": { "type": "keyword" } } }"""
-                )
-        );
+        assertAcked(indicesAdmin().prepareCreate(SOURCE).setSettings(indexSettings(between(1, 3), 0)).setMapping(MAPPING));
         indexRandom(
             true,
             IntStream.range(0, ROWS)
@@ -94,10 +95,7 @@ public class IntoRejectedPrimaryIT extends AbstractEsqlIntegTestCase {
                         .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, between(1, 3))
                         .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
                 )
-                .setMapping(
-                    """
-                        { "properties": { "@timestamp": { "type": "date" }, "host.name": { "type": "keyword" }, "message": { "type": "keyword" } } }"""
-                )
+                .setMapping(MAPPING)
         );
 
         // every primary rejects its first writes

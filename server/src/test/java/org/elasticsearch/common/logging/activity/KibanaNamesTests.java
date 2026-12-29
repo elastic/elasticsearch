@@ -24,7 +24,7 @@ public class KibanaNamesTests extends ESTestCase {
     }
 
     public void testWidgets() {
-        for (String type : new String[] { "lens", "control", "alert", "maps", "dashboard" }) {
+        for (String type : new String[] { "lens", "control", "alert", "maps", "dashboard", "discover_session" }) {
             assertThat(KibanaNames.leaf(new Context(type, randomAlphaOfLength(8), "id")), equalTo(type));
         }
     }

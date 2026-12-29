@@ -29,7 +29,7 @@ public final class KibanaNames {
     private static final Set<String> APPS = Set.of("dashboards", "discover", "lens", "maps", "ml", "securitySolutionUI");
 
     /** The kinds of widgets that run queries, as the type of the leaf context. */
-    private static final Set<String> WIDGETS = Set.of("lens", "control", "alert", "maps", "dashboard");
+    private static final Set<String> WIDGETS = Set.of("lens", "control", "alert", "maps", "dashboard", "discover_session");
 
     private KibanaNames() {}
 

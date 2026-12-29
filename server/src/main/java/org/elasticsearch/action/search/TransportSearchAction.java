@@ -602,6 +602,9 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         );
         rewriteContext.setParentTask(new TaskId(clusterService.localNode().getId(), task.getId()));
         rewriteContext.setCancellationCheck(task::ensureNotCancelled);
+        if (source != null) {
+            rewriteContext.setRequestRuntimeMappings(source.runtimeMappings());
+        }
 
         // The values that the lookups of the query resolve are part of the rewritten request, so they stay charged until the search
         // responds.

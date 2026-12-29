@@ -24,6 +24,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -44,6 +45,19 @@ public interface RuntimeField extends ToXContentFragment {
      * @return the {@link MappedFieldType}s backing this runtime field
      */
     Stream<MappedFieldType> asMappedFieldTypes();
+
+    /** Visits runtime field names visible to a coordinator without compiling scripts or constructing a shard mapping. */
+    static void forEachDeclaredFieldName(Map<?, ?> definitions, Consumer<String> consumer) {
+        definitions.forEach((name, value) -> {
+            if (name instanceof String fieldName && value instanceof Map<?, ?> field) {
+                if (CompositeRuntimeField.CONTENT_TYPE.equals(field.get("type")) && field.get("fields") instanceof Map<?, ?> children) {
+                    children.keySet().forEach(child -> consumer.accept(fieldName + "." + child));
+                } else {
+                    consumer.accept(fieldName);
+                }
+            }
+        });
+    }
 
     abstract class Builder {
         final String name;

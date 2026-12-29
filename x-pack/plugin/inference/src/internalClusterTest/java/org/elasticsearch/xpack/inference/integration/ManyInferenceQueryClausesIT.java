@@ -16,6 +16,7 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.inference.InferenceStringGroup;
 import org.elasticsearch.inference.TaskType;
+import org.elasticsearch.inference.WeightedToken;
 import org.elasticsearch.license.LicenseSettings;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.reindex.ReindexPlugin;
@@ -46,6 +47,7 @@ import java.util.function.BiFunction;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertSearchHits;
 import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.CoreMatchers.is;
 
@@ -103,11 +105,64 @@ public class ManyInferenceQueryClausesIT extends ESIntegTestCase {
         );
     }
 
+    public void testVectorQueriesThroughSemanticFieldAliases() throws Exception {
+        createInferenceEndpoint(TaskType.TEXT_EMBEDDING, "dense-id", EMBEDDING_SERVICE_SETTINGS);
+        createInferenceEndpoint(TaskType.SPARSE_EMBEDDING, "sparse-id", SPARSE_EMBEDDING_SERVICE_SETTINGS);
+        assertAcked(
+            prepareCreate(INDEX_NAME).setMapping(
+                Map.of(
+                    "properties",
+                    Map.of(
+                        "dense",
+                        Map.of("type", "semantic_text", "inference_id", "dense-id"),
+                        "sparse",
+                        Map.of("type", "semantic_text", "inference_id", "sparse-id"),
+                        "dense_alias",
+                        Map.of("type", "alias", "path", "dense"),
+                        "sparse_alias",
+                        Map.of("type", "alias", "path", "sparse")
+                    )
+                )
+            )
+        );
+        client().prepareIndex(INDEX_NAME).setId("1").setSource(Map.of("dense", "dragons", "sparse", "dragons")).get();
+        refresh(INDEX_NAME);
+
+        float[] vector = new float[(int) EMBEDDING_SERVICE_SETTINGS.get("dimensions")];
+        vector[0] = 1;
+        for (QueryBuilder query : List.of(
+            new MatchQueryBuilder("dense_alias", "dragons"),
+            new KnnVectorQueryBuilder("dense_alias", vector, 1, 10, null, null, null),
+            new KnnVectorQueryBuilder("dense_alias", new TextEmbeddingQueryVectorBuilder(null, "dragons"), 1, 10, null, null),
+            new SparseVectorQueryBuilder("sparse_alias", List.of(new WeightedToken("feature_0", 1f)), null, null, false, null),
+            new SparseVectorQueryBuilder("sparse_alias", null, "dragons")
+        )) {
+            assertSearchHits(prepareSearch(INDEX_NAME).setQuery(query), "1");
+        }
+    }
+
     public void testManySparseVectorQueryClauses() throws Exception {
         manyQueryClausesTestCase(
             randomIntBetween(18, 24),
             (fi, query) -> new SparseVectorQueryBuilder(fi.fieldName(), null, query),
             Set.of(TaskType.SPARSE_EMBEDDING)
+        );
+    }
+
+    public void testRequestRuntimeFieldShadowsSemanticAlias() throws Exception {
+        createInferenceEndpoint(TaskType.SPARSE_EMBEDDING, "sparse-id", SPARSE_EMBEDDING_SERVICE_SETTINGS);
+        assertAcked(prepareCreate(INDEX_NAME).setMapping("""
+            {"dynamic":false,"properties":{"body":{"type":"semantic_text","inference_id":"sparse-id"}}}
+            """));
+        // Keep the original value in _source before declaring the alias, so a scriptless runtime keyword can read it.
+        client().prepareIndex(INDEX_NAME).setId("1").setSource(Map.of("body", "dragons", "short", "phoenix")).get();
+        refresh(INDEX_NAME);
+        assertAcked(indicesAdmin().preparePutMapping(INDEX_NAME).setSource("short", "type=alias,path=body"));
+        IntegrationTestUtils.deleteInferenceEndpoint(client(), TaskType.SPARSE_EMBEDDING, "sparse-id");
+        assertSearchHits(
+            prepareSearch(INDEX_NAME).setRuntimeMappings(Map.of("short", Map.of("type", "keyword")))
+                .setQuery(new MatchQueryBuilder("short", "phoenix")),
+            "1"
         );
     }
 

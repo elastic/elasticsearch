@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/url_decode.svg
-:alt: Embedded
+:alt: Syntax diagram for the URL_DECODE function
 :class: text-center
 :::
+
+```esql
+URL_DECODE(string)
+```
 
 
 :::{include} ../parameters/url_decode.md

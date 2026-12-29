@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/tbucket.svg
-:alt: Embedded
+:alt: Syntax diagram for the TBUCKET function
 :class: text-center
 :::
+
+```esql
+TBUCKET(buckets[, from, to[, options]])
+```
 
 
 :::{include} ../parameters/tbucket.md

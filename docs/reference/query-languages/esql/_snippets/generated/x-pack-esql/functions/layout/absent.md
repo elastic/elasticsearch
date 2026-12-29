@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/absent.svg
-:alt: Embedded
+:alt: Syntax diagram for the ABSENT function
 :class: text-center
 :::
+
+```esql
+ABSENT(field)
+```
 
 
 :::{include} ../parameters/absent.md

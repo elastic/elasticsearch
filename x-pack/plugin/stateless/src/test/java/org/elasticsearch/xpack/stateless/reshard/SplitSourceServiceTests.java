@@ -86,6 +86,7 @@ public class SplitSourceServiceTests extends ESTestCase {
                 "history",
                 new AtomicBoolean(true),
                 permitsClosed::incrementAndGet,
+                () -> {},
                 handoff
             );
 
@@ -157,6 +158,7 @@ public class SplitSourceServiceTests extends ESTestCase {
                 "history",
                 new AtomicBoolean(true),
                 permitsClosed::incrementAndGet,
+                () -> {},
                 handoff
             );
 

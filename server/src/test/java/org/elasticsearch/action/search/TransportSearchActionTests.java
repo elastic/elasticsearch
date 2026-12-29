@@ -192,6 +192,34 @@ public class TransportSearchActionTests extends ESTestCase {
         ThreadPool.terminate(threadPool, 10, TimeUnit.SECONDS);
     }
 
+    /**
+     * A search charges its coordination work to the indices of its own cluster: those without a cluster alias, and those that carry
+     * the alias this cluster has in the search that sent it a sub-request, but not those of a remote cluster.
+     */
+    public void testCoordinatorShardsAreThoseOfThisClusterThatAreRead() {
+        Index unaliased = new Index("unaliased", randomUUID());
+        Index remote = new Index("remote", randomUUID());
+        Index sentByCoordinator = new Index("sent_by_coordinator", randomUUID());
+        Index skipped = new Index("skipped", randomUUID());
+        OriginalIndices originalIndices = OriginalIndices.NONE;
+        SearchShardIterator skippedIterator = createSearchShardIterator(0, skipped, originalIndices, null);
+        skippedIterator.skip(true);
+        List<SearchShardIterator> iterators = List.of(
+            createSearchShardIterator(0, unaliased, originalIndices, null),
+            createSearchShardIterator(0, remote, originalIndices, "remote_cluster"),
+            createSearchShardIterator(0, sentByCoordinator, originalIndices, "this_cluster"),
+            skippedIterator
+        );
+
+        // the shards of other clusters, and those that can_match skips, are not read by this cluster
+        assertThat(
+            TransportSearchAction.coordinatorShards(iterators, "this_cluster"),
+            equalTo(List.of(new ShardId(unaliased, 0), new ShardId(sentByCoordinator, 0)))
+        );
+        // a search that was not sent as a sub-request has only the shards without an alias
+        assertThat(TransportSearchAction.coordinatorShards(iterators, null), equalTo(List.of(new ShardId(unaliased, 0))));
+    }
+
     private static SearchShardIterator createSearchShardIterator(
         int id,
         Index index,

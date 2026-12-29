@@ -9,6 +9,7 @@
 
 package org.elasticsearch.action.search;
 
+import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.store.DirectoryMetrics;
 import org.elasticsearch.search.scheduling.CoordinatorQueryLoad;
@@ -142,7 +143,12 @@ public class SearchTask extends CancellableTask {
     final void completeCoordinatorLoad() {
         CoordinatorQueryLoad load = coordinatorLoad;
         if (load != null) {
-            load.complete(System.nanoTime());
+            long now = System.nanoTime();
+            if (TaskLoadAttribution.target() == load) {
+                // the task goes on with the next search of an _msearch, which attributes it on its own
+                TaskLoadAttribution.retarget(null, now);
+            }
+            load.complete(now);
         }
     }
 

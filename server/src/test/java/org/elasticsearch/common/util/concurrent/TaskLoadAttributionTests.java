@@ -277,6 +277,28 @@ public class TaskLoadAttributionTests extends ESTestCase {
     }
 
     /**
+     * Retargeting to nothing charges the task so far to its target, and the next attribution takes the rest.
+     */
+    public void testRetargetToNothingLetsTheNextAttributionTakeTheRest() {
+        onPoolThread(clocks -> {
+            Charges first = new Charges();
+            Charges second = new Charges();
+            TaskLoadAttribution.taskStarted(clocks.now);
+            TaskLoadAttribution.attribute(first);
+            clocks.cpu += 300;
+            TaskLoadAttribution.retarget(null, clocks.now + TASK_NANOS);
+            assertNull(TaskLoadAttribution.target());
+            assertThat(first, contains(new Charge(TASK_NANOS, 300)));
+            TaskLoadAttribution.attribute(second);
+            assertSame(second, TaskLoadAttribution.target());
+            clocks.cpu += 200;
+            TaskLoadAttribution.taskCompleted(3 * TASK_NANOS, clocks.now + 3 * TASK_NANOS);
+            assertThat(first, contains(new Charge(TASK_NANOS, 300)));
+            assertThat(second, contains(new Charge(2 * TASK_NANOS, 200)));
+        });
+    }
+
+    /**
      * Retargeting a task without a target charges it all to the new one.
      */
     public void testRetargetWithoutTargetChargesTheWholeTask() {

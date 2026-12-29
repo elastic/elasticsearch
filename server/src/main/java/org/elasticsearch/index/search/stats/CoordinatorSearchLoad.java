@@ -28,7 +28,7 @@ import java.util.function.Predicate;
  */
 public final class CoordinatorSearchLoad {
 
-    /** Rates below this, in threads, are noise: an index that decayed under it is forgotten. */
+    /** Rates below this, in threads, are noise: an index that decayed under it and is idle is forgotten. */
     static final double NEGLIGIBLE_RATE = 1e-4;
 
     private final SearchStatsSettings searchStatsSettings;
@@ -86,16 +86,13 @@ public final class CoordinatorSearchLoad {
     }
 
     /**
-     * The recent coordinator rates of each index with coordination work, except those that decayed to nothing.
+     * The recent coordinator rates of each index with coordination work. Those that decayed to nothing are kept until {@link #prune}, so
+     * that the indices add up to the load of the node.
      */
     public Map<Index, SearchStats.Stats> stats() {
         long now = nanoClock.getAsLong();
         Map<Index, SearchStats.Stats> result = new HashMap<>();
-        byIndex.forEach((index, rates) -> {
-            if (rates.isNegligible(now) == false) {
-                result.put(index, rates.stats(now));
-            }
-        });
+        byIndex.forEach((index, rates) -> result.put(index, rates.stats(now)));
         return result;
     }
 

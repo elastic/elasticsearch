@@ -128,17 +128,37 @@ public class CoordinatorSearchLoadTests extends ESTestCase {
         assertThat(load.stats().get(A).getCoordinatorLoadRate(), lessThan(0.01));
     }
 
-    public void testAnIndexWhoseRatesDecayedToNothingIsNotReportedAndIsPruned() {
+    public void testAnIndexWhoseRatesDecayedToNothingIsReportedUntilItIsPruned() {
         clock.addAndGet(TimeUnit.HOURS.toNanos(1));
         load.charge(A, TimeUnit.SECONDS.toNanos(1), TimeUnit.SECONDS.toNanos(1), clock.get());
         clock.addAndGet(TimeUnit.DAYS.toNanos(30));
         load.charge(B, TimeUnit.SECONDS.toNanos(1), TimeUnit.SECONDS.toNanos(1), clock.get());
 
-        assertThat(load.stats().keySet(), equalTo(Set.of(B)));
-        assertThat("reading does not forget", load.indices(), equalTo(2));
+        assertThat(load.stats().keySet(), equalTo(Set.of(A, B)));
+        assertThat(load.stats().get(A).getCoordinatorLoadRate(), lessThan(CoordinatorSearchLoad.NEGLIGIBLE_RATE));
         load.prune(index -> false);
         assertThat(load.indices(), equalTo(1));
         assertThat(load.stats().keySet(), equalTo(Set.of(B)));
+    }
+
+    public void testRatesBelowTheNoiseStillAddUpToTheLoadOfTheNode() {
+        clock.addAndGet(TimeUnit.DAYS.toNanos(30));
+        int indices = randomIntBetween(10, 50);
+        for (int i = 0; i < indices; i++) {
+            load.charge(
+                new Index("index-" + i, "uuid-" + i),
+                TimeUnit.MILLISECONDS.toNanos(1),
+                TimeUnit.MILLISECONDS.toNanos(1),
+                clock.get()
+            );
+        }
+        double sum = 0;
+        for (SearchStats.Stats stats : load.stats().values()) {
+            assertThat(stats.getCoordinatorLoadRate(), lessThan(CoordinatorSearchLoad.NEGLIGIBLE_RATE));
+            sum += stats.getCoordinatorLoadRate();
+        }
+        assertThat(load.stats().size(), equalTo(indices));
+        assertThat(sum, greaterThan(CoordinatorSearchLoad.NEGLIGIBLE_RATE));
     }
 
     public void testAnIndexThatIsGoneIsPrunedWhateverItsRates() {
@@ -164,7 +184,7 @@ public class CoordinatorSearchLoadTests extends ESTestCase {
             load.prune(index -> false);
             assertThat(load.indices(), equalTo(1));
         }
-        assertThat("the charges added up to a rate above the noise", load.stats().keySet(), equalTo(Set.of(A)));
+        assertThat(load.stats().get(A).getCoordinatorLoadRate(), greaterThan(CoordinatorSearchLoad.NEGLIGIBLE_RATE));
     }
 
     public void testAnIdleIndexIsKeptForAHalfLifeBeforeItIsPruned() {

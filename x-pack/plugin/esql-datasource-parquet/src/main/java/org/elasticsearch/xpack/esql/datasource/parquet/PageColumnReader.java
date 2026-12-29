@@ -675,7 +675,8 @@ final class PageColumnReader implements Releasable {
     static final int BULK_DECODE_MIN_SURVIVOR_PERCENT = 10;
 
     /**
-     * Decodes the surviving rows of one two-phase batch, or the selected rows of a standard batch under row ranges. Per-run ({@link #readBatchSparse}) when
+     * Decodes the surviving rows of one two-phase batch, or the selected rows of a standard batch
+     * under row ranges. Per-run ({@link #readBatchSparse}) when
      * survivors are rare, form one run, this reader skips pages, or the decode could fail or warn on
      * a row the filter already dropped ({@link ParquetColumnDecoding#decodeCanFailOrWarn}). Otherwise
      * one bulk decode of the batch and a filter ({@link #readBatchFiltered}), which casts after selection.

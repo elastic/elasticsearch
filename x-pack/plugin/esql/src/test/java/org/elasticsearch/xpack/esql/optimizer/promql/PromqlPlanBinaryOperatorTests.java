@@ -945,7 +945,6 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         );
     }
 
-    /** Translates as a join of independent pipelines matched on time series metadata, which takes the time series metadata functions. */
     /**
      * Two aggregates grouping by time series metadata, as two {@code without} over the same labels, each define a container of
      * their own, which the plan of the other does not hold: they do not fold into one aggregate but pair on their labels.
@@ -1073,6 +1072,7 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         }
     }
 
+    /** Translates as a join of independent pipelines matched on time series metadata, which takes the time series metadata functions. */
     public void testVectorMatchOpaqueWithoutOperand() {
         assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
         String query = "PROMQL index=k8s step=5m result=(sum without (pod) (network.eth0.tx) "

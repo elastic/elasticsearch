@@ -1164,24 +1164,6 @@ r:double | cluster:keyword | pod:keyword | region:keyword | _timeseries:keyword
 1.874214 | prod            | two         | null           | {}
 ;
 
-// ignoring(...) with an opaque operand: the key set is the labels the operands
-// declare minus the ignored ones - here the concrete RHS defines {cluster} - not
-// a physical-column intersection. Same numbers as vector_match_group_left.
-vector_match_matrix_opaque_ignoring-Ignore
-required_capability: promql_command_v0
-required_capability: promql_vector_matching_v0
-required_capability: fix_ts_block_loader_passthrough_aliasing
-PROMQL index=prometheus-k8s step=10m r=(network.eth0.tx / ignoring (pod) group_left (pod) sum by (cluster) (network.eth0.rx))
-| WHERE cluster == "prod" AND step == "2024-05-10T00:10:00.000Z"
-| KEEP r, cluster, pod, step
-| SORT pod;
-
-r:double            | cluster:keyword | pod:keyword | step:datetime
-0.4225206611570248  | prod            | one         | 2024-05-10T00:10:00.000Z
-0.37293388429752067 | prod            | three       | 2024-05-10T00:10:00.000Z
-0.30785123966942146 | prod            | two         | 2024-05-10T00:10:00.000Z
-;
-
 // A `without` identity can still expose concrete join labels: without (pod)
 // keeps (cluster, region) packed, and cluster is materialized for the key.
 // Same numbers as vector_match_on_cluster.

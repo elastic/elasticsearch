@@ -276,6 +276,7 @@ public abstract class GoldenTestCase extends ESTestCase {
         private Map<String, String> views = Map.of();
         private boolean singleConcreteIndex;
         private EsqlFlags flags = EsqlFlags.withFetchPhase(EsqlFlags.FetchPhaseMode.DISABLED);
+        private QueryPragmas pragmas = QueryPragmas.EMPTY;
 
         private TestBuilder(
             String esqlQuery,
@@ -438,6 +439,11 @@ public abstract class GoldenTestCase extends ESTestCase {
 
         public TestBuilder views(Map<String, String> views) {
             this.views = views;
+            return this;
+        }
+
+        public TestBuilder pragmas(QueryPragmas pragmas) {
+            this.pragmas = pragmas;
             return this;
         }
 
@@ -651,7 +657,8 @@ public abstract class GoldenTestCase extends ESTestCase {
                 requestFilter,
                 views,
                 singleConcreteIndex,
-                flags
+                flags,
+                pragmas
             );
         }
 
@@ -801,7 +808,8 @@ public abstract class GoldenTestCase extends ESTestCase {
         QueryBuilder requestFilter,
         Map<String, String> views,
         boolean singleConcreteIndex,
-        EsqlFlags flags
+        EsqlFlags flags,
+        QueryPragmas pragmas
     ) {
 
         private List<Tuple<Stage, TestResult>> doTests() throws IOException {
@@ -877,7 +885,7 @@ public abstract class GoldenTestCase extends ESTestCase {
             );
             Analyzer analyzer = testAnalyzer.buildAnalyzer();
             List<Tuple<Stage, TestResult>> result = new ArrayList<>();
-            var configuration = EsqlTestUtils.configuration(QueryPragmas.EMPTY, esqlQuery, statement);
+            var configuration = EsqlTestUtils.configuration(pragmas, esqlQuery, statement);
             var analyzed = analyzer.analyze(parsedPlan);
             if (requestFilter != null) {
                 // Mirror EsqlSession: the request filter is installed on the analyzed plan, before optimization.

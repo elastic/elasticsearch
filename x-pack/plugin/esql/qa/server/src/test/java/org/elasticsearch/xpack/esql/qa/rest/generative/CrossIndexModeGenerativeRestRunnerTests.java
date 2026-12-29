@@ -13,6 +13,7 @@ import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.generator.Column;
 import org.elasticsearch.xpack.esql.generator.QueryExecuted;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator.CommandDescription;
+import org.elasticsearch.xpack.esql.generator.command.pipe.SubqueryJoinGenerator;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -538,5 +539,15 @@ public class CrossIndexModeGenerativeRestRunnerTests extends ESTestCase {
     public void testFirstAggregateClosesGateOnSingleValueInput() {
         assertFalse(gateStaysOpen("stats", " | STATS f = first(a, ts)", SINGLE_VALUE_ROWS));
         assertFalse(gateStaysOpen("stats", " | STATS f = first(mv_first(a), ts)", SINGLE_VALUE_ROWS));
+    }
+
+    public void testJoinClosesGate() {
+        assertFalse(
+            gateStaysOpen(
+                SubqueryJoinGenerator.SUBQUERY_JOIN,
+                " | LEFT JOIN (FROM ref_employees | KEEP emp_no, salary | LIMIT 100) ON `emp_no`",
+                SINGLE_VALUE_ROWS
+            )
+        );
     }
 }

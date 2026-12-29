@@ -180,10 +180,9 @@ public class QuerySnapshotTests extends ESTestCase {
     }
 
     /**
-     * The fetch after the merge of a FORK reads again the documents that the branches found, each branch an execution of
-     * its own, so it reads them from the snapshot the branches read. The same FORK without the fetch takes none.
+     * Each branch of a FORK is an execution of its own, so they read the snapshot, also when nothing is fetched after the merge.
      */
-    public void testNeededByTheFetchOfAFork() {
+    public void testNeededByAFork() {
         assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
         String query = "FROM employees"
             + " | FORK (WHERE salary > 1000 | SORT hire_date DESC | LIMIT 50) (WHERE languages > 2 | SORT hire_date DESC | LIMIT 50)"
@@ -195,7 +194,7 @@ public class QuerySnapshotTests extends ESTestCase {
         LogicalPlan eager = optimized(employees(), query, EsqlFlags.withFetchPhase(FetchPhaseMode.DISABLED));
         assertThat(eager.collect(Fork.class), hasSize(1));
         assertThat(eager.collect(Fetch.class), empty());
-        assertFalse(QuerySnapshots.needed(eager, TransportVersion.current()));
+        assertTrue(QuerySnapshots.needed(eager, TransportVersion.current()));
     }
 
     /**

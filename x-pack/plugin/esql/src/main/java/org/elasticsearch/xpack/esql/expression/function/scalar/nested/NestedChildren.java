@@ -87,11 +87,11 @@ public final class NestedChildren implements Releasable {
     /**
      * Reads the child fields {@code paths}, relative to the nested field {@code path}, as {@code types}. A field without doc
      * values reads the child's object from the parent's {@code _source}, as a top-level field reads its document's. A shard
-     * that does not map {@code path} as nested gives its parents no children, and one that does not map a field gives nulls
-     * for it. Each shard is only looked at once a page of its parents is read: a driver may get the factory after the
-     * shards of other drivers are released. The children load with the same {@code settings} as their parents. A shard that
-     * holds a field as a key of a {@code flattened} field converts its keyword values to the field's type with the field's
-     * {@code keyCasts} entry, and gives nulls without one.
+     * that does not map {@code path} as nested gives its parents no children, and one that does not map a field, or holds it in
+     * a nested object inside the children, gives nulls for it. Each shard is only looked at once a page of its parents is read:
+     * a driver may get the factory after the shards of other drivers are released. The children load with the same
+     * {@code settings} as their parents. A shard that holds a field as a key of a {@code flattened} field converts its keyword
+     * values to the field's type with the field's {@code keyCasts} entry, and gives nulls without one.
      */
     public static Factory factory(
         IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shardContexts,
@@ -130,6 +130,10 @@ public final class NestedChildren implements Releasable {
                 var context = (EsPhysicalOperationProviders.DefaultShardContext) shardContexts.get(shard);
                 if (type == DataType.UNSUPPORTED) {
                     // As for a top-level column, an unsupported child reads as nulls without asking its mapper for a loader
+                    return ValuesSourceReaderOperator.LOAD_CONSTANT_NULLS;
+                }
+                if (path.equals(context.executionContext().nestedLookup().getNestedParent(name)) == false) {
+                    // This shard holds the field in a nested object inside the children, which its _source would otherwise leak
                     return ValuesSourceReaderOperator.LOAD_CONSTANT_NULLS;
                 }
                 MappedFieldType fieldType = context.fieldType(name);
@@ -399,9 +403,14 @@ public final class NestedChildren implements Releasable {
      * {@code positions[offset + i]}. {@code fields} holds a block of {@code count} rows for each child field and is owned
      * by the caller, as is {@code childDocs}, a block of the document each row reads (its child, or its parent when it has no
      * children) that is only there when the expansion was asked for it. {@code positions} is only valid until the next call to
-     * {@link Expansion#next}.
+     * {@link Expansion#next}, as is {@code children}, which {@link #isChild} reads.
      */
-    record Rows(int[] positions, int offset, int count, Block[] fields, @Nullable Block childDocs) {}
+    record Rows(int[] positions, int[] children, int offset, int count, Block[] fields, @Nullable Block childDocs) {
+        /** Whether row {@code row} of the page is a child, and not the row of nulls of a parent without children. */
+        boolean isChild(int row) {
+            return children[offset + row] >= 0;
+        }
+    }
 
     /**
      * Expands the parents of {@code parents} into at most {@code maxRows} rows per call, one row per child in parent order,
@@ -579,7 +588,7 @@ public final class NestedChildren implements Releasable {
                     Releasables.closeExpectNoException(fields);
                 }
             }
-            return new Rows(rowParents, start, end - start, fields, docs);
+            return new Rows(rowParents, rowChildren, start, end - start, fields, docs);
         }
 
         /** The document each row of {@code start} to {@code end} reads: its child, or the parent when it has none. */

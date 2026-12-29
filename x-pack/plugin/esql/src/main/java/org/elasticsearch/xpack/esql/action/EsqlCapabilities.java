@@ -1272,6 +1272,12 @@ public class EsqlCapabilities {
         JOIN_ON_SUBQUERY_UNMAPPED_FIELDS(JOIN_ON_SUBQUERY.isEnabled()),
 
         /**
+         * A filter on subquery columns after a {@code JOIN} on a subquery runs inside the subquery when the join is, or can become, an
+         * {@code INNER} join. It then sees every row of the subquery, so its warnings can come from rows that no left row matches.
+         */
+        JOIN_ON_SUBQUERY_FILTER_PUSHDOWN(JOIN_ON_SUBQUERY.isEnabled()),
+
+        /**
          * LOOKUP JOIN with TEXT fields on the right (right side of the join) (#119473)
          */
         LOOKUP_JOIN_TEXT(JOIN_LOOKUP_V12.isEnabled()),
@@ -3210,67 +3216,58 @@ public class EsqlCapabilities {
         /**
          * Support for the EQL source command. Delegates execution to the EQL engine (via
          * {@code EqlSearchAction}) and exposes results under a fixed schema resolved at plan time.
-         * Snapshot-only: the grammar predicates in {@code EsqlBaseParser.g4}/{@code From.g4} read this
-         * capability directly to gate the EQL grammar surface.
          */
-        EQL_COMMAND(Build.current().isSnapshot()),
+        EQL_COMMAND,
 
         /**
          * Support for the {@code METADATA} clause on the EQL source command ({@code EQL idx "..." METADATA _index,
-         * _id, _source}). Adds the requested provenance columns, pulled from the EQL response envelope. Snapshot-only,
-         * gated together with {@link #EQL_COMMAND}.
+         * _id, _source}). Adds the requested provenance columns, pulled from the EQL response envelope.
          */
-        EQL_COMMAND_METADATA(EQL_COMMAND.isEnabled()),
+        EQL_COMMAND_METADATA,
 
         /**
          * The EQL source command honours {@code SET unmapped_fields} (NULLIFY / LOAD) for fields referenced by
          * downstream ES|QL but absent from the mapping, the same as {@code FROM}. It also loads partially-mapped
          * keyword fields from {@code _source} on multi-index patterns (field-caps produces a
-         * {@code PotentiallyUnmappedKeywordEsField} regardless of the setting), matching {@code FROM}. Snapshot-only,
-         * gated together with {@link #EQL_COMMAND}.
+         * {@code PotentiallyUnmappedKeywordEsField} regardless of the setting), matching {@code FROM}.
          */
-        EQL_COMMAND_UNMAPPED_FIELDS(EQL_COMMAND.isEnabled()),
+        EQL_COMMAND_UNMAPPED_FIELDS,
 
         /**
          * The EQL source command is legal as a subquery source: {@code FROM (EQL idx "..." | ...)} and
-         * {@code WHERE x IN (EQL idx "..." | KEEP col)}. Both add {@code eqlCommand} to
-         * {@code subquerySourceCommand} in {@code EsqlBaseParser.g4} (predicated on {@link #EQL_COMMAND}); the IN
-         * form additionally needs a snapshot-gated {@code eql} mode-switch rule in {@code InExpression.g4}
-         * ({@code IN_SUBQUERY_EQL_LP}) so the lexer treats {@code IN (eql ...)} as a subquery rather than a
-         * value list. This is a separate spec-gate marker so that csv-spec/REST tests exercising the composition
-         * surface skip on mixed-version and multi-cluster nodes that lack it, independently of the top-level EQL
-         * command. Snapshot-only, gated together with {@link #EQL_COMMAND}. EQL as the upstream of {@code FORK}
-         * ({@code EQL ... | FORK (...) (...)}) and as a view body ({@code FROM <view-with-eql-body>}) need no
-         * grammar change and are covered by {@link #EQL_COMMAND} alone.
+         * {@code WHERE x IN (EQL idx "..." | KEEP col)}. This is a separate spec-gate marker so that csv-spec/REST tests
+         * exercising the composition surface skip on mixed-version and multi-cluster nodes that lack it, independently of
+         * the top-level EQL command. EQL as the upstream of {@code FORK} ({@code EQL ... | FORK (...) (...)}) and as a view
+         * body ({@code FROM <view-with-eql-body>}) are covered by {@link #EQL_COMMAND} alone.
          */
-        EQL_IN_SUBQUERY(EQL_COMMAND.isEnabled()),
+        EQL_IN_SUBQUERY,
 
         /**
-         * The EQL source command honours the request {@code filter}. Snapshot-only, gated together with {@link #EQL_COMMAND}.
+         * The EQL source command honours the request {@code filter}.
          */
-        EQL_COMMAND_REQUEST_FILTER(EQL_COMMAND.isEnabled()),
+        EQL_COMMAND_REQUEST_FILTER,
 
         /**
          * LOOKUP JOIN after the EQL source command resolves its lookup index on the local cluster. Fixes #166162.
          */
-        EQL_COMMAND_LOOKUP_JOIN(EQL_COMMAND.isEnabled()),
+        EQL_COMMAND_LOOKUP_JOIN,
 
         /**
          * The EQL source command takes its number of matches only from {@code WITH {"size"}} (EQL's default of 10, with a warning when
-         * used) and {@code LIMIT} only trims rows. Snapshot-only, gated together with {@link #EQL_COMMAND}. Added in #165563.
+         * used) and {@code LIMIT} only trims rows. Added in #165563.
          */
-        EQL_COMMAND_SIZE_INDEPENDENT_OF_LIMIT(EQL_COMMAND.isEnabled()),
+        EQL_COMMAND_SIZE_INDEPENDENT_OF_LIMIT,
 
         /**
          * EQL source command errors give positions in both queries, a view named as its target is rejected pointing to {@code FROM},
          * and its synthetic columns shadow mapped fields of the same name, with a warning. Part of #165570.
          */
-        EQL_COMMAND_ERRORS_AND_SHADOWED_FIELDS(EQL_COMMAND.isEnabled()),
+        EQL_COMMAND_ERRORS_AND_SHADOWED_FIELDS,
 
         /**
          * The join-keys column of an EQL sequence or sample is named {@code _join_keys}. Added in #171347.
          */
-        EQL_COMMAND_UNDERSCORE_JOIN_KEYS(EQL_COMMAND.isEnabled()),
+        EQL_COMMAND_UNDERSCORE_JOIN_KEYS,
 
         /**
          * Support for the EXTERNAL command (datasource access).
@@ -5314,6 +5311,14 @@ public class EsqlCapabilities {
         NESTED_RUNTIME_FIELDS(NESTED_EXPAND.isEnabled()),
 
         /**
+         * The nested type is a type like any other in a query that uses {@code NESTED_EXPAND} or {@code NESTED_ANY}: a name that is
+         * nested in some indices and a value in others is a type conflict, and one that is nested in some and an object in others is
+         * the collection, with the fields of the object as fields of the parent documents. The fields of the nested objects are
+         * resolved as those of an index are.
+         */
+        NESTED_TYPE_CONFLICTS(NESTED_EXPAND.isEnabled()),
+
+        /**
          * A runtime field named under a nested path is a column of the parent documents, rather than hidden with the nested object's
          * children.
          */
@@ -5597,6 +5602,16 @@ public class EsqlCapabilities {
          * one with a shadow warning, like a regular {@code STATS}. It used to fail with "optimized incorrectly".
          */
         FIX_TS_STATS_DUPLICATE_GROUPING_NAMES,
+
+        /** Arithmetic comparison rewrites skip typed nulls and list literals. */
+        FIX_ARITHMETIC_COMPARISON_LITERALS,
+
+        /**
+         * In an approximated query with a {@code FORK}, the {@code INLINE STATS} in a branch and the {@code STATS} in the
+         * other branches each get their own sample probability. They used to share the one of the {@code INLINE STATS}.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/171624">#171624</a>.
+         */
+        APPROXIMATION_FIX_FORK_WITH_INLINE_STATS,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

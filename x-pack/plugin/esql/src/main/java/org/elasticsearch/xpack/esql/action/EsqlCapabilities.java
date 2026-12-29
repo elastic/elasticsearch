@@ -5620,6 +5620,13 @@ public class EsqlCapabilities {
          */
         APPROXIMATION_FIX_FORK_WITH_INLINE_STATS,
 
+        /**
+         * A {@code LOOKUP JOIN} over a dataset resolves its lookup index on the local cluster, also when another part of the
+         * query, such as an {@code IN} subquery, reads an index. It used to fail with {@code Unknown index}.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/171753">#171753</a>.
+         */
+        FIX_LOOKUP_JOIN_SCOPE_AFTER_DATASET,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

@@ -12,10 +12,12 @@ import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
+import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexSortConfig;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.mapper.BlockLoader;
@@ -82,6 +84,18 @@ public class ConstantKeywordFieldMapperTests extends MapperTestCase {
     @Override
     protected boolean supportsIgnoreMalformed() {
         return false;
+    }
+
+    public void testGetTermsRejectsSliceEnabledReader() throws Exception {
+        Settings settings = Settings.builder().put(getIndexSettings()).put(IndexSettings.SLICE_ENABLED.getKey(), true).build();
+        MapperService mapperService = createMapperService(
+            settings,
+            fieldMapping(b -> b.field("type", "constant_keyword").field("value", "foo"))
+        );
+        ParsedDocument doc = mapperService.documentMapper().parse(source("1", b -> {}, "a"));
+        withLuceneIndex(mapperService, writer -> writer.addDocument(doc.rootDoc()), reader -> {
+            expectThrows(SearchSliceMissingException.class, () -> mapperService.fieldType("field").getTerms(reader, "", false, null));
+        });
     }
 
     public void testDefaults() throws Exception {

@@ -1135,6 +1135,7 @@ public final class KeywordFieldMapper extends FieldMapper {
 
         @Override
         public TermsEnum getTerms(IndexReader reader, String prefix, boolean caseInsensitive, String searchAfter) throws IOException {
+            checkTermsEnumerationAllowed(reader);
             Terms terms = null;
             if (indexType.hasTerms()) {
                 terms = MultiTerms.getTerms(reader, name());

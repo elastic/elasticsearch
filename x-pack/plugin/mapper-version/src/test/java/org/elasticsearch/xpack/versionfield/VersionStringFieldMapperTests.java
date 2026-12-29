@@ -12,6 +12,7 @@ import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.index.IndexableFieldType;
+import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
@@ -23,6 +24,7 @@ import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.DocumentParsingException;
 import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MapperTestCase;
 import org.elasticsearch.index.mapper.ParsedDocument;
 import org.elasticsearch.index.mapper.SourceToParse;
@@ -74,6 +76,15 @@ public class VersionStringFieldMapperTests extends MapperTestCase {
     @Override
     protected boolean supportsIgnoreMalformed() {
         return false;
+    }
+
+    public void testGetTermsRejectsSliceEnabledReader() throws Exception {
+        Settings settings = Settings.builder().put(getIndexSettings()).put(IndexSettings.SLICE_ENABLED.getKey(), true).build();
+        MapperService mapperService = createMapperService(settings, fieldMapping(this::minimalMapping));
+        ParsedDocument doc = mapperService.documentMapper().parse(source("1", b -> b.field("field", "1.0.0"), "a"));
+        withLuceneIndex(mapperService, writer -> writer.addDocument(doc.rootDoc()), reader -> {
+            expectThrows(SearchSliceMissingException.class, () -> mapperService.fieldType("field").getTerms(reader, "", false, null));
+        });
     }
 
     public void testDefaults() throws Exception {

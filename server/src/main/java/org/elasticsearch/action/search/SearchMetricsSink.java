@@ -26,7 +26,8 @@ import java.util.function.Predicate;
 /**
  * Records the metrics of a search when it completes, with the attributes of its other metrics so that they are exported together.
  * System searches are not recorded. Searches that failed before their indices were resolved only count in {@link QueryMetrics}, and
- * so do not have a time range. Requests from a remote cluster are only recorded in {@link QueryMetrics} for their cost, and only when they have no response.
+ * so do not have a time range. Requests from a remote cluster are only recorded in {@link QueryMetrics} for their cost, and only when
+ * they have no response.
  */
 final class SearchMetricsSink extends QuerySink<SearchCaptureContext> {
     private static final Logger logger = LogManager.getLogger(SearchMetricsSink.class);

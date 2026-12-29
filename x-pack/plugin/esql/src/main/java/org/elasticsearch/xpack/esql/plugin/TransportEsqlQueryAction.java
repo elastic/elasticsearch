@@ -27,6 +27,7 @@ import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.logging.activity.ActivityLogWriterProvider;
 import org.elasticsearch.common.logging.activity.QueryInterceptor;
 import org.elasticsearch.common.logging.activity.QueryLogger;
+import org.elasticsearch.common.logging.activity.QueryMetrics;
 import org.elasticsearch.common.logging.activity.QuerySinkRegistry;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
@@ -164,6 +165,7 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         UserAgentParserRegistry userAgentParserRegistry,
         IpLocationService ipLocationService,
         QuerySinkRegistry querySinkRegistry,
+        QueryMetrics queryMetrics,
         ActionLoggingFieldsProvider fieldProvider,
         ActivityLogWriterProvider logWriterProvider,
         CrossProjectModeDecider crossProjectModeDecider,
@@ -296,7 +298,11 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         this.queryInterceptor = querySinkRegistry.createInterceptor(
             List.of(
                 queryLogger,
-                new EsqlQueryMetricsSink(planExecutor.planTelemetryManager(), indexNameExpressionResolver.getSystemNamePredicate())
+                new EsqlQueryMetricsSink(
+                    planExecutor.planTelemetryManager(),
+                    queryMetrics,
+                    indexNameExpressionResolver.getSystemNamePredicate()
+                )
             )
         );
 

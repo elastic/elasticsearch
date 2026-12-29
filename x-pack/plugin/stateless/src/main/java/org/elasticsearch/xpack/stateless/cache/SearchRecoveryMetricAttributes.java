@@ -13,8 +13,8 @@ import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeout.TimeoutCont
 import java.util.Map;
 
 /// The attributes that break down the histograms of a search shard recovery,
-/// [SearchRecoveryWarmingWaitService#DURATION_METRIC] and
-/// [SearchRecoveryWarmingWaitService#WARM_DURATION_METRIC], kept together so that both break down the same way.
+/// [SearchRecoveryMetrics#WAIT_DURATION_METRIC] and
+/// [SearchRecoveryMetrics#WARM_DURATION_METRIC], kept together so that both break down the same way.
 ///
 /// @param outcome why the recovery stopped waiting for warming, or [SearchRecoveryWaitOutcome#NO_WAIT] if it never waited
 /// @param timeoutContext what the recovery's wait timeout was based on
@@ -37,9 +37,9 @@ public record SearchRecoveryMetricAttributes(SearchRecoveryWaitOutcome outcome, 
     private static final long SHARD_SIZE_10GIB = ByteSizeUnit.GB.toBytes(10);
     private static final long SHARD_SIZE_50GIB = ByteSizeUnit.GB.toBytes(50);
 
-    /// The attributes of a search recovery that does not wait for warming, as the map that the metrics are recorded with.
-    static Map<String, Object> noWaitAsMap(TimeoutContext context, long dataSetSizeInBytes) {
-        return new SearchRecoveryMetricAttributes(SearchRecoveryWaitOutcome.NO_WAIT, context, shardSizeBucket(dataSetSizeInBytes)).toMap();
+    /// The attributes of a search recovery that does not wait for warming.
+    static SearchRecoveryMetricAttributes noWait(TimeoutContext context, long dataSetSizeInBytes) {
+        return new SearchRecoveryMetricAttributes(SearchRecoveryWaitOutcome.NO_WAIT, context, shardSizeBucket(dataSetSizeInBytes));
     }
 
     /// Buckets the data set size of a shard, rather than reporting it as is, to keep the number of distinct attribute values small.

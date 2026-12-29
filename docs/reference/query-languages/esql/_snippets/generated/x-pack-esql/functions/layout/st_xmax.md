@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/st_xmax.svg
-:alt: Embedded
+:alt: Syntax diagram for the ST_XMAX function
 :class: text-center
 :::
+
+```esql
+ST_XMAX(point)
+```
 
 
 :::{include} ../parameters/st_xmax.md

@@ -33,6 +33,7 @@ public class SearchStats implements Writeable, ToXContentFragment {
         private static final TransportVersion SEARCH_LOAD_PER_INDEX_STATS = TransportVersion.fromName("search_load_per_index_stats");
         private static final TransportVersion SEARCH_QUERY_WAITING = TransportVersion.fromName("search_query_waiting");
         private static final TransportVersion SEARCH_QUERY_CPU = TransportVersion.fromName("search_query_cpu");
+        private static final TransportVersion SEARCH_COORDINATOR_LOAD = TransportVersion.fromName("search_coordinator_load");
 
         private long queryCount;
         private long queryTimeInMillis;
@@ -61,6 +62,18 @@ public class SearchStats implements Writeable, ToXContentFragment {
         private double recentSearchWaiting;
         // The part of recentSearchLoad spent on CPU.
         private double recentSearchCpu;
+
+        // The same three, for the coordination work charged to the index on the node that coordinates its queries; zero in shard stats.
+        private double recentCoordinatorLoad;
+        private double recentCoordinatorWaiting;
+        private double recentCoordinatorCpu;
+
+        /**
+         * The stats of an index on the node that coordinates its queries: only the coordinator rates, in threads.
+         */
+        public static Stats coordinator(double load, double waiting, double cpu) {
+            return new Stats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, load, waiting, cpu);
+        }
 
         private Stats() {
             // for internal use, initializes all counts to 0
@@ -123,6 +136,52 @@ public class SearchStats implements Writeable, ToXContentFragment {
             double recentSearchWaiting,
             double recentSearchCpu
         ) {
+            this(
+                queryCount,
+                queryTimeInMillis,
+                queryCurrent,
+                queryFailure,
+                fetchCount,
+                fetchTimeInMillis,
+                fetchCurrent,
+                fetchFailure,
+                scrollCount,
+                scrollTimeInMillis,
+                scrollCurrent,
+                suggestCount,
+                suggestTimeInMillis,
+                suggestCurrent,
+                recentSearchLoad,
+                recentSearchWaiting,
+                recentSearchCpu,
+                0.0,
+                0.0,
+                0.0
+            );
+        }
+
+        public Stats(
+            long queryCount,
+            long queryTimeInMillis,
+            long queryCurrent,
+            long queryFailure,
+            long fetchCount,
+            long fetchTimeInMillis,
+            long fetchCurrent,
+            long fetchFailure,
+            long scrollCount,
+            long scrollTimeInMillis,
+            long scrollCurrent,
+            long suggestCount,
+            long suggestTimeInMillis,
+            long suggestCurrent,
+            double recentSearchLoad,
+            double recentSearchWaiting,
+            double recentSearchCpu,
+            double recentCoordinatorLoad,
+            double recentCoordinatorWaiting,
+            double recentCoordinatorCpu
+        ) {
             this.queryCount = queryCount;
             this.queryTimeInMillis = queryTimeInMillis;
             this.queryCurrent = queryCurrent;
@@ -144,6 +203,10 @@ public class SearchStats implements Writeable, ToXContentFragment {
             this.recentSearchLoad = recentSearchLoad;
             this.recentSearchWaiting = recentSearchWaiting;
             this.recentSearchCpu = recentSearchCpu;
+
+            this.recentCoordinatorLoad = recentCoordinatorLoad;
+            this.recentCoordinatorWaiting = recentCoordinatorWaiting;
+            this.recentCoordinatorCpu = recentCoordinatorCpu;
         }
 
         private Stats(StreamInput in) throws IOException {
@@ -174,6 +237,11 @@ public class SearchStats implements Writeable, ToXContentFragment {
             }
             if (in.getTransportVersion().supports(SEARCH_QUERY_CPU)) {
                 recentSearchCpu = in.readDouble();
+            }
+            if (in.getTransportVersion().supports(SEARCH_COORDINATOR_LOAD)) {
+                recentCoordinatorLoad = in.readDouble();
+                recentCoordinatorWaiting = in.readDouble();
+                recentCoordinatorCpu = in.readDouble();
             }
         }
 
@@ -207,6 +275,11 @@ public class SearchStats implements Writeable, ToXContentFragment {
             if (out.getTransportVersion().supports(SEARCH_QUERY_CPU)) {
                 out.writeDouble(recentSearchCpu);
             }
+            if (out.getTransportVersion().supports(SEARCH_COORDINATOR_LOAD)) {
+                out.writeDouble(recentCoordinatorLoad);
+                out.writeDouble(recentCoordinatorWaiting);
+                out.writeDouble(recentCoordinatorCpu);
+            }
         }
 
         public void add(Stats stats) {
@@ -231,6 +304,9 @@ public class SearchStats implements Writeable, ToXContentFragment {
             recentSearchLoad += stats.recentSearchLoad;
             recentSearchWaiting += stats.recentSearchWaiting;
             recentSearchCpu += stats.recentSearchCpu;
+            recentCoordinatorLoad += stats.recentCoordinatorLoad;
+            recentCoordinatorWaiting += stats.recentCoordinatorWaiting;
+            recentCoordinatorCpu += stats.recentCoordinatorCpu;
         }
 
         public void addForClosingShard(Stats stats) {
@@ -339,6 +415,21 @@ public class SearchStats implements Writeable, ToXContentFragment {
             return recentSearchCpu;
         }
 
+        /** The recent load of the coordination work charged to the index, in threads. */
+        public double getCoordinatorLoadRate() {
+            return recentCoordinatorLoad;
+        }
+
+        /** The recent waiting of the coordination work charged to the index, in threads. */
+        public double getCoordinatorWaitingRate() {
+            return recentCoordinatorWaiting;
+        }
+
+        /** The part of {@link #getCoordinatorLoadRate()} spent on CPU. */
+        public double getCoordinatorCpuRate() {
+            return recentCoordinatorCpu;
+        }
+
         public static Stats readStats(StreamInput in) throws IOException {
             return new Stats(in);
         }
@@ -366,6 +457,11 @@ public class SearchStats implements Writeable, ToXContentFragment {
             builder.field(Fields.RECENT_SEARCH_LOAD, recentSearchLoad);
             builder.field(Fields.RECENT_SEARCH_WAITING, recentSearchWaiting);
             builder.field(Fields.RECENT_SEARCH_CPU, recentSearchCpu);
+            if (recentCoordinatorLoad != 0.0 || recentCoordinatorWaiting != 0.0 || recentCoordinatorCpu != 0.0) {
+                builder.field(Fields.RECENT_COORDINATOR_LOAD, recentCoordinatorLoad);
+                builder.field(Fields.RECENT_COORDINATOR_WAITING, recentCoordinatorWaiting);
+                builder.field(Fields.RECENT_COORDINATOR_CPU, recentCoordinatorCpu);
+            }
 
             return builder;
         }
@@ -391,7 +487,10 @@ public class SearchStats implements Writeable, ToXContentFragment {
                 && suggestCurrent == that.suggestCurrent
                 && recentSearchLoad == that.recentSearchLoad
                 && recentSearchWaiting == that.recentSearchWaiting
-                && recentSearchCpu == that.recentSearchCpu;
+                && recentSearchCpu == that.recentSearchCpu
+                && recentCoordinatorLoad == that.recentCoordinatorLoad
+                && recentCoordinatorWaiting == that.recentCoordinatorWaiting
+                && recentCoordinatorCpu == that.recentCoordinatorCpu;
         }
 
         @Override
@@ -413,7 +512,10 @@ public class SearchStats implements Writeable, ToXContentFragment {
                 suggestCurrent,
                 recentSearchLoad,
                 recentSearchWaiting,
-                recentSearchCpu
+                recentSearchCpu,
+                recentCoordinatorLoad,
+                recentCoordinatorWaiting,
+                recentCoordinatorCpu
             );
         }
     }
@@ -534,6 +636,9 @@ public class SearchStats implements Writeable, ToXContentFragment {
         static final String RECENT_SEARCH_LOAD = "recent_search_load";
         static final String RECENT_SEARCH_WAITING = "recent_search_waiting";
         static final String RECENT_SEARCH_CPU = "recent_search_cpu";
+        static final String RECENT_COORDINATOR_LOAD = "recent_coordinator_load";
+        static final String RECENT_COORDINATOR_WAITING = "recent_coordinator_waiting";
+        static final String RECENT_COORDINATOR_CPU = "recent_coordinator_cpu";
     }
 
     @Override

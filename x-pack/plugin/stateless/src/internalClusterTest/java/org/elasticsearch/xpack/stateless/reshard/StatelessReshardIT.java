@@ -149,9 +149,9 @@ import org.elasticsearch.xpack.stateless.cache.DefaultWarmingRatioProviderFactor
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcher;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherDynamicSettings;
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryMetricAttributes;
+import org.elasticsearch.xpack.stateless.cache.SearchRecoveryMetrics;
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeoutCalculationService;
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryWaitOutcome;
-import org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingWaitService;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
@@ -5829,7 +5829,10 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
     public void testTargetShardRetriesTimeOutWhenSourceShardIsNotAvailable() {
         startMasterOnlyNode();
         startIndexNode(
-            Settings.builder().put(SplitTargetService.START_SPLIT_RETRY_TIMEOUT.getKey(), TimeValue.timeValueMillis(250)).build()
+            Settings.builder()
+                .put(SplitTargetService.RESOLVE_SOURCE_SHARD_TIMEOUT.getKey(), TimeValue.timeValueMillis(250))
+                .put(SplitTargetService.START_SPLIT_RETRY_TIMEOUT.getKey(), TimeValue.timeValueMillis(250))
+                .build()
         );
         startSearchNodes(2);
         ensureStableCluster(4);
@@ -5978,6 +5981,7 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         @Override
         public List<Setting<?>> getSettings() {
             return List.of(
+                SplitTargetService.RESOLVE_SOURCE_SHARD_TIMEOUT,
                 SplitTargetService.START_SPLIT_RETRY_TIMEOUT,
                 DefaultWarmingRatioProviderFactory.SEARCH_RECOVERY_WARMING_RATIO_SETTING
             );
@@ -6413,7 +6417,7 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         telemetry.collect();
         // The WARMING_COMPLETE outcome is only recorded when recovery blocks until warming finishes. Without the fix, the reshard target
         // search shard uses skip() (fire-and-forget), which records NO_WAIT instead.
-        boolean hasWarmingComplete = telemetry.getDoubleHistogramMeasurement(SearchRecoveryWarmingWaitService.DURATION_METRIC)
+        boolean hasWarmingComplete = telemetry.getDoubleHistogramMeasurement(SearchRecoveryMetrics.WAIT_DURATION_METRIC)
             .stream()
             .anyMatch(
                 m -> SearchRecoveryWaitOutcome.WARMING_COMPLETE.name()

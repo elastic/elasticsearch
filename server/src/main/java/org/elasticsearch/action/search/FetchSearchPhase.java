@@ -97,6 +97,7 @@ class FetchSearchPhase extends SearchPhase {
     }
 
     private void innerRun() throws Exception {
+        context.getTask().attributeCoordinatorLoad();
         assert this.reducedQueryPhase == null ^ this.resultConsumer == null;
         long phaseStartTimeInNanos = System.nanoTime();
         // depending on whether we executed the RankFeaturePhase we may or may not have the reduced query result computed already

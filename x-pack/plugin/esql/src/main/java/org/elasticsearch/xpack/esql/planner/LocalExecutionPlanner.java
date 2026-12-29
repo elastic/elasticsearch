@@ -1355,7 +1355,8 @@ public class LocalExecutionPlanner {
                     into.sourceAttributes(),
                     indexing,
                     into.options(),
-                    discard == false && IntoDestinations.writesToDataStream(projectMetadata, target)
+                    discard == false && IntoDestinations.writesToDataStream(projectMetadata, target),
+                    EXTERNAL_SOURCE_PAGE_BYTES_BUDGET
                 );
                 yield source.with(
                     new IntoOperator.Factory(sink, alignPageToAttributes(into.sourceAttributes(), source.layout)),

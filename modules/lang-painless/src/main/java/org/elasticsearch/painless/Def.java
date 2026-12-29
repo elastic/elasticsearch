@@ -851,7 +851,7 @@ public final class Def {
      */
     static MethodHandle lookupArrayStore(Class<?> receiverClass) {
         if (receiverClass.isArray()) {
-            return MethodHandles.arrayElementSetter(receiverClass);
+            return NotInlinedArrayAccess.storeHandle(receiverClass);
         } else if (Map.class.isAssignableFrom(receiverClass)) {
             // maps allow access like mymap[key]
             return MAP_PUT;

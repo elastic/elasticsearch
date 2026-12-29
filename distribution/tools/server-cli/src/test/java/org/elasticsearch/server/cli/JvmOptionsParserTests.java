@@ -398,7 +398,8 @@ public class JvmOptionsParserTests extends ESTestCase {
             "-XX:CompileCommand=dontinline,java.nio.*::putArray",
             "-XX:CompileCommand=dontinline,java.nio.*::putBuffer",
             "-XX:CompileCommand=dontinline,java.nio.*::getArray",
-            "-XX:CompileCommand=dontinline,org.elasticsearch.painless.api.NotInlinedMethods::*"
+            "-XX:CompileCommand=dontinline,org.elasticsearch.painless.api.NotInlinedMethods::*",
+            "-XX:CompileCommand=dontinline,org.elasticsearch.painless.NotInlinedArrayAccess::*"
         );
         assertThat(SystemJvmOptions.maybeAddJitCompilerOptions(true).toList(), equalTo(expected));
         assertThat(SystemJvmOptions.maybeAddJitCompilerOptions(false).toList(), empty());

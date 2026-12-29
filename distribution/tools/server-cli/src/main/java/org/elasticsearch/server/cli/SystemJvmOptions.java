@@ -179,7 +179,9 @@ final class SystemJvmOptions {
             "-XX:CompileCommand=dontinline,java.nio.*::putBuffer",
             "-XX:CompileCommand=dontinline,java.nio.*::getArray",
             // Painless scripts call the methods of this class in place of some allowlisted static methods
-            "-XX:CompileCommand=dontinline,org.elasticsearch.painless.api.NotInlinedMethods::*"
+            "-XX:CompileCommand=dontinline,org.elasticsearch.painless.api.NotInlinedMethods::*",
+            // The code that Painless generates for scripts calls the methods of this class to store into arrays
+            "-XX:CompileCommand=dontinline,org.elasticsearch.painless.NotInlinedArrayAccess::*"
         );
     }
 

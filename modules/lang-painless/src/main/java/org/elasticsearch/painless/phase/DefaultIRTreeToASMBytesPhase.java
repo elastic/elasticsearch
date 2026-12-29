@@ -2262,7 +2262,7 @@ public class DefaultIRTreeToASMBytesPhase implements IRTreeVisitor<WriteScope> {
         visit(irStoreBraceNode.getChildNode(), writeScope);
 
         methodWriter.writeDebugInfo(irStoreBraceNode.getLocation());
-        methodWriter.arrayStore(MethodWriter.getType(irStoreBraceNode.getDecorationValue(IRDStoreType.class)));
+        methodWriter.storeArrayElement(MethodWriter.getType(irStoreBraceNode.getDecorationValue(IRDStoreType.class)));
     }
 
     @Override

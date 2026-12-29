@@ -27,6 +27,15 @@ import java.util.BitSet;
 import java.util.Deque;
 import java.util.List;
 
+import static org.elasticsearch.painless.WriterConstants.ARRAY_STORE_BOOLEAN;
+import static org.elasticsearch.painless.WriterConstants.ARRAY_STORE_BYTE;
+import static org.elasticsearch.painless.WriterConstants.ARRAY_STORE_CHAR;
+import static org.elasticsearch.painless.WriterConstants.ARRAY_STORE_DOUBLE;
+import static org.elasticsearch.painless.WriterConstants.ARRAY_STORE_FLOAT;
+import static org.elasticsearch.painless.WriterConstants.ARRAY_STORE_INT;
+import static org.elasticsearch.painless.WriterConstants.ARRAY_STORE_LONG;
+import static org.elasticsearch.painless.WriterConstants.ARRAY_STORE_OBJECT;
+import static org.elasticsearch.painless.WriterConstants.ARRAY_STORE_SHORT;
 import static org.elasticsearch.painless.WriterConstants.CANCELLATION_POLL_INTERVAL;
 import static org.elasticsearch.painless.WriterConstants.CANCEL_POLL_FIELD;
 import static org.elasticsearch.painless.WriterConstants.CHAR_TO_STRING;
@@ -68,6 +77,7 @@ import static org.elasticsearch.painless.WriterConstants.DEF_UTIL_TYPE;
 import static org.elasticsearch.painless.WriterConstants.LAMBDA_ALLOC_BOOTSTRAP_HANDLE;
 import static org.elasticsearch.painless.WriterConstants.LAMBDA_BOOTSTRAP_HANDLE;
 import static org.elasticsearch.painless.WriterConstants.MAX_STRING_CONCAT_ARGS;
+import static org.elasticsearch.painless.WriterConstants.NOT_INLINED_ARRAY_ACCESS_TYPE;
 import static org.elasticsearch.painless.WriterConstants.PAINLESS_ERROR_TYPE;
 import static org.elasticsearch.painless.WriterConstants.RUNNABLE_RUN;
 import static org.elasticsearch.painless.WriterConstants.RUNNABLE_TYPE;
@@ -294,6 +304,27 @@ public final class MethodWriter extends GeneratorAdapter {
     /** Starts a new string concat.
      * @return the size of arguments pushed to stack (the object that does string concats, e.g. a StringBuilder)
      */
+    /**
+     * Writes a store into an array at an index that the script computes. The stack holds the array, the index and the value.
+     *
+     * @param elementType the type of the elements of the array
+     */
+    public void storeArrayElement(Type elementType) {
+        Method store = switch (elementType.getSort()) {
+            case Type.BOOLEAN -> ARRAY_STORE_BOOLEAN;
+            case Type.BYTE -> ARRAY_STORE_BYTE;
+            case Type.SHORT -> ARRAY_STORE_SHORT;
+            case Type.CHAR -> ARRAY_STORE_CHAR;
+            case Type.INT -> ARRAY_STORE_INT;
+            case Type.LONG -> ARRAY_STORE_LONG;
+            case Type.FLOAT -> ARRAY_STORE_FLOAT;
+            case Type.DOUBLE -> ARRAY_STORE_DOUBLE;
+            case Type.OBJECT, Type.ARRAY -> ARRAY_STORE_OBJECT;
+            default -> throw new IllegalStateException("cannot store into an array with elements of type [" + elementType + "]");
+        };
+        invokeStatic(NOT_INLINED_ARRAY_ACCESS_TYPE, store);
+    }
+
     public List<Type> writeNewStrings() {
         List<Type> list = new ArrayList<>();
         stringConcatArgs.push(list);

@@ -60,6 +60,7 @@ import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
@@ -152,6 +153,15 @@ public class AnalyzerExternalTests extends ESTestCase {
         assertTrue(externalRelation.fileList().isResolved());
         assertEquals(2, externalRelation.fileList().fileCount());
         assertEquals("s3://bucket/data/*.parquet", externalRelation.fileList().originalPattern());
+    }
+
+    public void testIntoAcceptsAnExternalDataset() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
+        String pipe = randomFrom("", " | WHERE emp_no > 10", " | KEEP emp_no, first_name", " | STATS c = COUNT(*) BY emp_no");
+        var plan = analyzeDataset(external(), S3_PATH, "FROM " + DATASET_NAME + pipe + " | INTO dst");
+        Into into = as(plan, Into.class);
+        assertTrue(into.child().anyMatch(ExternalRelation.class::isInstance));
     }
 
     public void testResolveExternalRelationUnresolvedGenericFileList() {

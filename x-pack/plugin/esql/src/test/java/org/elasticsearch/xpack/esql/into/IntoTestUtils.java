@@ -181,20 +181,22 @@ class IntoTestUtils {
         }
     }
 
+    /** The page size that the writers of the tests align their bulks to. */
+    static final long PAGE_BYTES = Operator.TARGET_PAGE_SIZE;
+
     /** Bulks in flight in the default policy of {@link #bulks()}. */
-    static final int IN_FLIGHT = EscfBulkWriter.Policy.MAX_DEFAULT_BULKS_IN_FLIGHT;
+    static final int IN_FLIGHT = EscfBulkWriter.Policy.DEFAULT_BULKS_IN_FLIGHT;
 
     /**
      * An {@link EscfBulkService} whose callbacks run on the calling thread, so {@code answer()} settles a writer before it returns.
-     * Its default policy takes {@link #IN_FLIGHT} bulks of {@link Operator#TARGET_PAGE_SIZE}, whatever the test heap, and the node's
-     * usage never holds it back.
+     * Its default policy takes {@link #IN_FLIGHT} bulks of {@link #PAGE_BYTES}, whatever the test heap, and the node's usage never
+     * holds it back.
      */
     static EscfBulkService bulks() {
         IndexingPressure pressure = new IndexingPressure(
             Settings.builder()
                 .put(IndexingPressure.MAX_COORDINATING_BYTES.getKey(), "2gb")
-                .put(IndexingPressure.SPLIT_BULK_LOW_WATERMARK_SIZE.getKey(), Operator.TARGET_PAGE_SIZE + "b")
-                .put(IndexingPressure.SPLIT_BULK_LOW_WATERMARK.getKey(), "1gb")
+                .put(IndexingPressure.SPLIT_BULK_LOW_WATERMARK.getKey(), IN_FLIGHT * PAGE_BYTES + "b")
                 .build()
         );
         return new EscfBulkService(pressure, Runnable::run, mockBigArrays().bytesRefRecycler());

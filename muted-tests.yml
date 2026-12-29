@@ -446,11 +446,6 @@ tests:
   - :x-pack:plugin:otel-data:javaRestTest
   method: testKillSwitchBypassesBatchIndexing
   issue: https://github.com/elastic/elasticsearch/issues/170310
-- class: org.elasticsearch.upgrades.UpgradeXpackClusterClientYamlTestSuiteIT
-  tasks:
-  - :x-pack:qa:rolling-upgrade:v9.7.0#yamlBwcTest
-  method: test {upgradedNodes=3 yaml=upgraded_cluster/10_basic/Continue scroll after upgrade}
-  issue: https://github.com/elastic/elasticsearch/issues/170505
 - class: org.elasticsearch.smoketest.SmokeTestMultiNodeClientYamlTestSuiteIT
   tasks:
   - :qa:smoke-test-multinode:yamlRestTest
@@ -521,3 +516,18 @@ tests:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
   method: test
   issue: https://github.com/elastic/elasticsearch/issues/171765
+- class: org.elasticsearch.xpack.security.authz.microsoft.MicrosoftGraphAuthzPluginIT
+  tasks:
+  - :x-pack:plugin:security:qa:microsoft-graph-authz-tests:javaRestTest
+  method: testAuthenticationSuccessful
+  issue: https://github.com/elastic/elasticsearch/issues/171693
+- class: org.elasticsearch.xpack.esql.datasource.orc.OrcStorageObjectAdapterTests
+  tasks:
+  - :x-pack:plugin:esql-datasource-orc:test
+  method: testCloseProgressesWhileLazyOpenBlocksAndClosesLateStream
+  issue: https://github.com/elastic/elasticsearch/issues/171780
+- class: org.elasticsearch.xpack.esql.action.EsqlStreamCancelIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testWriterCompletionIsCompletedWhenTheClientDisconnects
+  issue: https://github.com/elastic/elasticsearch/issues/171808

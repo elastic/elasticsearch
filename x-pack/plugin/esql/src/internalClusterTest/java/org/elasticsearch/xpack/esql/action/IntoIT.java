@@ -834,6 +834,8 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
                 VerificationException.class,
                 () -> run("FROM " + source + " | INTO " + DESTINATION).close()
             );
+            // The REST error type comes from the concrete class, so a subclass would change what clients see
+            assertThat(e.getClass(), equalTo(VerificationException.class));
             assertThat(
                 e.getMessage(),
                 containsString("INTO destination [" + DESTINATION + "] is also read by the query, through [" + source + "]")
@@ -850,11 +852,9 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
             if (withFilter) {
                 request.filter(QueryBuilders.existsQuery("k"));
             }
-            expectThrows(
-                VerificationException.class,
-                containsString("INTO destination [" + DESTINATION + "] is also read by the query"),
-                () -> run(request).close()
-            );
+            VerificationException e = expectThrows(VerificationException.class, () -> run(request).close());
+            assertThat(e.getClass(), equalTo(VerificationException.class));
+            assertThat(e.getMessage(), containsString("INTO destination [" + DESTINATION + "] is also read by the query"));
             assertThat(usageCounter("features.into") - into, equalTo(1L));
             assertThat(usageCounter("features.from") - from, equalTo(1L));
         }

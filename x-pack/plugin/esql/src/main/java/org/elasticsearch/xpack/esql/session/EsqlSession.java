@@ -3957,8 +3957,9 @@ public class EsqlSession {
             // below stays exception-triggered, so it only fires as a last resort to make an otherwise-failing query valid.
             listener.onResponse(new Versioned<>(plan, result.minimumTransportVersion()));
         } catch (DestinationIsReadException e) {
-            // Retrying with less filtering only adds indices, so a query that reads its destination still reads it.
-            listener.onFailure(e);
+            // Retrying with less filtering only adds indices, so a query that reads its destination still reads it. The marker stays
+            // internal: the REST error type comes from the concrete class, so clients get the VerificationException they always did.
+            listener.onFailure(new VerificationException(e.failures()));
         } catch (VerificationException ve) {
             LOGGER.debug("Analyzing the plan ({}) failed with {}", description, ve.getDetailedMessage());
             if (usedFilter == false) {

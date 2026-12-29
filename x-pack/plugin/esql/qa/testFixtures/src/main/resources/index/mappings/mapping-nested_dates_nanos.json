@@ -5,7 +5,7 @@
         "items": {
             "type": "nested",
             "properties": {
-                "ts": { "type": "date_nanos" }
+                "ts": { "type": "date_nanos", "fields": { "raw": { "type": "keyword" } } }
             }
         }
     }

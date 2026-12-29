@@ -5,7 +5,7 @@
         "items": {
             "type": "nested",
             "properties": {
-                "ts": { "type": "date" }
+                "ts": { "type": "date", "fields": { "raw": { "type": "keyword" } } }
             }
         }
     }

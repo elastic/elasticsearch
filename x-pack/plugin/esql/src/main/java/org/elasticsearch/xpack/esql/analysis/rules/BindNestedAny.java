@@ -312,9 +312,17 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      */
     private static void checkSearchesChildren(NestedAny nested, Expression body, Reads reads) {
         body.forEachDown(SingleFieldFullTextFunction.class, function -> {
-            if (function.field() instanceof Attribute child
-                && reads.children().get(child.id()) instanceof Read read
-                && read.attribute().field() instanceof UnionTypeEsField == false) {
+            if (function.field() instanceof Attribute child && reads.children().get(child.id()) instanceof Read read) {
+                if (read.attribute().field() instanceof UnionTypeEsField) {
+                    throw error(
+                        nested,
+                        "NESTED_ANY cannot search ["
+                            + child.sourceText()
+                            + "] with ["
+                            + function.functionName()
+                            + "]: only a field mapped as one type can be searched"
+                    );
+                }
                 return;
             }
             throw error(

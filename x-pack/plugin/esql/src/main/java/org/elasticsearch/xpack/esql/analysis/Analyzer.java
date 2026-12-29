@@ -5971,8 +5971,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         /**
          * {@code fields}, the fields below {@code path} in a nested object, with each one the indices map as {@code date} and
          * {@code date_nanos} read as {@code date_nanos}, as such a field outside a nested object is. {@code NESTED_EXPAND} and
-         * {@code NESTED_ANY} read the children of a collection from its field. A nested object below this one is left as is, as
-         * neither reads a second nesting level.
+         * {@code NESTED_ANY} read the children of a collection from its field. The other forms of such a field stay below it. The
+         * children of a nested object below this one are left as is, as neither reads a second nesting level, but its properties are
+         * fields of this one.
          */
         private static Map<String, EsField> datesAsNanos(
             Source source,
@@ -5986,13 +5987,12 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             for (Map.Entry<String, EsField> entry : fields.entrySet()) {
                 String childPath = path + "." + entry.getKey();
                 EsField field = entry.getValue();
+                Map<String, EsField> properties = datesAsNanos(source, field.getProperties(), childPath, loads, context);
                 EsField readField;
-                if (field instanceof NestedEsField) {
-                    readField = field;
-                } else if (field instanceof TypeConflictedField tcf && allDates(loads, tcf)) {
-                    readField = dateNanosUnion(new FieldAttribute(source, path, null, childPath, tcf, true), tcf, context);
+                if (field instanceof TypeConflictedField tcf && allDates(loads, tcf)) {
+                    FieldAttribute child = new FieldAttribute(source, path, null, childPath, tcf, true);
+                    readField = dateNanosUnion(child, tcf, context).withProperties(properties);
                 } else {
-                    Map<String, EsField> properties = datesAsNanos(source, field.getProperties(), childPath, loads, context);
                     readField = properties == field.getProperties() ? field : field.withProperties(properties);
                 }
                 changed |= readField != field;

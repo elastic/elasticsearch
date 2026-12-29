@@ -1139,3 +1139,16 @@ id:keyword
 m1
 n1
 ;
+
+dateAndDateNanosChildIsReadBesideItsOtherForm
+required_capability: fn_nested_any
+required_capability: nested_mixed_date_types
+
+FROM nested_dates_millis, nested_dates_nanos
+| WHERE NESTED_ANY(DATE_EXTRACT("year", items.ts) == 2020 AND items.ts.raw == "2020-01-01T00:00:00Z")
+| KEEP id
+;
+
+id:keyword
+m1
+;

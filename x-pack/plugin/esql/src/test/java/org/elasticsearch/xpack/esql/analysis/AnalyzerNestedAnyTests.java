@@ -42,6 +42,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -745,7 +746,18 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     public void testMatchOnDateAndDateNanosChildIsRejected() {
         nestedAnalyzer().error(
             "FROM ne_dates | WHERE NESTED_ANY(MATCH(items.ts, \"2020-01-01\"))",
-            containsString("NESTED_ANY can only search a field of the nested objects with [MATCH], not [items.ts]")
+            containsString("NESTED_ANY cannot search [items.ts] with [MATCH]: only a field mapped as one type can be searched")
+        );
+    }
+
+    public void testOtherFormsOfADateAndDateNanosChildCanBeRead() {
+        NestedPredicate predicate = predicate(
+            nestedAnalyzer().query("FROM ne_dates | WHERE NESTED_ANY(MATCH(items.ts.raw, \"2020\") AND items.ts.alt IS NOT NULL)")
+        );
+        assertThat(predicate.relativePaths(), containsInAnyOrder("ts.raw", "ts.alt"));
+        assertThat(
+            predicate.inputs().stream().map(Attribute::dataType).toList(),
+            containsInAnyOrder(DataType.KEYWORD, DataType.DATE_NANOS)
         );
     }
 

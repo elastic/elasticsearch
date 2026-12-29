@@ -84,6 +84,20 @@ public class SearchMetricsSinkTests extends ESTestCase {
         assertThat(total(), equalTo(List.of(counted("success", "1_hour"))));
     }
 
+    /** The duration of the queries that returned results is the took time of the context. */
+    public void testTookTime() {
+        long tookMillis = randomLongBetween(1, 10_000);
+        SearchResponse response = SearchResponseUtils.successfulResponse(SearchHits.EMPTY_WITH_TOTAL_HITS);
+        try {
+            sink.accept(context(task(Map.of()), new SearchRequest(), response, TimeValue.timeValueMillis(tookMillis).nanos()));
+        } finally {
+            response.decRef();
+        }
+        List<Measurement> durations = measurements(InstrumentType.LONG_HISTOGRAM, QueryMetrics.QUERY_DURATION);
+        assertThat(durations, hasSize(1));
+        assertThat(durations.getFirst().getLong(), equalTo(tookMillis));
+    }
+
     /** A request whose point in time id cannot be decoded has no indices to tell, so it is not a system search. */
     public void testMalformedPointInTimeId() {
         SearchRequest request = new SearchRequest().source(
@@ -127,6 +141,7 @@ public class SearchMetricsSinkTests extends ESTestCase {
         }
         assertThat(total(), empty());
         assertThat(measurements(InstrumentType.LONG_COUNTER, QueryMetrics.QUERY_LOAD_TIME), empty());
+        assertThat(measurements(InstrumentType.LONG_COUNTER, SearchResponseMetrics.RESPONSE_COUNT_TOTAL_COUNTER_NAME), hasSize(1));
     }
 
     /** A remote search that failed has no response to merge, so its cost is recorded on its own cluster. */
@@ -198,6 +213,10 @@ public class SearchMetricsSinkTests extends ESTestCase {
     }
 
     private static SearchCaptureContext context(SearchTask task, SearchRequest request, SearchResponse response) {
-        return new SearchCaptureContext(task, new NamedWriteableRegistry(List.of()), request, null, response, 1L, null);
+        return context(task, request, response, 1L);
+    }
+
+    private static SearchCaptureContext context(SearchTask task, SearchRequest request, SearchResponse response, long tookInNanos) {
+        return new SearchCaptureContext(task, new NamedWriteableRegistry(List.of()), request, null, response, tookInNanos, null);
     }
 }

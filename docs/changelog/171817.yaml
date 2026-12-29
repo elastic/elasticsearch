@@ -1,0 +1,4 @@
+area: Aggregations
+pr: 171817
+summary: Reject `terms` aggregations that mix `long` fields with incompatible types
+type: bug

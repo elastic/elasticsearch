@@ -968,6 +968,35 @@ public class SearchContextStatsTests extends MapperServiceTestCase {
         }
     }
 
+    public void testHasDenseEmbeddings() throws IOException {
+        final MapperService denseMapper = createMapperService("""
+            { "doc": { "properties": {
+                "embeddings": { "type": "dense_vector", "dims": 3 },
+                "tokens": { "type": "sparse_vector" },
+                "body": { "type": "text" }
+            }}}""");
+        final MapperService textMapper = createMapperService("""
+            { "doc": { "properties": { "embeddings": { "type": "text" } }}}""");
+        final Directory dir = newDirectory();
+        final IndexReader reader;
+        try (RandomIndexWriter writer = new RandomIndexWriter(random(), dir)) {
+            writer.addDocument(List.of(new StringField("id", "a", Field.Store.NO)));
+            reader = writer.getReader();
+        }
+        try {
+            SearchExecutionContext dense = createSearchExecutionContext(denseMapper, newSearcher(reader));
+            SearchExecutionContext text = createSearchExecutionContext(textMapper, newSearcher(reader));
+            SearchStats stats = SearchContextStats.from(List.of(text, dense));
+            assertThat(stats.hasDenseEmbeddings(new FieldAttribute.FieldName("embeddings")), is(true));
+            assertThat(stats.hasDenseEmbeddings(new FieldAttribute.FieldName("tokens")), is(false));
+            assertThat(stats.hasDenseEmbeddings(new FieldAttribute.FieldName("body")), is(false));
+            assertThat(stats.hasDenseEmbeddings(new FieldAttribute.FieldName("missing")), is(false));
+            assertThat(SearchContextStats.from(List.of(text)).hasDenseEmbeddings(new FieldAttribute.FieldName("embeddings")), is(false));
+        } finally {
+            IOUtils.close(reader, denseMapper, textMapper, dir);
+        }
+    }
+
     /**
      * A single-valued numeric field with a point index must be reported as single-valued via the
      * {@code PointValues.size() == PointValues.getDocCount()} check. Covers the points branch of

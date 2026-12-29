@@ -43,6 +43,7 @@ import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.inference.VectorType;
 import org.elasticsearch.xpack.core.security.authz.accesscontrol.DocumentSubsetReader;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -874,6 +875,26 @@ public class SearchContextStats implements SearchStats {
             }
         }
         return contexts.isEmpty() == false;
+    }
+
+    @Override
+    public boolean hasDenseEmbeddings(FieldAttribute.FieldName name) {
+        for (SearchExecutionContext ctx : contexts) {
+            if (ctx.isMappedField(name.string()) && producesDenseEmbeddings(ctx.getFieldType(name.string()))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean producesDenseEmbeddings(MappedFieldType type) {
+        try {
+            type.embeddingsFieldAndFormat(VectorType.DENSE_VECTOR);
+            return true;
+        } catch (IllegalArgumentException e) {
+            // The field holds no embeddings, or sparse ones
+            return false;
+        }
     }
 
     @Override

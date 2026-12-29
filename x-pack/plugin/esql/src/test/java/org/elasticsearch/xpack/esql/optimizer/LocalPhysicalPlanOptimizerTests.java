@@ -214,6 +214,13 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
         }
     };
 
+    private final SearchStats DENSE_LAST_NAME_STATS = new TestSearchStats() {
+        @Override
+        public boolean hasDenseEmbeddings(FieldAttribute.FieldName field) {
+            return field.string().equals("last_name");
+        }
+    };
+
     private final SearchStats CONSTANT_K_STATS = new TestSearchStats() {
         @Override
         public boolean isSingleValue(FieldAttribute.FieldName field) {
@@ -3113,6 +3120,31 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
         assertThat(pushedQuery(plan), nullValue());
         var not = as(runtimeFilterCondition(plan), Not.class);
         assertThat(not.field(), instanceOf(Match.class));
+    }
+
+    /**
+     * A match that runs as an approximate nearest neighbor search stays in the {@link FilterExec} beside a condition that cannot
+     * be pushed, which would otherwise filter only the documents the search kept.
+     */
+    public void testDenseMatchWithNonPushableConditionNotPushed() {
+        var plan = plannerOptimizer.plan(
+            "from test | where length(first_name) > 10 | where match(last_name, \"Smith\")",
+            DENSE_LAST_NAME_STATS
+        );
+
+        assertThat(pushedQuery(plan), nullValue());
+        var and = as(runtimeFilterCondition(plan), And.class);
+        assertThat(and.left(), instanceOf(GreaterThan.class));
+        assertThat(and.right(), instanceOf(Match.class));
+    }
+
+    public void testDenseMatchWithPushableConditionPushed() {
+        var plan = plannerOptimizer.plan("from test | where emp_no > 10 | where match(last_name, \"Smith\")", DENSE_LAST_NAME_STATS);
+
+        assertThat(pushedQuery(plan).toString(), containsString("\"match\""));
+        List<FilterExec> filters = new ArrayList<>();
+        plan.forEachDown(FilterExec.class, filters::add);
+        assertThat(filters, hasSize(0));
     }
 
     private static Expression runtimeFilterCondition(PhysicalPlan plan) {

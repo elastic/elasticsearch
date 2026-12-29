@@ -128,6 +128,11 @@ public interface LucenePushdownPredicates {
             public boolean hasValueQueries(FieldAttribute attr) {
                 return predicates.hasValueQueries(attr);
             }
+
+            @Override
+            public boolean hasDenseEmbeddings(FieldAttribute attr) {
+                return predicates.hasDenseEmbeddings(attr);
+            }
         };
     }
 
@@ -148,6 +153,15 @@ public interface LucenePushdownPredicates {
      * value - only the tokens it analyzes into - so this is the one way a predicate over it is pushed.
      */
     boolean hasValueQueries(FieldAttribute attr);
+
+    /**
+     * Whether a full text search on this attribute runs as an approximate nearest neighbor search on some shard here, as it does on
+     * a {@code semantic_text} field holding dense vector embeddings. Such a search keeps only the nearest documents, so a filter
+     * that runs after it cannot bring back the documents it left out.
+     */
+    default boolean hasDenseEmbeddings(FieldAttribute attr) {
+        return false;
+    }
 
     /**
      * Whether a predicate over this attribute's value can be pushed to Lucene at all: either it is pushable as it
@@ -359,6 +373,11 @@ public interface LucenePushdownPredicates {
             @Override
             public boolean hasValueQueries(FieldAttribute attr) {
                 return stats.hasValueQueries(attr.fieldName());
+            }
+
+            @Override
+            public boolean hasDenseEmbeddings(FieldAttribute attr) {
+                return stats.hasDenseEmbeddings(attr.fieldName());
             }
         };
     }

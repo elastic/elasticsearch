@@ -159,8 +159,8 @@ public final class OffThreadXContentResponse implements Releasable {
     }
 
     /**
-     * As {@link #create(ChunkedToXContent, ToXContent.Params, RestChannel, Executor, BigArrays, Releasable)}, with the sizes at which a chunk and a
-     * part are complete. Small sizes are for tests.
+     * As {@link #create(ChunkedToXContent, ToXContent.Params, RestChannel, Executor, BigArrays, Releasable)}, with the sizes at which a
+     * chunk and a part are complete. Small sizes are for tests.
      */
     public static OffThreadXContentResponse create(
         ChunkedToXContent chunkedToXContent,

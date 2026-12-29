@@ -1267,6 +1267,16 @@ public class EsqlSessionTests extends ESTestCase {
             assertThat(enrichScope(plan, resolution), equalTo(Set.of(local)));
         }
         {
+            // the IN subquery reads a remote index, which registers the remote cluster but does not feed the enrich; the policy
+            // is then not looked up locally, see AnalyzerExternalTests#testRemoteEnrichWithUnresolvedPolicyAfterDatasetIsRejected
+            var plan = parseWithDataset("""
+                FROM employees_ds
+                | ENRICH _remote:policy ON emp_no
+                | WHERE emp_no IN (FROM remote:employees_idx | KEEP emp_no)""");
+            var resolution = createIndexResolution("remote:employees_idx");
+            assertThat(enrichScope(plan, resolution), equalTo(Set.of(local)));
+        }
+        {
             // the query reads no index and registers no cluster, so onlyRunning falls back to the local cluster
             var plan = parseWithDataset("FROM employees_ds | ENRICH _remote:policy ON emp_no");
             var resolution = createIndexResolution();

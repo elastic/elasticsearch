@@ -57,6 +57,7 @@ import org.elasticsearch.xpack.esql.index.EsIndexGenerator;
 import org.elasticsearch.xpack.esql.index.FieldSemantics;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
+import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
@@ -192,6 +193,29 @@ public class AnalyzerExternalTests extends ESTestCase {
             S3_PATH,
             "FROM " + DATASET_NAME + " | TS_INFO",
             containsString("TS_INFO can only be used with TS source command")
+        );
+    }
+
+    /**
+     * A remote ENRICH after a dataset is rejected wherever its policy lives, so this error replaces a policy resolution
+     * failure. The policy can fail to resolve even when it exists on the local cluster: a dataset does not register the
+     * local cluster, so when only an IN subquery over a remote index registers a cluster, the policy is not looked up locally.
+     */
+    public void testRemoteEnrichWithUnresolvedPolicyAfterDatasetIsRejected() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+
+        datasetError(
+            external().addIndex("remote:employees", "mapping-default.json")
+                .addEnrichError("languages", Enrich.Mode.REMOTE, "cannot find enrich policy [languages]"),
+            S3_PATH,
+            """
+                FROM my_dataset
+                | ENRICH _remote:languages ON first_name
+                | WHERE first_name IN (FROM remote:employees | KEEP first_name)""",
+            containsString(
+                "ENRICH with remote policy can't be executed after [FROM my_dataset]@1:1"
+                    + "; federated data sources execute entirely on the coordinating node and are incompatible with remote ENRICH"
+            )
         );
     }
 
@@ -1750,12 +1774,13 @@ public class AnalyzerExternalTests extends ESTestCase {
 
     /**
      * Registers a single dataset ({@link #DATASET_NAME} → {@code resource}) in a {@link ProjectMetadata}, parses
-     * {@code query}, rewrites {@code FROM <dataset>} into the {@code UnresolvedExternalRelation} that
-     * {@code DatasetRewriter} produces in production, and analyzes the result with {@code testAnalyzer}.
+     * {@code query}, resolves its IN subqueries into joins as {@link TestAnalyzer#query} does, rewrites
+     * {@code FROM <dataset>} into the {@code UnresolvedExternalRelation} that {@code DatasetRewriter} produces in
+     * production, and analyzes the result with {@code testAnalyzer}.
      */
     private static LogicalPlan analyzeDataset(TestAnalyzer testAnalyzer, String resource, String query) {
         LogicalPlan rewritten = rewriteDatasetsUnsecured(
-            TEST_PARSER.parseQuery(query),
+            InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query)),
             datasetProject(resource),
             TestIndexNameExpressionResolver.newInstance(),
             // These cases name their datasets exactly, which reaches them at the wildcards_match_datasets default.

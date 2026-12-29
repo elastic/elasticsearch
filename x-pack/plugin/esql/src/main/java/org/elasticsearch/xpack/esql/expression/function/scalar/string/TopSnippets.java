@@ -31,8 +31,10 @@ import org.elasticsearch.compute.ann.Fixed;
 import org.elasticsearch.compute.ann.Position;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
+import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig.SemanticChunks.HighlightTags;
 import org.elasticsearch.inference.ChunkingSettings;
 import org.elasticsearch.lucene.search.uhighlight.CustomPassageFormatter;
 import org.elasticsearch.lucene.search.uhighlight.CustomUnifiedHighlighter;
@@ -135,8 +137,7 @@ public class TopSnippets extends EsqlScalarFunction
     /**
      * How snippets are picked from a {@code semantic_text} field: {@code lexical} scores pieces of the text by words (the original
      * behavior), {@code semantic} returns the chunks stored at index time ranked by the field's embeddings, and {@code auto} picks
-     * chunks when it can. For other fields, {@code auto} uses lexical snippets and {@code semantic} fails verification.
-     * Nothing consumes the choice yet: {@code semantic} fails type resolution.
+     * chunks when it can. Every other field is always lexical. {@code ResolveTopSnippetsChunks} makes the choice on the coordinator.
      */
     public enum Type {
         AUTO("auto"),
@@ -362,13 +363,14 @@ public class TopSnippets extends EsqlScalarFunction
         return resolve(options(), source(), THIRD, allowedOptions(), opts -> {
             validateOptions(opts);
             TopSnippetsOptions parsed = topSnippetsOptions(opts);
-            // Implicit casting can fold this call, or an enclosing expression, before post-analysis verification.
-            if (TYPE_OPTION_ENABLED && parsed.type() == Type.SEMANTIC) {
+            // A constant field has no stored chunks. Implicit casting can fold this call, or an enclosing expression, before
+            // ResolveTopSnippetsChunks sees it, so the check cannot wait for that rule. Any other computed field fails there.
+            if (TYPE_OPTION_ENABLED && parsed.type() == Type.SEMANTIC && field().foldable()) {
                 throw new InvalidArgumentException(
-                    "'{}' option value '{}' of [{}] is not available yet",
+                    "[TOP_SNIPPETS] with \"{}\": \"{}\" cannot return the stored chunks of [{}]: it is computed in the query.",
                     TYPE,
                     Type.SEMANTIC.optionValue,
-                    sourceText()
+                    field().sourceText()
                 );
             }
             topSnippetsOptions = parsed;
@@ -397,7 +399,7 @@ public class TopSnippets extends EsqlScalarFunction
 
     @Override
     public void postAnalysisVerification(Failures failures) {
-        // The constant-query check lives in postOptimizationVerification, which runs after folding.
+        // Checks live in the AnalysisRegistry overload, and in postOptimizationVerification once the query has folded.
     }
 
     @Override
@@ -597,11 +599,11 @@ public class TopSnippets extends EsqlScalarFunction
         return NodeInfo.create(this, TopSnippets::new, field, query, options);
     }
 
-    Expression field() {
+    public Expression field() {
         return field;
     }
 
-    Expression query() {
+    public Expression query() {
         return query;
     }
 
@@ -628,10 +630,45 @@ public class TopSnippets extends EsqlScalarFunction
         return new ChunkOptions(opts.numSnippets(), opts.docOrder() == false, opts.numWordsSet() ? opts.numWords() : 0);
     }
 
-    /** Whether highlighting is enabled or an analyzer is specified; the tag and encoder options require highlighting. */
+    /**
+     * Whether an analyzer is specified. The analyzer only shapes how lexical snippets are scored and highlighted, so it decides the
+     * method. The tag and encoder options do not: lexical snippets tag the matched terms, and the semantic method wraps each whole
+     * chunk in the same tags ({@link #chunkTags()}).
+     */
     public boolean hasLexicalOnlyOptions() {
+        return topSnippetsOptions().analyzerName() != null;
+    }
+
+    /**
+     * Whether the call sets {@code num_words}, {@code 0} included. Stored chunks keep the size the field's chunking settings gave
+     * them, so a set {@code num_words} rules them out. A null value counts as absent, as it does for lexical snippets. Requires a
+     * resolved function: type resolution is what validates the options.
+     */
+    public boolean numWordsSet() {
+        return topSnippetsOptions().numWordsSet();
+    }
+
+    /**
+     * The tags that wrap each whole chunk on the semantic method, or {@code null} without {@code "highlight": true}. They resolve
+     * exactly as lexical snippets resolve them, so a call's tags do not depend on the method {@code auto} picks: an explicit null
+     * tag is the text {@code null} there too. Requires a resolved function: type resolution is what validates the options.
+     */
+    @Nullable
+    public HighlightTags chunkTags() {
         TopSnippetsOptions opts = topSnippetsOptions();
-        return opts.highlight() || opts.analyzerName() != null;
+        if (opts.highlight() == false) {
+            return null;
+        }
+        return new HighlightTags(String.valueOf(opts.preTag()), String.valueOf(opts.postTag()), HTML_ENCODER.equals(opts.encoder()));
+    }
+
+    /**
+     * This call without its {@code type} option, for once the coordinator has settled on lexical snippets. The plan then reads
+     * back from the wire equal to what was sent, and data nodes never see {@code type}.
+     */
+    public TopSnippets withoutTypeOption() {
+        Expression kept = withoutType(options);
+        return kept == options ? this : new TopSnippets(source(), field, query, kept);
     }
 
     /** Older nodes reject {@code type}, and the method is settled before a plan is serialized, so it is not sent. */

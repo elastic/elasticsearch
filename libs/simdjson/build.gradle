@@ -16,6 +16,60 @@ apply plugin: 'elasticsearch.foreign-api'
 apply plugin: 'elasticsearch.native-library-build'
 apply plugin: 'elasticsearch.benchmark'
 
+// --- JSONTestSuite (https://github.com/nst/JSONTestSuite, MIT) ---
+// The corpus is deliberately not vendored into this repository. JsonTestSuiteTests reads it from the
+// directory named by -Dtests.jsontestsuite.dir (a JSONTestSuite checkout or its test_parsing directory)
+// and is skipped when that is unset. Pass -PjsonTestSuite to have Gradle fetch the latest upstream
+// `master` (shallow and sparse, only test_parsing) into build/jsontestsuite and point the tests at it:
+//
+//   ./gradlew :libs:simdjson:test --tests '*JsonTestSuiteTests' -PjsonTestSuite
+//
+// -PjsonTestSuite=<branch|tag|commit> selects something other than master. The ref that was resolved
+// is logged. Nothing is fetched unless the property is set, so a normal build never touches the
+// network. Because the content tracks upstream it is intentionally not checksum-pinned, and the test
+// task is never reported up to date in this mode.
+def jsonTestSuiteRef = providers.gradleProperty('jsonTestSuite').orNull
+if (jsonTestSuiteRef != null) {
+  def ref = jsonTestSuiteRef.isBlank() ? 'master' : jsonTestSuiteRef
+  def checkoutDir = layout.buildDirectory.dir('jsontestsuite').get().asFile
+
+  def fetchJsonTestSuite = tasks.register('fetchJsonTestSuite') {
+    group = 'verification'
+    description = "Fetches JSONTestSuite '${ref}' (test_parsing only) into build/jsontestsuite"
+    outputs.dir(checkoutDir)
+    outputs.upToDateWhen { false }
+    doLast {
+      def git = { String... args ->
+        def process = (['git'] + args.toList()).execute(null, checkoutDir)
+        def output = new StringBuffer()
+        process.waitForProcessOutput(output, output)
+        if (process.exitValue() != 0) {
+          throw new GradleException("'git ${args.join(' ')}' failed in ${checkoutDir}:\n${output}")
+        }
+        output.toString().trim()
+      }
+      if (new File(checkoutDir, '.git').exists() == false) {
+        checkoutDir.mkdirs()
+        git('init', '-q')
+        git('remote', 'add', 'origin', 'https://github.com/nst/JSONTestSuite.git')
+        git('sparse-checkout', 'set', 'test_parsing', 'LICENSE')
+      }
+      git('fetch', '-q', '--depth', '1', '--filter=blob:none', 'origin', ref)
+      git('checkout', '-q', '--force', 'FETCH_HEAD')
+      logger.lifecycle("JSONTestSuite '${ref}' at ${git('rev-parse', 'HEAD')} (${git('log', '-1', '--format=%cs %s')})")
+    }
+  }
+
+  tasks.named('test').configure {
+    dependsOn fetchJsonTestSuite
+    // The corpus follows upstream, so cached results from an earlier fetch must not be reused.
+    outputs.upToDateWhen { false }
+    doFirst {
+      systemProperty 'tests.jsontestsuite.dir', checkoutDir
+    }
+  }
+}
+
 dependencies {
   api project(':libs:foreign-library')
   api project(':libs:logging')

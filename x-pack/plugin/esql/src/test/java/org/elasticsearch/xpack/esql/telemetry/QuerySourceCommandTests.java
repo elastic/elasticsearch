@@ -38,6 +38,14 @@ public class QuerySourceCommandTests extends ESTestCase {
         assertSourceCommand("EXTERNAL \"s3://bucket/table\" | LIMIT 10", QuerySourceCommand.EXTERNAL);
     }
 
+    public void testEql() {
+        assertSourceCommand("EQL logs \"process where true\" | LIMIT 10", QuerySourceCommand.EQL);
+    }
+
+    public void testEqlMixedWithFrom() {
+        assertSourceCommand("FROM metrics, (EQL logs \"process where true\" | LIMIT 1)", QuerySourceCommand.MIXED);
+    }
+
     public void testLookupJoinIsNotASource() {
         assertSourceCommand("TS metrics | LOOKUP JOIN hosts ON host | STATS max(cpu)", QuerySourceCommand.TS);
     }

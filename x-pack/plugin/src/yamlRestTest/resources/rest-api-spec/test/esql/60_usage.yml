@@ -1057,8 +1057,8 @@ took:
         - method: POST
           path: /_query
           parameters: [ ]
-          capabilities: [ eql_command ]
-      reason: "The EQL source command is counted under esql.features.eql"
+          capabilities: [ eql_command, usage_source_commands_eql ]
+      reason: "The EQL source command is counted under esql.features.eql and esql.source_commands.eql"
 
   - do:
       indices.create:
@@ -1081,6 +1081,9 @@ took:
 
   - do: { xpack.usage: { } }
   - set: { esql.features.eql: eql_counter }
+  - set: { esql.source_commands.eql.total: eql_total }
+  - set: { esql.source_commands.eql.failed: eql_failed }
+  - set: { esql.source_commands.other.total: other_total }
 
   - do:
       esql.query:
@@ -1089,3 +1092,6 @@ took:
 
   - do: { xpack.usage: { } }
   - gt: { esql.features.eql: $eql_counter }
+  - gt: { esql.source_commands.eql.total: $eql_total }
+  - match: { esql.source_commands.eql.failed: $eql_failed }
+  - match: { esql.source_commands.other.total: $other_total }

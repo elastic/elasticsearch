@@ -32,6 +32,7 @@ import org.apache.lucene.util.automaton.CharacterRunAutomaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.lucene.RegexpComplement;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.lucene.search.function.ScriptScoreQuery;
 import org.elasticsearch.common.settings.Settings;
@@ -314,6 +315,16 @@ public class KeywordScriptFieldTypeTests extends AbstractScriptFieldTypeTestCase
                     ),
                     equalTo(2)
                 );
+                // ~ is the complement: every value but dog
+                Query complement = simpleMappedFieldType().regexpQuery(
+                    "~(dog)",
+                    RegexpComplement.ALL,
+                    0,
+                    Operations.DEFAULT_DETERMINIZE_WORK_LIMIT,
+                    null,
+                    mockContext()
+                );
+                assertThat(searcher.count(complement), equalTo(2));
             }
         }
     }

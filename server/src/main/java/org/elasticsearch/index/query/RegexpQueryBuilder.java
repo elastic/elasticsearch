@@ -13,7 +13,6 @@ import org.apache.lucene.index.Term;
 import org.apache.lucene.search.AutomatonQuery;
 import org.apache.lucene.search.MultiTermQuery;
 import org.apache.lucene.search.Query;
-import org.apache.lucene.search.RegexpQuery;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
@@ -24,6 +23,7 @@ import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.lucene.BytesRefs;
+import org.elasticsearch.common.lucene.RegexpComplement;
 import org.elasticsearch.common.lucene.search.AutomatonQueries;
 import org.elasticsearch.common.xcontent.LoggingDeprecationHandler;
 import org.elasticsearch.index.IndexSettings;
@@ -278,10 +278,8 @@ public class RegexpQueryBuilder extends LeafQueryBuilder<RegexpQueryBuilder> imp
         MultiTermQuery.RewriteMethod method = QueryParsers.parseRewriteMethod(rewrite, null, LoggingDeprecationHandler.INSTANCE);
 
         int matchFlagsValue = caseInsensitive ? RegExp.CASE_INSENSITIVE : 0;
-        // For BWC we mask irrelevant bits (RegExp changed ALL from 0xffff to 0xff)
-        // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/162974): keep RegexpComplement.COMPLEMENT once
-        // the field types build regexps with RegexpComplement; until then ~ is a literal here.
-        int sanitisedSyntaxFlag = syntaxFlagsValue & RegExp.ALL;
+        // For BWC we mask irrelevant bits (RegExp changed ALL from 0xffff to 0xff), keeping the complement bit
+        int sanitisedSyntaxFlag = syntaxFlagsValue & RegexpComplement.ALL;
 
         MappedFieldType fieldType = context.getFieldType(fieldName);
         if (fieldType != null) {
@@ -309,9 +307,7 @@ public class RegexpQueryBuilder extends LeafQueryBuilder<RegexpQueryBuilder> imp
             context.addCircuitBreakerMemory(query.ramBytesUsed(), reservation, ChildMemoryCircuitBreaker.CATEGORY_REGEXP);
             context.markQueryMemoryPreCharged(query);
         } else {
-            query = method == null
-                ? new RegexpQuery(term, sanitisedSyntaxFlag, matchFlagsValue)
-                : new RegexpQuery(term, sanitisedSyntaxFlag, matchFlagsValue, RegexpQuery.DEFAULT_PROVIDER, method);
+            query = AutomatonQueries.regexpQuery(term, sanitisedSyntaxFlag, matchFlagsValue, method);
         }
         return query;
     }

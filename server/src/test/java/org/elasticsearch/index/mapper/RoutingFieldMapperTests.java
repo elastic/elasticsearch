@@ -16,15 +16,19 @@ import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.search.AutomatonQuery;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MultiTermQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.automaton.Automaton;
+import org.apache.lucene.util.automaton.Operations;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.lucene.RegexpComplement;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.index.IndexSettings;
@@ -485,6 +489,13 @@ public class RoutingFieldMapperTests extends MetadataMapperTestCase {
         SearchExecutionContext ctx = createSearchExecutionContext(mapperService);
         Query q = ft.regexpQuery("s.*", 0, 0, 10000, MultiTermQuery.DOC_VALUES_REWRITE, ctx);
         assertNotNull("regexpQuery on doc-values routing must not be null", q);
+
+        // ~ reaches the doc values fallback as complement: a, anything but b, then c
+        AutomatonQuery complement = (AutomatonQuery) ft.regexpQuery("a~bc", RegexpComplement.ALL, 0, 10000, null, ctx);
+        assertSame(MultiTermQuery.DOC_VALUES_REWRITE, complement.getRewriteMethod());
+        Automaton dfa = Operations.determinize(complement.getAutomaton(), Operations.DEFAULT_DETERMINIZE_WORK_LIMIT);
+        assertTrue(Operations.run(dfa, "adc"));
+        assertFalse(Operations.run(dfa, "abc"));
     }
 
     public void testDocValuesColumnarParseStoresSortedDocValues() throws Exception {

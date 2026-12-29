@@ -94,6 +94,7 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.startsWith;
 
 public class QueryStringQueryBuilderTests extends AbstractQueryTestCase<QueryStringQueryBuilder> {
@@ -794,6 +795,17 @@ public class QueryStringQueryBuilderTests extends AbstractQueryTestCase<QueryStr
         assertThat(query, instanceOf(RegexpQuery.class));
         RegexpQuery regexpQuery = (RegexpQuery) query;
         assertTrue(regexpQuery.toString().contains("/foo*bar/"));
+    }
+
+    /** A regexp in a query string reads {@code ~} as complement: {@code a~bc} matches {@code a}, anything but {@code b}, then {@code c}. */
+    public void testToQueryRegExpQueryWithComplement() throws Exception {
+        Query query = queryStringQuery("/a~bc/").defaultField(TEXT_FIELD_NAME).toQuery(createSearchExecutionContext());
+        assertThat(query, instanceOf(AutomatonQuery.class));
+        assertThat(query, not(instanceOf(RegexpQuery.class)));
+        assertEquals(TEXT_FIELD_NAME + ":/a~bc/", query.toString());
+        Automaton dfa = Operations.determinize(((AutomatonQuery) query).getAutomaton(), Operations.DEFAULT_DETERMINIZE_WORK_LIMIT);
+        assertTrue(Operations.run(dfa, "adc"));
+        assertFalse(Operations.run(dfa, "abc"));
     }
 
     public void testToQueryRegExpQueryTooComplex() throws Exception {

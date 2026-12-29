@@ -1,0 +1,84 @@
+setup:
+  - do:
+      indices.create:
+        index: test
+        body:
+          mappings:
+            properties:
+              indexed:
+                type: keyword
+              doc_values_only:
+                type: keyword
+                index: false
+
+  - do:
+      bulk:
+        index: test
+        refresh: true
+        body:
+          - { index: { _id: "1" } }
+          - { indexed: abc, doc_values_only: abc }
+          - { index: { _id: "2" } }
+          - { indexed: adc, doc_values_only: adc }
+          - { index: { _id: "3" } }
+          - { indexed: a~bc, doc_values_only: a~bc }
+
+---
+"regexp query reads ~ as complement by default":
+  - requires:
+      cluster_features: "gte_v9.0.0"
+      reason: "8.x nodes send the Lucene 9 complement flag, which newer nodes do not read"
+
+  # ~ applies to the next item, so a~bc matches a, anything but b, then c
+  - do:
+      search:
+        index: test
+        body:
+          query:
+            regexp:
+              indexed: a~bc
+          sort: [ indexed ]
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "3" }
+
+  - do:
+      search:
+        index: test
+        body:
+          query:
+            regexp:
+              doc_values_only: a~bc
+          sort: [ indexed ]
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "3" }
+
+---
+"regexp query reads ~ as a literal without the COMPLEMENT flag":
+  - do:
+      search:
+        index: test
+        body:
+          query:
+            regexp:
+              indexed:
+                value: a~bc
+                flags: INTERSECTION
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "3" }
+
+---
+"query_string reads ~ as complement in a regexp":
+  - do:
+      search:
+        index: test
+        body:
+          query:
+            query_string:
+              default_field: indexed
+              query: "/a~bc/"
+          sort: [ indexed ]
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "3" }

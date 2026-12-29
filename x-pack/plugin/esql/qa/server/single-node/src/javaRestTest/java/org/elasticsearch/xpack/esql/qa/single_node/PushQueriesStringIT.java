@@ -480,8 +480,8 @@ public class PushQueriesStringIT extends ESRestTestCase {
         testPushQuery(value, differentValue, esqlQuery, List.of(luceneQuery), dataNodeSignature, hasItem(List.of(value)));
     }
 
-    // TODO: LUCENE11 WILDCARD expects syntaxFlags=65791, but the regexp query drops the complement
-    // bit before the field type, so it sees 255. Unmute when the field types keep RegexpComplement.COMPLEMENT
+    // TODO: LUCENE11 WILDCARD expects syntaxFlags=65791, but the wildcard field drops the complement
+    // bit, so its query shows 255. Unmute when the wildcard field keeps RegexpComplement.COMPLEMENT
     // (https://github.com/elastic/elasticsearch/issues/162974).
     public void testRLike() throws IOException {
         String value = "v".repeat(between(1, 256));

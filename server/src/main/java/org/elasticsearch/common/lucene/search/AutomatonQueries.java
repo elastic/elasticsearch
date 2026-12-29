@@ -11,14 +11,16 @@ package org.elasticsearch.common.lucene.search;
 
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.AutomatonQuery;
+import org.apache.lucene.search.MultiTermQuery;
+import org.apache.lucene.search.RegexpQuery;
 import org.apache.lucene.search.WildcardQuery;
 import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.ByteRunAutomaton;
 import org.apache.lucene.util.automaton.Operations;
-import org.apache.lucene.util.automaton.RegExp;
 import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.lucene.RegexpComplement;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.lucene.search.cost.AutomatonQueryCostEstimator;
@@ -199,6 +201,41 @@ public class AutomatonQueries {
         return toByteRunAutomaton(dfa, circuitBreaker, ChildMemoryCircuitBreaker.CATEGORY_REGEXP);
     }
 
+    /**
+     * Builds a regexp query that reads {@code ~} as complement when {@code syntaxFlags} has
+     * {@link RegexpComplement#COMPLEMENT}. Lucene 11 has no {@code ~}, so a pattern that may use it is built by
+     * {@link RegexpComplement}; any other pattern gets Lucene's own query.
+     * <p>
+     * This path does not determinize the whole pattern, as Lucene 11's {@link RegexpQuery} does not; only each {@code ~}
+     * operand is determinized, with the fixed limit Lucene 10 used. So {@code max_determinized_states} does not apply here.
+     *
+     * @param method the rewrite method, or {@code null} for Lucene's default
+     */
+    public static AutomatonQuery regexpQuery(Term term, int syntaxFlags, int matchFlags, @Nullable MultiTermQuery.RewriteMethod method) {
+        MultiTermQuery.RewriteMethod rewriteMethod = method == null ? MultiTermQuery.CONSTANT_SCORE_BLENDED_REWRITE : method;
+        if (RegexpComplement.mayUseComplement(term.text(), syntaxFlags) == false) {
+            int luceneSyntaxFlags = syntaxFlags & ~RegexpComplement.COMPLEMENT;
+            return new RegexpQuery(term, luceneSyntaxFlags, matchFlags, RegexpQuery.DEFAULT_PROVIDER, rewriteMethod);
+        }
+        return new ComplementRegexpQuery(term, RegexpComplement.toAutomaton(term.text(), syntaxFlags, matchFlags), rewriteMethod);
+    }
+
+    /** A regexp query whose pattern may use {@code ~}. It prints as Lucene's {@link RegexpQuery} does. */
+    private static final class ComplementRegexpQuery extends AutomatonQuery {
+        ComplementRegexpQuery(Term term, Automaton automaton, MultiTermQuery.RewriteMethod rewriteMethod) {
+            super(term, automaton, false, rewriteMethod);
+        }
+
+        @Override
+        public String toString(String field) {
+            StringBuilder buffer = new StringBuilder();
+            if (term.field().equals(field) == false) {
+                buffer.append(term.field()).append(':');
+            }
+            return buffer.append('/').append(term.text()).append('/').toString();
+        }
+    }
+
     public static ByteRunAutomaton toByteRunAutomaton(Automaton automaton, @Nullable CircuitBreaker circuitBreaker, String category) {
         if (circuitBreaker == null) {
             return new ByteRunAutomaton(automaton);
@@ -215,7 +252,7 @@ public class AutomatonQueries {
     /**
      * Parse {@code pattern} into an NFA, with each step of the build reserved on {@code circuitBreaker} while it runs and
      * bounded by {@link CircuitBreakingRegExp#DEFAULT_WORK_LIMIT}. When {@code circuitBreaker} is {@code null} the NFA is
-     * built by {@link RegExp#toAutomaton()} without accounting.
+     * built without accounting. Either way {@code ~} is read as {@link RegexpComplement} reads it.
      */
     @SuppressForbidden(reason = "TODO: replace with manual depth tracking before the overflow occurs")
     private static Automaton buildRegexpNfa(
@@ -227,7 +264,7 @@ public class AutomatonQueries {
     ) {
         try {
             if (circuitBreaker == null) {
-                return new RegExp(pattern, syntaxFlags, matchFlags).toAutomaton();
+                return RegexpComplement.parse(pattern, syntaxFlags, matchFlags).toAutomaton();
             }
             return new CircuitBreakingRegExp(pattern, syntaxFlags, matchFlags).toAutomaton(
                 circuitBreaker,

@@ -10,6 +10,9 @@
 package org.elasticsearch.common.lucene.search;
 
 import org.apache.lucene.index.Term;
+import org.apache.lucene.search.AutomatonQuery;
+import org.apache.lucene.search.MultiTermQuery;
+import org.apache.lucene.search.RegexpQuery;
 import org.apache.lucene.tests.util.automaton.AutomatonTestUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.automaton.Automata;
@@ -20,12 +23,15 @@ import org.apache.lucene.util.automaton.RegExp;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.lucene.RegexpComplement;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.Locale;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 
 public class AutomatonQueriesTests extends ESTestCase {
 
@@ -250,6 +256,78 @@ public class AutomatonQueriesTests extends ESTestCase {
             assertThat(e.getMessage(), containsString("too deeply nested"));
         }
         assertEquals(0, breaker.getUsed());
+    }
+
+    /** {@code ~} applies to the next item, so {@code a~bc} matches {@code a}, anything but {@code b}, then {@code c}. */
+    public void testRegexpAutomataReadComplement() {
+        Term term = new Term("field", "a~bc");
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofGb(1));
+        for (CircuitBreaker maybeBreaker : new CircuitBreaker[] { breaker, null }) {
+            Automaton dfa = AutomatonQueries.toRegexpAutomaton(
+                term,
+                RegexpComplement.ALL,
+                0,
+                Operations.DEFAULT_DETERMINIZE_WORK_LIMIT,
+                maybeBreaker
+            );
+            assertComplementOfB(dfa);
+            ByteRunAutomaton bytes = AutomatonQueries.toRegexpByteRunAutomaton(
+                "field",
+                term.text(),
+                RegexpComplement.ALL,
+                0,
+                Operations.DEFAULT_DETERMINIZE_WORK_LIMIT,
+                maybeBreaker
+            );
+            assertTrue(bytes.run(new BytesRef("adc").bytes, 0, 3));
+            assertFalse(bytes.run(new BytesRef("abc").bytes, 0, 3));
+        }
+        assertEquals(0, breaker.getUsed());
+    }
+
+    public void testRegexpQueryReadsComplement() {
+        AutomatonQuery query = AutomatonQueries.regexpQuery(new Term("field", "a~bc"), RegexpComplement.ALL, 0, null);
+        assertThat(query, not(instanceOf(RegexpQuery.class)));
+        assertEquals("field:/a~bc/", query.toString());
+        assertEquals("/a~bc/", query.toString("field"));
+        assertSame(MultiTermQuery.CONSTANT_SCORE_BLENDED_REWRITE, query.getRewriteMethod());
+        assertComplementOfB(Operations.determinize(query.getAutomaton(), Operations.DEFAULT_DETERMINIZE_WORK_LIMIT));
+    }
+
+    /** Without the complement flag {@code ~} is a literal, and a pattern without {@code ~} needs no rewrite: both get Lucene's query. */
+    public void testRegexpQueryWithoutComplementIsLucenes() {
+        AutomatonQuery literal = AutomatonQueries.regexpQuery(new Term("field", "a~bc"), RegExp.ALL, 0, MultiTermQuery.DOC_VALUES_REWRITE);
+        assertThat(literal, instanceOf(RegexpQuery.class));
+        assertSame(MultiTermQuery.DOC_VALUES_REWRITE, literal.getRewriteMethod());
+        Automaton dfa = Operations.determinize(literal.getAutomaton(), Operations.DEFAULT_DETERMINIZE_WORK_LIMIT);
+        assertTrue(Operations.run(dfa, "a~bc"));
+        assertFalse(Operations.run(dfa, "adc"));
+
+        AutomatonQuery plain = AutomatonQueries.regexpQuery(new Term("field", "a.c"), RegexpComplement.ALL, 0, null);
+        assertThat(plain, instanceOf(RegexpQuery.class));
+        assertEquals(new RegexpQuery(new Term("field", "a.c")).toString(), plain.toString());
+    }
+
+    /** The query cache keys on {@code equals} and {@code hashCode}, so the same {@code ~} pattern must give equal queries. */
+    public void testRegexpQueryWithComplementEquality() {
+        AutomatonQuery query = AutomatonQueries.regexpQuery(new Term("field", "a~bc"), RegexpComplement.ALL, 0, null);
+        AutomatonQuery same = AutomatonQueries.regexpQuery(new Term("field", "a~bc"), RegexpComplement.ALL, 0, null);
+        assertEquals(query, same);
+        assertEquals(query.hashCode(), same.hashCode());
+
+        assertNotEquals(query, AutomatonQueries.regexpQuery(new Term("field", "a~bd"), RegexpComplement.ALL, 0, null));
+        assertNotEquals(query, AutomatonQueries.regexpQuery(new Term("other", "a~bc"), RegexpComplement.ALL, 0, null));
+        assertNotEquals(
+            query,
+            AutomatonQueries.regexpQuery(new Term("field", "a~bc"), RegexpComplement.ALL, 0, MultiTermQuery.DOC_VALUES_REWRITE)
+        );
+    }
+
+    private static void assertComplementOfB(Automaton dfa) {
+        assertTrue(Operations.run(dfa, "adc"));
+        assertTrue(Operations.run(dfa, "ac"));
+        assertTrue(Operations.run(dfa, "abbc"));
+        assertFalse(Operations.run(dfa, "abc"));
     }
 
     private static void assertCollapsedAndLanguagePreserved(String pattern, String collapsed) {

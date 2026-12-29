@@ -22,7 +22,6 @@ import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MultiTermQuery;
 import org.apache.lucene.search.PrefixQuery;
 import org.apache.lucene.search.Query;
-import org.apache.lucene.search.RegexpQuery;
 import org.apache.lucene.search.WildcardQuery;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
@@ -331,7 +330,7 @@ public class RoutingFieldMapper extends MetadataFieldMapper {
                 if (context.getCircuitBreaker() != null) {
                     return docValuesRegexpQuery(term, syntaxFlags, matchFlags, maxDeterminizedStates, context);
                 }
-                return new RegexpQuery(term, syntaxFlags, matchFlags, RegexpQuery.DEFAULT_PROVIDER, MultiTermQuery.DOC_VALUES_REWRITE);
+                return AutomatonQueries.regexpQuery(term, syntaxFlags, matchFlags, MultiTermQuery.DOC_VALUES_REWRITE);
             }
             return super.regexpQuery(value, syntaxFlags, matchFlags, maxDeterminizedStates, method, context);
         }

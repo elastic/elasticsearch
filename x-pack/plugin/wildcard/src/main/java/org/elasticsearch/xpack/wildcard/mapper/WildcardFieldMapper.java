@@ -58,6 +58,7 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.geo.ShapeRelation;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.lucene.Lucene;
+import org.elasticsearch.common.lucene.RegexpComplement;
 import org.elasticsearch.common.lucene.search.AutomatonQueries;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.recycler.Recycler;
@@ -586,6 +587,9 @@ public class WildcardFieldMapper extends FieldMapper {
             if (value.length() == 0) {
                 return Queries.NO_DOCS_INSTANCE;
             }
+            // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/162974): keep RegexpComplement.COMPLEMENT once
+            // the ngram approximation reads ~; until then ~ is a literal here, in the approximation and the verification alike
+            syntaxFlags &= ~RegexpComplement.COMPLEMENT;
 
             // Check for simple "match all expressions e.g. .*
             Automaton a = AutomatonQueries.toRegexpAutomaton(

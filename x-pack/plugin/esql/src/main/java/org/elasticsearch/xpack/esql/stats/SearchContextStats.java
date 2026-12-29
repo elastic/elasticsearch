@@ -35,6 +35,7 @@ import org.elasticsearch.index.mapper.DocCountFieldMapper.DocCountFieldType;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.index.mapper.KeywordFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.index.mapper.NestedLookup;
 import org.elasticsearch.index.mapper.NumberFieldMapper.NumberFieldType;
 import org.elasticsearch.index.mapper.SeqNoFieldMapper;
 import org.elasticsearch.index.mapper.TextFamilyFieldType;
@@ -211,7 +212,11 @@ public class SearchContextStats implements SearchStats {
     }
 
     private static boolean isNestedSubfield(SearchExecutionContext context, String field) {
-        return context.nestedLookup().hasNestedParent(field);
+        return isNestedSubfield(context.nestedLookup(), field);
+    }
+
+    private static boolean isNestedSubfield(NestedLookup nestedLookup, String field) {
+        return nestedLookup.hasNestedParent(field);
     }
 
     @Override
@@ -405,25 +410,47 @@ public class SearchContextStats implements SearchStats {
             throw new UnsupportedOperationException("config must be provided");
         }
         for (SearchExecutionContext context : contexts) {
-            if (isNestedSubfield(context, name.string())) {
-                return false;
-            }
-            MappedFieldType ft = context.getFieldType(name.string());
-            if (ft == null) {
-                /*
-                 * Missing fields are always null no matter what we try to push so they
-                 * should work, but we need this check here to prevent actually pushing
-                 * to a LOOKUP JOIN. If the field comes from a LOOKUP JOIN  then it'll
-                 * show up as missing here. And we can't push to those fields. Yet.
-                 */
-                return false;
-            }
-            if (ft.supportsBlockLoaderConfig(config, preference) == false) {
-                // If any one field doesn't support the loader config we'll disable pushing the expression to the field
+            if (supportsLoaderConfig(
+                context.nestedLookup(),
+                name.string(),
+                context.getFieldType(name.string()),
+                config,
+                preference
+            ) == false) {
                 return false;
             }
         }
         return true;
+    }
+
+    /**
+     * Whether the block loader of {@code fieldType} can compute {@code config}. Shared by the planning of a batch of shards
+     * (here) and the planning of the node-level reduction ({@link MapperServiceStats}), which must agree: the reduction only
+     * defers a field that every shard of the node can push the function for.
+     *
+     * @param fieldType the type of {@code field} in one index, or {@code null} if the index does not map it
+     */
+    static boolean supportsLoaderConfig(
+        NestedLookup nestedLookup,
+        String field,
+        @Nullable MappedFieldType fieldType,
+        BlockLoaderFunctionConfig config,
+        MappedFieldType.FieldExtractPreference preference
+    ) {
+        if (isNestedSubfield(nestedLookup, field)) {
+            return false;
+        }
+        if (fieldType == null) {
+            /*
+             * Missing fields are always null no matter what we try to push so they
+             * should work, but we need this check here to prevent actually pushing
+             * to a LOOKUP JOIN. If the field comes from a LOOKUP JOIN  then it'll
+             * show up as missing here. And we can't push to those fields. Yet.
+             */
+            return false;
+        }
+        // If any one field doesn't support the loader config we'll disable pushing the expression to the field
+        return fieldType.supportsBlockLoaderConfig(config, preference);
     }
 
     @Override

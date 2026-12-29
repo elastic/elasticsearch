@@ -79,7 +79,7 @@ public final class FetchOperator implements Operator {
     /**
      * @param fetchedTypes the element type of each fetched column
      * @param attributes   the attributes each node loads, the fetched columns
-     * @param computed     the columns each node computes while it loads, after the fetched ones
+     * @param computed     the columns each node computes, after the fetched ones
      */
     public record Factory(
         int docChannel,

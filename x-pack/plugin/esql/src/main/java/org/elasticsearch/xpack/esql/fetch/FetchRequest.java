@@ -59,9 +59,7 @@ public final class FetchRequest extends AbstractTransportRequest
      */
     static final TransportVersion ESQL_FETCH = TransportVersion.fromName("esql_fetch_action");
 
-    /**
-     * The version that lets a request carry columns the node computes while it loads. Nodes below it read none.
-     */
+    /** The version that added the computed columns to the request. */
     public static final TransportVersion ESQL_FETCH_COMPUTED = TransportVersion.fromName("esql_fetch_computed");
 
     /**
@@ -141,8 +139,8 @@ public final class FetchRequest extends AbstractTransportRequest
     /**
      * @param indices    the index expressions of the query, wildcards included, with its indices options
      * @param attributes the attributes to load, the first columns of the response pages
-     * @param computed   the columns the node computes from the documents, the last columns of the response pages. They read
-     *                   constants, one another and the columns they load, which need not be among {@code attributes}.
+     * @param computed   the columns the node computes, the last columns of the response pages. They read constants, one another
+     *                   and fields of the documents.
      */
     public FetchRequest(
         String sessionId,

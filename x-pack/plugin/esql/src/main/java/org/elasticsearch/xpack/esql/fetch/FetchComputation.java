@@ -44,13 +44,11 @@ import java.util.List;
 import java.util.stream.IntStream;
 
 /**
- * What a node does for the columns of a fetch request that it computes. It plans them like any data driver: a call that the
- * loader of its shards can compute is read by the loader, and the rest is evaluated after the columns it needs are loaded.
- * The columns the pages of the driver carry, after its {@code _doc} and the position of its slice, are the ones the node
- * loads, then the computed ones.
+ * Plans the columns a node computes for a fetch request like a data driver does: the loader of its shards computes a call where
+ * it can, and an evaluator computes the rest once the columns it reads are loaded.
  */
 final class FetchComputation {
-    /** The source emits the {@code _doc} and the position of the slice before the first column the reader loads. */
+    /** The source emits the {@code _doc} and the position of the slice before the columns the reader loads. */
     private static final int FIRST_LOADED_CHANNEL = 2;
 
     private final Attribute doc;
@@ -68,7 +66,7 @@ final class FetchComputation {
     }
 
     /**
-     * @param attributes the columns of the response that the node loads and sends as they are
+     * @param attributes the columns of the response that the node loads
      * @param computed   the columns of the response that the node computes, after the loaded ones
      * @param shards     the shards of the request, which decide what their loaders can compute
      */
@@ -109,7 +107,6 @@ final class FetchComputation {
                 }
             }
         });
-        // the source emits the _doc and the position of the slice, the reader adds what it loads, and each computed column follows
         Layout.Builder layout = loadedLayout(doc, slice, loaded);
         for (Alias alias : evaluated) {
             layout.append(alias.toAttribute());
@@ -130,17 +127,17 @@ final class FetchComputation {
         return new Layout.Builder().append(doc).append(slice).append(loaded);
     }
 
-    /** The columns the reader loads for the node. */
+    /** The columns the reader loads. */
     List<Attribute> loaded() {
         return loaded;
     }
 
-    /** The channels of the pages after the operators that make up the response, in the order of its columns. */
+    /** The channels of the response columns in the pages the operators emit. */
     int[] responseChannels() {
         return responseChannels;
     }
 
-    /** What computes the columns that the loaders did not, one operator for each, so a column can read the one before it. */
+    /** The operators that compute what the loaders do not, one per column so that a column can read the one before it. */
     List<Operator.OperatorFactory> evaluators(
         FoldContext foldCtx,
         IndexedByShardId<? extends ShardContext> shardContexts,

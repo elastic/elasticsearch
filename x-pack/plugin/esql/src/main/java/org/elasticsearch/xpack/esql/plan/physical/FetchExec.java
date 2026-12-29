@@ -41,7 +41,7 @@ public final class FetchExec extends UnaryExec implements EstimatesRowSize {
     /**
      * @param doc               the {@code _doc} column of {@code child}
      * @param fetchedAttributes the columns the fetch appends to each row
-     * @param computed          columns the nodes compute while they load, appended after the fetched columns, see {@code Fetch}
+     * @param computed          columns the nodes compute, appended after the fetched columns
      * @param indexPattern      the index pattern of the relation the documents come from
      * @param originalIndices   the index expressions the user wrote for each cluster the documents come from, by its alias
      *                          and without it. A fetch request carries the ones of the cluster of its node, so it is

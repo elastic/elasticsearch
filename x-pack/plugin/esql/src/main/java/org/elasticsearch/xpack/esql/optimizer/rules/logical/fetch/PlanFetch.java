@@ -152,9 +152,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      */
     public static final TransportVersion PLANNER_MINIMUM = TransportVersion.fromName("esql_fetch_action");
 
-    /**
-     * The transport version every node needs before a coordinator asks the nodes to compute columns while they load.
-     */
+    /** The transport version every node needs before a coordinator plans columns that the nodes compute. */
     public static final TransportVersion COMPUTED_MINIMUM = TransportVersion.fromName("esql_fetch_computed");
 
     /**
@@ -1017,8 +1015,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * <p>
      * Once the round trip is paid, the fetch defers every column {@link #demand} allows, not only the large ones.
      * <p>
-     * A fetch that computes columns from inputs the nodes never send saves those inputs like a large column, so it needs no
-     * other large one.
+     * A fetch that computes columns from inputs the nodes never send saves those inputs like a large column.
      * <p>
      * A fetch from a remote cluster pays for a round trip between the clusters. No benchmark shows yet when that is worth
      * it, so such a plan stays eager.
@@ -1083,7 +1080,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         return candidate;
     }
 
-    /** Whether the nodes compute columns while they load, from inputs that then never cross the network. */
+    /** Whether the nodes compute columns for the fetch. */
     private static boolean computesInTheFetch(LogicalPlan plan) {
         return plan.anyMatch(node -> node instanceof Fetch fetch && fetch.computed().isEmpty() == false);
     }
@@ -1274,9 +1271,8 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /**
-     * An {@code EVAL} right after the fetch that holds a call a field loader evaluates, over the columns the fetch loads, moves
-     * into the fetch. The nodes compute it for the documents they load, so the columns it reads don't cross the network and
-     * the coordinator never builds them. A column that nothing else reads is no longer fetched.
+     * An {@code EVAL} after the fetch that holds a call a field loader evaluates moves into the fetch, so the columns it reads
+     * never leave the nodes. A column that nothing else reads is no longer fetched.
      */
     private static LogicalPlan computeInTheFetch(LogicalPlan plan) {
         LogicalPlan computing = plan.transformUp(Eval.class, PlanFetch::absorbIntoTheFetchBelow);
@@ -1301,8 +1297,8 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /**
-     * The {@code EVAL} computes the same columns above a {@code WHERE} or a {@code LIMIT} as below it, since they only drop rows
-     * and the {@code EVAL} works on one row at a time. So it moves below them, to the fetch.
+     * A {@code WHERE} or a {@code LIMIT} only drops rows and an {@code EVAL} works on one row at a time, so the {@code EVAL}
+     * moves below them, to the fetch.
      */
     private static LogicalPlan absorbIntoTheFetchBelow(Eval eval) {
         List<UnaryPlan> rowDroppers = new ArrayList<>();
@@ -1325,12 +1321,12 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     private static LogicalPlan absorb(Eval eval, Fetch fetch) {
-        // the nodes read fields of the documents, not the columns that crossed the exchange as values
+        // the nodes read fields of the documents, not columns that crossed the exchange
         Map<NameId, Attribute> fields = new HashMap<>();
         fetch.fetchedAttributes().stream().filter(FieldAttribute.class::isInstance).forEach(field -> fields.put(field.id(), field));
         AttributeSet.Builder computedSoFar = AttributeSet.builder();
         fetch.computed().forEach(alias -> computedSoFar.add(alias.toAttribute()));
-        // an alias that takes the name of a column of the fetch would hide it, which only the Eval above can express
+        // an alias named like a column of the fetch would hide it, which the fetch output cannot express
         Set<String> names = new HashSet<>();
         fetch.output().forEach(column -> names.add(column.name()));
         if (eval.fields().stream().anyMatch(alias -> names.contains(alias.name()))) {

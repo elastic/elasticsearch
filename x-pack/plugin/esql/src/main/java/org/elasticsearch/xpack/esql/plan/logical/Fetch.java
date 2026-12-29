@@ -45,8 +45,8 @@ public final class Fetch extends UnaryPlan implements ExecutesOn.Coordinator {
     /**
      * @param doc               the {@code _doc} column of {@code child}
      * @param fetchedAttributes the columns the fetch appends to each row
-     * @param computed          columns the nodes compute from the documents while they load the fetched columns, appended after
-     *                          them. They read constants, other computed columns and the columns they load.
+     * @param computed          columns the nodes compute while they load, appended after the fetched columns. They read constants,
+     *                          one another and fields of the documents.
      * @param indexPattern      the index pattern of the relation the documents come from
      * @param originalIndices   the index expressions the user wrote for each cluster the documents come from, by its alias
      *                          and without it, so a fetch is authorized like the query that selected the documents

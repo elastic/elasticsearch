@@ -511,7 +511,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
                 }
                 case 1 -> {
                     pattern = getRandomRegexPattern(values);
-                    int syntaxFlags = randomBoolean() ? RegExp.ALL : RegexpComplement.ALL;
+                    int syntaxFlags = RegexpComplement.ALL;
                     int matchFlags = randomBoolean() ? 0 : RegExp.CASE_INSENSITIVE;
                     wildcardFieldQuery = wildcardFieldType.fieldType()
                         .regexpQuery(pattern, syntaxFlags, matchFlags, 20000, null, MOCK_CONTEXT);

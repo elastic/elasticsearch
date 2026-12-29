@@ -818,7 +818,11 @@ public class SearchTransportService {
             DFS_ACTION_NAME,
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
             ShardSearchRequest::new,
-            (request, channel, task) -> searchService.executeDfsPhase(request, (SearchShardTask) task, new ChannelActionListener<>(channel))
+            (request, channel, task) -> searchService.executeDfsPhase(
+                request,
+                (SearchShardTask) task,
+                new ChannelActionListener<>(channel, searchService.getCircuitBreaker())
+            )
         );
         TransportActionProxy.registerProxyAction(transportService, DFS_ACTION_NAME, true, DfsSearchResult::new, namedWriteableRegistry);
 
@@ -847,7 +851,7 @@ public class SearchTransportService {
             (request, channel, task) -> searchService.executeQueryPhase(
                 request,
                 (SearchShardTask) task,
-                new ChannelActionListener<>(channel),
+                new ChannelActionListener<>(channel, searchService.getCircuitBreaker()),
                 channel.getVersion()
             )
         );
@@ -866,7 +870,7 @@ public class SearchTransportService {
             (request, channel, task) -> searchService.executeQueryPhase(
                 request,
                 (SearchShardTask) task,
-                new ChannelActionListener<>(channel),
+                new ChannelActionListener<>(channel, searchService.getCircuitBreaker()),
                 channel.getVersion()
             )
         );
@@ -897,7 +901,11 @@ public class SearchTransportService {
         );
 
         final TransportRequestHandler<RankFeatureShardRequest> rankShardFeatureRequest = (request, channel, task) -> searchService
-            .executeRankFeaturePhase(request, (SearchShardTask) task, new ChannelActionListener<>(channel));
+            .executeRankFeaturePhase(
+                request,
+                (SearchShardTask) task,
+                new ChannelActionListener<>(channel, searchService.getCircuitBreaker())
+            );
         transportService.registerRequestHandler(
             RANK_FEATURE_SHARD_ACTION_NAME,
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
@@ -1035,7 +1043,14 @@ public class SearchTransportService {
             if (hasCoordinator && chunkWriter == null) {
                 final TransportVersion bwcVersion = channelVersion;
                 responseListener = responseListener.map(result -> {
-                    populateBwcLastChunkBytes(result, bwcVersion);
+                    try {
+                        populateBwcLastChunkBytes(result, bwcVersion, searchService.getCircuitBreaker());
+                    } catch (Exception e) {
+                        // The mapped listener does not release the result when this fails, and a breaker trip can make it fail,
+                        // so release it here.
+                        result.decRef();
+                        throw e;
+                    }
                     return result;
                 });
             }
@@ -1090,9 +1105,11 @@ public class SearchTransportService {
     /**
      * Serializes a classic fetch's hits into lastChunkBytes for coordinators that build the shard result from those bytes only
      * and ignore FetchSearchResult.hits. Coordinators that support {@code CHUNKED_FETCH_DOC_ID_ORDER} read a vInt position before
-     * each hit; older ones read the hits alone. Classic fetch returns hits in request order, so a hit's position is its index.
+     * each hit; older ones read the hits alone. Classic fetch returns hits in request order, so a hit's position is its index. The
+     * bytes are a second copy of the hits, so they are charged to the breaker until the result is released.
      */
-    static void populateBwcLastChunkBytes(FetchSearchResult result, TransportVersion transportVersion) throws IOException {
+    static void populateBwcLastChunkBytes(FetchSearchResult result, TransportVersion transportVersion, CircuitBreaker breaker)
+        throws IOException {
         SearchHit[] hits = result.hits().getHits();
         if (hits.length == 0) {
             return;
@@ -1107,7 +1124,7 @@ public class SearchTransportService {
                 hits[i].writeTo(out);
             }
             result.setLastChunkSequenceStart(0);
-            result.setLastChunkBytes(out.bytes(), hits.length);
+            result.setLastChunkBytes(chargeHeldChunk(ReleasableBytesReference.wrap(out.bytes()), breaker), hits.length);
         }
     }
 

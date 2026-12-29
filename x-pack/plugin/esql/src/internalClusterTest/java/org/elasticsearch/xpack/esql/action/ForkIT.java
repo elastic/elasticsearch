@@ -1027,7 +1027,28 @@ public class ForkIT extends AbstractEsqlIntegTestCase {
         assertTrue(e.getMessage().contains("Only a single FORK command is supported, but found multiple"));
     }
 
+    /** The query returns no {@code text} field and no {@code _source}, so it loads every column without a fetch. */
     public void testProfile() {
+        var query = """
+            FROM test
+            | FORK
+               ( WHERE content:"fox" | SORT id )
+               ( WHERE content:"dog" | SORT id )
+            | SORT _fork, id
+            | KEEP _fork, id
+            """;
+
+        assertThat(
+            profiledDrivers(query),
+            either(equalTo(Set.of("data", "main.final", "node_reduce", "subplan-0.final", "subplan-1.final"))).or(
+                equalTo(Set.of("data", "main.final", "subplan-0.final", "subplan-1.final"))
+            )
+        );
+    }
+
+    /** The query returns a {@code text} field, so the fetch phase loads it after the merge, in drivers of its own. */
+    public void testProfileOfAForkThatFetches() {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
         var query = """
             FROM test
             | FORK
@@ -1037,16 +1058,19 @@ public class ForkIT extends AbstractEsqlIntegTestCase {
             | KEEP _fork, id, content
             """;
 
+        assertThat(
+            profiledDrivers(query),
+            either(equalTo(Set.of("data", "main.final", "node_reduce", "subplan-0.final", "subplan-1.final", "fetch"))).or(
+                equalTo(Set.of("data", "main.final", "subplan-0.final", "subplan-1.final", "fetch"))
+            )
+        );
+    }
+
+    private Set<String> profiledDrivers(String query) {
         try (var resp = run(syncEsqlQueryRequest(query).pragmas(randomPragmas()).profile(true))) {
             EsqlQueryResponse.Profile profile = resp.profile();
             assertNotNull(profile);
-
-            assertThat(
-                profile.drivers().stream().map(DriverProfile::description).collect(Collectors.toSet()),
-                either(equalTo(Set.of("data", "main.final", "node_reduce", "subplan-0.final", "subplan-1.final"))).or(
-                    equalTo(Set.of("data", "main.final", "subplan-0.final", "subplan-1.final"))
-                )
-            );
+            return profile.drivers().stream().map(DriverProfile::description).collect(Collectors.toSet());
         }
     }
 

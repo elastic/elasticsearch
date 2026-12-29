@@ -18,6 +18,7 @@ import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.indices.TestIndexNameExpressionResolver;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VerificationException;
@@ -29,7 +30,6 @@ import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
 import org.elasticsearch.xpack.esql.datasources.WarningSinks;
@@ -533,6 +533,14 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         }
     }
 
+    public void testOlderNodeIsRejected() {
+        error(
+            datasetAnalyzer().minimumTransportVersion(TransportVersionUtils.randomVersionNotSupporting(NestedPredicate.VERSION)),
+            "FROM dns | WHERE NESTED_ANY(answers.ttl < 60)",
+            containsString("NESTED_ANY requires all nodes to support nested predicates")
+        );
+    }
+
     public void testScopeIsNotInDescribe() {
         List<LocalRelation> tables = new ArrayList<>();
         analyze("FROM dns | DESCRIBE").forEachDown(LocalRelation.class, tables::add);
@@ -867,7 +875,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
     }
 
     private static TestAnalyzer datasetAndIndexAnalyzer() {
-        return AnalyzerNestedExpandTests.nestedAnalyzer(NestedPredicate.VERSION)
+        return AnalyzerNestedExpandTests.nestedAnalyzer(DataType.DataTypesTransportVersions.ESQL_NESTED_DATA_TYPE)
             .externalSourceUnresolvedFields(project(), S3_PATH, schema());
     }
 
@@ -965,6 +973,6 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
     }
 
     private static void assertNoScope(LogicalPlan plan) {
-        plan.forEachDown(node -> assertThat(names(node.output()), everyItem(not(startsWith(NestedScopeField.PREFIX)))));
+        plan.forEachDown(node -> assertThat(names(node.output()), everyItem(not(startsWith("$$")))));
     }
 }

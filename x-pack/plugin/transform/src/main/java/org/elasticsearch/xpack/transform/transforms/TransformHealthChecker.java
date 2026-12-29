@@ -12,6 +12,7 @@ import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.health.HealthStatus;
 import org.elasticsearch.persistent.PersistentTasksCustomMetadata.Assignment;
+import org.elasticsearch.snapshots.ShardRestoringException;
 import org.elasticsearch.xpack.core.transform.transforms.AuthorizationState;
 import org.elasticsearch.xpack.core.transform.transforms.TransformHealth;
 import org.elasticsearch.xpack.core.transform.transforms.TransformHealthIssue;
@@ -39,7 +40,8 @@ public final class TransformHealthChecker {
         TRANSFORM_TASK_FAILED("Transform task state is [failed]"),
         TRANSFORM_INDEXER_FAILED("Transform indexer failed"),
         TRANSFORM_INTERNAL_STATE_UPDATE_FAILED("Task encountered failures updating internal state"),
-        TRANSFORM_STARTUP_FAILED("Transform task is automatically retrying its startup process");
+        TRANSFORM_STARTUP_FAILED("Transform task is automatically retrying its startup process"),
+        TRANSFORM_WAITING_FOR_RESTORE("Transform is waiting for a restore from backup to finish");
 
         private final String issue;
 
@@ -159,6 +161,26 @@ public final class TransformHealthChecker {
                     lastFailureMessage,
                     transformContext.getStartUpFailureCount(),
                     transformContext.getStartUpFailureTime()
+                )
+            );
+        }
+
+        // read once: an issue cannot be created with a count of zero, and a run that succeeds meanwhile resets the count
+        final int restoreWaitCount = transformContext.getRestoreWaitCount();
+        if (restoreWaitCount != 0) {
+            // Waiting for a restore is not a fault of the transform, so however long it lasts it does not make the status worse than
+            // yellow. The status can still be red, from failures that were counted before the wait started.
+            if (HealthStatus.RED.equals(maxStatus) == false) {
+                maxStatus = HealthStatus.YELLOW;
+            }
+
+            final ShardRestoringException lastFailure = transformContext.getLastRestoreWaitFailure();
+            issues.add(
+                IssueType.TRANSFORM_WAITING_FOR_RESTORE.newIssue(
+                    // the count and the failure are not read together, so a run that succeeds meanwhile can have cleared the failure
+                    lastFailure == null ? null : lastFailure.getMessage(),
+                    restoreWaitCount,
+                    transformContext.getRestoreWaitStartTime()
                 )
             );
         }

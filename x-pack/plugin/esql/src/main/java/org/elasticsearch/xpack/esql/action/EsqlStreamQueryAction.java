@@ -18,9 +18,10 @@ import org.elasticsearch.action.ActionType;
  *
  * <p>The schema and pages are delivered out-of-band to the {@link EsqlStreamListener} of the
  * {@link EsqlStreamQueryRequest}, which the REST layer sets before dispatching.
- * This keeps {@link org.elasticsearch.rest.action.RestCancellableNodeClient} working unmodified:
+ * This keeps {@link org.elasticsearch.rest.action.RestCancellableNodeClient} working unmodified with {@code store: none}:
  * its close-set entry for the task survives until {@link ActionResponse.Empty} is returned, so a
- * client disconnect issues a task cancellation and {@code isCancelled()} flips correctly.
+ * client disconnect issues a task cancellation and {@code isCancelled()} flips correctly. With the other modes a
+ * disconnect cancels the query only when the client cannot resume the stream, see {@link RestEsqlStreamQueryAction}.
  */
 public class EsqlStreamQueryAction extends ActionType<ActionResponse.Empty> {
 

@@ -150,6 +150,8 @@ public class CommandLicenseTests extends ESTestCase {
             planPackage + ".inference",
             "DenseVector",
             planPackage + ".inference",
+            "Decision",
+            planPackage + ".inference",
             "LookupJoin",
             planPackage + ".join"
         );

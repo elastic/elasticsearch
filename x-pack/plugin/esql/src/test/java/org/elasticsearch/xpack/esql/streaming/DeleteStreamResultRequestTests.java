@@ -10,12 +10,15 @@ package org.elasticsearch.xpack.esql.streaming;
 import org.elasticsearch.action.ActionRequestValidationException;
 import org.elasticsearch.test.ESTestCase;
 
+import java.io.IOException;
+
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 
 /**
- * Tests {@link DeleteStreamResultRequest}: the validation of the id, and that the request is local-only until the delete is forwarded.
+ * Tests {@link DeleteStreamResultRequest}: the validation of the id, and that it is sent between nodes, as the delete is forwarded.
  */
 public class DeleteStreamResultRequestTests extends ESTestCase {
 
@@ -23,8 +26,9 @@ public class DeleteStreamResultRequestTests extends ESTestCase {
         return new DeleteStreamResultRequest(StreamIdTests.randomStreamId().encoded());
     }
 
-    public void testIsLocalOnly() {
-        expectThrows(AssertionError.class, () -> createTestInstance().writeTo(null));
+    public void testSerialization() throws IOException {
+        DeleteStreamResultRequest request = createTestInstance();
+        assertThat(copyWriteable(request, writableRegistry(), DeleteStreamResultRequest::new), equalTo(request));
     }
 
     public void testIdIsRequired() {

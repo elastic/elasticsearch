@@ -484,6 +484,7 @@ public class CsvTestsDataLoader {
             "multi_column_joinable_lookup.csv",
             "lookup-settings.json"
         ),
+        new TestDataset("range_bounds_lookup").withSetting("lookup-settings.json"),
         new TestDataset("exp_histo_sample", "exp_histo_sample-mappings.json", "exp_histo_sample.csv", "exp_histo_sample-settings.json")
             .withRequiredCapabilities(EsqlCapabilities.Cap.EXPONENTIAL_HISTOGRAM_TECH_PREVIEW),
         new TestDataset("tdigest_standard_index").withRequiredCapabilities(EsqlCapabilities.Cap.TDIGEST_TECH_PREVIEW),
@@ -583,7 +584,8 @@ public class CsvTestsDataLoader {
         new InferenceConfig("test_dense_inference", TaskType.TEXT_EMBEDDING),
         new InferenceConfig("test_embedding_inference", TaskType.EMBEDDING),
         new InferenceConfig("test_reranker", TaskType.RERANK),
-        new InferenceConfig("test_completion", TaskType.COMPLETION)
+        new InferenceConfig("test_completion", TaskType.COMPLETION),
+        new InferenceConfig("test_decision", TaskType.DECISION)
     ).collect(toMap(InferenceConfig::id, Function.identity()));
 
     public static final Map<String, ViewConfig> VIEW_CONFIGS = Stream.of(

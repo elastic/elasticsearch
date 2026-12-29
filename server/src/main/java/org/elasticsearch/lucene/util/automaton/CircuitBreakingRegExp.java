@@ -15,6 +15,7 @@ import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.lucene.RegexpComplement;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -46,8 +47,11 @@ import static org.elasticsearch.lucene.util.automaton.CircuitBreakingOperations.
  * The bounds are what make short patterns safe: {@code x?{1000}} is eight characters, but Lucene builds about a million
  * transitions to link its copies, and {@code concatenateCost} charges for them before any of them exist.
  * <p>
- * The walk is iterative, so the depth of the parse tree cannot overflow the stack. Lucene's parser still recurses on nested
- * groups, so the constructor can throw {@link StackOverflowError}.
+ * The complement operator {@code ~}, which Lucene 11 removed, is read as {@link RegexpComplement} reads it: each {@code ~X}
+ * is parsed as a named automaton that stands for {@code X}, and the walk builds that node as the complement of {@code X}.
+ * <p>
+ * The walk is iterative, so the depth of the parse tree cannot overflow the stack. The parser recurses on nested groups and
+ * {@code ~} chains, so the constructor can throw {@link StackOverflowError}.
  */
 public final class CircuitBreakingRegExp {
 
@@ -85,21 +89,22 @@ public final class CircuitBreakingRegExp {
 
     private static final RegExp[] NO_OPERANDS = new RegExp[0];
 
-    private final RegExp regExp;
+    private final RegexpComplement.Parsed parsed;
     private final int matchFlags;
 
     /**
-     * Parses {@code pattern} as {@link RegExp#RegExp(String, int, int)} does.
+     * Parses {@code pattern} as {@link RegexpComplement#parse} does.
      *
+     * @param syntaxFlags Lucene {@link RegExp} syntax flags, optionally with {@link RegexpComplement#COMPLEMENT}
      * @throws IllegalArgumentException if the pattern is malformed
      */
     public CircuitBreakingRegExp(String pattern, int syntaxFlags, int matchFlags) {
-        this.regExp = new RegExp(pattern, syntaxFlags, matchFlags);
+        this.parsed = RegexpComplement.parse(pattern, syntaxFlags, matchFlags);
         this.matchFlags = matchFlags;
     }
 
     /**
-     * Builds the automaton {@link RegExp#toAutomaton()} would, with every step reserved on {@code breaker} while it runs. As
+     * Builds the automaton {@link RegexpComplement#toAutomaton} would, with every step reserved on {@code breaker} while it runs. As
      * with {@link CircuitBreakingOperations#determinize}, nothing is held on return: the caller accounts the result's
      * {@code ramBytesUsed()}.
      *
@@ -124,14 +129,27 @@ public final class CircuitBreakingRegExp {
     /** A parse-tree node and the automata built so far for its operands. */
     private static final class Node {
         final RegExp regExp;
+        /** The operand of the {@code ~X} this node stands for, or {@code null} if it is not one. */
+        final RegexpComplement.Parsed complementOperand;
+        /**
+         * Where the operands' placeholder names are looked up: the operand's own parse under a {@code ~X}, the parent's otherwise.
+         */
+        final RegexpComplement.Parsed operandScope;
         final RegExp[] operands;
         final Automaton[] built;
         final long[] held;
         int next;
 
-        Node(RegExp regExp) {
+        Node(RegExp regExp, RegexpComplement.Parsed scope) {
             this.regExp = regExp;
-            this.operands = operands(regExp);
+            this.complementOperand = regExp.kind == RegExp.Kind.REGEXP_AUTOMATON ? scope.complementOperand(regExp.s) : null;
+            if (complementOperand == null) {
+                this.operandScope = scope;
+                this.operands = operands(regExp);
+            } else {
+                this.operandScope = complementOperand;
+                this.operands = new RegExp[] { complementOperand.regExp() };
+            }
             this.built = new Automaton[operands.length];
             this.held = new long[operands.length];
         }
@@ -142,8 +160,6 @@ public final class CircuitBreakingRegExp {
         return switch (re.kind) {
             case REGEXP_UNION, REGEXP_CONCATENATION -> leaves(re);
             case REGEXP_INTERSECTION -> new RegExp[] { re.exp1, re.exp2 };
-            // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/162974): REGEXP_DEPRECATED_COMPLEMENT was a unary operand
-            // here too
             case REGEXP_OPTIONAL, REGEXP_REPEAT, REGEXP_REPEAT_MIN, REGEXP_REPEAT_MINMAX, REGEXP_COMPLEMENT -> new RegExp[] { re.exp1 };
             case REGEXP_CHAR, REGEXP_CHAR_RANGE, REGEXP_CHAR_CLASS, REGEXP_ANYCHAR, REGEXP_EMPTY, REGEXP_STRING, REGEXP_ANYSTRING,
                 REGEXP_AUTOMATON, REGEXP_INTERVAL -> NO_OPERANDS;
@@ -192,11 +208,11 @@ public final class CircuitBreakingRegExp {
          */
         Automaton run() {
             ArrayDeque<Node> stack = new ArrayDeque<>();
-            stack.push(new Node(regExp));
+            stack.push(new Node(parsed.regExp(), parsed));
             while (true) {
                 Node node = stack.peek();
                 if (node.next < node.operands.length) {
-                    stack.push(new Node(node.operands[node.next]));
+                    stack.push(new Node(node.operands[node.next], node.operandScope));
                     continue;
                 }
                 stack.pop();
@@ -244,13 +260,15 @@ public final class CircuitBreakingRegExp {
                 );
                 // Our ports, charged as they allocate
                 case REGEXP_INTERSECTION -> intersection(in[0], in[1]);
-                // Lucene complements a negated character class ([^…]) with no work limit.
-                // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/162974): REGEXP_DEPRECATED_COMPLEMENT used
-                // complement(in[0], DEFAULT_DETERMINIZE_WORK_LIMIT)
+                // [^...] is complemented with no work limit, as Lucene does. A ~X is a named automaton whose operand is X,
+                // complemented with the fixed Lucene 10 limit; any other named automaton is a leaf.
                 case REGEXP_COMPLEMENT -> complement(in[0], Integer.MAX_VALUE);
+                case REGEXP_AUTOMATON -> node.complementOperand == null
+                    ? leaf(re)
+                    : complement(in[0], RegexpComplement.COMPLEMENT_DETERMINIZE_WORK_LIMIT);
                 // A leaf, no larger than the pattern text that names it
                 case REGEXP_CHAR, REGEXP_CHAR_RANGE, REGEXP_CHAR_CLASS, REGEXP_ANYCHAR, REGEXP_EMPTY, REGEXP_STRING, REGEXP_ANYSTRING,
-                    REGEXP_AUTOMATON, REGEXP_INTERVAL -> leaf(re);
+                    REGEXP_INTERVAL -> leaf(re);
             };
         }
 
@@ -308,7 +326,10 @@ public final class CircuitBreakingRegExp {
 
         /** Refers to no operand, so the exception keeps nothing large alive once the breaker has released it. */
         private TooComplexToDeterminizeException tooComplex() {
-            return new TooComplexToDeterminizeException(regExp, new TooComplexToDeterminizeException(Automata.makeEmpty(), workLimit));
+            return new TooComplexToDeterminizeException(
+                parsed.regExp(),
+                new TooComplexToDeterminizeException(Automata.makeEmpty(), workLimit)
+            );
         }
 
         private long hold(Automaton a) {

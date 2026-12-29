@@ -1125,6 +1125,13 @@ public class PromqlCommand extends UnaryPlan
         return pairsCountValuesWithRawOperand(left, right) == false && pairsCountValuesWithRawOperand(right, left) == false;
     }
 
+    /** Whether both operands read metrics and not the same ones. */
+    public static boolean readsDifferentMetrics(VectorBinaryOperator op) {
+        Set<String> left = metricNames(op.left());
+        Set<String> right = metricNames(op.right());
+        return left.isEmpty() == false && right.isEmpty() == false && left.equals(right) == false;
+    }
+
     private static boolean usesReduction(LogicalPlan plan) {
         return plan.anyMatch(AcrossSeriesReduction.class::isInstance);
     }
@@ -1169,9 +1176,7 @@ public class PromqlCommand extends UnaryPlan
         if (hasConcreteLabels(op.left()) && hasConcreteLabels(op.right())) {
             return false;
         }
-        Set<String> left = metricNames(op.left());
-        Set<String> right = metricNames(op.right());
-        return left.isEmpty() == false && right.isEmpty() == false && left.equals(right) == false && storesMetricName();
+        return readsDifferentMetrics(op) && storesMetricName();
     }
 
     /** Whether the source stores the metric name as a {@code __name__} dimension, as Prometheus remote write does. */

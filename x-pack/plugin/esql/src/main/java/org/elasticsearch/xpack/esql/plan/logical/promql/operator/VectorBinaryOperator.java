@@ -49,8 +49,6 @@ import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.Inter
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult.Kind;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationSchema;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
-import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LiteralSelector;
-import org.elasticsearch.xpack.esql.plan.logical.promql.selector.Selector;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.io.IOException;
@@ -425,7 +423,8 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         if (enableTsMetaFunctions == false) {
             return false;
         }
-        return readsDifferentMetrics() && (hasTimeSeriesMetadata(left().output()) || hasTimeSeriesMetadata(right().output()))
+        return PromqlCommand.readsDifferentMetrics(this)
+            && (hasTimeSeriesMetadata(left().output()) || hasTimeSeriesMetadata(right().output()))
             || PromqlCommand.sharesAggregate(this) == false
             || PromqlCommand.isConstantScalar(left()) == false
                 && PromqlCommand.isConstantScalar(right()) == false
@@ -443,22 +442,6 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             return operator.joins();
         }
         return operand.children().stream().anyMatch(VectorBinaryOperator::joinsBelow);
-    }
-
-    private boolean readsDifferentMetrics() {
-        Set<String> leftNames = metricNames(left());
-        Set<String> rightNames = metricNames(right());
-        return leftNames.isEmpty() == false && rightNames.isEmpty() == false && leftNames.equals(rightNames) == false;
-    }
-
-    private static Set<String> metricNames(LogicalPlan plan) {
-        Set<String> names = new HashSet<>();
-        for (Selector selector : plan.collect(Selector.class)) {
-            if (selector instanceof LiteralSelector == false && selector.series() instanceof Attribute series) {
-                names.add(series.name());
-            }
-        }
-        return names;
     }
 
     /** Composes a binary operator as an expression over the operands' shared aggregate. */

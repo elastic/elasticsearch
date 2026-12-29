@@ -26,7 +26,7 @@ import java.util.function.Predicate;
 /**
  * Records the metrics of a search when it completes, with the attributes of its other metrics so that they are exported together.
  * System searches are not recorded. Searches that failed before their indices were resolved only count in {@link QueryMetrics}, and
- * so do not have a time range. Requests from a remote cluster are not recorded in {@link QueryMetrics}.
+ * so do not have a time range. Requests from a remote cluster are only recorded in {@link QueryMetrics} for their cost, and only when they have no response.
  */
 final class SearchMetricsSink extends QuerySink<SearchCaptureContext> {
     private static final Logger logger = LogManager.getLogger(SearchMetricsSink.class);
@@ -57,18 +57,20 @@ final class SearchMetricsSink extends QuerySink<SearchCaptureContext> {
         if (attributes != null) {
             recordSearchMetrics(context, task, attributes);
         }
-        // A remote cluster of a cross-cluster search reports its own work in the merged response of the cluster that got the request.
-        if (context.isFromRemote() == false) {
+        // A remote cluster of a cross-cluster search reports its work in the merged response of the cluster that got the request,
+        // unless it has no response to merge.
+        boolean fromRemote = context.isFromRemote();
+        if (fromRemote == false) {
             queryMetrics.record(
                 context,
                 attributes == null ? Map.of() : attributes,
                 outcome(context, context.getResponse()),
                 TimeValue.timeValueNanos(context.getTookInNanos())
             );
-            SearchLoadMetrics load = context.getSearchLoad();
-            if (load != null) {
-                queryMetrics.recordCost(context, load);
-            }
+        }
+        SearchLoadMetrics load = context.getSearchLoad();
+        if (load != null && (fromRemote == false || context.getResponse() == null)) {
+            queryMetrics.recordCost(context, load);
         }
     }
 

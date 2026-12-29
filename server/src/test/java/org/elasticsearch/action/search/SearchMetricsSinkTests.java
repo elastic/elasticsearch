@@ -64,9 +64,7 @@ public class SearchMetricsSinkTests extends ESTestCase {
 
     public void testCostOfAFailedSearch() {
         SearchTask task = task(Map.of());
-        DirectoryMetrics.Builder builder = new DirectoryMetrics.Builder();
-        builder.add(SearchLoadMetrics.NAME, new SearchLoadMetrics(3, 2, 1));
-        DirectoryMetrics soFar = builder.build();
+        DirectoryMetrics soFar = load();
         task.setDirectoryMetricsSoFar(() -> soFar);
         sink.accept(context(task, new SearchRequest(), null));
         assertThat(measurements(InstrumentType.LONG_COUNTER, QueryMetrics.QUERY_LOAD_TIME), hasSize(1));
@@ -74,19 +72,26 @@ public class SearchMetricsSinkTests extends ESTestCase {
     }
 
     /** The cluster that got the request records the query, with the load of its remote clusters. */
-    public void testFromRemoteIsNotRecordedInQueryMetrics() {
-        SearchRequest remote = SearchRequest.subSearchRequest(
-            TaskId.EMPTY_TASK_ID,
-            new SearchRequest(),
-            new String[] { "logs" },
-            SearchRequest.DEFAULT_INDICES_OPTIONS,
-            "remote",
-            0,
-            true
-        );
-        accept(task(Map.of()), remote, true);
+    public void testFromRemoteWithResponseIsNotRecordedInQueryMetrics() {
+        SearchResponse response = SearchResponseUtils.successfulResponse(SearchHits.EMPTY_WITH_TOTAL_HITS);
+        try {
+            response.setDirectoryMetrics(load());
+            sink.accept(context(task(Map.of()), remoteRequest(), response));
+        } finally {
+            response.decRef();
+        }
         assertThat(total(), empty());
         assertThat(measurements(InstrumentType.LONG_COUNTER, QueryMetrics.QUERY_LOAD_TIME), empty());
+    }
+
+    /** A remote search that failed has no response to merge, so its cost is recorded on its own cluster. */
+    public void testCostOfAFailedRemoteSearch() {
+        SearchTask task = task(Map.of());
+        DirectoryMetrics soFar = load();
+        task.setDirectoryMetricsSoFar(() -> soFar);
+        sink.accept(context(task, remoteRequest(), null));
+        assertThat(total(), empty());
+        assertThat(measurements(InstrumentType.LONG_COUNTER, QueryMetrics.QUERY_LOAD_TIME), hasSize(1));
     }
 
     public void testSystemSearchIsNotRecorded() {
@@ -104,6 +109,24 @@ public class SearchMetricsSinkTests extends ESTestCase {
                 response.decRef();
             }
         }
+    }
+
+    private static SearchRequest remoteRequest() {
+        return SearchRequest.subSearchRequest(
+            TaskId.EMPTY_TASK_ID,
+            new SearchRequest(),
+            new String[] { "logs" },
+            SearchRequest.DEFAULT_INDICES_OPTIONS,
+            "remote",
+            0,
+            true
+        );
+    }
+
+    private static DirectoryMetrics load() {
+        DirectoryMetrics.Builder builder = new DirectoryMetrics.Builder();
+        builder.add(SearchLoadMetrics.NAME, new SearchLoadMetrics(3, 2, 1));
+        return builder.build();
     }
 
     private List<Measurement> total() {

@@ -30,7 +30,8 @@ import java.util.Map;
  * here and supplied under the same name by each language. The Kibana context is the one of the query log, and only on the cost counters.
  * <p>
  * EQL and SQL are not recorded, but the searches they run are counted as {@code dsl}, and so are the child searches of a search, such as
- * those of a compound retriever. A search that failed before its indices were resolved has no time range.
+ * those of a compound retriever. A search has no time range if it failed before its indices were resolved, or if its response is
+ * merged from remote clusters.
  */
 public final class QueryMetrics {
 

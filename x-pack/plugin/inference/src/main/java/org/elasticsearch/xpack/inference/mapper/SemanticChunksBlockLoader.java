@@ -40,7 +40,8 @@ import java.util.Set;
 /**
  * Loads the best-scoring chunks of a {@code semantic_text} field for chunk ranking. Chunks are scored and picked with
  * the helpers the DSL {@code semantic} highlighter uses, so a row holds the same chunks, in the same order, as a highlighted hit.
- * Only chunks of the field's own values are loaded; chunks of text copied in through {@code copy_to} are skipped.
+ * Only chunks of the field's own values are loaded; chunks of text copied in through {@code copy_to} are skipped. Zero-length chunks,
+ * which older indices can hold for empty values, have no text and are never loaded.
  */
 class SemanticChunksBlockLoader implements BlockLoader {
     private final SemanticTextFieldType fieldType;
@@ -154,6 +155,16 @@ class SemanticChunksBlockLoader implements BlockLoader {
             + "]";
     }
 
+    /**
+     * Until https://github.com/elastic/elasticsearch/pull/123763 ingest sent empty values to inference, which gave each one a zero-length
+     * chunk, and indices created before {@code IndexVersions.SEMANTIC_FIELD_TYPE} read its offsets as they are (see
+     * {@link OffsetSourceField}). Such a chunk has no text, and its offsets don't resolve when the value is empty, so it takes no slot.
+     * Later indices read {@code [0, 0]} as an input index, which this doesn't count as empty.
+     */
+    private static boolean isEmptySpan(OffsetSourceFieldMapper.OffsetSource offset) {
+        return offset.inputIndex() == null && offset.start() == offset.end();
+    }
+
     private class ChunkReader implements RowStrideReader {
         private final LeafReaderContext leaf;
         private final BitSet parentBitSet;
@@ -197,7 +208,10 @@ class SemanticChunksBlockLoader implements BlockLoader {
             }
         }
 
-        /** Best score first or, for {@code order: none}, in text order. */
+        /**
+         * Best score first or, for {@code order: none}, in text order. Only the field's own, non-empty chunks take a slot; the next best
+         * takes the place of a chunk that is skipped.
+         */
         private List<OffsetAndScore> topChunks(int docId) throws IOException {
             List<OffsetAndScore> scored = SemanticTextChunkUtils.extractOffsetAndScores(
                 parentBitSet,
@@ -218,7 +232,7 @@ class SemanticChunksBlockLoader implements BlockLoader {
                 if (top.size() == config.numChunks()) {
                     break;
                 }
-                if (chunk.offset().field().equals(ownSourcePath)) {
+                if (chunk.offset().field().equals(ownSourcePath) && isEmptySpan(chunk.offset()) == false) {
                     top.add(chunk);
                 }
             }

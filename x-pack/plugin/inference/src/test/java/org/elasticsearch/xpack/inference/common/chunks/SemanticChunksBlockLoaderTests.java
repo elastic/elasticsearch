@@ -15,6 +15,7 @@ import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.Terms;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -22,10 +23,13 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.fieldvisitor.StoredFieldLoader;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.BlockLoaderStoredFieldsFromLeafLoader;
 import org.elasticsearch.index.mapper.DummyBlockLoaderContext;
+import org.elasticsearch.index.mapper.InferenceMetadataFieldsMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MappedFieldType.BlockLoaderContext;
 import org.elasticsearch.index.mapper.MapperService;
@@ -43,6 +47,7 @@ import org.elasticsearch.inference.InferenceResults;
 import org.elasticsearch.inference.WeightedToken;
 import org.elasticsearch.search.fetch.StoredFieldsSpec;
 import org.elasticsearch.search.lookup.Source;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.core.ml.inference.results.MlDenseEmbeddingResults;
@@ -73,6 +78,7 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
@@ -595,6 +601,110 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
             assertThat(error.getMessage(), containsString("cannot resolve the text of chunk [0, 19]"));
             assertTrue(error.getCause() instanceof IndexOutOfBoundsException);
         });
+    }
+
+    /**
+     * On an index created before {@link IndexVersions#SEMANTIC_FIELD_TYPE}, an empty value indexed before
+     * https://github.com/elastic/elasticsearch/pull/123763 has a zero-length chunk at {@code [0, 0]}, whose text can't be resolved. It
+     * scores best but takes no slot, so the row is null without a warning, as for an empty value indexed later, which gets no chunk.
+     */
+    public void testEmptyChunkOfAnEmptyValueIsSkipped() throws IOException {
+        assertEmptyChunksAreSkipped("\"\"", """
+            { "start_offset": 0, "end_offset": 0, "embeddings": [1, 0, 0, 0] }""", null);
+    }
+
+    /**
+     * Same as {@link #testEmptyChunkOfAnEmptyValueIsSkipped}, for an empty value after another one, whose chunk is at {@code [10, 10]}. It
+     * scores best, and the next best chunk takes its slot.
+     */
+    public void testEmptyChunkAfterAnotherValueIsSkipped() throws IOException {
+        assertEmptyChunksAreSkipped("[ \"some text\", \"\" ]", """
+            { "start_offset": 0, "end_offset": 9, "embeddings": [0, 1, 0, 0] },
+            { "start_offset": 10, "end_offset": 10, "embeddings": [1, 0, 0, 0] }""", List.of("some text"));
+    }
+
+    /**
+     * Indices created on or after {@link IndexVersions#SEMANTIC_FIELD_TYPE} read {@code [0, 0]} as an input index, not as offsets, so the
+     * chunk isn't skipped. A {@code semantic_text} value never has an input index, so it still fails as inconsistent data.
+     */
+    public void testZeroLengthChunkOfACurrentIndexStillFails() throws IOException {
+        var mapperService = createMapperService(false, mapping(denseField("float", null)));
+        BytesReference document = smallDoc("float", """
+            { "start_offset": 0, "end_offset": 0, "embeddings": [1, 0, 0, 0] }""");
+        withIndexedDocs(mapperService, document, 1, indexed -> {
+            var error = expectThrows(IllegalStateException.class, () -> load(mapperService, indexed, denseResults(1, 0, 0, 0), 1, true));
+            assertThat(error.getMessage(), containsString("cannot resolve the text of chunk [-1, -1]"));
+            assertThat(error.getCause(), instanceOf(IllegalArgumentException.class));
+        });
+    }
+
+    /**
+     * Loads documents whose field holds {@code value} (JSON) with the given {@code chunks} (JSON objects), from an index created before
+     * {@link IndexVersions#SEMANTIC_FIELD_TYPE}, with stored and synthetic {@code _source}, one and three chunks, and both orders. The DSL
+     * highlighter fails when it returns such a chunk, so there is nothing to compare with.
+     */
+    private void assertEmptyChunksAreSkipped(String value, String chunks, List<String> expected) throws IOException {
+        BytesReference doc = new BytesArray(Strings.format("""
+            {
+              "%s": %s,
+              "_inference_fields": { "%s": { "inference": {
+                "inference_id": "float-endpoint",
+                "model_settings": %s,
+                "chunks": { "%s": [ %s ] }
+              } } }
+            }""", FIELD, value, FIELD, denseModelSettings("float"), FIELD, chunks));
+        var results = denseResults(1, 0, 0, 0);
+        for (boolean syntheticSource : new boolean[] { false, true }) {
+            var mapperService = createPreSemanticFieldTypeMapperService(syntheticSource, mapping(denseField("float", null)));
+            withIndexedDocs(mapperService, doc, NUM_DOCS, indexed -> {
+                for (int numChunks : new int[] { 1, 3 }) {
+                    for (boolean scoreOrder : new boolean[] { true, false }) {
+                        String description = "synthetic source=" + syntheticSource + " num_chunks=" + numChunks + " score=" + scoreOrder;
+                        List<String> warnings = new ArrayList<>();
+                        BlockLoader loader = chunksLoader(
+                            mapperService,
+                            FIELD,
+                            results,
+                            numChunks,
+                            scoreOrder,
+                            (type, message) -> warnings.add(message)
+                        );
+                        assertThat(
+                            description,
+                            load(mapperService, loader, indexed.parents(), true),
+                            equalTo(Collections.nCopies(NUM_DOCS, expected))
+                        );
+                        assertThat(description, warnings, empty());
+                    }
+                }
+            });
+        }
+    }
+
+    /**
+     * A new-format index created on a 9.x or 8.x version before {@link IndexVersions#SEMANTIC_FIELD_TYPE}, which reads a chunk's
+     * {@code [0, 0]} offsets as they are instead of as the marker of an input index.
+     */
+    private MapperService createPreSemanticFieldTypeMapperService(boolean syntheticSource, String mappings) throws IOException {
+        IndexVersion version = randomBoolean()
+            ? IndexVersionUtils.randomVersionBetween(
+                IndexVersions.INFERENCE_METADATA_FIELDS,
+                IndexVersionUtils.getPreviousVersion(IndexVersions.SEMANTIC_FIELD_TYPE)
+            )
+            : IndexVersionUtils.randomVersionBetween(
+                IndexVersions.INFERENCE_METADATA_FIELDS_BACKPORT,
+                IndexVersionUtils.getPreviousVersion(IndexVersions.UPGRADE_TO_LUCENE_10_0_0)
+            );
+        Settings.Builder settings = Settings.builder()
+            .put(IndexMetadata.SETTING_INDEX_VERSION_CREATED.getKey(), version)
+            .put(InferenceMetadataFieldsMapper.USE_LEGACY_SEMANTIC_TEXT_FORMAT.getKey(), false);
+        if (syntheticSource) {
+            settings.put(IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.getKey(), SourceFieldMapper.Mode.SYNTHETIC);
+        }
+        MapperService mapperService = createMapperService(version, settings.build(), mapping(b -> {}));
+        merge(mapperService, mappings);
+        assertFalse(((SemanticTextFieldType) mapperService.mappingLookup().getFieldType(FIELD)).useLegacyFormat());
+        return mapperService;
     }
 
     public void testReaderIsNotReusedOnAnotherThread() throws IOException {

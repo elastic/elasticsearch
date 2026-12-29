@@ -29,7 +29,8 @@ final class OpenAiResponsesReasoning {
     /**
      * Converts reasoning config:
      * <ul>
-     *   <li>{@code enabled: false} turns reasoning off with effort {@code none}, whatever effort was also sent.</li>
+     *   <li>Reasoning is off when {@code enabled} is false or effort is {@code none}. Off is sent as effort {@code none},
+     *   whatever effort was also sent.</li>
      *   <li>Otherwise the client's effort is sent as is, and nothing when unset.</li>
      *   <li>The summary follows {@link #reasoningSummary}.</li>
      *   <li>No {@code reasoning} object is sent when it would be empty.</li>
@@ -39,7 +40,7 @@ final class OpenAiResponsesReasoning {
         if (reasoning == null) {
             return;
         }
-        var off = Boolean.FALSE.equals(reasoning.enabled());
+        var off = Boolean.FALSE.equals(reasoning.enabled()) || reasoning.effort() == Reasoning.ReasoningEffort.NONE;
         String effort = off ? NONE_EFFORT : reasoning.effort() == null ? null : reasoning.effort().toString();
         String summary = reasoningSummary(reasoning, off);
         if (effort == null && summary == null) {

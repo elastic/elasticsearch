@@ -56,6 +56,9 @@ public class OpenAiResponsesStreamingProcessor extends DelegatingProcessor<
             try {
                 var map = XContentHelper.convertToMap(JsonXContent.jsonXContent, event.data(), false);
                 results.addAll(state.process(map));
+                if (state.isTerminal()) {
+                    break;
+                }
                 continue;
             } catch (OpenAiResponsesOutput.ResponsesFailure e) {
                 failure = errorParser.apply(e.toErrorJson(), null);
@@ -67,9 +70,25 @@ public class OpenAiResponsesStreamingProcessor extends DelegatingProcessor<
             return;
         }
 
-        if (results.isEmpty()) {
+        if (state.isTerminal()) {
+            finish(results);
+        } else if (results.isEmpty()) {
             upstream().request(1);
         } else {
+            downstream().onNext(new StreamingUnifiedChatCompletionResults.Results(results));
+        }
+    }
+
+    /**
+     * Ends the stream at its terminal event, as EIS does: nothing after {@code response.completed} or
+     * {@code response.incomplete} is read, so a connection that drops or stalls afterwards does not turn a finished
+     * response into an error. The last chunks are sent first, and the client's next demand completes the stream.
+     */
+    private void finish(Deque<ChatCompletionChunkResponse> results) {
+        upstream().cancel();
+        if (results.isEmpty()) {
+            super.onComplete();
+        } else if (isClosed.compareAndSet(false, true)) {
             downstream().onNext(new StreamingUnifiedChatCompletionResults.Results(results));
         }
     }

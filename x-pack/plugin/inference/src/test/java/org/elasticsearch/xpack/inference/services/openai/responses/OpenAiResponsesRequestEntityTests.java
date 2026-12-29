@@ -242,6 +242,21 @@ public class OpenAiResponsesRequestEntityTests extends ESTestCase {
         assertThat(json, containsString("\"reasoning\":{\"effort\":\"none\"}"));
     }
 
+    public void testReasoning_EffortNoneSendsNoSummary() throws IOException {
+        var json = serialize(
+            request(
+                List.of(userMessage("Hi")),
+                null,
+                null,
+                new Reasoning(Reasoning.ReasoningEffort.NONE, Reasoning.ReasoningSummary.AUTO, null, null),
+                null
+            ),
+            true,
+            null
+        );
+        assertThat(json, containsString("\"reasoning\":{\"effort\":\"none\"}"));
+    }
+
     public void testReasoning_ExcludeDropsSummary() throws IOException {
         var json = serialize(
             request(

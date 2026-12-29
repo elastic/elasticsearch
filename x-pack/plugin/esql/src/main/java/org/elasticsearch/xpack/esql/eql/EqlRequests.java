@@ -325,6 +325,7 @@ public final class EqlRequests {
         }
         // Without _source fetched, FetchPhase reads an include_unmapped field from the stored _source, which a synthetic index lacks.
         request.fetchSource(EqlPageConverter.readsSource(schema) || loadsUnmapped(fetchFields));
+        request.keepFetchCharge(true);
         applyOptions(request, options);
         if (pushedLimit != null) {
             request.size(Math.min(pushedLimit, request.size()));

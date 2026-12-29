@@ -17,6 +17,7 @@ import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.util.Holder;
+import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -26,7 +27,6 @@ import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
-import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.RegexExtract;
 import org.elasticsearch.xpack.esql.plan.logical.Sample;
@@ -99,7 +99,7 @@ public final class PruneColumns extends Rule<LogicalPlan, LogicalPlan> {
                     case RegexExtract re -> pruneUnusedRegexExtract(re, used, recheck);
                     case DenseVector dv -> pruneUnusedDenseVector(dv, used, recheck);
                     case Highlight h -> pruneUnusedHighlight(h, used, recheck);
-                    case NestedExpand expand -> pruneNestedExpand(expand, used);
+                    case AbstractNestedExpand expand -> pruneNestedExpand(expand, used);
                     default -> p;
                 };
             } while (recheck.get());
@@ -112,10 +112,7 @@ public final class PruneColumns extends Rule<LogicalPlan, LogicalPlan> {
     }
 
     /** Drops child columns nothing above the expansion reads, so their loaders and scripts do not run. */
-    private static LogicalPlan pruneNestedExpand(NestedExpand expand, AttributeSet.Builder used) {
-        if (expand.bound() == false) {
-            return expand;
-        }
+    private static LogicalPlan pruneNestedExpand(AbstractNestedExpand expand, AttributeSet.Builder used) {
         List<Attribute> kept = new ArrayList<>();
         List<String> paths = new ArrayList<>();
         for (int i = 0; i < expand.expanded().size(); i++) {
@@ -128,7 +125,7 @@ public final class PruneColumns extends Rule<LogicalPlan, LogicalPlan> {
         if (kept.size() == expand.expanded().size()) {
             return expand;
         }
-        return new NestedExpand(expand.source(), expand.child(), null, expand.path(), kept, paths);
+        return expand.with(kept, paths);
     }
 
     private static LogicalPlan pruneColumnsInAggregate(Aggregate aggregate, AttributeSet.Builder used, boolean inlineJoin) {

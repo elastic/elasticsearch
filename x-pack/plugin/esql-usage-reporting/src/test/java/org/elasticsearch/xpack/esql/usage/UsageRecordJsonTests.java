@@ -34,7 +34,7 @@ import static org.hamcrest.Matchers.equalTo;
 public class UsageRecordJsonTests extends ESTestCase {
 
     private static List<UsageRecord> build(Map<Outcome, CpuComponents> byOutcome) {
-        return new HostedUsageRecordBuilder().build(new UsageSnapshot(DRAIN_TIME, byOutcome), IDENTITY, PERIOD, CREATION_TIME);
+        return new HostedUsageRecordBuilder(PERIOD).build(new UsageSnapshot(DRAIN_TIME, byOutcome), IDENTITY, PERIOD, CREATION_TIME);
     }
 
     private static void assertMatchesVector(String file, Map<Outcome, CpuComponents> byOutcome) throws IOException {
@@ -94,7 +94,11 @@ public class UsageRecordJsonTests extends ESTestCase {
             Map<String, Object> json = (Map<String, Object>) o; // the parser returns JSON objects as maps
             @SuppressWarnings("unchecked")
             Map<String, Object> source = (Map<String, Object>) json.get("source");
-            assertTrue(((String) json.get("id")).startsWith((String) source.get("id")));
+            // the id is <usage type>:<key>:<deployment id>:<drain time>, and the key starts with the node id (the source id without its
+            // prefix)
+            String nodeId = ((String) source.get("id")).substring(HostedUsageRecordBuilder.SOURCE_ID_PREFIX.length());
+            assertTrue(((String) json.get("id")).startsWith(UsageTypes.EXTERNAL_SOURCES_CPU + ":" + nodeId));
+            assertTrue(((String) json.get("id")).contains(":" + source.get("instance_group_id") + ":"));
         }
     }
 

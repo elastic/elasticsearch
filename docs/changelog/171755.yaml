@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 171729
+pr: 171755
+summary: Differentiate between source commands and regular identifiers in IN
+type: bug

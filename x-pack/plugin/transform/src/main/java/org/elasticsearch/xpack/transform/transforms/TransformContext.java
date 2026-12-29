@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.transform.transforms;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.snapshots.ShardRestoringException;
 import org.elasticsearch.xpack.core.security.cloud.PersistedCloudCredential;
 import org.elasticsearch.xpack.core.transform.transforms.AuthorizationState;
 import org.elasticsearch.xpack.core.transform.transforms.TransformTaskState;
@@ -70,6 +71,21 @@ public class TransformContext {
      * Users can override this via the `_schedule_now` API.
      */
     private volatile boolean isWaitingForIndexToUnblock = false;
+
+    /**
+     * How many runs in a row have failed because a shard of an index the transform uses is being restored from a snapshot. A restore is
+     * expected to finish on its own and can take a long time, so these runs are retried without counting against
+     * {@code num_failure_retries}, and are tracked here, separately from {@link #failureCount}, so that the wait is still reported in the
+     * transform's health. Unlike {@link #isWaitingForIndexToUnblock}, the transform does not look in the cluster state for the end of
+     * the wait, so this is reset by the next run that succeeds or fails for another reason.
+     * <p>
+     * Starting the wait leaves {@link #failureCount} as it is. While a shard is being restored the transform cannot tell whether an
+     * earlier failure still applies, so failures counted before the wait keep their count, their backoff and their place in the
+     * transform's health until a run succeeds.
+     */
+    private final AtomicInteger restoreWaitCount = new AtomicInteger();
+    private final AtomicReference<ShardRestoringException> lastRestoreWaitFailure = new AtomicReference<>();
+    private volatile Instant restoreWaitStartTime;
 
     // Facts from this transform's most recent completed search, recorded by the indexer and read
     // by the per-node APM gauges via the TransformNode task registry. Null until the first search
@@ -134,6 +150,7 @@ public class TransformContext {
         lastFailure.set(null);
         stateFailureTime = null;
         lastFailureStartTime = null;
+        resetRestoreWait();
         taskListener.failureCountChanged();
     }
 
@@ -333,8 +350,42 @@ public class TransformContext {
         return startUpFailureTime;
     }
 
+    /**
+     * Records a run that failed because a shard is being restored from a snapshot. This does not notify the task listener of a changed
+     * failure count: the run is not counted against {@code num_failure_retries} and does not change how far the schedule is backed off.
+     */
+    int incrementAndGetRestoreWaitCount(ShardRestoringException failure) {
+        lastRestoreWaitFailure.set(failure);
+        int newCount = restoreWaitCount.incrementAndGet();
+        if (newCount == 1) {
+            restoreWaitStartTime = Instant.now();
+        }
+        return newCount;
+    }
+
+    void resetRestoreWait() {
+        restoreWaitCount.set(0);
+        lastRestoreWaitFailure.set(null);
+        restoreWaitStartTime = null;
+    }
+
+    int getRestoreWaitCount() {
+        return restoreWaitCount.get();
+    }
+
+    ShardRestoringException getLastRestoreWaitFailure() {
+        return lastRestoreWaitFailure.get();
+    }
+
+    Instant getRestoreWaitStartTime() {
+        return restoreWaitStartTime;
+    }
+
     boolean doesNotHaveFailures() {
-        return getFailureCount() == 0 && getStatePersistenceFailureCount() == 0 && getStartUpFailureCount() == 0;
+        return getFailureCount() == 0
+            && getStatePersistenceFailureCount() == 0
+            && getStartUpFailureCount() == 0
+            && getRestoreWaitCount() == 0;
     }
 
     @Nullable

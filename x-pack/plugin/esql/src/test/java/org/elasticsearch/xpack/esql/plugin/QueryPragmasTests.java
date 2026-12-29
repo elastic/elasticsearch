@@ -9,6 +9,8 @@ package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.compute.operator.Driver;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
@@ -22,6 +24,27 @@ import static org.hamcrest.Matchers.nullValue;
  * keeping the time-series chunking knob fully decoupled.
  */
 public class QueryPragmasTests extends ESTestCase {
+
+    public void testStatusIntervalAtMostDefault() {
+        assertThat(new QueryPragmas(Settings.EMPTY).statusInterval(), equalTo(Driver.DEFAULT_STATUS_INTERVAL));
+        assertThat(pragmas("status_interval", "1h").statusInterval(), equalTo(TimeValue.timeValueHours(1)));
+        assertThat(
+            pragmas("status_interval", "1h").withStatusIntervalAtMostDefault().statusInterval(),
+            equalTo(Driver.DEFAULT_STATUS_INTERVAL)
+        );
+        QueryPragmas shorter = pragmas("status_interval", "100ms");
+        assertSame(shorter, shorter.withStatusIntervalAtMostDefault());
+    }
+
+    public void testStatusIntervalAtMostDefaultKeepsTheOtherPragmas() {
+        QueryPragmas clamped = new QueryPragmas(Settings.builder().put("status_interval", "1h").put("page_size", 7).build())
+            .withStatusIntervalAtMostDefault();
+        assertThat(clamped.pageSize(), equalTo(7));
+    }
+
+    private static QueryPragmas pragmas(String name, String value) {
+        return new QueryPragmas(Settings.builder().put(name, value).build());
+    }
 
     public void testTimeSeriesTargetChunkRowsPragmaOverridesDefault() {
         QueryPragmas pragmas = new QueryPragmas(
@@ -67,10 +90,14 @@ public class QueryPragmasTests extends ESTestCase {
 
     public void testExternalPagedReducersIsValidPragmaName() {
         assertThat(QueryPragmas.VALID_PRAGMA_NAMES, hasItem(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey()));
-        assertThat(new QueryPragmas(Settings.EMPTY).externalPagedReducers(), equalTo(false));
+        assertThat(new QueryPragmas(Settings.EMPTY).externalPagedReducers(), equalTo(true));
+        assertThat(
+            new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), false).build()).externalPagedReducers(),
+            equalTo(false)
+        );
         assertThat(
             new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true).build()).externalPagedReducers(),
-            equalTo(org.elasticsearch.Build.current().isSnapshot())
+            equalTo(true)
         );
     }
 

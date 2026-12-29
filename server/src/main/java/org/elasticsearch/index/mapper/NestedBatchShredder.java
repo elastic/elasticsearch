@@ -14,6 +14,7 @@ import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfBatchBuilder;
 import org.elasticsearch.escf.EscfColumn;
+import org.elasticsearch.escf.EscfColumnCursor;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfRowBuffer;
 import org.elasticsearch.index.mapper.ShardBatchMapper.NestedGroupResolution;
@@ -58,8 +59,8 @@ final class NestedBatchShredder {
      * @param batch one row for each element, which the caller releases
      * @param parentOffsets the elements of document {@code d} are the rows {@code [parentOffsets[d], parentOffsets[d + 1])}
      * @param childToRow the document of the chunk that each element belongs to
-     * @param floatingKeys the names of the leaves that got a floating point number from an array element, which a blob stores without
-     *                     the way the number was written, so only a numeric field can take it
+     * @param floatingKeys the names of the leaves that got a floating point number from an array element. Not every such number keeps
+     *                     the way it was written, so only a numeric field can take it
      */
     record Children(EscfBatch batch, int[] parentOffsets, int[] childToRow, Set<String> floatingKeys) {}
 
@@ -79,9 +80,10 @@ final class NestedBatchShredder {
         long maxChildrenPerRow
     ) {
         final int rows = chunk.docCount();
-        final EscfColumn[] valueColumns = columns(chunk, group.valueLeaves());
-        final EscfColumn[] objectColumns = columns(chunk, group.objectSpellingLeaves());
-        final int[] objectParents = new int[objectColumns.length];
+        final EscfColumnCursor[] valueCursors = cursors(columns(chunk, group.valueLeaves()));
+        final EscfColumn[] objectLeaves = columns(chunk, group.objectSpellingLeaves());
+        final EscfColumnCursor[] objectCursors = cursors(objectLeaves);
+        final int[] objectParents = new int[objectCursors.length];
         for (int i = 0; i < objectParents.length; i++) {
             objectParents[i] = chunk.schema().getLeafParent(group.objectSpellingLeaves()[i]);
         }
@@ -95,8 +97,9 @@ final class NestedBatchShredder {
                 // 1. Find how this row spells the nested field: as an array (or object) value, or as the leaves of an object. A row
                 // that mixes spellings is left to the sequential path.
                 int valueSource = -1;
-                for (int i = 0; i < valueColumns.length; i++) {
-                    if (valueColumns[i].getTypeByte(row) != SourceValueType.ABSENT) {
+                for (int i = 0; i < valueCursors.length; i++) {
+                    valueCursors[i].next();
+                    if (valueCursors[i].isPresent()) {
                         if (valueSource != -1) {
                             throw new Fallback("a row spells nested field [" + group.mapper().fullPath() + "] more than once");
                         }
@@ -104,8 +107,9 @@ final class NestedBatchShredder {
                     }
                 }
                 int objectParent = -1;
-                for (int i = 0; i < objectColumns.length; i++) {
-                    if (objectColumns[i].getTypeByte(row) != SourceValueType.ABSENT) {
+                for (int i = 0; i < objectCursors.length; i++) {
+                    objectCursors[i].next();
+                    if (objectCursors[i].isPresent()) {
                         if (objectParent != -1 && objectParent != objectParents[i]) {
                             throw new Fallback("a row spells nested field [" + group.mapper().fullPath() + "] as more than one object");
                         }
@@ -119,9 +123,9 @@ final class NestedBatchShredder {
                 final int children;
                 try {
                     if (valueSource != -1) {
-                        children = shredValue(builder, valueColumns[valueSource], row, floatingKeys);
+                        children = shredValue(builder, valueCursors[valueSource], floatingKeys);
                     } else if (objectParent != -1) {
-                        shredObject(builder, objectColumns, group.relativeKeys(), row, floatingKeys);
+                        shredObject(builder, objectLeaves, objectCursors, group.relativeKeys(), floatingKeys);
                         children = 1;
                     } else {
                         children = 0;
@@ -160,22 +164,31 @@ final class NestedBatchShredder {
         return columns;
     }
 
+    /** A cursor over each of {@code columns}, which the caller moves together, one row at a time. */
+    private static EscfColumnCursor[] cursors(EscfColumn[] columns) {
+        final EscfColumnCursor[] cursors = new EscfColumnCursor[columns.length];
+        for (int i = 0; i < columns.length; i++) {
+            cursors[i] = columns[i].cursor();
+        }
+        return cursors;
+    }
+
     /**
      * Shreds the value at the nested path: no element for an absent value, an explicit {@code null}, and an empty array, one element
      * for an object, and one for each element of an array of objects.
      */
-    private static int shredValue(EscfBatchBuilder builder, EscfColumn column, int row, Set<String> floatingKeys) {
-        final byte type = column.getTypeByte(row);
+    private static int shredValue(EscfBatchBuilder builder, EscfColumnCursor cursor, Set<String> floatingKeys) {
+        final byte type = cursor.typeByte();
         switch (type) {
             case SourceValueType.NULL -> {
                 return 0;
             }
             case SourceValueType.KEY_VALUE -> {
-                shredElement(builder, column.getKeyValue(row), floatingKeys);
+                shredElement(builder, cursor.keyValue(), floatingKeys);
                 return 1;
             }
             case SourceValueType.UNION_ARRAY, SourceValueType.FIXED_ARRAY -> {
-                final ArrayReader elements = column.getArrayValue(row);
+                final ArrayReader elements = cursor.arrayValue();
                 int children = 0;
                 while (elements.next()) {
                     if (elements.type() != SourceValueType.KEY_VALUE) {
@@ -191,7 +204,7 @@ final class NestedBatchShredder {
                 return 0;
             }
             case SourceValueType.TRUE, SourceValueType.FALSE, SourceValueType.INT, SourceValueType.FLOAT, SourceValueType.LONG,
-                SourceValueType.DOUBLE, SourceValueType.STRING, SourceValueType.BINARY -> throw new Fallback(
+                SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT, SourceValueType.STRING, SourceValueType.BINARY -> throw new Fallback(
                     "the value of a nested field is not an object or an array"
                 );
             default -> throw new IllegalStateException("unexpected value type [" + type + "]");
@@ -222,10 +235,21 @@ final class NestedBatchShredder {
                     floatingKeys.add(key);
                     row.doubleField(key, element.doubleValue());
                 }
+                case SourceValueType.DOUBLE_TEXT -> {
+                    floatingKeys.add(key);
+                    // the way the number was written goes with it, which a float field rounds from
+                    row.doubleField(key, element.doubleValue(), element.utf8Value());
+                }
                 case SourceValueType.STRING -> row.stringField(key, element.utf8Value());
                 case SourceValueType.UNION_ARRAY, SourceValueType.FIXED_ARRAY -> {
                     checkArray(element.nestedArray(), key, floatingKeys);
-                    row.arrayField(key, type, element.valueBytes());
+                    // a fixed array has one type for all its elements, so only a union array mixes doubles with and without a spelling
+                    final PackedArray doubles = type == SourceValueType.UNION_ARRAY ? doublesWithSpellings(element.nestedArray()) : null;
+                    if (doubles == null) {
+                        row.arrayField(key, type, element.valueBytes());
+                    } else {
+                        row.arrayField(key, doubles.arrayType(), doubles.packed(), doubles.lexicalForms());
+                    }
                 }
                 case SourceValueType.KEY_VALUE -> throw new Fallback("an element of a nested field has an object");
                 case SourceValueType.BINARY -> throw new Fallback("an element of a nested field has binary data");
@@ -246,7 +270,7 @@ final class NestedBatchShredder {
             final byte type = array.type();
             switch (type) {
                 case SourceValueType.KEY_VALUE -> throw new Fallback("an array of an element of a nested field has an object");
-                case SourceValueType.FLOAT, SourceValueType.DOUBLE -> floatingKeys.add(key);
+                case SourceValueType.FLOAT, SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> floatingKeys.add(key);
                 case SourceValueType.UNION_ARRAY, SourceValueType.FIXED_ARRAY -> checkArray(array.nestedArray(), key, floatingKeys);
                 case SourceValueType.NULL, SourceValueType.TRUE, SourceValueType.FALSE, SourceValueType.INT, SourceValueType.LONG,
                     SourceValueType.STRING, SourceValueType.BINARY -> {
@@ -258,42 +282,72 @@ final class NestedBatchShredder {
     }
 
     /**
+     * An array of an element whose numbers are all doubles, some of them stored with the way they were written, packed as the encoder
+     * packs the same array at the root: the doubles, with their spellings beside them. In the row of the element the array is the
+     * value of a field, and packed this way its column is a column of doubles, which a numeric mapper takes, where the array as it
+     * is would make a union. {@code null} for any other array, which is written as it is.
+     */
+    private static PackedArray doublesWithSpellings(ArrayReader array) {
+        byte[] types = new byte[8];
+        long[] numerics = new long[8];
+        Object[] vars = new Object[8];
+        int count = 0;
+        while (array.next()) {
+            final byte type = array.type();
+            if (type != SourceValueType.DOUBLE && type != SourceValueType.DOUBLE_TEXT) {
+                return null;
+            }
+            if (count == types.length) {
+                types = Arrays.copyOf(types, count * 2);
+                numerics = Arrays.copyOf(numerics, count * 2);
+                vars = Arrays.copyOf(vars, count * 2);
+            }
+            types[count] = SourceValueType.DOUBLE;
+            numerics[count] = Double.doubleToRawLongBits(array.doubleValue());
+            vars[count] = type == SourceValueType.DOUBLE_TEXT ? array.textValue().bytes() : null;
+            count++;
+        }
+        return count == 0 ? null : SourceBatchEncodeHelper.packAccumulatedElements(types, numerics, vars, count, false);
+    }
+
+    /**
      * Writes the object spelling, {@code {"n":{"b":1}}}, as one element: the leaves of the object that this row has, under their name
      * relative to the nested path. The values are the typed values of the leaf columns, which keep the way a double was written.
      */
     private static void shredObject(
         EscfBatchBuilder builder,
         EscfColumn[] columns,
+        EscfColumnCursor[] cursors,
         String[] relativeKeys,
-        int row,
         Set<String> floatingKeys
     ) {
         final EscfRowBuffer element = builder.beginRow();
-        for (int i = 0; i < columns.length; i++) {
-            final EscfColumn column = columns[i];
+        for (int i = 0; i < cursors.length; i++) {
+            final EscfColumnCursor cursor = cursors[i];
             final String key = relativeKeys[i];
-            final byte type = column.getTypeByte(row);
+            final byte type = cursor.typeByte();
             switch (type) {
                 case SourceValueType.ABSENT -> {
                 }
                 case SourceValueType.NULL -> element.nullField(key);
                 case SourceValueType.TRUE -> element.booleanField(key, true);
                 case SourceValueType.FALSE -> element.booleanField(key, false);
-                case SourceValueType.INT, SourceValueType.LONG -> element.longField(key, column.getLongValue(row));
-                case SourceValueType.FLOAT, SourceValueType.DOUBLE -> {
-                    if (column.kind() == EscfColumnKind.DOUBLE) {
+                case SourceValueType.INT -> element.longField(key, cursor.intValue());
+                case SourceValueType.LONG -> element.longField(key, cursor.longValue());
+                case SourceValueType.FLOAT, SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> {
+                    if (columns[i].kind() == EscfColumnKind.DOUBLE) {
                         // a column of doubles keeps the spelling of each number, which a keyword field indexes
-                        element.doubleField(key, column.getDoubleValue(row), column.getStringValue(row).bytes());
+                        element.doubleField(key, cursor.doubleValue(), cursor.stringValue().bytes());
                     } else {
                         // the other columns, a union of types, do not
                         floatingKeys.add(key);
-                        element.doubleField(key, column.getDoubleValue(row));
+                        element.doubleField(key, type == SourceValueType.FLOAT ? cursor.floatValue() : cursor.doubleValue());
                     }
                 }
-                case SourceValueType.STRING -> element.stringField(key, column.getStringValue(row).bytes());
+                case SourceValueType.STRING -> element.stringField(key, cursor.stringValue().bytes());
                 case SourceValueType.UNION_ARRAY, SourceValueType.FIXED_ARRAY -> {
-                    final PackedArray packed = repack(column.getArrayValue(row), key, floatingKeys);
-                    element.arrayField(key, packed.arrayType(), packed.packed());
+                    final PackedArray packed = repack(cursor.arrayValue(), key, floatingKeys);
+                    element.arrayField(key, packed.arrayType(), packed.packed(), packed.lexicalForms());
                 }
                 case SourceValueType.KEY_VALUE -> throw new Fallback("an object of a nested field has an object");
                 case SourceValueType.BINARY -> throw new Fallback("an object of a nested field has binary data");
@@ -304,7 +358,10 @@ final class NestedBatchShredder {
         builder.commit(0);
     }
 
-    /** Packs an array that a column holds, in the inline format of a blob, which {@link EscfRowBuffer#arrayField} takes. */
+    /**
+     * Packs an array that a column holds as the encoder packs an array at the root, which {@link EscfRowBuffer#arrayField} takes: an
+     * array of doubles has the spellings of its numbers beside it, and any other array has them in its elements.
+     */
     private static PackedArray repack(ArrayReader array, String key, Set<String> floatingKeys) {
         byte[] types = new byte[8];
         long[] numerics = new long[8];
@@ -328,6 +385,13 @@ final class NestedBatchShredder {
                 case SourceValueType.DOUBLE -> {
                     floatingKeys.add(key);
                     numerics[count] = Double.doubleToRawLongBits(array.doubleValue());
+                }
+                case SourceValueType.DOUBLE_TEXT -> {
+                    floatingKeys.add(key);
+                    // a double with its spelling in its var slot, which the packing puts beside the array or into the element
+                    types[count] = SourceValueType.DOUBLE;
+                    numerics[count] = Double.doubleToRawLongBits(array.doubleValue());
+                    vars[count] = array.textValue().bytes();
                 }
                 case SourceValueType.STRING -> vars[count] = array.textValue().bytes();
                 case SourceValueType.NULL, SourceValueType.TRUE, SourceValueType.FALSE -> {

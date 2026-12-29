@@ -22,6 +22,7 @@ import org.elasticsearch.index.shard.IndexShardNotStartedException;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.shard.ShardNotFoundException;
 import org.elasticsearch.index.translog.Translog;
+import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.test.ESSingleNodeTestCase;
 import org.elasticsearch.xcontent.XContentType;
 import org.mockito.Mockito;
@@ -67,7 +68,8 @@ public class ShardChangesActionTests extends ESSingleNodeTestCase {
                 min,
                 size,
                 indexShard.getHistoryUUID(),
-                ByteSizeValue.of(Long.MAX_VALUE, ByteSizeUnit.BYTES)
+                ByteSizeValue.of(Long.MAX_VALUE, ByteSizeUnit.BYTES),
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             );
             final List<Long> seenSeqNos = Arrays.stream(operations).map(Translog.Operation::seqNo).collect(Collectors.toList());
             final List<Long> expectedSeqNos = LongStream.rangeClosed(min, max).boxed().collect(Collectors.toList());
@@ -84,7 +86,8 @@ public class ShardChangesActionTests extends ESSingleNodeTestCase {
                     numWrites,
                     numWrites + 1,
                     indexShard.getHistoryUUID(),
-                    ByteSizeValue.of(Long.MAX_VALUE, ByteSizeUnit.BYTES)
+                    ByteSizeValue.of(Long.MAX_VALUE, ByteSizeUnit.BYTES),
+                    RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
                 )
             );
             final String message = String.format(
@@ -103,7 +106,8 @@ public class ShardChangesActionTests extends ESSingleNodeTestCase {
             numWrites - 10,
             numWrites + 10,
             indexShard.getHistoryUUID(),
-            ByteSizeValue.of(Long.MAX_VALUE, ByteSizeUnit.BYTES)
+            ByteSizeValue.of(Long.MAX_VALUE, ByteSizeUnit.BYTES),
+            RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
         );
         assertThat(operations.length, equalTo(10));
 
@@ -116,7 +120,8 @@ public class ShardChangesActionTests extends ESSingleNodeTestCase {
                 0,
                 10,
                 "different-history-uuid",
-                ByteSizeValue.of(Long.MAX_VALUE, ByteSizeUnit.BYTES)
+                ByteSizeValue.of(Long.MAX_VALUE, ByteSizeUnit.BYTES),
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             )
         );
         assertThat(
@@ -136,7 +141,8 @@ public class ShardChangesActionTests extends ESSingleNodeTestCase {
                     fromSeqNo,
                     batchSize,
                     indexShard.getHistoryUUID(),
-                    ByteSizeValue.of(Long.MAX_VALUE, ByteSizeUnit.BYTES)
+                    ByteSizeValue.of(Long.MAX_VALUE, ByteSizeUnit.BYTES),
+                    RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
                 )
             );
             assertThat(
@@ -159,7 +165,8 @@ public class ShardChangesActionTests extends ESSingleNodeTestCase {
                 0,
                 1,
                 indexShard.getHistoryUUID(),
-                ByteSizeValue.of(Long.MAX_VALUE, ByteSizeUnit.BYTES)
+                ByteSizeValue.of(Long.MAX_VALUE, ByteSizeUnit.BYTES),
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             )
         );
     }
@@ -179,7 +186,8 @@ public class ShardChangesActionTests extends ESSingleNodeTestCase {
             0,
             randomIntBetween(100, 500),
             indexShard.getHistoryUUID(),
-            ByteSizeValue.of(256, ByteSizeUnit.BYTES)
+            ByteSizeValue.of(256, ByteSizeUnit.BYTES),
+            RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
         );
         assertThat(operations.length, equalTo(8));
         assertThat(operations[0].seqNo(), equalTo(0L));
@@ -204,7 +212,8 @@ public class ShardChangesActionTests extends ESSingleNodeTestCase {
             0,
             1,
             indexShard.getHistoryUUID(),
-            ByteSizeValue.ZERO
+            ByteSizeValue.ZERO,
+            RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
         );
         assertThat(operations.length, equalTo(1));
         assertThat(operations[0].seqNo(), equalTo(0L));

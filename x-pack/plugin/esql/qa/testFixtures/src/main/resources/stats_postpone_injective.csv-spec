@@ -1,0 +1,189 @@
+postponeToStringIntByCountDesc
+FROM employees
+| EVAL lang_str = TO_STRING(languages)
+| STATS c = COUNT(*) BY lang_str
+| SORT c DESC, lang_str ASC
+| LIMIT 5
+;
+
+c:long | lang_str:keyword
+21     | "5"
+19     | "2"
+18     | "4"
+17     | "3"
+15     | "1"
+;
+
+postponeToStringIntLexicographicSortAsc
+FROM employees
+| STATS c = COUNT(*) BY port = TO_STRING(emp_no)
+| WHERE port LIKE "100*"
+| SORT port ASC
+| LIMIT 5
+;
+
+c:long | port:keyword
+1      | "10001"
+1      | "10002"
+1      | "10003"
+1      | "10004"
+1      | "10005"
+;
+
+postponeToStringIntShadowing
+FROM employees
+| EVAL languages = TO_STRING(languages)
+| STATS c = COUNT(*) BY languages
+| SORT languages ASC NULLS LAST
+;
+
+c:long | languages:keyword
+15     | "1"
+19     | "2"
+17     | "3"
+18     | "4"
+21     | "5"
+10     | null
+;
+
+postponeToStringLongAndBoolean
+FROM employees
+| STATS c = COUNT(*) BY l = TO_STRING(languages.long), b = TO_STRING(still_hired)
+| SORT c DESC, l ASC NULLS LAST, b ASC NULLS LAST
+| LIMIT 5
+;
+
+c:long | l:keyword | b:keyword
+11     | "2"       | "true"
+11     | "3"       | "false"
+11     | "4"       | "false"
+11     | "5"       | "true"
+10     | "5"       | "false"
+;
+
+postponeToStringUnsignedLongMultiValueAndNull
+FROM ul_logs
+| EVAL b_str = TO_STRING(bytes_in)
+| STATS c = COUNT(*) BY b_str
+| SORT b_str ASC NULLS FIRST
+| LIMIT 6
+;
+
+c:long | b_str:keyword
+3      | null
+4      | "0"
+1      | "10414368669933920698"
+1      | "10580536762493152413"
+1      | "10618481193158417699"
+1      | "10640542847470647209"
+;
+
+postponeToStringUnsignedLongMax
+FROM ul_logs
+| WHERE bytes_in >= 18446744073709551614
+| STATS c = COUNT(*) BY b = TO_STRING(bytes_in)
+| SORT b ASC
+;
+
+c:long | b:keyword
+2      | "18446744073709551614"
+1      | "18446744073709551615"
+;
+
+postponeToStringMultivaluedDuplicateElementsAndExtremeValues
+ROW ports = [80, 443, 80, -2147483648]
+| EVAL p = TO_STRING(ports)
+| STATS c = COUNT(*) BY p
+| SORT p ASC
+;
+
+c:long | p:keyword
+1      | "-2147483648"
+1      | "443"
+1      | "80"
+;
+
+postponeToStringLongMinValueAndAllNull
+ROW l = [-9223372036854775808], n = NULL::integer
+| STATS c = COUNT(*) BY ls = TO_STRING(l), ns = TO_STRING(n)
+;
+
+c:long | ls:keyword             | ns:keyword
+1      | "-9223372036854775808" | null
+;
+
+postponeToStringDuplicateAliases
+ROW x = [80, 80, 443]
+| EVAL p1 = TO_STRING(x), p2 = TO_STRING(x)
+| STATS c = COUNT(*) BY p1, p2
+| SORT p1 ASC, p2 ASC
+;
+
+c:long | p1:keyword | p2:keyword
+1      | "443"      | "443"
+1      | "443"      | "80"
+1      | "80"       | "443"
+1      | "80"       | "80"
+;
+
+postponeToStringScannedMvDuplicatesAndNullsByCountDesc
+FROM mv_ports
+| EVAL p = TO_STRING(ports)
+| STATS c = COUNT(*) BY p
+| SORT c DESC, p ASC NULLS LAST
+;
+
+c:long | p:keyword
+3      | "80"
+2      | "443"
+2      | null
+1      | "-2147483648"
+;
+
+postponeToStringScannedUnsignedLongMvByCountDesc
+FROM ul_logs
+| EVAL b_str = TO_STRING(bytes_in)
+| STATS c = COUNT(*) BY b_str
+| SORT c DESC, b_str ASC NULLS FIRST
+| LIMIT 5
+;
+
+c:long | b_str:keyword
+4      | "0"
+3      | null
+3      | "154551962150890564"
+3      | "16002960716282089759"
+2      | "18446744073709551614"
+;
+
+postponeToStringShadowedRetainedEval
+FROM employees
+| EVAL p = TO_STRING(languages), languages = languages + 1
+| STATS s = SUM(languages) BY p
+| SORT s DESC NULLS LAST, p ASC NULLS LAST
+;
+
+s:long | p:keyword
+126    | "5"
+90     | "4"
+68     | "3"
+57     | "2"
+30     | "1"
+null   | null
+;
+
+postponeToStringAggregateOutputNameCollision
+FROM employees
+| EVAL p = TO_STRING(languages)
+| STATS languages = COUNT(*) BY p
+| SORT languages DESC, p ASC NULLS LAST
+;
+
+languages:long | p:keyword
+21             | "5"
+19             | "2"
+18             | "4"
+17             | "3"
+15             | "1"
+10             | null
+;

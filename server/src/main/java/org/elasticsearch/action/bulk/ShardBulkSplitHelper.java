@@ -11,6 +11,7 @@ package org.elasticsearch.action.bulk;
 
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.DocWriteRequest;
+import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.replication.ReplicationResponse;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
@@ -20,6 +21,7 @@ import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -33,8 +35,10 @@ public final class ShardBulkSplitHelper {
      * Splits a bulk request into multiple requests for each shard. If the items in the request only route to the source shard it will
      * return the original request. If the items only route to the target shard it will return a map with one request. If the requests
      * route to both the map will have a request for each shard.
+     *
+     * @throws IOException if the request has a batch that has to be split, and the row of an item can't be turned into a source
      */
-    public static Map<ShardId, BulkShardRequest> splitRequests(BulkShardRequest request, ProjectMetadata project) {
+    public static Map<ShardId, BulkShardRequest> splitRequests(BulkShardRequest request, ProjectMetadata project) throws IOException {
         final ShardId sourceShardId = request.shardId();
         final Index index = sourceShardId.getIndex();
         IndexMetadata indexMetadata = project.getIndexSafe(index);
@@ -71,6 +75,16 @@ public final class ShardBulkSplitHelper {
             if (requestsByShard.containsKey(sourceShardId)) {
                 return Map.of(sourceShardId, request);
             }
+        }
+
+        // From here the items run in requests of their own, and a request can only carry the one batch that holds the rows of all its
+        // items. So give the items their source inline and drop the batch, as ShardBulkInferenceActionFilter does. This converts the
+        // original request too, as the requests below share its items: it has to stay consistent if it is used again.
+        if (request.getBulkShardBatch() != null) {
+            for (BulkItemRequest item : items) {
+                ((IndexRequest) item.request()).indexSource().ensureInlineSource();
+            }
+            request.setBulkShardBatch(null);
         }
 
         // Create a new BulkShardRequest(s) with the updated SplitShardCountSummary. This is because

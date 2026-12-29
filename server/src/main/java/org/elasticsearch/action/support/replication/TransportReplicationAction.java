@@ -356,7 +356,7 @@ public abstract class TransportReplicationAction<
      * {@link org.elasticsearch.action.support.replication.ReplicationSplitHelper
      * #needsSplitCoordination(org.apache.logging.log4j.Logger, ReplicationRequest, IndexMetadata)}
      */
-    protected Map<ShardId, Request> splitRequestOnPrimary(Request request, ProjectMetadata project) {
+    protected Map<ShardId, Request> splitRequestOnPrimary(Request request, ProjectMetadata project) throws IOException {
         return Map.of(request.shardId(), request);
     }
 

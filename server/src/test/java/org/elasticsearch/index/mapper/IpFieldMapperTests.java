@@ -697,17 +697,14 @@ public class IpFieldMapperTests extends MapperTestCase {
                 )
             );
 
-            for (CheckedConsumer<XContentBuilder, IOException> allNull : List.<CheckedConsumer<XContentBuilder, IOException>>of(
+            for (CheckedConsumer<XContentBuilder, IOException> noValue : List.<CheckedConsumer<XContentBuilder, IOException>>of(
                 b -> b.startArray("field").nullValue().nullValue().endArray(),
                 b -> b.startArray("field").nullValue().endArray(),
-                b -> b.nullField("field")
+                b -> b.nullField("field"),
+                b -> b.startArray("field").endArray()
             )) {
-                assertThat("indexed=" + indexed, mapper.parse(source(allNull)).rootDoc().getFields("field"), empty());
+                assertThat("indexed=" + indexed, mapper.parse(source(noValue)).rootDoc().getFields("field"), empty());
             }
-
-            LuceneDocument empty = new LuceneDocument();
-            ipMapper(mapper).recordEmptyArrayInOrder(empty);
-            assertThat("indexed=" + indexed, empty.getFields("field"), empty());
         }
     }
 

@@ -21,18 +21,21 @@ import java.io.IOException;
 import java.util.function.IntFunction;
 
 /**
- * Aggregations that keep a bit set as large as the shard for as long as the request runs, and that the request circuit breaker does not
- * see, so that a request with many of them holds more than the heap:
+ * Aggregations that keep a bit set as large as the shard, so that a request with many of them can hold more than the heap:
  * <ul>
- * <li>{@code significant_terms} with a {@code background_filter}: {@code FilterableTermsEnum} runs the filter on a plain
- * {@code IndexSearcher} and keeps a bit set of {@code maxDoc} bits per segment for the aggregation's lifetime;
+ * <li>{@code significant_terms} with a {@code background_filter}: {@code FilterableTermsEnum} keeps a bit set of the filter's matches,
+ * {@code maxDoc} bits per segment, while the aggregator looks up the background frequencies of its buckets, and the aggregator drops it
+ * before its sub-aggregations are built. Since the aggregations of a request are built one at a time, the request holds one such bit set
+ * at a time. It runs the filter on an uncached searcher that shares the request circuit breaker, and the breaker is charged for the bit
+ * sets under {@code significant-terms-background}. A numeric field keeps no bit set, since each of its background frequencies is counted
+ * with a query of its own;
  * <li>{@code terms} with {@code include}: the accepted global ordinals are a {@code LongBitSet} of one bit per distinct value of the field,
  * kept by the aggregator. They are charged under {@link IncludeExclude#ACCEPTED_ORDINALS_LABEL}, so these cases must trip under it.
  * </ul>
  * Each case is one request of {@link #AGGS} aggregations over one segment of {@link #DOCS} documents, about 62kb of bit set each and more
  * than the heap in total. The query selects few documents, so that collecting them costs next to nothing. A case passes if the request
- * either succeeds or is rejected by a circuit breaker and the node survives. Each case should be run on its own, since a case that kills
- * the node skips the rest. The controls run the same number of aggregations with no or tiny bit sets, and must succeed.
+ * either succeeds or is rejected by a circuit breaker and the node survives, except for a case whose bit sets are charged and held at the
+ * same time, which must be rejected under the label they are charged with.
  */
 public class AggregationBitsetHeapPressureIT extends SearchHeapPressureTestCase {
 
@@ -73,6 +76,17 @@ public class AggregationBitsetHeapPressureIT extends SearchHeapPressureTestCase 
               "background_filter": {"range": {"n": {"gte": %d}}}}}""", i)))));
     }
 
+    /**
+     * The aggregations of {@link #testSignificantTermsBackgroundFilters} under one parent aggregation, which releases them together once
+     * all of them are built. Each drops its bit sets as soon as it has looked up the frequencies of its buckets, so that they are held one
+     * at a time here as well.
+     */
+    public void testSignificantTermsBackgroundFiltersUnderOneParent() throws IOException {
+        assertOnlyTripsOrSucceeds(n -> search(INDEX, searchBody(underOneParent(aggs(n, i -> Strings.format("""
+            {"significant_terms": {"field": "tag", "size": 1, "min_doc_count": 1,
+              "background_filter": {"range": {"n": {"gte": %d}}}}}""", i))))));
+    }
+
     /** Each aggregation includes one value of {@code k}, which has a distinct value per document. */
     public void testTermsIncludeLists() throws IOException {
         assertTripsOnlyWhenLarge(
@@ -96,15 +110,6 @@ public class AggregationBitsetHeapPressureIT extends SearchHeapPressureTestCase 
     }
 
     /**
-     * Control for {@link #testSignificantTermsBackgroundFilters}: the same aggregations without a background filter, which then keep no
-     * bit set, fit in the heap.
-     */
-    public void testSignificantTermsWithoutBackgroundFilter() throws IOException {
-        assertSucceeds(search(INDEX, searchBody(aggs(AGGS, i -> """
-            {"significant_terms": {"field": "tag", "size": 1, "min_doc_count": 1}}"""))));
-    }
-
-    /**
      * Control for {@link #testTermsIncludeLists}: the same aggregations on {@code tag}, which has {@link #TAGS} values, so that their bit
      * sets are tiny, fit. Without {@code include} the aggregation would collect into arrays of one entry per value instead, which are
      * charged and trip the breaker for {@code k}, so the control keeps it.
@@ -116,6 +121,12 @@ public class AggregationBitsetHeapPressureIT extends SearchHeapPressureTestCase 
 
     private void assertOnlyTripsOrSucceeds(IntFunction<Request> request) throws IOException {
         assertTripsOnlyWhenLarge(request, FEW_AGGS, AGGS, null);
+    }
+
+    /** Makes {@code aggs} the sub-aggregations of one aggregation that has a single bucket of every document the query selects. */
+    private static String underOneParent(String aggs) {
+        return Strings.format("""
+            "all": {"filter": {"match_all": {}}, "aggs": {%s}}""", aggs);
     }
 
     private static String searchBody(String aggs) {

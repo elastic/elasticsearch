@@ -381,6 +381,54 @@ public class FilterAdaptationTests extends ESTestCase {
         }
     }
 
+    public void testAdaptFilter_notMissingColumnAlongsidePresentConjunctFailsWholeAnd() {
+        // NOT(missing == 1) is SQL UNKNOWN (not TRUE), so alongside a present YES conjunct it must
+        // fail the whole AND rather than leaving [present == 2] (which would leak rows on File A
+        // once FilterExec is dropped for YES conjuncts).
+        Expression notMissing = new Not(SRC, eqLong("missing", 1L));
+        Expression present = eqLong("present", 2L);
+        assertEquals(List.of(), FilterAdaptation.adaptFilterForFile(List.of(notMissing, present), Set.of("present")));
+
+        // Contrast with NOT(IS NOT NULL(missing)): IS NOT NULL(missing) IS boolean FALSE, so
+        // NOT(FALSE) is TRUE and simplifies away cleanly.
+        Expression notIsNotNullMissing = new Not(SRC, new IsNotNull(SRC, longFieldAttr("missing")));
+        assertEquals(List.of(present), FilterAdaptation.adaptFilterForFile(List.of(notIsNotNullMissing, present), Set.of("present")));
+    }
+
+    public void testAdaptFilter_inOnWidenedInt32ToLongColumnIsWithheld() {
+        Expression in = new In(SRC, longFieldAttr("v"), List.of(longLiteral(1L), longLiteral(3_000_000_000L)));
+        Expression other = eqLong("w", 3L);
+        List<Expression> result = FilterAdaptation.adaptFilterForFile(List.of(in, other), Set.of("v", "w"), Map.of("v", DataType.INTEGER));
+        assertEquals(List.of(other), result);
+    }
+
+    public void testAdaptFilter_notOverAndWithMissingColumnDeclinesInsteadOfCollapsing() {
+        // SQL 3VL: when a = 0, b = 0 and `missing` is absent (= NULL),
+        // (missing = 1 AND a = 1) = (UNKNOWN AND FALSE) = FALSE, so NOT(...) = TRUE and the OR is TRUE!
+        // Collapsing (missing = 1 AND a = 1) to UNKNOWN would simplify NOT(...) OR b = 1 to b = 1 and drop (a=0, b=0).
+        Expression missingEq1 = eqLong("missing", 1L);
+        Expression aEq1 = eqLong("a", 1L);
+        Expression bEq1 = eqLong("b", 1L);
+        Expression cEq2 = eqLong("c", 2L);
+        Expression notAndOrB = new Or(SRC, new Not(SRC, new And(SRC, missingEq1, aEq1)), bEq1);
+
+        assertEquals(List.of(), FilterAdaptation.adaptFilterForFile(List.of(notAndOrB), Set.of("a", "b")));
+        assertEquals(List.of(cEq2), FilterAdaptation.adaptFilterForFile(List.of(notAndOrB, cEq2), Set.of("a", "b", "c")));
+
+        // NOT(missing = 1 OR b = 1): when b = 0, inner is UNKNOWN OR FALSE = UNKNOWN -> NOT(UNKNOWN) = UNKNOWN (drops row).
+        // Must NOT simplify to NOT(b = 1) which would be TRUE when b = 0.
+        Expression notOr = new Not(SRC, new Or(SRC, missingEq1, bEq1));
+        assertEquals(List.of(), FilterAdaptation.adaptFilterForFile(List.of(notOr), Set.of("b")));
+        assertEquals(List.of(cEq2), FilterAdaptation.adaptFilterForFile(List.of(notOr, cEq2), Set.of("b", "c")));
+
+        // Positive (non-negated) (missing = 1 AND a = 1) OR b = 1 is TRUE iff b = 1 is TRUE, so positive OR may simplify.
+        Expression posAndOrB = new Or(SRC, new And(SRC, missingEq1, aEq1), bEq1);
+        assertEquals(List.of(bEq1), FilterAdaptation.adaptFilterForFile(List.of(posAndOrB), Set.of("a", "b")));
+
+        // Top-level [missing = 1 AND a = 1, c = 2] is never TRUE on any row -> empty adapted list (no partial push dropping first).
+        assertEquals(List.of(), FilterAdaptation.adaptFilterForFile(List.of(new And(SRC, missingEq1, aEq1), cEq2), Set.of("a", "c")));
+    }
+
     private static FieldAttribute fieldAttr(String name) {
         return new FieldAttribute(SRC, name, new EsField(name, DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE));
     }

@@ -774,18 +774,16 @@ public class TransportBulkActionTests extends ESTestCase {
     }
 
     public void testPreBuiltBatchReleasedWhenRouterRejects() {
-        // the kill switch defaults to the feature flag state, so turn it off to make batch indexing unsupported
-        clusterService.getClusterSettings()
-            .applySettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), false).build());
+        // CloseCountingBatch is not an EscfBatch, which the router set rejects
         BulkRequestTests.CloseCountingBatch batch = new BulkRequestTests.CloseCountingBatch();
         BulkRequest bulkRequest = preBuiltBatchBulkRequest(batch, null);
 
         var e = safeAwaitFailure(
-            IllegalStateException.class,
+            IllegalArgumentException.class,
             BulkResponse.class,
             l -> ActionTestUtils.execute(bulkAction, null, bulkRequest, l)
         );
-        assertThat(e.getMessage(), containsString("batch indexing is not supported"));
+        assertThat(e.getMessage(), containsString("must be an EscfBatch"));
         assertThat(batch.closeCount.get(), equalTo(1));
     }
 

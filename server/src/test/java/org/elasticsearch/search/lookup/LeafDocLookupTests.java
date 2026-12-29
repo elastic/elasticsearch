@@ -32,6 +32,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 
@@ -466,38 +467,39 @@ public class LeafDocLookupTests extends ESTestCase {
             field -> field.equals("field") ? fieldType : null,
             (ft, operation) -> fieldData,
             null,
-            (bytes, field, ctx) -> accounted.add(field + ":" + bytes)
+            (ctx, bytes, label) -> accounted.add(label + ":" + bytes)
         );
 
         lookup.get("field"); // opens the doc-access reader: accounted
         lookup.get("field"); // cached: not accounted again
         lookup.getScriptField("field"); // shares the already-accounted doc-access reader: not accounted again
-        assertEquals(List.of("field:" + decodeBytes), accounted);
+        assertEquals(List.of("script_doc_values:field:" + decodeBytes), accounted);
     }
 
-    /** Readers that report no decode-buffer estimate ({@code bytesToCharge() <= 0}) are not accounted. */
+    /** Readers that need no heap beyond their values ({@code bytesToCharge() == 0}) reserve nothing. */
     public void testDoesNotAccountReadersWithoutDecodeEstimate() {
         MappedFieldType fieldType = mock(MappedFieldType.class);
         when(fieldType.name()).thenReturn("field");
 
         DocValuesScriptFieldFactory factory = mock(DocValuesScriptFieldFactory.class);
-        when(factory.bytesToCharge()).thenReturn(randomBoolean() ? 0L : -1L);
+        when(factory.bytesToCharge()).thenReturn(0L);
         LeafFieldData leafFieldData = mock(LeafFieldData.class);
         doReturn(factory).when(leafFieldData).getScriptFieldFactory("field");
         IndexFieldData<?> fieldData = mock(IndexFieldData.class);
         doReturn(leafFieldData).when(fieldData).load(any());
 
-        List<String> accounted = new ArrayList<>();
+        // The real charger ignores a charge of no bytes, so what matters is that none is reserved.
+        AtomicLong reserved = new AtomicLong();
         LeafDocLookup lookup = new LeafDocLookup(
             field -> field.equals("field") ? fieldType : null,
             (ft, operation) -> fieldData,
             null,
-            (bytes, field, ctx) -> accounted.add(field + ":" + bytes)
+            (ctx, bytes, label) -> reserved.addAndGet(bytes)
         );
 
         lookup.get("field");
         lookup.getScriptField("field");
-        assertTrue("a reader without an estimate must not be accounted", accounted.isEmpty());
+        assertEquals("a reader that needs no heap must reserve none", 0L, reserved.get());
     }
 
     /** The read and enumeration methods reject the call with a client error; the mutators are unsupported. */

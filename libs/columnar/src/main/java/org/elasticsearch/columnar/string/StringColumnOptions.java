@@ -28,8 +28,13 @@ import org.elasticsearch.columnar.substrate.ChunkCodec;
  *                     decodes a source that is not a ColumNAR column with the target's framing
  * @param enableSkipIndex whether a dictionary column without escapes writes the smallest and largest ordinal of
  *                     each interval of documents, which a range query uses to skip intervals
- * @param enablePlainSkipIndex whether a plain column writes the bounds of the values each compressed chunk owns,
- *                     which a query uses to skip chunks
+ * @param enablePlainSkipIndex whether a plain column expected in order writes the separators of its compressed
+ *                     chunks, which a query uses to skip chunks
+ * @param chunkRangesEnabled whether any other plain column records the bounds of the values each compressed chunk owns,
+ *                     which a range or prefix query uses to skip chunks. A column with separators does not record them
+ * @param membershipBitsPerValue bits a plain column spends per value on a Bloom filter of each compressed chunk, which a
+ *                     term query uses to skip chunks that cannot hold the term; zero writes none. A column with separators
+ *                     does not write one. The bounds of the chunks are a region of their own, so a column may have both
  */
 public record StringColumnOptions(
     DictionaryPolicy dictionary,
@@ -38,8 +43,23 @@ public record StringColumnOptions(
     Sizes sizes,
     boolean singleValued,
     boolean enableSkipIndex,
-    boolean enablePlainSkipIndex
+    boolean enablePlainSkipIndex,
+    boolean chunkRangesEnabled,
+    int membershipBitsPerValue
 ) {
+
+    /** Options with no membership filter and no bounds on chunks. */
+    public StringColumnOptions(
+        DictionaryPolicy dictionary,
+        SummaryPolicy summary,
+        ChunkCodec chunkCodec,
+        Sizes sizes,
+        boolean singleValued,
+        boolean enableSkipIndex,
+        boolean enablePlainSkipIndex
+    ) {
+        this(dictionary, summary, chunkCodec, sizes, singleValued, enableSkipIndex, enablePlainSkipIndex, false, 0);
+    }
 
     /**
      * The units a string column's streams are written in: what a block addresses, and what closes a chunk of
@@ -205,6 +225,12 @@ public record StringColumnOptions(
 
     public static final boolean DEFAULT_ENABLE_PLAIN_SKIP_INDEX = false;
 
+    /**
+     * Off for a column that does not ask, because collecting the bounds of every chunk costs time at flush and at merge
+     * whether or not the column helps. The mapping layer asks for the columns that do. See {@link ChunkRangeSkip}.
+     */
+    public static final boolean DEFAULT_CHUNK_RANGES_ENABLED = false;
+
     public static final StringColumnOptions DEFAULT = new StringColumnOptions(
         DEFAULT_DICTIONARY,
         DEFAULT_SUMMARY,
@@ -212,7 +238,9 @@ public record StringColumnOptions(
         DEFAULT_SIZES,
         DEFAULT_SINGLE_VALUED,
         DEFAULT_ENABLE_SKIP_INDEX,
-        DEFAULT_ENABLE_PLAIN_SKIP_INDEX
+        DEFAULT_ENABLE_PLAIN_SKIP_INDEX,
+        DEFAULT_CHUNK_RANGES_ENABLED,
+        0
     );
 
     /**
@@ -238,7 +266,9 @@ public record StringColumnOptions(
         ),
         DEFAULT_SINGLE_VALUED,
         DEFAULT_ENABLE_SKIP_INDEX,
-        DEFAULT_ENABLE_PLAIN_SKIP_INDEX
+        DEFAULT_ENABLE_PLAIN_SKIP_INDEX,
+        false,
+        0
     );
 
     public StringColumnOptions {
@@ -253,6 +283,9 @@ public record StringColumnOptions(
         }
         if (sizes == null) {
             throw new IllegalArgumentException("sizes are required; use StringColumnOptions.DEFAULT_SIZES for the measured ones");
+        }
+        if (membershipBitsPerValue < 0) {
+            throw new IllegalArgumentException("membershipBitsPerValue must not be negative, got " + membershipBitsPerValue);
         }
     }
 
@@ -269,26 +302,98 @@ public record StringColumnOptions(
             sizes,
             singleValued,
             enableSkipIndex,
-            enablePlainSkipIndex
+            enablePlainSkipIndex,
+            chunkRangesEnabled,
+            membershipBitsPerValue
         );
     }
 
     /** These options with different sizes, for a field whose shape is not what the defaults were measured on. */
     public StringColumnOptions withSizes(Sizes other) {
-        return new StringColumnOptions(dictionary, summary, chunkCodec, other, singleValued, enableSkipIndex, enablePlainSkipIndex);
+        return new StringColumnOptions(
+            dictionary,
+            summary,
+            chunkCodec,
+            other,
+            singleValued,
+            enableSkipIndex,
+            enablePlainSkipIndex,
+            chunkRangesEnabled,
+            membershipBitsPerValue
+        );
     }
 
     /** These options for a field whose documents each hold exactly one value, handed over as its own bytes. */
     public StringColumnOptions withSingleValued(boolean singleValued) {
-        return new StringColumnOptions(dictionary, summary, chunkCodec, sizes, singleValued, enableSkipIndex, enablePlainSkipIndex);
+        return new StringColumnOptions(
+            dictionary,
+            summary,
+            chunkCodec,
+            sizes,
+            singleValued,
+            enableSkipIndex,
+            enablePlainSkipIndex,
+            chunkRangesEnabled,
+            membershipBitsPerValue
+        );
     }
 
     /** These options for a field whose ordinals should not be indexed. */
     public StringColumnOptions withoutSkipIndex() {
-        return new StringColumnOptions(dictionary, summary, chunkCodec, sizes, singleValued, false, enablePlainSkipIndex);
+        return new StringColumnOptions(
+            dictionary,
+            summary,
+            chunkCodec,
+            sizes,
+            singleValued,
+            false,
+            enablePlainSkipIndex,
+            chunkRangesEnabled,
+            membershipBitsPerValue
+        );
     }
 
     public StringColumnOptions withPlainSkipIndex(boolean enablePlainSkipIndex) {
-        return new StringColumnOptions(dictionary, summary, chunkCodec, sizes, singleValued, enableSkipIndex, enablePlainSkipIndex);
+        return new StringColumnOptions(
+            dictionary,
+            summary,
+            chunkCodec,
+            sizes,
+            singleValued,
+            enableSkipIndex,
+            enablePlainSkipIndex,
+            chunkRangesEnabled,
+            membershipBitsPerValue
+        );
+    }
+
+    /** These options with plain columns that are not in order recording the bounds of their chunks, or not. */
+    public StringColumnOptions withChunkRanges(boolean chunkRangesEnabled) {
+        return new StringColumnOptions(
+            dictionary,
+            summary,
+            chunkCodec,
+            sizes,
+            singleValued,
+            enableSkipIndex,
+            enablePlainSkipIndex,
+            chunkRangesEnabled,
+            membershipBitsPerValue
+        );
+    }
+
+    /** These options for a field whose plain chunks each get a Bloom filter of this many bits per value; zero for none. */
+    public StringColumnOptions withMembershipFilter(int membershipBitsPerValue) {
+        return new StringColumnOptions(
+            dictionary,
+            summary,
+            chunkCodec,
+            sizes,
+            singleValued,
+            enableSkipIndex,
+            enablePlainSkipIndex,
+            chunkRangesEnabled,
+            membershipBitsPerValue
+        );
     }
 }

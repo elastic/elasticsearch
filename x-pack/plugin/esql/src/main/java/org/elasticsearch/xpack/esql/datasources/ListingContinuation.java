@@ -30,14 +30,15 @@ public record ListingContinuation(
     ListingResume resume,
     @Nullable ExternalPlanningIo planningIo,
     @Nullable Releasable planningReservation,
-    boolean reducing
+    boolean reducing,
+    @Nullable PagedStatsFoldSpec pagedStatsFoldSpec
 ) {
     public ListingContinuation(SplitDiscoveryContext seed, ListingResume resume) {
-        this(seed, resume, ExternalPlanningIo.current(), null, false);
+        this(seed, resume, ExternalPlanningIo.current(), null, false, null);
     }
 
     public ListingContinuation(SplitDiscoveryContext seed, ListingResume resume, @Nullable ExternalPlanningIo planningIo) {
-        this(seed, resume, planningIo, null, false);
+        this(seed, resume, planningIo, null, false, null);
     }
 
     public ListingContinuation(
@@ -46,20 +47,39 @@ public record ListingContinuation(
         @Nullable ExternalPlanningIo planningIo,
         @Nullable Releasable planningReservation
     ) {
-        this(seed, resume, planningIo, planningReservation, false);
+        this(seed, resume, planningIo, planningReservation, false, null);
+    }
+
+    public ListingContinuation(
+        SplitDiscoveryContext seed,
+        ListingResume resume,
+        @Nullable ExternalPlanningIo planningIo,
+        @Nullable Releasable planningReservation,
+        boolean reducing
+    ) {
+        this(seed, resume, planningIo, planningReservation, reducing, null);
     }
 
     /** Coordinator stamp: this listing is a paged reducing scan, not LIMIT. */
     public ListingContinuation withReducing(boolean reducing) {
-        return this.reducing == reducing ? this : new ListingContinuation(seed, resume, planningIo, planningReservation, reducing);
+        return this.reducing == reducing
+            ? this
+            : new ListingContinuation(seed, resume, planningIo, planningReservation, reducing, pagedStatsFoldSpec);
     }
 
     public ListingContinuation withResume(ListingResume resume) {
-        return new ListingContinuation(seed, resume, planningIo, planningReservation, reducing);
+        return new ListingContinuation(seed, resume, planningIo, planningReservation, reducing, pagedStatsFoldSpec);
     }
 
     public ListingContinuation withoutPlanningReservation() {
-        return planningReservation == null ? this : new ListingContinuation(seed, resume, planningIo, null, reducing);
+        return planningReservation == null ? this : new ListingContinuation(seed, resume, planningIo, null, reducing, pagedStatsFoldSpec);
+    }
+
+    /** Coordinator stamp: runtime footer-stats fold spec for unfiltered ungrouped STATS. */
+    public ListingContinuation withPagedStatsFoldSpec(@Nullable PagedStatsFoldSpec pagedStatsFoldSpec) {
+        return this.pagedStatsFoldSpec == pagedStatsFoldSpec
+            ? this
+            : new ListingContinuation(seed, resume, planningIo, planningReservation, reducing, pagedStatsFoldSpec);
     }
 
     public ListingContinuation {

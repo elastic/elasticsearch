@@ -38,8 +38,12 @@ import org.apache.orc.TypeDescription;
 import org.apache.orc.impl.BufferChunk;
 import org.apache.orc.impl.OrcTail;
 import org.apache.orc.impl.ReaderImpl;
+import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.time.DateFormatter;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.ElementType;
@@ -50,6 +54,7 @@ import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.QlIllegalArgumentException;
@@ -57,6 +62,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SyntheticColumns;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalByteCache;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.cache.ParsedFooterCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
@@ -68,6 +74,9 @@ import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThresholdAware;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalException;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadCounters;
@@ -101,6 +110,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
@@ -126,6 +136,39 @@ import java.util.function.IntConsumer;
 public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatReader, DynamicThresholdAware {
 
     private static final Logger LOGGER = LogManager.getLogger(OrcFormatReader.class);
+
+    static final String ZSTD_IMPL_PROPERTY = "orc.compression.zstd.impl";
+    static final String ZSTD_IMPL_JAVA = "java";
+    private static final AtomicBoolean ZSTD_OVERRIDE_WARNED = new AtomicBoolean(false);
+
+    static {
+        ensureZstdCodecConfigured();
+    }
+
+    /**
+     * Forces ORC's pure-Java ZSTD implementation (aircompressor, bundled via
+     * esql-datasource-compression-libs) before orc-core's {@code WriterImpl.<clinit>} runs.
+     * Without this, {@code WriterImpl.<clinit>} unconditionally calls
+     * {@code com.github.luben.zstd.util.Native.load()} on the first {@code OrcCodecPool.getCodec()}
+     * call for ANY compression codec (or writer creation even with {@code NONE}), throwing
+     * {@link NoClassDefFoundError} (fatal {@link Error}) because {@code zstd-jni} is not shipped
+     * in production.
+     */
+    @SuppressForbidden(reason = "orc-core WriterImpl.<clinit> only checks orc.compression.zstd.impl before loading zstd-jni")
+    static void ensureZstdCodecConfigured() {
+        String previous = System.getProperty(ZSTD_IMPL_PROPERTY);
+        if (ZSTD_IMPL_JAVA.equalsIgnoreCase(previous) == false) {
+            System.setProperty(ZSTD_IMPL_PROPERTY, ZSTD_IMPL_JAVA);
+            if (previous != null && ZSTD_OVERRIDE_WARNED.compareAndSet(false, true)) {
+                LOGGER.warn(
+                    "Overriding [{}] from [{}] to [{}] because zstd-jni is not bundled",
+                    ZSTD_IMPL_PROPERTY,
+                    previous,
+                    ZSTD_IMPL_JAVA
+                );
+            }
+        }
+    }
 
     private static final long MILLIS_PER_DAY = Duration.ofDays(1).toMillis();
 
@@ -170,6 +213,18 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         return footerBytes;
     }
 
+    @Override
+    public double maxCacheFillRatio() {
+        return Math.max(
+            fillRatio(footerBytes.weightBytes(), footerBytes.maxWeightBytes()),
+            fillRatio(parsedFooters.weightBytes(), parsedFooters.maxWeightBytes())
+        );
+    }
+
+    private static double fillRatio(long weightBytes, long maxWeightBytes) {
+        return maxWeightBytes > 0L ? (double) weightBytes / maxWeightBytes : 0.0;
+    }
+
     private final BlockFactory blockFactory;
     private final SearchArgument pushedFilter;
     private final OrcPushedExpressions pushedExpressions;
@@ -185,6 +240,15 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
      * per format per node; all derived copies share the root's caches.
      */
     public OrcFormatReader(Settings settings, BlockFactory blockFactory) {
+        this(settings, blockFactory, null);
+    }
+
+    /**
+     * Root reader with an optional {@link ExternalByteCache} (e.g., an SSD/disk cache); when
+     * non-null, {@link FooterByteCache} delegates raw footer bytes directly and admits zero bytes
+     * into JVM heap while {@link ParsedFooterCache} stays active.
+     */
+    public OrcFormatReader(Settings settings, BlockFactory blockFactory, @Nullable ExternalByteCache externalByteCache) {
         this(
             blockFactory,
             null,
@@ -193,7 +257,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
             Map.of(),
             Set.of(),
             ParsedFooterCache.fromSettings(settings, OrcFormatReader::estimateTailWeightBytes),
-            FooterByteCache.fromSettings(settings)
+            FooterByteCache.fromSettings(settings, externalByteCache)
         );
     }
 
@@ -364,7 +428,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
 
     @Override
     public SourceMetadata metadata(StorageObject object) throws IOException {
-        OrcStorageObjectAdapter fs = new OrcStorageObjectAdapter(object, footerBytes);
+        OrcStorageObjectAdapter fs = new OrcStorageObjectAdapter(object, footerBytes, blockFactory.breaker());
         Path path = new Path(object.path().toString());
         try (Reader reader = openReaderCached(fs, path)) {
             TypeDescription schema = reader.getSchema();
@@ -470,9 +534,29 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
             try {
                 re = ParsedFooterCache.rethrowStructural(e);
             } catch (IOException io) {
+                rethrowTypedCause(io);
                 throw new IOException("Failed to parse ORC tail for [" + path.getName() + "]: " + io.getClass().getSimpleName());
             }
+            rethrowTypedCause(re);
             throw new IOException("Failed to parse ORC tail for [" + path.getName() + "]: " + re.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * ORC's {@code ReaderImpl.extractFileTail} catches {@code Throwable} and wraps non-I/O
+     * failures (including {@link CircuitBreakingException} from async buffer allocation and
+     * {@link EsRejectedExecutionException} from concurrency budgets) in {@link IOException}.
+     * Re-surface those typed failures detached from any storage-path-bearing wrapper.
+     */
+    private static void rethrowTypedCause(Throwable t) {
+        if (ExceptionsHelper.unwrap(t, CircuitBreakingException.class) instanceof CircuitBreakingException cbe) {
+            throw new CircuitBreakingException(cbe.getMessage(), cbe.getBytesWanted(), cbe.getByteLimit(), cbe.getDurability());
+        }
+        if (ExceptionsHelper.unwrap(t, ElasticsearchException.class) instanceof ElasticsearchException ese) {
+            throw ExternalFailures.detach(ese);
+        }
+        if (ExceptionsHelper.unwrap(t, EsRejectedExecutionException.class) instanceof EsRejectedExecutionException rejected) {
+            throw ExternalFailures.detach(rejected);
         }
     }
 
@@ -632,12 +716,12 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         int rowLimit = context.rowLimit();
         OrcReaderCounters counters = context.readCounters() instanceof OrcReaderCounters c ? c : null;
 
-        OrcStorageObjectAdapter fs = new OrcStorageObjectAdapter(object, footerBytes);
+        OrcStorageObjectAdapter fs = new OrcStorageObjectAdapter(object, footerBytes, blockFactory.breaker());
         Path path = new Path(object.path().toString());
         long footerStartNanos = System.nanoTime();
         Reader reader = openReaderCached(fs, path, counters);
         TypeDescription schema = reader.getSchema();
-        List<DatasetField> attributes = convertOrcSchemaToAttributes(schema);
+        List<DatasetField> attributes = context.readSchema() != null ? context.readSchema() : convertOrcSchemaToAttributes(schema);
 
         List<DatasetField> projectedAttributes = resolveProjection(attributes, projectedColumns);
         boolean[] include = buildIncludeMask(schema, projectedColumns);
@@ -698,7 +782,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
 
     @Override
     public List<SplitRange> discoverSplitRanges(StorageObject object) throws IOException {
-        OrcStorageObjectAdapter fs = new OrcStorageObjectAdapter(object, footerBytes);
+        OrcStorageObjectAdapter fs = new OrcStorageObjectAdapter(object, footerBytes, blockFactory.breaker());
         Path path = new Path(object.path().toString());
         try (Reader reader = openReaderCached(fs, path)) {
             List<StripeInformation> stripes = reader.getStripes();
@@ -781,7 +865,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         if (rangeEnd <= rangeStart) {
             throw new IllegalArgumentException("rangeEnd [" + rangeEnd + "] must be greater than rangeStart [" + rangeStart + "]");
         }
-        OrcStorageObjectAdapter fs = new OrcStorageObjectAdapter(object, footerBytes);
+        OrcStorageObjectAdapter fs = new OrcStorageObjectAdapter(object, footerBytes, blockFactory.breaker());
         Path path = new Path(object.path().toString());
         // Tail resolution order, mirroring the parquet reader:
         // 1. context.fileContext() — per-producer fast path, single-writer/single-reader, no map
@@ -1122,7 +1206,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
 
     /**
      * Maximum recursion depth for nested STRUCT flattening; mirrors
-     * {@code ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH}. Groups deeper than the cap
+     * the Parquet reader's depth limit. Groups deeper than the cap
      * surface as a single UNSUPPORTED attribute and a DEBUG log line.
      *
      * <p>Depth counts from 1 at the schema's top-level children, so the deepest reachable
@@ -1477,6 +1561,14 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
                 default -> false;
             };
         }
+    }
+
+    static RuntimeException wrapBatchIoException(IOException e) {
+        RuntimeException classified = ExternalFailures.classify(e);
+        if (classified.getClass() == ExternalClientException.class && ExceptionsHelper.unwrap(e, ExternalException.class) == null) {
+            return new IllegalArgumentException("Failed to read ORC batch", e);
+        }
+        return classified;
     }
 
     private static class OrcPageIterator implements CloseableIterator<Page> {
@@ -1835,7 +1927,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
                     }
                 }
             } catch (IOException e) {
-                throw new IllegalArgumentException("Failed to read ORC batch", e);
+                throw wrapBatchIoException(e);
             }
         }
 

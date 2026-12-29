@@ -60,6 +60,7 @@ import static org.hamcrest.Matchers.notNullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
 public class HttpClientManagerTests extends ESTestCase {
@@ -286,6 +287,46 @@ public class HttpClientManagerTests extends ESTestCase {
         manager.setConnectionMaxIdle(evictionMaxIdle);
 
         assertFalse(manager.isEvictionThreadRunning());
+    }
+
+    public void testStart_DoesNothing_WhenAlreadyClosed() throws Exception {
+        var manager = createManagerWithMockThreadPool(mock(ThreadPool.class));
+
+        manager.close();
+        manager.start();
+
+        assertFalse(manager.isEvictionThreadRunning());
+    }
+
+    public void testClose_IsIdempotent() throws Exception {
+        var manager = createManagerWithMockThreadPool(mock(ThreadPool.class));
+        manager.start();
+
+        manager.close();
+        manager.close();
+
+        assertFalse(manager.isEvictionThreadRunning());
+    }
+
+    public void testSetEvictionInterval_DoesNotStartANewEvictor_WhenAlreadyClosed() throws Exception {
+        var threadPool = mock(ThreadPool.class);
+        var manager = createManagerWithMockThreadPool(threadPool);
+
+        manager.close();
+        manager.setEvictionInterval(TimeValue.timeValueSeconds(1));
+
+        verify(threadPool, never()).scheduleWithFixedDelay(any(Runnable.class), any(TimeValue.class), any());
+        assertFalse(manager.isEvictionThreadRunning());
+    }
+
+    private static HttpClientManager createManagerWithMockThreadPool(ThreadPool threadPool) {
+        return HttpClientManager.create(
+            Settings.EMPTY,
+            threadPool,
+            mockClusterServiceEmpty(),
+            mock(ThrottlerManager.class),
+            new TestCircuitBreaker()
+        );
     }
 
     private void assertHttpsRequestSucceeds(MockWebServer tlsServer, Settings.Builder sslSettings) throws Exception {

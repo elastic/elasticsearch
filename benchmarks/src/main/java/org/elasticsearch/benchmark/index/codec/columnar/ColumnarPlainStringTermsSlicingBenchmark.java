@@ -15,7 +15,8 @@ import java.io.IOException;
 
 /**
  * A {@code terms} query over a {@code PLAIN} column, with the plain skip index off ({@code COLUMNAR_PLAIN}) and
- * on ({@code COLUMNAR_PLAIN_BOUNDED}), over the data shapes {@link ColumnarPlainStringRangeSlicingBenchmark}
+ * on ({@code COLUMNAR_PLAIN_BOUNDED}), and with a Bloom filter per chunk at 6, 10 and 16 bits a value
+ * ({@code COLUMNAR_PLAIN_MEMBERSHIP_*}), over the data shapes {@link ColumnarPlainStringRangeSlicingBenchmark}
  * ranges over. Values in ascending term order are bisected by rank, and with the skip index each term is
  * confined to the chunks it can fall in. The other shapes are compared value by value.
  *
@@ -27,10 +28,26 @@ import java.io.IOException;
  */
 public class ColumnarPlainStringTermsSlicingBenchmark extends AbstractStringTermsSlicingBenchmark {
 
-    @Param({ "COLUMNAR_PLAIN", "COLUMNAR_PLAIN_BOUNDED" })
+    @Param(
+        {
+            "COLUMNAR_PLAIN",
+            "COLUMNAR_PLAIN_BOUNDED",
+            "COLUMNAR_PLAIN_MEMBERSHIP_6",
+            "COLUMNAR_PLAIN_MEMBERSHIP_10",
+            "COLUMNAR_PLAIN_MEMBERSHIP_16" }
+    )
     private StringFormat format;
 
-    @Param({ "SORTED_POD_NAME", "SORTED_HOSTNAME", "DESCENDING_POD_NAME", "SHUFFLED_POD_NAME", "TRACE_ID" })
+    @Param(
+        {
+            "SORTED_POD_NAME",
+            "SORTED_HOSTNAME",
+            "DESCENDING_POD_NAME",
+            "SHUFFLED_POD_NAME",
+            "TRACE_ID",
+            "RANDOM_FIXED_WIDTH",
+            "RANDOM_VARIABLE_WIDTH" }
+    )
     private StringData data;
 
     /**

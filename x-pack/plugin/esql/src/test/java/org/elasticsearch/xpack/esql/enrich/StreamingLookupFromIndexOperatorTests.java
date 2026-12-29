@@ -11,7 +11,9 @@ import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
 import org.apache.logging.log4j.Level;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.util.Constants;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.ClusterModule;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
@@ -48,6 +50,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.operator.SourceOperator;
+import org.elasticsearch.compute.operator.ThreadCpuTimer;
 import org.elasticsearch.compute.operator.exchange.BidirectionalBatchExchangeClient;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
 import org.elasticsearch.compute.test.CannedSourceOperator;
@@ -105,8 +108,10 @@ import static org.elasticsearch.xpack.esql.enrich.LookupFromIndexOperatorTests.L
 import static org.elasticsearch.xpack.esql.enrich.LookupFromIndexOperatorTests.LOOKUP_SIZE;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.isIn;
 import static org.hamcrest.Matchers.matchesPattern;
 import static org.hamcrest.Matchers.not;
@@ -764,6 +769,31 @@ public class StreamingLookupFromIndexOperatorTests extends OperatorTestCase {
     }
 
     /**
+     * The thread CPU time of the lookup drivers is billed to the driver of the operator, once. The context records what
+     * the operator adds, because the CPU time of the real lookup drivers cannot be set to a known value. It is thread CPU
+     * time they really used, so it is positive.
+     */
+    public void testBillsTheCpuOfTheLookupDriversOnce() {
+        assumeFalse("Windows has bad CPU counters, skip", Constants.WINDOWS);
+        assumeTrue("needs thread CPU time", ThreadCpuTimer.currentNanos() >= 0);
+        BlockFactory blockFactory = blockFactory();
+        List<Long> added = Collections.synchronizedList(new ArrayList<>());
+        DriverContext context = new DriverContext(blockFactory.bigArrays(), blockFactory, null) {
+            @Override
+            public void addRemoteCpuNanos(long cpuNanos) {
+                added.add(cpuNanos);
+                super.addRemoteCpuNanos(cpuNanos);
+            }
+        };
+        List<Page> input = CannedSourceOperator.collectPages(simpleInput(blockFactory, between(1, 100)));
+        List<Page> results = new TestDriverRunner().builder(context).input(input).run(simple().get(context));
+        Releasables.closeExpectNoException(Releasables.wrap(Iterators.map(results.iterator(), page -> page::releaseBlocks)));
+        assertThat(added, hasSize(1));
+        assertThat(added.get(0), greaterThan(0L));
+        assertThat("the driver reports it in its CPU time", context.cpuNanos(), greaterThanOrEqualTo(added.get(0)));
+    }
+
+    /**
      * Test that the operator accepts exactly maxOutstandingRequests batches before blocking.
      * This verifies that pipelining allows multiple batches in flight simultaneously.
      */
@@ -913,6 +943,54 @@ public class StreamingLookupFromIndexOperatorTests extends OperatorTestCase {
                     "*incomplete batches*"
                 )
             );
+        } finally {
+            operator.close();
+            if (firstOutput != null) {
+                firstOutput.releaseBlocks();
+            }
+        }
+    }
+
+    /**
+     * A downstream {@code LIMIT} that finishes makes the driver close this operator with batches in flight, without
+     * finishing it first. The lookup CPU used so far is still billed: the driver is kept from finishing until the lookup
+     * drivers have answered. The context starts with no CPU of its own, so any CPU in it is remote CPU.
+     */
+    public void testBillsTheCpuOfTheLookupDriversWhenClosedEarly() throws Exception {
+        assumeFalse("Windows has bad CPU counters, skip", Constants.WINDOWS);
+        assumeTrue("needs thread CPU time", ThreadCpuTimer.currentNanos() >= 0);
+        // Only test with null operation (field-based join) or EQ to avoid timeout
+        if (operation != null && operation.equals(EsqlBinaryComparison.BinaryComparisonOperation.EQ) == false) {
+            return;
+        }
+        int numBatches = between(2, 5);
+        DriverContext driverContext = driverContext();
+        BlockFactory blockFactory = driverContext.blockFactory();
+        Operator operator = simple(SimpleOptions.DEFAULT, numBatches).get(driverContext);
+        Page firstOutput = null;
+        try {
+            for (int i = 0; i < numBatches; i++) {
+                assertTrue("Should accept batch " + i, operator.needsInput());
+                long value = i % LOOKUP_SIZE;
+                LongBlock block1 = blockFactory.newConstantLongBlockWith(value, 1);
+                if (numberOfJoinColumns == 1) {
+                    operator.addInput(new Page(block1));
+                } else {
+                    operator.addInput(new Page(block1, blockFactory.newConstantLongBlockWith(value + 1, 1)));
+                }
+            }
+            while (firstOutput == null) {
+                safeAwait(operator.isBlocked().listener());
+                firstOutput = operator.getOutput();
+            }
+            // The lookup drivers have processed at least one batch. Close as the driver does for a finished LIMIT.
+            operator.close();
+            driverContext.finish();
+            // completes when the operator has released its async action, which is when the CPU is billed
+            PlainActionFuture<Void> asyncActionsDone = new PlainActionFuture<>();
+            driverContext.waitForAsyncActions(asyncActionsDone);
+            safeGet(asyncActionsDone);
+            assertThat("thread CPU time of the lookup drivers", driverContext.cpuNanos(), greaterThan(0L));
         } finally {
             operator.close();
             if (firstOutput != null) {

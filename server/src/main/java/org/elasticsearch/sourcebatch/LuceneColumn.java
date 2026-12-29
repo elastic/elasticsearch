@@ -17,13 +17,16 @@ import org.apache.lucene.util.FixedBitSet;
 import java.util.List;
 
 /**
- * A {@link SliceableColumn} that can also produce Lucene fields for both the columnar
+ * A column that carries its own window over backing data and can produce Lucene fields for both the columnar
  * ({@code IndexWriter.addBatch}) and row-oriented ({@code IndexWriter.addDocument}) indexing paths.
  */
-public interface LuceneColumn extends SliceableColumn {
+public interface LuceneColumn {
 
-    @Override
-    LuceneColumn slice(int from, int count);
+    /**
+     * Returns a {@link Slicer} that cuts consecutive windows off this column, front to back. The windows share this column's backing
+     * data, no copying occurs. The engine uses this to index a batch as several sub-batches.
+     */
+    Slicer<? extends LuceneColumn> slicer();
 
     /**
      * Returns a copy of this column that emits only documents whose bit is set in {@code filter}.

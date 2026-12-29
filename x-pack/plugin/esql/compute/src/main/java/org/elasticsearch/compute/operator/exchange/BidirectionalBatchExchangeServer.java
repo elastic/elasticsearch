@@ -36,6 +36,7 @@ import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -80,6 +81,8 @@ public final class BidirectionalBatchExchangeServer extends BidirectionalBatchEx
     private final AtomicReference<Releasable> releasableRef = new AtomicReference<>(); // Releasable resources (shardContext, etc.) that
                                                                                        // should be closed when driver finishes or server
                                                                                        // closes
+    /** CPU time of the setup on the lookup node, before this server existed or ran, see {@link #addSetupCpuNanos}. */
+    private final AtomicLong setupCpuNanos = new AtomicLong();
     private volatile boolean closing = false; // Flag to prevent recursive close if server is part of the releasable
     private final SubscribableListener<Void> remoteSinkReady = new SubscribableListener<>(); // Signals when remote sink connection is ready
     // Ref acquired from the responseCoordinator for the driver completion channel.
@@ -119,6 +122,26 @@ public final class BidirectionalBatchExchangeServer extends BidirectionalBatchEx
     }
 
     /**
+     * The thread CPU time this side of the exchange used outside its driver so far: the setup and the handlers. A lower bound, because
+     * what runs after it is read is not in it.
+     */
+    private long exchangeCpuNanos() {
+        // It can be read from inside a measurement of the tracker, which has not added its time yet
+        cpuTracker.checkpoint();
+        return setupCpuNanos.get() + cpuTracker.cpuNanos();
+    }
+
+    /**
+     * Adds thread CPU time that the lookup node used to set this server up, measured by the caller. It is reported to the client with
+     * the CPU time of the driver and of the rest of this side of the exchange.
+     */
+    public void addSetupCpuNanos(long cpuNanos) {
+        if (cpuNanos > 0) {
+            setupCpuNanos.addAndGet(cpuNanos);
+        }
+    }
+
+    /**
      * Get the source operator factory for use in planning.
      * This can be called after construction to get the factory before calling startWithOperators.
      *
@@ -143,8 +166,18 @@ public final class BidirectionalBatchExchangeServer extends BidirectionalBatchEx
         Releasable releasable,
         ActionListener<Void> readyListener
     ) {
-        startBatchProcessing(driverContext, threadContext, intermediateOperators, clusterName, TimeValue.timeValueSeconds(1), releasable);
-        remoteSinkReady.addListener(readyListener);
+        // The ready listener runs here, inline, because the remote sink is already connected: it sends the setup reply
+        cpuTracker.meteredCpu(() -> {
+            startBatchProcessing(
+                driverContext,
+                threadContext,
+                intermediateOperators,
+                clusterName,
+                TimeValue.timeValueSeconds(1),
+                releasable
+            );
+            remoteSinkReady.addListener(readyListener);
+        });
     }
 
     /**
@@ -154,7 +187,7 @@ public final class BidirectionalBatchExchangeServer extends BidirectionalBatchEx
     private void initialize() {
         logger.debug("Initializing BidirectionalBatchExchangeServer");
         // Create source handler for client-to-server direction
-        clientToServerSourceHandler = new ExchangeSourceHandler(maxBufferSize, executor);
+        clientToServerSourceHandler = new ExchangeSourceHandler(maxBufferSize, meteredExecutor());
         exchangeService.addExchangeSourceHandler(clientToServerId, clientToServerSourceHandler);
         clientToServerSource = new ExchangeSourceOperator(clientToServerSourceHandler.createExchangeSource());
         logger.debug("Created client-to-server source handler: exchangeId={}", clientToServerId);
@@ -162,6 +195,7 @@ public final class BidirectionalBatchExchangeServer extends BidirectionalBatchEx
         // Create or get sink handler for server-to-client direction
         // Uses getOrCreateSinkHandler to allow pre-registration of the handler (e.g., for test setup coordination)
         serverToClientSinkHandler = exchangeService.getOrCreateSinkHandler(serverToClientId, maxBufferSize);
+        serverToClientSinkHandler.setCpuTracker(cpuTracker);
         serverToClientSink = serverToClientSinkHandler.createExchangeSink(() -> {});
         logger.debug("Created server-to-client sink handler: exchangeId={}", serverToClientId);
 
@@ -180,6 +214,10 @@ public final class BidirectionalBatchExchangeServer extends BidirectionalBatchEx
      * if an error occurs. Processing only starts after this request is received.
      */
     public void handleBatchExchangeStatusRequest(BatchExchangeStatusRequest request, TransportChannel channel, Task task) {
+        cpuTracker.meteredCpu(() -> handleStatusRequest(request, channel));
+    }
+
+    private void handleStatusRequest(BatchExchangeStatusRequest request, TransportChannel channel) {
         assert request.exchangeId().equals(serverToClientId)
             : "Exchange ID mismatch: received [" + request.exchangeId() + "] but expected [" + serverToClientId + "]";
 
@@ -187,7 +225,7 @@ public final class BidirectionalBatchExchangeServer extends BidirectionalBatchEx
         if (closing) {
             logger.error("Received BatchExchangeStatusRequest but server is already closing for exchangeId={}", serverToClientId);
             try {
-                channel.sendResponse(new BatchExchangeStatusResponse(new IllegalStateException("Server is closing")));
+                channel.sendResponse(new BatchExchangeStatusResponse(new IllegalStateException("Server is closing"), exchangeCpuNanos()));
             } catch (Exception e) {
                 logger.debug("Failed to send failure response (server closing)", e);
             }
@@ -280,7 +318,7 @@ public final class BidirectionalBatchExchangeServer extends BidirectionalBatchEx
      * (from the sink channel) are preferred over generic TaskCancelledException (from the driver channel).
      */
     private ActionListener<Void> createDriverCompletionListener() {
-        return ActionListener.wrap(ignored -> {
+        return cpuTracker.meteredCpu(ActionListener.<Void>wrap(ignored -> {
             logger.debug("Driver completion listener onResponse called (success) for exchangeId={}", serverToClientId);
             driverFuture.onResponse(null);
             logger.debug("Batch processing completed successfully for exchangeId={}", serverToClientId);
@@ -316,7 +354,7 @@ public final class BidirectionalBatchExchangeServer extends BidirectionalBatchEx
             // Release driver ref with failure - the response coordinator's FailureCollector
             // will pick the best error across driver and sink channels
             driverResponseRef.onFailure(failure);
-        });
+        }));
     }
 
     /**
@@ -335,13 +373,22 @@ public final class BidirectionalBatchExchangeServer extends BidirectionalBatchEx
             );
             try {
                 BatchExchangeStatusResponse response;
+                final long exchangeCpuNanos = exchangeCpuNanos();
                 if (failure == null) {
                     DriverCompletionInfo completionInfo = batchDriver != null
                         ? DriverCompletionInfo.excludingProfiles(List.of(batchDriver), 0L, new QueryLoad(), 0L, false)
                         : DriverCompletionInfo.EMPTY;
-                    response = new BatchExchangeStatusResponse(completionInfo.bytesRead(), completionInfo.warnings());
+                    response = new BatchExchangeStatusResponse(
+                        completionInfo.bytesRead(),
+                        completionInfo.cpuNanos() + exchangeCpuNanos,
+                        completionInfo.warnings()
+                    );
                 } else {
-                    response = new BatchExchangeStatusResponse(failure);
+                    // The response is sent once the driver is done, so its status has the CPU time it used before it failed.
+                    response = new BatchExchangeStatusResponse(
+                        failure,
+                        (batchDriver != null ? batchDriver.status().cpuNanos() : 0L) + exchangeCpuNanos
+                    );
                 }
                 listener.onResponse(response);
                 // Clear the listener after sending response to prevent duplicate replies
@@ -410,12 +457,12 @@ public final class BidirectionalBatchExchangeServer extends BidirectionalBatchEx
             // Sink ref: collects the original error (e.g. RemoteTransportException wrapping
             // CircuitBreakingException) when the remote sink fetch fails during page deserialization.
             // The FailureCollector unwraps TransportException to get the real cause.
-            ActionListener<Void> sinkRef = responseCoordinator.acquire();
+            ActionListener<Void> sinkRef = checkpointing(responseCoordinator.acquire());
 
             // Driver ref: collects the driver's error (e.g. TaskCancelledException("remote sinks failed"))
             // which is less informative. The FailureCollector categorizes it as CANCELLATION and
             // prefers CLIENT/SERVER errors from the sink channel.
-            driverResponseRef = responseCoordinator.acquire();
+            driverResponseRef = checkpointing(responseCoordinator.acquire());
 
             // Connect to the client's sink handler for client-to-server exchange
             // This should be called after the client has created its sink handler

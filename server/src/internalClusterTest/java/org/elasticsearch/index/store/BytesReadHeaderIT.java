@@ -195,10 +195,11 @@ public class BytesReadHeaderIT extends ESIntegTestCase {
     }
 
     public void testDfsQueryThenFetchReadsMoreDataThanQueryThenFetch() throws InterruptedException {
-        final String indexName = setupIndex(2, atLeast(200));
+        int numDocs = atLeast(200);
+        final String indexName = setupIndex(2, numDocs);
         forceMerge(true);
 
-        SearchSourceBuilder source = new SearchSourceBuilder().query(QueryBuilders.termQuery("field", "value"));
+        SearchSourceBuilder source = new SearchSourceBuilder().query(QueryBuilders.termQuery("field", "value")).size(numDocs);
 
         long queryThenFetchBytesRead = assertBytesReadHeader(
             new SearchRequest(indexName).source(source).searchType(SearchType.QUERY_THEN_FETCH)

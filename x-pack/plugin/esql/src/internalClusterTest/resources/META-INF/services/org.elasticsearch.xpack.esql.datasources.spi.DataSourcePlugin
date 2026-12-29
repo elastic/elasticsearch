@@ -4,3 +4,4 @@ org.elasticsearch.xpack.esql.action.FileSourceSecretDecryptionAcrossNodesIT$Capt
 org.elasticsearch.xpack.esql.action.ExternalAsyncStopAndCancelIT$SlowFileDataSourcePlugin
 org.elasticsearch.xpack.esql.action.CountingDataSourcePlugin
 org.elasticsearch.xpack.esql.action.ExternalSourceConfigChangeForwardIT$GcsTypedDataSourcePlugin
+org.elasticsearch.xpack.esql.action.ExternalStatsProvenanceAcrossNodesIT$IdentifiedDataSourcePlugin

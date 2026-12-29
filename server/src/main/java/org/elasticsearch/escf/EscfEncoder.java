@@ -27,13 +27,12 @@ import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceBatchEncoder;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.transport.BytesRefRecycler;
-import org.elasticsearch.xcontent.DeprecationHandler;
-import org.elasticsearch.xcontent.NamedXContentRegistry;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentString;
 import org.elasticsearch.xcontent.XContentType;
-import org.elasticsearch.xcontent.support.MapXContentParser;
 
 import java.io.IOException;
 import java.util.List;
@@ -104,8 +103,8 @@ public final class EscfEncoder implements SourceBatchEncoder {
 
     /**
      * The full paths of the fields whose array elements are parsed straight to float (see
-     * {@link SourceBatchEncodeHelper#packArray(XContentParser, SourceBatchEncodeHelper.ArrayScratch, boolean)}); empty when the
-     * caller knows none, in which case paths are not tracked at all.
+     * {@link SourceBatchEncodeHelper#packArray(XContentParser, SourceBatchEncodeHelper.ArrayScratch, boolean, StringBuilder)});
+     * empty when the caller knows none, in which case paths are not tracked at all.
      */
     private final Set<String> floatElementPaths;
 
@@ -217,33 +216,62 @@ public final class EscfEncoder implements SourceBatchEncoder {
         row.finishRow();
     }
 
-    public void parseToScratch(Map<String, Object> source) throws IOException {
-        parseToScratch(source, LeafSink.NO_OP);
+    public void encodeToScratch(Map<String, Object> source) throws IOException {
+        encodeToScratch(source, LeafSink.NO_OP);
     }
 
     /**
-     * Parses a pre-decoded map document into the encoder's scratch buffers. The SIMD path is not
-     * applicable here; the map is walked directly via {@link MapXContentParser}.
+     * Encodes a document held as a map, as an ingest pipeline leaves it, into the encoder's scratch buffers.
      *
-     * <p>Because map keys are inherently unique, duplicate-key handling is not needed and
-     * {@link MapXContentParser#allowDuplicateKeys} is not called. In raw-text mode, numeric and
-     * boolean leaf bytes are the Java {@link Object#toString()} representation of the value rather
-     * than the original source bytes.
+     * <p>The row is the one that serializing the map to JSON and parsing the bytes builds, which is what the caller would
+     * otherwise do, without the bytes: {@link EscfMapWalker} reports the map to the handler that the direct walk of JSON
+     * reports to. A map that it does not walk, because of a value of a type that it does not know, is serialized and
+     * parsed instead, so this accepts what serializing accepts and fails where it fails. What the sink throws to abandon
+     * a document is let through, after the sink is reset. The encoder then holds nothing of the row of that document; the
+     * columns that the document added stay, as they do when the bytes of a document fail to parse.
+     *
+     * <p>The SIMD path is not applicable to the walk, which has no bytes to parse and does not depend on that path being
+     * enabled. Only a map that is serialized instead may take it, as any other bytes may.
+     *
+     * <p>In raw-text mode, the text of a number or a boolean is how Java renders the value, there being no source bytes.
+     *
+     * <p>A map that contains itself is not checked for, and fails as serializing it does, for being nested too deep.
      */
-    public void parseToScratch(Map<String, Object> source, LeafSink sink) throws IOException {
-        EscfRowBuffer row = backend.beginRow();
-        try (
-            XContentParser parser = new MapXContentParser(
-                NamedXContentRegistry.EMPTY,
-                DeprecationHandler.IGNORE_DEPRECATIONS,
-                source,
-                XContentType.JSON
-            )
-        ) {
-            parser.nextToken(); // START_OBJECT
-            flattenObject(row, parser, parser.nextToken(), sink, rootPath());
+    public void encodeToScratch(Map<String, Object> source, LeafSink sink) throws IOException {
+        final boolean rawTextMode = sink != LeafSink.NO_OP && sink.passRawText();
+        try {
+            EscfRowBuffer row = backend.beginRow();
+            EscfDocumentHandler handler = new EscfDocumentHandler(
+                row,
+                backend,
+                sink,
+                rawTextMode,
+                floatElementPaths,
+                floatArrayColumns,
+                doubleBuffer,
+                arrayAccumulators
+            );
+            EscfMapWalker.walk(source, handler, rawTextMode);
+            row.finishRow();
+            return;
+        } catch (EscfMapWalker.UnsupportedValueException | JsonParsingException e) {
+            // As when the direct walk of bytes fails: the next beginRow() discards what was written of the row, and
+            // the leaves that the sink was told of are reported again.
+            sink.reset();
+            arrayAccumulators.clear();
+            logger.debug("Map walk failed, falling back to serializing the map: [{}]", e.getMessage());
+        } catch (RuntimeException e) {
+            // Thrown by the sink to abandon the document, most likely, which parsing the bytes would only meet again. The
+            // next beginRow() discards what was written of the row. No sink is called inside an array, so clearing the
+            // accumulators is for what else may throw there, and only drops references.
+            sink.reset();
+            arrayAccumulators.clear();
+            throw e;
         }
-        row.finishRow();
+        try (XContentBuilder builder = XContentFactory.jsonBuilder()) {
+            builder.map(source, false);
+            parseToScratch(BytesReference.bytes(builder), XContentType.JSON, sink);
+        }
     }
 
     /**
@@ -421,10 +449,15 @@ public final class EscfEncoder implements SourceBatchEncoder {
             switch (token) {
                 case START_ARRAY -> {
                     final boolean floatElements = path != null && floatElementPaths.contains(childPath(path, fieldName));
-                    SourceBatchEncodeHelper.PackedArray arr = SourceBatchEncodeHelper.packArray(parser, arrayScratch, floatElements);
+                    SourceBatchEncodeHelper.PackedArray arr = SourceBatchEncodeHelper.packArray(
+                        parser,
+                        arrayScratch,
+                        floatElements,
+                        doubleBuffer
+                    );
                     int colIdx = floatElements && floatArrayColumns
                         ? row.floatArrayField(fieldName, arr.arrayType(), arr.packed())
-                        : row.arrayField(fieldName, arr.arrayType(), arr.packed());
+                        : row.arrayField(fieldName, arr.arrayType(), arr.packed(), arr.lexicalForms());
                     if (firePathSink) {
                         sink.onArrayLeaf(colIdx, backend.columnPath(colIdx));
                     }

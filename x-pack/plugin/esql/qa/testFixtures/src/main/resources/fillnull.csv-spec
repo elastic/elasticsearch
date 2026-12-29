@@ -1326,6 +1326,77 @@ d:datetime | a:ip | i:integer
 null       | null | 0
 ;
 
+fillNullAllColumnsReportsColumnWithConflictingTypes
+required_capability: fillnull
+required_capability: fillnull_reports_unsupported_columns
+required_capability: fillnull_default_advice_only_when_fillable
+
+// The two indices map languages to different types, so no value can fill it and it is reported; the cast emp_no is filled as usual.
+FROM employees, employees_incompatible
+| EVAL emp_no = emp_no::long, x = TO_INTEGER(null)
+| WHERE emp_no == 10001
+| KEEP emp_no, languages, x
+| FILLNULL DEFAULT ON *
+;
+warning:Line 5:3: [FILLNULL] the following fields cannot be filled with any value and were left unchanged: [languages]
+
+emp_no:long | languages:unsupported | x:integer
+10001       | null                  | 0
+10001       | null                  | 0
+;
+
+fillNullAllColumnsReportsColumnWithConflictingTypesWithOtherUnfillableColumns
+required_capability: fillnull
+required_capability: fillnull_reports_unsupported_columns
+
+FROM employees, employees_incompatible
+| EVAL emp_no = emp_no::long, d = TO_DATETIME(null)
+| WHERE emp_no == 10001
+| KEEP emp_no, languages, d
+| FILLNULL 7 ON *
+;
+warning:Line 5:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [languages, d]
+
+emp_no:long | languages:unsupported | d:datetime
+10001       | null                  | null
+10001       | null                  | null
+;
+
+fillNullAllColumnsFillsColumnWithConflictingTypesOnceCast
+required_capability: fillnull
+required_capability: fillnull_reports_unsupported_columns
+
+FROM employees, employees_incompatible
+| EVAL emp_no = emp_no::long, languages = languages::integer
+| WHERE emp_no == 10001
+| KEEP emp_no, languages
+| EVAL languages = CASE(languages > 0, null, languages)
+| FILLNULL 9 ON *
+;
+
+emp_no:long | languages:integer
+10001       | 9
+10001       | 9
+;
+
+fillNullAllColumnsReportsColumnWithConflictingTypesInSubqueries
+required_capability: fillnull
+required_capability: fillnull_reports_unsupported_columns
+required_capability: subquery_in_from_command
+
+// ROWs only: the multi-cluster tests put a subquery that reads an index on one line, which would move the position in the warning.
+FROM (ROW id = 1, x = 1),
+     (ROW id = 2, x = "a")
+| FILLNULL 0 ON *
+| SORT id
+;
+warning:Line 3:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [x]
+
+id:integer | x:unsupported
+1          | null
+2          | null
+;
+
 fillNullExplicitValueForUnsignedLong
 required_capability: fillnull
 
@@ -1764,7 +1835,7 @@ FROM employees
 | EVAL _score = gender
 | FILLNULL "x" ON *
 ;
-warningRegex:Line 5:3: \[FILLNULL\] the fill value could not be applied to the following fields, which were left unchanged: \[emp_no\]
+warning:Line 5:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [emp_no]
 warningRegex:Column name \[_score\] starts with \[_\], which is reserved for internal columns
 
 emp_no:integer | gender:keyword | _score:keyword
@@ -1816,11 +1887,12 @@ emp_no:integer | first_name:keyword | _index:keyword
 fillNullGeoPointIsLeftUnchanged
 required_capability: fillnull
 required_capability: casting_operator
+required_capability: fillnull_default_advice_only_when_fillable
 ROW gp = NULL::geo_point
 | FILLNULL DEFAULT ON gp
 | FILLNULL "POINT(1 2)" ON gp
 ;
-warning:Line 2:3: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: [gp]; provide an explicit value
+warning:Line 2:3: [FILLNULL] the following fields cannot be filled with any value and were left unchanged: [gp]
 warning:Line 3:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [gp]
 
 gp:geo_point
@@ -1830,11 +1902,12 @@ null
 fillNullGeoShapeIsLeftUnchanged
 required_capability: fillnull
 required_capability: casting_operator
+required_capability: fillnull_default_advice_only_when_fillable
 ROW gs = NULL::geo_shape
 | FILLNULL DEFAULT ON gs
 | FILLNULL "POLYGON ((0 0, 1 0, 1 1, 0 0))" ON gs
 ;
-warning:Line 2:3: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: [gs]; provide an explicit value
+warning:Line 2:3: [FILLNULL] the following fields cannot be filled with any value and were left unchanged: [gs]
 warning:Line 3:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [gs]
 
 gs:geo_shape
@@ -1844,11 +1917,12 @@ null
 fillNullCartesianPointIsLeftUnchanged
 required_capability: fillnull
 required_capability: casting_operator
+required_capability: fillnull_default_advice_only_when_fillable
 ROW cp = NULL::cartesian_point
 | FILLNULL DEFAULT ON cp
 | FILLNULL "POINT(1 2)" ON cp
 ;
-warning:Line 2:3: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: [cp]; provide an explicit value
+warning:Line 2:3: [FILLNULL] the following fields cannot be filled with any value and were left unchanged: [cp]
 warning:Line 3:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [cp]
 
 cp:cartesian_point
@@ -1858,11 +1932,12 @@ null
 fillNullCartesianShapeIsLeftUnchanged
 required_capability: fillnull
 required_capability: casting_operator
+required_capability: fillnull_default_advice_only_when_fillable
 ROW cs = NULL::cartesian_shape
 | FILLNULL DEFAULT ON cs
 | FILLNULL "POLYGON ((0 0, 1 0, 1 1, 0 0))" ON cs
 ;
-warning:Line 2:3: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: [cs]; provide an explicit value
+warning:Line 2:3: [FILLNULL] the following fields cannot be filled with any value and were left unchanged: [cs]
 warning:Line 3:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [cs]
 
 cs:cartesian_shape
@@ -1873,6 +1948,7 @@ fillNullDenseVectorIsLeftUnchanged
 required_capability: fillnull
 required_capability: dense_vector_field_type_released
 required_capability: dense_vector_agg_metric_double_if_version
+required_capability: fillnull_default_advice_only_when_fillable
 
 FROM dense_vector
 | WHERE id == 4
@@ -1880,7 +1956,7 @@ FROM dense_vector
 | FILLNULL DEFAULT ON float_vector
 | FILLNULL "0102" ON float_vector
 ;
-warning:Line 4:3: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: [float_vector]; provide an explicit value
+warning:Line 4:3: [FILLNULL] the following fields cannot be filled with any value and were left unchanged: [float_vector]
 warning:Line 5:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [float_vector]
 
 id:l | float_vector:dense_vector
@@ -1890,6 +1966,7 @@ id:l | float_vector:dense_vector
 fillNullDateRangeIsLeftUnchanged
 required_capability: fillnull
 required_capability: date_range_field_type_v6
+required_capability: fillnull_default_advice_only_when_fillable
 
 FROM decades
 | WHERE decade == 1900
@@ -1897,7 +1974,7 @@ FROM decades
 | FILLNULL DEFAULT ON date_range
 | FILLNULL "1900-01-01..1910-01-01" ON date_range
 ;
-warning:Line 4:3: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: [date_range]; provide an explicit value
+warning:Line 4:3: [FILLNULL] the following fields cannot be filled with any value and were left unchanged: [date_range]
 warning:Line 5:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [date_range]
 
 decade:integer | date_range:date_range
@@ -1908,12 +1985,13 @@ decade:integer | date_range:date_range
 fillNullMissingDateRangeStaysNull
 required_capability: fillnull
 required_capability: date_range_field_type_v6
+required_capability: fillnull_default_advice_only_when_fillable
 
 ROW date_range = TO_DATE_RANGE(null)
 | FILLNULL DEFAULT ON date_range
 | FILLNULL "1900-01-01..1910-01-01" ON date_range
 ;
-warning:Line 2:3: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: [date_range]; provide an explicit value
+warning:Line 2:3: [FILLNULL] the following fields cannot be filled with any value and were left unchanged: [date_range]
 warning:Line 3:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [date_range]
 
 date_range:date_range
@@ -1923,6 +2001,8 @@ null
 fillNullCounterLongIsLeftUnchanged
 required_capability: fillnull
 required_capability: counter_types
+required_capability: fillnull_default_advice_only_when_fillable
+skip_columnar: field caps report the counter metric type only for time_series indices
 
 FROM k8s
 | WHERE cluster == "prod" AND pod == "two"
@@ -1932,7 +2012,7 @@ FROM k8s
 | FILLNULL DEFAULT ON network.total_bytes_in
 | FILLNULL 0 ON network.total_bytes_in
 ;
-warning:Line 6:3: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: [network.total_bytes_in]; provide an explicit value
+warning:Line 6:3: [FILLNULL] the following fields cannot be filled with any value and were left unchanged: [network.total_bytes_in]
 warning:Line 7:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [network.total_bytes_in]
 
 @timestamp:datetime      | network.total_bytes_in:counter_long
@@ -1943,6 +2023,8 @@ warning:Line 7:3: [FILLNULL] the fill value could not be applied to the followin
 fillNullCounterDoubleIsLeftUnchanged
 required_capability: fillnull
 required_capability: counter_types
+required_capability: fillnull_default_advice_only_when_fillable
+skip_columnar: field caps report the counter metric type only for time_series indices
 
 FROM k8s
 | WHERE cluster == "prod" AND pod == "two"
@@ -1952,7 +2034,7 @@ FROM k8s
 | FILLNULL DEFAULT ON network.total_cost
 | FILLNULL 0.0 ON network.total_cost
 ;
-warning:Line 6:3: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: [network.total_cost]; provide an explicit value
+warning:Line 6:3: [FILLNULL] the following fields cannot be filled with any value and were left unchanged: [network.total_cost]
 warning:Line 7:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [network.total_cost]
 
 @timestamp:datetime      | network.total_cost:counter_double
@@ -1963,6 +2045,7 @@ warning:Line 7:3: [FILLNULL] the fill value could not be applied to the followin
 fillNullHistogramIsLeftUnchanged
 required_capability: fillnull
 required_capability: histogram_release_version
+required_capability: fillnull_default_advice_only_when_fillable
 
 FROM histogram_standard_index
 | WHERE instance == "hand-rolled"
@@ -1970,7 +2053,7 @@ FROM histogram_standard_index
 | FILLNULL DEFAULT ON responseTime
 | FILLNULL "{}" ON responseTime
 ;
-warning:Line 4:3: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: [responseTime]; provide an explicit value
+warning:Line 4:3: [FILLNULL] the following fields cannot be filled with any value and were left unchanged: [responseTime]
 warning:Line 5:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [responseTime]
 
 instance:keyword | responseTime:histogram
@@ -1980,6 +2063,7 @@ hand-rolled      | "{""values"":[0.1,0.2,0.3,0.4,0.5], ""counts"":[3,7,23,12,6]}
 fillNullTDigestIsLeftUnchanged
 required_capability: fillnull
 required_capability: tdigest_tech_preview
+required_capability: fillnull_default_advice_only_when_fillable
 
 FROM tdigest_standard_index
 | WHERE instance == "hand-rolled"
@@ -1987,7 +2071,7 @@ FROM tdigest_standard_index
 | FILLNULL DEFAULT ON responseTime
 | FILLNULL "{}" ON responseTime
 ;
-warning:Line 4:3: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: [responseTime]; provide an explicit value
+warning:Line 4:3: [FILLNULL] the following fields cannot be filled with any value and were left unchanged: [responseTime]
 warning:Line 5:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [responseTime]
 
 instance:keyword | responseTime:tdigest
@@ -1997,6 +2081,7 @@ hand-rolled      | "{""min"": 0.1, ""max"": 0.5, ""sum"": 16.4, ""centroids"":[0
 fillNullExponentialHistogramIsLeftUnchanged
 required_capability: fillnull
 required_capability: exponential_histogram_tech_preview
+required_capability: fillnull_default_advice_only_when_fillable
 
 FROM exp_histo_sample
 | WHERE instance == "dummy-empty"
@@ -2004,7 +2089,7 @@ FROM exp_histo_sample
 | FILLNULL DEFAULT ON responseTime
 | FILLNULL "{}" ON responseTime
 ;
-warning:Line 4:3: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: [responseTime]; provide an explicit value
+warning:Line 4:3: [FILLNULL] the following fields cannot be filled with any value and were left unchanged: [responseTime]
 warning:Line 5:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [responseTime]
 
 instance:keyword | responseTime:exponential_histogram
@@ -2014,6 +2099,7 @@ dummy-empty       | "{""scale"":0}"
 fillNullAggregateMetricDoubleIsLeftUnchanged
 required_capability: fillnull
 required_capability: aggregate_metric_double_v0
+required_capability: fillnull_default_advice_only_when_fillable
 
 FROM k8s-downsampled
 | SORT @timestamp, cluster, pod
@@ -2022,7 +2108,7 @@ FROM k8s-downsampled
 | FILLNULL DEFAULT ON network.eth0.tx
 | FILLNULL "{}" ON network.eth0.tx
 ;
-warning:Line 5:3: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: [network.eth0.tx]; provide an explicit value
+warning:Line 5:3: [FILLNULL] the following fields cannot be filled with any value and were left unchanged: [network.eth0.tx]
 warning:Line 6:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [network.eth0.tx]
 
 @timestamp:datetime      | cluster:keyword | pod:keyword | network.eth0.tx:aggregate_metric_double

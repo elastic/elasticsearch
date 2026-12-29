@@ -10,8 +10,9 @@
 package org.elasticsearch.simdvec;
 
 /**
- * FastScan encoding and scoring of 1 and 2 bit ASH document codes: a query is turned into small per-query lookup tables,
- * and a block of up to {@link #BLOCK_SIZE} vectors is scored by table lookups ({@code pshufb} on x86, {@code tbl} on ARM).
+ * FastScan encoding and scoring of 1 and 2 bit ASH document codes ({@link AshD4Q8} holds 4 bit ones): a query is turned
+ * into small per-query lookup tables, and a block of up to {@link #BLOCK_SIZE} vectors is scored by table lookups
+ * ({@code pshufb} on x86, {@code tbl} on ARM).
  *
  * <h2>Principles</h2>
  * The key principle here is to <em>pre-calculate</em> all possible dot product values of a document with a specific query

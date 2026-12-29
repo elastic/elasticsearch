@@ -47,6 +47,10 @@ import static org.hamcrest.Matchers.equalTo;
  * <p>
  * DLS applies when the query phase selects the documents. The fetch reads the selected documents by id, like the fetch phase
  * of {@code _search}. FLS applies again at the fetch.
+ * <p>
+ * The {@code LOAD_ALL} tests run the same on indices that map only {@code value} and {@code org}, so {@code message} and
+ * {@code secret} are in the {@code _source} only and come back in the {@code _unmapped_fields} column, and check that FLS and DLS
+ * apply to that column too.
  */
 public class EsqlFetchPhaseSecurityIT extends ESRestTestCase {
     private static final String COORDINATOR = "coordinator";
@@ -70,6 +74,13 @@ public class EsqlFetchPhaseSecurityIT extends ESRestTestCase {
     private static final List<List<Object>> DOCS_OF_B = List.of(List.of(15, "sales"), List.of(25, "engineering"), List.of(35, "sales"));
 
     private static final String QUERY = "FROM " + INDEX_A + "," + INDEX_B + " | SORT value DESC | LIMIT 3 | KEEP value, org, message";
+
+    /** Reads {@code message} and {@code secret} from the {@code _source}: the columns are {@code org}, {@code value}, {@code _unmapped_fields}. */
+    private static final String LOAD_ALL_QUERY = "SET unmapped_fields=\"LOAD_ALL\"; FROM "
+        + INDEX_A
+        + ","
+        + INDEX_B
+        + " | SORT value DESC | LIMIT 4";
 
     @ClassRule
     public static ElasticsearchCluster cluster = ElasticsearchCluster.local()
@@ -146,6 +157,123 @@ public class EsqlFetchPhaseSecurityIT extends ESRestTestCase {
         );
     }
 
+    public void testLoadAllFlsHidesUnmappedFieldsWithStoredSource() throws IOException {
+        assertLoadAllFlsHidesUnmappedFields("stored");
+    }
+
+    public void testLoadAllFlsHidesUnmappedFieldsWithSyntheticSource() throws IOException {
+        assertLoadAllFlsHidesUnmappedFields("synthetic");
+    }
+
+    public void testLoadAllDlsSelectsTheRowsWithStoredSource() throws IOException {
+        assertLoadAllDlsSelectsTheRows("stored");
+    }
+
+    public void testLoadAllDlsSelectsTheRowsWithSyntheticSource() throws IOException {
+        assertLoadAllDlsSelectsTheRows("synthetic");
+    }
+
+    public void testLoadAllFlsAndDlsWithStoredSource() throws IOException {
+        assertLoadAllFlsAndDls("stored");
+    }
+
+    public void testLoadAllFlsAndDlsWithSyntheticSource() throws IOException {
+        assertLoadAllFlsAndDls("synthetic");
+    }
+
+    /**
+     * FLS that grants {@code message} on {@link #INDEX_A} and not on {@link #INDEX_B}, and neither role grants {@code secret}. The
+     * {@code _unmapped_fields} of a row holds only what the role may see: {@code message} on the rows of {@link #INDEX_A}, nothing
+     * on those of {@link #INDEX_B}, and {@code secret} on none.
+     */
+    private void assertLoadAllFlsHidesUnmappedFields(String sourceMode) throws IOException {
+        putRole(
+            indexPrivileges(List.of(INDEX_A), List.of("value", "org", "message"), null),
+            indexPrivileges(List.of(INDEX_B), List.of("value", "org"), null)
+        );
+        createUnmappedIndices(sourceMode);
+        assertRowsWithAndWithoutTheFetch(
+            LOAD_ALL_QUERY,
+            List.of(
+                List.of("engineering", 40, Map.of("message", "engineering 40")),
+                Arrays.asList("sales", 35, null),
+                List.of("sales", 30, Map.of("message", "sales 30")),
+                Arrays.asList("engineering", 25, null)
+            )
+        );
+    }
+
+    /** DLS that keeps the {@code sales} documents: no row of another {@code org} comes back, and its fields are not read. */
+    private void assertLoadAllDlsSelectsTheRows(String sourceMode) throws IOException {
+        putRole(indexPrivileges(List.of(INDEX_A, INDEX_B), null, "{\"term\": {\"org\": \"sales\"}}"));
+        createUnmappedIndices(sourceMode);
+        assertRowsWithAndWithoutTheFetch(
+            LOAD_ALL_QUERY,
+            List.of(
+                List.of("sales", 35, Map.of("message", "sales 35", "secret", "secret of 35")),
+                List.of("sales", 30, Map.of("message", "sales 30", "secret", "secret of 30")),
+                List.of("sales", 15, Map.of("message", "sales 15", "secret", "secret of 15")),
+                List.of("sales", 10, Map.of("message", "sales 10", "secret", "secret of 10"))
+            )
+        );
+    }
+
+    /** Both: the rows are the {@code sales} ones, and {@code _unmapped_fields} holds what FLS grants for each index. */
+    private void assertLoadAllFlsAndDls(String sourceMode) throws IOException {
+        String sales = "{\"term\": {\"org\": \"sales\"}}";
+        putRole(
+            indexPrivileges(List.of(INDEX_A), List.of("value", "org", "message"), sales),
+            indexPrivileges(List.of(INDEX_B), List.of("value", "org"), sales)
+        );
+        createUnmappedIndices(sourceMode);
+        assertRowsWithAndWithoutTheFetch(
+            LOAD_ALL_QUERY,
+            List.of(
+                Arrays.asList("sales", 35, null),
+                List.of("sales", 30, Map.of("message", "sales 30")),
+                Arrays.asList("sales", 15, null),
+                List.of("sales", 10, Map.of("message", "sales 10"))
+            )
+        );
+    }
+
+    private void createUnmappedIndices(String sourceMode) throws IOException {
+        createUnmappedIndex(INDEX_A, sourceMode, DOCS_OF_A);
+        createUnmappedIndex(INDEX_B, sourceMode, DOCS_OF_B);
+    }
+
+    /**
+     * Like {@link #createIndex}, but only {@code value} and {@code org} are mapped ({@code dynamic: false}), so {@code message} and
+     * {@code secret} are in the {@code _source} only.
+     */
+    private void createUnmappedIndex(String index, String sourceMode, List<List<Object>> docs) throws IOException {
+        Request create = new Request("PUT", "/" + index);
+        create.setJsonEntity(Strings.format("""
+            {
+              "settings": {"number_of_shards": 1, "number_of_replicas": 0, "index.mapping.source.mode": "%s"},
+              "mappings": {"dynamic": false, "properties": {"value": {"type": "long"}, "org": {"type": "keyword"}}}
+            }""", sourceMode));
+        client().performRequest(create);
+        StringBuilder bulk = new StringBuilder();
+        for (List<Object> doc : docs) {
+            bulk.append("{\"index\":{}}\n");
+            bulk.append(
+                Strings.format(
+                    "{\"value\": %s, \"org\": \"%s\", \"message\": \"%s %s\", \"secret\": \"secret of %s\"}\n",
+                    doc.get(0),
+                    doc.get(1),
+                    doc.get(1),
+                    doc.get(0),
+                    doc.get(0)
+                )
+            );
+        }
+        Request request = new Request("POST", "/" + index + "/_bulk");
+        request.addParameter("refresh", "true");
+        request.setJsonEntity(bulk.toString());
+        assertThat(ObjectPath.createFromResponse(client().performRequest(request)).evaluate("errors"), equalTo(false));
+    }
+
     private void createIndices(String sourceMode) throws IOException {
         createIndex(INDEX_A, sourceMode, DOCS_OF_A);
         createIndex(INDEX_B, sourceMode, DOCS_OF_B);
@@ -204,20 +332,21 @@ public class EsqlFetchPhaseSecurityIT extends ESRestTestCase {
      * first fetches, with one request to the data node.
      */
     private void assertRowsWithAndWithoutTheFetch(List<List<Object>> expected) throws IOException {
-        Map<String, Object> withTheFetch = query(true);
+        assertRowsWithAndWithoutTheFetch(QUERY, expected);
+    }
+
+    private void assertRowsWithAndWithoutTheFetch(String query, List<List<Object>> expected) throws IOException {
+        Map<String, Object> withTheFetch = query(query, true);
         assertThat(rows(withTheFetch), equalTo(expected));
         assertThat(fetchedFrom(withTheFetch), equalTo(List.of(DATA)));
-        Map<String, Object> withoutTheFetch = query(false);
+        Map<String, Object> withoutTheFetch = query(query, false);
         assertThat(rows(withoutTheFetch), equalTo(expected));
         assertThat(fetchedFrom(withoutTheFetch), empty());
     }
 
-    /**
-     * Runs {@link #QUERY} as {@link #USER}, profiled, with the {@code fetch_phase} pragma set to {@code fetchPhase}.
-     */
-    private Map<String, Object> query(boolean fetchPhase) throws IOException {
+    private Map<String, Object> query(String query, boolean fetchPhase) throws IOException {
         XContentBuilder json = JsonXContent.contentBuilder().startObject();
-        json.field("query", QUERY);
+        json.field("query", query);
         json.field("profile", true);
         json.field("accept_pragma_risks", true);
         json.startObject("pragma").field("fetch_phase", fetchPhase).endObject();

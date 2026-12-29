@@ -77,13 +77,14 @@ public class SchemaCacheKeyTests extends ESTestCase {
         long identityShallow = RamUsageEstimator.shallowSizeOf(identity);
         long keyShallow = RamUsageEstimator.shallowSizeOf(key);
 
-        // Header + six longs + the cached hash. A nested object or a retained string makes this 72.
-        assertEquals("DatasetIdentity must stay six longs and an int behind one reference", 64L, identityShallow);
+        // Header + six compared longs + the two of the derived producer pair (what a scan statistics contribution is
+        // matched on) + the cached hash. A nested object or a retained string makes this 88.
+        assertEquals("DatasetIdentity must stay eight longs and an int behind one reference", 80L, identityShallow);
         // Header, one identity reference, one path reference, a long, an int and the version reference. The version
         // is what makes a rewrite that keeps the modification time a different record (see SchemaCacheKey), and it
         // costs one reference per key: 40 bytes where the four-component key measured 32.
         assertEquals("the per-file key is five components: four and the object version", 40L, keyShallow);
-        assertEquals("and the pair is what replaced three retained strings", 104L, keyShallow + identityShallow);
+        assertEquals("and the pair is what replaced three retained strings", 120L, keyShallow + identityShallow);
     }
 
     /**

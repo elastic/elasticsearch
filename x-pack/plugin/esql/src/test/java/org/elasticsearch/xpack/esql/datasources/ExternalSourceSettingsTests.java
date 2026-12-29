@@ -17,6 +17,7 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 
@@ -384,11 +385,14 @@ public class ExternalSourceSettingsTests extends ESTestCase {
 
     public void testSettingsListNotEmpty() {
         assertFalse(ExternalSourceSettings.settings().isEmpty());
-        assertEquals(22, ExternalSourceSettings.settings().size());
+        assertEquals(27, ExternalSourceSettings.settings().size());
         assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.MAX_CONCURRENT_REQUESTS));
         assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.WORKER_READY_TIMEOUT));
         assertEquals(TimeValue.timeValueSeconds(10), ExternalSourceSettings.WORKER_READY_TIMEOUT.get(Settings.EMPTY));
         assertTrue(ExternalSourceSettings.WORKER_READY_TIMEOUT.isDynamic());
+        assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.MAX_QUERY_CPU_TIME));
+        assertTrue(ExternalSourceSettings.MAX_QUERY_CPU_TIME.isDynamic());
+        assertEquals(TimeValue.MINUS_ONE, ExternalSourceSettings.MAX_QUERY_CPU_TIME.get(Settings.EMPTY));
         assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.FIRST_ATTEMPT_LISTING_FILES));
         assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.MAX_LISTED_OBJECTS));
         assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.MAX_DIRECTORY_LISTINGS));
@@ -399,6 +403,20 @@ public class ExternalSourceSettingsTests extends ESTestCase {
         assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.ADMISSION_RESCUE_ENABLED));
         assertTrue(ExternalSourceSettings.ADMISSION_RESCUE_ENABLED.get(Settings.EMPTY));
         assertTrue(ExternalSourceSettings.ADMISSION_RESCUE_ENABLED.isDynamic());
+        assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.ADMISSION_DATA_NODE_ENABLED));
+        assertFalse(ExternalSourceSettings.ADMISSION_DATA_NODE_ENABLED.get(Settings.EMPTY));
+        assertTrue(ExternalSourceSettings.ADMISSION_DATA_NODE_ENABLED.isDynamic());
+        assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.ADMISSION_DATA_NODE_TIMEOUT));
+        assertEquals(TimeValue.timeValueSeconds(60), ExternalSourceSettings.ADMISSION_DATA_NODE_TIMEOUT.get(Settings.EMPTY));
+        assertTrue(ExternalSourceSettings.ADMISSION_DATA_NODE_TIMEOUT.isDynamic());
+        assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED));
+        assertFalse(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(Settings.EMPTY));
+        assertTrue(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.isDynamic());
+        assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.KEY_RANGE_SPLIT_ENABLED));
+        assertEquals("esql.external.listing.key_range_split.enabled", ExternalSourceSettings.KEY_RANGE_SPLIT_ENABLED.getKey());
+        assertFalse(ExternalSourceSettings.KEY_RANGE_SPLIT_ENABLED.get(Settings.EMPTY));
+        assertTrue(ExternalSourceSettings.KEY_RANGE_SPLIT_ENABLED.isDynamic());
+        assertTrue(ExternalSourceSettings.KEY_RANGE_SPLIT_ENABLED.getProperties().contains(Setting.Property.NodeScope));
         // Registered rather than merely declared: an unregistered key fails a node that carries it in its config.
         assertTrue(ExternalSourceSettings.settings().contains(ExternalSourceSettings.ALLOWED_ENDPOINT_HOSTS));
     }
@@ -456,6 +474,134 @@ public class ExternalSourceSettingsTests extends ESTestCase {
         assertFalse(observed.get());
         clusterSettings.applySettings(Settings.builder().put(ExternalSourceSettings.ADMISSION_RESCUE_ENABLED.getKey(), true).build());
         assertTrue(observed.get());
+    }
+
+    public void testDistributionAffinityDefaultFollowsDiskCacheSettings() {
+        assertFalse(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(Settings.EMPTY));
+        assertFalse(
+            ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(
+                Settings.builder().put(ExternalSourceCacheSettings.DISK_CACHE_ENABLED.getKey(), true).build()
+            )
+        );
+        assertFalse(
+            ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(
+                Settings.builder()
+                    .put(ExternalSourceCacheSettings.DISK_CACHE_ENABLED.getKey(), true)
+                    .put(ExternalSourceCacheSettings.DISK_CACHE_MAX_SIZE.getKey(), "0b")
+                    .build()
+            )
+        );
+        assertFalse(
+            ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(
+                Settings.builder()
+                    .put(ExternalSourceCacheSettings.DISK_CACHE_ENABLED.getKey(), false)
+                    .put(ExternalSourceCacheSettings.DISK_CACHE_MAX_SIZE.getKey(), "1gb")
+                    .build()
+            )
+        );
+        Settings footerOnly = Settings.builder()
+            .put(ExternalSourceCacheSettings.DISK_CACHE_ENABLED.getKey(), true)
+            .put(ExternalSourceCacheSettings.DISK_CACHE_MAX_SIZE.getKey(), "1gb")
+            .put(ExternalSourceCacheSettings.DISK_CACHE_RANGE_READS_ENABLED.getKey(), false)
+            .build();
+        assertFalse(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(footerOnly));
+        assertTrue(
+            ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(
+                Settings.builder().put(footerOnly).put(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.getKey(), true).build()
+            )
+        );
+
+        Settings diskCacheConfigured = Settings.builder()
+            .put(ExternalSourceCacheSettings.DISK_CACHE_ENABLED.getKey(), true)
+            .put(ExternalSourceCacheSettings.DISK_CACHE_MAX_SIZE.getKey(), "1gb")
+            .build();
+        assertTrue(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(diskCacheConfigured));
+        assertTrue(
+            ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(
+                Settings.builder()
+                    .put(diskCacheConfigured)
+                    .put(ExternalSourceCacheSettings.DISK_CACHE_RANGE_READS_ENABLED.getKey(), true)
+                    .build()
+            )
+        );
+        assertFalse(
+            ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(
+                Settings.builder()
+                    .put(diskCacheConfigured)
+                    .put(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.getKey(), false)
+                    .build()
+            )
+        );
+        assertTrue(
+            ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(
+                Settings.builder()
+                    .put(ExternalSourceCacheSettings.DISK_CACHE_ENABLED.getKey(), false)
+                    .put(ExternalSourceCacheSettings.DISK_CACHE_MAX_SIZE.getKey(), "1gb")
+                    .put(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.getKey(), true)
+                    .build()
+            )
+        );
+        assertTrue(
+            ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.get(
+                Settings.builder().put(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.getKey(), true).build()
+            )
+        );
+    }
+
+    public void testDistributionAffinityFollowsClusterSettings() {
+        Settings diskCacheConfigured = Settings.builder()
+            .put(ExternalSourceCacheSettings.DISK_CACHE_ENABLED.getKey(), true)
+            .put(ExternalSourceCacheSettings.DISK_CACHE_MAX_SIZE.getKey(), "1gb")
+            .build();
+        ClusterSettings cachedClusterSettings = new ClusterSettings(
+            diskCacheConfigured,
+            Set.of(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED)
+        );
+        AtomicBoolean cachedObserved = new AtomicBoolean();
+        cachedClusterSettings.initializeAndWatchIfRegistered(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED, cachedObserved::set);
+        assertTrue(cachedObserved.get());
+        cachedClusterSettings.applySettings(
+            Settings.builder().put(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.getKey(), false).build()
+        );
+        assertFalse(cachedObserved.get());
+        cachedClusterSettings.applySettings(Settings.EMPTY);
+        assertTrue(cachedObserved.get());
+
+        ClusterSettings uncachedClusterSettings = new ClusterSettings(
+            Settings.EMPTY,
+            Set.of(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED)
+        );
+        AtomicBoolean uncachedObserved = new AtomicBoolean(true);
+        uncachedClusterSettings.initializeAndWatchIfRegistered(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED, uncachedObserved::set);
+        assertFalse(uncachedObserved.get());
+        uncachedClusterSettings.applySettings(
+            Settings.builder().put(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.getKey(), true).build()
+        );
+        assertTrue(uncachedObserved.get());
+        uncachedClusterSettings.applySettings(Settings.EMPTY);
+        assertFalse(uncachedObserved.get());
+
+        Settings footerOnly = Settings.builder()
+            .put(ExternalSourceCacheSettings.DISK_CACHE_ENABLED.getKey(), true)
+            .put(ExternalSourceCacheSettings.DISK_CACHE_MAX_SIZE.getKey(), "1gb")
+            .put(ExternalSourceCacheSettings.DISK_CACHE_RANGE_READS_ENABLED.getKey(), false)
+            .build();
+        ClusterSettings footerOnlyClusterSettings = new ClusterSettings(
+            footerOnly,
+            Set.of(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED)
+        );
+        AtomicBoolean footerOnlyObserved = new AtomicBoolean(true);
+        footerOnlyClusterSettings.initializeAndWatchIfRegistered(
+            ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED,
+            footerOnlyObserved::set
+        );
+        assertFalse(footerOnlyObserved.get());
+        footerOnlyClusterSettings.applySettings(
+            Settings.builder().put(ExternalSourceSettings.DISTRIBUTION_AFFINITY_ENABLED.getKey(), true).build()
+        );
+        assertTrue(footerOnlyObserved.get());
+        footerOnlyClusterSettings.applySettings(Settings.EMPTY);
+        assertFalse(footerOnlyObserved.get());
     }
 
     /** Entries are matched against {@code host:port}, so one naming no port is refused at startup. */

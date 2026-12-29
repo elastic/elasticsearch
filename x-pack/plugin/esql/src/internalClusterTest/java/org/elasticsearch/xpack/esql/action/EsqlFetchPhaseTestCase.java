@@ -54,13 +54,12 @@ public abstract class EsqlFetchPhaseTestCase extends AbstractEsqlIntegTestCase {
     private final boolean nodeLevelReduction = randomBoolean();
 
     /**
-     * The result and the profile of one run.
+     * The result and the profile of one run. Each column is its name and its type, like {@code payload:keyword}.
      */
     protected record Run(List<String> columns, List<List<Object>> rows, List<DriverProfile> drivers) {}
 
     @Before
     public void setupIndex() {
-        assumeTrue("the fetch phase needs its feature flag", EsqlFlags.FETCH_PHASE_FEATURE_FLAG.isEnabled());
         indexName = "fetch_phase_" + getTestName().toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]+", "_");
         assertAcked(
             indicesAdmin().prepareCreate(indexName)
@@ -299,7 +298,7 @@ public abstract class EsqlFetchPhaseTestCase extends AbstractEsqlIntegTestCase {
         bulk.setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
 
         Run run = runBoth("FROM " + index + " | SORT unique_sort + 1 DESC | LIMIT 3");
-        assertThat(run.columns(), equalTo(List.of("payload", "unique_sort")));
+        assertThat(run.columns(), equalTo(List.of("payload:keyword", "unique_sort:long")));
         assertThat(run.rows(), equalTo(List.of(List.of("payload-7", 7L), List.of("payload-6", 6L), List.of("payload-5", 5L))));
         assertFetched(run, 3);
         assertLoadedOnlyBeforeTheCut(run, "unique_sort");
@@ -569,6 +568,234 @@ public abstract class EsqlFetchPhaseTestCase extends AbstractEsqlIntegTestCase {
         }
         assertFetched(run, 3);
         assertFetchedOnly(run, "_source");
+    }
+
+    /**
+     * A document that two branches of a {@code FORK} found stays two rows. Every branch reads the readers of the query's
+     * snapshot, so both rows name the same document, and the fetch loads it once for the two of them.
+     */
+    public void testForkFetchesTheColumnsOfTheRowsOfEveryBranch() {
+        assumeQuerySnapshot();
+        Run run = runBoth(
+            "FROM "
+                + indexName
+                + " | FORK (WHERE unique_sort % 2 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " (WHERE unique_sort % 3 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " | SORT unique_sort DESC, _fork"
+                + " | LIMIT 4"
+                + " | KEEP unique_sort, payload, _fork"
+        );
+        assertThat(
+            run.rows(),
+            equalTo(
+                List.of(
+                    List.of(63L, "payload-63", "fork2"),
+                    List.of(62L, "payload-62", "fork1"),
+                    List.of(60L, "payload-60", "fork1"),
+                    List.of(60L, "payload-60", "fork2")
+                )
+            )
+        );
+        // the rows of 60 share one document
+        assertFetched(run, 3);
+        assertFetchedOnly(run, "payload");
+    }
+
+    /** {@code _source} is the column the fetch saves the most on, and a {@code FORK} loads it for the final cut only. */
+    public void testForkFetchesTheSourceOfTheRowsOfEveryBranch() {
+        assumeQuerySnapshot();
+        Run run = runBoth(
+            "FROM "
+                + indexName
+                + " METADATA _source"
+                + " | FORK (WHERE unique_sort % 2 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " (WHERE unique_sort % 3 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " | SORT unique_sort DESC, _fork"
+                + " | LIMIT 4"
+                + " | KEEP unique_sort, _source, _fork"
+        );
+        List<Long> expected = List.of(63L, 62L, 60L, 60L);
+        assertThat(run.rows(), hasSize(expected.size()));
+        for (int row = 0; row < expected.size(); row++) {
+            assertThat(run.rows().get(row).getFirst(), equalTo(expected.get(row)));
+            Map<?, ?> source = (Map<?, ?>) run.rows().get(row).get(1);
+            assertThat(source.get("payload"), equalTo("payload-" + expected.get(row)));
+        }
+        // the rows of 60 share one document
+        assertFetched(run, 3);
+        assertFetchedOnly(run, "_source");
+    }
+
+    /**
+     * With one branch at a time, the first branch ends long before the cut after the merge. The snapshot keeps the readers
+     * it read open until the fetch loaded the rows it found.
+     */
+    public void testTheBranchesOfAForkRunOneAfterTheOther() {
+        assumeQuerySnapshot();
+        Settings oneBranchAtATime = Settings.builder().put(QueryPragmas.BRANCH_PARALLEL_DEGREE.getKey(), 1).build();
+        Run run = runBoth(
+            "FROM "
+                + indexName
+                + " | FORK (WHERE unique_sort % 2 == 0 | SORT unique_sort DESC | LIMIT 2)"
+                + " (WHERE unique_sort % 3 == 0 | SORT unique_sort DESC | LIMIT 2)"
+                + " (WHERE unique_sort % 5 == 0 | SORT unique_sort DESC | LIMIT 2)"
+                + " | SORT unique_sort DESC, _fork"
+                + " | LIMIT 5"
+                + " | KEEP unique_sort, payload, _fork",
+            oneBranchAtATime
+        );
+        assertThat(
+            run.rows(),
+            equalTo(
+                List.of(
+                    List.of(63L, "payload-63", "fork2"),
+                    List.of(62L, "payload-62", "fork1"),
+                    List.of(60L, "payload-60", "fork1"),
+                    List.of(60L, "payload-60", "fork2"),
+                    List.of(60L, "payload-60", "fork3")
+                )
+            )
+        );
+        // the rows of 60 share one document
+        assertFetched(run, 3);
+        assertFetchedOnly(run, "payload");
+    }
+
+    /**
+     * {@code FUSE} merges the rows that two branches found for one document. The fetch loads the columns of the final
+     * winners once each, from the readers of the query's snapshot. {@code 60} is in both branches, so its score is the
+     * highest.
+     */
+    public void testFuseFetchesTheColumnsOfTheFinalWinners() {
+        assumeQuerySnapshot();
+        Run run = runBoth(
+            "FROM "
+                + indexName
+                + " METADATA _id, _index, _score"
+                + " | FORK (WHERE unique_sort % 2 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " (WHERE unique_sort % 3 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " | FUSE"
+                + " | SORT _score DESC, unique_sort DESC"
+                + " | LIMIT 4"
+                + " | KEEP unique_sort, payload"
+        );
+        assertThat(
+            run.rows(),
+            equalTo(List.of(List.of(60L, "payload-60"), List.of(63L, "payload-63"), List.of(62L, "payload-62"), List.of(58L, "payload-58")))
+        );
+        assertFetched(run, 4);
+        assertFetchedOnly(run, "payload");
+    }
+
+    /**
+     * {@code FUSE} keeps every value of the first row of a document, and {@code null} for a document without values.
+     * The fetch loads the same values. {@code 6} is in both branches, so its score is the highest.
+     */
+    public void testFuseFetchesMultiValuedAndMissingColumns() {
+        assumeQuerySnapshot();
+        String index = indexName + "_fuse_values";
+        assertAcked(
+            indicesAdmin().prepareCreate(index)
+                .setSettings(indexSettings(2, 0))
+                .setMapping("unique_sort", "type=long", "tags", "type=keyword", "sparse", "type=keyword", "empty", "type=keyword")
+        );
+        BulkRequestBuilder bulk = client().prepareBulk();
+        for (int i = 0; i < 10; i++) {
+            Object tags = i % 2 == 0 ? List.of("a" + i, "b" + i) : "a" + i;
+            if (i % 3 == 0) {
+                bulk.add(prepareIndex(index).setSource("unique_sort", i, "tags", tags, "sparse", "sparse-" + i));
+            } else {
+                bulk.add(prepareIndex(index).setSource("unique_sort", i, "tags", tags));
+            }
+        }
+        bulk.setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
+
+        Run run = runBoth(
+            "FROM "
+                + index
+                + " METADATA _id, _index, _score"
+                + " | FORK (WHERE unique_sort % 2 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " (WHERE unique_sort % 3 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " | FUSE"
+                + " | SORT _score DESC, unique_sort DESC"
+                + " | LIMIT 4"
+                + " | KEEP unique_sort, tags, sparse, empty"
+        );
+        assertThat(
+            run.rows(),
+            equalTo(
+                List.of(
+                    Arrays.asList(6L, List.of("a6", "b6"), "sparse-6", null),
+                    Arrays.asList(9L, "a9", "sparse-9", null),
+                    Arrays.asList(8L, List.of("a8", "b8"), null, null),
+                    Arrays.asList(4L, List.of("a4", "b4"), null, null)
+                )
+            )
+        );
+        assertFetched(run, 4);
+        assertFetchedOnly(run, "tags");
+        assertFetchedOnly(run, "sparse");
+    }
+
+    /**
+     * {@code FUSE} returns a {@code text} column as {@code keyword}, with the fetch as without it. {@code FUSE LINEAR}
+     * collects the rows of every branch before it scores them, and the {@code _doc} of each row waits with it.
+     */
+    public void testFuseFetchesATextColumn() {
+        assumeQuerySnapshot();
+        String index = createTextIndex();
+        Run run = runBoth(
+            "FROM "
+                + index
+                + " METADATA _id, _index, _score"
+                + " | FORK (WHERE MATCH(content, \"jumps\") | SORT unique_sort DESC | LIMIT 3)"
+                + " (WHERE unique_sort % 3 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " | FUSE LINEAR"
+                + " | SORT _score DESC, unique_sort DESC"
+                + " | LIMIT 4"
+                + " | KEEP unique_sort, content"
+        );
+        assertThat(run.columns(), equalTo(List.of("unique_sort:long", "content:keyword")));
+        assertThat(run.rows(), hasSize(4));
+        for (List<Object> row : run.rows()) {
+            String verb = (Long) row.getFirst() % 2 == 0 ? "jumps" : "sleeps";
+            assertThat(row.get(1), equalTo("The quick brown fox number " + row.getFirst() + " " + verb));
+        }
+        assertFetched(run, 4);
+        assertFetchedOnly(run, "content");
+    }
+
+    /**
+     * A {@code FIRST} under another name than its field. The fetch loads {@code payload} for the column {@code name}, and an
+     * {@code EVAL} after the cut adds a column named {@code payload}, which must not hide it.
+     */
+    public void testAStatsByDocumentFetchesAFirstUnderAnotherName() {
+        assumeQuerySnapshot();
+        Run run = runBoth(
+            "FROM "
+                + indexName
+                + " METADATA _id, _index"
+                + " | FORK (WHERE unique_sort % 2 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " (WHERE unique_sort % 3 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " | STATS name = FIRST(payload, null), unique_sort = MAX(unique_sort) BY _id, _index"
+                + " | SORT unique_sort DESC"
+                + " | LIMIT 4"
+                + " | EVAL payload = TO_UPPER(name)"
+                + " | KEEP unique_sort, name, payload"
+        );
+        assertThat(
+            run.rows(),
+            equalTo(
+                List.of(
+                    List.of(63L, "payload-63", "PAYLOAD-63"),
+                    List.of(62L, "payload-62", "PAYLOAD-62"),
+                    List.of(60L, "payload-60", "PAYLOAD-60"),
+                    List.of(58L, "payload-58", "PAYLOAD-58")
+                )
+            )
+        );
+        assertFetched(run, 4);
+        assertFetchedOnly(run, "payload");
     }
 
     public void testFetchesTheSyntheticSource() {
@@ -851,14 +1078,26 @@ public abstract class EsqlFetchPhaseTestCase extends AbstractEsqlIntegTestCase {
         return index;
     }
 
+    /** The fetch of a {@code FORK} reads the query's snapshot, which exists only behind its feature flag. */
+    protected static void assumeQuerySnapshot() {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+    }
+
     /**
      * Runs {@code query} with the fetch phase off and on, checks that both return the same columns and rows, and returns
      * the run with the fetch phase.
      */
     protected Run runBoth(String query) {
-        Run eager = runQuery(query, false);
+        return runBoth(query, Settings.EMPTY);
+    }
+
+    /**
+     * @param extraPragmas pragmas both runs add to the ones that keep the plans deterministic
+     */
+    protected Run runBoth(String query, Settings extraPragmas) {
+        Run eager = runQuery(query, false, extraPragmas);
         assertNotFetched(eager);
-        Run fetched = runQuery(query, true);
+        Run fetched = runQuery(query, true, extraPragmas);
         assertThat(fetched.columns(), equalTo(eager.columns()));
         assertThat(fetched.rows(), equalTo(eager.rows()));
         return fetched;
@@ -868,8 +1107,13 @@ public abstract class EsqlFetchPhaseTestCase extends AbstractEsqlIntegTestCase {
      * @param fetchPhase the {@code fetch_phase} pragma, {@code null} to follow the cluster setting
      */
     protected Run runQuery(String query, @Nullable Boolean fetchPhase) {
+        return runQuery(query, fetchPhase, Settings.EMPTY);
+    }
+
+    private Run runQuery(String query, @Nullable Boolean fetchPhase, Settings extraPragmas) {
         // one driver per shard keeps the shards and the node reduction of the plans deterministic
         Settings.Builder pragmas = Settings.builder()
+            .put(extraPragmas)
             .put(QueryPragmas.TASK_CONCURRENCY.getKey(), 1)
             .put(QueryPragmas.DATA_PARTITIONING.getKey(), "shard")
             .put(QueryPragmas.NODE_LEVEL_REDUCTION.getKey(), nodeLevelReduction);
@@ -881,7 +1125,7 @@ public abstract class EsqlFetchPhaseTestCase extends AbstractEsqlIntegTestCase {
             .profile(true);
         try (EsqlQueryResponse response = client().execute(EsqlQueryAction.INSTANCE, request).actionGet(1, TimeUnit.MINUTES)) {
             return new Run(
-                response.columns().stream().map(ColumnInfoImpl::name).toList(),
+                response.columns().stream().map(column -> column.name() + ":" + column.outputType()).toList(),
                 EsqlTestUtils.getValuesList(response),
                 response.profile().drivers()
             );

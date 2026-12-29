@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170388
+summary: Release listing memory per page in paged LIMIT scans
+type: bug

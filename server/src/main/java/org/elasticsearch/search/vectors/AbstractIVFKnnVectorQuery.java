@@ -184,8 +184,11 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
             }
         }
 
-        // Sharing a cutoff only helps when more than one leaf can search.
-        final SharedMinCompetitiveScore sharedScore = leavesWithField > 1 ? new SharedMinCompetitiveScore() : null;
+        // Sharing a cutoff only helps when more than one leaf can search. Post-filter delegates do not share one:
+        // PostFilterKnnQuery reads the un-merged per-leaf candidates, and those below a shared cutoff depend on leaf timing.
+        final SharedMinCompetitiveScore sharedScore = leavesWithField > 1 && postFilterDelegate == false
+            ? new SharedMinCompetitiveScore()
+            : null;
         // Also shared by the named slices a sliced query searches within a single leaf, so created even when only one
         // leaf has the field. Formats that do not transform the query, and byte queries, leave it unused, which costs
         // only this allocation.
@@ -237,7 +240,12 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
         // A post-filter delegate's pool is filtered before it is scored, so rescoring here would be thrown
         // away: PostFilterKnnQuery applies the exact pass afterwards through finalizeTopK instead.
         if (ivfQueryConfigResolver.isAutoCalibrate() && postFilterDelegate == false) {
-            return getAutoRescoreQuery(indexSearcher, approxTopN, k, mergeK);
+            Query rescoreQuery = getAutoRescoreQuery(indexSearcher, approxTopN, k, mergeK);
+            if (rescoreQuery != null) {
+                // The rescore query is never profiled, so count its exact comparisons here.
+                vectorOpsCount += topK.scoreDocs.length;
+            }
+            return rescoreQuery;
         }
         return approxTopN;
     }

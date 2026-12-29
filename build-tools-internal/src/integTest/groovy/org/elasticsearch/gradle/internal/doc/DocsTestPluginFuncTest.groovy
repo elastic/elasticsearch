@@ -43,7 +43,6 @@ class DocsTestPluginFuncTest extends AbstractGradleFuncTest {
         File docDir = new File(projectDir, 'doc')
         docDir.mkdirs()
         addSampleDoc(docDir)
-        buildApiRestrictionsDisabled = true
         disableConfigurationCache("DocsTestPlugin uses project references that are not configuration-cache safe")
 
         internalBuild()

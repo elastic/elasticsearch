@@ -10,19 +10,24 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 import org.apache.parquet.filter2.predicate.FilterPredicate;
 import org.apache.parquet.filter2.predicate.Operators;
 import org.apache.parquet.filter2.predicate.UserDefinedPredicate;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.internal.column.columnindex.ColumnIndex;
 import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
+import org.apache.parquet.schema.Type;
 import org.elasticsearch.compute.data.UninitializedArrays;
+import org.elasticsearch.core.Nullable;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Computes {@link RowRanges} from a Parquet {@link FilterPredicate} by evaluating per-page
@@ -101,6 +106,151 @@ final class ColumnIndexRowRangesComputer implements FilterPredicate.Visitor<RowR
         return result;
     }
 
+    /**
+     * Returns the dot-string column paths whose {@link ColumnIndex} and {@link OffsetIndex} this
+     * computer may consult to narrow page ranges for {@code predicate}. Returns an empty set when
+     * {@code predicate} always evaluates to {@link RowRanges#all(long)} (e.g. standalone
+     * {@link UserDefinedPredicate}s, {@link Operators.Not}, {@link Operators.NotIn}, or an
+     * {@link Operators.Or} with an unnarrowable branch), so callers can skip unused {@code ColumnIndex}
+     * prefetches and avoid marking {@code page_index_used}.
+     */
+    static Set<String> pageRangeColumns(@Nullable FilterPredicate predicate) {
+        if (predicate == null) {
+            return Set.of();
+        }
+        return predicate.accept(PageRangeColumnVisitor.INSTANCE);
+    }
+
+    /**
+     * Single source of truth for whether a leaf {@link FilterPredicate} can narrow page ranges in
+     * this visitor. Shared by {@link PageRangeColumnVisitor} and {@code ColumnIndexRowRangesComputer}
+     * so prefetch gating and page-range evaluation cannot drift.
+     */
+    static boolean narrowsLeaf(FilterPredicate leaf) {
+        return switch (leaf) {
+            case Operators.Eq<?> eq -> eq.getValue() != null;
+            case Operators.NotEq<?> notEq -> notEq.getValue() != null && (notEq.getValue() instanceof Double) == false;
+            case Operators.Lt<?> ignored -> true;
+            case Operators.LtEq<?> ignored -> true;
+            case Operators.Gt<?> ignored -> true;
+            case Operators.GtEq<?> ignored -> true;
+            case Operators.In<?> ignored -> true;
+            case Operators.NotIn<?> ignored -> false;
+            case Operators.Contains<?> ignored -> false;
+            case Operators.UserDefined<?, ?> ignored -> false;
+            case Operators.LogicalNotUserDefined<?, ?> ignored -> false;
+            case Operators.And ignored -> false;
+            case Operators.Or ignored -> false;
+            case Operators.Not ignored -> false;
+            default -> throw new AssertionError("Unexpected FilterPredicate: " + leaf.getClass());
+        };
+    }
+
+    private static final class PageRangeColumnVisitor implements FilterPredicate.Visitor<Set<String>> {
+
+        private static final PageRangeColumnVisitor INSTANCE = new PageRangeColumnVisitor();
+
+        private static Set<String> col(Operators.Column<?> column) {
+            return Set.of(column.getColumnPath().toDotString());
+        }
+
+        private static Set<String> leafColumn(FilterPredicate leaf, Operators.Column<?> column) {
+            return narrowsLeaf(leaf) ? col(column) : Set.of();
+        }
+
+        private static Set<String> union(Set<String> left, Set<String> right) {
+            if (left.isEmpty()) {
+                return right;
+            }
+            if (right.isEmpty()) {
+                return left;
+            }
+            Set<String> both = new HashSet<>(left);
+            both.addAll(right);
+            return both;
+        }
+
+        @Override
+        public <T extends Comparable<T>> Set<String> visit(Operators.Eq<T> eq) {
+            return leafColumn(eq, eq.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Set<String> visit(Operators.NotEq<T> notEq) {
+            return leafColumn(notEq, notEq.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Set<String> visit(Operators.Lt<T> lt) {
+            return leafColumn(lt, lt.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Set<String> visit(Operators.LtEq<T> ltEq) {
+            return leafColumn(ltEq, ltEq.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Set<String> visit(Operators.Gt<T> gt) {
+            return leafColumn(gt, gt.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Set<String> visit(Operators.GtEq<T> gtEq) {
+            return leafColumn(gtEq, gtEq.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Set<String> visit(Operators.In<T> in) {
+            return leafColumn(in, in.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Set<String> visit(Operators.NotIn<T> notIn) {
+            return leafColumn(notIn, notIn.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>> Set<String> visit(Operators.Contains<T> contains) {
+            return leafColumn(contains, contains.getColumn());
+        }
+
+        @Override
+        public Set<String> visit(Operators.And and) {
+            return union(and.getLeft().accept(this), and.getRight().accept(this));
+        }
+
+        @Override
+        public Set<String> visit(Operators.Or or) {
+            Set<String> left = or.getLeft().accept(this);
+            if (left.isEmpty()) {
+                return Set.of();
+            }
+            Set<String> right = or.getRight().accept(this);
+            if (right.isEmpty()) {
+                return Set.of();
+            }
+            return union(left, right);
+        }
+
+        @Override
+        public Set<String> visit(Operators.Not not) {
+            assert narrowsLeaf(not) == false;
+            return Set.of();
+        }
+
+        @Override
+        public <T extends Comparable<T>, U extends UserDefinedPredicate<T>> Set<String> visit(Operators.UserDefined<T, U> udp) {
+            return leafColumn(udp, udp.getColumn());
+        }
+
+        @Override
+        public <T extends Comparable<T>, U extends UserDefinedPredicate<T>> Set<String> visit(Operators.LogicalNotUserDefined<T, U> udp) {
+            assert narrowsLeaf(udp) == false;
+            return Set.of();
+        }
+    }
+
     private RowRanges all() {
         return RowRanges.all(rowGroupRowCount);
     }
@@ -109,25 +259,22 @@ final class ColumnIndexRowRangesComputer implements FilterPredicate.Visitor<RowR
 
     @Override
     public <T extends Comparable<T>> RowRanges visit(Operators.Eq<T> eq) {
-        T value = eq.getValue();
-        if (value == null) {
+        if (narrowsLeaf(eq) == false) {
             return all();
         }
+        T value = eq.getValue();
         return evaluateLeaf(eq.getColumn(), (min, max, cmp) -> cmp.compare(min, value) <= 0 && cmp.compare(value, max) <= 0);
     }
 
     @Override
     public <T extends Comparable<T>> RowRanges visit(Operators.NotEq<T> notEq) {
-        T value = notEq.getValue();
-        if (value == null) {
-            return all();
-        }
         // Parquet min/max skip NaN. A DOUBLE page with min == max == literal can still hold
         // NaN rows, and NaN != literal is true. Pruning it would drop those rows; keep every
         // DOUBLE page and let late-mat / FilterExec drop the rest.
-        if (value instanceof Double) {
+        if (narrowsLeaf(notEq) == false) {
             return all();
         }
+        T value = notEq.getValue();
         // A page survives NotEq(value) unless every non-null value on the page equals `value`,
         // i.e. min == max == value. Null rows also fail NotEq (NULL != X is NULL/false), so
         // when min == max == value all rows on the page can be pruned safely.
@@ -136,30 +283,45 @@ final class ColumnIndexRowRangesComputer implements FilterPredicate.Visitor<RowR
 
     @Override
     public <T extends Comparable<T>> RowRanges visit(Operators.Lt<T> lt) {
+        if (narrowsLeaf(lt) == false) {
+            return all();
+        }
         T value = lt.getValue();
         return evaluateLeaf(lt.getColumn(), (min, max, cmp) -> cmp.compare(min, value) < 0);
     }
 
     @Override
     public <T extends Comparable<T>> RowRanges visit(Operators.LtEq<T> ltEq) {
+        if (narrowsLeaf(ltEq) == false) {
+            return all();
+        }
         T value = ltEq.getValue();
         return evaluateLeaf(ltEq.getColumn(), (min, max, cmp) -> cmp.compare(min, value) <= 0);
     }
 
     @Override
     public <T extends Comparable<T>> RowRanges visit(Operators.Gt<T> gt) {
+        if (narrowsLeaf(gt) == false) {
+            return all();
+        }
         T value = gt.getValue();
         return evaluateLeaf(gt.getColumn(), (min, max, cmp) -> cmp.compare(max, value) > 0);
     }
 
     @Override
     public <T extends Comparable<T>> RowRanges visit(Operators.GtEq<T> gtEq) {
+        if (narrowsLeaf(gtEq) == false) {
+            return all();
+        }
         T value = gtEq.getValue();
         return evaluateLeaf(gtEq.getColumn(), (min, max, cmp) -> cmp.compare(max, value) >= 0);
     }
 
     @Override
     public <T extends Comparable<T>> RowRanges visit(Operators.In<T> in) {
+        if (narrowsLeaf(in) == false) {
+            return all();
+        }
         return evaluateLeaf(in.getColumn(), (min, max, cmp) -> {
             for (T val : in.getValues()) {
                 if (val != null && cmp.compare(min, val) <= 0 && cmp.compare(val, max) <= 0) {
@@ -172,11 +334,13 @@ final class ColumnIndexRowRangesComputer implements FilterPredicate.Visitor<RowR
 
     @Override
     public <T extends Comparable<T>> RowRanges visit(Operators.NotIn<T> notIn) {
+        assert narrowsLeaf(notIn) == false;
         return all();
     }
 
     @Override
     public <T extends Comparable<T>> RowRanges visit(Operators.Contains<T> contains) {
+        assert narrowsLeaf(contains) == false;
         return all();
     }
 
@@ -201,16 +365,19 @@ final class ColumnIndexRowRangesComputer implements FilterPredicate.Visitor<RowR
         // Conservative: complement of page-level ranges loses rows from mixed pages.
         // A page kept by the inner predicate may also contain non-matching rows; dropping
         // it via complement() silently loses those rows, violating the "never fewer" contract.
+        assert narrowsLeaf(not) == false;
         return all();
     }
 
     @Override
     public <T extends Comparable<T>, U extends UserDefinedPredicate<T>> RowRanges visit(Operators.UserDefined<T, U> udp) {
+        assert narrowsLeaf(udp) == false;
         return all();
     }
 
     @Override
     public <T extends Comparable<T>, U extends UserDefinedPredicate<T>> RowRanges visit(Operators.LogicalNotUserDefined<T, U> udp) {
+        assert narrowsLeaf(udp) == false;
         return all();
     }
 
@@ -226,7 +393,7 @@ final class ColumnIndexRowRangesComputer implements FilterPredicate.Visitor<RowR
      * Builds RowRanges from the pages whose min/max satisfy the predicate.
      */
     private <T extends Comparable<T>> RowRanges evaluateLeaf(Operators.Column<T> column, PagePredicate<T> predicate) {
-        String columnPath = column.getColumnPath().toDotString();
+        ColumnPath columnPath = column.getColumnPath();
         ColumnIndex ci = metadata.getColumnIndex(rowGroupOrdinal, columnPath);
         OffsetIndex oi = metadata.getOffsetIndex(rowGroupOrdinal, columnPath);
         if (ci == null || oi == null) {
@@ -235,16 +402,21 @@ final class ColumnIndexRowRangesComputer implements FilterPredicate.Visitor<RowR
 
         // Resolve the file-level primitive type from the captured MessageType so decodeValue can
         // pick the right reader (FLOAT vs DOUBLE) and reject non-native DOUBLE backings (DECIMAL,
-        // Float16) instead of misreading the raw bytes. Uses the same containsField + getType
-        // idiom as ParquetPushedExpressions#buildDatetimePredicate, which is correct for ESQL's
-        // current flat-column pushdown surface (all leaf columns are top-level). When the column
-        // is absent (e.g. legacy metadata built without a schema, or a path not in the file), we
-        // fall back to keeping all rows so FilterExec rechecks per-row.
+        // Float16) instead of misreading the raw bytes. Lookup by exact ColumnPath segments keeps
+        // nested leaves (including fields whose names contain dots) and colliding literal "a.b" vs
+        // nested "a"."b" columns distinct. When the column is absent (e.g. legacy metadata built
+        // without a schema, or a path not in the file), we fall back to keeping all rows so
+        // FilterExec rechecks per-row.
         MessageType schema = metadata.schema();
-        if (schema.containsField(columnPath) == false) {
+        String[] pathSegments = columnPath.toArray();
+        if (schema.containsPath(pathSegments) == false) {
             return all();
         }
-        PrimitiveType primitive = schema.getType(columnPath).asPrimitiveType();
+        Type schemaType = schema.getType(pathSegments);
+        if (schemaType.isPrimitive() == false) {
+            return all();
+        }
+        PrimitiveType primitive = schemaType.asPrimitiveType();
         Comparator<T> cmp = comparatorFor(column.getColumnType(), primitive);
 
         int pageCount = oi.getPageCount();

@@ -1,10 +1,11 @@
-import type { FailureKind, FlakinessReport } from "./junit-reports-analyzer.ts";
+import type { FailureKind, FlakinessReport, TestSummary } from "./junit-reports-analyzer.ts";
 
 // Buildkite rejects annotation bodies larger than ~1 MiB.
 const MAX_FAILING_ROWS = 100;
 const MAX_EXAMPLE_MESSAGES = 25;
 const MAX_MESSAGE_CHARS = 400;
 const MAX_TEMP_DIR_EXHAUSTED_CLASSES = 10;
+const MAX_ITERATION_DEPENDENT_NAMES = 10;
 const MAX_ANNOTATION_BYTES = 900_000;
 const TRUNCATION_MARKER = "\n\n_Annotation truncated to stay under the Buildkite size limit._";
 
@@ -26,6 +27,23 @@ function summarizeKinds(kinds: FailureKind[]): string {
     counts.set(k, (counts.get(k) ?? 0) + 1);
   }
   return [...counts.entries()].map(([k, n]) => (n > 1 ? `${k} x${n}` : k)).join(", ");
+}
+
+// Names the rows of a table that look broken by state an earlier iteration left behind, or nothing.
+function iterationDependentNote(rows: TestSummary[]): string[] {
+  const flagged = rows.filter((t) => t.iterationDependent === true);
+  if (flagged.length === 0) return [];
+  const shown = flagged.slice(0, MAX_ITERATION_DEPENDENT_NAMES).map((t) => `> - \`${t.className}.${t.method}\``);
+  if (flagged.length > shown.length) {
+    shown.push(`> - and ${flagged.length - shown.length} more`);
+  }
+  return [
+    "",
+    "> In each run, these tests passed their first iteration and never passed again:",
+    ...shown,
+    ">",
+    "> That usually means a test leaves something behind, such as an index or a static field, and is broken rather than flaky. Running it with `-Dtests.iters=2` should reproduce the failure.",
+  ];
 }
 
 export function renderMarkdown(report: FlakinessReport, buildFailed = false, inputProblems: string[] = []): string {
@@ -94,6 +112,7 @@ export function renderMarkdown(report: FlakinessReport, buildFailed = false, inp
         `_Showing ${realRows.length} of ${real.length} failing tests; full data in the flakiness-outcomes.json artifact and job logs._`
       );
     }
+    lines.push(...iterationDependentNote(realRows));
   } else {
     lines.push("_No real failures recorded._");
   }
@@ -110,6 +129,7 @@ export function renderMarkdown(report: FlakinessReport, buildFailed = false, inp
       lines.push("");
       lines.push(`_Showing ${exemptedRows.length} of ${exempted.length} failing tests on the non-blocking list; see job logs._`);
     }
+    lines.push(...iterationDependentNote(exemptedRows));
   }
 
   // Real failures first, so the message cap drops exempted examples before real ones.

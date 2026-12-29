@@ -26,9 +26,12 @@ import java.util.concurrent.atomic.LongAdder;
  */
 final class QueryCircuitBreaker implements CircuitBreaker {
     private final CircuitBreaker parent;
-    private final AtomicLong used = new AtomicLong();
+    private final Object stateLock = new Object();
+    private volatile long used;
+    private long ticket;
     private final AtomicLong peak = new AtomicLong();
     private final LongAdder totalMemory;
+    private final LongAdder effectiveMemory;
     private final Runnable onReleased;
 
     /**
@@ -36,8 +39,18 @@ final class QueryCircuitBreaker implements CircuitBreaker {
      * @param onReleased called when a release leaves the query with no bytes
      */
     QueryCircuitBreaker(CircuitBreaker parent, LongAdder totalMemory, Runnable onReleased) {
+        this(parent, totalMemory, new LongAdder(), onReleased);
+    }
+
+    /**
+     * @param totalMemory     the bytes every query on the node holds
+     * @param effectiveMemory the node-wide sum of {@code max(ticket, used)} across all queries
+     * @param onReleased      called when a release leaves the query with no bytes
+     */
+    QueryCircuitBreaker(CircuitBreaker parent, LongAdder totalMemory, LongAdder effectiveMemory, Runnable onReleased) {
         this.parent = parent;
         this.totalMemory = totalMemory;
+        this.effectiveMemory = effectiveMemory;
         this.onReleased = onReleased;
     }
 
@@ -80,11 +93,39 @@ final class QueryCircuitBreaker implements CircuitBreaker {
         }
     }
 
+    /**
+     * Updates this query's reserved ticket bytes and adjusts {@link #effectiveMemory} atomically with {@link #used}.
+     */
+    void setTicket(long ticketBytes) {
+        synchronized (stateLock) {
+            long prevEffective = Math.max(ticket, used);
+            ticket = ticketBytes;
+            long delta = Math.max(ticket, used) - prevEffective;
+            if (delta != 0) {
+                effectiveMemory.add(delta);
+            }
+        }
+    }
+
     private void add(long bytes) {
-        long current = used.addAndGet(bytes);
-        totalMemory.add(bytes);
+        if (bytes < 0) {
+            // Debit totalMemory before updating used so every concurrent release's adder debit
+            // happens-before the used update that reaches 0 and triggers onReleased.
+            totalMemory.add(bytes);
+        }
+        final long current;
+        synchronized (stateLock) {
+            long prevEffective = Math.max(ticket, used);
+            current = used + bytes;
+            used = current;
+            long delta = Math.max(ticket, current) - prevEffective;
+            if (delta != 0) {
+                effectiveMemory.add(delta);
+            }
+        }
         assert current >= 0 : "the query released more than it charged: " + current;
         if (bytes > 0) {
+            totalMemory.add(bytes);
             updatePeak(current);
         } else if (bytes < 0 && current == 0) {
             onReleased.run();
@@ -102,7 +143,7 @@ final class QueryCircuitBreaker implements CircuitBreaker {
      * The bytes the query holds on this node.
      */
     long usedBytes() {
-        return used.get();
+        return used;
     }
 
     /**

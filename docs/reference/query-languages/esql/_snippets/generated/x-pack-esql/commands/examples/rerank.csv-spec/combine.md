@@ -7,12 +7,12 @@ FROM books METADATA _score
 | LIMIT 100
 | RERANK rerank_score = "hobbit" ON title, description WITH { "inference_id" : "test_reranker" }
 | EVAL original_score = _score, combined_score = rerank_score + original_score
-| SORT combined_score
+| SORT combined_score DESC
 | LIMIT 3
 ```
 
-| title:text | combined_score:double | rerank_score:double |
-| --- | --- | --- |
-| The Lord of the Rings Poster Collection: Six Paintings by Alan Lee (No. 1) | 0.7976278 | 0.125 |
-| A Middle English Reader and Vocabulary | 1.043297 | 0.07692308 |
-| FINAL WITNESS | 1.405817 | 0.07692308 |
+| title:text | original_score:double | rerank_score:double | combined_score:double |
+| --- | --- | --- | --- |
+| Poems from the Hobbit | 4.573723316192627 | 0.0476190485060215 | 4.6213423646986485 |
+| The Lord of the Rings - Boxed Set | 3.986159563064575 | 0.03030303120613098 | 4.016462594270706 |
+| Letters of J R R Tolkien | 3.4743731021881104 | 0.0416666679084301 | 3.5160397700965405 |

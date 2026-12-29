@@ -296,6 +296,18 @@ public class RemoteClusterSecurityDataStreamEsqlRcs1IT extends AbstractRemoteClu
     }
 
     static void doTestDataStreamsWithFlsAndDls() throws IOException {
+        for (String alias : List.of("alias-foo", "alias-*")) {
+            // the role of the alias lets one of the two documents through
+            assertMap(
+                entityAsMap(
+                    runESQLCommandAgainstQueryCluster(
+                        "logs_foo_after_2021_alias",
+                        "FROM my_remote_cluster:" + alias + " | INLINE STATS c = COUNT(*) | STATS rows = COUNT(*), c = MAX(c)"
+                    )
+                ),
+                matchesMap().extraOk().entry("values", matchesList().item(matchesList().item(1).item(1)))
+            );
+        }
         // DLS
         MapMatcher twoResults = matchesMap().extraOk().entry("values", matchesList().item(matchesList().item(2)));
         MapMatcher oneResult = matchesMap().extraOk().entry("values", matchesList().item(matchesList().item(1)));

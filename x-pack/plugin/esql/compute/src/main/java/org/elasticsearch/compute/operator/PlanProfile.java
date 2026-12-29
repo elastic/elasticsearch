@@ -38,6 +38,10 @@ public record PlanProfile(
     @Nullable String phaseKind
 ) implements Writeable, ToXContentObject {
 
+    public PlanProfile {
+        planTimeProfile = planTimeProfile == null ? null : planTimeProfile.snapshot();
+    }
+
     public static final ProfileSchema<PlanProfile> PROFILE_SCHEMA = ProfileSchema.of(PlanProfile.class, (builder, value, params) -> {
         builder.startObject();
         builder.field("description", value.description);

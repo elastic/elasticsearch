@@ -7,17 +7,17 @@
 
 package org.elasticsearch.xpack.esql.parser;
 
-import org.elasticsearch.Build;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.logging.LoggerMessageFormat;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.xpack.eql.parser.EqlQueryIntrospection;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
-import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedMetadataAttributeExpression;
-import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.InSubquery;
 import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.Keep;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedEqlRelation;
 import org.elasticsearch.xpack.ql.InvalidArgumentException;
 import org.elasticsearch.xpack.ql.QlClientException;
@@ -34,26 +34,17 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsIdentifier;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsPattern;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
-import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
-import static org.hamcrest.Matchers.startsWith;
 
 /**
  * Tests for parsing the {@code EQL "<query>"} source command into an {@link UnresolvedEqlRelation}.
- *
- * <p>The {@code EQL} grammar surface is gated to snapshot builds via
- * {@link EsqlCapabilities.Cap#EQL_COMMAND}, which the grammar predicates read directly; each parsing
- * test asserts that snapshot precondition, and the release-build rejection is covered by
- * {@link #testEqlCommandUnavailableOnRealReleaseBuild}.
  */
 public class EqlCommandParsingTests extends AbstractStatementParserTests {
 
     public void testEventQuery() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         var plan = query("EQL logs-* \"process where true\"");
 
         UnresolvedEqlRelation eql = as(plan, UnresolvedEqlRelation.class);
@@ -65,8 +56,6 @@ public class EqlCommandParsingTests extends AbstractStatementParserTests {
     }
 
     public void testSequenceQuery() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         var plan = query("EQL logs-* \"sequence [process where true] [network where true]\"");
 
         UnresolvedEqlRelation eql = as(plan, UnresolvedEqlRelation.class);
@@ -76,8 +65,6 @@ public class EqlCommandParsingTests extends AbstractStatementParserTests {
     }
 
     public void testSampleQuery() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         UnresolvedEqlRelation eql = as(
             query("EQL logs-* \"sample by category [process where true] [network where true]\""),
             UnresolvedEqlRelation.class
@@ -87,8 +74,6 @@ public class EqlCommandParsingTests extends AbstractStatementParserTests {
     }
 
     public void testExplicitLimitOnSequence() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         UnresolvedEqlRelation eql = as(
             query("EQL logs-* \"sequence [process where true] [network where true] | tail 2\""),
             UnresolvedEqlRelation.class
@@ -98,8 +83,6 @@ public class EqlCommandParsingTests extends AbstractStatementParserTests {
     }
 
     public void testStringQueryParameter() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         String sequence = "sequence [process where true] [network where true] | tail 2";
         UnresolvedEqlRelation named = as(
             query("EQL logs-* ?q", new QueryParams(List.of(paramAsConstant("q", sequence)))),
@@ -118,8 +101,6 @@ public class EqlCommandParsingTests extends AbstractStatementParserTests {
     }
 
     public void testNonStringQueryParameterRejected() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         String error = "line 1:12: Query parameter [{}] must be a string to be used as an EQL query, found [{}]";
         expectError("EQL logs-* ?", List.of(paramAsConstant(null, 5)), LoggerMessageFormat.format(null, error, "?", "integer"));
         expectError("EQL logs-* ?q", List.of(paramAsConstant("q", null)), LoggerMessageFormat.format(null, error, "?q", "null"));
@@ -133,29 +114,19 @@ public class EqlCommandParsingTests extends AbstractStatementParserTests {
     }
 
     public void testUnknownQueryParameterReported() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         expectError("EQL logs-* ?q", List.of(paramAsConstant("p", "process where true")), "Unknown query parameter [q]");
     }
 
     public void testMalformedEqlQueryReportsTheEqlParserError() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         expectError("EQL logs-* \"process where\"", expectedEqlParserError("process where", "1:14"));
-        ParsingException samplePipe = expectThrows(
-            ParsingException.class,
-            () -> query("EQL logs-* \"sample by c [a where true] [b where true] | head 2\"")
+        expectError(
+            "EQL logs-* \"sample by c [a where true] [b where true] | head 2\"",
+            "line 1:12: cannot parse EQL query [sample by c [a where true] [b where true] | head 2]: "
+                + "line 1:43 of the EQL query: Samples do not support pipes yet"
         );
-        assertThat(
-            samplePipe.getMessage(),
-            startsWith("line 1:12: cannot parse EQL query [sample by c [a where true] [b where true] | head 2]: line 1:")
-        );
-        assertThat(samplePipe.getMessage(), endsWith(" of the EQL query: Samples do not support pipes yet"));
     }
 
     public void testEqlParserErrorWithoutAPositionIsReportedWithoutOne() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         expectError(
             "EQL logs-* \"sample by c [a where true] ![b where true]\"",
             "line 1:12: cannot parse EQL query [sample by c [a where true] ![b where true]]: "
@@ -164,15 +135,11 @@ public class EqlCommandParsingTests extends AbstractStatementParserTests {
     }
 
     public void testEqlParserErrorPositionIsRelativeToTheEqlQuery() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         String eql = "process where\nx ==";
         expectError("EQL logs-* ?q", List.of(paramAsConstant("q", eql)), expectedEqlParserError(eql, "2:5"));
     }
 
     public void testInvalidLikeEscapeInEqlQueryKeepsItsMessage() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         for (String eql : List.of("process where x like \"\\u{01}\"", "process where x like~ \"\\u{01}\"")) {
             expectThrows(InvalidArgumentException.class, () -> EqlQueryIntrospection.inspect(eql));
             expectError(
@@ -186,8 +153,6 @@ public class EqlCommandParsingTests extends AbstractStatementParserTests {
     }
 
     public void testInternalEqlParserFailureIsAServerError() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         RuntimeException failure = expectThrows(RuntimeException.class, () -> EqlQueryIntrospection.inspect("process where x like null"));
         assertThat(failure, not(instanceOf(QlClientException.class)));
         RuntimeException e = expectThrows(RuntimeException.class, () -> query("EQL logs-* \"process where x like null\""));
@@ -196,8 +161,6 @@ public class EqlCommandParsingTests extends AbstractStatementParserTests {
     }
 
     public void testEqlParseErrorsKeepTheEsqlPositionAsTheOnlyMarker() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         for (String eql : List.of("process where", "sample by c [a where true] ![b where true]", "process where x like \"\\u{01}\"")) {
             QueryParams params = new QueryParams(List.of(paramAsConstant("q", eql)));
             ParsingException e = expectThrows(ParsingException.class, () -> query("EQL logs-* ?q", params));
@@ -216,8 +179,6 @@ public class EqlCommandParsingTests extends AbstractStatementParserTests {
     }
 
     public void testMultipleIndexPatterns() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         var plan = query("EQL logs-a,logs-b \"process where true\"");
 
         UnresolvedEqlRelation eql = as(plan, UnresolvedEqlRelation.class);
@@ -225,8 +186,6 @@ public class EqlCommandParsingTests extends AbstractStatementParserTests {
     }
 
     public void testQuotedAndTripleQuotedIndexPattern() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         // The EQL leading pattern reuses FROM's full indexPattern grammar, so quoted and triple-quoted forms parse
         // the same way — the quotes are stripped to the bare pattern string.
         assertEqlIndexPattern("logs-2026,logs-old", "\"logs-2026\",\"logs-old\"");
@@ -234,23 +193,18 @@ public class EqlCommandParsingTests extends AbstractStatementParserTests {
     }
 
     public void testDateMathIndexPattern() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         // Date-math index expressions flow through unchanged, exactly as for FROM.
         assertEqlIndexPattern("<logstash-{now/d}>", "<logstash-{now/d}>");
         assertEqlIndexPattern("<logstash-{now/M{yyyy.MM}}>", "<logstash-{now/M{yyyy.MM}}>");
     }
 
     public void testRemoteClusterIndexPattern() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         // Cross-cluster (cluster:index) patterns parse; the analyzer/EQL engine handle remote resolution downstream.
         assertEqlIndexPattern("cluster:logs", "cluster:logs");
         assertEqlIndexPattern("cluster*:logs-*", "cluster*:logs-*");
     }
 
     public void testSelectorIndexPattern() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
         assumeTrue("requires index component selectors", EsqlCapabilities.Cap.INDEX_COMPONENT_SELECTORS.isEnabled());
 
         // Component selectors (::data / ::failures) parse on the EQL leading pattern the same as FROM.
@@ -259,8 +213,6 @@ public class EqlCommandParsingTests extends AbstractStatementParserTests {
     }
 
     public void testInvalidIndexPatternRejected() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         // A fully-quoted pattern with an invalid character is a semantic error, not a silent misbind into the EQL engine.
         expectError(
             "EQL \"index|pattern\" \"process where true\"",
@@ -269,8 +221,6 @@ public class EqlCommandParsingTests extends AbstractStatementParserTests {
     }
 
     public void testQuotedQueryWithoutPatternFailsToParse() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         // The grammar requires a query string AFTER the leading pattern, so a lone quoted string binds as the index
         // pattern and the missing query is a parse error — the quoted query is never silently consumed as the pattern.
         ParsingException e = expectThrows(ParsingException.class, () -> query("EQL \"process where true\""));
@@ -284,38 +234,30 @@ public class EqlCommandParsingTests extends AbstractStatementParserTests {
     }
 
     public void testMetadataParsesIntoRelation() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         var plan = query("EQL logs-* \"process where true\" METADATA _index");
 
         UnresolvedEqlRelation eql = as(plan, UnresolvedEqlRelation.class);
         assertThat(eql.metadataFields(), hasSize(1));
-        NamedExpression index = eql.metadataFields().get(0);
-        assertThat(index, instanceOf(MetadataAttribute.class));
-        assertThat(index.name(), equalTo("_index"));
-        assertThat(index.dataType(), equalTo(DataType.KEYWORD));
+        // The parser leaves the name unresolved; the analyzer types it.
+        UnresolvedMetadataAttributeExpression index = as(eql.metadataFields().get(0), UnresolvedMetadataAttributeExpression.class);
+        assertThat(index.pattern(), equalTo("_index"));
     }
 
     public void testMetadataMultipleFieldsKeepDeclaredOrder() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         var plan = query("EQL logs-* \"process where true\" METADATA _source, _id, _index");
 
         UnresolvedEqlRelation eql = as(plan, UnresolvedEqlRelation.class);
-        assertThat(eql.metadataFields().stream().map(NamedExpression::name).toList(), contains("_source", "_id", "_index"));
+        assertThat(eql.metadataFields().stream().map(MetadataAttribute::metadataName).toList(), contains("_source", "_id", "_index"));
     }
 
     public void testMetadataDuplicateFieldRejected() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         ParsingException e = expectThrows(ParsingException.class, () -> query("EQL logs-* \"process where true\" METADATA _id, _id"));
         assertThat(e.getMessage(), containsString("metadata field [_id] already declared"));
     }
 
     public void testMetadataUnknownNameParsesUnresolved() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
-        // The parser accepts any name; the analyzer decides what the EQL delegate can populate (message parity with FROM).
+        // The parser accepts any name and leaves each unresolved, a known one included (see testMetadataParsesIntoRelation); the
+        // analyzer decides what the EQL delegate can populate (message parity with FROM).
         var plan = query("EQL logs-* \"process where true\" METADATA _bogus");
 
         UnresolvedEqlRelation eql = as(plan, UnresolvedEqlRelation.class);
@@ -324,25 +266,19 @@ public class EqlCommandParsingTests extends AbstractStatementParserTests {
     }
 
     public void testMetadataWithOptionsCombined() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         var plan = query("EQL logs-* \"process where true\" METADATA _id WITH { \"size\": 5 }");
 
         UnresolvedEqlRelation eql = as(plan, UnresolvedEqlRelation.class);
-        assertThat(eql.metadataFields().stream().map(NamedExpression::name).toList(), contains("_id"));
+        assertThat(eql.metadataFields().stream().map(MetadataAttribute::metadataName).toList(), contains("_id"));
         assertThat(eql.options().get("size"), equalTo(5));
     }
 
     public void testMetadataAfterWithFailsToParse() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         // Grammar order is METADATA before WITH; the reverse must not parse.
         expectThrows(ParsingException.class, () -> query("EQL logs-* \"process where true\" WITH { \"size\": 5 } METADATA _id"));
     }
 
     public void testWithOptions() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         var plan = query("EQL logs-* \"process where true\" WITH { \"size\": 100 }");
 
         UnresolvedEqlRelation eql = as(plan, UnresolvedEqlRelation.class);
@@ -353,8 +289,6 @@ public class EqlCommandParsingTests extends AbstractStatementParserTests {
     }
 
     public void testWithOversizedUnsignedLongSizeRejected() {
-        assumeTrue("requires snapshot builds", Build.current().isSnapshot());
-
         // 2^63 folds to an unsigned_long literal stored biased (raw long 0); it must be rejected as out-of-range at
         // parse — not silently wrapped to size 0, which would present an empty result as complete.
         ParsingException e = expectThrows(
@@ -365,21 +299,15 @@ public class EqlCommandParsingTests extends AbstractStatementParserTests {
         assertThat(e.getMessage(), containsString("9223372036854775808"));
     }
 
-    /**
-     * Regression guard mirroring {@code IcebergParsingTests#testExternalCommandUnavailableOnRealReleaseBuild}:
-     * only meaningfully executes on a genuine release build (e.g. {@code -Dbuild.snapshot=false}), where it
-     * asserts the {@code EQL} grammar surface is rejected.
-     */
-    public void testEqlCommandUnavailableOnRealReleaseBuild() {
-        assumeFalse("only exercises the real release-build gate", Build.current().isSnapshot());
-
-        assertFalse(
-            "EQL command capability must not be reported as enabled on a release build",
-            EsqlCapabilities.Cap.EQL_COMMAND.isEnabled()
+    public void testEqlCommandParsesOnReleaseBuilds() {
+        EsqlParser releaseParser = new EsqlParser(new EsqlConfig(false, TEST_FUNCTION_REGISTRY));
+        as(releaseParser.parseQuery("EQL logs-* \"process where true\""), UnresolvedEqlRelation.class);
+        as(releaseParser.parseQuery("FROM (EQL logs-* \"process where true\")"), UnresolvedEqlRelation.class);
+        Filter filter = as(
+            releaseParser.parseQuery("FROM idx | WHERE pid IN (EQL logs-* \"process where true\" | KEEP pid)"),
+            Filter.class
         );
-
-        EsqlParser prodParser = new EsqlParser(new EsqlConfig(TEST_FUNCTION_REGISTRY));
-        ParsingException pe = expectThrows(ParsingException.class, () -> prodParser.createStatement("EQL \"process where true\""));
-        assertThat(pe.getMessage(), containsString("line 1:1:"));
+        Keep keep = as(as(filter.condition(), InSubquery.class).subquery(), Keep.class);
+        as(keep.child(), UnresolvedEqlRelation.class);
     }
 }

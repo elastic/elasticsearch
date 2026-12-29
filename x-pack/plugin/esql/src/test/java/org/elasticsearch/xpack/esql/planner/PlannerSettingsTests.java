@@ -11,10 +11,12 @@ import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.HashSet;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItems;
 import static org.mockito.Mockito.mock;
@@ -56,5 +58,38 @@ public class PlannerSettingsTests extends ESTestCase {
         PlannerSettings updated = holder.get();
         assertThat(updated.partialEmitKeysThreshold(), equalTo(12_345));
         assertThat("the time-series chunk rows updates independently", updated.timeSeriesTargetChunkRows(), equalTo(999));
+    }
+
+    public void testWideRowPageSizeUpdates() {
+        int initial = between(0, 10_000);
+        ClusterSettings clusterSettings = new ClusterSettings(
+            Settings.builder().put(PlannerSettings.WIDE_ROW_PAGE_SIZE.getKey(), initial).build(),
+            new HashSet<>(PlannerSettings.settings())
+        );
+        // ClusterService is mocked because the Holder only reads getClusterSettings().
+        ClusterService clusterService = mock(ClusterService.class);
+        when(clusterService.getClusterSettings()).thenReturn(clusterSettings);
+        PlannerSettings.Holder holder = new PlannerSettings.Holder(clusterService);
+        assertThat(holder.get().wideRowPageSize(), equalTo(initial));
+
+        clusterSettings.applySettings(Settings.builder().put(PlannerSettings.WIDE_ROW_PAGE_SIZE.getKey(), 0).build());
+        assertThat(holder.get().wideRowPageSize(), equalTo(0));
+
+        clusterSettings.applySettings(
+            Settings.builder()
+                .put(PlannerSettings.WIDE_ROW_PAGE_SIZE.getKey(), 0)
+                .put(PlannerSettings.PARTIAL_AGGREGATION_EMIT_KEYS_THRESHOLD.getKey(), 12_345)
+                .build()
+        );
+        assertThat(holder.get().partialEmitKeysThreshold(), equalTo(12_345));
+        assertThat("other settings keep the value", holder.get().wideRowPageSize(), equalTo(0));
+    }
+
+    public void testValuesLoadingJumboSizeRejectsNonPositive() {
+        Setting<ByteSizeValue> setting = PlannerSettings.VALUES_LOADING_JUMBO_SIZE;
+        Settings settings = Settings.builder().put(setting.getKey(), randomFrom("0b", "0%", "-1")).build();
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> setting.get(settings));
+        assertThat(e.getMessage(), containsString("must be greater than zero"));
+        assertThat(setting.get(Settings.builder().put(setting.getKey(), "1b").build()), equalTo(ByteSizeValue.ofBytes(1)));
     }
 }

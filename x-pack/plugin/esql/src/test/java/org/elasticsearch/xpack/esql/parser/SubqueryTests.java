@@ -11,8 +11,8 @@ import org.elasticsearch.common.logging.LoggerMessageFormat;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
-import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedMetadataAttributeExpression;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
@@ -1030,7 +1030,7 @@ public class SubqueryTests extends AbstractStatementParserTests {
         Aggregate aggregate = as(plan, Aggregate.class);
         UnresolvedMetadata outerUnresolvedMetadata = as(aggregate.child(), UnresolvedMetadata.class);
         assertEquals(1, outerUnresolvedMetadata.metadataFields().size());
-        assertEquals("_index", as(outerUnresolvedMetadata.metadataFields().get(0), MetadataAttribute.class).name());
+        assertEquals("_index", as(outerUnresolvedMetadata.metadataFields().get(0), UnresolvedMetadataAttributeExpression.class).pattern());
         UnionAll unionAll = as(outerUnresolvedMetadata.child(), UnionAll.class);
         List<LogicalPlan> children = unionAll.children();
         assertEquals(2, children.size());
@@ -1039,14 +1039,14 @@ public class SubqueryTests extends AbstractStatementParserTests {
         assertEquals(unquoteIndexPattern(indexPattern1), mainRelation.indexPattern().indexPattern());
         List<NamedExpression> metadata = mainRelation.metadataFields();
         assertEquals(1, metadata.size());
-        MetadataAttribute metadataAttribute = as(metadata.get(0), MetadataAttribute.class);
-        assertEquals("_index", metadataAttribute.name());
+        UnresolvedMetadataAttributeExpression metadataAttribute = as(metadata.get(0), UnresolvedMetadataAttributeExpression.class);
+        assertEquals("_index", metadataAttribute.pattern());
         // subquery1
         Subquery subquery = as(children.get(1), Subquery.class);
         Filter filter = as(subquery.plan(), Filter.class);
         UnresolvedMetadata innerUnresolvedMetadata = as(filter.child(), UnresolvedMetadata.class);
         assertEquals(1, innerUnresolvedMetadata.metadataFields().size());
-        assertEquals("_score", as(innerUnresolvedMetadata.metadataFields().get(0), MetadataAttribute.class).name());
+        assertEquals("_score", as(innerUnresolvedMetadata.metadataFields().get(0), UnresolvedMetadataAttributeExpression.class).pattern());
         unionAll = as(innerUnresolvedMetadata.child(), UnionAll.class);
         children = unionAll.children();
         assertEquals(2, children.size());
@@ -1054,8 +1054,8 @@ public class SubqueryTests extends AbstractStatementParserTests {
         assertEquals(unquoteIndexPattern(indexPattern2), subqueryRelation.indexPattern().indexPattern());
         metadata = subqueryRelation.metadataFields();
         assertEquals(1, metadata.size());
-        metadataAttribute = as(metadata.get(0), MetadataAttribute.class);
-        assertEquals("_score", metadataAttribute.name());
+        metadataAttribute = as(metadata.get(0), UnresolvedMetadataAttributeExpression.class);
+        assertEquals("_score", metadataAttribute.pattern());
         // subquery2
         subquery = as(children.get(1), Subquery.class);
         subqueryRelation = as(subquery.plan(), UnresolvedRelation.class);

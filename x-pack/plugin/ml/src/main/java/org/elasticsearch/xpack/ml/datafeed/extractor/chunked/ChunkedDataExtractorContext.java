@@ -16,9 +16,7 @@ record ChunkedDataExtractorContext(
     TimeValue chunkSpan,
     TimeAligner timeAligner,
     boolean hasAggregations,
-    Long histogramInterval,
-    boolean hasEsqlQuery,
-    long singleChunkSpan
+    Long histogramInterval
 ) {
     interface TimeAligner {
         long alignToFloor(long value);

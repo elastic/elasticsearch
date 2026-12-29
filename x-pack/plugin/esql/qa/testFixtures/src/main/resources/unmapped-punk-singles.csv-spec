@@ -9,6 +9,7 @@ aggregateMetricDoubleUnmappedToGauge
 required_capability: aggregate_metric_double_v0
 required_capability: to_gauge
 required_capability: optional_fields_warn_non_loadable_punk_combined
+skip_columnar: the dataset sets dynamic:false, which strict columnar ignores, so its unmapped fields become mapped
 
 SET unmapped_fields="load"\;
 FROM k8s-downsampled, k8s_unmapped METADATA _index
@@ -28,6 +29,7 @@ rows:long | tx_count:long
 aggregateMetricDoubleUnmappedStatsNoCast
 required_capability: aggregate_metric_double_v0
 required_capability: optional_fields_warn_non_loadable_punk_combined
+skip_columnar: the dataset sets dynamic:false, which strict columnar ignores, so its unmapped fields become mapped
 
 SET unmapped_fields="load"\;
 FROM k8s-downsampled, k8s_unmapped, k8s_nonexistent METADATA _index
@@ -43,6 +45,7 @@ avg_tx:double     | sum_tx:double | tx_count:long | rows:long
 aggregateMetricDoubleUnmappedStatsNoCastByIndex
 required_capability: aggregate_metric_double_v0
 required_capability: optional_fields_warn_non_loadable_punk_combined
+skip_columnar: the dataset sets dynamic:false, which strict columnar ignores, so its unmapped fields become mapped
 
 SET unmapped_fields="load"\;
 FROM k8s-downsampled, k8s_unmapped, k8s_nonexistent METADATA _index
@@ -62,6 +65,7 @@ null              | null          | 0             | 200       | k8s_unmapped
 aggregateMetricDoubleUnmappedRenameNoCast
 required_capability: aggregate_metric_double_v0
 required_capability: optional_fields_warn_non_loadable_punk_combined
+skip_columnar: the dataset sets dynamic:false, which strict columnar ignores, so its unmapped fields become mapped
 
 SET unmapped_fields="load"\;
 FROM k8s-downsampled, k8s_unmapped, k8s_nonexistent
@@ -78,6 +82,7 @@ avg_tx:double     | sum_tx:double | tx_count:long | rows:long
 aggregateMetricDoubleUnmappedRenameNoCastByIndex
 required_capability: aggregate_metric_double_v0
 required_capability: optional_fields_warn_non_loadable_punk_combined
+skip_columnar: the dataset sets dynamic:false, which strict columnar ignores, so its unmapped fields become mapped
 
 SET unmapped_fields="load"\;
 FROM k8s-downsampled, k8s_unmapped, k8s_nonexistent METADATA _index

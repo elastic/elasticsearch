@@ -16,10 +16,12 @@ import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.core.exc.InputCoercionException;
 import com.fasterxml.jackson.core.exc.StreamConstraintsException;
 import com.fasterxml.jackson.core.io.JsonEOFException;
+import com.fasterxml.jackson.core.io.SerializedString;
 
 import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.UnicodeUtil;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.logging.LoggerMessageFormat;
 import org.elasticsearch.common.network.InetAddresses;
 import org.elasticsearch.common.time.DateFormatter;
@@ -66,9 +68,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /**
@@ -76,6 +80,11 @@ import java.util.function.Consumer;
  * <p>
  * <strong>Not thread-safe:</strong> each instance is intended for use by a single consumer (one
  * {@link NdJsonPageIterator}); do not call {@link #decodePage()} concurrently from multiple threads.
+ * <p>
+ * <strong>Duplicate-key invariant:</strong> default construction uses {@link NdJsonUtils#DECODER_JSON_FACTORY}
+ * (which disables Jackson's per-object {@code STRICT_DUPLICATE_DETECTION} {@code HashSet}) and enforces
+ * duplicate-key rejection via {@link #seenStack}. Never call {@code parser.skipChildren()} directly in this
+ * class; every skipped composite value must route through {@link #skipValueCheckingDuplicates(JsonParser)}.
  */
 public class NdJsonPageDecoder implements Closeable {
 
@@ -96,6 +105,26 @@ public class NdJsonPageDecoder implements Closeable {
      * this multiplier gives wider projections extra space without scaling with dynamic JSON keys.
      */
     static final int IDENTITY_CACHE_FANOUT_MULT = 4;
+
+    /**
+     * Maximum number of field slots recorded in a {@code BlockDecoder}'s ordered-slot template.
+     * Objects wider than this disable prediction so dynamic-key inputs stay bounded.
+     */
+    static final int MAX_ORDERED_SLOTS = 256;
+
+    /**
+     * Maximum total estimated bytes retained by ordered-slot templates across all
+     * {@code BlockDecoder} nodes in a single {@code NdJsonPageDecoder}. Once exhausted,
+     * remaining nodes stay on the slow path so long quoted field names and nested branches
+     * cannot grow template memory without bound.
+     */
+    static final long MAX_ORDERED_TEMPLATE_BYTES = 64L * 1024L;
+    private static final long ORDERED_TEMPLATE_BASE_BYTES = 64L;
+    private static final long ORDERED_TEMPLATE_SLOT_OVERHEAD_BYTES = 64L;
+
+    static final byte ORDERED_UNLEARNED = 0;
+    static final byte ORDERED_LEARNED = 1;
+    static final byte ORDERED_DISABLED = 2;
 
     private InputStream input;
     /**
@@ -386,6 +415,11 @@ public class NdJsonPageDecoder implements Closeable {
      */
     private final BytesRef keywordScratch = new BytesRef(BytesRef.EMPTY_BYTES);
 
+    private static final int MAX_RETAINED_SEEN_DEPTH = 8;
+    /** Per-depth reusable seen-sets for literal duplicate-key detection without per-object allocations. */
+    private final List<ObjectSeenSet> seenStack = new ArrayList<>();
+    private int seenDepth;
+
     /** No-declared-date-formats, no-sink convenience (tests and callers that need neither feature). */
     NdJsonPageDecoder(
         InputStream input,
@@ -495,7 +529,7 @@ public class NdJsonPageDecoder implements Closeable {
             sourceLocation,
             datetimeFormatter,
             counters,
-            NdJsonUtils.JSON_FACTORY,
+            NdJsonUtils.DECODER_JSON_FACTORY,
             declaredDateFormats,
             warningSink
         );
@@ -630,7 +664,7 @@ public class NdJsonPageDecoder implements Closeable {
             sourceLocation,
             datetimeFormatter,
             counters,
-            NdJsonUtils.JSON_FACTORY,
+            NdJsonUtils.DECODER_JSON_FACTORY,
             declaredDateFormats,
             warningSink
         );
@@ -903,6 +937,8 @@ public class NdJsonPageDecoder implements Closeable {
             return false;
         }
         parser.close();
+        // Clear retained seen-set key references from the closed parser before refilling the chunk.
+        trimSeenStack();
         if (refillChunk() == false) {
             if (oversizedLinePending) {
                 oversizedLinePending = false;
@@ -1016,16 +1052,20 @@ public class NdJsonPageDecoder implements Closeable {
      * Three Jackson failures belong to this class, which is why the parameter is their common supertype rather
      * than {@link JsonParseException}: malformed JSON, a {@link StreamConstraintsException} from a token
      * that trips one of {@code StreamReadConstraints}' limits, and a record that names one field twice within
-     * an object (see {@code NdJsonUtils#JSON_FACTORY}).
+     * an object (see {@code NdJsonUtils#DECODER_JSON_FACTORY} and {@link ObjectSeenSet}).
      * <p>
      * The duplicate-field member is the one that is well-formed and complete, and it is here rather than at the
      * per-cell sink because there is no single cell to attribute: the two values are each fine, and it is the
      * record's shape that has no one interpretation. That is the "structural row error" case in
      * {@link ErrorPolicy.Mode#NULL_FIELD}'s per-value contract, so the row drops under that mode too, which is
      * also what indexing the record would do (ingest rejects the whole document). Unlike the lazily-validated
-     * string-length limit below, Jackson checks every name the tokeniser reads, including names in subtrees the
-     * projection skips undecoded, so this drop is projection-independent and must NOT set
-     * {@link #projectionDependentDrop}.
+     * string-length limit below, {@link BlockDecoder#decodeObject} and {@link #skipValueCheckingDuplicates} check
+     * every name via {@link ObjectSeenSet}, including names in subtrees the projection skips undecoded, so this
+     * drop is projection-independent and must NOT set {@link #projectionDependentDrop}. (Parity exception: when
+     * a single record has both a duplicate field name and a malformed/over-limit value or missing colon on that
+     * duplicate field, {@code JsonParser.nextFieldName()} parses the colon and value before returning the name,
+     * so the syntax/constraint failure and its location win; an over-limit number there enters the safe-miss
+     * {@link #projectionDependentDrop} path below.)
      * <p>
      * Three of the four limits enabled by default -- number length, field-name length and nesting depth -- are
      * raised by the token scanner, before the decoder has dispatched on a type, so they cannot reach
@@ -1108,10 +1148,10 @@ public class NdJsonPageDecoder implements Closeable {
     }
 
     /**
-     * Whether a {@link JsonParseException} is Jackson's duplicate-field rejection (see
-     * {@code NdJsonUtils#JSON_FACTORY}) rather than a syntax error.
+     * Whether a {@link JsonParseException} is a duplicate-field rejection (from {@link ObjectSeenSet} or
+     * Jackson's {@code STRICT_DUPLICATE_DETECTION}) rather than a syntax error.
      * <p>
-     * Jackson raises both as a bare {@link JsonParseException} with no type to tell them apart, so this matches
+     * Both paths raise a bare {@link JsonParseException} with no subtype to tell them apart, so this matches
      * its message. Only the label depends on the match: should a Jackson upgrade reword the message, the line
      * still drops under exactly the same policy and is merely named "malformed JSON" instead. {@code NdJsonPageDecoderTests}
      * asserts the text so that upgrade reddens a test rather than quietly renaming the failure.
@@ -1288,6 +1328,7 @@ public class NdJsonPageDecoder implements Closeable {
             return errorPolicy.isStrict() ? decodePageFailFast(blockBuilders) : decodePageLenient(blockBuilders);
         } finally {
             Releasables.close(blockBuilders);
+            trimSeenStack();
             long deltaTotal = totalRowCount - startTotalRowCount;
             long deltaErrors = errorCount - startErrorCount;
             if (counters != null) {
@@ -1330,27 +1371,37 @@ public class NdJsonPageDecoder implements Closeable {
             long recordOffset = trackOffset ? recordFileOffset(startSliceOffset) : 0L;
 
             int startLine = beginRecord();
+            seenDepth = 0;
+            boolean recordAccepted = false;
             try {
-                decoder.decodeObject(parser, ArrayEntry.NONE);
-                requireSingleLineRecord(startLine);
-            } catch (JsonParseException | StreamConstraintsException e) {
-                onNdjsonLineParseError(e, totalRowCount, "decodeObject");
-            }
+                try {
+                    decoder.decodeObject(parser, ArrayEntry.NONE);
+                    requireSingleLineRecord(startLine);
+                } catch (JsonParseException | StreamConstraintsException e) {
+                    onNdjsonLineParseError(e, totalRowCount, "decodeObject");
+                }
 
-            if (capEnforced) {
-                // span runs from just after the record's opening '{' (startSliceOffset was captured after
-                // nextToken consumed START_OBJECT) through its closing '}', so it omits both the opening brace
-                // and the line terminator — a couple of bytes under the splitter's terminator-inclusive count.
-                // That can only make the decoder slightly more permissive at very small caps, never stricter, so
-                // it never spuriously rejects a record a coordinator chunk already accepted. The record was fully
-                // decoded before this check (the buffer is already bounded — byte-array segments are <= 16 MiB and
-                // Jackson's StreamReadConstraints bound a single streamed token), which trades a fail-fast
-                // pre-scan for the single-pass decode that issue 965 requires.
-                long span = parserSliceByteOffset() - startSliceOffset;
-                if (span > maxRecordBytes) {
-                    // Keep the failed row out of the emitted-rows counter (the finally adds totalRowCount).
-                    totalRowCount--;
-                    throw recordTooLarge();
+                if (capEnforced) {
+                    // span runs from just after the record's opening '{' (startSliceOffset was captured after
+                    // nextToken consumed START_OBJECT) through its closing '}', so it omits both the opening brace
+                    // and the line terminator — a couple of bytes under the splitter's terminator-inclusive count.
+                    // That can only make the decoder slightly more permissive at very small caps, never stricter, so
+                    // it never spuriously rejects a record a coordinator chunk already accepted. The record was fully
+                    // decoded before this check (the buffer is already bounded — byte-array segments are <= 16 MiB and
+                    // Jackson's StreamReadConstraints bound a single streamed token), which trades a fail-fast
+                    // pre-scan for the single-pass decode that issue 965 requires.
+                    long span = parserSliceByteOffset() - startSliceOffset;
+                    if (span > maxRecordBytes) {
+                        // Keep the failed row out of the emitted-rows counter (the finally adds totalRowCount).
+                        totalRowCount--;
+                        throw recordTooLarge();
+                    }
+                }
+                commitPendingOrderedUpdates();
+                recordAccepted = true;
+            } finally {
+                if (recordAccepted == false) {
+                    discardPendingOrderedUpdates();
                 }
             }
 
@@ -1422,6 +1473,7 @@ public class NdJsonPageDecoder implements Closeable {
             long startSliceOffset = trackOffset ? parserSliceByteOffset() : 0L;
             long recordOffset = trackOffset ? recordFileOffset(startSliceOffset) : 0L;
 
+            boolean recordAccepted = false;
             try {
                 // One record's worth, not one page's worth: these scratch builders hold exactly the row being
                 // decoded and are built-and-released before the next one. Sizing them at batchSize would zero a
@@ -1429,6 +1481,7 @@ public class NdJsonPageDecoder implements Closeable {
                 // path — to hold a single value. Multivalued cells grow the scratch on demand.
                 decoder.setupBuilders(rowScratch, 1);
                 int startLine = beginRecord();
+                seenDepth = 0;
                 try {
                     decoder.decodeObject(parser, ArrayEntry.NONE);
                     requireSingleLineRecord(startLine);
@@ -1500,7 +1553,12 @@ public class NdJsonPageDecoder implements Closeable {
                     }
                 }
                 appendDecodedScratchRow(blockBuilders, rowScratch);
+                commitPendingOrderedUpdates();
+                recordAccepted = true;
             } finally {
+                if (recordAccepted == false) {
+                    discardPendingOrderedUpdates();
+                }
                 Releasables.close(rowScratch);
             }
 
@@ -1644,36 +1702,439 @@ public class NdJsonPageDecoder implements Closeable {
 
     @Override
     public void close() throws IOException {
-        // Emit absent-column warnings for columns that were declared but never appeared in any committed
-        // record. We wait until close() because we need to see all records before we can distinguish
-        // "always absent" (warn) from "absent in some records but present in others" (normal sparse data,
-        // do not warn). Only fires when at least one record was committed — guards against false positives
-        // when all records were dropped by skip_row (totalRowCount > 0 but nothing committed). A column
-        // absent from every committed record is effectively absent from the file, so we use
-        // absentColumnMessage to deduplicate cleanly with Parquet/SAI warnings via InformationalWarningBudget.
-        if (reportAbsentDeclaredColumns && absentColumnWarningSink != null && committedRowCount > 0) {
-            for (int i = 0; i < projectedAttributes.size(); i++) {
-                if (columnEverPresent.get(i) == false) {
-                    DatasetField attr = projectedAttributes.get(i);
-                    if (attr.dataType() != DataType.NULL && attr.dataType() != DataType.UNSUPPORTED) {
-                        absentColumnWarningSink.accept(SkipWarnings.absentColumnMessage(attr.name()));
-                    }
-                }
-            }
-        }
         // input may be null on the byte-array fast path; IOUtils.close tolerates null entries.
         // We also close `parser` so its internal buffers (small but real) are released on the byte-array
         // path, where there is no `input` to close. AUTO_CLOSE_SOURCE is disabled on the shared
         // JsonFactory, so closing the parser does not double-close the wrapping codec stream.
+        // Emit absent-column warnings inside the teardown protection so a throwing warning sink still
+        // closes parser/input and refunds all seen-set and chunk breaker charges.
+        // Wait until close() because we need to see all records before we can distinguish "always absent"
+        // (warn) from "absent in some records but present in others" (normal sparse data, do not warn).
+        // Only fires when at least one record was committed — guards against false positives when all
+        // records were dropped by skip_row (totalRowCount > 0 but nothing committed).
         try {
             IOUtils.close(parser, input);
+            if (reportAbsentDeclaredColumns && absentColumnWarningSink != null && committedRowCount > 0) {
+                for (int i = 0; i < projectedAttributes.size(); i++) {
+                    if (columnEverPresent.get(i) == false) {
+                        DatasetField attr = projectedAttributes.get(i);
+                        if (attr.dataType() != DataType.NULL && attr.dataType() != DataType.UNSUPPORTED) {
+                            absentColumnWarningSink.accept(SkipWarnings.absentColumnMessage(attr.name()));
+                        }
+                    }
+                }
+            }
         } finally {
             input = null;
             parser = null;
+            releaseSeenStack();
             if (chunkBytesCharged > 0) {
                 blockFactory.breaker().addWithoutBreaking(-chunkBytesCharged);
                 chunkBytesCharged = 0;
             }
+        }
+    }
+
+    private ObjectSeenSet pushSeen() {
+        ObjectSeenSet set;
+        if (seenDepth < seenStack.size()) {
+            set = seenStack.get(seenDepth);
+            set.reset();
+        } else {
+            set = new ObjectSeenSet(blockFactory.breaker());
+            seenStack.add(set);
+        }
+        seenDepth++;
+        return set;
+    }
+
+    private void popSeen() {
+        seenDepth--;
+        ObjectSeenSet set = seenStack.get(seenDepth);
+        set.releaseFallback();
+        if (seenDepth >= MAX_RETAINED_SEEN_DEPTH) {
+            set.discardTable();
+            seenStack.remove(seenDepth);
+        } else if (set.keys.length > ObjectSeenSet.SHRINK_THRESHOLD) {
+            set.discardTable();
+        }
+    }
+
+    private void trimSeenStack() {
+        seenDepth = 0;
+        for (int i = seenStack.size() - 1; i >= MAX_RETAINED_SEEN_DEPTH; i--) {
+            seenStack.remove(i).releaseAll();
+        }
+        for (int i = 0; i < seenStack.size(); i++) {
+            seenStack.get(i).trimAtPageEnd();
+        }
+    }
+
+    private void releaseSeenStack() {
+        for (int i = 0; i < seenStack.size(); i++) {
+            seenStack.get(i).releaseAll();
+        }
+        seenStack.clear();
+        seenDepth = 0;
+    }
+
+    /**
+     * Skips the parser's current value (no-op for scalars) while enforcing literal duplicate-key detection
+     * inside every skipped object at any depth. Replaces direct {@code parser.skipChildren()} calls.
+     */
+    private void skipValueCheckingDuplicates(JsonParser parser) throws IOException {
+        JsonToken token = parser.currentToken();
+        if (token == JsonToken.START_OBJECT) {
+            ObjectSeenSet seen = pushSeen();
+            try {
+                String name;
+                while ((name = parser.nextFieldName()) != null) {
+                    if (seen.add(name) == false) {
+                        throw new JsonParseException(parser, "Duplicate field '" + name + "'");
+                    }
+                    parser.nextToken();
+                    skipValueCheckingDuplicates(parser);
+                }
+            } finally {
+                popSeen();
+            }
+        } else if (token == JsonToken.START_ARRAY) {
+            JsonToken elem;
+            while ((elem = parser.nextToken()) != null && elem != JsonToken.END_ARRAY) {
+                skipValueCheckingDuplicates(parser);
+            }
+        }
+    }
+
+    /** Package-private for tests asserting page-end and close cleanup of retained seen-sets. */
+    int seenStackSizeForTesting() {
+        return seenStack.size();
+    }
+
+    /** Package-private for tests asserting page-end shrinking of wide seen-sets. */
+    int seenSetCapacityForTesting(int level) {
+        return seenStack.get(level).keys.length;
+    }
+
+    /** Package-private for tests asserting no decoded key references remain in {@code level} after page end. */
+    int seenSetNonNullKeyCountForTesting(int level) {
+        String[] keys = seenStack.get(level).keys;
+        int nonNull = 0;
+        for (String key : keys) {
+            if (key != null) {
+                nonNull++;
+            }
+        }
+        return nonNull;
+    }
+
+    /** Package-private for tests asserting the collision-probe fallback bound engaged on {@code level}. */
+    boolean seenSetFallbackTriggeredForTesting(int level) {
+        return seenStack.get(level).fallbackTriggered;
+    }
+
+    /** Package-private for tests asserting live seen-set breaker charges at object exit and after trips. */
+    long seenSetBytesChargedForTesting() {
+        long total = 0L;
+        for (int i = 0; i < seenStack.size(); i++) {
+            ObjectSeenSet set = seenStack.get(i);
+            total += set.tableBytesCharged + set.fallbackBytesCharged;
+        }
+        return total;
+    }
+
+    /**
+     * Reusable generation-stamped open-addressed string set for per-object duplicate-field detection.
+     * Avoids allocating and resizing a {@code HashSet} per JSON object while keeping exact literal-key
+     * parity across projected and skipped subtrees. Falls back to a per-object {@link HashSet} when
+     * linear probing exceeds {@link #MAX_PROBE_LENGTH} to prevent quadratic collision behavior, and
+     * accounts table/resize-overlap/fallback memory against the decoder's {@link CircuitBreaker}.
+     */
+    private static final class ObjectSeenSet {
+        private static final int INITIAL_CAPACITY = 16;
+        private static final int SHRINK_THRESHOLD = 4096;
+        private static final int MAX_PROBE_LENGTH = 32;
+        private static final long BYTES_PER_SLOT = 12L;
+        // HashSet/HashMap fallback sizing: power-of-two bucket table, 0.75 load factor, min treeify capacity 64,
+        // 8-byte references (TreeNode: header + 9 refs + hash + red <= 128B).
+        private static final int FALLBACK_MIN_BUCKETS = 64;
+        private static final int FALLBACK_MAX_BUCKETS = 1 << 30;
+        private static final float FALLBACK_LOAD_FACTOR = 0.75f;
+        private static final long FALLBACK_OVERHEAD_BYTES = 128L;
+        private static final long FALLBACK_BUCKET_BYTES = 8L;
+        private static final long FALLBACK_ENTRY_BYTES = 128L;
+        private static final String BREAKER_LABEL = "esql_ndjson_seen_set";
+        private static final String[] EMPTY_KEYS = new String[0];
+        private static final int[] EMPTY_STAMPS = new int[0];
+
+        private final CircuitBreaker breaker;
+        private String[] keys = EMPTY_KEYS;
+        private int[] stamps = EMPTY_STAMPS;
+        private int generation = 1;
+        private int count;
+        private long tableBytesCharged;
+        @Nullable
+        private Set<String> fallback;
+        private int fallbackBuckets;
+        private long fallbackBytesCharged;
+        private boolean fallbackTriggered;
+
+        ObjectSeenSet(CircuitBreaker breaker) {
+            this.breaker = breaker;
+        }
+
+        private void chargeBreaker(long bytes) {
+            breaker.addEstimateBytesAndMaybeBreak(bytes, BREAKER_LABEL);
+        }
+
+        private void refundBreaker(long bytes) {
+            if (bytes > 0) {
+                breaker.addWithoutBreaking(-bytes);
+            }
+        }
+
+        void reset() {
+            count = 0;
+            releaseFallback();
+            if (keys.length > SHRINK_THRESHOLD) {
+                discardTable();
+                return;
+            }
+            if (keys.length > 0 && ++generation == 0) {
+                Arrays.fill(stamps, 0);
+                Arrays.fill(keys, null);
+                generation = 1;
+            }
+        }
+
+        void releaseFallback() {
+            fallback = null;
+            fallbackBuckets = 0;
+            if (fallbackBytesCharged > 0) {
+                refundBreaker(fallbackBytesCharged);
+                fallbackBytesCharged = 0;
+            }
+        }
+
+        void discardTable() {
+            keys = EMPTY_KEYS;
+            stamps = EMPTY_STAMPS;
+            count = 0;
+            generation = 1;
+            if (tableBytesCharged > 0) {
+                refundBreaker(tableBytesCharged);
+                tableBytesCharged = 0;
+            }
+        }
+
+        void releaseAll() {
+            releaseFallback();
+            discardTable();
+        }
+
+        void trimAtPageEnd() {
+            count = 0;
+            releaseFallback();
+            if (keys.length > SHRINK_THRESHOLD) {
+                discardTable();
+            } else if (keys.length > 0) {
+                Arrays.fill(keys, null);
+                Arrays.fill(stamps, 0);
+                generation = 1;
+            }
+        }
+
+        /** Returns {@code true} if {@code name} was newly added, {@code false} if already seen in this object. */
+        boolean add(String name) {
+            if (fallback != null) {
+                return addToFallback(name);
+            }
+            if (keys.length == 0) {
+                long bytes = INITIAL_CAPACITY * BYTES_PER_SLOT;
+                chargeBreaker(bytes);
+                tableBytesCharged = bytes;
+                try {
+                    keys = new String[INITIAL_CAPACITY];
+                    stamps = new int[INITIAL_CAPACITY];
+                } catch (Throwable t) {
+                    keys = EMPTY_KEYS;
+                    stamps = EMPTY_STAMPS;
+                    tableBytesCharged = 0;
+                    refundBreaker(bytes);
+                    throw t;
+                }
+                generation = 1;
+            }
+            int hash = mix(name.hashCode());
+            int mask = keys.length - 1;
+            int slot = hash & mask;
+            int gen = this.generation;
+            int probes = 0;
+            while (stamps[slot] == gen) {
+                String existing = keys[slot];
+                if (existing == name || existing.equals(name)) {
+                    return false;
+                }
+                if (++probes >= MAX_PROBE_LENGTH) {
+                    spillToFallback();
+                    return addToFallback(name);
+                }
+                slot = (slot + 1) & mask;
+            }
+            // Grow only after confirming name is absent so a duplicate at half capacity never trips the breaker.
+            if ((count + 1) * 2 > keys.length) {
+                if (keys.length >= FALLBACK_MAX_BUCKETS) {
+                    spillToFallback();
+                    return addToFallback(name);
+                }
+                long failedGrowBytes = tryGrow();
+                if (failedGrowBytes > 0) {
+                    // Refund temporary grow arrays only after tryGrow()'s frame exits and releases its locals.
+                    tableBytesCharged -= failedGrowBytes;
+                    refundBreaker(failedGrowBytes);
+                    spillToFallback();
+                    return addToFallback(name);
+                }
+                mask = keys.length - 1;
+                slot = hash & mask;
+                gen = this.generation;
+                probes = 0;
+                while (stamps[slot] == gen) {
+                    if (++probes >= MAX_PROBE_LENGTH) {
+                        spillToFallback();
+                        return addToFallback(name);
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
+            // Skip reference store (and G1 card-mark barrier) when the same canonical String already sits in slot.
+            if (keys[slot] != name) {
+                keys[slot] = name;
+            }
+            stamps[slot] = gen;
+            count++;
+            return true;
+        }
+
+        private boolean addToFallback(String name) {
+            if (fallback.contains(name)) {
+                return false;
+            }
+            int nextSize = fallback.size() + 1;
+            int threshold = (int) (fallbackBuckets * FALLBACK_LOAD_FACTOR);
+            if (fallbackBuckets < FALLBACK_MAX_BUCKETS && nextSize > threshold) {
+                int nextBuckets = fallbackBuckets << 1;
+                long resizeOverlapBytes = nextBuckets * FALLBACK_BUCKET_BYTES + FALLBACK_ENTRY_BYTES;
+                chargeBreaker(resizeOverlapBytes);
+                fallbackBytesCharged += resizeOverlapBytes;
+                boolean added;
+                try {
+                    added = fallback.add(name);
+                } catch (Throwable t) {
+                    fallbackBytesCharged -= resizeOverlapBytes;
+                    refundBreaker(resizeOverlapBytes);
+                    throw t;
+                }
+                long oldBucketBytes = fallbackBuckets * FALLBACK_BUCKET_BYTES;
+                fallbackBytesCharged -= oldBucketBytes;
+                refundBreaker(oldBucketBytes);
+                fallbackBuckets = nextBuckets;
+                return added;
+            }
+            chargeBreaker(FALLBACK_ENTRY_BYTES);
+            fallbackBytesCharged += FALLBACK_ENTRY_BYTES;
+            try {
+                return fallback.add(name);
+            } catch (Throwable t) {
+                fallbackBytesCharged -= FALLBACK_ENTRY_BYTES;
+                refundBreaker(FALLBACK_ENTRY_BYTES);
+                throw t;
+            }
+        }
+
+        private void spillToFallback() {
+            int initBuckets = tableSizeFor((int) Math.min(FALLBACK_MAX_BUCKETS, Math.max((long) FALLBACK_MIN_BUCKETS, (long) count * 2)));
+            long fbBytes = FALLBACK_OVERHEAD_BYTES + initBuckets * FALLBACK_BUCKET_BYTES + count * FALLBACK_ENTRY_BYTES;
+            chargeBreaker(fbBytes);
+            Set<String> set;
+            try {
+                set = new HashSet<>(initBuckets);
+                int gen = this.generation;
+                for (int i = 0; i < keys.length; i++) {
+                    if (stamps[i] == gen) {
+                        set.add(keys[i]);
+                    }
+                }
+            } catch (Throwable t) {
+                refundBreaker(fbBytes);
+                throw t;
+            }
+            fallbackBytesCharged = fbBytes;
+            fallbackBuckets = initBuckets;
+            fallback = set;
+            fallbackTriggered = true;
+            discardTable();
+        }
+
+        /**
+         * Attempts to double the open-addressed table while keeping both old and new tables charged on the
+         * breaker. Returns {@code 0} on success (old table replaced and refunded), or the unrefunded new-table
+         * byte charge if rehash exceeded {@link #MAX_PROBE_LENGTH} so the caller can refund and spill after
+         * this frame exits.
+         */
+        private long tryGrow() {
+            int oldCap = keys.length;
+            long oldBytes = oldCap * BYTES_PER_SLOT;
+            int newCap = oldCap << 1;
+            long newBytes = newCap * BYTES_PER_SLOT;
+            // Charge the new table before allocation so the old+new resize overlap is accounted on the breaker.
+            chargeBreaker(newBytes);
+            tableBytesCharged += newBytes;
+            String[] newKeys;
+            int[] newStamps;
+            try {
+                newKeys = new String[newCap];
+                newStamps = new int[newCap];
+            } catch (Throwable t) {
+                tableBytesCharged -= newBytes;
+                refundBreaker(newBytes);
+                throw t;
+            }
+            int mask = newCap - 1;
+            int gen = this.generation;
+            for (int i = 0; i < oldCap; i++) {
+                if (stamps[i] == gen) {
+                    String key = keys[i];
+                    int slot = mix(key.hashCode()) & mask;
+                    int probes = 0;
+                    while (newStamps[slot] == 1) {
+                        if (++probes >= MAX_PROBE_LENGTH) {
+                            return newBytes;
+                        }
+                        slot = (slot + 1) & mask;
+                    }
+                    newKeys[slot] = key;
+                    newStamps[slot] = 1;
+                }
+            }
+            this.keys = newKeys;
+            this.stamps = newStamps;
+            this.generation = 1;
+            tableBytesCharged -= oldBytes;
+            refundBreaker(oldBytes);
+            return 0L;
+        }
+
+        private static int tableSizeFor(int cap) {
+            int n = -1 >>> Integer.numberOfLeadingZeros(cap - 1);
+            return (n < 0) ? 1 : (n >= FALLBACK_MAX_BUCKETS) ? FALLBACK_MAX_BUCKETS : n + 1;
+        }
+
+        private static int mix(int h) {
+            h ^= h >>> 16;
+            h *= 0x85ebca6b;
+            h ^= h >>> 13;
+            return h;
         }
     }
 
@@ -1690,6 +2151,72 @@ public class NdJsonPageDecoder implements Closeable {
     }
 
     private long hashMapFallbacks = 0L;
+
+    long orderedSlotFallbacks() {
+        return orderedSlotFallbacks;
+    }
+
+    private long orderedSlotFallbacks = 0L;
+
+    private long orderedTemplateBytes = 0L;
+
+    long orderedTemplateBytes() {
+        return orderedTemplateBytes;
+    }
+
+    int rootOrderedSlotCount() {
+        return decoder.orderedCount;
+    }
+
+    byte rootOrderedState() {
+        return decoder.orderedState;
+    }
+
+    byte orderedStateForPath(String... path) {
+        BlockDecoder node = decoder;
+        for (String segment : path) {
+            if (node.children == null) {
+                return -1;
+            }
+            node = node.children.get(segment);
+            if (node == null) {
+                return -1;
+            }
+        }
+        return node.orderedState;
+    }
+
+    @Nullable
+    private List<BlockDecoder> pendingOrderedUpdates;
+
+    private void stageOrderedUpdate(BlockDecoder node) {
+        if (pendingOrderedUpdates == null) {
+            pendingOrderedUpdates = new ArrayList<>();
+        }
+        pendingOrderedUpdates.add(node);
+    }
+
+    private void commitPendingOrderedUpdates() {
+        List<BlockDecoder> pending = pendingOrderedUpdates;
+        if (pending == null || pending.isEmpty()) {
+            return;
+        }
+        for (int i = 0; i < pending.size(); i++) {
+            pending.get(i).commitStagedOrdered();
+        }
+        pending.clear();
+    }
+
+    private void discardPendingOrderedUpdates() {
+        List<BlockDecoder> pending = pendingOrderedUpdates;
+        if (pending == null || pending.isEmpty()) {
+            return;
+        }
+        for (int i = 0; i < pending.size(); i++) {
+            pending.get(i).discardStagedOrdered();
+        }
+        pending.clear();
+    }
 
     /**
      * Size of the root {@code BlockDecoder}'s identity cache, or {@code 0} when the cache has
@@ -1754,13 +2281,27 @@ public class NdJsonPageDecoder implements Closeable {
          * Correctness rests on Jackson's {@link com.fasterxml.jackson.core.sym.ByteQuadsCanonicalizer}
          * (enabled by default; {@code JsonFactory.Feature#CANONICALIZE_FIELD_NAMES}) returning the
          * <em>same</em> {@code String} instance for repeat occurrences of a name across pages — and
-         * on the {@link NdJsonUtils#JSON_FACTORY} root canonicalizer being shared so subsequent
+         * on the {@link NdJsonUtils#DECODER_JSON_FACTORY} root canonicalizer being shared so subsequent
          * parsers from the same factory inherit those instances. A name that hash-collides with a
          * different identity falls through to the slow HashMap lookup and re-primes the cache; the
          * code is therefore safe even when an instance does turn over (e.g. canonicaliser rehash).
          */
         @Nullable
         IdentityHashMap<String, BlockDecoder> identityCache;
+        private byte orderedState = ORDERED_UNLEARNED;
+        @Nullable
+        private SerializedString[] orderedSerialized;
+        @Nullable
+        private String[] orderedNames;
+        @Nullable
+        private BlockDecoder[] orderedDecoders;
+        private int orderedCount;
+        // Staged ordered-slot transition for the in-flight record; published only after record acceptance.
+        private boolean orderedStagedDisable;
+        @Nullable
+        private List<String> stagedLearnNames;
+        @Nullable
+        private List<BlockDecoder> stagedLearnDecoders;
         /**
          * A value of the JSON array filling this column's open entry failed under {@code null_field} and was dropped
          * from it (see {@link #coercionFailure}). Lets {@link #endPositionEntry} tell an entry that every value
@@ -1848,30 +2389,211 @@ public class NdJsonPageDecoder implements Closeable {
             // enclosing array, beginPositionEntry recursed into those children, so each of them has both its own
             // entry and its children's open.
             ArrayEntry childEntry = entry == ArrayEntry.NONE ? ArrayEntry.NONE : ArrayEntry.BOTH;
-            String fieldName;
+            if (orderedState == ORDERED_LEARNED) {
+                decodeObjectPredicted(parser, childEntry);
+                return;
+            }
+            decodeObjectSlow(parser, childEntry, 0, null, false);
+        }
+
+        private void decodeObjectPredicted(JsonParser parser, ArrayEntry childEntry) throws IOException {
+            int count = orderedCount;
+            SerializedString[] serialized = orderedSerialized;
+            BlockDecoder[] decoders = orderedDecoders;
+            int matched = 0;
             boolean poisoned = false;
-            while ((fieldName = parser.nextFieldName()) != null) {
-                var childDecoder = lookupChild(fieldName);
+            while (matched < count && parser.nextFieldName(serialized[matched])) {
+                BlockDecoder childDecoder = decoders[matched];
                 parser.nextToken();
                 if (childDecoder == unprojected || poisoned) {
                     // Unknown/unprojected field: advance to its value then skip (no decode).
-                    // For string values nextFieldName() uses _skipString() internally on the next
-                    // call, so we avoid _finishString2 for non-projected string fields.
                     // Also used to drain remaining fields after a child poisoned this position.
-                    parser.skipChildren();
+                    skipValueCheckingDuplicates(parser);
                 } else {
                     try {
                         childDecoder.decodeValue(parser, childEntry);
                     } catch (PoisonedPositionException e) {
                         poisoned = true;
-                        parser.skipChildren(); // drain current field's value, then loop drains the rest
+                        assert parser.currentToken() == null || parser.currentToken().isStructStart() == false
+                            : "PoisonedPositionException left parser at composite token: " + parser.currentToken();
                     }
                 }
+                matched++;
+            }
+            String firstFallbackName;
+            if (matched == count) {
+                firstFallbackName = parser.nextFieldName();
+                if (firstFallbackName == null) {
+                    if (poisoned) {
+                        throw PoisonedPositionException.INSTANCE;
+                    }
+                    return;
+                }
+            } else {
+                JsonToken tok = parser.currentToken();
+                if (tok == JsonToken.END_OBJECT) {
+                    if (poisoned) {
+                        throw PoisonedPositionException.INSTANCE;
+                    }
+                    return;
+                }
+                if (tok != JsonToken.FIELD_NAME) {
+                    throw new NdJsonParseException(parser, "Expected field name, got " + tok);
+                }
+                firstFallbackName = parser.currentName();
+            }
+            orderedSlotFallbacks++;
+            decodeObjectSlow(parser, childEntry, matched, firstFallbackName, poisoned);
+        }
+
+        private void decodeObjectSlow(
+            JsonParser parser,
+            ArrayEntry childEntry,
+            int matchedPrefix,
+            @Nullable String firstFieldName,
+            boolean initialPoisoned
+        ) throws IOException {
+            ObjectSeenSet seen = pushSeen();
+            boolean poisoned = initialPoisoned;
+            boolean learn = orderedState == ORDERED_UNLEARNED
+                && children != null
+                && stagedLearnNames == null
+                && orderedStagedDisable == false
+                && orderedTemplateBytes < MAX_ORDERED_TEMPLATE_BYTES;
+            List<String> learnNames = null;
+            List<BlockDecoder> learnDecoders = null;
+            long learnRemainingBytes = MAX_ORDERED_TEMPLATE_BYTES - orderedTemplateBytes;
+            long learnEstimateBytes = ORDERED_TEMPLATE_BASE_BYTES;
+            try {
+                if (matchedPrefix > 0) {
+                    // orderedNames[0..matchedPrefix-1] were captured from a duplicate-free object,
+                    // so seeding them preserves duplicate rejection across the remainder of this object.
+                    String[] names = orderedNames;
+                    for (int i = 0; i < matchedPrefix; i++) {
+                        seen.add(names[i]);
+                    }
+                }
+                String fieldName = firstFieldName;
+                boolean haveFirst = firstFieldName != null;
+                while (haveFirst || (fieldName = parser.nextFieldName()) != null) {
+                    haveFirst = false;
+                    if (seen.add(fieldName) == false) {
+                        throw new JsonParseException(parser, "Duplicate field '" + fieldName + "'");
+                    }
+                    var childDecoder = lookupChild(fieldName);
+                    if (learn) {
+                        long slotEstimate = ORDERED_TEMPLATE_SLOT_OVERHEAD_BYTES + (long) fieldName.length() * Character.BYTES + fieldName
+                            .length() + 2L;
+                        if (learnNames == null) {
+                            learnNames = new ArrayList<>();
+                            learnDecoders = new ArrayList<>();
+                        }
+                        if (learnNames.size() < MAX_ORDERED_SLOTS
+                            && learnEstimateBytes <= learnRemainingBytes
+                            && slotEstimate <= learnRemainingBytes - learnEstimateBytes) {
+                            learnNames.add(fieldName);
+                            learnDecoders.add(childDecoder);
+                            learnEstimateBytes += slotEstimate;
+                        } else {
+                            orderedStagedDisable = true;
+                            stageOrderedUpdate(this);
+                            learn = false;
+                            learnNames = null;
+                            learnDecoders = null;
+                        }
+                    }
+                    parser.nextToken();
+                    if (childDecoder == unprojected || poisoned) {
+                        // Unknown/unprojected field: advance to its value then skip (no decode).
+                        // For string values nextFieldName() uses _skipString() internally on the next
+                        // call, so we avoid _finishString2 for non-projected string fields.
+                        // Also used to drain remaining fields after a child poisoned this position.
+                        skipValueCheckingDuplicates(parser);
+                    } else {
+                        try {
+                            childDecoder.decodeValue(parser, childEntry);
+                        } catch (PoisonedPositionException e) {
+                            poisoned = true;
+                            // PoisonedPositionException is thrown only after scalar coercionFailure or at END_OBJECT/END_ARRAY;
+                            // parser is never on a composite start token here, so no child subtree needs draining.
+                            assert parser.currentToken() == null || parser.currentToken().isStructStart() == false
+                                : "PoisonedPositionException left parser at composite token: " + parser.currentToken();
+                        }
+                    }
+                }
+            } finally {
+                popSeen();
+            }
+            if (learn && poisoned == false && learnNames != null) {
+                stagedLearnNames = learnNames;
+                stagedLearnDecoders = learnDecoders;
+                stageOrderedUpdate(this);
             }
             // Parser is now at END_OBJECT. Re-throw so the enclosing array handler can cancel the position.
             if (poisoned) {
                 throw PoisonedPositionException.INSTANCE;
             }
+        }
+
+        void commitStagedOrdered() {
+            if (orderedStagedDisable) {
+                orderedStagedDisable = false;
+                stagedLearnNames = null;
+                stagedLearnDecoders = null;
+                orderedState = ORDERED_DISABLED;
+                return;
+            }
+            List<String> learnNames = stagedLearnNames;
+            List<BlockDecoder> learnDecoders = stagedLearnDecoders;
+            stagedLearnNames = null;
+            stagedLearnDecoders = null;
+            if (learnNames == null || learnNames.isEmpty() || orderedState != ORDERED_UNLEARNED) {
+                return;
+            }
+            long remaining = MAX_ORDERED_TEMPLATE_BYTES - orderedTemplateBytes;
+            long templateBytes = ORDERED_TEMPLATE_BASE_BYTES;
+            if (templateBytes > remaining) {
+                orderedState = ORDERED_DISABLED;
+                return;
+            }
+            int count = learnNames.size();
+            SerializedString[] serialized = new SerializedString[count];
+            String[] names = new String[count];
+            BlockDecoder[] decoders = new BlockDecoder[count];
+            for (int i = 0; i < count; i++) {
+                String name = learnNames.get(i);
+                SerializedString s = new SerializedString(name);
+                byte[] quotedUtf8;
+                try {
+                    // Eagerly validate UTF-8 encoding: invalid raw bytes (e.g. F4 90 80 80) can decode
+                    // to an unpaired surrogate that throws lazily inside nextFieldName(SerializableString).
+                    quotedUtf8 = s.asQuotedUTF8();
+                } catch (IllegalArgumentException e) {
+                    orderedState = ORDERED_DISABLED;
+                    return;
+                }
+                long slotBytes = ORDERED_TEMPLATE_SLOT_OVERHEAD_BYTES + quotedUtf8.length + (long) name.length() * Character.BYTES;
+                if (slotBytes > remaining - templateBytes) {
+                    orderedState = ORDERED_DISABLED;
+                    return;
+                }
+                templateBytes += slotBytes;
+                serialized[i] = s;
+                names[i] = name;
+                decoders[i] = learnDecoders.get(i);
+            }
+            this.orderedSerialized = serialized;
+            this.orderedNames = names;
+            this.orderedDecoders = decoders;
+            this.orderedCount = count;
+            this.orderedState = ORDERED_LEARNED;
+            orderedTemplateBytes += templateBytes;
+        }
+
+        void discardStagedOrdered() {
+            orderedStagedDisable = false;
+            stagedLearnNames = null;
+            stagedLearnDecoders = null;
         }
 
         /**
@@ -2182,7 +2904,7 @@ public class NdJsonPageDecoder implements Closeable {
             if (dataType == DataType.NULL) {
                 // Don't do anything. We must do a single appendNull() on null blocks, this will be done
                 // at the end of decodePage() when we check that all blocks have moved forward.
-                parser.skipChildren();
+                skipValueCheckingDuplicates(parser);
                 return;
             }
 
@@ -2255,7 +2977,7 @@ public class NdJsonPageDecoder implements Closeable {
                                 );
                             }
                         }
-                        parser.skipChildren(); // no-op for scalar/null tokens; safe to call here
+                        skipValueCheckingDuplicates(parser); // no-op for scalar/null tokens; checks duplicates on objects
                         first = parser.nextToken();
                     }
                     if (first == JsonToken.END_ARRAY) {
@@ -2285,7 +3007,7 @@ public class NdJsonPageDecoder implements Closeable {
                         endPositionEntry(includeChildren);
                     } catch (PoisonedPositionException e) {
                         while (parser.nextToken() != JsonToken.END_ARRAY) {
-                            parser.skipChildren();
+                            skipValueCheckingDuplicates(parser);
                         }
                         cancelAndNullPositionEntry(includeChildren);
                     }
@@ -2300,7 +3022,7 @@ public class NdJsonPageDecoder implements Closeable {
                         // enclosing array handler can drain its own remaining elements
                         // and cancel the position entry correctly.
                         while (parser.nextToken() != JsonToken.END_ARRAY) {
-                            parser.skipChildren();
+                            skipValueCheckingDuplicates(parser);
                         }
                         throw e;
                     }
@@ -2333,14 +3055,14 @@ public class NdJsonPageDecoder implements Closeable {
                                 parser.getTokenLocation()
                             );
                         }
-                        parser.skipChildren();
+                        skipValueCheckingDuplicates(parser);
                         return;
                     }
                     // The object's members address flattened names under this one (a.b, a.b.c), none of which is a
                     // column here. This node has no children. They are unreachable exactly as an unprojected
                     // field is, so they are skipped silently and this node's cell is left for the end-of-record
                     // fill. The scalar this column resolved to is not contradicted by an object at the same name.
-                    parser.skipChildren();
+                    skipValueCheckingDuplicates(parser);
                     return;
                 }
                 decodeObject(parser, entry);
@@ -2373,7 +3095,8 @@ public class NdJsonPageDecoder implements Closeable {
                         );
                     }
                 }
-                parser.skipChildren();
+                // START_ARRAY and START_OBJECT already returned above, so only scalars/VALUE_NULL reach here.
+                assert token.isStructStart() == false : "composite token must be handled before scalar skip: " + token;
                 return;
             }
 
@@ -2712,7 +3435,9 @@ public class NdJsonPageDecoder implements Closeable {
                 // not double-count it: CsvFormatReader charges the error budget once per dropped row (it stops at the
                 // first bad field), not once per bad field. Further coercion failures on the same doomed record must
                 // not consume the budget again.
-                parser.skipChildren();
+                // coercionFailure is only called from scalar decode arms (composites return earlier in decodeValue).
+                assert parser.currentToken() == null || parser.currentToken().isStructStart() == false
+                    : "coercionFailure reached with composite token: " + parser.currentToken();
                 nullPolicyDecidedCell(builder, inArray);
                 if (inArray) {
                     // Inside an array, a normal return would let the array loop call endPositionEntry with no
@@ -2735,7 +3460,8 @@ public class NdJsonPageDecoder implements Closeable {
                 + "] as ["
                 + target.typeName()
                 + "]";
-            parser.skipChildren();
+            assert parser.currentToken() == null || parser.currentToken().isStructStart() == false
+                : "coercionFailure reached with composite token: " + parser.currentToken();
             if (errorPolicy.isStrict()) {
                 // Mirror CsvFormatReader.onRowErrorImpl's field-error hint so the fail-fast message is actionable,
                 // and its client-class exception so an unrepresentable value is a 400 rather than a 500.

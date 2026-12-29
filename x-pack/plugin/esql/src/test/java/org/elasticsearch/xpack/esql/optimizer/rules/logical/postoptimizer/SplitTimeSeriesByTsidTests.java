@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
+import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -38,6 +39,7 @@ import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.planner.SubPlan;
 import org.elasticsearch.xpack.esql.planner.mapper.Mapper;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
+import org.elasticsearch.xpack.esql.plugin.QuerySnapshots;
 import org.elasticsearch.xpack.esql.querydsl.query.SingleValueQuery;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.Versioned;
@@ -103,6 +105,28 @@ public class SplitTimeSeriesByTsidTests extends ESTestCase {
         for (LogicalPlan branch : branches) {
             assertEquals(1, branch.collect(TimeSeriesAggregate.class).size());
         }
+    }
+
+    /** Each branch of the split reads other series, so they don't need one version, unlike the branches of a query's FORK. */
+    public void testTheSplitTakesNoSnapshot() {
+        assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        // a snapshot holds the shards of concrete indices, which the relation of the test doesn't name
+        LogicalPlan plan = rateQuery("").transformUp(
+            EsRelation.class,
+            relation -> new EsRelation(
+                relation.source(),
+                relation.indexPattern(),
+                relation.indexMode(),
+                relation.originalIndices(),
+                Map.of("", List.of("k8s-1", "k8s-2")),
+                relation.indexProperties(),
+                relation.output()
+            )
+        );
+        List<TsidPrefixRange> ranges = List.of(new TsidPrefixRange(8, 0, 128), new TsidPrefixRange(8, 128, 256));
+        LogicalPlan split = SplitTimeSeriesByTsid.forkPlan(plan, aggregate(plan), ranges);
+        assertTrue("could take one", QuerySnapshots.available(split, TransportVersion.current()));
+        assertFalse(QuerySnapshots.needed(split, TransportVersion.current()));
     }
 
     public void testForkMapsToOneBranchPerRange() {

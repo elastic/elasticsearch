@@ -1,7 +1,7 @@
 {
   "ccr.unfollow": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ccr-unfollow",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-ccr-unfollow",
       "description": "Unfollow an index"
     },
     "stability": "stable",

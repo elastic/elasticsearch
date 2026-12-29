@@ -1,0 +1,7 @@
+FROM employees METADATA _id, _index, _score
+| FORK ( WHERE salary > 50000 | SORT hire_date DESC | LIMIT 20 )
+       ( WHERE languages > 2 | SORT hire_date DESC | LIMIT 20 )
+| FUSE
+| SORT _score DESC
+| LIMIT 10
+| KEEP first_name, last_name, _score

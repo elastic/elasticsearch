@@ -28,9 +28,7 @@ import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedPattern;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedTimestamp;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
@@ -42,7 +40,6 @@ import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
-import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
@@ -769,16 +766,6 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
                     childOutputNames.add(a.name());
                 }
             }
-            // The nested field that NESTED_EXPAND names, or that a NESTED_ANY predicate reads, binds to the private nested scope that the
-            // child outputs, and ResolveRefs does that later than this rule can run. Until then the name is unresolved, but it is not an
-            // unmapped field to load or nullify: that would make a column that replaces the nested field, and the command would reject it.
-            Set<UnresolvedAttribute> boundToNestedScope = Collections.newSetFromMap(new IdentityHashMap<>());
-            for (Expression expr : node.expressions()) {
-                if (node instanceof NestedExpand expand && expr == expand.target()) {
-                    expr.forEachDown(UnresolvedAttribute.class, boundToNestedScope::add);
-                }
-                expr.forEachDown(NestedAny.class, nestedAny -> nestedAny.forEachDown(UnresolvedAttribute.class, boundToNestedScope::add));
-            }
             for (Expression expr : node.expressions()) {
                 // The name of an ENRICH policy that cannot be resolved is a placeholder that carries the policy error. It is not a field
                 // to load or nullify, which would replace the policy error with "Unknown column".
@@ -786,8 +773,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
                     continue;
                 }
                 expr.forEachUp(UnresolvedAttribute.class, ua -> {
-                    if (childOutputNames.contains(ua.name()) == false
-                        && (boundToNestedScope.contains(ua) && childOutputNames.contains(NestedScopeField.PREFIX + ua.name())) == false) {
+                    if (childOutputNames.contains(ua.name()) == false) {
                         sink.accept(ua);
                     }
                 });
@@ -828,35 +814,42 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /**
-     * @return the {@link UnresolvedAttribute}s, by identity, in the aggregates of an Aggregate found in the plan outside view bodies that
-     * name one of its own aliased groupings. {@code STATS ... BY alias = expression} adds a reference to {@code alias} to the
-     * aggregates, which is the output of the grouping and not an input field, and an aggregate may use it too, as in
-     * {@code STATS s = SUM(x) + alias BY alias = expression}. A grouping that is also one of the aggregates is left out, as its references
-     * are input references: that is a bare grouping, which is the same reference in both, and the groupings of an INLINE STATS, which
-     * are in the aggregates themselves. So are the references of other nodes, even when they have the name of an alias that an Aggregate
-     * exports: they are looked for in the output of their own children.
+     * The names in the aggregates of an Aggregate, outside view bodies, that refer to one of its own aliased groupings and so are no
+     * input fields. They are returned by identity.
+     * <p>
+     * In {@code STATS s = SUM(x) + g BY g = TO_UPPER(y)}, the {@code g} in {@code SUM(x) + g} is the grouping. So is the reference to
+     * {@code g} that the aggregates get for the grouping itself.
+     * <p>
+     * A name inside a grouping is an input field, also when it has the name of the grouping: in {@code BY y = TO_UPPER(y)}, the
+     * {@code y} in {@code TO_UPPER(y)} is the field. The aggregates can hold such a name too: an {@code INLINE STATS} has the grouping
+     * {@code y = TO_UPPER(y)} in its aggregates a second time, and a bare grouping {@code BY y} is the same reference in both. These
+     * are input fields as well and are not returned. They are recognized as the very references that the groupings hold: while it is
+     * not resolved, the copy of a grouping can be another {@link Alias} than the grouping, as each is rewritten on its own, but it
+     * still holds the same {@link UnresolvedAttribute}.
+     * <p>
+     * The names of other nodes are not returned either, even when they have the name of a grouping alias: they are looked for in
+     * the output of their own children.
      */
     private static Set<UnresolvedAttribute> exportedGroupingAliases(LogicalPlan plan) {
         Set<UnresolvedAttribute> exported = Collections.newSetFromMap(new IdentityHashMap<>());
         ViewUtils.forEachOutsideViews(plan, p -> {
             if (p instanceof Aggregate agg) {
                 Set<String> aliasNames = new HashSet<>();
-                Set<Expression> groupings = Collections.newSetFromMap(new IdentityHashMap<>());
+                // The references inside the groupings, by identity: they read the input wherever the plan holds them
+                Set<UnresolvedAttribute> inputReferencesOfGroupings = Collections.newSetFromMap(new IdentityHashMap<>());
                 for (var grouping : agg.groupings()) {
-                    groupings.add(grouping);
+                    grouping.forEachDown(UnresolvedAttribute.class, inputReferencesOfGroupings::add);
                     if (grouping instanceof Alias alias) {
                         aliasNames.add(alias.name());
                     }
                 }
                 if (aliasNames.isEmpty() == false) {
                     for (NamedExpression aggregate : agg.aggregates()) {
-                        if (groupings.contains(aggregate) == false) {
-                            aggregate.forEachDown(UnresolvedAttribute.class, ua -> {
-                                if (aliasNames.contains(ua.name())) {
-                                    exported.add(ua);
-                                }
-                            });
-                        }
+                        aggregate.forEachDown(UnresolvedAttribute.class, ua -> {
+                            if (aliasNames.contains(ua.name()) && inputReferencesOfGroupings.contains(ua) == false) {
+                                exported.add(ua);
+                            }
+                        });
                     }
                 }
             }

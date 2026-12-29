@@ -47,7 +47,7 @@ public class WildcardFieldAggregationTests extends AggregatorTestCase {
 
     private void addFields(LuceneDocument parseDoc, Document doc, String docContent) throws IOException {
         ArrayList<IndexableField> fields = new ArrayList<>();
-        wildcardFieldMapper.createFields(docContent, parseDoc, fields);
+        wildcardFieldMapper.createFields(docContent, parseDoc, fields, false);
 
         for (IndexableField indexableField : fields) {
             doc.add(indexableField);

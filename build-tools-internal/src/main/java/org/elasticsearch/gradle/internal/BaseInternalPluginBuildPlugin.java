@@ -22,8 +22,11 @@ import org.elasticsearch.gradle.util.GradleUtils;
 import org.gradle.api.Plugin;
 import org.gradle.api.Project;
 
+import java.io.File;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 
 import static org.elasticsearch.gradle.internal.util.ParamsUtils.loadBuildParams;
 
@@ -65,18 +68,12 @@ public class BaseInternalPluginBuildPlugin implements Plugin<Project> {
                 public void doCall(Project proj) {
                     // This is only a convenience for local developers so make this a noop when running in CI
                     if (isCi == false) {
-                        proj.afterEvaluate(project1 -> {
-                            // let check depend on check tasks of qa sub-projects
-                            final var checkTaskProvider = project1.getTasks().named("check");
-                            Optional<Project> qaSubproject = project1.getSubprojects()
-                                .stream()
-                                .filter(p -> p.getPath().equals(project1.getPath() + ":qa"))
-                                .findFirst();
-                            qaSubproject.ifPresent(
-                                qa -> qa.getSubprojects()
-                                    .forEach(p -> checkTaskProvider.configure(task -> task.dependsOn(p.getPath() + ":check")))
-                            );
-                        });
+                        // Derive qa sub-project paths from the filesystem, mirroring the inclusion rules of settings.gradle
+                        // (directory containing build.gradle and no settings.gradle), to avoid cross-project access.
+                        final var checkTaskProvider = proj.getTasks().named("check");
+                        for (String qaPath : qaProjectPaths(proj.getPath(), proj.getProjectDir())) {
+                            checkTaskProvider.configure(task -> task.dependsOn(qaPath + ":check"));
+                        }
                     }
                 }
 
@@ -86,10 +83,44 @@ public class BaseInternalPluginBuildPlugin implements Plugin<Project> {
             });
 
         boolean isModule = GradleUtils.isModuleProject(project.getPath());
+        var pluginModuleRegistryService = project.getGradle()
+            .getSharedServices()
+            .registerIfAbsent(PluginModuleRegistryService.NAME, PluginModuleRegistryService.class, spec -> {});
+        pluginModuleRegistryService.get().registerModule(project.getPath(), extension.getName(), extension.getExtendedPlugins(), isModule);
+
         boolean isXPackModule = isModule && project.getPath().startsWith(":x-pack");
         if (isModule == false || isXPackModule) {
             addNoticeGeneration(project, extension);
         }
+    }
+
+    /**
+     * Returns the paths of all qa sub-projects below {@code projectDir/qa}, applying the inclusion rules of settings.gradle.
+     */
+    static List<String> qaProjectPaths(String projectPath, File projectDir) {
+        File qaDir = new File(projectDir, "qa");
+        return isProjectDir(qaDir) ? qaDescendantPaths(projectPath + ":qa", qaDir) : List.of();
+    }
+
+    private static boolean isProjectDir(File dir) {
+        return dir.isDirectory() && new File(dir, "build.gradle").exists() && new File(dir, "settings.gradle").exists() == false;
+    }
+
+    private static List<String> qaDescendantPaths(String parentPath, File parentDir) {
+        List<String> paths = new ArrayList<>();
+        File[] children = parentDir.listFiles();
+        if (children == null) {
+            return paths;
+        }
+        Arrays.sort(children);
+        for (File child : children) {
+            if (isProjectDir(child)) {
+                String path = parentPath + ":" + child.getName();
+                paths.add(path);
+                paths.addAll(qaDescendantPaths(path, child));
+            }
+        }
+        return paths;
     }
 
     private static Object internalDependency(Project project, String projectPath, String moduleCoordinate) {

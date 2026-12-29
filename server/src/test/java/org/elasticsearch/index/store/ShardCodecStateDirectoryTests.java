@@ -9,6 +9,7 @@
 
 package org.elasticsearch.index.store;
 
+import org.apache.logging.log4j.Level;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.StringField;
@@ -30,6 +31,7 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.test.DummyShardLock;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.IndexSettingsModule;
+import org.elasticsearch.test.MockLog;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -148,6 +150,46 @@ public class ShardCodecStateDirectoryTests extends ESTestCase {
         assertThat(a.released.get(), equalTo(2));
     }
 
+    /** A state that fails to release is logged and doesn't stop another from releasing, nor the directory from closing. */
+    public void testReleaseTransientStateFailureIsIsolated() throws IOException {
+        AtomicInteger delegateClosed = new AtomicInteger();
+        ShardCodecStateDirectory stateDirectory = new ShardCodecStateDirectory(new FilterDirectory(newDirectory()) {
+            @Override
+            public void close() throws IOException {
+                delegateClosed.incrementAndGet();
+                super.close();
+            }
+        });
+        ShardCodecStateDirectory.getOrCreate(stateDirectory, FailingState.class, FailingState::new);
+        ReleaseCountingShardCodecState counting = ShardCodecStateDirectory.getOrCreate(
+            stateDirectory,
+            ReleaseCountingShardCodecState.class,
+            ReleaseCountingShardCodecState::new
+        );
+        MockLog.assertThatLogger(stateDirectory::releaseTransientState, ShardCodecStateDirectory.class, releaseFailureWarning());
+        assertThat(counting.released(), equalTo(1));
+
+        MockLog.assertThatLogger(() -> {
+            try {
+                stateDirectory.close();
+            } catch (IOException e) {
+                throw new AssertionError(e);
+            }
+        }, ShardCodecStateDirectory.class, releaseFailureWarning());
+        assertThat(counting.released(), equalTo(2));
+        assertThat(delegateClosed.get(), equalTo(1));
+    }
+
+    /** A fresh expectation of the release failure's WARN: a {@link MockLog.SeenEventExpectation} stays matched once seen. */
+    private static MockLog.LoggingExpectation releaseFailureWarning() {
+        return new MockLog.SeenEventExpectation(
+            "release failure",
+            ShardCodecStateDirectory.class.getCanonicalName(),
+            Level.WARN,
+            "failed to release transient state of [" + FailingState.class.getName() + "]"
+        );
+    }
+
     /** A {@link Store} releases its codecs' transient state when asked, and when it closes. */
     public void testStoreReleasesTransientState() throws IOException {
         ShardId shardId = new ShardId("index", "_na_", 1);
@@ -197,6 +239,18 @@ public class ShardCodecStateDirectoryTests extends ESTestCase {
         @Override
         public long ramBytesUsed() {
             return 1000;
+        }
+    }
+
+    private static final class FailingState implements ShardCodecState {
+        @Override
+        public void releaseTransientState() {
+            throw new IllegalStateException("simulated");
+        }
+
+        @Override
+        public long ramBytesUsed() {
+            return 0;
         }
     }
 

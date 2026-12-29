@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171072
+summary: Allow newlines in triple-quoted strings
+type: enhancement

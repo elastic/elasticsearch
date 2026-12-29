@@ -32,6 +32,7 @@ import static org.elasticsearch.entitlement.runtime.policy.PathLookup.BaseDir.TE
 
 class TestPathLookup implements PathLookup {
     private final Map<BaseDir, Collection<Path>> baseDirPaths;
+    private long generation;
 
     TestPathLookup(Path tempDir) {
         baseDirPaths = new ConcurrentHashMap<>();
@@ -73,8 +74,14 @@ class TestPathLookup implements PathLookup {
         return fileSystem.getClass() == DEFAULT_FILESYSTEM_CLASS;
     }
 
-    void reset() {
+    synchronized void reset() {
         baseDirPaths.keySet().retainAll(List.of(TEMP, LIB));
+        generation++;
+    }
+
+    long generation() {
+        assert Thread.holdsLock(this);
+        return generation;
     }
 
     void add(BaseDir baseDir, Path... paths) {

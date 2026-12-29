@@ -1,7 +1,7 @@
 {
   "security.put_role": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-put-role",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-put-role",
       "description": "Create or update roles"
     },
     "stability": "stable",

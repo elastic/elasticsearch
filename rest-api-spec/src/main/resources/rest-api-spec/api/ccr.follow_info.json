@@ -1,7 +1,7 @@
 {
   "ccr.follow_info": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ccr-follow-info",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-ccr-follow-info",
       "description": "Get follower information"
     },
     "stability": "stable",

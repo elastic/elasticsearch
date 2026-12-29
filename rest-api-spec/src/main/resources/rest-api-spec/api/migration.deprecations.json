@@ -1,7 +1,7 @@
 {
   "migration.deprecations": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-migration-deprecations",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-migration-deprecations",
       "description": "Get deprecation information"
     },
     "stability": "stable",

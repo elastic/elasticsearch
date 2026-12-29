@@ -23,7 +23,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.DataTypeConverter;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
-import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
+import org.elasticsearch.xpack.esql.core.type.InvalidMappedRoleField;
 import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
@@ -41,6 +41,7 @@ import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.plan.logical.FillNull;
 import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Decision;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.hamcrest.Matcher;
@@ -6002,7 +6003,6 @@ public class VerifierTests extends AnalyzerTestCase {
 
     public void testDedupIgnoresColumnEqlCannotExtract() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
-        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         Map<String, EsField> mapping = Map.of(
             "name",
             new EsField("name", KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE),
@@ -6153,7 +6153,7 @@ public class VerifierTests extends AnalyzerTestCase {
         );
         Map<String, EsField> roleConflict = Map.of(
             "x",
-            new InvalidMappedTsField("x", "Cannot use field [x], it is a dimension in [test1] and a metric in [test2]"),
+            new InvalidMappedRoleField("x", "Cannot use field [x], it is a dimension in [test1] and a metric in [test2]"),
             "name",
             name
         );
@@ -6757,6 +6757,16 @@ public class VerifierTests extends AnalyzerTestCase {
             .error(
                 Strings.format("FROM test | DENSE_VECTOR first_name WITH { \"inference_id\": \"%s\" }", TEXT_EMBEDDING_INFERENCE_ID),
                 containsString("DENSE_VECTOR is not supported on every participating node")
+            );
+    }
+
+    public void testDecisionRejectedOnOlderTransportVersion() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        defaultAnalyzer().addAnalysisTestsInferenceResolution()
+            .minimumTransportVersion(TransportVersionUtils.randomVersionNotSupporting(Decision.ESQL_DECISION_COMMAND))
+            .error(
+                "FROM test | DECISION p = PREDICATE(\"P?\") ON first_name WITH { \"inference_id\": \"decision-inference-id\" }",
+                containsString("DECISION is not supported on every participating node")
             );
     }
 

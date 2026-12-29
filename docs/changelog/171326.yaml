@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171326
+summary: Fast-path LIKE and ==/!= on packed bytes
+type: enhancement

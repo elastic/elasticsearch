@@ -1,7 +1,7 @@
 {
   "ccr.resume_follow": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ccr-resume-follow",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-ccr-resume-follow",
       "description": "Resume a follower"
     },
     "stability": "stable",

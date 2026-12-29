@@ -11,6 +11,7 @@ import org.elasticsearch.client.Request;
 import org.elasticsearch.client.RequestOptions;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.generator.AllowedGeneratorFailureException;
 import org.elasticsearch.xpack.esql.generator.Column;
 import org.elasticsearch.xpack.esql.generator.EsqlQueryGenerator;
 import org.elasticsearch.xpack.esql.generator.QueryExecuted;
@@ -170,7 +171,9 @@ public abstract class GenerativeRandomMappingRestTest extends GenerativeRestTest
             } catch (Exception e) {
                 String errorMessage = e.getMessage();
                 String query = exec.previousResult != null ? exec.previousResult.query() : null;
-                if (isAdditionalAllowedError(errorMessage, query) || isAllowedError(errorMessage)) {
+                if (e instanceof AllowedGeneratorFailureException
+                    || isAdditionalAllowedError(errorMessage, query)
+                    || isAllowedError(errorMessage)) {
                     continue;
                 }
                 throw new AssertionError(

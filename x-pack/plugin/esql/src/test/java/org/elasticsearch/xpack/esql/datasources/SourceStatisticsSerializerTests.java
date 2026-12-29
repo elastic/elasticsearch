@@ -1460,6 +1460,22 @@ public class SourceStatisticsSerializerTests extends ESTestCase {
         );
     }
 
+    public void testMultivaluedColumnsSurviveReadConfigRestrictionAndRename() {
+        Map<String, Object> base = SourceStatisticsSerializer.stampMultivaluedColumns(
+            statsWithReadConfig("rc-1", 10L, 1L),
+            List.of("raw_tags", "other")
+        );
+        Map<String, Object> restricted = SourceStatisticsSerializer.restrictToReadConfig(base, "rc-2");
+        assertEquals(Set.of("raw_tags", "other"), SourceStatisticsSerializer.multivaluedColumnNames(restricted));
+
+        Map<String, Object> overlaid = SourceStatisticsSerializer.overlayDeclaredSchemaOnStats(
+            restricted,
+            Map.of("raw_tags", "tags"),
+            Set.of()
+        );
+        assertEquals(Set.of("tags", "other"), SourceStatisticsSerializer.multivaluedColumnNames(overlaid));
+    }
+
     private static Map<String, Object> statsWithReadConfig(String readConfig, long rowCount, long columnMin) {
         Map<String, Object> stats = new HashMap<>();
         stats.put(ExternalStats.READ_CONFIG_FINGERPRINT_KEY, readConfig);

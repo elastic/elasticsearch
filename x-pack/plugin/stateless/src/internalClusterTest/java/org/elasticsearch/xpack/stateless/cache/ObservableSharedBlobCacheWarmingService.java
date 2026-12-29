@@ -134,8 +134,8 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
     }
 
     /// Withholds the completion signal of search recovery warming so that the timeout side of the race in
-    /// [#searchRecoveryWarmingListener] wins deterministically, without having to slow warming down. Warming itself still runs
-    /// for real; only the notification that it finished is deferred until [#releaseSearchWarmingCompletion()].
+    /// [SearchRecoveryWarmingWaitService#registerRecoveryWait] wins deterministically, without having to slow warming down. Warming
+    /// itself still runs for real; only the notification that it finished is deferred until [#releaseSearchWarmingCompletion()].
     public void holdSearchWarmingCompletion() {
         assertTrue(searchWarmingCompletionGate.compareAndSet(null, new SubscribableListener<>()));
     }
@@ -156,7 +156,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
         WarmingRatioProvider warmingRatioProvider,
         @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
         Runnable onShardOpenReady,
-        SubscribableListener<Map<String, Object>> warmDurationAttributes,
+        SubscribableListener<SearchRecoveryMetricAttributes> warmDurationAttributes,
         BooleanSupplier recoveryCancelled,
         ActionListener<Void> fullWarmingListener
     ) {
@@ -235,6 +235,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
             // can install an object-store ban before recovery resumes; with onShardOpenReady disabled, runBefore
             // serializes both listeners on a single generic thread.
             final var recoveryCancelled = new AtomicBoolean();
+            final var metricAttributes = new SubscribableListener<SearchRecoveryMetricAttributes>();
             warmSearchCacheAndTimeIt(
                 indexShard,
                 commit,
@@ -242,14 +243,15 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
                 warmingRatioProvider,
                 endTargetsToWarm,
                 () -> {},
-                SubscribableListener.newSucceeded(Map.of()),
+                metricAttributes,
                 recoveryCancelled::get,
-                searchRecoveryWarmingListener(
+                recoveryWaitService.registerRecoveryWait(
                     new SearchRecoveryTimeout(TimeValue.timeValueMinutes(1), TimeoutContext.RESHARD_SPLIT_TARGET),
                     clusterStateSupplier,
                     indexShard,
                     directory,
                     totalBytesToWarm(endTargetsToWarm),
+                    metricAttributes,
                     () -> recoveryCancelled.set(true),
                     ActionListener.runBefore(fullWarmingListener, () -> shardOpenReadyListener.onResponse(null))
                 )

@@ -208,7 +208,7 @@ public class IncrementalBulkService {
      * What the response to one bulk sub-request retains on the heap, until it has been released (which is up to the time the client
      * takes to read it).
      */
-    static final class RetainedResponseBytesPerResponse implements Releasable {
+    static final class RetainedBytesPerResponse implements Releasable {
 
         private static final long CLOSED = -1;
 
@@ -224,7 +224,7 @@ public class IncrementalBulkService {
          * @param maxRetainedResponseBytesSupplier the limit on what the responses of a connection retain, which is read on every use as
          *                                         it can change
          */
-        RetainedResponseBytesPerResponse(
+        RetainedBytesPerResponse(
             HttpChannel channel,
             Map<HttpChannel, RetainedByChannel> bytesRetainedByChannelMap,
             LongSupplier maxRetainedResponseBytesSupplier
@@ -251,7 +251,7 @@ public class IncrementalBulkService {
          * </ul>
          * Once this returns, the caller must not assume that the response is still retained: it may have been released by then.
          */
-        public void add(long newBytesRetained) {
+        public void addAndMaybeCloseChannel(long newBytesRetained) {
             assert newBytesRetained >= 0 : newBytesRetained;
             if (newBytesRetained == 0) {
                 return;
@@ -323,8 +323,8 @@ public class IncrementalBulkService {
     }
 
     // package private for tests
-    RetainedResponseBytesPerResponse newRetainedResponse(HttpChannel channel) {
-        return new RetainedResponseBytesPerResponse(channel, retainedByChannel, () -> maxRetainedResponseBytes);
+    RetainedBytesPerResponse newRetainedResponse(HttpChannel channel) {
+        return new RetainedBytesPerResponse(channel, retainedByChannel, () -> maxRetainedResponseBytes);
     }
 
     /**
@@ -366,7 +366,7 @@ public class IncrementalBulkService {
      * Collects the responses to the sub-requests of one incremental bulk request. These are retained until the response to the whole
      * request has been written to the client, which takes as long as the client takes to read it, so the causes of their failed items,
      * which are most of what they take on the heap, are held serialized, see {@link SerializedException}, and accounted for in what the
-     * connection retains, see {@link RetainedResponseBytesPerResponse}. The connection is closed if that grows too much.
+     * connection retains, see {@link RetainedBytesPerResponse}. The connection is closed if that grows too much.
      * <p>
      * The accounting is released when the last reference to this is released, and there are up to two:
      * <ul>
@@ -386,10 +386,10 @@ public class IncrementalBulkService {
     private static final class BulkResponseBuilder extends AbstractRefCounted {
 
         private final List<BulkResponse> accumulatedResponses = new ArrayList<>(2);
-        private final RetainedResponseBytesPerResponse reservation;
+        private final RetainedBytesPerResponse retainedBytesPerResponse;
 
-        BulkResponseBuilder(RetainedResponseBytesPerResponse reservation) {
-            this.reservation = reservation;
+        BulkResponseBuilder(RetainedBytesPerResponse retainedBytesPerResponse) {
+            this.retainedBytesPerResponse = retainedBytesPerResponse;
         }
 
         /**
@@ -469,7 +469,7 @@ public class IncrementalBulkService {
                 }
             }
             // what the buffer has allocated, which the slices keep on the heap, and which is more than what has been written to it
-            reservation.add(serializedCauses.ramBytesUsed());
+            retainedBytesPerResponse.addAndMaybeCloseChannel(serializedCauses.ramBytesUsed());
             return new BulkResponse(compactItems, response.getTookInMillis(), response.getIngestTookInMillis());
         }
 
@@ -490,7 +490,7 @@ public class IncrementalBulkService {
         @Override
         protected void closeInternal() {
             accumulatedResponses.clear();
-            reservation.close();
+            retainedBytesPerResponse.close();
         }
     }
 
@@ -606,7 +606,7 @@ public class IncrementalBulkService {
             @Nullable WriteRequest.RefreshPolicy refreshPolicy,
             LongHistogram chunkWaitTimeMillisHistogram,
             Set<String> paramsUsed,
-            RetainedResponseBytesPerResponse retainedResponse,
+            RetainedBytesPerResponse retainedResponse,
             TaskManager taskManager,
             ThreadPool threadPool
         ) {

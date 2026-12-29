@@ -685,11 +685,11 @@ public class IncrementalBulkServiceTests extends ESTestCase {
             final Thread worker = new Thread(() -> {
                 safeAwait(barrier);
                 for (int round = 0; round < rounds; round++) {
-                    final IncrementalBulkService.RetainedResponseBytesPerResponse response = service.newRetainedResponse(channel);
+                    final IncrementalBulkService.RetainedBytesPerResponse response = service.newRetainedResponse(channel);
                     // adds and the release race with each other, as each is done on a thread of its own
                     final Thread adder = new Thread(() -> {
                         for (int i = 0; i < 3; i++) {
-                            response.add(10 + i);
+                            response.addAndMaybeCloseChannel(10 + i);
                         }
                     });
                     adder.start();

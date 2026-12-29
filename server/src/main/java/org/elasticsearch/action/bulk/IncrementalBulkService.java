@@ -208,29 +208,29 @@ public class IncrementalBulkService {
      * What the response to one bulk sub-request retains on the heap, until it has been released (which is up to the time the client
      * takes to read it).
      */
-    static final class RetainedResponseBytesPerRequest implements Releasable {
+    static final class RetainedResponseBytesPerResponse implements Releasable {
 
         private static final long CLOSED = -1;
 
         private final HttpChannel channel;
-        private final Map<HttpChannel, RetainedByChannel> retainedByChannel;
+        private final Map<HttpChannel, RetainedByChannel> bytesRetainedByChannelMap;
         private final LongSupplier maxRetainedResponseBytes;
         // what this response has accounted for on the channel, or CLOSED once it has been released
-        private final AtomicLong bytes = new AtomicLong();
+        private final AtomicLong bytesRetainedPerResponse = new AtomicLong();
 
         /**
          * @param channel                          the connection that the response is sent to
-         * @param retainedByChannel                what the responses of each connection retain, shared by all of them
+         * @param bytesRetainedByChannelMap        what the responses of each connection retain, shared by all of them
          * @param maxRetainedResponseBytesSupplier the limit on what the responses of a connection retain, which is read on every use as
          *                                         it can change
          */
-        RetainedResponseBytesPerRequest(
+        RetainedResponseBytesPerResponse(
             HttpChannel channel,
-            Map<HttpChannel, RetainedByChannel> retainedByChannel,
+            Map<HttpChannel, RetainedByChannel> bytesRetainedByChannelMap,
             LongSupplier maxRetainedResponseBytesSupplier
         ) {
             this.channel = channel;
-            this.retainedByChannel = retainedByChannel;
+            this.bytesRetainedByChannelMap = bytesRetainedByChannelMap;
             this.maxRetainedResponseBytes = maxRetainedResponseBytesSupplier;
         }
 
@@ -262,7 +262,7 @@ public class IncrementalBulkService {
             // the channel. Claiming first would let a close in between release less than what is then added to the channel.
             final AtomicBoolean closeChannel = new AtomicBoolean();
             final AtomicLong total = new AtomicLong();
-            retainedByChannel.compute(channel, (ignored, retained) -> {
+            bytesRetainedByChannelMap.compute(channel, (ignored, retained) -> {
                 if (retained == null) {
                     retained = new RetainedByChannel();
                 }
@@ -276,10 +276,11 @@ public class IncrementalBulkService {
                 return retained;
             });
             // a released response is left as it is, so that adding to it again, or releasing it again, does not change anything
-            if (bytes.getAndUpdate(current -> current == CLOSED ? CLOSED : current + newBytesRetained) == CLOSED) {
+            if (bytesRetainedPerResponse.getAndUpdate(current -> current == CLOSED ? CLOSED : current + newBytesRetained) == CLOSED) {
                 release(newBytesRetained);
-                return;
             }
+            // Also when the response had been released, since the connection has been marked as asked to close above, and it was over
+            // the limit at that point. Otherwise it would never be closed.
             if (closeChannel.get() && channel.isOpen()) {
                 logger.warn(
                     "closing http channel [{}] because the responses that it has not read yet retain [{}] bytes, which is over the limit "
@@ -298,7 +299,7 @@ public class IncrementalBulkService {
          */
         @Override
         public void close() {
-            final long released = bytes.getAndSet(CLOSED);
+            final long released = bytesRetainedPerResponse.getAndSet(CLOSED);
             if (released > 0) {
                 release(released);
             }
@@ -308,12 +309,12 @@ public class IncrementalBulkService {
          * What all the responses of this connection retain, including the ones of other requests, for tests.
          */
         long retainedBytes() {
-            final RetainedByChannel retained = retainedByChannel.get(channel);
+            final RetainedByChannel retained = bytesRetainedByChannelMap.get(channel);
             return retained == null ? 0 : retained.bytes;
         }
 
         private void release(long released) {
-            retainedByChannel.compute(channel, (ignored, retained) -> {
+            bytesRetainedByChannelMap.compute(channel, (ignored, retained) -> {
                 assert retained != null && retained.bytes >= released : "released more than was retained";
                 retained.bytes -= released;
                 return retained.bytes == 0 ? null : retained;
@@ -322,8 +323,8 @@ public class IncrementalBulkService {
     }
 
     // package private for tests
-    RetainedResponseBytesPerRequest newRetainedResponse(HttpChannel channel) {
-        return new RetainedResponseBytesPerRequest(channel, retainedByChannel, () -> maxRetainedResponseBytes);
+    RetainedResponseBytesPerResponse newRetainedResponse(HttpChannel channel) {
+        return new RetainedResponseBytesPerResponse(channel, retainedByChannel, () -> maxRetainedResponseBytes);
     }
 
     /**
@@ -365,7 +366,7 @@ public class IncrementalBulkService {
      * Collects the responses to the sub-requests of one incremental bulk request. These are retained until the response to the whole
      * request has been written to the client, which takes as long as the client takes to read it, so the causes of their failed items,
      * which are most of what they take on the heap, are held serialized, see {@link SerializedException}, and accounted for in what the
-     * connection retains, see {@link RetainedResponseBytesPerRequest}. The connection is closed if that grows too much.
+     * connection retains, see {@link RetainedResponseBytesPerResponse}. The connection is closed if that grows too much.
      * <p>
      * The accounting is released when the last reference to this is released, and there are up to two:
      * <ul>
@@ -375,13 +376,19 @@ public class IncrementalBulkService {
      *     or handed over to the response that {@link #build()} returns, which holds it until its own last reference is released, that
      *     is, once the REST layer has written it out</li>
      * </ul>
+     * <p>
+     * This does not synchronize access to the responses, which relies on those accesses never overlapping: {@link #add} and
+     * {@link #build()} are called one after the other by the handler, which runs one sub-request at a time, and {@link #closeInternal}
+     * only runs once every reference has been released, including the one that {@link #add} and the caller of {@link #build()} hold
+     * while they access the responses. The release of a reference makes what was done before it visible to whoever releases the last
+     * one.
      */
     private static final class BulkResponseBuilder extends AbstractRefCounted {
 
         private final List<BulkResponse> accumulatedResponses = new ArrayList<>(2);
-        private final RetainedResponseBytesPerRequest reservation;
+        private final RetainedResponseBytesPerResponse reservation;
 
-        BulkResponseBuilder(RetainedResponseBytesPerRequest reservation) {
+        BulkResponseBuilder(RetainedResponseBytesPerResponse reservation) {
             this.reservation = reservation;
         }
 
@@ -395,12 +402,10 @@ public class IncrementalBulkService {
                 return;
             }
             try {
-                // Accounting for the response may close the connection, which may release this builder, possibly on the same thread, so it
-                // must not happen while holding the monitor. The reference acquired above keeps this from being closed until then.
+                // Accounting for the response may close the connection, which may release this builder, possibly on the same thread. The
+                // reference acquired above keeps this from being closed until the response has been added.
                 final BulkResponse compactResponse = response.hasFailures() ? withSerializedCauses(response) : response;
-                synchronized (this) {
-                    accumulatedResponses.add(compactResponse);
-                }
+                accumulatedResponses.add(compactResponse);
             } finally {
                 decRef();
             }
@@ -472,7 +477,7 @@ public class IncrementalBulkService {
          * Builds the combined response, which takes over the caller's reference to this and releases it together with its own last
          * reference: the caller must release the returned response with {@link BulkResponse#decRef()} once it has been passed on.
          */
-        synchronized BulkResponse build() {
+        BulkResponse build() {
             assert hasReferences() : "already released";
             final BulkResponse response = new RefCountedBulkResponse(BulkResponse.combine(accumulatedResponses), this::decRef);
             accumulatedResponses.clear();
@@ -483,7 +488,7 @@ public class IncrementalBulkService {
          * Stops accounting for the responses that have been added. A response that has been built keeps its items.
          */
         @Override
-        protected synchronized void closeInternal() {
+        protected void closeInternal() {
             accumulatedResponses.clear();
             reservation.close();
         }
@@ -601,7 +606,7 @@ public class IncrementalBulkService {
             @Nullable WriteRequest.RefreshPolicy refreshPolicy,
             LongHistogram chunkWaitTimeMillisHistogram,
             Set<String> paramsUsed,
-            RetainedResponseBytesPerRequest retainedResponse,
+            RetainedResponseBytesPerResponse retainedResponse,
             TaskManager taskManager,
             ThreadPool threadPool
         ) {

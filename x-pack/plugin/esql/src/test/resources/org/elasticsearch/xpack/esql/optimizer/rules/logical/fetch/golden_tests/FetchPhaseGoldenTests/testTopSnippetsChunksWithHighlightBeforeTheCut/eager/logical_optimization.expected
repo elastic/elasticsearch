@@ -1,0 +1,3 @@
+Project[[title{f}#0, $$body$chunks$0{f$}#1 AS chunks#2]]
+\_TopN[[Order[title{f}#0,ASC,LAST]],10[INTEGER],false]
+  \_EsRelation[semantic_chunks][body{f}#3, body_dense{f}#4, summary{f}#5, title{f}#0, $$body$chunks$0{f$}#1]

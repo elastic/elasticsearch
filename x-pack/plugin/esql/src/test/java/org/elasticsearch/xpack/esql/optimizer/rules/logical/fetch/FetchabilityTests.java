@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.esql.core.type.MultiTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
+import org.elasticsearch.xpack.esql.optimizer.SemanticChunksRelation;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 
 import java.util.List;
@@ -54,6 +55,11 @@ public class FetchabilityTests extends ESTestCase {
         assertNotFetchable(field(new MissingEsField("f")));
         assertNotFetchable(field(new UnsupportedEsField("f", List.of("geo_shape_custom"))));
         assertNotFetchable(field(new EsField("f", DataType.UNSUPPORTED, Map.of(), true, EsField.TimeSeriesFieldType.NONE)));
+    }
+
+    /** The chunk column loads from the document and the query its field carries, like on the data node. */
+    public void testSemanticChunksColumn() {
+        assertFetchable(SemanticChunksRelation.create().chunks());
     }
 
     public void testDocumentIdentityIsNotFetchable() {

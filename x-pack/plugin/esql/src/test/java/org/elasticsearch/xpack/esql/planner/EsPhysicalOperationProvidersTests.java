@@ -21,7 +21,6 @@ import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.index.ReaderUtil;
 import org.apache.lucene.index.SortedNumericDocValues;
 import org.apache.lucene.search.IndexSearcher;
-import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.join.ScoreMode;
 import org.apache.lucene.util.Bits;
@@ -29,6 +28,7 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
@@ -883,7 +883,7 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
                 );
                 var sort = shardContext.buildSort(List.of(new FieldSortBuilder("@timestamp").order(SortOrder.ASC)), true).orElseThrow();
                 List<Integer> expected = new ArrayList<>();
-                for (ScoreDoc doc : searcher.search(new MatchAllDocsQuery(), limit, sort.sort).scoreDocs) {
+                for (ScoreDoc doc : searcher.search(Queries.ALL_DOCS_INSTANCE, limit, sort.sort).scoreDocs) {
                     expected.add(doc.doc);
                 }
                 assertThat(result.docs(), equalTo(expected));

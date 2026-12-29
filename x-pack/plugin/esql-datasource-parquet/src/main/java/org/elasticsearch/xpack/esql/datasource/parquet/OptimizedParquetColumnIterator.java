@@ -5065,14 +5065,17 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return emitReadyPage();
     }
 
-    private int outputColumnCount = Integer.MAX_VALUE;
+    /** The read block of each output slot, {@code null} when they are the same. */
+    @Nullable
+    private int[] outputBlocks;
 
-    void setOutputColumnCount(int outputColumnCount) {
-        this.outputColumnCount = outputColumnCount;
+    void setOutputBlocks(int[] outputBlocks) {
+        this.outputBlocks = outputBlocks;
     }
 
     private Page emitReadyPage() {
-        return ParquetFormatReader.trimPage(emitReadyPageUnprojected(), outputColumnCount);
+        Page page = emitReadyPageUnprojected();
+        return outputBlocks == null ? page : ParquetFormatReader.projectPage(page, outputBlocks);
     }
 
     private Page emitReadyPageUnprojected() {

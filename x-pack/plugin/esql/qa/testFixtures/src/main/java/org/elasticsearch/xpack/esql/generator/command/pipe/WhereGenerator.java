@@ -70,6 +70,6 @@ public class WhereGenerator implements CommandGenerator {
         List<Column> columns,
         List<List<Object>> output
     ) {
-        return CommandGenerator.expectSameColumns(previousCommands, previousColumns, columns);
+        return CommandGenerator.expectSameColumns(previousCommands, commandDescription, previousColumns, columns);
     }
 }

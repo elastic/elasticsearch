@@ -1,3 +1,0 @@
-FROM employees
-| LOOKUP JOIN languages_lookup ON languages == language_code
-| DROP language_name

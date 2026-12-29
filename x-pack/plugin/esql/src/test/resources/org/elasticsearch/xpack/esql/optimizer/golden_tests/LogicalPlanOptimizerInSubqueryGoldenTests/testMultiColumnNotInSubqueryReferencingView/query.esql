@@ -1,3 +1,0 @@
-FROM employees
-| WHERE (emp_no, languages) NOT IN (FROM emps_view)
-| KEEP emp_no

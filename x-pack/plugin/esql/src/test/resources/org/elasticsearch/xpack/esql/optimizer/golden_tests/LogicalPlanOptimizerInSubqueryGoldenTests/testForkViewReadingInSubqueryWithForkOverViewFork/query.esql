@@ -1,2 +1,0 @@
-FROM fork_view
-| WHERE emp_no IN (FROM fork_view | FORK (WHERE emp_no > 5) (WHERE emp_no <= 5) | KEEP emp_no)

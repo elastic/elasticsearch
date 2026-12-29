@@ -1,3 +1,0 @@
-FROM employees
-| WHERE CASE(emp_no IN (FROM employees | KEEP emp_no), true, false)
-     == COALESCE((emp_no, languages) IN (FROM employees | KEEP emp_no, languages), false)

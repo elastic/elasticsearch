@@ -1,3 +1,0 @@
-FROM employees
-| WHERE LENGTH(last_name) > 1
-| EVAL l = LENGTH(last_name)

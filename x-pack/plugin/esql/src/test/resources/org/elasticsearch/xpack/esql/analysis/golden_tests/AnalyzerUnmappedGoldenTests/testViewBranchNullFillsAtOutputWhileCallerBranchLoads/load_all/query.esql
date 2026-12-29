@@ -1,2 +1,0 @@
-SET unmapped_fields="LOAD_ALL"; FROM employees, scaled_emp_view
-| KEEP emp_no, scaled, does_not_exist

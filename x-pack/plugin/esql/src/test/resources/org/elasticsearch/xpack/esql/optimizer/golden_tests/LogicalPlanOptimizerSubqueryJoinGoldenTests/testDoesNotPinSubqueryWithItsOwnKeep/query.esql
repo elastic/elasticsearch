@@ -1,3 +1,0 @@
-FROM employees
-| EVAL language_code = languages
-| LEFT OUTER JOIN (FROM languages | KEEP language_code, language_name) ON language_code

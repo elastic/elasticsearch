@@ -1,4 +1,0 @@
-FROM employees
-| EVAL language_code = languages
-| INNER JOIN (FROM languages) ON language_code
-| WHERE emp_no > 10

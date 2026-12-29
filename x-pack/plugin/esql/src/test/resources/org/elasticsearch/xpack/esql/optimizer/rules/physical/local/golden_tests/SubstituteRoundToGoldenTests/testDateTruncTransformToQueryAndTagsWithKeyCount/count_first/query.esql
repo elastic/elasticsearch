@@ -1,3 +1,0 @@
-from all_types
-| eval x = date_trunc(1 day, date)
-| stats c = count(*), k = count(x) by x

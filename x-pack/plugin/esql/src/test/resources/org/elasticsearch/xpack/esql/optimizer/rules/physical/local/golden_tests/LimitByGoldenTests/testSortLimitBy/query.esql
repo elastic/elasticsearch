@@ -1,3 +1,0 @@
-FROM employees
-| SORT salary
-| LIMIT 5 BY emp_no + 4, languages

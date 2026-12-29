@@ -1,3 +1,0 @@
-FROM employees
-| EVAL language_code = languages
-| LEFT OUTER JOIN (FROM languages | STATS c = COUNT(*) BY language_code) ON language_code

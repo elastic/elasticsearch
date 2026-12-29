@@ -1,1 +1,0 @@
-FROM view_0, view_1 | FORK (WHERE emp_no > 0) (WHERE emp_no <= 0)

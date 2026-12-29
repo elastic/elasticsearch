@@ -1,3 +1,0 @@
-FROM employees
-| ip_location g = first_name
-| WHERE g.city_name == "London"

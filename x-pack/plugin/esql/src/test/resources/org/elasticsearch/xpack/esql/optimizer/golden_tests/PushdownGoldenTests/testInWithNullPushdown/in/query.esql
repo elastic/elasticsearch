@@ -1,3 +1,0 @@
-    FROM employees
-    | KEEP emp_no
-    | WHERE emp_no IN (10001, null)

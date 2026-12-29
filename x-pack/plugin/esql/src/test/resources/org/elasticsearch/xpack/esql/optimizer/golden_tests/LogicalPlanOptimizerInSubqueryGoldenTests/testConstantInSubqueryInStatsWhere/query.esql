@@ -1,2 +1,0 @@
-FROM employees
-| STATS cnt = COUNT(*) WHERE 10001 IN (FROM employees | KEEP emp_no)

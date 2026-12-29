@@ -1,3 +1,0 @@
-FROM employees
-| RENAME first_name AS fn
-| MV_EXPAND fn

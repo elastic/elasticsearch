@@ -1,3 +1,0 @@
-FROM employees
-| HIGHLIGHT "elasticsearch" ON first_name
-| WHERE first_name : "elasticsearch"

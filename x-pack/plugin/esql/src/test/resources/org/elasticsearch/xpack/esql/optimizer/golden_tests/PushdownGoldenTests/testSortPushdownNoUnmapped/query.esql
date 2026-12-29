@@ -1,4 +1,0 @@
-FROM sample_data
-| KEEP message
-| SORT message
-| LIMIT 5

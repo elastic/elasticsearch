@@ -1,2 +1,0 @@
-    FROM employees
-    | WHERE mv_intersects(first_name, ["Alice", "Anna", "Peter"])

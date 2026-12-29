@@ -1,2 +1,0 @@
-FROM (ROW x = 1), (ROW x = "abc")
-| keep x

@@ -1,3 +1,0 @@
-FROM employees, (ROW emp_no = 1)
-| EVAL emp_no = emp_no::long
-| WHERE emp_no > 1000

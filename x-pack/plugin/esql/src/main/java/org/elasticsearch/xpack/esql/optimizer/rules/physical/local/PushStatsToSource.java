@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.SemanticChunksEsField;
 import org.elasticsearch.xpack.esql.core.util.Queries;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
@@ -157,7 +158,8 @@ public class PushStatsToSource extends PhysicalOptimizerRules.ParameterizedOptim
                             }
                             // check if regular field
                             else {
-                                if (target instanceof FieldAttribute fa) {
+                                // The chunk column is named after its field but holds chunks, so an exists query on the field is wrong
+                                if (target instanceof FieldAttribute fa && fa.field() instanceof SemanticChunksEsField == false) {
                                     var fName = fa.fieldName();
                                     // Counting the documents that hold the field counts its values only where each holds one
                                     if (context.searchStats().isSingleValue(fName)) {

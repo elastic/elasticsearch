@@ -11,6 +11,7 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.type.SemanticChunksEsField;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
@@ -109,7 +110,7 @@ public class ReplaceEmptyStringWithNull extends ParameterizedRule<LogicalPlan, L
     }
 
     private static boolean holdsNoEmptyString(FieldAttribute field, LocalLogicalOptimizerContext context) {
-        return context.searchStats().emptyStringReadsAsNull(field.fieldName());
+        return field.field() instanceof SemanticChunksEsField == false && context.searchStats().emptyStringReadsAsNull(field.fieldName());
     }
 
     private static boolean isEmptyString(Expression expression) {

@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
@@ -1483,6 +1484,30 @@ public class LocalLogicalPlanOptimizerTests extends AbstractLocalLogicalPlanOpti
         assertThat(Expressions.name(fullTextFunction.field()), equalTo("first_name"));
     }
 
+    public void testChunkFilterOnConstantParent() {
+        assertChunkFilterRetained(new EsqlTestUtils.TestSearchStats() {
+            @Override
+            public String constantValue(FieldAttribute.FieldName name) {
+                return name.string().equals("body") ? "constant" : null;
+            }
+        });
+    }
+
+    public void testChunkFilterOnMissingParent() {
+        assertChunkFilterRetained(statsForMissingField("body"));
+    }
+
+    private void assertChunkFilterRetained(SearchStats stats) {
+        var relation = SemanticChunksRelation.create();
+        var condition = new IsNotNull(EMPTY, relation.chunks());
+        var plan = new Project(EMPTY, new Filter(EMPTY, relation.relation(), condition), List.of(relation.message()));
+        // Only the filter needs chunks. Folding it would skip shard-local chunk loader resolution altogether.
+        var optimized = localPlan(plan, stats);
+        assertThat(singleValue(optimized.collect(Filter.class)).condition(), equalTo(condition));
+        var ordinary = plan.replaceChild(new Filter(EMPTY, relation.relation(), new IsNotNull(EMPTY, relation.body())));
+        assertTrue(localPlan(ordinary, stats).collect(Filter.class).isEmpty());
+    }
+
     private static EsqlTestUtils.TestSearchStats emptyStringReadsAsNull(String field) {
         return new EsqlTestUtils.TestSearchStats() {
             @Override
@@ -1531,6 +1556,27 @@ public class LocalLogicalPlanOptimizerTests extends AbstractLocalLogicalPlanOpti
         var limit = as(localPlan, Limit.class);
         var filter = as(limit.child(), Filter.class);
         as(filter.condition(), Equals.class);
+    }
+
+    /** Whether an empty string reads as null is a property of the field's mapping, which the chunk column does not share. */
+    public void testEmptyStringIsLeftAloneOnTheChunkColumn() {
+        var relation = SemanticChunksRelation.create();
+        Expression bodyIsEmpty = new Equals(EMPTY, relation.body(), Literal.keyword(EMPTY, ""), null);
+        Expression chunksAreEmpty = new Equals(EMPTY, relation.chunks(), Literal.keyword(EMPTY, ""), null);
+        var plan = new Limit(
+            EMPTY,
+            new Literal(EMPTY, 10, DataType.INTEGER),
+            new Filter(EMPTY, relation.relation(), new And(EMPTY, bodyIsEmpty, chunksAreEmpty))
+        );
+
+        var localPlan = localPlan(plan, emptyStringReadsAsNull("body"));
+
+        List<String> isNull = new ArrayList<>();
+        List<String> equals = new ArrayList<>();
+        localPlan.forEachExpressionDown(IsNull.class, e -> isNull.add(Expressions.name(e.field())));
+        localPlan.forEachExpressionDown(Equals.class, e -> equals.add(Expressions.name(e.left())));
+        assertThat(isNull, equalTo(List.of("body")));
+        assertThat(equals, equalTo(List.of("$$body$chunks")));
     }
 
     public void testANonEmptyStringIsLeftAlone() {

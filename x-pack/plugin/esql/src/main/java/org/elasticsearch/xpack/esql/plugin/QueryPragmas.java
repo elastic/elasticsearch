@@ -302,6 +302,10 @@ public final class QueryPragmas implements Writeable {
     /**
      * Turns the fetch phase on or off for one query, whatever {@code esql.query.fetch_phase.enabled} says. Without the
      * pragma the cluster setting decides.
+     * <p>
+     * A query that fetches from a remote cluster reads all its indices through a snapshot, also if it runs once. Opening it takes
+     * one more round trip to each remote cluster. If a writable shard moves after that and before the query reads it, the query
+     * fails, or is partial if it allows partial results. Without the fetch it would read the new copy.
      */
     public static final Setting<Boolean> FETCH_PHASE = Setting.boolSetting("fetch_phase", false);
 

@@ -329,11 +329,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testTripFailsQueryWithoutPartialResults
   issue: https://github.com/elastic/elasticsearch/issues/166996
-- class: org.elasticsearch.xpack.esql.qa.multi_node.EsqlSpecEqlIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:multi-node:csvSpecTests
-  method: test {csv-spec:eql.sampleSimpleIpAsKey}
-  issue: https://github.com/elastic/elasticsearch/issues/167064
 - class: org.elasticsearch.repositories.gcs.GoogleCloudStorageBlobContainerStatsTests
   tasks:
   - :modules:repository-gcs:test
@@ -506,23 +501,33 @@ tests:
   - :x-pack:plugin:security:internalClusterTest
   method: testAutoconfigSucceedsAfterPromotionFailure
   issue: https://github.com/elastic/elasticsearch/issues/171538
-- class: org.elasticsearch.index.reindex.ReindexClientYamlTestSuiteIT
-  tasks:
-  - :modules:reindex:yamlRestCompatTest
-  method: test {yaml=reindex/40_versioning/Scripted deletes honor external versioning}
-  issue: https://github.com/elastic/elasticsearch/issues/171469
-- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testWarmAsyncPrefetchConsumeDropsIncomingSliceBeforeRetryReservation
-  issue: https://github.com/elastic/elasticsearch/issues/171572
-- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testPrefetchBreakerTripSkipsSpeculativePrefetchAndCompletesQuery
-  issue: https://github.com/elastic/elasticsearch/issues/171628
 - class: org.elasticsearch.xpack.esql.CsvLoadAllFromLoadIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
   method: test {csv-spec:unmapped-type-conflicts.typeConflictPartiallyUnmappedTextFieldNotLoaded}
   issue: https://github.com/elastic/elasticsearch/issues/171652
+- class: org.elasticsearch.xpack.encryption.NodeWithoutPasswordIT
+  tasks:
+  - :x-pack:plugin:encryption:internalClusterTest
+  method: testMasterEligibleNodeAdmittedWithoutPasswordLeavesUntilItHasOne
+  issue: https://github.com/elastic/elasticsearch/issues/171720
+- class: org.elasticsearch.xpack.oteldata.otlp.OTLPMetricsEscfComparisonRestIT
+  tasks:
+  - :x-pack:plugin:otel-data:javaRestTest
+  method: testStoredSourceBypassesBatchIndexing
+  issue: https://github.com/elastic/elasticsearch/issues/171723
+- class: org.elasticsearch.xpack.esql.qa.single_node.IntoGenerativeIT
+  tasks:
+  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
+  method: test
+  issue: https://github.com/elastic/elasticsearch/issues/171765
+- class: org.elasticsearch.xpack.security.authz.microsoft.MicrosoftGraphAuthzPluginIT
+  tasks:
+  - :x-pack:plugin:security:qa:microsoft-graph-authz-tests:javaRestTest
+  method: testAuthenticationSuccessful
+  issue: https://github.com/elastic/elasticsearch/issues/171693
+- class: org.elasticsearch.xpack.esql.datasource.orc.OrcStorageObjectAdapterTests
+  tasks:
+  - :x-pack:plugin:esql-datasource-orc:test
+  method: testCloseProgressesWhileLazyOpenBlocksAndClosesLateStream
+  issue: https://github.com/elastic/elasticsearch/issues/171780

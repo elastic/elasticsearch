@@ -194,6 +194,21 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
         optimize(fullTextAnalyzer().query(HYBRID_FORK + "| KEEP tags | WHERE match(tags, \"data\")"));
     }
 
+    /**
+     * A FORK over a subquery union whose subqueries end in an unbounded SORT. The union gets an implicit LIMIT in each
+     * subquery, and only then does the FORK decide whether it takes the filter. With the limits in place no branch can
+     * accept a pipeline breaker, so the filter stays above the FORK and the keyword search runs on the merged column.
+     * If the FORK decided before the limits were added, it would push the filter below them and reject the search as
+     * coming after SORT and LIMIT.
+     */
+    public void testRuntimeKeywordSearchAllowedAfterForkOverUnionWithUnboundedSort() {
+        optimize(fullTextAnalyzer().query("""
+            FROM (FROM test | SORT id), (FROM test | SORT id)
+            | FORK (WHERE id > 0) (WHERE id < 10)
+            | WHERE match(tags, "data")
+            """));
+    }
+
     public void testRuntimeTextSearchAllowedAfterForkWithDeclaredValuesAnalyzer() {
         // TO_TEXT declares the values analyzer, so nothing is substituted silently. It is rejected on an
         // index-mapped field but allowed here, because after FORK the column is no longer index-mapped.
@@ -698,6 +713,22 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
         Knn knn = findKnn(plan);
         assertThat(knn.isRuntimeSearch(), is(false));
         assertThat(knn.field(), instanceOf(FieldAttribute.class));
+    }
+
+    /**
+     * A FORK over a subquery union whose subqueries end in an unbounded SORT, followed by a KNN. The union gets an implicit
+     * LIMIT in each subquery before the FORK decides whether it takes the filter, the same order as the FORK keyword search
+     * above. The KNN is accepted, and the filter stays above the FORK where the KNN is a runtime search on the merged column.
+     */
+    public void testKnnAfterForkOverUnionWithUnboundedSort() {
+        assumeKnnRuntimeEnabled();
+        // a runtime KNN needs every node to know it, so the test pins the current version in both version modes
+        var plan = optimizeWithMinimumVersion(subqueryAnalyzer(), TransportVersion.current(), """
+            FROM (FROM colors | SORT id), (FROM colors | SORT id)
+            | FORK (WHERE id > 0) (WHERE id < 10)
+            | WHERE KNN(rgb_vector, "007800")
+            """);
+        findKnn(plan);
     }
 
     // Older nodes don't support runtime MATCH options (see Match#writeTo)

@@ -79,10 +79,10 @@ public class PushDownFilterAndLimitIntoUnionAll extends OptimizerRules.Parameter
 
     @Override
     protected LogicalPlan rule(LogicalPlan logicalPlan, LogicalOptimizerContext context) {
-        // push down filter below the merge (UnionAll or Fork) if possible
+        // push down filter below the UnionAll if possible, a Fork is handled last, see below
         LogicalPlan planWithFilterPushedDownPastMergePlan = logicalPlan.transformDown(
             Filter.class,
-            filter -> filter.child() instanceof MergePlan mergePlan ? maybePushDownPastMergePlan(filter, mergePlan) : filter
+            filter -> filter.child() instanceof UnionAll unionAll ? maybePushDownPastMergePlan(filter, unionAll) : filter
         );
 
         // push down filter below Subquery
@@ -101,7 +101,18 @@ public class PushDownFilterAndLimitIntoUnionAll extends OptimizerRules.Parameter
 
         // push down the implicit limit below Subquery, this is mainly to push limit close to sort,
         // so that they can be transformed to TopN later
-        return planWithImplicitLimitAdded.transformDown(Limit.class, PushDownFilterAndLimitIntoUnionAll::pushLimitPastSubquery);
+        LogicalPlan planWithImplicitLimitPushedDown = planWithImplicitLimitAdded.transformDown(
+            Limit.class,
+            PushDownFilterAndLimitIntoUnionAll::pushLimitPastSubquery
+        );
+
+        // push down filter below the Fork if possible. This runs after the implicit limits above are in place, because the Fork gate looks
+        // at the branches, and a Fork over a UnionAll must see the limits added to the union's subqueries. Before the Fork and the
+        // UnionAll shared this rule, the UnionAll rule ran to the end first and the Fork rule ran after it.
+        return planWithImplicitLimitPushedDown.transformDown(
+            Filter.class,
+            filter -> filter.child() instanceof Fork fork ? maybePushDownPastMergePlan(filter, fork) : filter
+        );
     }
 
     private static LogicalPlan maybePushDownPastMergePlan(Filter filter, MergePlan mergePlan) {

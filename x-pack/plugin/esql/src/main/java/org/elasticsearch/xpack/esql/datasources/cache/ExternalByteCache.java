@@ -81,6 +81,12 @@ public interface ExternalByteCache {
         return loaded;
     }
 
+    /**
+     * Records bytes fetched from source storage for a metadata entry independently of cache
+     * admission (for example, when the fetched bytes exceed {@link #maxEntryBytes()}).
+     */
+    default void recordMetadataBytesFromSource(@Nullable FooterByteCache.Key key, long bytes) {}
+
     /** Clears cached entries (primarily for test isolation). */
     default void invalidateAll() {}
 

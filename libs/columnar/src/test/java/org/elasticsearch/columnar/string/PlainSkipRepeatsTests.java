@@ -22,6 +22,7 @@ import org.elasticsearch.columnar.substrate.ColumnTestFiles;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Locale;
+import java.util.Objects;
 
 import static org.hamcrest.Matchers.greaterThan;
 
@@ -37,11 +38,14 @@ public class PlainSkipRepeatsTests extends ColumnarStringTestCase {
         for (int iter = 0; iter < 40; iter++) {
             final Order order = randomFrom(Order.values());
             final boolean constantLength = randomBoolean();
-            final BytesRef[][] docSlots = randomColumn(order, constantLength);
-            final StringColumnOptions options = PlainStringColumnSkipperTests.plain(
-                true,
-                PlainStringColumnSkipperTests.sizes(randomFrom(128, 256), between(128, 1024))
-            );
+            final boolean chunkRanges = randomBoolean();
+            final BytesRef[][] docSlots = chunkRanges
+                ? withoutNullSlots(randomColumn(order, constantLength))
+                : randomColumn(order, constantLength);
+            final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(randomFrom(128, 256), between(128, 1024));
+            final StringColumnOptions options = chunkRanges
+                ? PlainStringColumnSkipperTests.plain(false, sizes).withChunkRanges(true)
+                : PlainStringColumnSkipperTests.plain(true, sizes);
             final byte[] segmentId = new byte[16];
             random().nextBytes(segmentId);
             try (Directory everyValueRead = new ByteBuffersDirectory(); Directory repeatsSkipped = new ByteBuffersDirectory()) {
@@ -53,6 +57,16 @@ public class PlainSkipRepeatsTests extends ColumnarStringTestCase {
                 assertEquals("only the slots not reported as repeats are read", numValues(docSlots) - counts.reported, counts.reads);
             }
         }
+    }
+
+    private static BytesRef[][] withoutNullSlots(BytesRef[][] docSlots) {
+        final BytesRef[][] withoutNulls = new BytesRef[docSlots.length][];
+        for (int doc = 0; doc < docSlots.length; doc++) {
+            withoutNulls[doc] = docSlots[doc] == null
+                ? null
+                : Arrays.stream(docSlots[doc]).filter(Objects::nonNull).toArray(BytesRef[]::new);
+        }
+        return withoutNulls;
     }
 
     /** Long runs of one value in small chunks, so that many repeats open a chunk. Ascending or in no order. */

@@ -155,14 +155,33 @@ public class TransportEsqlAsyncStopAction extends HandledTransportAction<AsyncSt
         // response at once. A STOP before any exchange or hook exists (parse / field_caps / split discovery) is marked
         // partial by {@code ComputeService.completeIfStopped}, and a skipped branch by {@code SubPlansExecutor}.
         Runnable markPartial = esqlExecutionInfo != null ? esqlExecutionInfo::markPartial : () -> {};
-        exchangeService.finishSessionEarly(sessionId, markPartial, ActionListener.wrap(interrupted -> awaitAndGet.run(), e -> {
-            // {@code finishSessionEarly} failing must not discard the user's buffered rows: the pre-refactor
-            // {@link ActionListener#running} continued to fetch the async result on both success and failure. Keep
-            // that behaviour — STOP already fired the local stop hooks a few lines above, so the pipeline is being
-            // cut regardless.
-            logger.debug(() -> "Async stop for task [" + asyncIdStr + "] failed during finishSessionEarly", e);
-            awaitAndGet.run();
-        }));
+        Runnable finishEarly = () -> exchangeService.finishSessionEarly(
+            sessionId,
+            markPartial,
+            ActionListener.wrap(interrupted -> awaitAndGet.run(), e -> {
+                // {@code finishSessionEarly} failing must not discard the user's buffered rows: the pre-refactor
+                // {@link ActionListener#running} continued to fetch the async result on both success and failure. Keep
+                // that behaviour — STOP already fired the local stop hooks a few lines above, so the pipeline is being
+                // cut regardless.
+                logger.debug(() -> "Async stop for task [" + asyncIdStr + "] failed during finishSessionEarly", e);
+                awaitAndGet.run();
+            })
+        );
+        if (esqlExecutionInfo != null && esqlExecutionInfo.writesInto()) {
+            // The nodes that write the rows of an INTO report what they wrote through the exchange, so it stays open while their
+            // writes stop on their own. Where no write was stopped, the rows are written by this node, whose stop hooks have run,
+            // or not at all, and the exchange is closed as for any query to end the reads.
+            exchangeService.stopSessionInputs(sessionId, ActionListener.wrap(stoppedWrites -> {
+                if (stoppedWrites) {
+                    markPartial.run();
+                    awaitAndGet.run();
+                } else {
+                    finishEarly.run();
+                }
+            }, e -> finishEarly.run()));
+            return;
+        }
+        finishEarly.run();
     }
 
     private EsqlQueryTask getEsqlQueryTask(AsyncExecutionId asyncId) {

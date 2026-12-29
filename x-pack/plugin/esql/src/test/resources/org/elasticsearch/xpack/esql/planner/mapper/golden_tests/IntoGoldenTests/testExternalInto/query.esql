@@ -1,0 +1,1 @@
+FROM events | INTO dst

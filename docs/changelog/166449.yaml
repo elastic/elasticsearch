@@ -1,0 +1,5 @@
+area: TSDB
+issues: []
+pr: 166449
+summary: Cache `_tsid` skip index for synthetic id seeks
+type: enhancement

@@ -1,7 +1,7 @@
 {
   "security.activate_user_profile": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-activate-user-profile",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-activate-user-profile",
       "description": "Activate a user profile"
     },
     "stability": "stable",

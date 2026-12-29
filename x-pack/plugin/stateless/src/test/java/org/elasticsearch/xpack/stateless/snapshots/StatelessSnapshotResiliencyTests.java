@@ -406,6 +406,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
         @Override
         protected Set<Setting<?>> clusterSettings() {
             final var res = new HashSet<>(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
+            res.add(StatelessCommitCleaner.DELETED_INDEX_BLOB_DELETION_DELAY_SETTING);
             res.add(SearchCommitPrefetcherDynamicSettings.PREFETCH_COMMITS_UPON_NOTIFICATIONS_ENABLED_SETTING);
             res.add(SearchCommitPrefetcherDynamicSettings.PREFETCH_SEARCH_IDLE_TIME_SETTING);
             res.add(SearchCommitPrefetcherDynamicSettings.PREFETCH_METRICS_ENABLED_SETTING);
@@ -920,6 +921,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,
                     boolean preWarmForIdLookup,
+                    BooleanSupplier recoveryCancelled,
                     ActionListener<Void> listener
                 ) {
                     listener.onResponse(null);
@@ -932,6 +934,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                     BlobStoreCacheDirectory directory,
                     WarmingRatioProvider warmingRatioProvider,
                     @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+                    BooleanSupplier recoveryCancelled,
                     ActionListener<Void> listener
                 ) {
                     listener.onResponse(null);
@@ -962,7 +965,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                 clusterService,
                 services.indicesService(),
                 client,
-                new StatelessCommitCleaner(consistencyService, threadPool, objectStoreService),
+                new StatelessCommitCleaner(consistencyService, threadPool, objectStoreService, clusterService.getClusterSettings()),
                 cacheService,
                 cacheWarmingService,
                 TelemetryProvider.NOOP

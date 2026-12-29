@@ -80,6 +80,7 @@ public final class CountingStorageProvider implements StorageProvider {
     private static final AtomicLong LIST_CHILDREN_CALLS = new AtomicLong();
     /** Distinct objects opened at least once. The "files scanned" figure a limit pushdown is judged on. */
     private static final Set<String> PATHS_READ = ConcurrentHashMap.newKeySet();
+    private static final ConcurrentHashMap<String, AtomicLong> MIN_READ_POSITION_BY_PATH = new ConcurrentHashMap<>();
     /** Total range/stream open calls via {@link StorageObject#newStream(long, long)}. */
     private static final AtomicLong RANGE_REQUESTS = new AtomicLong();
     /** Total bytes requested/read via {@link StorageObject#newStream(long, long)}. */
@@ -95,6 +96,10 @@ public final class CountingStorageProvider implements StorageProvider {
     private static volatile CountDownLatch RESUME_ARRIVED;
     /** Counted down by the test to let the parked resume LIST continue. */
     private static volatile CountDownLatch RESUME_RELEASE;
+    /** Number of resumed {@code listObjectsPage} calls observed since the last {@link #holdOnResume} / {@link #reset()}. */
+    private static final AtomicInteger RESUME_CALLS = new AtomicInteger();
+    /** Resumed call threshold at which {@link #listObjectsPage} parks on {@link #RESUME_RELEASE}. */
+    private static final AtomicInteger RESUME_HOLD_THRESHOLD = new AtomicInteger(1);
     /** Opt-in per-LIST planning I/O bytes reported via {@link ExternalPlanningIo#addMetadataGet(long)}; {@code -1} disables. */
     private static final AtomicLong PLANNING_BYTES_PER_LIST = new AtomicLong(-1L);
 
@@ -108,12 +113,15 @@ public final class CountingStorageProvider implements StorageProvider {
         LIST_CHILDREN_CALLS.set(0);
         KEYS_VISITED.set(0);
         PATHS_READ.clear();
+        MIN_READ_POSITION_BY_PATH.clear();
         RANGE_REQUESTS.set(0);
         BYTES_READ.set(0);
         LIST_PAGE_SIZE.set(1000);
         FAIL_ON_RESUME.set(false);
         RESUME_ARRIVED = null;
         RESUME_RELEASE = null;
+        RESUME_CALLS.set(0);
+        RESUME_HOLD_THRESHOLD.set(1);
         PLANNING_BYTES_PER_LIST.set(-1L);
     }
 
@@ -152,6 +160,17 @@ public final class CountingStorageProvider implements StorageProvider {
 
     /** Parks {@link #listObjectsPage} on a non-null token until {@link #resumeRelease()} is counted down. */
     public static void holdOnResume() {
+        holdOnResumeAfter(1);
+    }
+
+    /**
+     * Parks {@link #listObjectsPage} once at least {@code callNumber} non-null-token calls have
+     * been reached, holding that call and any subsequent resumed calls until {@link #resumeRelease()}
+     * is counted down.
+     */
+    public static void holdOnResumeAfter(int callNumber) {
+        RESUME_CALLS.set(0);
+        RESUME_HOLD_THRESHOLD.set(Math.max(1, callNumber));
         RESUME_ARRIVED = new CountDownLatch(1);
         RESUME_RELEASE = new CountDownLatch(1);
     }
@@ -193,6 +212,11 @@ public final class CountingStorageProvider implements StorageProvider {
     public static Set<String> pathsReadForPrefix(String locationPrefix) {
         String normalized = normalizePrefix(locationPrefix);
         return PATHS_READ.stream().filter(p -> p.startsWith(normalized)).collect(Collectors.toUnmodifiableSet());
+    }
+
+    public static long minReadPositionForPath(String path) {
+        AtomicLong minPos = MIN_READ_POSITION_BY_PATH.get(path);
+        return minPos == null ? -1L : minPos.get();
     }
 
     private static String normalizePrefix(String locationPrefix) {
@@ -291,14 +315,16 @@ public final class CountingStorageProvider implements StorageProvider {
         CountDownLatch arrived = RESUME_ARRIVED;
         CountDownLatch release = RESUME_RELEASE;
         if (token != null && arrived != null && release != null) {
-            arrived.countDown();
-            try {
-                if (release.await(60, TimeUnit.SECONDS) == false) {
-                    throw new IOException("resume hold timed out");
+            if (RESUME_CALLS.incrementAndGet() >= RESUME_HOLD_THRESHOLD.get()) {
+                arrived.countDown();
+                try {
+                    if (release.await(60, TimeUnit.SECONDS) == false) {
+                        throw new IOException("resume hold timed out");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("interrupted waiting for resume hold", e);
                 }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new IOException("interrupted waiting for resume hold", e);
             }
         }
         List<StorageEntry> entries = new ArrayList<>();
@@ -413,7 +439,10 @@ public final class CountingStorageProvider implements StorageProvider {
         return new StorageObject() {
             @Override
             public InputStream newStream(long position, long length) throws IOException {
-                PATHS_READ.add(path.toString());
+                String pathStr = path.toString();
+                PATHS_READ.add(pathStr);
+                MIN_READ_POSITION_BY_PATH.computeIfAbsent(pathStr, ignored -> new AtomicLong(Long.MAX_VALUE))
+                    .accumulateAndGet(position, Math::min);
                 RANGE_REQUESTS.incrementAndGet();
                 if (length >= 0) {
                     BYTES_READ.addAndGet(length);

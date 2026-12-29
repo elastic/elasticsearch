@@ -21,6 +21,7 @@ import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IOSupplier;
 import org.elasticsearch.columnar.substrate.ColumnIterator;
 import org.elasticsearch.columnar.substrate.ColumnPrefetcher;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.lucene.store.PrefetchableDocValues;
 import org.elasticsearch.simdvec.ESVectorUtil;
@@ -33,7 +34,11 @@ import java.io.IOException;
  * directly. Those fast paths require a dense single-valued column; otherwise the caller falls back to
  * {@link #binaryValue}. The skip index lives inside the column, not on the Lucene surface.
  */
-public final class ColumnarNumericBinaryDocValues extends BinaryDocValues implements NumericColumnSource, PrefetchableDocValues {
+public final class ColumnarNumericBinaryDocValues extends BinaryDocValues
+    implements
+        NumericColumnSource,
+        PrefetchableDocValues,
+        BytesChargeable {
 
     private static final float RANGE_MATCH_COST = 2f;
 
@@ -92,6 +97,17 @@ public final class ColumnarNumericBinaryDocValues extends BinaryDocValues implem
         this.blockMask = reader.blockSize() - 1;
         this.skipperMeta = skipperMeta;
         this.skipIndex = skipIndex;
+    }
+
+    /**
+     * The heap the column holds for the blocks it reads, as
+     * {@link NumericColumnReader#bytesToCharge} counts it. Does not include the buffers used by
+     * {@link #binaryValue}: they are only allocated by a caller that asks for the payload, and
+     * grow with the number of values in the largest document asked for.
+     */
+    @Override
+    public long bytesToCharge() {
+        return reader.bytesToCharge();
     }
 
     /** Prefetches through a reader of its own, opened on first use; nothing without {@code prefetchColumn}. */

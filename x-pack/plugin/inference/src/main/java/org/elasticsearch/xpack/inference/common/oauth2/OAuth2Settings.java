@@ -15,6 +15,7 @@ import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.inference.SettingsConfiguration;
 import org.elasticsearch.inference.TaskType;
+import org.elasticsearch.inference.configuration.AuthenticationMethod;
 import org.elasticsearch.inference.configuration.SettingsConfigurationFieldType;
 import org.elasticsearch.xcontent.ToXContentFragment;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -197,6 +198,7 @@ public class OAuth2Settings implements ToXContentFragment, Writeable {
                 .setSensitive(false)
                 .setUpdatable(true)
                 .setType(SettingsConfigurationFieldType.STRING)
+                .setAuthenticationMethod(AuthenticationMethod.OAUTH2)
                 .build(),
             SCOPES_FIELD,
             new SettingsConfiguration.Builder(taskTypes).setDescription(SCOPES_CONFIG_DESCRIPTION)
@@ -205,6 +207,7 @@ public class OAuth2Settings implements ToXContentFragment, Writeable {
                 .setSensitive(false)
                 .setUpdatable(true)
                 .setType(SettingsConfigurationFieldType.LIST)
+                .setAuthenticationMethod(AuthenticationMethod.OAUTH2)
                 .build()
         );
     }

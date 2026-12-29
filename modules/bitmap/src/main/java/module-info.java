@@ -8,6 +8,7 @@
  */
 
 module org.elasticsearch.bitmap {
+    requires org.elasticsearch.base;
     requires org.elasticsearch.server;
     requires org.elasticsearch.xcontent;
     requires org.apache.lucene.core;

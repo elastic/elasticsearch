@@ -20,13 +20,16 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
+import org.elasticsearch.columnar.ColumNARDocValuesFormat;
 import org.elasticsearch.columnar.ColumnarFieldType;
 import org.elasticsearch.columnar.ColumnarTestUtils;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
+import java.util.List;
 
+import static org.elasticsearch.columnar.ColumnarTestUtils.randomValidBlockSize;
 import static org.elasticsearch.columnar.numeric.NumericBinaryValues.INITIAL_DECODE_CAPACITY;
 import static org.hamcrest.Matchers.instanceOf;
 
@@ -114,9 +117,39 @@ public class NumericBinaryValuesTests extends ESTestCase {
         return values;
     }
 
+    /**
+     * A column reserves two blocks of longs whatever the block size and whether its documents hold
+     * one value or several.
+     */
+    public void testBytesToChargeFollowsTheBlockSize() throws IOException {
+        final int blockSize = randomValidBlockSize();
+        final long[][] single = new long[between(1, 3 * blockSize)][];
+        final long[][] multi = new long[between(1, 3 * blockSize)][];
+        for (int d = 0; d < single.length; d++) {
+            single[d] = new long[] { randomLong() };
+        }
+        for (int d = 0; d < multi.length; d++) {
+            multi[d] = new long[] { randomLong(), randomLong(), randomLong() };
+        }
+        for (long[][] docs : List.of(single, multi)) {
+            withBinaryColumn(docs, blockSize, column -> assertEquals(2L * blockSize * Long.BYTES, column.bytesToCharge()));
+        }
+    }
+
     /** Writes {@code docs} as a ColumNAR column and hands its values to {@code check}. */
     private void withColumn(long[][] docs, CheckedConsumer<NumericBinaryValues, IOException> check) throws IOException {
-        final IndexWriterConfig config = new IndexWriterConfig(null).setCodec(ColumnarTestUtils.columnarCodec(ColumnarFieldType.LONG));
+        withBinaryColumn(docs, ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE, column -> check.accept(NumericBinaryValues.of(column)));
+    }
+
+    /** As above, with the column itself, written in blocks of {@code blockSize}. */
+    private void withBinaryColumn(long[][] docs, int blockSize, CheckedConsumer<ColumnarNumericBinaryDocValues, IOException> check)
+        throws IOException {
+        final ColumNARDocValuesFormat format = new ColumNARDocValuesFormat(
+            (field, type) -> NumericPipeline::defaultPipeline,
+            field -> ColumnarFieldType.LONG,
+            blockSize
+        );
+        final IndexWriterConfig config = new IndexWriterConfig(null).setCodec(ColumnarTestUtils.columnarCodec(format));
         try (Directory dir = newDirectory(); IndexWriter writer = new IndexWriter(dir, config)) {
             for (long[] values : docs) {
                 final Document doc = new Document();
@@ -130,7 +163,7 @@ public class NumericBinaryValuesTests extends ESTestCase {
                 final LeafReader leaf = getOnlyLeafReader(reader);
                 final BinaryDocValues binary = leaf.getBinaryDocValues(FIELD);
                 assertThat(binary, instanceOf(ColumnarNumericBinaryDocValues.class));
-                check.accept(NumericBinaryValues.of(binary));
+                check.accept((ColumnarNumericBinaryDocValues) binary);
             }
         }
     }

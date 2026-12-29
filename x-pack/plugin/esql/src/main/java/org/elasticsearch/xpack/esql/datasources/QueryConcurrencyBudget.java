@@ -44,7 +44,9 @@ import java.util.function.BooleanSupplier;
  * to done (fewest remaining GETs) once it leads by {@link #PREEMPT_GAP}, otherwise to the oldest
  * bound lease. Null leases stay FIFO among themselves and never become favoured, except a null
  * waiter that has sat for {@link #NULL_LEASE_MAX_WAIT_MS} takes the next grant.
- * Optional {@code queryId} is stall/debug identity only; it does not change fair-share.
+ * A set {@code queryId} selects a shared {@link ConcurrencyBudgetAllocator.QueryAsyncGroup} and
+ * counts once in per-query fair-share accounting (lower-only async cap); synchronous reads remain
+ * per-source.
  */
 class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
 
@@ -64,12 +66,15 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
 
     private final ReentrantLock lock = new ReentrantLock(true);
     private int inFlight;
+    private int asyncInFlight;
     private volatile int maxPermits;
     private final long acquireTimeoutMs;
     private final ConcurrencyBudgetAllocator allocator;
     private final AdmissionTracker tracker;
     @Nullable
     private final TaskId queryId;
+    @Nullable
+    private final ConcurrencyBudgetAllocator.QueryAsyncGroup asyncGroup;
     private volatile boolean closed;
 
     private final AtomicLong lastWarnLogTime = new AtomicLong(0);
@@ -78,6 +83,7 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
 
     private final Set<RowGroupIo> registry = new LinkedHashSet<>();
     private final Set<Waiter> waiters = new LinkedHashSet<>();
+    private volatile int queuedAsyncWaiters;
     private final ArrayList<Runnable> pendingCompletions = new ArrayList<>();
     private final AtomicInteger undelivered = new AtomicInteger();
     private boolean pauseGrantDelivery;
@@ -109,16 +115,33 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
         AdmissionTracker tracker,
         @Nullable TaskId queryId
     ) {
+        this(maxPermits, acquireTimeoutMs, allocator, tracker, queryId, null);
+    }
+
+    QueryConcurrencyBudget(
+        int maxPermits,
+        long acquireTimeoutMs,
+        ConcurrencyBudgetAllocator allocator,
+        AdmissionTracker tracker,
+        @Nullable TaskId queryId,
+        @Nullable ConcurrencyBudgetAllocator.QueryAsyncGroup asyncGroup
+    ) {
         this.maxPermits = maxPermits;
         this.acquireTimeoutMs = acquireTimeoutMs;
         this.allocator = allocator;
         this.tracker = tracker == null ? AdmissionTracker.NOOP : tracker;
         this.queryId = queryId;
+        this.asyncGroup = asyncGroup;
     }
 
     @Nullable
     TaskId queryId() {
         return queryId;
+    }
+
+    @Nullable
+    ConcurrencyBudgetAllocator.QueryAsyncGroup asyncGroup() {
+        return asyncGroup;
     }
 
     long acquireTimeoutMs() {
@@ -187,7 +210,12 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
             if (lease != null && lease.isFinished()) {
                 throw new TimeoutException("Row group lease was finished while waiting for permit");
             }
-            if (waiters.isEmpty() && inFlight < maxPermits) {
+            // Under a per-query QueryAsyncGroup, waiters can be non-empty while inFlight < maxPermits
+            // when async waiters are parked at the query async cap (or during the transient window
+            // between a sibling's QueryAsyncGroup.release() and wakeSources() taking this lock). Sync
+            // acquires are not governed by asyncGroup and take the spare source permit immediately
+            // without calling grantIfSpare(), avoiding pendingCompletions on a blocking thread.
+            if (inFlight < maxPermits && (waiters.isEmpty() || (asyncGroup != null && hasSyncWaiterLocked() == false))) {
                 takePermit(lease, countGets);
                 return;
             }
@@ -251,20 +279,20 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
     }
 
     /**
-     * Async permit ticket. Completes on grant; fails on close, lease finish, or cancel.
-     * Grants and failures complete inline on the releaser so delivery cannot queue behind
-     * synchronous {@link #acquire} waiters on {@code esql_external_io}. {@code executor} is
-     * required by callers that start a GET after the grant; it is not used to deliver the
-     * ticket. A wait ends on grant, cancel, or query close.
+     * Async permit ticket. Completes with the permit releaser on grant; fails on close, lease
+     * finish, or cancel. Grants and failures complete inline on the releaser so delivery cannot
+     * queue behind synchronous {@link #acquire} waiters on {@code esql_external_io}.
+     * {@code executor} is required by callers that start a GET after the grant; it is not used to
+     * deliver the ticket. A wait ends on grant, cancel, or query close.
      * <p>
      * When called from a grant continuation, an uncontended grant may complete after this
      * method returns ({@link InlineCompletionDrain} defers nested deliveries). Do not block
      * on the ticket from a grant callback.
      */
-    SubscribableListener<Void> acquireAsync(RowGroupIo lease, boolean countGets, BooleanSupplier cancelSignal, Executor executor) {
-        SubscribableListener<Void> listener = new SubscribableListener<>();
+    SubscribableListener<Runnable> acquireAsync(RowGroupIo lease, boolean countGets, BooleanSupplier cancelSignal, Executor executor) {
+        SubscribableListener<Runnable> listener = new SubscribableListener<>();
         if (maxPermits <= 0) {
-            listener.onResponse(null);
+            listener.onResponse(() -> {});
             return listener;
         }
         BooleanSupplier cancel = cancelSignal == null ? () -> false : cancelSignal;
@@ -289,8 +317,8 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
                 failNow = cancelled();
             } else if (cancel.getAsBoolean() || (lease != null && lease.isCancelled())) {
                 failNow = cancelled();
-            } else if (waiters.isEmpty() && inFlight < maxPermits) {
-                takePermit(lease, countGets);
+            } else if (waiters.isEmpty() && inFlight < maxPermits && tryAcquireAsyncCap()) {
+                takeAsyncPermit(lease, countGets);
                 Waiter waiter = new Waiter(lease, countGets, listener, cancel);
                 waiter.completeGrant();
                 completions = takePendingCompletions();
@@ -298,6 +326,7 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
                 Waiter waiter = new Waiter(lease, countGets, listener, cancel);
                 waiter.tracked = tracker.waitStarted(budgetGate(), budgetWaiterLabel(lease));
                 waiters.add(waiter);
+                queuedAsyncWaiters++;
                 if (lease != null) {
                     lease.setWake(this, this::wakeAsyncWaiters);
                 }
@@ -340,10 +369,49 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
         if (maxPermits <= 0) {
             return;
         }
-        List<Runnable> completions;
+        runCompletions(releaseLocked(lease, countGets, false));
+    }
+
+    /**
+     * Releases a non-barging async read's source permit and per-query async cap slot. Single-source
+     * groups decrement {@code held} before {@link #releaseLocked} so a saturated source grants its
+     * queued waiter under one lock acquisition; multi-source groups preserve sibling priority by
+     * releasing the group slot afterward. Every release is followed by a sibling scan that observes
+     * the released state, preventing lost wakeups across concurrent cap decreases.
+     */
+    private void releaseAsync(RowGroupIo lease, boolean countGets) {
+        if (maxPermits <= 0) {
+            return;
+        }
+        if (asyncGroup == null) {
+            runCompletions(releaseLocked(lease, countGets, true));
+            return;
+        }
+        boolean singleSource = asyncGroup.sourceCount() == 1;
+        if (singleSource) {
+            asyncGroup.release();
+        }
+        List<Runnable> completions = releaseLocked(lease, countGets, true);
+        if (singleSource == false) {
+            asyncGroup.release();
+        }
+        runCompletions(completions);
+        asyncGroup.wakeSources();
+    }
+
+    private List<Runnable> releaseLocked(RowGroupIo lease, boolean countGets, boolean async) {
         lock.lock();
         try {
             assert inFlight > 0 : "release() called without a matching acquire(), inFlight=" + inFlight;
+            if (async) {
+                assert asyncInFlight > 0 : "releaseAsync() called without a matching acquireAsync(), asyncInFlight=" + asyncInFlight;
+                if (asyncInFlight > 0) {
+                    asyncInFlight--;
+                }
+            } else {
+                assert inFlight > asyncInFlight
+                    : "sync release() called for an async-acquired permit, inFlight=" + inFlight + ", asyncInFlight=" + asyncInFlight;
+            }
             if (inFlight > 0) {
                 inFlight--;
             }
@@ -352,11 +420,10 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
             }
             failCancelledWaitersLocked();
             grantIfSpare();
-            completions = takePendingCompletions();
+            return takePendingCompletions();
         } finally {
             lock.unlock();
         }
-        runCompletions(completions);
     }
 
     /**
@@ -364,19 +431,26 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
      * increases to avoid thundering herd on shrink.
      */
     void updateMaxPermits(int newMax) {
+        runCompletions(rebalanceCollect(newMax, false));
+    }
+
+    /**
+     * Adjusts {@code maxPermits} and returns grant completions to drain off-lock when either the
+     * source permit limit or the query's async cap increased.
+     */
+    List<Runnable> rebalanceCollect(int newMax, boolean capIncreased) {
         int old = maxPermits;
         maxPermits = newMax;
-        if (newMax > old) {
-            List<Runnable> completions;
+        if (newMax > old || capIncreased) {
             lock.lock();
             try {
                 grantIfSpare();
-                completions = takePendingCompletions();
+                return takePendingCompletions();
             } finally {
                 lock.unlock();
             }
-            runCompletions(completions);
         }
+        return List.of();
     }
 
     int inFlight() {
@@ -433,6 +507,10 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
         return closed;
     }
 
+    boolean hasQueuedAsyncWaiters() {
+        return queuedAsyncWaiters > 0;
+    }
+
     boolean isEnabled() {
         return maxPermits > 0;
     }
@@ -458,6 +536,7 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
                 Waiter waiter = it.next();
                 if (waiter.async != null) {
                     it.remove();
+                    onAsyncWaiterRemovedLocked();
                     waiter.fail(new TimeoutException("Budget was closed while waiting for permit"));
                 } else {
                     waiter.condition.signal();
@@ -561,6 +640,7 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
                 if (waiter.lease == io) {
                     it.remove();
                     if (waiter.async != null) {
+                        onAsyncWaiterRemovedLocked();
                         waiter.fail(cancelled());
                     } else {
                         waiter.condition.signal();
@@ -600,9 +680,25 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
         }
     }
 
+    private void takeAsyncPermit(RowGroupIo lease, boolean countGets) {
+        asyncInFlight++;
+        takePermit(lease, countGets);
+    }
+
+    private void onAsyncWaiterRemovedLocked() {
+        assert queuedAsyncWaiters > 0 : "queuedAsyncWaiters=" + queuedAsyncWaiters;
+        queuedAsyncWaiters--;
+    }
+
     private void grant(Waiter waiter) {
-        waiters.remove(waiter);
-        takePermit(waiter.lease, waiter.countGets);
+        if (waiters.remove(waiter) && waiter.async != null) {
+            onAsyncWaiterRemovedLocked();
+        }
+        if (waiter.async != null) {
+            takeAsyncPermit(waiter.lease, waiter.countGets);
+        } else {
+            takePermit(waiter.lease, waiter.countGets);
+        }
         waiter.granted = true;
         if (waiter.async != null) {
             waiter.completeGrant();
@@ -611,14 +707,65 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
         }
     }
 
+    private boolean tryAcquireAsyncCap() {
+        return asyncGroup == null || asyncGroup.tryAcquire();
+    }
+
+    private boolean hasSyncWaiterLocked() {
+        for (Waiter waiter : waiters) {
+            if (waiter.async == null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean grantOneSyncLocked() {
+        List<Waiter> syncWaiters = null;
+        for (Waiter waiter : waiters) {
+            if (waiter.async == null) {
+                if (syncWaiters == null) {
+                    syncWaiters = new ArrayList<>();
+                }
+                syncWaiters.add(waiter);
+            }
+        }
+        if (syncWaiters == null) {
+            return false;
+        }
+        RowGroupIo prevFavoured = favoured;
+        Waiter syncChosen = choose(syncWaiters);
+        favoured = prevFavoured;
+        if (syncChosen == null) {
+            return false;
+        }
+        grant(syncChosen);
+        return true;
+    }
+
     private void grantIfSpare() {
         failCancelledWaitersLocked();
         while (closed == false && waiters.isEmpty() == false && inFlight < maxPermits) {
+            if (asyncGroup != null && asyncGroup.hasCapacity() == false) {
+                if (grantOneSyncLocked() == false) {
+                    return;
+                }
+                continue;
+            }
+            RowGroupIo prevFavoured = favoured;
             Waiter chosen = choose(waiters);
             if (chosen == null) {
+                favoured = prevFavoured;
                 return;
             }
-            grant(chosen);
+            if (chosen.async != null && asyncGroup != null && asyncGroup.tryAcquire() == false) {
+                favoured = prevFavoured;
+                if (grantOneSyncLocked() == false) {
+                    return;
+                }
+            } else {
+                grant(chosen);
+            }
         }
     }
 
@@ -629,8 +776,18 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
             if (waiter.async == null) {
                 continue;
             }
-            if (waiter.cancel.getAsBoolean() || (waiter.lease != null && waiter.lease.isCancelled())) {
+            final boolean isCancelled;
+            try {
+                isCancelled = waiter.cancel.getAsBoolean() || (waiter.lease != null && waiter.lease.isCancelled());
+            } catch (RuntimeException e) {
                 it.remove();
+                onAsyncWaiterRemovedLocked();
+                waiter.fail(e);
+                continue;
+            }
+            if (isCancelled) {
+                it.remove();
+                onAsyncWaiterRemovedLocked();
                 waiter.fail(cancelled());
             }
         }
@@ -851,7 +1008,7 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
         long enqueueNanos = System.nanoTime();
         final Condition condition = lock.newCondition();
         boolean granted;
-        final SubscribableListener<Void> async;
+        final SubscribableListener<Runnable> async;
         final BooleanSupplier cancel;
         private final AtomicBoolean completed = new AtomicBoolean();
         private AdmissionTracker.Wait tracked = AdmissionTracker.NOOP_WAIT;
@@ -860,7 +1017,7 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
             this(lease, countGets, null, () -> false);
         }
 
-        Waiter(RowGroupIo lease, boolean countGets, SubscribableListener<Void> async, BooleanSupplier cancel) {
+        Waiter(RowGroupIo lease, boolean countGets, SubscribableListener<Runnable> async, BooleanSupplier cancel) {
             this.lease = lease;
             this.countGets = countGets;
             this.async = async;
@@ -882,14 +1039,23 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
             }
             int left = undelivered.decrementAndGet();
             assert left >= 0 : "undelivered=" + left;
-            if (cancel.getAsBoolean() || (lease != null && lease.isCancelled())) {
+            final boolean isCancelled;
+            try {
+                isCancelled = cancel.getAsBoolean() || (lease != null && lease.isCancelled());
+            } catch (RuntimeException e) {
                 tracked.finished();
-                release(lease, countGets);
+                releaseAsync(lease, countGets);
+                async.onFailure(e);
+                return;
+            }
+            if (isCancelled) {
+                tracked.finished();
+                releaseAsync(lease, countGets);
                 async.onFailure(cancelled());
                 return;
             }
             tracked.granted();
-            async.onResponse(null);
+            async.onResponse(() -> releaseAsync(lease, countGets));
         }
 
         void fail(Exception e) {

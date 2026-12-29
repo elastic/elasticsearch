@@ -1,8 +1,3 @@
-```yaml {applies_to}
-serverless: ga
-stack: preview 9.1-9.3, ga 9.4+
-```
-
 The `FORK` processing command creates multiple execution branches to operate
 on the same input data and combines the results in a single output table.
 

@@ -914,13 +914,15 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
     }
 
     /**
-     * Both encoders keep the same spellings for floating-point numbers that are not spelled canonically, as scalars
-     * and as array elements; the row parser renders every number the way a text consumer sees it, so its token texts
-     * are compared. A value exact as a float next to a spelled one is still an array of doubles on both walks.
+     * Both encoders keep the same spellings for floating-point numbers that are not spelled canonically: as scalars, as
+     * array elements, in an array of mixed types, in a nested array, and as the values of an object in an array. The row
+     * parser renders every number the way a text consumer sees it, so its token texts are compared. A value exact as a
+     * float next to a spelled one is still an array of doubles on both walks.
      */
     public void testFloatingPointSpellingsMatchJackson() throws IOException {
         String doc = """
-            {"d":-1.90,"c":3.14,"e":1e3,"f":123.41999816894531,"arr":[12.40,1.90],"mixed":[12.4,14.25],"widths":[1.5,12.40]}""";
+            {"d":-1.90,"c":3.14,"e":1e3,"f":123.41999816894531,"arr":[12.40,1.90],"mixed":[12.4,14.25],"widths":[1.5,12.40],\
+            "items":[{"v":7.50,"w":[0.5,1.0e2]}],"u":[1.20,"x"],"n":[[1.20,1.5]]}""";
         Recycler<BytesRef> recycler = newRecycler();
         try (var simdEncoder = new EscfEncoder(recycler, true); var jacksonEncoder = new EscfEncoder(recycler, false)) {
             simdEncoder.addDocument(new BytesArray(doc), XContentType.JSON, 0);
@@ -936,7 +938,13 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
                     "12.4",
                     "14.25",
                     "1.5",
-                    "12.40"
+                    "12.40",
+                    "7.50",
+                    "0.5",
+                    "1.0e2",
+                    "1.20",
+                    "1.20",
+                    "1.5"
                 );
                 assertEquals(expected, numberTexts(jacksonBatch));
                 assertEquals(expected, numberTexts(simdBatch));
@@ -948,7 +956,7 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
     private static List<String> numberTexts(EscfBatch batch) throws IOException {
         List<String> texts = new ArrayList<>();
         SourceRowXContentParser.SchemaNode tree = SourceRowXContentParser.buildSchemaTree(batch.schema());
-        try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(0))) {
+        try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.rowCursor().advanceTo(0))) {
             XContentParser.Token token;
             while ((token = parser.nextToken()) != null) {
                 if (token == XContentParser.Token.VALUE_NUMBER) {
@@ -1627,7 +1635,7 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
 
     private static Map<String, Object> reconstruct(EscfBatch batch, int row) throws IOException {
         try (XContentBuilder builder = JsonXContent.contentBuilder()) {
-            SourceRowToXContent.writeRow(batch.row(row), batch.schema(), builder);
+            SourceRowToXContent.writeRow(batch.rowCursor().advanceTo(row), batch.schema(), builder);
             return XContentHelper.convertToMap(BytesReference.bytes(builder), false, XContentType.JSON).v2();
         }
     }
@@ -1646,7 +1654,7 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
             encoder.addDocument(new BytesArray(json), XContentType.JSON, 0);
             try (EscfBatch batch = encoder.buildPartition(0)) {
                 int itemsCol = findColumn(batch, "items");
-                ArrayReader array = batch.row(0).getArrayValue(itemsCol);
+                ArrayReader array = batch.rowCursor().advanceTo(0).getArrayValue(itemsCol);
                 assertTrue(array.next());
                 KeyValueReader kv = array.nestedKeyValue();
                 List<String> keys = new ArrayList<>();

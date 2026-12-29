@@ -355,6 +355,19 @@ public abstract class StringFieldType extends TermBasedFieldType {
             : new RegexpQuery(term, syntaxFlags, matchFlags, RegexpQuery.DEFAULT_PROVIDER, maxDeterminizedStates, method);
     }
 
+    /**
+     * Charges a binary doc values prefix query before it is first run. A case-insensitive prefix
+     * builds an automaton that grows with the prefix, so it is counted when the query is created.
+     * The query visitor then skips it.
+     */
+    protected static Query chargePrefixQuery(Query query, SearchExecutionContext context) {
+        if (query instanceof Accountable accountable) {
+            context.addCircuitBreakerMemory(accountable.ramBytesUsed(), ChildMemoryCircuitBreaker.CATEGORY_WILDCARD);
+            context.markQueryMemoryPreCharged(query);
+        }
+        return query;
+    }
+
     @Override
     public Query rangeQuery(
         Object lowerTerm,

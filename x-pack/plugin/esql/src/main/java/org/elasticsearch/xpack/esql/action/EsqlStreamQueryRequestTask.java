@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskId;
@@ -30,6 +31,7 @@ public class EsqlStreamQueryRequestTask extends CancellableTask {
     private final Status status;
     private final StreamId streamId;
     private volatile Map<String, String> originHeaders;
+    private volatile SubscribableListener<Void> writerCompletion;
 
     /**
      * @param query        the query, which is the description of the task
@@ -89,5 +91,28 @@ public class EsqlStreamQueryRequestTask extends CancellableTask {
     @Override
     public Status getStatus() {
         return status;
+    }
+
+    /**
+     * The completion of the writer that stores this stream, or {@code null} when no writer was started. It completes once the writer
+     * writes nothing more: its final status is stored on every copy, primary and replica, or it failed. It does not say which; what is
+     * stored tells.
+     * <p>
+     * This task ends before its writer does, so a delete of the stream waits on this. A writer only starts while this task runs, so
+     * once the task has ended, {@code null} means that nothing will be written.
+     */
+    @Nullable
+    public SubscribableListener<Void> writerCompletion() {
+        return writerCompletion;
+    }
+
+    /**
+     * Called when the writer that stores this stream is created.
+     *
+     * @param writerCompletion completes once the writer writes nothing more, see {@link #writerCompletion()}
+     */
+    public void onWriterCreated(SubscribableListener<Void> writerCompletion) {
+        assert this.writerCompletion == null : "a stream has one writer";
+        this.writerCompletion = Objects.requireNonNull(writerCompletion);
     }
 }

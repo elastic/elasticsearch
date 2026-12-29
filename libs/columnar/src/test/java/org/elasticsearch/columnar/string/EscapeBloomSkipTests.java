@@ -57,7 +57,7 @@ public class EscapeBloomSkipTests extends ESTestCase {
             for (int i = 0; i < escapes.size(); i++) {
                 writer.add(i, escapes.get(i).doc(), i / PER_ENTRY, escapes.get(i).value(), false);
             }
-            skipper = writer.finish(out);
+            skipper = writer.finish(out, true);
         }
         assertNotNull(skipper);
         assertEquals(BloomSkip.ESCAPES_ID, skipper.kind());
@@ -120,7 +120,7 @@ public class EscapeBloomSkipTests extends ESTestCase {
             final PlainSkipKind.Writer writer = BloomSkip.forWritingEscapes(10)
                 .newWriter(dir, IOContext.DEFAULT, "single", PlainSkipKind.UNKNOWN_VALUES);
             writer.add(0, 4, 0, new BytesRef("only"), false);
-            final StringColumnMetadata.Plain.Skipper skipper = writer.finish(out);
+            final StringColumnMetadata.Plain.Skipper skipper = writer.finish(out, true);
             assertNotNull(skipper);
             assertEquals(1, skipper.entryCount());
             assertEquals(skipper.regionLength(), out.getFilePointer());
@@ -131,7 +131,7 @@ public class EscapeBloomSkipTests extends ESTestCase {
         try (Directory dir = newDirectory(); IndexOutput out = dir.createOutput("skip", IOContext.DEFAULT)) {
             final PlainSkipKind.Writer writer = BloomSkip.forWritingEscapes(10)
                 .newWriter(dir, IOContext.DEFAULT, "none", PlainSkipKind.UNKNOWN_VALUES);
-            assertNull(writer.finish(out));
+            assertNull(writer.finish(out, true));
             assertEquals(0, out.getFilePointer());
         }
     }

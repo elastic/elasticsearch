@@ -371,72 +371,123 @@ public final class HivePartitionDetector implements PartitionDetector {
         }
     }
 
-    public static DataType inferType(List<String> values) {
-        DataType integralType = tryAllIntegral(values);
-        if (integralType != null) {
-            return integralType;
-        }
-        if (tryAllDouble(values)) {
-            return DataType.DOUBLE;
-        }
-        if (tryAllBoolean(values)) {
-            return DataType.BOOLEAN;
-        }
-        return DataType.KEYWORD;
-    }
+    /**
+     * Commutative, associative accumulator matching {@link #inferType(List)} across arbitrarily partitioned
+     * batches of raw partition values. Merging two {@code TypeEvidence} instances produces the exact same
+     * {@link DataType} as running {@link #inferType(List)} over the union of their inputs.
+     */
+    public static final class TypeEvidence {
+        private static final int CAN_BE_INTEGRAL = 1 << 0;
+        private static final int NEEDS_LONG = 1 << 1;
+        private static final int NEEDS_UNSIGNED_LONG = 1 << 2;
+        private static final int HAS_NEGATIVE = 1 << 3;
+        private static final int CAN_BE_DOUBLE = 1 << 4;
+        private static final int CAN_BE_BOOLEAN = 1 << 5;
+        private static final int INITIAL_MASK = CAN_BE_INTEGRAL | CAN_BE_DOUBLE | CAN_BE_BOOLEAN;
+        private static final int INTERSECT_BITS = CAN_BE_INTEGRAL | CAN_BE_DOUBLE | CAN_BE_BOOLEAN;
+        private static final int UNION_BITS = NEEDS_LONG | NEEDS_UNSIGNED_LONG | HAS_NEGATIVE;
 
-    private static DataType tryAllIntegral(List<String> values) {
-        boolean needsLong = false;
-        boolean needsUnsignedLong = false;
-        boolean hasNegative = false;
-        for (String v : values) {
+        private int mask;
+
+        public TypeEvidence() {
+            this.mask = INITIAL_MASK;
+        }
+
+        public void observe(@Nullable String v) {
             if (v == null) {
-                continue;
+                return;
             }
-            if (DeclaredTypeCoercions.isPlainNumberText(v) == false) {
-                return null;
-            }
-            try {
-                Number n = StringUtils.parseIntegral(v);
-                if (n instanceof BigInteger) {
-                    needsUnsignedLong = true;
+            if ((mask & CAN_BE_INTEGRAL) != 0) {
+                if (DeclaredTypeCoercions.isPlainNumberText(v) == false) {
+                    mask &= ~CAN_BE_INTEGRAL;
                 } else {
-                    if (n instanceof Long) {
-                        needsLong = true;
-                    }
-                    if (n.longValue() < 0) {
-                        hasNegative = true;
+                    try {
+                        Number n = StringUtils.parseIntegral(v);
+                        if (n instanceof BigInteger) {
+                            mask |= NEEDS_UNSIGNED_LONG;
+                        } else {
+                            if (n instanceof Long) {
+                                mask |= NEEDS_LONG;
+                            }
+                            if (n.longValue() < 0) {
+                                mask |= HAS_NEGATIVE;
+                            }
+                        }
+                    } catch (Exception e) {
+                        mask &= ~CAN_BE_INTEGRAL;
                     }
                 }
-            } catch (Exception e) {
-                return null;
+            }
+            if ((mask & CAN_BE_DOUBLE) != 0) {
+                if (DeclaredTypeCoercions.isPlainNumberText(v) == false || isFaithfulDouble(v) == false) {
+                    mask &= ~CAN_BE_DOUBLE;
+                }
+            }
+            if ((mask & CAN_BE_BOOLEAN) != 0 && "true".equalsIgnoreCase(v) == false && "false".equalsIgnoreCase(v) == false) {
+                mask &= ~CAN_BE_BOOLEAN;
             }
         }
-        if (needsUnsignedLong) {
-            // A negative value and one above Long.MAX_VALUE have no exact common numeric type.
-            return hasNegative ? DataType.KEYWORD : DataType.UNSIGNED_LONG;
-        }
-        return needsLong ? DataType.LONG : DataType.INTEGER;
-    }
 
-    private static boolean tryAllDouble(List<String> values) {
-        for (String v : values) {
-            if (v == null) {
-                continue;
+        public void merge(TypeEvidence other) {
+            this.mask = (this.mask & other.mask & INTERSECT_BITS) | ((this.mask | other.mask) & UNION_BITS);
+        }
+
+        public DataType inferType() {
+            if ((mask & CAN_BE_INTEGRAL) != 0) {
+                if ((mask & NEEDS_UNSIGNED_LONG) != 0) {
+                    // A negative value and one above Long.MAX_VALUE have no exact common numeric type.
+                    return (mask & HAS_NEGATIVE) != 0 ? DataType.KEYWORD : DataType.UNSIGNED_LONG;
+                }
+                return (mask & NEEDS_LONG) != 0 ? DataType.LONG : DataType.INTEGER;
             }
-            if (DeclaredTypeCoercions.isPlainNumberText(v) == false) {
-                return false;
+            if ((mask & CAN_BE_DOUBLE) != 0) {
+                return DataType.DOUBLE;
             }
+            if ((mask & CAN_BE_BOOLEAN) != 0) {
+                return DataType.BOOLEAN;
+            }
+            return DataType.KEYWORD;
+        }
+
+        /** Whether observing additional values in future pages could still yield {@code target}. */
+        public boolean canConvergeTo(DataType target) {
+            if (target == DataType.KEYWORD) {
+                return true;
+            }
+            if (target == DataType.DOUBLE) {
+                return (mask & CAN_BE_DOUBLE) != 0;
+            }
+            if (target == DataType.BOOLEAN) {
+                return (mask & CAN_BE_BOOLEAN) != 0;
+            }
+            if (target == DataType.UNSIGNED_LONG) {
+                return (mask & CAN_BE_INTEGRAL) != 0 && (mask & HAS_NEGATIVE) == 0;
+            }
+            if (target == DataType.LONG) {
+                return (mask & CAN_BE_INTEGRAL) != 0 && (mask & NEEDS_UNSIGNED_LONG) == 0;
+            }
+            if (target == DataType.INTEGER) {
+                return (mask & CAN_BE_INTEGRAL) != 0 && (mask & (NEEDS_LONG | NEEDS_UNSIGNED_LONG)) == 0;
+            }
+            return inferType() == target;
+        }
+
+        private static boolean isFaithfulDouble(String v) {
             try {
                 StringUtils.parseDouble(v);
             } catch (Exception e) {
                 return false;
             }
-            if (faithfulDoubleToken(v) == false) {
-                return false;
-            }
+            return faithfulDoubleToken(v);
         }
-        return true;
+    }
+
+    public static DataType inferType(List<String> values) {
+        TypeEvidence evidence = new TypeEvidence();
+        for (String v : values) {
+            evidence.observe(v);
+        }
+        return evidence.inferType();
     }
 
     /**
@@ -458,18 +509,6 @@ public final class HivePartitionDetector implements PartitionDetector {
         }
         String fraction = raw.substring(dot + 1);
         return fraction.length() <= 1 || fraction.endsWith("0") == false;
-    }
-
-    private static boolean tryAllBoolean(List<String> values) {
-        for (String v : values) {
-            if (v == null) {
-                continue;
-            }
-            if ("true".equalsIgnoreCase(v) == false && "false".equalsIgnoreCase(v) == false) {
-                return false;
-            }
-        }
-        return true;
     }
 
     static Object castValue(String value, DataType type) {
@@ -520,6 +559,53 @@ public final class HivePartitionDetector implements PartitionDetector {
             return interner.share(cast);
         }
         return cast;
+    }
+
+    /**
+     * Commutative, associative key-presence summary matching {@link #parseColumns(List, LinkedHashMap)}
+     * across multiple listing pages without retaining raw paths: intersects the set of keys present on
+     * every file and unions the set of keys with a non-empty value on any file.
+     */
+    public static final class KeyShape {
+        @Nullable
+        private Set<String> sharedKeys;
+        private final Set<String> nonEmptyKeys = new HashSet<>();
+
+        /** Observes one file's {@code key=value} bindings; returns {@code false} if the file binds no keys. */
+        public boolean observe(StoragePath path, LinkedHashMap<String, String> scratch) {
+            fillPartitions(path, scratch);
+            if (scratch.isEmpty()) {
+                return false;
+            }
+            if (sharedKeys == null) {
+                sharedKeys = new HashSet<>(scratch.keySet());
+            } else {
+                sharedKeys.retainAll(scratch.keySet());
+            }
+            collectNonEmpty(scratch, nonEmptyKeys);
+            return true;
+        }
+
+        /** Merges another page's shape via {@code (intersection, union)}. */
+        public void merge(KeyShape other) {
+            if (other.sharedKeys == null) {
+                return;
+            }
+            if (sharedKeys == null) {
+                sharedKeys = new HashSet<>(other.sharedKeys);
+            } else {
+                sharedKeys.retainAll(other.sharedKeys);
+            }
+            nonEmptyKeys.addAll(other.nonEmptyKeys);
+        }
+
+        /** Matches {@link #parseColumns(List, LinkedHashMap)}'s reconciliation rule. */
+        public boolean isConsistent() {
+            if (sharedKeys == null) {
+                return true;
+            }
+            return sharedKeys.isEmpty() == false && sharedKeys.containsAll(nonEmptyKeys);
+        }
     }
 
     /**

@@ -75,6 +75,7 @@ import java.util.stream.Collectors;
 import static org.elasticsearch.indices.recovery.RecoverySettings.INDICES_RECOVERY_MAX_BYTES_PER_SEC_SETTING;
 import static org.elasticsearch.repositories.blobstore.BlobStoreRepository.MAX_RESTORE_BYTES_PER_SEC;
 import static org.elasticsearch.repositories.blobstore.BlobStoreRepository.MAX_SNAPSHOT_BYTES_PER_SEC;
+import static org.elasticsearch.repositories.blobstore.testkit.analyze.ContendedRegisterAnalyzeAction.REGISTER_CONTENTION_BACKOFF_THRESHOLD;
 import static org.elasticsearch.repositories.blobstore.testkit.analyze.ContendedRegisterAnalyzeAction.bytesFromLong;
 import static org.elasticsearch.repositories.blobstore.testkit.analyze.ContendedRegisterAnalyzeAction.longFromBytes;
 import static org.hamcrest.Matchers.allOf;
@@ -108,6 +109,8 @@ public class RepositoryAnalysisFailureIT extends AbstractSnapshotIntegTestCase {
             .put(super.nodeSettings(nodeOrdinal, otherSettings))
             // no throttling, so that even analyses which run to completion do not take too long
             .put(INDICES_RECOVERY_MAX_BYTES_PER_SEC_SETTING.getKey(), ByteSizeValue.ZERO)
+            // Keep retrying immediately throughout testTimesOutSpinningRegisterAnalysis.
+            .put(REGISTER_CONTENTION_BACKOFF_THRESHOLD.getKey(), TimeValue.timeValueHours(1))
             .build();
     }
 

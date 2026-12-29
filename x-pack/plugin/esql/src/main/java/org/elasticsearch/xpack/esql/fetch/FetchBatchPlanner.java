@@ -21,6 +21,7 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Groups the documents of a cut into one fetch request per node, and remembers which response row each row of the cut
@@ -31,6 +32,8 @@ import java.util.Map;
  * request order, so the rows of the cut find their values by position, without a position column on the wire.
  * <p>
  * Each reader context appears in one request only, so every request asks its node to free its contexts once it answered.
+ * The readers of a query's snapshot are the exception: the snapshot keeps them open until the query ends, and frees them
+ * then.
  */
 final class FetchBatchPlanner {
     private FetchBatchPlanner() {}
@@ -58,13 +61,47 @@ final class FetchBatchPlanner {
      *                     are read one after the other
      * @param deduplicated whether several rows read the same response row
      */
-    record Batch(List<NodeBatch> nodes, int[] responseRows, boolean deduplicated) {}
+    record Batch(List<NodeBatch> nodes, int[] responseRows, boolean deduplicated) {
+        /**
+         * {@link #responseRows} once the responses of the nodes of {@code clusters} are left out: {@code -1} for a row that reads
+         * one of them, and the row in the remaining responses for any other.
+         */
+        int[] responseRowsWithout(Set<String> clusters) {
+            // the response rows of each node are consecutive, so one shift moves all of them
+            int[] firstRows = new int[nodes.size()];
+            int[] shifts = new int[nodes.size()];
+            int firstRow = 0;
+            int leftOut = 0;
+            for (int n = 0; n < nodes.size(); n++) {
+                NodeBatch node = nodes.get(n);
+                assert node.docCount() > 0 : "a node without documents starts at the response row of the next one";
+                firstRows[n] = firstRow;
+                shifts[n] = leftOut;
+                if (clusters.contains(node.clusterAlias())) {
+                    shifts[n] = LEFT_OUT;
+                    leftOut += node.docCount();
+                }
+                firstRow += node.docCount();
+            }
+            int[] remaining = new int[responseRows.length];
+            for (int r = 0; r < remaining.length; r++) {
+                int found = Arrays.binarySearch(firstRows, responseRows[r]);
+                int node = found >= 0 ? found : -found - 2;
+                remaining[r] = shifts[node] == LEFT_OUT ? -1 : responseRows[r] - shifts[node];
+            }
+            return remaining;
+        }
+
+        private static final int LEFT_OUT = -1;
+    }
 
     /**
-     * @param pages      the rows of the cut
-     * @param docChannel the channel of the documents, which left the nodes that read them
+     * @param pages          the rows of the cut
+     * @param docChannel     the channel of the documents, which left the nodes that read them
+     * @param freeAfterFetch whether each request asks its node to free its contexts once it answered. Not for the readers
+     *                       of a query's snapshot.
      */
-    static Batch plan(List<Page> pages, int docChannel) {
+    static Batch plan(List<Page> pages, int docChannel, boolean freeAfterFetch) {
         int rows = 0;
         for (Page page : pages) {
             rows += page.getPositionCount();
@@ -115,7 +152,7 @@ final class FetchBatchPlanner {
         for (NodeAccumulator node : nodes.values()) {
             List<FetchRequest.ShardDocs> shards = new ArrayList<>(node.shards.size());
             for (ShardAccumulator shard : node.shards.values()) {
-                shards.add(shard.sort(responseRow));
+                shards.add(shard.sort(responseRow, freeAfterFetch));
                 responseRow += shard.distinctDocs;
                 deduplicated |= shard.distinctDocs < shard.rows;
             }
@@ -169,8 +206,9 @@ final class FetchBatchPlanner {
          * Sorts the documents by segment and doc, the order the node returns their rows in, and drops the duplicates.
          *
          * @param firstResponseRow the response row of the first document of this shard
+         * @param freeAfterFetch   whether the node frees the context once it answered
          */
-        FetchRequest.ShardDocs sort(int firstResponseRow) {
+        FetchRequest.ShardDocs sort(int firstResponseRow, boolean freeAfterFetch) {
             this.firstResponseRow = firstResponseRow;
             Arrays.sort(docs);
             distinctDocs = 0;
@@ -185,8 +223,7 @@ final class FetchBatchPlanner {
                 segments[i] = (int) (docs[i] >>> 32);
                 docIds[i] = (int) docs[i];
             }
-            // no other request reads the context, so the node frees it once it answered
-            return new FetchRequest.ShardDocs(origin.shardId(), origin.contextId(), true, segments, docIds);
+            return new FetchRequest.ShardDocs(origin.shardId(), origin.contextId(), freeAfterFetch, segments, docIds);
         }
 
         int responseRowOf(long segmentAndDoc) {

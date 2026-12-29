@@ -247,6 +247,7 @@ public class PITAwareQueryClient extends BasicQueryClient {
 
     @Override
     public void close(ActionListener<Boolean> listener) {
+        releaseFetchCharge();
         if (externalPit != null) {
             listener.onResponse(false);
             return;

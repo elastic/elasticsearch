@@ -50,15 +50,17 @@ import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.FilteredExpression;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.AbstractConvertFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildSearchVerifier;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.BinaryLogic;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
+import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
@@ -302,7 +304,7 @@ public abstract class FullTextFunction extends Function
             });
             // The body of a NESTED_ANY searches the child documents of the parents it reads, wherever it is.
             plan.forEachExpression(
-                NestedPredicate.class,
+                AbstractNestedPredicate.class,
                 predicate -> predicate.body().forEachDown(FullTextFunction.class, scoredFTFs::add)
             );
             failFullTextFunctionsOutside(plan, failures, scoredFTFs);
@@ -345,7 +347,7 @@ public abstract class FullTextFunction extends Function
         }
         // A NESTED_ANY body searches the child documents of each row the predicate reads, so where a search of the index may
         // run, and what may wrap it, only constrains the searches outside it.
-        Expression outsideNestedAny = condition.transformDown(NestedPredicate.class, predicate -> Literal.TRUE);
+        Expression outsideNestedAny = condition.transformDown(AbstractNestedPredicate.class, predicate -> Literal.TRUE);
         // If the full text functions are used in WHERE command, defer the check to full text function's children commands to
         // post optimization plan verification, after the candidate predicates are pushed down into subqueries,
         // as the predicate can be pushed down into subqueries.
@@ -382,7 +384,10 @@ public abstract class FullTextFunction extends Function
                 FullTextFunction.class,
                 lp -> readsLuceneDocuments(lp, inlineStatsAggregates)
                     && (lp instanceof MvExpand == false)
-                    && (lp instanceof Highlight == false),
+                    && (lp instanceof Highlight == false)
+                    // A filter right above CHANGE_POINT must name it. The TopN of its surrogate plan below it would be reported as
+                    // SORT and LIMIT, which the user did not write.
+                    && (lp instanceof ChangePoint == false),
                 m -> "[" + m.functionName() + "] " + m.functionType(),
                 failures
             );
@@ -425,7 +430,9 @@ public abstract class FullTextFunction extends Function
             && (lp instanceof TopN == false)
             // these return a row per metric or time series, built from the documents
             && (lp instanceof MetricsInfo == false)
-            && (lp instanceof TsInfo == false);
+            && (lp instanceof TsInfo == false)
+            // the rows of an EQL source are built on the coordinator from the EQL response
+            && (lp instanceof EqlRelation == false);
     }
 
     /**
@@ -1025,7 +1032,7 @@ public abstract class FullTextFunction extends Function
      * {@code NESTED_ANY} add nothing.
      */
     public static boolean containsScoringSearch(Expression expression) {
-        if (expression instanceof NestedPredicate) {
+        if (expression instanceof AbstractNestedPredicate) {
             return false;
         }
         if (expression instanceof FullTextFunction ftf && ftf.contributesToScore()) {
@@ -1040,7 +1047,7 @@ public abstract class FullTextFunction extends Function
     }
 
     private IndexedByShardId<ShardConfig> toShardConfigs(IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> contexts) {
-        return contexts.map(sc -> new ShardConfig(sc.toQuery(evaluatorQueryBuilder()), sc.searcher()));
+        return contexts.map(sc -> new ShardConfig(sc.toEvaluatorQuery(evaluatorQueryBuilder()), sc.searcher()));
     }
 
     // TODO: this should likely be replaced by calls to FieldAttribute#fieldName; the UnionTypeEsField case looks
@@ -1119,6 +1126,20 @@ public abstract class FullTextFunction extends Function
                 // the filters left in the aggregate functions are the ones the aggregation evaluates
                 checkFullTextFunctionsInAggFilters(agg, failures, false);
             }
+            // Checked here and not on the analyzed plan, where a renamed column hides the field the optimizer then searches.
+            if (isRuntimeSearch() == false
+                && isInScoreInCurrentNode(logicalPlan, this)
+                && IndependentSubqueryJoin.anyMatchInMainScope(logicalPlan, p -> p instanceof EqlRelation)) {
+                failures.add(
+                    fail(
+                        this,
+                        "[{}] {} cannot be used after EQL{}",
+                        functionName(),
+                        functionType(),
+                        supportsRuntimeSearch() ? " when it targets an indexed field" : ""
+                    )
+                );
+            }
             if (logicalPlan instanceof Filter f) {
                 checkFullTextFunctionsInFilter(f, failures, true);
                 // After optimization, if a coordinator-executed join still sits anywhere beneath this filter
@@ -1174,6 +1195,10 @@ public abstract class FullTextFunction extends Function
      */
     private static boolean isInCurrentNode(LogicalPlan plan, FullTextFunction function) {
         return plan.expressions().stream().anyMatch(e -> e.anyMatch(c -> c == function));
+    }
+
+    private static boolean isInScoreInCurrentNode(LogicalPlan plan, FullTextFunction function) {
+        return plan.expressions().stream().anyMatch(e -> e.anyMatch(s -> s instanceof Score score && score.anyMatch(c -> c == function)));
     }
 
     /**

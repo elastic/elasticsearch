@@ -11,6 +11,10 @@ package org.elasticsearch.common.logging.activity;
 
 import org.elasticsearch.common.logging.ESLogMessage;
 import org.elasticsearch.index.ActionLoggingFields;
+import org.elasticsearch.tasks.CancellableTask;
+import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskCancelHelper;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.ToXContent;
@@ -23,6 +27,14 @@ import java.util.concurrent.TimeUnit;
 import static org.elasticsearch.common.logging.activity.ActivityLogProducer.EVENT_ACTION_FIELD;
 import static org.elasticsearch.common.logging.activity.ActivityLogProducer.EVENT_DURATION_FIELD;
 import static org.elasticsearch.common.logging.activity.ActivityLogProducer.EVENT_OUTCOME_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_ID_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_LEAF_ID_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_LEAF_NAME_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_LEAF_TYPE_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_NAME_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_OBJECT_ID_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_OBJECT_TYPE_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_TYPE_FIELD;
 import static org.elasticsearch.common.logging.activity.ActivityLogProducer.PARENT_NODE_ID_FIELD;
 import static org.elasticsearch.common.logging.activity.ActivityLogProducer.PARENT_TASK_ID_FIELD;
 import static org.elasticsearch.common.logging.activity.ActivityLogProducer.TASK_ID_FIELD;
@@ -126,5 +138,77 @@ public class ActivityLoggerProducerTests extends ESTestCase {
         assertThat(message.get(TASK_ID_FIELD), equalTo("45678"));
         assertNull(message.get(PARENT_TASK_ID_FIELD));
         assertNull(message.get(PARENT_NODE_ID_FIELD));
+        assertNull(message.get(ES_QUERY_FIELDS_PREFIX + "cancelled"));
+    }
+
+    public void testProduceCommonCancelled() {
+        QueryCaptureContext context = makeFailContext();
+        when(context.isCancelled()).thenReturn(true);
+        ESLogMessage message = producer.produce(context, makeFields(), ToXContent.EMPTY_PARAMS).get();
+
+        assertThat(message.get(EVENT_OUTCOME_FIELD), equalTo("failure"));
+        assertThat(message.get(ES_QUERY_FIELDS_PREFIX + "cancelled"), equalTo("true"));
+    }
+
+    public void testIsCancelled() {
+        CancellableTask task = new CancellableTask(1, "test", "test-action", "", TaskId.EMPTY_TASK_ID, Map.of());
+        assertFalse(captureContext(task, new IllegalStateException("failed")).isCancelled());
+        TaskCancelHelper.cancel(task, "client closed the connection");
+        assertTrue(captureContext(task, new TaskCancelledException("cancelled")).isCancelled());
+        assertTrue(captureContext(task, null).isCancelled());
+    }
+
+    private static QueryCaptureContext captureContext(Task task, Exception error) {
+        return new QueryCaptureContext(task, "test", 1_000L, error) {
+            @Override
+            public String getQuery(ToXContent.Params params) {
+                return "";
+            }
+
+            @Override
+            public int getResultCount() {
+                return 0;
+            }
+
+            @Override
+            public String[] getIndices() {
+                return new String[0];
+            }
+        };
+    }
+
+    public void testKibanaContext() {
+        QueryCaptureContext context = makeSuccessContext();
+        when(context.getOpaqueId()).thenReturn("req;kibana:dashboard:dashboards:d;control:optionsList:c");
+        when(context.getKibanaContext()).thenCallRealMethod();
+        ESLogMessage message = producer.produce(context, makeFields(), ToXContent.EMPTY_PARAMS).get();
+
+        assertThat(message.get(X_OPAQUE_ID_FIELD), equalTo("req;kibana:dashboard:dashboards:d;control:optionsList:c"));
+        assertThat(message.get(KIBANA_TYPE_FIELD), equalTo("dashboard"));
+        assertThat(message.get(KIBANA_NAME_FIELD), equalTo("dashboards"));
+        assertThat(message.get(KIBANA_ID_FIELD), equalTo("d"));
+        assertThat(message.get(KIBANA_LEAF_TYPE_FIELD), equalTo("control"));
+        assertThat(message.get(KIBANA_LEAF_NAME_FIELD), equalTo("optionsList"));
+        assertThat(message.get(KIBANA_LEAF_ID_FIELD), equalTo("c"));
+        assertThat(message.get(KIBANA_OBJECT_TYPE_FIELD), equalTo("dashboard"));
+        assertThat(message.get(KIBANA_OBJECT_ID_FIELD), equalTo("d"));
+    }
+
+    public void testNoKibanaContext() {
+        for (String opaqueId : new String[] { "test_task", "my-app;job:42", "req;kibana:" }) {
+            QueryCaptureContext context = makeSuccessContext();
+            when(context.getOpaqueId()).thenReturn(opaqueId);
+            when(context.getKibanaContext()).thenCallRealMethod();
+            ESLogMessage message = producer.produce(context, makeFields(), ToXContent.EMPTY_PARAMS).get();
+            assertThat(message.get(X_OPAQUE_ID_FIELD), equalTo(opaqueId));
+            assertNull(message.get(KIBANA_TYPE_FIELD));
+            assertNull(message.get(KIBANA_NAME_FIELD));
+            assertNull(message.get(KIBANA_ID_FIELD));
+            assertNull(message.get(KIBANA_LEAF_TYPE_FIELD));
+            assertNull(message.get(KIBANA_LEAF_NAME_FIELD));
+            assertNull(message.get(KIBANA_LEAF_ID_FIELD));
+            assertNull(message.get(KIBANA_OBJECT_TYPE_FIELD));
+            assertNull(message.get(KIBANA_OBJECT_ID_FIELD));
+        }
     }
 }

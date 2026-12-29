@@ -13,7 +13,6 @@ import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NonDeterministic;
 import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.tree.Source;
-import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Sample;
 
@@ -42,15 +41,6 @@ import java.util.Objects;
 final class SameQuery {
 
     private SameQuery() {}
-
-    /**
-     * Whether the properties of the plan's nodes tell all that its result depends on. An {@link ExternalRelation} keeps the settings
-     * it reads its source with out of its properties, because they may hold secrets, so two of them that read one source in two
-     * ways look the same here.
-     */
-    static boolean canBeCompared(LogicalPlan plan) {
-        return plan.anyMatch(p -> p instanceof ExternalRelation) == false;
-    }
 
     /**
      * Whether running the plan once gives what running it again would give. A plan that samples its input, or computes something

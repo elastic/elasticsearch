@@ -151,14 +151,31 @@ public class QuerySnapshotIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * A cancelled query frees its readers at once.
+     * A cancelled query keeps its readers until it ends, because its executions may still read them, and frees them then.
      */
-    public void testCancelledQueryFreesTheReaders() {
+    public void testCancelledQueryFreesTheReadersOnceItEnds() {
         Query query = startQuery(internalCluster().getRandomNodeName());
         QuerySnapshot snapshot = query.open(null, LONG);
         assertThat(activeContexts(), equalTo(snapshot.shards().size()));
         query.cancel();
+        assertFalse("the query closes its snapshot", snapshot.isClosed());
+        assertThat(activeContexts(), equalTo(snapshot.shards().size()));
+        query.close(snapshot);
         assertNothingHeld();
+        query.end();
+    }
+
+    /**
+     * A cancelled query that never ends doesn't hold its readers until its node leaves: they are no longer renewed, so they
+     * expire.
+     */
+    public void testReadersOfACancelledQueryExpire() throws Exception {
+        Query query = startQuery(internalCluster().getRandomNodeName());
+        QuerySnapshot snapshot = query.open(null, TimeValue.timeValueSeconds(5));
+        assertThat(activeContexts(), equalTo(snapshot.shards().size()));
+        query.cancel();
+        assertBusy(() -> assertThat("the readers expired", activeContexts(), equalTo(0)), 30, TimeUnit.SECONDS);
+        query.close(snapshot);
         query.end();
     }
 

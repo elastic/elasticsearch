@@ -64,6 +64,10 @@ import java.util.TreeMap;
  * An index's nested parent and a dataset's list of structs are such columns. A dataset's other lists and its maps have the unsupported
  * type, and are unsupported columns like any other. Which collections it covers is decided by their type, see
  * {@link #isCollectionColumn}, and not by their source.
+ * <p>
+ * This is transitional. Which columns hold a value is worked out here by walking the plan, see {@link #valueColumns}. The column is
+ * to say so itself instead, set by the plan node that outputs it, as it already carries its children. Once every source gives the
+ * column its value and functions read it by its type, this rule is left with nothing to do.
  */
 public final class CollectionColumnBoundary extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
     private static final String NOT_A_VALUE = "[{}] is a nested collection [{}]; read it with NESTED_EXPAND or NESTED_ANY";

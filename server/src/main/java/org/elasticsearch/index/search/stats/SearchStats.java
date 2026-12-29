@@ -23,6 +23,8 @@ import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
 import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -34,6 +36,7 @@ public class SearchStats implements Writeable, ToXContentFragment {
         private static final TransportVersion SEARCH_QUERY_WAITING = TransportVersion.fromName("search_query_waiting");
         private static final TransportVersion SEARCH_QUERY_CPU = TransportVersion.fromName("search_query_cpu");
         private static final TransportVersion SEARCH_COORDINATOR_LOAD = TransportVersion.fromName("search_coordinator_load");
+        private static final TransportVersion SEARCH_LOAD_WINDOWS = TransportVersion.fromName("search_load_windows");
 
         private long queryCount;
         private long queryTimeInMillis;
@@ -62,6 +65,8 @@ public class SearchStats implements Writeable, ToXContentFragment {
         private double recentSearchWaiting;
         // The part of recentSearchLoad spent on CPU.
         private double recentSearchCpu;
+        // The rates above per window, see SearchLoadWindows.
+        private List<WindowStats> windows = List.of();
 
         // The same three, for the coordination work charged to the index on the node that coordinates its queries; zero in shard stats.
         private double recentCoordinatorLoad;
@@ -72,7 +77,7 @@ public class SearchStats implements Writeable, ToXContentFragment {
          * The stats of an index on the node that coordinates its queries: only the coordinator rates, in threads.
          */
         public static Stats coordinator(double load, double waiting, double cpu) {
-            return new Stats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, load, waiting, cpu);
+            return new Stats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, load, waiting, cpu, List.of());
         }
 
         private Stats() {
@@ -156,10 +161,14 @@ public class SearchStats implements Writeable, ToXContentFragment {
                 recentSearchCpu,
                 0.0,
                 0.0,
-                0.0
+                0.0,
+                List.of()
             );
         }
 
+        /**
+         * @param windows the rates of each window, see {@link SearchLoadWindows}, or empty without windows
+         */
         public Stats(
             long queryCount,
             long queryTimeInMillis,
@@ -180,7 +189,8 @@ public class SearchStats implements Writeable, ToXContentFragment {
             double recentSearchCpu,
             double recentCoordinatorLoad,
             double recentCoordinatorWaiting,
-            double recentCoordinatorCpu
+            double recentCoordinatorCpu,
+            List<WindowStats> windows
         ) {
             this.queryCount = queryCount;
             this.queryTimeInMillis = queryTimeInMillis;
@@ -207,6 +217,7 @@ public class SearchStats implements Writeable, ToXContentFragment {
             this.recentCoordinatorLoad = recentCoordinatorLoad;
             this.recentCoordinatorWaiting = recentCoordinatorWaiting;
             this.recentCoordinatorCpu = recentCoordinatorCpu;
+            this.windows = List.copyOf(windows);
         }
 
         private Stats(StreamInput in) throws IOException {
@@ -242,6 +253,9 @@ public class SearchStats implements Writeable, ToXContentFragment {
                 recentCoordinatorLoad = in.readDouble();
                 recentCoordinatorWaiting = in.readDouble();
                 recentCoordinatorCpu = in.readDouble();
+            }
+            if (in.getTransportVersion().supports(SEARCH_LOAD_WINDOWS)) {
+                windows = in.readCollectionAsImmutableList(WindowStats::new);
             }
         }
 
@@ -280,6 +294,9 @@ public class SearchStats implements Writeable, ToXContentFragment {
                 out.writeDouble(recentCoordinatorWaiting);
                 out.writeDouble(recentCoordinatorCpu);
             }
+            if (out.getTransportVersion().supports(SEARCH_LOAD_WINDOWS)) {
+                out.writeCollection(windows);
+            }
         }
 
         public void add(Stats stats) {
@@ -307,6 +324,7 @@ public class SearchStats implements Writeable, ToXContentFragment {
             recentCoordinatorLoad += stats.recentCoordinatorLoad;
             recentCoordinatorWaiting += stats.recentCoordinatorWaiting;
             recentCoordinatorCpu += stats.recentCoordinatorCpu;
+            windows = WindowStats.add(windows, stats.windows);
         }
 
         public void addForClosingShard(Stats stats) {
@@ -329,6 +347,7 @@ public class SearchStats implements Writeable, ToXContentFragment {
             recentSearchLoad += stats.recentSearchLoad;
             recentSearchWaiting += stats.recentSearchWaiting;
             recentSearchCpu += stats.recentSearchCpu;
+            windows = WindowStats.add(windows, stats.windows);
         }
 
         public long getQueryCount() {
@@ -430,6 +449,13 @@ public class SearchStats implements Writeable, ToXContentFragment {
             return recentCoordinatorCpu;
         }
 
+        /**
+         * The rates of each window, see {@link SearchLoadWindows}, or empty without windows.
+         */
+        public List<WindowStats> getWindows() {
+            return windows;
+        }
+
         public static Stats readStats(StreamInput in) throws IOException {
             return new Stats(in);
         }
@@ -462,6 +488,13 @@ public class SearchStats implements Writeable, ToXContentFragment {
                 builder.field(Fields.RECENT_COORDINATOR_WAITING, recentCoordinatorWaiting);
                 builder.field(Fields.RECENT_COORDINATOR_CPU, recentCoordinatorCpu);
             }
+            if (windows.isEmpty() == false) {
+                builder.startObject(Fields.RECENT_SEARCH_WINDOWS);
+                for (WindowStats window : windows) {
+                    window.toXContent(builder);
+                }
+                builder.endObject();
+            }
 
             return builder;
         }
@@ -490,7 +523,8 @@ public class SearchStats implements Writeable, ToXContentFragment {
                 && recentSearchCpu == that.recentSearchCpu
                 && recentCoordinatorLoad == that.recentCoordinatorLoad
                 && recentCoordinatorWaiting == that.recentCoordinatorWaiting
-                && recentCoordinatorCpu == that.recentCoordinatorCpu;
+                && recentCoordinatorCpu == that.recentCoordinatorCpu
+                && windows.equals(that.windows);
         }
 
         @Override
@@ -515,8 +549,68 @@ public class SearchStats implements Writeable, ToXContentFragment {
                 recentSearchCpu,
                 recentCoordinatorLoad,
                 recentCoordinatorWaiting,
-                recentCoordinatorCpu
+                recentCoordinatorCpu,
+                windows
             );
+        }
+    }
+
+    /**
+     * The recent search load, waiting and CPU of one window of a shard, see {@link SearchLoadWindows}. A query that waited on
+     * several windows is in the waiting of each, so the waiting of the windows can add up to more than the shard's.
+     *
+     * @param name the name of the window, see {@link SearchLoadWindows#name}
+     */
+    public record WindowStats(String name, double recentSearchLoad, double recentSearchWaiting, double recentSearchCpu)
+        implements
+            Writeable {
+
+        WindowStats(StreamInput in) throws IOException {
+            this(in.readString(), in.readDouble(), in.readDouble(), in.readDouble());
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            out.writeString(name);
+            out.writeDouble(recentSearchLoad);
+            out.writeDouble(recentSearchWaiting);
+            out.writeDouble(recentSearchCpu);
+        }
+
+        void toXContent(XContentBuilder builder) throws IOException {
+            builder.startObject(name);
+            builder.field(Fields.RECENT_SEARCH_LOAD, recentSearchLoad);
+            builder.field(Fields.RECENT_SEARCH_WAITING, recentSearchWaiting);
+            builder.field(Fields.RECENT_SEARCH_CPU, recentSearchCpu);
+            builder.endObject();
+        }
+
+        /**
+         * Adds the rates window by window, matching the windows by name. Shards without windows add nothing.
+         */
+        static List<WindowStats> add(List<WindowStats> a, List<WindowStats> b) {
+            if (b.isEmpty()) {
+                return a;
+            }
+            if (a.isEmpty()) {
+                return b;
+            }
+            Map<String, WindowStats> sum = new LinkedHashMap<>();
+            for (List<WindowStats> windows : List.of(a, b)) {
+                for (WindowStats window : windows) {
+                    sum.merge(
+                        window.name,
+                        window,
+                        (x, y) -> new WindowStats(
+                            x.name,
+                            x.recentSearchLoad + y.recentSearchLoad,
+                            x.recentSearchWaiting + y.recentSearchWaiting,
+                            x.recentSearchCpu + y.recentSearchCpu
+                        )
+                    );
+                }
+            }
+            return List.copyOf(sum.values());
         }
     }
 
@@ -639,6 +733,7 @@ public class SearchStats implements Writeable, ToXContentFragment {
         static final String RECENT_COORDINATOR_LOAD = "recent_coordinator_load";
         static final String RECENT_COORDINATOR_WAITING = "recent_coordinator_waiting";
         static final String RECENT_COORDINATOR_CPU = "recent_coordinator_cpu";
+        static final String RECENT_SEARCH_WINDOWS = "recent_search_windows";
     }
 
     @Override

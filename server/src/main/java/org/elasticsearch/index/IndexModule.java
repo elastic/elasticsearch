@@ -51,6 +51,7 @@ import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.MapperMetrics;
 import org.elasticsearch.index.mapper.MapperRegistry;
 import org.elasticsearch.index.mapper.MapperService;
+import org.elasticsearch.index.search.stats.SearchLoadWindows;
 import org.elasticsearch.index.search.stats.SearchStatsSettings;
 import org.elasticsearch.index.shard.IndexEventListener;
 import org.elasticsearch.index.shard.IndexingOperationListener;
@@ -195,6 +196,7 @@ public final class IndexModule {
     private final Map<String, IndexStorePlugin.RecoveryStateFactory> recoveryStateFactories;
     private final SetOnce<Engine.IndexCommitListener> indexCommitListener = new SetOnce<>();
     private final SetOnce<MutableOperationGate> mutableOperationGate = new SetOnce<>();
+    private final SetOnce<SearchLoadWindows> searchLoadWindows = new SetOnce<>();
     private final MapperMetrics mapperMetrics;
     private final IndexingStatsSettings indexingStatsSettings;
     private final SearchStatsSettings searchStatsSettings;
@@ -434,6 +436,24 @@ public final class IndexModule {
         this.mutableOperationGate.set(Objects.requireNonNull(gate));
     }
 
+    /**
+     * Sets the windows the search load of the shards of this index is split between.
+     */
+    public void setSearchLoadWindows(SearchLoadWindows windows) {
+        ensureNotFrozen();
+        Objects.requireNonNull(windows);
+        if (windows.count() < 1 || windows.count() > SearchLoadWindows.MAX_COUNT) {
+            throw new IllegalArgumentException(
+                "the number of search load windows must be between 1 and ["
+                    + SearchLoadWindows.MAX_COUNT
+                    + "], got ["
+                    + windows.count()
+                    + "]"
+            );
+        }
+        this.searchLoadWindows.set(windows);
+    }
+
     IndexEventListener freeze() { // pkg private for testing
         if (this.frozen.compareAndSet(false, true)) {
             return new CompositeIndexEventListener(indexSettings, indexEventListeners);
@@ -588,6 +608,7 @@ public final class IndexModule {
                 snapshotCommitSupplier,
                 indexCommitListener.get(),
                 mutableOperationGate.get(),
+                searchLoadWindows.get(),
                 mapperMetrics,
                 indexingStatsSettings,
                 searchStatsSettings,

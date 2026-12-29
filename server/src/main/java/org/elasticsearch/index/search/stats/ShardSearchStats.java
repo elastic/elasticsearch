@@ -9,6 +9,8 @@
 
 package org.elasticsearch.index.search.stats;
 
+import org.apache.lucene.index.IndexReader;
+import org.apache.lucene.index.LeafReaderContext;
 import org.elasticsearch.common.metrics.CounterMetric;
 import org.elasticsearch.common.metrics.ExponentiallyWeightedMovingRate;
 import org.elasticsearch.common.metrics.MeanMetric;
@@ -21,6 +23,7 @@ import org.elasticsearch.index.shard.SearchOperationListener;
 import org.elasticsearch.search.internal.ReaderContext;
 import org.elasticsearch.search.internal.SearchContext;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -36,6 +39,9 @@ public final class ShardSearchStats implements SearchOperationListener {
     private volatile Map<String, StatsHolder> groupsStats = emptyMap();
     private final SearchStatsSettings searchStatsSettings;
     private final TaskLoadAttribution.Target searchLoadTarget = this::accumulateSearchLoad;
+    // null without windows
+    @Nullable
+    private volatile Windows windows;
 
     public ShardSearchStats(SearchStatsSettings searchStatsSettings) {
         this.searchStatsSettings = searchStatsSettings;
@@ -48,18 +54,21 @@ public final class ShardSearchStats implements SearchOperationListener {
      * {@code _all} for all groups.
      */
     public SearchStats stats(String... groups) {
-        SearchStats.Stats total = totalStats.stats();
+        // one time for all the rates, so they are comparable
+        long now = System.nanoTime();
+        Windows windows = this.windows;
+        SearchStats.Stats total = totalStats.stats(now, windows == null ? List.of() : windows.stats(now));
         Map<String, SearchStats.Stats> groupsSt = null;
         if (CollectionUtils.isEmpty(groups) == false) {
             groupsSt = Maps.newMapWithExpectedSize(groupsStats.size());
             if (groups.length == 1 && groups[0].equals("_all")) {
                 for (Map.Entry<String, StatsHolder> entry : groupsStats.entrySet()) {
-                    groupsSt.put(entry.getKey(), entry.getValue().stats());
+                    groupsSt.put(entry.getKey(), entry.getValue().stats(now, List.of()));
                 }
             } else {
                 for (Map.Entry<String, StatsHolder> entry : groupsStats.entrySet()) {
                     if (Regex.simpleMatch(groups, entry.getKey())) {
-                        groupsSt.put(entry.getKey(), entry.getValue().stats());
+                        groupsSt.put(entry.getKey(), entry.getValue().stats(now, List.of()));
                     }
                 }
             }
@@ -192,6 +201,44 @@ public final class ShardSearchStats implements SearchOperationListener {
     }
 
     /**
+     * Splits the load of this shard between {@code loadWindows}. Set once, when the shard is created.
+     */
+    public void setLoadWindows(SearchLoadWindows loadWindows) {
+        assert windows == null : "the load windows of a shard are set once";
+        assert loadWindows.count() >= 1 && loadWindows.count() <= SearchLoadWindows.MAX_COUNT : loadWindows.count() + " windows";
+        windows = new Windows(loadWindows, totalStats.lambdaInInverseNanos, totalStats.startNanos);
+    }
+
+    /**
+     * The window of {@code leaf} when the segments of this shard span several windows, or -1 when there is nothing to split.
+     */
+    public int splitWindowOf(LeafReaderContext leaf) {
+        Windows windows = this.windows;
+        return windows == null ? -1 : windows.splitWindowOf(leaf);
+    }
+
+    /**
+     * The number of windows of this shard, 0 without windows.
+     */
+    public int windowCount() {
+        Windows windows = this.windows;
+        return windows == null ? 0 : windows.load.length;
+    }
+
+    /**
+     * Charges the time of tasks to the search load of this shard, all of it to {@code window}.
+     */
+    public TaskLoadAttribution.Target windowTarget(int window) {
+        return (nanos, cpuNanos, finishNanos) -> {
+            totalStats.addSearchLoad(nanos, cpuNanos, finishNanos);
+            Windows windows = this.windows;
+            if (windows != null) {
+                windows.addToWindow(window, nanos, cpuNanos, finishNanos);
+            }
+        };
+    }
+
+    /**
      * Charges the time of tasks to the search load of this shard.
      */
     public TaskLoadAttribution.Target searchLoadTarget() {
@@ -232,13 +279,33 @@ public final class ShardSearchStats implements SearchOperationListener {
      * {@code shards.size()} {@code weights}, or equally when they are all 0.
      */
     public static void charge(List<ShardSearchStats> shards, long[] weights, long nanos, long cpuNanos, long finishNanos) {
+        charge(shards, weights, null, nanos, cpuNanos, finishNanos);
+    }
+
+    /**
+     * Like {@link #charge(List, long[], long, long, long)}, and splits each shard's share between its windows by
+     * {@code windowWeights}, see {@link #accumulateSearchLoad(long, long, long, long[])}.
+     *
+     * @param windowWeights indexed like {@code shards}, {@code null} or holding {@code null} where unknown
+     */
+    public static void charge(
+        List<ShardSearchStats> shards,
+        long[] weights,
+        @Nullable long[][] windowWeights,
+        long nanos,
+        long cpuNanos,
+        long finishNanos
+    ) {
+        assert nanos >= 0 : nanos;
+        assert cpuNanos >= 0 && cpuNanos <= nanos : cpuNanos + " of " + nanos;
         assert weights.length >= shards.size() : weights.length + " < " + shards.size();
         split(
             shards.size(),
             i -> weights[i],
             nanos,
             cpuNanos,
-            (i, shareNanos, shareCpuNanos) -> shards.get(i).accumulateSearchLoad(shareNanos, shareCpuNanos, finishNanos)
+            (i, shareNanos, shareCpuNanos) -> shards.get(i)
+                .accumulateSearchLoad(shareNanos, shareCpuNanos, finishNanos, windowWeights == null ? null : windowWeights[i])
         );
     }
 
@@ -309,7 +376,21 @@ public final class ShardSearchStats implements SearchOperationListener {
      *                    {@link System#nanoTime()}, used as the timestamp for the load sample
      */
     public void accumulateSearchLoad(long tookInNanos, long cpuInNanos, long nowInNanos) {
+        accumulateSearchLoad(tookInNanos, cpuInNanos, nowInNanos, null);
+    }
+
+    /**
+     * Like {@link #accumulateSearchLoad(long, long, long)}. On a shard whose segments span several windows, splits the load by
+     * {@code windowWeights}, or else by the documents of each window.
+     *
+     * @param windowWeights what the search read from each window, indexed by window, or {@code null} if unknown
+     */
+    public void accumulateSearchLoad(long tookInNanos, long cpuInNanos, long nowInNanos, @Nullable long[] windowWeights) {
         totalStats.addSearchLoad(tookInNanos, cpuInNanos, nowInNanos);
+        Windows windows = this.windows;
+        if (windows != null) {
+            windows.addSearchLoad(tookInNanos, cpuInNanos, nowInNanos, windowWeights);
+        }
     }
 
     /**
@@ -319,7 +400,203 @@ public final class ShardSearchStats implements SearchOperationListener {
      * @param nowInNanos    the time the waiting was measured up to, from {@link System#nanoTime()}
      */
     public void accumulateSearchWaiting(long waitedInNanos, long nowInNanos) {
+        accumulateSearchWaiting(waitedInNanos, nowInNanos, ALL_WINDOWS);
+    }
+
+    /**
+     * Means every window that holds segments of the shard, see {@link #accumulateSearchWaiting(long, long, long)}.
+     */
+    public static final long ALL_WINDOWS = -1L;
+
+    /**
+     * Like {@link #accumulateSearchWaiting(long, long)}. On a shard whose segments span several windows, each window the waiting
+     * work reads gets all of the waiting, since each of them waited.
+     *
+     * @param windowsWaiting the windows the waiting work reads, bit {@code w} for window {@code w}, or {@link #ALL_WINDOWS}
+     *                       when the work does not know yet which segments it reads
+     */
+    public void accumulateSearchWaiting(long waitedInNanos, long nowInNanos, long windowsWaiting) {
         totalStats.recentSearchWaiting.addIncrement(waitedInNanos, nowInNanos);
+        Windows windows = this.windows;
+        if (windows != null) {
+            windows.addSearchWaiting(waitedInNanos, nowInNanos, windowsWaiting);
+        }
+    }
+
+    /**
+     * Notes the windows of the segments of {@code reader}, which a search of this shard is about to read, unless they were noted
+     * for the same reader less than {@link #WINDOWS_MAX_AGE_NANOS} ago: a segment changes window as it ages.
+     */
+    public void observeReader(IndexReader reader) {
+        if (windows != null) {
+            observeReader(reader, System.nanoTime());
+        }
+    }
+
+    void observeReader(IndexReader reader, long nowInNanos) {
+        Windows windows = this.windows;
+        if (windows != null) {
+            windows.observe(reader, nowInNanos);
+        }
+    }
+
+    private static boolean hasWeight(@Nullable long[] weights) {
+        if (weights != null) {
+            for (long weight : weights) {
+                if (weight > 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * How long the windows of the segments of a reader stay valid.
+     */
+    static final long WINDOWS_MAX_AGE_NANOS = TimeUnit.MINUTES.toNanos(1);
+
+    /**
+     * The windows of the segments of the reader a search of the shard read last: the single window they are all in, or else the
+     * documents in each window.
+     *
+     * @param window the window of all the segments, or -1 if they span several
+     */
+    private record SegmentWindows(Object readerKey, long notedAtNanos, int window, long[] documents) {}
+
+    /**
+     * The load, CPU and waiting rates of each window of a shard.
+     */
+    private static final class Windows {
+        private final SearchLoadWindows loadWindows;
+        private final ExponentiallyWeightedMovingRate[] load;
+        private final ExponentiallyWeightedMovingRate[] cpu;
+        private final ExponentiallyWeightedMovingRate[] waiting;
+        /**
+         * {@code null} until a search reads the shard: until then, its load goes to the totals only.
+         */
+        @Nullable
+        private volatile SegmentWindows segmentWindows;
+
+        /**
+         * @param startNanos the start of the totals' rates, so the rates of the windows are comparable with them
+         */
+        Windows(SearchLoadWindows loadWindows, double lambdaInInverseNanos, long startNanos) {
+            this.loadWindows = loadWindows;
+            int count = loadWindows.count();
+            assert count > 0 : count;
+            load = new ExponentiallyWeightedMovingRate[count];
+            cpu = new ExponentiallyWeightedMovingRate[count];
+            waiting = new ExponentiallyWeightedMovingRate[count];
+            for (int w = 0; w < count; w++) {
+                load[w] = new ExponentiallyWeightedMovingRate(lambdaInInverseNanos, startNanos);
+                cpu[w] = new ExponentiallyWeightedMovingRate(lambdaInInverseNanos, startNanos);
+                waiting[w] = new ExponentiallyWeightedMovingRate(lambdaInInverseNanos, startNanos);
+            }
+        }
+
+        void observe(IndexReader reader, long nowInNanos) {
+            // wrapped readers share the cache key of the reader they wrap, so the windows are noted once per refresh
+            IndexReader.CacheHelper cacheHelper = reader.getReaderCacheHelper();
+            Object readerKey = cacheHelper == null ? reader : cacheHelper.getKey();
+            SegmentWindows noted = segmentWindows;
+            if (noted != null && noted.readerKey == readerKey && nowInNanos - noted.notedAtNanos < WINDOWS_MAX_AGE_NANOS) {
+                return;
+            }
+            long[] documents = new long[load.length];
+            int window = -1;
+            for (LeafReaderContext leaf : reader.leaves()) {
+                int leafWindow = loadWindows.windowOf(leaf);
+                assert leafWindow >= 0 && leafWindow < load.length : leafWindow + " of " + load.length + " windows";
+                documents[leafWindow] += leaf.reader().maxDoc();
+                window = window == -1 || window == leafWindow ? leafWindow : -2;
+            }
+            segmentWindows = new SegmentWindows(readerKey, nowInNanos, Math.max(window, -1), documents);
+        }
+
+        void addSearchLoad(long nanos, long cpuNanos, long nowInNanos, @Nullable long[] weights) {
+            assert weights == null || weights.length == load.length : weights.length + " weights for " + load.length + " windows";
+            split(weights, nanos, cpuNanos, (window, share, cpuShare) -> {
+                load[window].addIncrement(share, nowInNanos);
+                if (cpuShare > 0) {
+                    cpu[window].addIncrement(cpuShare, nowInNanos);
+                }
+            });
+        }
+
+        int splitWindowOf(LeafReaderContext leaf) {
+            SegmentWindows noted = segmentWindows;
+            return noted == null || noted.window >= 0 ? -1 : loadWindows.windowOf(leaf);
+        }
+
+        void addToWindow(int window, long nanos, long cpuNanos, long nowInNanos) {
+            load[window].addIncrement(nanos, nowInNanos);
+            if (cpuNanos > 0) {
+                cpu[window].addIncrement(cpuNanos, nowInNanos);
+            }
+        }
+
+        void addSearchWaiting(long nanos, long nowInNanos, long windowsWaiting) {
+            SegmentWindows noted = segmentWindows;
+            if (noted == null) {
+                return;
+            }
+            if (noted.window >= 0) {
+                waiting[noted.window].addIncrement(nanos, nowInNanos);
+                return;
+            }
+            boolean charged = false;
+            for (int w = 0; w < waiting.length; w++) {
+                if (noted.documents[w] > 0 && (windowsWaiting & (1L << w)) != 0) {
+                    waiting[w].addIncrement(nanos, nowInNanos);
+                    charged = true;
+                }
+            }
+            if (charged == false) {
+                // the windows the work reads hold no segments anymore, so it waits on all of them
+                for (int w = 0; w < waiting.length; w++) {
+                    if (noted.documents[w] > 0) {
+                        waiting[w].addIncrement(nanos, nowInNanos);
+                    }
+                }
+            }
+        }
+
+        /**
+         * Gives all of {@code nanos} to the window of the shard's segments, or splits it by {@code weights}, or else by the documents
+         * in each window, when they span several.
+         */
+        private void split(@Nullable long[] weights, long nanos, long cpuNanos, Share consumer) {
+            SegmentWindows noted = segmentWindows;
+            if (noted == null) {
+                return;
+            }
+            if (noted.window >= 0) {
+                consumer.accept(noted.window, nanos, cpuNanos);
+            } else {
+                long[] by = hasWeight(weights) ? weights : noted.documents;
+                if (hasWeight(by) == false) {
+                    // no documents in any window: nothing to charge
+                    return;
+                }
+                ShardSearchStats.split(by.length, i -> by[i], nanos, cpuNanos, consumer);
+            }
+        }
+
+        List<SearchStats.WindowStats> stats(long nowInNanos) {
+            List<SearchStats.WindowStats> stats = new ArrayList<>(load.length);
+            for (int w = 0; w < load.length; w++) {
+                stats.add(
+                    new SearchStats.WindowStats(
+                        loadWindows.name(w),
+                        load[w].getRate(nowInNanos),
+                        waiting[w].getRate(nowInNanos),
+                        cpu[w].getRate(nowInNanos)
+                    )
+                );
+            }
+            return stats;
+        }
     }
 
     static final class StatsHolder {
@@ -346,10 +623,13 @@ public final class ShardSearchStats implements SearchOperationListener {
         final ExponentiallyWeightedMovingRate recentSearchCpu;
         final ExponentiallyWeightedMovingRate recentSearchWaiting;
         final LongAdder searchLoadNanos = new LongAdder();
+        final double lambdaInInverseNanos;
+        final long startNanos;
 
         StatsHolder(SearchStatsSettings searchStatsSettings) {
-            double lambdaInInverseNanos = Math.log(2.0) / searchStatsSettings.getRecentReadLoadHalfLifeForNewShards().nanos();
+            lambdaInInverseNanos = Math.log(2.0) / searchStatsSettings.getRecentReadLoadHalfLifeForNewShards().nanos();
             long now = System.nanoTime();
+            startNanos = now;
             this.recentSearchLoad = new ExponentiallyWeightedMovingRate(lambdaInInverseNanos, now);
             this.recentSearchCpu = new ExponentiallyWeightedMovingRate(lambdaInInverseNanos, now);
             this.recentSearchWaiting = new ExponentiallyWeightedMovingRate(lambdaInInverseNanos, now);
@@ -363,9 +643,7 @@ public final class ShardSearchStats implements SearchOperationListener {
             }
         }
 
-        SearchStats.Stats stats() {
-            // one time for all the rates, so they are comparable
-            long now = System.nanoTime();
+        SearchStats.Stats stats(long now, List<SearchStats.WindowStats> windows) {
             return new SearchStats.Stats(
                 queryMetric.count(),
                 TimeUnit.NANOSECONDS.toMillis(queryMetric.sum()),
@@ -383,7 +661,11 @@ public final class ShardSearchStats implements SearchOperationListener {
                 suggestCurrent.count(),
                 recentSearchLoad.getRate(now),
                 recentSearchWaiting.getRate(now),
-                recentSearchCpu.getRate(now)
+                recentSearchCpu.getRate(now),
+                0.0,
+                0.0,
+                0.0,
+                windows
             );
         }
     }

@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheTestAccess;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalException;
 import org.elasticsearch.xpack.esql.execution.PlanExecutor;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -26,6 +27,9 @@ import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.oneOf;
 
 /**
  * Regression tests for the ClickBench {@code ndjson,uncompressed,1rg count_hits} pathology: a warm
@@ -245,6 +249,78 @@ public class ExternalNdJsonManyFileWarmFoldIT extends AbstractWarmDatasetAggrega
             Map.of("segment_size", "64kb", "target_split_size", "256mb")
         );
         assertWarmCountShortCircuits(dataset, total);
+    }
+
+    public void testHiveNdjsonCountStarWarmShortCircuitsPastPartitionSamplePagedOn() throws Exception {
+        assertHiveWarmCountShortCircuits("ndjson_hive_warm_paged_on", true);
+    }
+
+    public void testHiveNdjsonCountStarWarmShortCircuitsPastPartitionSamplePagedOff() throws Exception {
+        assertHiveWarmCountShortCircuits("ndjson_hive_warm_paged_off", false);
+    }
+
+    private void assertHiveWarmCountShortCircuits(String name, boolean pagedReducers) throws Exception {
+        Path dir = createTempDir();
+        long total = 0;
+        for (int day = 1; day <= 3; day++) {
+            for (int hour = 0; hour < 4; hour++) {
+                Path partDir = Files.createDirectories(dir.resolve("date=2025-01-0" + day + "/hour=0" + hour));
+                total += writeNdjsonFile(partDir.resolve("part-00000.ndjson"), total);
+            }
+        }
+        String dataset = registerDataset(
+            name,
+            globUri(dir, "date=*/hour=*/*.ndjson"),
+            Map.of(
+                "partition_detection",
+                "hive",
+                "schema_resolution",
+                "first_file_wins",
+                "partition_sample_size",
+                4,
+                "segment_size",
+                "64kb"
+            )
+        );
+        QueryPragmas pragmas = new QueryPragmas(
+            Settings.builder()
+                .put("external_parsing_parallelism", 8)
+                .put("external_max_concurrent_open_segments", 2)
+                .put("external_paged_reducers", pagedReducers)
+                .build()
+        );
+        String query = "FROM " + dataset + " | STATS c = COUNT(*)";
+        // Cold: reads every row across all 12 Hive-partitioned files and registers the dataset aggregate.
+        try (
+            var response = client(internalCluster().getMasterName()).execute(
+                EsqlQueryAction.INSTANCE,
+                syncEsqlQueryRequest(query).profile(true).pragmas(pragmas)
+            ).actionGet(TimeValue.timeValueMinutes(5))
+        ) {
+            assertCount(response, total);
+            assertThat("cold scan reads all rows", response.documentsFound(), equalTo(total));
+        }
+        // Warm: must short-circuit via the warm dataset aggregate even when file count > partition_sample_size.
+        try (
+            var response = client(internalCluster().getMasterName()).execute(
+                EsqlQueryAction.INSTANCE,
+                syncEsqlQueryRequest(query).profile(true).pragmas(pragmas)
+            ).actionGet(TimeValue.timeValueMinutes(5))
+        ) {
+            assertCount(response, total);
+            assertThat(
+                "warm COUNT(*) over Hive dataset past partition_sample_size must short-circuit (0 docs scanned)",
+                response.documentsFound(),
+                equalTo(0L)
+            );
+            EsqlQueryProfile profile = response.getExecutionInfo().queryProfile();
+            assertThat("warm COUNT(*) must report at least one warm aggregate", profile.externalWarmAggregates(), greaterThanOrEqualTo(1));
+            assertThat(
+                "warm COUNT(*) must not fall back to paged listing",
+                profile.externalListingMode(),
+                not(oneOf(EsqlQueryProfile.ExternalListingMode.PAGED_LOCAL, EsqlQueryProfile.ExternalListingMode.PAGED_BROKER))
+            );
+        }
     }
 
     private void assertWarmCountShortCircuits(String dataset, long total) {

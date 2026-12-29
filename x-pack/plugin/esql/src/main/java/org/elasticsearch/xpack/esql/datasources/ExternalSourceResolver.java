@@ -2622,18 +2622,19 @@ public class ExternalSourceResolver {
 
     /**
      * Lists a multi-file source via cache or direct expansion. When a prefix bound is active on an
-     * {@code EAGER_STATS} query:
+     * {@code EAGER_STATS} or {@code FULL_LISTING} query:
      * <ul>
-     *   <li>For cacheable {@link #hivePartitionSchemaSampleable} configs, reuses a cached complete
-     *       unbounded listing only when it fits {@code extents.maxFiles()} or
-     *       {@link #hiveSampleMatchesCachedSchema} confirms its schema matches the sample; otherwise
-     *       keeps the bounded request as-is without backing off to {@link ListingExtents#UNBOUNDED}.</li>
-     *   <li>Otherwise, if a complete unbounded listing is already cached, backs off to
-     *       {@link ListingExtents#UNBOUNDED} so warm dataset-aggregate cache hits stay intact. If not,
-     *       and the truncated sample detects any path-derived partition columns that are not proven
-     *       fixed by {@link #templatePartitionSchemaFixedWithoutFullListing}, drops the bound and
-     *       re-lists eagerly with {@link ListingExtents#UNBOUNDED} so partition detection sees every
-     *       path; the discarded sample's planning memory is refunded first.</li>
+     *   <li>For cacheable {@link #hivePartitionSchemaSampleable} configs under {@code FULL_LISTING}
+     *       (when {@code demand.requiresStats()} is {@code false}), reuses a cached complete unbounded
+     *       listing only when it fits {@code extents.maxFiles()} or {@link #hiveSampleMatchesCachedSchema}
+     *       confirms its schema matches the sample; otherwise keeps the bounded request as-is without
+     *       backing off to {@link ListingExtents#UNBOUNDED}.</li>
+     *   <li>Otherwise (including {@code EAGER_STATS} on Hive), if a complete unbounded listing is already
+     *       cached, backs off to {@link ListingExtents#UNBOUNDED} so warm dataset-aggregate cache hits
+     *       stay intact. If not, and the truncated sample detects any path-derived partition columns that
+     *       are not proven fixed by {@link #templatePartitionSchemaFixedWithoutFullListing}, drops the
+     *       bound and re-lists eagerly with {@link ListingExtents#UNBOUNDED} so partition detection sees
+     *       every path; the discarded sample's planning memory is refunded first.</li>
      * </ul>
      */
     private void listMultiFileAsync(
@@ -2673,7 +2674,7 @@ public class ExternalSourceResolver {
             attempt.run(extents, planningMemory(), listener);
             return;
         }
-        if (cacheable && hivePartitionSchemaSampleable(config)) {
+        if (cacheable && hivePartitionSchemaSampleable(config) && demand.requiresStats() == false) {
             final FileList cached;
             try {
                 cached = listingService.cachedUnboundedListingIfMatching(
@@ -2718,7 +2719,7 @@ public class ExternalSourceResolver {
         ExternalPlanningReservation.Run sampleRun = planningReservation != null ? planningReservation.openRun() : null;
         ActionListener<FileList> sampleListener = ActionListener.wrap(listing -> {
             if (listing.isTruncated()
-                && hivePartitionSchemaSampleable(config) == false
+                && (hivePartitionSchemaSampleable(config) == false || demand.requiresStats())
                 && (hasPartitionColumns(listing) || templatePartitionSchemaFixedWithoutFullListing(path, config))
                 && templatePartitionSchemaFixedWithoutFullListing(path, config, listing.partitionMetadata()) == false) {
                 Releasables.close(sampleRun);
@@ -2884,11 +2885,12 @@ public class ExternalSourceResolver {
      * can answer it. Either the query must not want dataset-wide statistics (which fold every file), or
      * {@code external_paged_reducers} is enabled for a registered reader (which bounds Phase 1 so Phase 2
      * can page, though Phase 2 may still list eagerly depending on distribution, partition walks, or
-     * listing shape; for template-capable strategies, Phase 1 starts {@code UNBOUNDED} when
-     * {@code partition_types} or {@code TEMPLATE} partitioning is configured — unless
-     * {@link #templatePartitionSchemaFixedWithoutFullListing} holds — or drops the bound when the
-     * truncated sample detects any undeclared or variable-depth partition columns; Hive-only strategies
-     * ({@link #hivePartitionSchemaSampleable}) keep the sample bound like row queries). And the
+     * listing shape; for template-capable strategies and for Hive {@code EAGER_STATS} queries, Phase 1
+     * starts {@code UNBOUNDED} when {@code partition_types} or {@code TEMPLATE} partitioning is configured
+     * — unless {@link #templatePartitionSchemaFixedWithoutFullListing} holds — or drops the bound when the
+     * truncated sample detects any undeclared or variable-depth partition columns; Hive-only
+     * {@code FULL_LISTING} queries ({@link #hivePartitionSchemaSampleable} with {@code requiresStats()}
+     * {@code false}) keep the sample bound like row queries). And the
      * dataset must not have chosen its own file order: a prefix is a prefix in provider order, and any other order
      * makes the listing something other than the whole glob's front, which would move the file {@code FIRST_FILE_WINS}
      * reads. Filters still reach the expander and narrow which keys are kept; this prefix bound still applies, so a
@@ -2912,18 +2914,19 @@ public class ExternalSourceResolver {
         // A dataset-wide aggregate folds every file, so this query needs the whole dataset listed - unless
         // external_paged_reducers is enabled and the format reader supports Phase 2 paging (both text/line
         // formats and footer-stats formats such as Parquet/ORC), in which case Phase 2 pages the full
-        // listing instead of holding it from Phase 1. Hive-only strategies keep the sample bound like row
-        // queries. For template-capable strategies, skip the throwaway sample when partition_types or
-        // TEMPLATE partitioning is explicitly configured unless every template column is declared and the
-        // glob guarantees fixed directory depth, since Phase 1 would re-list UNBOUNDED anyway once
-        // partitions are seen.
+        // listing instead of holding it from Phase 1. Hive-only FULL_LISTING queries keep the sample bound
+        // like row queries; Hive EAGER_STATS queries bypass the bound so warm dataset aggregates and
+        // parallel footer gathers stay intact. For template-capable strategies (and Hive EAGER_STATS),
+        // skip the throwaway sample when partition_types or TEMPLATE partitioning is explicitly configured
+        // unless every template column is declared and the glob guarantees fixed directory depth, since
+        // Phase 1 would re-list UNBOUNDED anyway once partitions are seen.
         if (demand.requiresUnboundedListing()) {
             if (canPageEagerStatsInPhase2(formatName, externalPagedReducers) == false) {
                 return ListingExtents.UNBOUNDED;
             }
             PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
             if ((partitionConfig.declaredTypes().isEmpty() == false || partitionConfig.strategy() == PartitionConfig.Strategy.TEMPLATE)
-                && hivePartitionSchemaSampleable(config) == false
+                && (hivePartitionSchemaSampleable(config) == false || demand.requiresStats())
                 && templatePartitionSchemaFixedWithoutFullListing(path, config) == false) {
                 return ListingExtents.UNBOUNDED;
             }

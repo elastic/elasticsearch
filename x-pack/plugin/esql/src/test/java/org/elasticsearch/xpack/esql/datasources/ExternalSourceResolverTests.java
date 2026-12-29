@@ -3175,8 +3175,9 @@ public class ExternalSourceResolverTests extends ESTestCase {
     }
 
     /**
-     * With {@code external_paged_reducers} enabled, ungrouped {@code STATS} over a Hive dataset keeps the
-     * Phase-1 sample bound and therefore agrees with row queries on both column set and inferred type.
+     * With {@code external_paged_reducers} enabled, row queries over a Hive dataset keep the Phase-1 sample
+     * bound while ungrouped {@code STATS} ({@code EAGER_STATS}) lists fully so planning-time folds and warm
+     * dataset aggregates stay complete.
      */
     public void testPartitionColumnsAreTheSameForPagedStatsAndRows() throws Exception {
         String glob = PREFIX + "year=*/*.parquet";
@@ -3198,15 +3199,18 @@ public class ExternalSourceResolverTests extends ESTestCase {
 
         PlainActionFuture<ExternalSourceResolution> rowsFut = new PlainActionFuture<>();
         resolver.resolve(List.of(spec), null, null, Set.of(), Set.of(), null, true, rowsFut);
-        Map<String, DataType> rowsCols = soleResolvedSource(rowsFut.actionGet(), glob).fileList().partitionMetadata().partitionColumns();
+        ExternalSourceResolution.ResolvedSource rowsSrc = soleResolvedSource(rowsFut.actionGet(), glob);
+        assertTrue(rowsSrc.fileList().isTruncated());
+        assertEquals(2, rowsSrc.fileList().fileCount());
+        assertEquals(Map.of("year", DataType.INTEGER), rowsSrc.fileList().partitionMetadata().partitionColumns());
 
+        // EAGER_STATS lists fully on Hive so dataset-wide aggregates fold instead of staying partial.
         PlainActionFuture<ExternalSourceResolution> statsFut = new PlainActionFuture<>();
         resolver.resolve(List.of(spec), null, null, Set.of(spec), Set.of(), null, true, statsFut);
         ExternalSourceResolution.ResolvedSource statsSrc = soleResolvedSource(statsFut.actionGet(), glob);
-        assertTrue(statsSrc.fileList().isTruncated());
-        assertEquals(2, statsSrc.fileList().fileCount());
-        assertEquals(rowsCols, statsSrc.fileList().partitionMetadata().partitionColumns());
-        assertEquals(Map.of("year", DataType.INTEGER), statsSrc.fileList().partitionMetadata().partitionColumns());
+        assertFalse(statsSrc.fileList().isTruncated());
+        assertEquals(3, statsSrc.fileList().fileCount());
+        assertEquals(Map.of("year", DataType.KEYWORD), statsSrc.fileList().partitionMetadata().partitionColumns());
     }
 
     private Map<String, DataType> partitionColumnsOf(
@@ -4058,7 +4062,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
         );
         assertFalse(ExternalSourceResolver.hivePartitionSchemaSampleable(Map.of("partition_detection", "none")));
 
-        // 1a. Inferred Hive partition column (p=1, p=us) keeps the Phase-1 sample bound and types from the sample.
+        // 1a. Inferred Hive partition column (p=1, p=us): EAGER_STATS escalates to UNBOUNDED so warm aggregates stay complete.
         ExternalSourceSpec inferredSpec = new ExternalSourceSpec(
             inferredGlob,
             Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
@@ -4083,17 +4087,17 @@ public class ExternalSourceResolverTests extends ESTestCase {
         PlainActionFuture<ExternalSourceResolution> pagedInferredFut = new PlainActionFuture<>();
         pagedInferred.resolve(List.of(inferredSpec), null, null, Set.of(inferredSpec), Set.of(), null, true, pagedInferredFut);
         ExternalSourceResolution.ResolvedSource inferredSrc = soleResolvedSource(pagedInferredFut.actionGet(), inferredGlob);
-        assertEquals(1, inferredSrc.fileList().fileCount());
-        assertTrue(inferredSrc.fileList().isTruncated());
-        assertEquals(Boolean.TRUE, inferredSrc.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
+        assertEquals(2, inferredSrc.fileList().fileCount());
+        assertFalse(inferredSrc.fileList().isTruncated());
+        assertNull(inferredSrc.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
         assertEquals(
-            DataType.INTEGER,
+            DataType.KEYWORD,
             inferredSrc.metadata().schema().stream().filter(f -> "p".equals(f.name())).findFirst().orElseThrow().dataType()
         );
-        assertThat(pagedRes.queryHeld(), lessThan(expectedUnboundedHeld));
+        assertThat(pagedRes.queryHeld(), lessThanOrEqualTo(expectedUnboundedHeld));
         pagedRes.close();
 
-        // 1b. Declared partition_types on a Hive-only dataset also keeps the Phase-1 sample bound.
+        // 1b. Declared partition_types on a Hive-only dataset: EAGER_STATS lists fully so warm aggregates stay complete.
         ExternalSourceSpec declaredSpec = new ExternalSourceSpec(
             inferredGlob,
             Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1, "partition_types", "p:keyword")
@@ -4101,16 +4105,15 @@ public class ExternalSourceResolverTests extends ESTestCase {
         PlainActionFuture<ExternalSourceResolution> declaredFut = new PlainActionFuture<>();
         newResolver(module).resolve(List.of(declaredSpec), null, null, Set.of(declaredSpec), Set.of(), null, true, declaredFut);
         ExternalSourceResolution.ResolvedSource declaredSrc = soleResolvedSource(declaredFut.actionGet(), inferredGlob);
-        assertEquals(1, declaredSrc.fileList().fileCount());
-        assertTrue(declaredSrc.fileList().isTruncated());
-        assertEquals(Boolean.TRUE, declaredSrc.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
+        assertEquals(2, declaredSrc.fileList().fileCount());
+        assertFalse(declaredSrc.fileList().isTruncated());
+        assertNull(declaredSrc.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
         assertEquals(
             DataType.KEYWORD,
             declaredSrc.metadata().schema().stream().filter(f -> "p".equals(f.name())).findFirst().orElseThrow().dataType()
         );
 
-        // 1c. Mismatched partition keys (p=1 vs q=us) with declared partition_types=p:keyword keeps the Hive sample bound;
-        // Phase 2 emits the lacks-partition-key warning for q=us/b.csv.
+        // 1c. Mismatched partition keys (p=1 vs q=us) with declared partition_types=p:keyword: EAGER_STATS lists fully and drops p.
         ExternalSourceSpec mismatchSpec = new ExternalSourceSpec(
             mismatchGlob,
             Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1, "partition_types", "p:keyword")
@@ -4118,11 +4121,11 @@ public class ExternalSourceResolverTests extends ESTestCase {
         PlainActionFuture<ExternalSourceResolution> mismatchFut = new PlainActionFuture<>();
         newResolver(module).resolve(List.of(mismatchSpec), null, null, Set.of(mismatchSpec), Set.of(), null, true, mismatchFut);
         ExternalSourceResolution.ResolvedSource mismatchSrc = soleResolvedSource(mismatchFut.actionGet(), mismatchGlob);
-        assertEquals(1, mismatchSrc.fileList().fileCount());
-        assertTrue(mismatchSrc.fileList().isTruncated());
-        assertEquals(Map.of("p", DataType.KEYWORD), mismatchSrc.fileList().partitionMetadata().partitionColumns());
+        assertEquals(2, mismatchSrc.fileList().fileCount());
+        assertFalse(mismatchSrc.fileList().isTruncated());
+        assertTrue(mismatchSrc.fileList().partitionMetadata() == null || mismatchSrc.fileList().partitionMetadata().isEmpty());
         assertEquals(
-            DataType.KEYWORD,
+            DataType.INTEGER,
             mismatchSrc.metadata().schema().stream().filter(f -> "p".equals(f.name())).findFirst().orElseThrow().dataType()
         );
 
@@ -4546,7 +4549,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
             assertTrue(coldPagedSrc.fileList().isTruncated());
         }
 
-        // 2a. Explicit partition_types on a Hive-only dataset keeps Phase 1 bounded (1 list call, truncated) for EAGER_STATS.
+        // 2a. Explicit partition_types on a Hive-only dataset: EAGER_STATS skips the throwaway sample and lists fully (1 list call).
         ExternalSourceResolver noCacheResolver = newResolver(module);
         countingProvider.listCallCount.set(0);
         ExternalSourceSpec typedSpec = new ExternalSourceSpec(
@@ -4556,10 +4559,10 @@ public class ExternalSourceResolverTests extends ESTestCase {
         PlainActionFuture<ExternalSourceResolution> typedFut = new PlainActionFuture<>();
         noCacheResolver.resolve(List.of(typedSpec), null, null, Set.of(typedSpec), Set.of(), null, true, typedFut);
         ExternalSourceResolution.ResolvedSource typedSrc = soleResolvedSource(typedFut.actionGet(), typedGlob);
-        assertEquals(1, typedSrc.fileList().fileCount());
-        assertTrue(typedSrc.fileList().isTruncated());
-        assertEquals(Boolean.TRUE, typedSrc.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
-        assertEquals("Hive partition_types keeps Phase 1 bounded to the sample", 1, countingProvider.listCallCount.get());
+        assertEquals(3, typedSrc.fileList().fileCount());
+        assertFalse(typedSrc.fileList().isTruncated());
+        assertNull(typedSrc.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
+        assertEquals("Hive partition_types lists fully for EAGER_STATS without throwaway sample", 1, countingProvider.listCallCount.get());
 
         // 2b. Strategy.TEMPLATE also skips the throwaway sample (1 list call, UNBOUNDED) for EAGER_STATS.
         countingProvider.listCallCount.set(0);
@@ -4591,6 +4594,62 @@ public class ExternalSourceResolverTests extends ESTestCase {
         ExternalSourceResolution.ResolvedSource scanSrc = soleResolvedSource(scanFut.actionGet(), typedGlob);
         assertEquals(1, scanSrc.fileList().fileCount());
         assertTrue(scanSrc.fileList().isTruncated());
+    }
+
+    /**
+     * Regression guard for the obslogs Hive COUNT(*) warm regression (#171158 + #171323):
+     * an {@code EAGER_STATS} query on a Hive-partitioned dataset with more files than
+     * {@code partition_sample_size} and {@code external_paged_reducers=true} must escalate
+     * to a complete listing so stats are not marked partial and the dataset aggregate can fold.
+     */
+    public void testHiveStatsQueryListsFullyPastPartitionSample() throws Exception {
+        String glob = "s3://bucket/obslogs/date=*/hour=*/*.csv";
+        List<StorageEntry> files = List.of(
+            entry("s3://bucket/obslogs/date=2025-01-01/hour=00/part-0.csv", 100),
+            entry("s3://bucket/obslogs/date=2025-01-01/hour=01/part-0.csv", 100),
+            entry("s3://bucket/obslogs/date=2025-01-01/hour=02/part-0.csv", 100),
+            entry("s3://bucket/obslogs/date=2025-01-01/hour=03/part-0.csv", 100),
+            entry("s3://bucket/obslogs/date=2025-01-01/hour=04/part-0.csv", 100)
+        );
+        List<DatasetField> schema = List.of(attr("x", DataType.INTEGER));
+        Map<String, List<DatasetField>> schemas = new HashMap<>();
+        for (StorageEntry e : files) {
+            schemas.put(e.path().toString(), schema);
+        }
+        CountingStorageProvider countingProvider = new CountingStorageProvider(Map.of("s3://bucket/obslogs/", files), schemas);
+        AtomicInteger csvReads = new AtomicInteger();
+        StubFormatReader csvReader = csvStatsStubReader(schemas, csvReads);
+        DataSourceModule module = csvDataSourceModule(countingProvider, csvReader, requestBreaker("1gb"), false);
+
+        Map<String, Object> hiveConfig = Map.of(
+            "format",
+            "csv",
+            "schema_resolution",
+            "first_file_wins",
+            "partition_detection",
+            "hive",
+            "partition_sample_size",
+            2
+        );
+        ExternalSourceSpec spec = new ExternalSourceSpec(glob, hiveConfig);
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            ExternalSourceResolver resolver = new ExternalSourceResolver(
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                module,
+                Settings.EMPTY,
+                cacheService
+            );
+            PlainActionFuture<ExternalSourceResolution> fut = new PlainActionFuture<>();
+            resolver.resolve(List.of(spec), null, null, Set.of(spec), Set.of(), null, true, fut);
+            ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(fut.actionGet(), glob);
+            assertEquals("EAGER_STATS on Hive dataset must list every file", files.size(), resolved.fileList().fileCount());
+            assertFalse("EAGER_STATS on Hive dataset must not stay truncated", resolved.fileList().isTruncated());
+            assertNotEquals(
+                "EAGER_STATS on Hive dataset must not mark stats partial",
+                Boolean.TRUE,
+                resolved.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL)
+            );
+        }
     }
 
     /**
@@ -4648,10 +4707,10 @@ public class ExternalSourceResolverTests extends ESTestCase {
                 cacheService
             );
 
-            // 1. Heterogeneous types (p=1, p=us): cold paged resolves p:INTEGER; warm after unpaged cache stays p:INTEGER.
+            // 1. Heterogeneous types (p=1, p=us): FULL_LISTING keeps Hive sample bound; EAGER_STATS lists fully so warm aggregates fold.
             ExternalSourceSpec typeHetSpec = new ExternalSourceSpec(typeHetGlob, hiveConfig);
             PlainActionFuture<ExternalSourceResolution> coldTypeFut = new PlainActionFuture<>();
-            newResolver(module).resolve(List.of(typeHetSpec), null, null, Set.of(typeHetSpec), Set.of(), null, true, coldTypeFut);
+            newResolver(module).resolve(List.of(typeHetSpec), null, null, Set.of(), Set.of(typeHetSpec), Set.of(), null, true, coldTypeFut);
             ExternalSourceResolution.ResolvedSource coldType = soleResolvedSource(coldTypeFut.actionGet(), typeHetGlob);
             assertTrue(coldType.fileList().isTruncated());
             assertEquals(Map.of("p", DataType.INTEGER), coldType.fileList().partitionMetadata().partitionColumns());
@@ -4664,15 +4723,22 @@ public class ExternalSourceResolverTests extends ESTestCase {
             );
 
             PlainActionFuture<ExternalSourceResolution> warmTypeFut = new PlainActionFuture<>();
-            resolver.resolve(List.of(typeHetSpec), null, null, Set.of(typeHetSpec), Set.of(), null, true, warmTypeFut);
+            resolver.resolve(List.of(typeHetSpec), null, null, Set.of(), Set.of(typeHetSpec), Set.of(), null, true, warmTypeFut);
             ExternalSourceResolution.ResolvedSource warmType = soleResolvedSource(warmTypeFut.actionGet(), typeHetGlob);
             assertTrue(warmType.fileList().isTruncated());
             assertEquals(Map.of("p", DataType.INTEGER), warmType.fileList().partitionMetadata().partitionColumns());
 
-            // 2. Heterogeneous keys (p=1, q=us): cold paged resolves virtual p:INTEGER; warm after unpaged cache stays virtual p:INTEGER.
+            // EAGER_STATS lists fully on Hive even when cached schema matches only the full listing.
+            PlainActionFuture<ExternalSourceResolution> eagerTypeFut = new PlainActionFuture<>();
+            resolver.resolve(List.of(typeHetSpec), null, null, Set.of(typeHetSpec), Set.of(), null, true, eagerTypeFut);
+            ExternalSourceResolution.ResolvedSource eagerType = soleResolvedSource(eagerTypeFut.actionGet(), typeHetGlob);
+            assertFalse(eagerType.fileList().isTruncated());
+            assertEquals(Map.of("p", DataType.KEYWORD), eagerType.fileList().partitionMetadata().partitionColumns());
+
+            // 2. Heterogeneous keys (p=1, q=us): FULL_LISTING keeps Hive sample bound; EAGER_STATS lists fully and drops p.
             ExternalSourceSpec keyHetSpec = new ExternalSourceSpec(keyHetGlob, hiveConfig);
             PlainActionFuture<ExternalSourceResolution> coldKeyFut = new PlainActionFuture<>();
-            newResolver(module).resolve(List.of(keyHetSpec), null, null, Set.of(keyHetSpec), Set.of(), null, true, coldKeyFut);
+            newResolver(module).resolve(List.of(keyHetSpec), null, null, Set.of(), Set.of(keyHetSpec), Set.of(), null, true, coldKeyFut);
             ExternalSourceResolution.ResolvedSource coldKey = soleResolvedSource(coldKeyFut.actionGet(), keyHetGlob);
             assertTrue(coldKey.fileList().isTruncated());
             assertEquals(Map.of("p", DataType.INTEGER), coldKey.fileList().partitionMetadata().partitionColumns());
@@ -4683,12 +4749,12 @@ public class ExternalSourceResolverTests extends ESTestCase {
             assertTrue(seededKeyMeta == null || seededKeyMeta.isEmpty());
 
             PlainActionFuture<ExternalSourceResolution> warmKeyFut = new PlainActionFuture<>();
-            resolver.resolve(List.of(keyHetSpec), null, null, Set.of(keyHetSpec), Set.of(), null, true, warmKeyFut);
+            resolver.resolve(List.of(keyHetSpec), null, null, Set.of(), Set.of(keyHetSpec), Set.of(), null, true, warmKeyFut);
             ExternalSourceResolution.ResolvedSource warmKey = soleResolvedSource(warmKeyFut.actionGet(), keyHetGlob);
             assertTrue(warmKey.fileList().isTruncated());
             assertEquals(Map.of("p", DataType.INTEGER), warmKey.fileList().partitionMetadata().partitionColumns());
 
-            // 3. Clean homogeneous dataset (p=1, p=2): warm paged reuses cached UNBOUNDED listing with 0 extra LISTs/reads.
+            // 3. Clean homogeneous dataset (p=1, p=2): warm paged FULL_LISTING reuses cached UNBOUNDED listing with 0 extra LISTs/reads.
             ExternalSourceSpec cleanSpec = new ExternalSourceSpec(cleanGlob, hiveConfig);
             PlainActionFuture<ExternalSourceResolution> cleanSeedFut = new PlainActionFuture<>();
             resolver.resolve(List.of(cleanSpec), null, null, Set.of(cleanSpec), Set.of(), null, false, cleanSeedFut);
@@ -4697,7 +4763,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
             int listsBefore = countingProvider.listCallCount.get();
             int readsBefore = csvReads.get();
             PlainActionFuture<ExternalSourceResolution> cleanWarmFut = new PlainActionFuture<>();
-            resolver.resolve(List.of(cleanSpec), null, null, Set.of(cleanSpec), Set.of(), null, true, cleanWarmFut);
+            resolver.resolve(List.of(cleanSpec), null, null, Set.of(), Set.of(cleanSpec), Set.of(), null, true, cleanWarmFut);
             ExternalSourceResolution.ResolvedSource cleanWarm = soleResolvedSource(cleanWarmFut.actionGet(), cleanGlob);
             assertFalse(cleanWarm.fileList().isTruncated());
             assertEquals(2, cleanWarm.fileList().fileCount());
@@ -4747,7 +4813,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
             long coldRetained;
             try {
                 PlainActionFuture<ExternalSourceResolution> f = new PlainActionFuture<>();
-                coldTracked.resolve(List.of(typeHetSpec), null, null, Set.of(typeHetSpec), Set.of(), null, true, f);
+                coldTracked.resolve(List.of(typeHetSpec), null, null, Set.of(), Set.of(typeHetSpec), Set.of(), null, true, f);
                 ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(f.actionGet(), typeHetGlob);
                 assertTrue(resolved.fileList().isTruncated());
                 assertEquals(Map.of("p", DataType.INTEGER), resolved.fileList().partitionMetadata().partitionColumns());
@@ -4775,7 +4841,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
             );
             try {
                 PlainActionFuture<ExternalSourceResolution> f = new PlainActionFuture<>();
-                warmTracked.resolve(List.of(typeHetSpec), null, null, Set.of(typeHetSpec), Set.of(), null, true, f);
+                warmTracked.resolve(List.of(typeHetSpec), null, null, Set.of(), Set.of(typeHetSpec), Set.of(), null, true, f);
                 ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(f.actionGet(), typeHetGlob);
                 assertTrue(resolved.fileList().isTruncated());
                 assertEquals(Map.of("p", DataType.INTEGER), resolved.fileList().partitionMetadata().partitionColumns());
@@ -4803,7 +4869,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
             int acceptReadsBefore = csvReads.get();
             try {
                 PlainActionFuture<ExternalSourceResolution> f = new PlainActionFuture<>();
-                acceptTracked.resolve(List.of(cleanSpec), null, null, Set.of(cleanSpec), Set.of(), null, true, f);
+                acceptTracked.resolve(List.of(cleanSpec), null, null, Set.of(), Set.of(cleanSpec), Set.of(), null, true, f);
                 ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(f.actionGet(), cleanGlob);
                 assertFalse(resolved.fileList().isTruncated());
                 assertEquals(2, resolved.fileList().fileCount());
@@ -4830,7 +4896,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
             );
             try {
                 PlainActionFuture<ExternalSourceResolution> f = new PlainActionFuture<>();
-                tightTracked.resolve(List.of(cleanSpec), null, null, Set.of(cleanSpec), Set.of(), null, true, f);
+                tightTracked.resolve(List.of(cleanSpec), null, null, Set.of(), Set.of(cleanSpec), Set.of(), null, true, f);
                 expectThrows(CircuitBreakingException.class, f::actionGet);
                 assertEquals(0, tightRes.queryHeld());
             } finally {
@@ -4877,7 +4943,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
 
             int postInvalidLists = countingProvider.listCallCount.get();
             PlainActionFuture<ExternalSourceResolution> postInvalidFut = new PlainActionFuture<>();
-            resolver.resolve(List.of(cleanSpec), null, null, Set.of(cleanSpec), Set.of(), null, true, postInvalidFut);
+            resolver.resolve(List.of(cleanSpec), null, null, Set.of(), Set.of(cleanSpec), Set.of(), null, true, postInvalidFut);
             ExternalSourceResolution.ResolvedSource postInvalidSrc = soleResolvedSource(postInvalidFut.actionGet(), cleanGlob);
             assertTrue("miss after invalidation must fall back to bounded listing", postInvalidSrc.fileList().isTruncated());
             assertEquals(1, postInvalidSrc.fileList().fileCount());

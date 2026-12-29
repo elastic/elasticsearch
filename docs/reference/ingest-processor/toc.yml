@@ -27,6 +27,7 @@ toc:
   - file: join-processor.md
   - file: json-processor.md
   - file: kv-processor.md
+  - file: leef-processor.md
   - file: lowercase-processor.md
   - file: network-direction-processor.md
   - file: normalize-for-stream.md

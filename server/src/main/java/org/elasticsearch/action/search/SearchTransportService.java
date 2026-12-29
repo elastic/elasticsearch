@@ -1029,8 +1029,8 @@ public class SearchTransportService {
             }
             // The coordinator asked for a chunked fetch but this node does a classic one. Older coordinators build the shard
             // result from lastChunkBytes only, so also serialize the hits there in the format that coordinator reads.
-            // A classic fetch, which every scroll takes, serializes the whole shard result, and that stays in memory until it is written,
-            // so it is charged to the request breaker until then.
+            // The whole response is serialized in one piece, for a classic fetch, which every scroll takes, and for the final response
+            // of a chunked one. It stays in memory until it is written, so it is charged to the request breaker until then.
             ActionListener<FetchSearchResult> responseListener = new ChannelActionListener<>(channel, searchService.getCircuitBreaker());
             if (hasCoordinator && chunkWriter == null) {
                 final TransportVersion bwcVersion = channelVersion;

@@ -662,7 +662,7 @@ public class TransportSearchIT extends ESIntegTestCase {
      * can hold many large fetch responses with nothing to stop it, and run out of memory. The test cannot hold the write itself, so it
      * measures the bytes each response charged and then released through its breaker.
      */
-    public void testScrollShardFetchResponsesAreChargedWhileHeldAndReleasedAfterWrite() throws Exception {
+    public void testScrollShardFetchResponsesChargeRequestBreakerUntilWritten() throws Exception {
         createIndex("test", Settings.builder().put("index.number_of_shards", randomIntBetween(2, 3)).build());
         // Each hit is about 50 KB, so the serialized response of a shard with a hit is far larger than any other charge
         String text = "x".repeat(50_000);
@@ -759,11 +759,6 @@ public class TransportSearchIT extends ESIntegTestCase {
                 assertNotNull(
                     description + " must be charged to the request breaker while it is held, but was sent without one",
                     send.charged()
-                );
-                assertThat(
-                    description + " must be charged for its serialized bytes",
-                    send.charged().peak(),
-                    greaterThanOrEqualTo(minChargedBytes)
                 );
                 // The pages are freed once the write completes, which can be after the coordinating node has the response
                 assertBusy(

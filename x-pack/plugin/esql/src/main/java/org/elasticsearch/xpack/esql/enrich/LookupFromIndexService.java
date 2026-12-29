@@ -26,6 +26,7 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockStreamInput;
 import org.elasticsearch.compute.data.LocalCircuitBreaker;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.CpuTracker;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Operator;
@@ -706,10 +707,24 @@ public class LookupFromIndexService extends AbstractLookupService<LookupFromInde
         }
     }
 
+    /**
+     * Sets the streaming lookup up. The CPU time it uses runs on a handler thread outside any driver, so it is measured here and
+     * reported to the caller with the CPU time of the lookup driver, through the server.
+     */
     protected void doLookupStreaming(
         LookupFromIndexService.LookupRequest request,
         CancellableTask task,
         ActionListener<AbstractLookupService.LookupResponse> listener
+    ) {
+        CpuTracker setupCpu = new CpuTracker();
+        setupCpu.meteredCpu(() -> doLookupStreaming(request, task, listener, setupCpu));
+    }
+
+    private void doLookupStreaming(
+        LookupFromIndexService.LookupRequest request,
+        CancellableTask task,
+        ActionListener<AbstractLookupService.LookupResponse> listener,
+        CpuTracker setupCpu
     ) {
         PlannerSettings plannerSettings = this.plannerSettings.get();
         // Streaming lookup is always a setup request - check that input page is empty
@@ -811,6 +826,11 @@ public class LookupFromIndexService extends AbstractLookupService<LookupFromInde
 
             // The response will be sent after the remote sink connection is ready
             // This ensures the client doesn't send pages before the server can receive them
+            // Hand the setup CPU time over before the server starts: it sends the setup reply from inside this call, and the client can
+            // then start the exchange and have the server answer while this thread is still here. What the start itself uses is
+            // counted by the server's own tracker.
+            setupCpu.checkpoint();
+            server.addSetupCpuNanos(setupCpu.cpuNanos());
             startServerWithOperators(server, lookupQueryPlan, intermediateOperators, serverReleasables, listener, planString);
             started = true;
         } catch (Exception e) {

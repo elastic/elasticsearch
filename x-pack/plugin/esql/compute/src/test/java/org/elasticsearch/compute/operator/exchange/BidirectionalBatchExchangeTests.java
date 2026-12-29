@@ -51,6 +51,8 @@ import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.AbstractSimpleTransportTestCase;
 import org.elasticsearch.transport.RemoteTransportException;
+import org.elasticsearch.transport.TransportChannel;
+import org.elasticsearch.transport.TransportResponse;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -71,8 +73,11 @@ import java.util.stream.Collectors;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.junit.Assert.assertNotEquals;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 
 @TestLogging(
@@ -108,6 +113,9 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
      * Standard timeout for test operations (30 seconds).
      */
     private static final long TEST_TIMEOUT_SECONDS = 30;
+
+    /** CPU time that every test server reports for its setup, independent of the real clock. */
+    private static final long SETUP_CPU_NANOS = 1_000_000_000L;
 
     /**
      * Timeout for giant batch processing test
@@ -264,6 +272,12 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
             waitForClientCompletion(client, batchExchangeStatusFuture, TEST_TIMEOUT_SECONDS);
             logger.debug("[TEST] waitForClientCompletion() returned");
 
+            // The CPU time that each server reports for its setup reaches the client with the rest of the server's, whatever the clock
+            assertThat(
+                "setup CPU time of every server",
+                client.cpuNanos(),
+                greaterThanOrEqualTo(SETUP_CPU_NANOS * createdWorkerNodeIds.size())
+            );
             // The server drivers processed batches, so they used thread CPU time, and the client has it by now
             // Windows has bad CPU counters, and some JVMs cannot measure thread CPU time: nothing is counted there
             if (Constants.WINDOWS == false && ThreadCpuTimer.currentNanos() >= 0) {
@@ -310,6 +324,47 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
             logger.debug("[TEST] Calling cleanupServices()");
             cleanupServices(infra, threadPool);
             logger.debug("[TEST] cleanupServices() completed");
+        }
+    }
+
+    /**
+     * A server that was closed before the client asked it to start answers with a failure. The CPU time it used to set up and to
+     * serve is billed, so the failure carries it.
+     */
+    public void testClosedServerAnswersWithItsCpuTime() throws Exception {
+        ThreadPool threadPool = threadPool();
+        TestInfrastructure infra = setupTestInfrastructure(threadPool, blockFactory());
+        try {
+            String sessionId = "test-session-" + UUID.randomUUID().toString().substring(0, 8);
+            String serverToClientId = sessionId + "/serverToClient";
+            BidirectionalBatchExchangeServer server = new BidirectionalBatchExchangeServer(
+                sessionId,
+                sessionId + "/clientToServer",
+                serverToClientId,
+                infra.serverExchangeServices().get(0),
+                threadPool.executor(ThreadPool.Names.SEARCH),
+                10,
+                infra.serverTransportServices().get(0),
+                mock(Task.class),
+                infra.clientTransportService().getLocalNode(),
+                CLIENT_SETTINGS
+            );
+            server.addSetupCpuNanos(SETUP_CPU_NANOS);
+            server.close();
+
+            AtomicReference<TransportResponse> sent = new AtomicReference<>();
+            TransportChannel channel = mock(TransportChannel.class);
+            doAnswer(invocation -> {
+                sent.set(invocation.getArgument(0));
+                return null;
+            }).when(channel).sendResponse(any(TransportResponse.class));
+            server.handleBatchExchangeStatusRequest(new BatchExchangeStatusRequest(serverToClientId), channel, mock(Task.class));
+
+            BatchExchangeStatusResponse response = (BatchExchangeStatusResponse) sent.get();
+            assertFalse(response.isSuccess());
+            assertThat(response.cpuNanos(), greaterThanOrEqualTo(SETUP_CPU_NANOS));
+        } finally {
+            cleanupServices(infra, threadPool);
         }
     }
 
@@ -802,6 +857,7 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
                     () -> {},
                     ActionListener.noop()
                 );
+                server.addSetupCpuNanos(SETUP_CPU_NANOS);
                 logger.debug("[TEST] Server created and started for node={}", node.getId());
                 createdWorkerNodeIds.add(node.getId());
                 listener.onResponse("test-plan");

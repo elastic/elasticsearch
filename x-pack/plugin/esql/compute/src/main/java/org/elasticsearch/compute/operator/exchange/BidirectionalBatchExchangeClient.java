@@ -194,7 +194,7 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
         logger.debug("Initializing BidirectionalBatchExchangeClient (shared state only)");
 
         // Create source handler for server-to-client direction (shared for all servers)
-        serverToClientSourceHandler = new ExchangeSourceHandler(maxBufferSize, executor);
+        serverToClientSourceHandler = new ExchangeSourceHandler(maxBufferSize, meteredExecutor());
         exchangeService.addExchangeSourceHandler(sharedExchangeId, serverToClientSourceHandler);
 
         // Create BatchSortedExchangeSource that wraps ExchangeSource with sorting
@@ -294,6 +294,7 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
         // Create or get sink handler for client-to-server direction (per-worker)
         // Uses getOrCreateSinkHandler to allow pre-registration of the handler (e.g., for test setup coordination)
         worker.clientToServerSinkHandler = exchangeService.getOrCreateSinkHandler(worker.clientToServerId, maxBufferSize);
+        worker.clientToServerSinkHandler.setCpuTracker(cpuTracker);
         worker.clientToServerSink = worker.clientToServerSinkHandler.createExchangeSink(() -> {});
 
         // When handler completes (buffer finished), clean up the sink handler.
@@ -330,7 +331,7 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
             worker.serverNode,
             worker.clientToServerId,
             worker.serverToClientId,
-            ActionListener.wrap(planString -> {
+            cpuTracker.meteredCpu(ActionListener.<String>wrap(planString -> {
                 try {
                     logger.debug("Server setup complete for worker={}", worker.workerId);
                     // Pass lookup plan to consumer if provided (with workerKey for tracking)
@@ -362,7 +363,7 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
                 worker.sinkRef.onFailure(e);
                 worker.statusRef.onFailure(e);
                 worker.setupReadyListener.onFailure(e);
-            })
+            }))
         );
     }
 
@@ -408,7 +409,7 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
                 connection,
                 worker.serverToClientId,
                 executor,
-                ActionListener.<BatchExchangeStatusResponse>wrap(response -> {
+                cpuTracker.meteredCpu(ActionListener.<BatchExchangeStatusResponse>wrap(response -> {
                     logger.debug(
                         "Received batch exchange status response for worker={}, success={}",
                         worker.workerId,
@@ -445,7 +446,7 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
                     );
                     notifyFailure(failure);
                     worker.statusRef.onFailure(failure);
-                })
+                }))
             );
             logger.debug("Batch exchange status request sent for worker={}", worker.workerId);
         } catch (Exception e) {
@@ -702,12 +703,16 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
     }
 
     /**
-     * Returns the thread CPU time the server drivers used, accumulated from {@link BatchExchangeStatusResponse}s
-     * across all workers that answered successfully. Updated on transport callback threads, before the response of
-     * the worker completes the exchange.
+     * Returns the thread CPU time that the exchange used on behalf of the query, outside any driver of the caller: the CPU time that
+     * the servers report in their {@link BatchExchangeStatusResponse}s (their drivers and their own setup and page serving),
+     * accumulated across all workers that answered, plus the CPU time of this client's own handlers (fetching and reading pages,
+     * serving the input pages, the setup and status callbacks). Updated on transport callback threads, before the response of
+     * the worker completes the exchange. Call it when the exchange is over: what the handlers use after that is not counted.
      */
     public long cpuNanos() {
-        return totalCpuNanos.get();
+        // The caller can be a callback that runs inside a measurement of this tracker: add what it has used so far.
+        cpuTracker.checkpoint();
+        return totalCpuNanos.get() + cpuTracker.cpuNanos();
     }
 
     /**

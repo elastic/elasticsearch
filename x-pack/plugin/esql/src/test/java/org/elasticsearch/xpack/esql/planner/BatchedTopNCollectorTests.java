@@ -15,12 +15,15 @@ import org.apache.lucene.index.SortedNumericDocValues;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Scorer;
+import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.Bits;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -65,9 +68,9 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItems;
 
 /**
- * Checks the top N of every {@link LuceneTopNSourceOperator.CollectorKind} against the top N of all matching documents, on
- * fields with missing and multiple values, ties, filters, several segments and random index sorts. With one driver the rows of
- * the batched collector are the rows of Lucene's, in the same order.
+ * Checks the top N of the operator on a plain sort against the top N of all matching documents, on fields with missing and
+ * multiple values, ties, filters, several segments and random index sorts. With one driver the rows are the rows of Lucene's
+ * {@code TopFieldCollector}, in the same order.
  */
 public class BatchedTopNCollectorTests extends MapperServiceTestCase {
     private static final long START = 1_600_000_000_000L;
@@ -147,12 +150,10 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
             int limit = between(1, 300);
             List<Long> expected = topN(reader, limit, true, false, docsOf(searcher, Queries.ALL_DOCS_INSTANCE));
             assertThat(expected.getFirst(), equalTo(Long.MIN_VALUE));
-            for (var kind : LuceneTopNSourceOperator.CollectorKind.values()) {
-                LimitedBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(100));
-                List<Integer> emitted = run(shardContext, Queries.ALL_DOCS_INSTANCE, List.of(sort), limit, kind, breaker);
-                assertThat(breaker.getUsed(), equalTo(0L));
-                assertThat(kind + " limit " + limit, topN(reader, limit, true, false, emitted), equalTo(expected));
-            }
+            LimitedBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(100));
+            List<Integer> emitted = run(shardContext, Queries.ALL_DOCS_INSTANCE, List.of(sort), limit, breaker);
+            assertThat(breaker.getUsed(), equalTo(0L));
+            assertThat("limit " + limit, topN(reader, limit, true, false, emitted), equalTo(expected));
         });
     }
 
@@ -188,12 +189,10 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
             FieldSortBuilder sort = new FieldSortBuilder("v").order(SortOrder.ASC).missing("_last");
             int limit = between(1, 100);
             List<Long> expected = topN(reader, limit, true, false, docsOf(searcher, query));
-            for (var kind : LuceneTopNSourceOperator.CollectorKind.values()) {
-                LimitedBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(100));
-                List<Integer> emitted = run(shardContext, query, List.of(sort), limit, kind, breaker);
-                assertThat(breaker.getUsed(), equalTo(0L));
-                assertThat(kind + " limit " + limit, topN(reader, limit, true, false, emitted), equalTo(expected));
-            }
+            LimitedBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(100));
+            List<Integer> emitted = run(shardContext, query, List.of(sort), limit, breaker);
+            assertThat(breaker.getUsed(), equalTo(0L));
+            assertThat("limit " + limit, topN(reader, limit, true, false, emitted), equalTo(expected));
         });
     }
 
@@ -248,37 +247,18 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
             // Sometimes more than the matching documents
             int limit = randomBoolean() ? between(1, 300) : matching.size() + between(1, 10);
             List<Long> expected = topN(reader, limit, ascending, "_first".equals(missing), matching);
-            for (var kind : LuceneTopNSourceOperator.CollectorKind.values()) {
-                LimitedBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(100));
-                List<Integer> emitted = run(shardContext, query, List.of(sort), limit, kind, breaker, between(1, 4), false);
-                assertThat(breaker.getUsed(), equalTo(0L));
-                List<Long> actual = topN(reader, limit, ascending, "_first".equals(missing), emitted);
-                assertThat(kind + " " + sort + " limit " + limit, actual, equalTo(expected));
-            }
+            LimitedBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(100));
+            List<Integer> emitted = run(shardContext, query, List.of(sort), limit, breaker, between(1, 4), false);
+            assertThat(breaker.getUsed(), equalTo(0L));
+            assertThat(sort + " limit " + limit, topN(reader, limit, ascending, "_first".equals(missing), emitted), equalTo(expected));
             // One driver reads the segments in order and breaks ties on the smaller document, like Lucene
-            LimitedBreaker lucene = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(100));
-            LimitedBreaker batched = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(100));
-            List<Integer> luceneRows = run(
-                shardContext,
-                query,
-                List.of(sort),
-                limit,
-                LuceneTopNSourceOperator.CollectorKind.LUCENE,
-                lucene,
-                1,
-                true
-            );
-            List<Integer> batchedRows = run(
-                shardContext,
-                query,
-                List.of(sort),
-                limit,
-                LuceneTopNSourceOperator.CollectorKind.AUTO,
-                batched,
-                1,
-                true
-            );
-            assertThat(sort + " limit " + limit, batchedRows, equalTo(luceneRows));
+            List<Integer> rows = run(shardContext, query, List.of(sort), limit, new NoopCircuitBreaker("test"), 1, true);
+            Sort luceneSort = shardContext.buildSort(List.of(sort)).orElseThrow().sort;
+            List<Integer> luceneRows = new ArrayList<>();
+            for (ScoreDoc doc : searcher.search(query, limit, luceneSort).scoreDocs) {
+                luceneRows.add(doc.doc);
+            }
+            assertThat(sort + " limit " + limit, rows, equalTo(luceneRows));
         });
     }
 
@@ -317,18 +297,17 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
                 ShardContext shardContext = new EsPhysicalOperationProviders.DefaultShardContext(0, () -> {}, ctx, AliasFilter.EMPTY);
                 for (String field : List.of("v", "l")) {
                     List<SortBuilder<?>> sorts = List.of(new FieldSortBuilder(field).order(order).missing(missing));
-                    assertThat(field, LuceneTopNSourceOperator.CollectorKind.AUTO.batched(shardContext, sorts, false), equalTo(true));
-                    assertThat(field, LuceneTopNSourceOperator.CollectorKind.AUTO.batched(shardContext, sorts, true), equalTo(false));
-                    assertThat(field, LuceneTopNSourceOperator.CollectorKind.LUCENE.batched(shardContext, sorts, false), equalTo(false));
+                    assertThat(field, LuceneTopNSourceOperator.batched(shardContext, sorts, false), equalTo(true));
+                    assertThat(field, LuceneTopNSourceOperator.batched(shardContext, sorts, true), equalTo(false));
                 }
                 for (String field : List.of("i", "k", "n", "unmapped")) {
                     List<SortBuilder<?>> sorts = List.of(new FieldSortBuilder(field).order(order).missing(missing));
-                    assertThat(field, LuceneTopNSourceOperator.CollectorKind.AUTO.batched(shardContext, sorts, false), equalTo(false));
+                    assertThat(field, LuceneTopNSourceOperator.batched(shardContext, sorts, false), equalTo(false));
                 }
                 List<SortBuilder<?>> two = List.of(new FieldSortBuilder("v").order(order), new FieldSortBuilder("l").order(order));
-                assertThat(LuceneTopNSourceOperator.CollectorKind.AUTO.batched(shardContext, two, false), equalTo(false));
+                assertThat(LuceneTopNSourceOperator.batched(shardContext, two, false), equalTo(false));
                 List<SortBuilder<?>> score = List.of(new ScoreSortBuilder());
-                assertThat(LuceneTopNSourceOperator.CollectorKind.AUTO.batched(shardContext, score, false), equalTo(false));
+                assertThat(LuceneTopNSourceOperator.batched(shardContext, score, false), equalTo(false));
             }
         );
     }
@@ -359,14 +338,7 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
             LimitedBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofBytes(between(1024, 8 * 1024)));
             expectThrows(
                 CircuitBreakingException.class,
-                () -> run(
-                    shardContext,
-                    Queries.ALL_DOCS_INSTANCE,
-                    List.of(sort),
-                    between(1, 10000),
-                    LuceneTopNSourceOperator.CollectorKind.AUTO,
-                    breaker
-                )
+                () -> run(shardContext, Queries.ALL_DOCS_INSTANCE, List.of(sort), between(1, 10000), breaker)
             );
             assertThat(breaker.getUsed(), equalTo(0L));
         });
@@ -398,14 +370,7 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
             ShardContext shardContext = new EsPhysicalOperationProviders.DefaultShardContext(0, () -> {}, ctx, AliasFilter.EMPTY);
             List<SortBuilder<?>> sorts = List.of(new FieldSortBuilder("v").order(SortOrder.DESC).missing("_last"));
             LimitedBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(100));
-            List<Integer> docs = run(
-                shardContext,
-                Queries.ALL_DOCS_INSTANCE,
-                sorts,
-                3,
-                LuceneTopNSourceOperator.CollectorKind.AUTO,
-                breaker
-            );
+            List<Integer> docs = run(shardContext, Queries.ALL_DOCS_INSTANCE, sorts, 3, breaker);
             assertThat(breaker.getUsed(), equalTo(0L));
             // The index sort puts the largest values first
             assertThat(docs, hasItems(0, 1, 2));
@@ -422,15 +387,9 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
         };
     }
 
-    private List<Integer> run(
-        ShardContext shardContext,
-        Query query,
-        List<SortBuilder<?>> sorts,
-        int limit,
-        LuceneTopNSourceOperator.CollectorKind kind,
-        CircuitBreaker breaker
-    ) throws IOException {
-        return run(shardContext, query, sorts, limit, kind, breaker, between(1, 3), false);
+    private List<Integer> run(ShardContext shardContext, Query query, List<SortBuilder<?>> sorts, int limit, CircuitBreaker breaker)
+        throws IOException {
+        return run(shardContext, query, sorts, limit, breaker, between(1, 3), false);
     }
 
     /**
@@ -442,7 +401,6 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
         Query query,
         List<SortBuilder<?>> sorts,
         int limit,
-        LuceneTopNSourceOperator.CollectorKind kind,
         CircuitBreaker breaker,
         int drivers,
         boolean exact
@@ -460,8 +418,7 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
             false,
             () -> 0,
             QueryWarnings.NOOP,
-            exact == false && randomBoolean() ? new SharedSortBound(sorts.size()) : null,
-            kind
+            exact == false && randomBoolean() ? new SharedSortBound(sorts.size()) : null
         );
         BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
         List<SourceOperator> operators = new ArrayList<>();

@@ -7,11 +7,7 @@
 
 package org.elasticsearch.compute.lucene.query;
 
-import org.apache.lucene.document.LongPoint;
-import org.apache.lucene.index.DocValuesSkipper;
-import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReaderContext;
-import org.apache.lucene.index.PointValues;
 import org.apache.lucene.search.CollectionTerminatedException;
 import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.ScoreDoc;
@@ -26,7 +22,8 @@ import org.elasticsearch.index.mapper.DateFieldMapper;
 import java.io.IOException;
 
 /**
- * Collects with the top N collectors of Lucene, {@code TopFieldCollector} and {@code TopScoreDocCollector}.
+ * Collects with the top N collectors of Lucene, {@code TopFieldCollector} and {@code TopScoreDocCollector}, for the sorts
+ * that {@link BatchedTopNCollector} doesn't support, such as a sort on the score or on several keys.
  * <p>
  *     When the first sort key is a date field, the collector skips the segments and the doc values skipper blocks that
  *     can't beat the {@link SharedSortBound} of the request, and offers the bottom of its queue to it.
@@ -35,16 +32,6 @@ import java.io.IOException;
 final class LuceneTopNCollector implements TopNCollector {
     // We use the same value as the INITIAL_INTERVAL from CancellableBulkScorer
     private static final int NUM_DOCS_INTERVAL = 1 << 12;
-
-    /**
-     * The first sort key that the collectors of a request share a bound on.
-     *
-     * @param field        the field of the first sort key
-     * @param ascending    whether the first key sorts ascending
-     * @param missingFirst whether documents without a value sort first
-     * @param sortBound    the bound shared by the operators of the request
-     */
-    record SharedBound(String field, boolean ascending, boolean missingFirst, SharedSortBound sortBound) {}
 
     private final ShardContext shardContext;
     private final PerShardCollector collector;
@@ -115,9 +102,7 @@ final class LuceneTopNCollector implements TopNCollector {
     @Override
     public void collect(LuceneScorer scorer) throws IOException {
         try {
-            Long bound = skipShard || boundResolution == null
-                ? null
-                : shared.sortBound().bound(shared.field(), shared.ascending(), boundResolution);
+            Long bound = skipShard || boundResolution == null ? null : shared.bound(boundResolution);
             if (skipShard || canSkipPointSegment(scorer.leafReaderContext(), bound)) {
                 scorer.markAsDone();
             } else {
@@ -187,12 +172,8 @@ final class LuceneTopNCollector implements TopNCollector {
         if (boundResolution == null || topDocs.length < limit || topDocs.length == 0) {
             return;
         }
-        // Documents without a value sort with the extreme values, which aren't a bound
-        if (topDocs[topDocs.length - 1] instanceof FieldDoc last
-            && last.fields[0] instanceof Long value
-            && value != Long.MIN_VALUE
-            && value != Long.MAX_VALUE) {
-            shared.sortBound().offer(shared.field(), shared.ascending(), boundResolution, value);
+        if (topDocs[topDocs.length - 1] instanceof FieldDoc last && last.fields[0] instanceof Long value) {
+            shared.offer(boundResolution, value);
         }
     }
 
@@ -201,9 +182,8 @@ final class LuceneTopNCollector implements TopNCollector {
      * the queue only get better, so the bound holds for the top N the operator emits.
      */
     private void offerBottom() {
-        // Documents without a value sort with the extreme values, which aren't a bound
-        if (collector.bottomValue() instanceof Long value && value != Long.MIN_VALUE && value != Long.MAX_VALUE) {
-            shared.sortBound().offer(shared.field(), shared.ascending(), boundResolution, value);
+        if (collector.bottomValue() instanceof Long value) {
+            shared.offer(boundResolution, value);
         }
     }
 
@@ -217,7 +197,7 @@ final class LuceneTopNCollector implements TopNCollector {
         if (boundLeaf != leaf) {
             DateFieldMapper.DateFieldType fieldType = (DateFieldMapper.DateFieldType) shardContext.fieldType(shared.field());
             boundLeaf = leaf;
-            boundLeafRange = fieldType.indexType().hasPoints() ? valueRange(fieldType, leaf.reader()) : null;
+            boundLeafRange = fieldType.indexType().hasPoints() ? FieldValueRange.of(leaf.reader(), fieldType, shared.missingFirst()) : null;
         }
         return boundLeafRange != null && SharedSortBound.canSkip(shared.ascending(), boundLeafRange[0], boundLeafRange[1], bound);
     }
@@ -230,41 +210,8 @@ final class LuceneTopNCollector implements TopNCollector {
             return false;
         }
         DateFieldMapper.DateFieldType fieldType = (DateFieldMapper.DateFieldType) shardContext.fieldType(shared.field());
-        long[] range = valueRange(fieldType, shardContext.searcher().getIndexReader());
+        long[] range = FieldValueRange.of(shardContext.searcher().getIndexReader(), fieldType, shared.missingFirst());
         return range != null && shared.sortBound().canSkip(shared.field(), shared.ascending(), boundResolution, range[0], range[1]);
-    }
-
-    /**
-     * The smallest and largest value of the sort field in {@code reader}, or {@code null} if documents without a value
-     * could beat a bound or the range is unknown.
-     */
-    @Nullable
-    private long[] valueRange(DateFieldMapper.DateFieldType fieldType, IndexReader reader) throws IOException {
-        // An alias resolves to the field that holds the statistics
-        String name = fieldType.name();
-        long min;
-        long max;
-        if (fieldType.indexType().hasPoints()) {
-            // Documents without a value beat any bound when they sort first
-            if (shared.missingFirst() && PointValues.getDocCount(reader, name) != reader.maxDoc()) {
-                return null;
-            }
-            byte[] minPacked = PointValues.getMinPackedValue(reader, name);
-            byte[] maxPacked = PointValues.getMaxPackedValue(reader, name);
-            // Without points, no document has a value
-            min = minPacked == null ? Long.MAX_VALUE : LongPoint.decodeDimension(minPacked, 0);
-            max = maxPacked == null ? Long.MIN_VALUE : LongPoint.decodeDimension(maxPacked, 0);
-        } else if (fieldType.indexType().hasDocValuesSkipper()) {
-            if (shared.missingFirst() && DocValuesSkipper.globalDocCount(reader, name) != reader.maxDoc()) {
-                return null;
-            }
-            // Unknown bounds come back as the widest range
-            min = DocValuesSkipper.globalMinValue(reader, name);
-            max = DocValuesSkipper.globalMaxValue(reader, name);
-        } else {
-            return null;
-        }
-        return new long[] { min, max };
     }
 
     @Nullable
@@ -285,7 +232,6 @@ final class LuceneTopNCollector implements TopNCollector {
             }
             blockSkipper = new BlockSkipper(scorer, field, shared.missingFirst());
         }
-        boolean ascending = shared.ascending();
-        return blockSkipper.skip(ascending ? Long.MIN_VALUE : bound, ascending ? bound : Long.MAX_VALUE, NUM_DOCS_INTERVAL);
+        return blockSkipper.skipBeyond(shared.ascending(), bound, NUM_DOCS_INTERVAL);
     }
 }

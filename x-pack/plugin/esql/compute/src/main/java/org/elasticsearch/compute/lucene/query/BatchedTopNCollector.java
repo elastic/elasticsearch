@@ -64,7 +64,12 @@ import java.util.function.LongUnaryOperator;
  *     The keys of the gathered documents are read in one call with the field's {@link BlockLoader}. The candidates are
  *     cut back to the best N when they outgrow the limit, which sets the bound that skips segments and the blocks of
  *     the field's {@link DocValuesSkipper}. A smaller key is better: a descending sort keeps the complement of the
- *     value. Ties go to the smaller doc id.
+ *     value. Documents without a value sort first or last as the sort says, a document with several values sorts by its
+ *     smallest ascending and its largest descending, and ties go to the smaller doc id.
+ * </p>
+ * <p>
+ *     When the query matches every document and the sort is ascending on a data stream's {@code @timestamp} in an index sorted
+ *     descending, a segment is read from its tail, like Lucene's collector does.
  * </p>
  */
 final class BatchedTopNCollector implements TopNCollector {
@@ -81,6 +86,7 @@ final class BatchedTopNCollector implements TopNCollector {
     private final CircuitBreaker breaker;
     private final ComputeBlockLoaderFactory loaderFactory;
     private final BlockLoader loader;
+    private final MappedFieldType fieldType;
     private final String field;
     private final int limit;
     private final boolean ascending;
@@ -90,7 +96,7 @@ final class BatchedTopNCollector implements TopNCollector {
      */
     private final long missingKey;
     @Nullable
-    private final LuceneTopNCollector.SharedBound shared;
+    private final SharedBound shared;
     @Nullable
     private final DateFieldMapper.Resolution resolution;
     private final boolean hasPoints;
@@ -256,7 +262,7 @@ final class BatchedTopNCollector implements TopNCollector {
         DriverContext driverContext,
         List<SortBuilder<?>> sorts,
         int limit,
-        @Nullable LuceneTopNCollector.SharedBound shared,
+        @Nullable SharedBound shared,
         boolean matchesAllDocs
     ) throws IOException {
         assert supports(shardContext, sorts, false);
@@ -264,6 +270,7 @@ final class BatchedTopNCollector implements TopNCollector {
         MappedFieldType fieldType = shardContext.fieldType(sort.getFieldName());
         this.shardContext = shardContext;
         this.breaker = driverContext.breaker();
+        this.fieldType = fieldType;
         this.field = fieldType.name();
         this.limit = limit;
         this.ascending = sort.order() == SortOrder.ASC;
@@ -613,14 +620,13 @@ final class BatchedTopNCollector implements TopNCollector {
         if (resolution == null) {
             return null;
         }
-        Long value = shared.sortBound().bound(shared.field(), shared.ascending(), resolution);
+        Long value = shared.bound(resolution);
         return value == null ? null : ascending ? value : ~value;
     }
 
     private void offerBound() {
-        // Documents without a value sort with the extreme values, which aren't a bound
-        if (resolution != null && boundKey != Long.MIN_VALUE && boundKey != Long.MAX_VALUE) {
-            shared.sortBound().offer(shared.field(), shared.ascending(), resolution, value(boundKey));
+        if (resolution != null) {
+            shared.offer(resolution, value(boundKey));
         }
     }
 
@@ -640,7 +646,7 @@ final class BatchedTopNCollector implements TopNCollector {
         if (blockSkipper == null || blockSkipper.matches(scorer) == false) {
             blockSkipper = new BlockSkipper(scorer, field, missingFirst);
         }
-        return blockSkipper.skip(ascending ? Long.MIN_VALUE : bound, ascending ? bound : Long.MAX_VALUE, RANGE);
+        return blockSkipper.skipBeyond(ascending, bound, RANGE);
     }
 
     /**
@@ -753,31 +759,8 @@ final class BatchedTopNCollector implements TopNCollector {
             // No document has a value
             return missingFirst == false;
         }
-        long min;
-        long max;
-        DocValuesSkipper skipper = reader.getDocValuesSkipper(field);
-        if (skipper != null) {
-            if (missingFirst && skipper.docCount() != reader.maxDoc()) {
-                return false;
-            }
-            min = skipper.minValue();
-            max = skipper.maxValue();
-        } else if (hasPoints) {
-            PointValues points = reader.getPointValues(field);
-            if (points == null) {
-                // No document has a value
-                return missingFirst == false;
-            }
-            if (missingFirst && points.getDocCount() != reader.maxDoc()) {
-                return false;
-            }
-            min = LongPoint.decodeDimension(points.getMinPackedValue(), 0);
-            max = LongPoint.decodeDimension(points.getMaxPackedValue(), 0);
-        } else {
-            return false;
-        }
-        long bound = value(effectiveKey);
-        return ascending ? min > bound : max < bound;
+        long[] range = FieldValueRange.of(reader, fieldType, missingFirst);
+        return range != null && SharedSortBound.canSkip(ascending, range[0], range[1], value(effectiveKey));
     }
 
     /**

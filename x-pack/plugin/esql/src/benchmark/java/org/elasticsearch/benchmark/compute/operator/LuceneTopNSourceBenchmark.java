@@ -119,7 +119,7 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Runs the ES|QL Lucene top N source ({@code FROM idx | WHERE ... | SORT @timestamp | LIMIT n}) over an index built with the
- * mapping, codec and index sort of an index mode. {@code collector} picks the top N collector.
+ * mapping, codec and index sort of an index mode.
  * <p>
  *     Indices are written once under {@code java.io.tmpdir} and reused by the forks with the same index parameters.
  * </p>
@@ -187,9 +187,6 @@ public class LuceneTopNSourceBenchmark {
      */
     @Param({ "false", "true" })
     public String dataStream;
-
-    @Param({ "lucene", "batched" })
-    public String collector;
 
     private Directory directory;
     private DirectoryReader reader;
@@ -267,12 +264,7 @@ public class LuceneTopNSourceBenchmark {
             false,
             () -> 0,
             QueryWarnings.NOOP,
-            new SharedSortBound(sorts.size()),
-            switch (collector) {
-                case "lucene" -> LuceneTopNSourceOperator.CollectorKind.LUCENE;
-                case "batched" -> LuceneTopNSourceOperator.CollectorKind.AUTO;
-                default -> throw new IllegalArgumentException("unknown collector [" + collector + "]");
-            }
+            new SharedSortBound(sorts.size())
         );
         // Like a node, create the operators of every driver before any of them runs
         List<SourceOperator> operators = new ArrayList<>(drivers);
@@ -499,22 +491,19 @@ public class LuceneTopNSourceBenchmark {
                             for (String query : List.of("match_all", "range", "terms")) {
                                 for (int limit : new int[] { 1, 100, 10_000 }) {
                                     for (int drivers : new int[] { 1, 4 }) {
-                                        for (String collector : List.of("lucene", "batched")) {
-                                            for (String dataStream : List.of("false", "true")) {
-                                                LuceneTopNSourceBenchmark bench = new LuceneTopNSourceBenchmark();
-                                                bench.mode = mode;
-                                                bench.indexSort = indexSort;
-                                                bench.timestamps = timestamps;
-                                                bench.segments = segments;
-                                                bench.docs = 20_000;
-                                                bench.order = order;
-                                                bench.query = query;
-                                                bench.limit = limit;
-                                                bench.drivers = drivers;
-                                                bench.collector = collector;
-                                                bench.dataStream = dataStream;
-                                                bench.check();
-                                            }
+                                        for (String dataStream : List.of("false", "true")) {
+                                            LuceneTopNSourceBenchmark bench = new LuceneTopNSourceBenchmark();
+                                            bench.mode = mode;
+                                            bench.indexSort = indexSort;
+                                            bench.timestamps = timestamps;
+                                            bench.segments = segments;
+                                            bench.docs = 20_000;
+                                            bench.order = order;
+                                            bench.query = query;
+                                            bench.limit = limit;
+                                            bench.drivers = drivers;
+                                            bench.dataStream = dataStream;
+                                            bench.check();
                                         }
                                     }
                                 }
@@ -545,8 +534,6 @@ public class LuceneTopNSourceBenchmark {
                             + limit
                             + " drivers "
                             + drivers
-                            + " collector "
-                            + collector
                             + "] expected "
                             + summary(expected)
                             + " but got "

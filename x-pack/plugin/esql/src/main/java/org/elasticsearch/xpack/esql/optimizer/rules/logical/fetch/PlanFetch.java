@@ -167,9 +167,15 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
     public static final TransportVersion REMOTE_MINIMUM = TransportVersion.fromName("esql_cross_cluster_fetch");
 
     /**
-     * The lowest limit of a cut for which {@link FetchPhaseMode#AUTO} fetches from a remote cluster. The planner doesn't know how
-     * long a round trip to that cluster takes. In benchmarks a limit of 1000 was faster with the fetch both within a region and
-     * between two continents. A limit of 100 was faster within a region only. No limit between them was measured.
+     * The lowest limit of a cut for which {@link FetchPhaseMode#AUTO} fetches from a remote cluster. This is a trade, not a better
+     * default for queries over remote clusters. The eager plan already cuts the rows inside each remote cluster, so a cluster sends no
+     * more rows than the limit. The fetch saves loading {@code _source} for the rows that this cut drops. It also gets the
+     * {@code _source} of the winners in one response per node, not in the many small pages of the exchange. It pays for that with the
+     * snapshot and a round trip of its own.
+     * <p>
+     * The planner doesn't know how long a round trip to the cluster takes. In benchmarks the saving covered the cost for a limit of
+     * 1000 both within a region and between two continents, and for a limit of 100 within a region only. No limit between them was
+     * measured.
      */
     static final int MIN_LIMIT_ACROSS_CLUSTERS = 1000;
 
@@ -1061,7 +1067,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
 
     /**
      * Why a fetch from a remote cluster saves too little to pay for its round trips between the clusters, or {@code null} if it
-     * saves enough. There are several: the fetch itself, and the ones that open the query's snapshot before the query runs.
+     * saves enough. The bar is higher than for local indices, because the query also has to open its snapshot on every cluster.
      * <ul>
      *     <li>The fetch must load {@code _source}. Without it, the fetch lost at every limit in benchmarks.</li>
      *     <li>The cut must keep at least {@link #MIN_LIMIT_ACROSS_CLUSTERS} rows. A {@code SORT} without a {@code LIMIT} does by

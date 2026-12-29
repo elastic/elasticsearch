@@ -42,6 +42,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 
 import static org.elasticsearch.xpack.esql.core.util.CollectionUtils.combine;
 
@@ -51,10 +52,11 @@ import static org.elasticsearch.xpack.esql.core.util.CollectionUtils.combine;
  * {@link MergedNestedReads.BranchCollection}, and gives the merge its columns: the child columns of an expansion, a branch without
  * one of them giving nulls, and the value of a predicate.
  * <p>
- * A read moves past the plans between it and the merge that are the same for the rows of each branch as for the merged rows, see
- * {@link MergedNestedReads#movesPast}. A condition that reads the merge's columns only, through renames and copies, becomes a
- * filter of each branch, so that the branch can search its child documents. Any other predicate becomes a column each branch
- * computes. A read that cannot move stays, and fails verification.
+ * An expansion, and a condition that reads the merge's columns only, through renames and copies, move past the plans between them
+ * and the merge that are the same for the rows of each branch as for the merged rows, see {@link MergedNestedReads#movesPast}. The
+ * condition becomes a filter of each branch, so that the branch can search its child documents. Any other predicate becomes a column
+ * each branch computes, past the plans that keep each row tied to its document, see {@link MergedNestedReads#keepsDocuments}. A read
+ * that cannot move stays, and fails verification.
  */
 public final class PushNestedReadsIntoMerges extends OptimizerRules.OptimizerRule<LogicalPlan> {
     public PushNestedReadsIntoMerges() {
@@ -73,7 +75,7 @@ public final class PushNestedReadsIntoMerges extends OptimizerRules.OptimizerRul
     }
 
     private static LogicalPlan pushExpansion(MergedNestedExpand read) {
-        Chain chain = Chain.below(read.child());
+        Chain chain = Chain.below(read.child(), MergedNestedReads::movesPast);
         MergedColumn merged = MergedNestedReads.of(read.child(), read.column());
         if (chain == null
             || merged == null
@@ -132,25 +134,30 @@ public final class PushNestedReadsIntoMerges extends OptimizerRules.OptimizerRul
     }
 
     private static LogicalPlan pushPredicates(UnaryPlan plan) {
-        Chain chain = Chain.below(plan.child());
-        if (chain == null) {
-            return plan;
+        if (plan instanceof Filter filter) {
+            Chain chain = Chain.below(filter.child(), MergedNestedReads::movesPast);
+            if (chain != null && readsTheCollectionsOf(filter, chain.merge())) {
+                LogicalPlan filtered = pushConditions(filter, chain);
+                if (filtered != filter) {
+                    return filtered;
+                }
+            }
         }
+        Chain chain = Chain.below(plan.child(), MergedNestedReads::keepsDocuments);
+        return chain != null && readsTheCollectionsOf(plan, chain.merge()) ? pushValues(plan, chain) : plan;
+    }
+
+    /** Whether each predicate of a merged collection of {@code plan} reads a collection of {@code merge}, bound for each branch. */
+    private static boolean readsTheCollectionsOf(UnaryPlan plan, MergePlan merge) {
         List<MergedNestedPredicate> predicates = new ArrayList<>();
         plan.forEachExpression(MergedNestedPredicate.class, predicates::add);
         for (MergedNestedPredicate predicate : predicates) {
             MergedColumn merged = MergedNestedReads.of(plan.child(), predicate.column());
-            if (merged == null || merged.merge() != chain.merge() || predicate.branches().size() != chain.merge().children().size()) {
-                return plan;
+            if (merged == null || merged.merge() != merge || predicate.branches().size() != merge.children().size()) {
+                return false;
             }
         }
-        if (plan instanceof Filter filter) {
-            LogicalPlan filtered = pushConditions(filter, chain);
-            if (filtered != filter) {
-                return filtered;
-            }
-        }
-        return pushValues(plan, chain);
+        return true;
     }
 
     /**
@@ -198,7 +205,11 @@ public final class PushNestedReadsIntoMerges extends OptimizerRules.OptimizerRul
         }
         List<Attribute> columns = Expressions.asAttributes(List.copyOf(values.values()));
         MergePlan merge = chain.merge().replaceSubPlansAndOutput(branches, combine(chain.merge().output(), columns));
-        LogicalPlan read = plan.replaceChild(chain.over(merge, columns))
+        LogicalPlan over = chain.over(merge, columns);
+        if (over.outputSet().containsAll(columns) == false) {
+            return plan;
+        }
+        LogicalPlan read = plan.replaceChild(over)
             .transformExpressionsOnly(MergedNestedPredicate.class, predicate -> values.get(predicate).toAttribute());
         return new Project(plan.source(), read, plan.output());
     }
@@ -277,13 +288,14 @@ public final class PushNestedReadsIntoMerges extends OptimizerRules.OptimizerRul
         );
     }
 
-    /** The plans between a read and a merge, top first, each of which the read moves past, see {@link MergedNestedReads#movesPast}. */
+    /** The plans between a read and a merge, top first, each of which the read moves past. */
     private record Chain(List<UnaryPlan> plans, MergePlan merge) {
+        /** The plans below {@code input} that {@code passes} accepts, down to a merge, or {@code null} if a plan before it does not. */
         @Nullable
-        static Chain below(LogicalPlan input) {
+        static Chain below(LogicalPlan input, Predicate<LogicalPlan> passes) {
             List<UnaryPlan> plans = new ArrayList<>();
             LogicalPlan plan = input;
-            while (MergedNestedReads.movesPast(plan)) {
+            while (passes.test(plan)) {
                 plans.add((UnaryPlan) plan);
                 plan = ((UnaryPlan) plan).child();
             }

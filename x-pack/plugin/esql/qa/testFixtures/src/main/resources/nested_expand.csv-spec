@@ -357,6 +357,24 @@ fork1         | 1          | b                 | null
 fork2         | null       | null              | 3
 ;
 
+expandAfterForkWithTheBranchWithoutTheCollectionFirst
+required_capability: nested_expand
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders
+| FORK (STATS orders = COUNT(*)) (WHERE id == "1")
+| NESTED_EXPAND items
+| KEEP _fork, id, items.sku, orders
+| SORT _fork, id, items.sku
+;
+
+_fork:keyword | id:keyword | items.sku:keyword | orders:long
+fork1         | null       | null              | 3
+fork2         | 1          | a                 | null
+fork2         | 1          | b                 | null
+;
+
 expandAfterSubquery
 required_capability: nested_expand
 required_capability: subquery_in_from_command

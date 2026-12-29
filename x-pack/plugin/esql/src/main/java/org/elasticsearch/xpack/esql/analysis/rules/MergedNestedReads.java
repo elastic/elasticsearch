@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.DocPreserving;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -116,19 +117,28 @@ public final class MergedNestedReads {
 
     /**
      * Whether a read of each row's nested documents gives the same rows below {@code plan}: {@code plan} keeps each row it keeps
-     * whole, and is the same for the rows of each branch as for the merged rows.
+     * whole, and is the same for the rows of each branch as for the merged rows. A filter or an expansion moves past such a plan.
      */
     public static boolean movesPast(LogicalPlan plan) {
         return plan instanceof Project || plan instanceof Eval || plan instanceof Filter || plan instanceof OrderBy;
     }
 
     /**
-     * The command a read over {@code input} cannot move past to the merge, see {@link #movesPast}, as the query writes it: the merge
-     * if there is none. A {@code SORT} and the {@code LIMIT} after it, which the optimizer joins, are both named.
+     * Whether a value of each row's nested documents is the same below {@code plan} as above it: {@code plan} keeps each row tied to
+     * the document of a row of its only child, see {@link DocPreserving}, though it may select or repeat rows. A predicate's value is
+     * computed below such a plan.
      */
-    public static String blocker(LogicalPlan input) {
+    public static boolean keepsDocuments(LogicalPlan plan) {
+        return plan instanceof UnaryPlan unary && plan instanceof DocPreserving preserving && preserving.preservingInput() == unary.child();
+    }
+
+    /**
+     * The command a read over {@code input} cannot move past to the merge, {@code passes} being the plans it moves past, as the query
+     * writes it: the merge if there is none. A {@code SORT} and the {@code LIMIT} after it, which the optimizer joins, are both named.
+     */
+    public static String blocker(LogicalPlan input, Predicate<LogicalPlan> passes) {
         LogicalPlan plan = input;
-        while (movesPast(plan)) {
+        while (passes.test(plan)) {
             plan = ((UnaryPlan) plan).child();
         }
         return plan instanceof TopN topN ? topN.sourceText() + " | " + topN.limit().sourceText() : plan.sourceText();

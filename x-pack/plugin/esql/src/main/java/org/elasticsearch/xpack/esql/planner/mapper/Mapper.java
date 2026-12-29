@@ -242,7 +242,7 @@ public class Mapper {
         if (unary instanceof NestedExpand) {
             throw new VerificationException(
                 "NESTED_EXPAND must run on the data nodes, so it cannot follow [{}]",
-                MergedNestedReads.blocker(unary.child())
+                MergedNestedReads.blocker(unary.child(), MergedNestedReads::movesPast)
             );
         }
 
@@ -250,7 +250,7 @@ public class Mapper {
         if ((unary instanceof Filter || unary instanceof Eval) && AbstractNestedPredicate.usedBy(unary)) {
             throw new VerificationException(
                 "NESTED_ANY must run on the data nodes, so it cannot follow [{}]",
-                MergedNestedReads.blocker(unary.child())
+                MergedNestedReads.blocker(unary.child(), MergedNestedReads::movesPast)
             );
         }
 

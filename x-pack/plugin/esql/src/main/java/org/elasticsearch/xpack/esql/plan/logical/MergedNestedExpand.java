@@ -89,7 +89,11 @@ public final class MergedNestedExpand extends AbstractNestedExpand implements Po
     @Override
     public void postOptimizationVerification(Failures failures) {
         failures.add(
-            fail(this, "NESTED_EXPAND reads each row's nested documents, so it cannot follow [{}]", MergedNestedReads.blocker(child()))
+            fail(
+                this,
+                "NESTED_EXPAND reads each row's nested documents, so it cannot follow [{}]",
+                MergedNestedReads.blocker(child(), MergedNestedReads::movesPast)
+            )
         );
     }
 

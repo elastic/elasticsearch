@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.rules.BindNestedAny;
+import org.elasticsearch.xpack.esql.analysis.rules.MergedNestedReads;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
@@ -27,6 +28,7 @@ import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchOperator;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.MergedNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
@@ -163,6 +165,36 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
             "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL h = NESTED_ANY(items.qty > 1) | KEEP id, h"
         );
         assertThat(types(plan.output()), contains(DataType.KEYWORD, DataType.BOOLEAN));
+    }
+
+    public void testPredicateAfterAMergeIsCheckedLikeOneOverAnIndex() {
+        nestedAnalyzer().error(
+            "FROM ne, (FROM ne) | EVAL x = NESTED_ANY(items.qty) | KEEP id, x",
+            containsString("first argument of [NESTED_ANY(items.qty)] must be [boolean]")
+        );
+        nestedAnalyzer().error(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | WHERE NESTED_ANY(items, items.sku == \"a\", true) | KEEP id",
+            containsString("NESTED_ANY takes a predicate, or a collection and a predicate")
+        );
+        nestedAnalyzer().error(
+            "FROM ne, (FROM ne) | WHERE NESTED_ANY(items, items.sku == \"a\", true) | KEEP id",
+            containsString("NESTED_ANY takes a predicate, or a collection and a predicate")
+        );
+    }
+
+    /** A copy of a collection made in the same EVAL as the predicate is the collection the predicate reads. */
+    public void testPredicateAfterAMergeReadsACopyMadeInTheSameEval() {
+        LogicalPlan plan = nestedAnalyzer().query(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id != \"1\") | EVAL items = events, hit = NESTED_ANY(items.start > 20) | KEEP id, hit"
+        );
+        List<MergedNestedPredicate> predicates = new ArrayList<>();
+        plan.forEachExpressionDown(MergedNestedPredicate.class, predicates::add);
+        assertThat(predicates, hasSize(1));
+        assertThat(predicates.getFirst().relativePaths(), contains("start"));
+        assertThat(
+            predicates.getFirst().branches().stream().map(MergedNestedReads.BranchCollection::path).toList(),
+            contains("events", "events")
+        );
     }
 
     public void testPredicateAfterAMergeOfChildrenOfDifferentTypes() {

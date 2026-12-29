@@ -104,7 +104,7 @@ public final class MergedNestedPredicate extends AbstractNestedPredicate impleme
             fail(
                 this,
                 "NESTED_ANY reads each row's nested documents, so it cannot follow [{}]",
-                MergedNestedReads.blocker(plan.children().getFirst())
+                MergedNestedReads.blocker(plan.children().getFirst(), MergedNestedReads::keepsDocuments)
             )
         );
     }

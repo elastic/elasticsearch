@@ -550,15 +550,32 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         }
     }
 
-    /** What reads the nested documents runs in each branch, but a LIMIT after the merge limits the merged rows. */
-    public void testReadAfterAMergeAndALimitIsRefused() {
+    /**
+     * A predicate after a command that keeps each row tied to its document, but selects or repeats rows, is computed in each branch
+     * as a column. A condition on it stays above that command.
+     */
+    public void testPredicateAfterAMergeAndARowSelectingCommandIsComputedInEveryBranch() {
+        for (String query : List.of(
+            "FROM ne, (FROM ne) | SORT id | LIMIT 10 | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id",
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | LIMIT 10 | EVAL h = NESTED_ANY(items.qty > 1) | KEEP id, h",
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | LIMIT 10 | WHERE NOT NESTED_ANY(items.qty > 1) | KEEP id",
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | MV_EXPAND id | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id"
+        )) {
+            LogicalPlan plan = nestedPlan(query);
+            assertPredicateInEveryBranch(plan, 2);
+            for (LogicalPlan branch : merge(plan).children()) {
+                assertThat(query, branch.collect(Filter.class).stream().noneMatch(AbstractNestedPredicate::usedBy), is(true));
+            }
+        }
+    }
+
+    /** An expansion repeats the rows, so it cannot move below a LIMIT of the merged rows. */
+    public void testExpansionAfterAMergeAndALimitIsRefused() {
         Map<String, String> queries = Map.of(
             "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | LIMIT 10 | NESTED_EXPAND items" + KEEP,
             "NESTED_EXPAND reads each row's nested documents, so it cannot follow [LIMIT 10]",
-            "FROM ne, (FROM ne) | SORT id | LIMIT 10 | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id",
-            "NESTED_ANY reads each row's nested documents, so it cannot follow [SORT id | LIMIT 10]",
-            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | LIMIT 10 | EVAL h = NESTED_ANY(items.qty > 1) | KEEP id, h",
-            "NESTED_ANY reads each row's nested documents, so it cannot follow [LIMIT 10]"
+            "FROM ne, (FROM ne) | SORT id | LIMIT 10 | NESTED_EXPAND items" + KEEP,
+            "NESTED_EXPAND reads each row's nested documents, so it cannot follow [SORT id | LIMIT 10]"
         );
         for (Map.Entry<String, String> query : queries.entrySet()) {
             LogicalPlan analyzed = analyze(query.getKey());

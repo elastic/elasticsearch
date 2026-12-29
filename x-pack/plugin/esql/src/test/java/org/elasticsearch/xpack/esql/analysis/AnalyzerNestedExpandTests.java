@@ -332,6 +332,17 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         assertThat(types(plan.output()), contains(DataType.KEYWORD, DataType.UNSUPPORTED));
     }
 
+    /** A branch of groups has no objects whichever branch it is, so the order of the branches does not decide the expansion. */
+    public void testExpansionAfterAMergeWithABranchOfGroupsInAnyOrder() {
+        for (String query : List.of(
+            "FROM ne | FORK (WHERE id == \"1\") (STATS c = COUNT(*)) | NESTED_EXPAND items | KEEP id, items.sku, c",
+            "FROM ne | FORK (STATS c = COUNT(*)) (WHERE id == \"1\") | NESTED_EXPAND items | KEEP id, items.sku, c"
+        )) {
+            LogicalPlan plan = nestedAnalyzer().query(query);
+            assertThat(query, names(plan.output()), contains("id", "items.sku", "c"));
+        }
+    }
+
     /** The rows of the branches are read before the merge, so a STATS of the merged rows leaves no collection. */
     public void testExpansionAfterAMergeAndAnAggregateIsRejected() {
         nestedAnalyzer().error(

@@ -19,6 +19,7 @@ import org.elasticsearch.common.unit.Fuzziness;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.suggest.CompletionSuggestSearchIT.CompletionMappingBuilder;
 import org.elasticsearch.search.suggest.completion.CompletionSuggestionBuilder;
+import org.elasticsearch.search.suggest.completion.RegexOptions;
 import org.elasticsearch.search.suggest.completion.context.CategoryContextMapping;
 import org.elasticsearch.search.suggest.completion.context.CategoryQueryContext;
 import org.elasticsearch.search.suggest.completion.context.ContextBuilder;
@@ -117,15 +118,19 @@ public class ContextCompletionSuggestSearchIT extends ESIntegTestCase {
             indexRequestBuilders.add(prepareIndex(INDEX).setId("" + i).setSource(source));
         }
         indexRandom(true, indexRequestBuilders);
-        CompletionSuggestionBuilder prefix = SuggestBuilders.completionSuggestion(FIELD)
-            .regex("sugg.*es")
-            .contexts(
-                Collections.singletonMap(
-                    "cat",
-                    Collections.singletonList(CategoryQueryContext.builder().setCategory("cat").setPrefix(true).build())
-                )
-            );
+        Map<String, List<? extends ToXContent>> contexts = Collections.singletonMap(
+            "cat",
+            Collections.singletonList(CategoryQueryContext.builder().setCategory("cat").setPrefix(true).build())
+        );
+        CompletionSuggestionBuilder prefix = SuggestBuilders.completionSuggestion(FIELD).regex("sugg.*es").contexts(contexts);
         assertSuggestions("foo", prefix, "sugg9estion", "sugg8estion", "sugg7estion", "sugg6estion", "sugg5estion");
+
+        // s.&~(sx) matches two letters that start with s, except sx, so it keeps every input, and s.&~(su) none of them
+        RegexOptions complement = RegexOptions.builder().setFlags("ALL").build();
+        CompletionSuggestionBuilder keepAll = SuggestBuilders.completionSuggestion(FIELD).regex("s.&~(sx)", complement).contexts(contexts);
+        assertSuggestions("foo", keepAll, "sugg9estion", "sugg8estion", "sugg7estion", "sugg6estion", "sugg5estion");
+        CompletionSuggestionBuilder keepNone = SuggestBuilders.completionSuggestion(FIELD).regex("s.&~(su)", complement).contexts(contexts);
+        assertSuggestions("foo", keepNone);
     }
 
     public void testContextFuzzy() throws Exception {

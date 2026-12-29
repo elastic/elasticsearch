@@ -15,9 +15,13 @@ import org.apache.lucene.codecs.Codec;
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.IndexableField;
+import org.apache.lucene.index.MultiReader;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.suggest.document.Completion104PostingsFormat;
 import org.apache.lucene.search.suggest.document.CompletionAnalyzer;
+import org.apache.lucene.search.suggest.document.CompletionQuery;
+import org.apache.lucene.search.suggest.document.CompletionWeight;
 import org.apache.lucene.search.suggest.document.ContextSuggestField;
 import org.apache.lucene.search.suggest.document.FuzzyCompletionQuery;
 import org.apache.lucene.search.suggest.document.PrefixCompletionQuery;
@@ -25,11 +29,14 @@ import org.apache.lucene.search.suggest.document.RegexCompletionQuery;
 import org.apache.lucene.search.suggest.document.SuggestField;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.CharsRefBuilder;
+import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
+import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.lucene.Lucene;
+import org.elasticsearch.common.lucene.RegexpComplement;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.Fuzziness;
 import org.elasticsearch.common.util.BigArrays;
@@ -42,6 +49,7 @@ import org.elasticsearch.index.analysis.IndexAnalyzers;
 import org.elasticsearch.index.analysis.NamedAnalyzer;
 import org.elasticsearch.index.codec.CodecService;
 import org.elasticsearch.index.codec.PerFieldMapperCodec;
+import org.elasticsearch.index.query.RegexpFlag;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentLocation;
@@ -69,6 +77,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 
 public class CompletionFieldMapperTests extends MapperTestCase {
 
@@ -814,6 +823,44 @@ public class CompletionFieldMapperTests extends MapperTestCase {
         Query prefixQuery = completionFieldMapper.fieldType()
             .regexpQuery(new BytesRef("co"), RegExp.ALL, Operations.DEFAULT_DETERMINIZE_WORK_LIMIT);
         assertThat(prefixQuery, instanceOf(RegexCompletionQuery.class));
+    }
+
+    public void testRegexQueryReadsComplement() throws Exception {
+        DocumentMapper defaultMapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        CompletionFieldMapper.CompletionFieldType fieldType = ((CompletionFieldMapper) defaultMapper.mappers().getMapper("field"))
+            .fieldType();
+        int limit = Operations.DEFAULT_DETERMINIZE_WORK_LIMIT;
+
+        // with the complement flag, a~bc matches a, anything but b, then c
+        CompletionQuery complement = fieldType.regexpQuery(new BytesRef("a~bc"), RegexpComplement.ALL, limit);
+        assertThat(complement, not(instanceOf(RegexCompletionQuery.class)));
+        Automaton automaton = automaton(complement);
+        assertTrue(Operations.run(automaton, "adc"));
+        assertFalse(Operations.run(automaton, "abc"));
+
+        // the other flags still apply. Without INTERSECTION, & is a literal, so a&~b matches a&, then anything but b
+        Automaton noIntersection = automaton(fieldType.regexpQuery(new BytesRef("a&~b"), RegexpFlag.COMPLEMENT.value(), limit));
+        assertTrue(Operations.run(noIntersection, "a&c"));
+        assertFalse(Operations.run(noIntersection, "a&b"));
+
+        // without the flag, ~ is a literal tilde and the query is Lucene's own
+        CompletionQuery literal = fieldType.regexpQuery(new BytesRef("a~bc"), RegExp.ALL, limit);
+        assertThat(literal, instanceOf(RegexCompletionQuery.class));
+        assertTrue(Operations.run(automaton(literal), "a~bc"));
+        assertFalse(Operations.run(automaton(literal), "adc"));
+
+        // a pattern without ~ gets Lucene's own query too
+        CompletionQuery plain = fieldType.regexpQuery(new BytesRef("a.c"), RegexpComplement.ALL, limit);
+        assertThat(plain, instanceOf(RegexCompletionQuery.class));
+        assertTrue(Operations.run(automaton(plain), "adc"));
+
+        // max_determinized_states applies to the whole pattern, as in Lucene's query; the |x keeps it an NFA so the limit is checked
+        CompletionQuery tooComplex = fieldType.regexpQuery(new BytesRef("~(.*a.{12})|x"), RegexpComplement.ALL, 10);
+        expectThrows(TooComplexToDeterminizeException.class, () -> automaton(tooComplex));
+    }
+
+    private static Automaton automaton(CompletionQuery query) throws IOException {
+        return ((CompletionWeight) query.createWeight(newSearcher(new MultiReader()), ScoreMode.COMPLETE, 1f)).getAutomaton();
     }
 
     private static void assertFieldsOfType(List<IndexableField> fields) {

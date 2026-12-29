@@ -11,14 +11,22 @@ package org.elasticsearch.index.mapper;
 import org.apache.lucene.document.FieldType;
 import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.QueryVisitor;
+import org.apache.lucene.search.ScoreMode;
+import org.apache.lucene.search.Weight;
 import org.apache.lucene.search.suggest.document.CompletionAnalyzer;
 import org.apache.lucene.search.suggest.document.CompletionQuery;
+import org.apache.lucene.search.suggest.document.CompletionWeight;
 import org.apache.lucene.search.suggest.document.FuzzyCompletionQuery;
 import org.apache.lucene.search.suggest.document.PrefixCompletionQuery;
 import org.apache.lucene.search.suggest.document.RegexCompletionQuery;
 import org.apache.lucene.search.suggest.document.SuggestField;
+import org.apache.lucene.util.automaton.Automaton;
+import org.apache.lucene.util.automaton.Operations;
 import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.logging.DeprecationCategory;
+import org.elasticsearch.common.lucene.RegexpComplement;
 import org.elasticsearch.common.unit.Fuzziness;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.index.IndexVersion;
@@ -275,10 +283,15 @@ public class CompletionFieldMapper extends FieldMapper {
         }
 
         /**
-         * Completion prefix regular expression query
+         * Completion prefix regular expression query. Reads {@code ~} as complement when {@code flags} has
+         * {@link RegexpComplement#COMPLEMENT}.
          */
         public CompletionQuery regexpQuery(Object value, int flags, int maxDeterminizedStates) {
-            return new RegexCompletionQuery(new Term(name(), indexedValueForSearch(value)), flags, maxDeterminizedStates);
+            Term term = new Term(name(), indexedValueForSearch(value));
+            if (RegexpComplement.mayUseComplement(term.text(), flags)) {
+                return new ComplementRegexCompletionQuery(term, flags, maxDeterminizedStates);
+            }
+            return new RegexCompletionQuery(term, flags & ~RegexpComplement.COMPLEMENT, maxDeterminizedStates);
         }
 
         /**
@@ -555,6 +568,43 @@ public class CompletionFieldMapper extends FieldMapper {
                 parser.getTokenLocation(),
                 "failed to parse [" + parser.currentName() + "]: expected text or object, but got " + token.name()
             );
+        }
+    }
+
+    /**
+     * Does what Lucene's {@link RegexCompletionQuery} does, for a pattern that may use {@code ~}. Lucene 11 has no {@code ~}, so
+     * this builds the automaton with {@link RegexpComplement}, as Lucene 10's query did with the complement flag.
+     */
+    private static final class ComplementRegexCompletionQuery extends CompletionQuery {
+        private final int flags;
+        private final int determinizeWorkLimit;
+
+        ComplementRegexCompletionQuery(Term term, int flags, int determinizeWorkLimit) {
+            super(term, null);
+            this.flags = flags;
+            this.determinizeWorkLimit = determinizeWorkLimit;
+        }
+
+        @Override
+        public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) throws IOException {
+            Automaton automaton = RegexpComplement.toAutomaton(getTerm().text(), flags, 0);
+            return new CompletionWeight(this, Operations.determinize(automaton, determinizeWorkLimit));
+        }
+
+        // As in RegexCompletionQuery. The suggester calls createWeight directly, so the query is never cached or compared.
+        @Override
+        public boolean equals(Object o) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public int hashCode() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void visit(QueryVisitor visitor) {
+            visitor.visitLeaf(this);
         }
     }
 

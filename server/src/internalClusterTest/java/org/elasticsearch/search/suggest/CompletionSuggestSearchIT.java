@@ -210,6 +210,29 @@ public class CompletionSuggestSearchIT extends ESIntegTestCase {
         assertSuggestions("foo", allFlags, "sugg10estion", "sugg9estion", "sugg8estion", "sugg7estion", "sugg6estion");
     }
 
+    /**
+     * The regex matches a prefix of the input. {@code a.&~(ap)} matches two letters that start with {@code a}, except {@code ap}.
+     */
+    public void testRegexComplement() throws Exception {
+        createIndexAndMapping(new CompletionMappingBuilder());
+        List<IndexRequestBuilder> indexRequestBuilders = new ArrayList<>();
+        for (String input : List.of("apple", "apricot", "avocado", "banana")) {
+            indexRequestBuilders.add(
+                prepareIndex(INDEX).setId(input)
+                    .setSource(jsonBuilder().startObject().startObject(FIELD).field("input", input).endObject().endObject())
+            );
+        }
+        indexRandom(true, indexRequestBuilders);
+        String regex = "a.&~(ap)";
+        RegexOptions complement = RegexOptions.builder().setFlags("ALL").build();
+        assertSuggestions("foo", SuggestBuilders.completionSuggestion(FIELD).regex(regex, complement), "avocado");
+
+        // Without COMPLEMENT, ~ is a literal tilde, so no string matches both sides of the &. The default flags have no COMPLEMENT.
+        RegexOptions intersection = RegexOptions.builder().setFlags("INTERSECTION").build();
+        assertSuggestions("foo", SuggestBuilders.completionSuggestion(FIELD).regex(regex, intersection));
+        assertSuggestions("foo", SuggestBuilders.completionSuggestion(FIELD).regex(regex));
+    }
+
     public void testFuzzy() throws Exception {
         final CompletionMappingBuilder mapping = new CompletionMappingBuilder();
         createIndexAndMapping(mapping);

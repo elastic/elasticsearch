@@ -118,7 +118,7 @@ public class IncrementalBulkService {
     private volatile TimeValue requestTimeout;
     private volatile long maxRetainedResponseBytes = MAX_RETAINED_RESPONSE_SIZE.getDefault(Settings.EMPTY).getBytes();
     // What the responses of each connection retain, for the connections that retain something: an entry is removed when its count
-    // returns to zero. HttpChannel does not override equals and hashCode, so this is keyed by identity.
+    // returns to zero. HttpChannel should not override equals and hashCode so this is keyed by identity.
     private final Map<HttpChannel, RetainedByChannel> retainedByChannel = new ConcurrentHashMap<>();
 
     /* Capture in milliseconds because the APM histogram only has a range of 100,000 */
@@ -196,17 +196,14 @@ public class IncrementalBulkService {
         return handler;
     }
 
-    /**
-     * What the responses of one connection retain. Mutated only while computing its entry in {@link #retainedByChannel}.
-     */
     private static final class RetainedByChannel {
         long bytes;
         boolean closeRequested;
     }
 
     /**
-     * What the response to one bulk sub-request retains on the heap, until it has been released (which is up to the time the client
-     * takes to read it).
+     * What the response to one bulk sub-request retains on the heap, until it has been released (which is up to the time that the client
+     * takes to read back the response, potentially after submitting multiple requests).
      */
     static final class RetainedBytesPerResponse implements Releasable {
 
@@ -220,9 +217,8 @@ public class IncrementalBulkService {
 
         /**
          * @param channel                          the connection that the response is sent to
-         * @param bytesRetainedByChannelMap        what the responses of each connection retain, shared by all of them
-         * @param maxRetainedResponseBytesSupplier the limit on what the responses of a connection retain, which is read on every use as
-         *                                         it can change
+         * @param bytesRetainedByChannelMap        what the responses, still to be read by the client, of each connection retain
+         * @param maxRetainedResponseBytesSupplier the limit on what the responses of a connection retain
          */
         RetainedBytesPerResponse(
             HttpChannel channel,
@@ -282,7 +278,7 @@ public class IncrementalBulkService {
         }
 
         /**
-         * Stops accounting for the bytes of this response, which is no longer retained.
+         * Stops accounting for the bytes of this response, which is no longer retained (because it has been sent to the client).
          */
         @Override
         public void close() {
@@ -355,20 +351,22 @@ public class IncrementalBulkService {
      * which are most of what they take on the heap, are held serialized, see {@link SerializedException}, and accounted for in what the
      * connection retains, see {@link RetainedBytesPerResponse}. The connection is closed if that grows too much.
      * <p>
-     * The accounting is released when the last reference to this is released, and there are up to two:
+     * The accounting is released, and the responses are dropped, when the last reference to this is released. References are held by:
      * <ul>
-     *     <li>the handler's, which it holds from its creation until it is closed, which the REST layer does when it starts sending the
-     *     response, or when the client goes away</li>
-     *     <li>the completion's, which {@link Handler#lastItems} acquires, and which is either released when the request fails as a whole,
-     *     or handed over to the response that {@link #build()} returns, which holds it until its own last reference is released, that
-     *     is, once the REST layer has written it out</li>
+     *     <li>the handler, from its creation until the REST layer closes it. That is when it starts sending the response, or earlier
+     *     if the client goes away while the request is still being sent. Releasing this does not usually release the accounting,
+     *     since the response then still holds a reference of its own (see the next item) until it has been written out.</li>
+     *     <li>the completion of the request, from {@link Handler#lastItems} until the listener is completed. If the request fails as a
+     *     whole, that is the end of it. Otherwise {@link #build()} hands this reference over to the response that it returns, which
+     *     keeps it until that response is released, once the REST layer has written it out (or failed to).</li>
+     *     <li>{@link #add}, only for as long as it takes to account for a response and store it, so that this is not released in
+     *     between, which would leave that response retained and no longer accounted for.</li>
      * </ul>
      * <p>
-     * This does not synchronize access to the responses, which relies on those accesses never overlapping: {@link #add} and
-     * {@link #build()} are called one after the other by the handler, which runs one sub-request at a time, and {@link #closeInternal}
-     * only runs once every reference has been released, including the one that {@link #add} and the caller of {@link #build()} hold
-     * while they access the responses. The release of a reference makes what was done before it visible to whoever releases the last
-     * one.
+     * Access to the responses is not synchronized, because it never overlaps. {@link #add} and {@link #build()} are called one after
+     * the other by the handler, which runs one sub-request at a time, and {@link #closeInternal} only runs after the last reference
+     * has been released, so after both of them. Releasing a reference makes everything that was done before it visible to whoever
+     * releases the last one.
      */
     private static final class BulkResponseBuilder extends AbstractRefCounted {
 
@@ -593,7 +591,7 @@ public class IncrementalBulkService {
             @Nullable WriteRequest.RefreshPolicy refreshPolicy,
             LongHistogram chunkWaitTimeMillisHistogram,
             Set<String> paramsUsed,
-            RetainedBytesPerResponse retainedResponse,
+            RetainedBytesPerResponse retainedBytesPerResponse,
             TaskManager taskManager,
             ThreadPool threadPool
         ) {
@@ -605,7 +603,7 @@ public class IncrementalBulkService {
             this.refreshPolicy = refreshPolicy;
             this.paramsUsed = paramsUsed;
             this.chunkWaitTimeMillisHistogram = chunkWaitTimeMillisHistogram;
-            this.bulkResponseBuilder = new BulkResponseBuilder(retainedResponse);
+            this.bulkResponseBuilder = new BulkResponseBuilder(retainedBytesPerResponse);
             // The REST request's context (headers and transient security metadata) is retained until this handler closes, which
             // outlives the coordinating operations that are split off per sub-request. Reserve it once for the handler's lifetime.
             this.requestContextReservation = indexingPressure.markCoordinatingOperationStarted(

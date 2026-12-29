@@ -36,6 +36,10 @@ import org.elasticsearch.indices.breaker.CircuitBreakerMetrics;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.telemetry.InstrumentType;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.RecordingMeterRegistry;
+import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.junit.annotations.TestLogging;
@@ -87,6 +91,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalException.Condition;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalObjectChangedException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
@@ -173,6 +178,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
@@ -5986,18 +5992,21 @@ public class ExternalSourceResolverTests extends ESTestCase {
         long refusingCacheBytes = (3 * entryBytes - 1) * 5;
         long admittingCacheBytes = (3 * entryBytes) * 5;
 
+        long[] refusing = gatherStatsWithCacheBytes(refusingCacheBytes);
         assertEquals(
             "one byte under the boundary admission refuses from the anchor, so nothing is retained and the gather stops at 1",
-            1,
-            gatherReadsWithCacheBytes(refusingCacheBytes)
+            1L,
+            refusing[0]
         );
+        // The node metrics carry the same verdict: one refusal, and a gather that resolved only the anchor's slot.
+        assertEquals("the gather resolved only the anchor", 1L, refusing[3]);
+        assertEquals("the refusal reaches the node registry", 1L, refusing[4]);
+        long[] admitting = gatherStatsWithCacheBytes(admittingCacheBytes);
         // Three, not four: both resolves here are cacheable, so the anchor is served from the schema cache
         // inside the stats loop and only the two non-anchor files are read. Four is the non-cacheable shape.
-        assertEquals(
-            "exactly at the boundary admission admits, so the fan-out completes and warms the rail",
-            3,
-            gatherReadsWithCacheBytes(admittingCacheBytes)
-        );
+        assertEquals("exactly at the boundary admission admits, so the fan-out completes and warms the rail", 3L, admitting[0]);
+        assertEquals("an admitted gather resolves every listed file", 3L, admitting[3]);
+        assertEquals("and records no refusal", 0L, admitting[4]);
     }
 
     /**
@@ -6565,14 +6574,10 @@ public class ExternalSourceResolverTests extends ESTestCase {
         return new ExternalSourceResolver(metadataReadExecutor, module, Settings.EMPTY, cacheService, null, concurrency, null);
     }
 
-    /** Three ndjson files, no row counts (dead fold), strict policy, at the given total cache size. */
-    private int gatherReadsWithCacheBytes(long cacheBytes) throws Exception {
-        return (int) gatherStatsWithCacheBytes(cacheBytes)[0];
-    }
-
     /**
-     * {@code {reads, schema_cache.count, schema_cache.weight_bytes}} after one resolve of the three-file
-     * fixture at the given cache size. The weight is what lets a caller derive the real boundary instead of
+     * {@code {reads, schema_cache.count, schema_cache.weight_bytes, metadata_files_resolved, schema_fan_out.refused}}
+     * after one resolve of the three-file fixture (three ndjson files, no row counts, so a dead fold) at the given
+     * cache size; the last two are read from the node meter registry. The weight is what lets a caller derive the real boundary instead of
      * guessing at it; see {@link #testTheStopFiresOnlyOnceTheSchemaBudgetIsExceeded}.
      */
     private long[] gatherStatsWithCacheBytes(long cacheBytes) throws Exception {
@@ -6589,7 +6594,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
             List<StorageEntry> listing = List.of(entry(a, 100), entry(b, 200), entry(c, 300));
             StubStorageProvider provider = new StubStorageProvider(Map.of("s3://bucket/nd/", listing), schemas);
             AtomicInteger reads = new AtomicInteger();
-            ExternalSourceResolver resolver = ndjsonPromiseResolver(provider, schemas, Map.of(), cacheService, reads);
+            RecordingMeterRegistry meterRegistry = new RecordingMeterRegistry();
+            ExternalSourceResolver resolver = ndjsonPromiseResolver(provider, schemas, Map.of(), cacheService, reads, meterRegistry);
 
             PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
             resolvePaths(
@@ -6603,10 +6609,19 @@ public class ExternalSourceResolverTests extends ESTestCase {
             );
             assertNotNull(soleResolvedSource(future.actionGet(), glob));
             Map<String, Object> stats = cacheService.usageStats();
+            List<Measurement> resolved = meterRegistry.getRecorder()
+                .getMeasurements(InstrumentType.LONG_HISTOGRAM, ExternalSourceMetrics.DISCOVERY_METADATA_FILES_RESOLVED);
+            assertThat("one gather, one sample", resolved, hasSize(1));
             return new long[] {
                 reads.get(),
                 ((Number) stats.get("schema_cache.count")).longValue(),
-                ((Number) stats.get("schema_cache.weight_bytes")).longValue() };
+                ((Number) stats.get("schema_cache.weight_bytes")).longValue(),
+                resolved.get(0).getLong(),
+                meterRegistry.getRecorder()
+                    .getMeasurements(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.DISCOVERY_SCHEMA_FAN_OUT_REFUSED_TOTAL)
+                    .stream()
+                    .mapToLong(Measurement::getLong)
+                    .sum() };
         }
     }
 
@@ -6899,6 +6914,17 @@ public class ExternalSourceResolverTests extends ESTestCase {
         ExternalSourceCacheService cacheService,
         AtomicInteger metadataReadCounter
     ) {
+        return ndjsonPromiseResolver(storageProvider, schemasByPath, rowCountsByPath, cacheService, metadataReadCounter, null);
+    }
+
+    private ExternalSourceResolver ndjsonPromiseResolver(
+        StorageProvider storageProvider,
+        Map<String, List<DatasetField>> schemasByPath,
+        Map<String, Long> rowCountsByPath,
+        ExternalSourceCacheService cacheService,
+        AtomicInteger metadataReadCounter,
+        @Nullable MeterRegistry meterRegistry
+    ) {
         StubFormatReaderWithStats reader = new StubFormatReaderWithStats(schemasByPath, rowCountsByPath, metadataReadCounter) {
             @Override
             public String formatName() {
@@ -6971,7 +6997,11 @@ public class ExternalSourceResolverTests extends ESTestCase {
             blockFactory,
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
             new DataSourceCredentials(ENCRYPTION_SERVICE),
-            () -> false
+            () -> false,
+            null,
+            null,
+            null,
+            meterRegistry
         );
         return new ExternalSourceResolver(EsExecutors.DIRECT_EXECUTOR_SERVICE, module, Settings.EMPTY, cacheService);
     }

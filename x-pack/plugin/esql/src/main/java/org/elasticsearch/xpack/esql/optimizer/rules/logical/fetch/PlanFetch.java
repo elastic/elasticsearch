@@ -1261,7 +1261,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         // the query returns what it returned before, never _doc
         LogicalPlan rewritten = plan.transformDown(LogicalPlan.class, node -> node == cut ? afterTheFetch : node);
         if (computeInTheFetch) {
-            rewritten = computeInTheFetch(rewritten);
+            rewritten = computeInTheFetch(rewritten, plan.output());
         }
         if (sameIds(rewritten.output(), plan.output()) == false) {
             rewritten = new Project(plan.source(), rewritten, plan.output());
@@ -1274,13 +1274,14 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * An {@code EVAL} after the fetch that holds a call a field loader evaluates moves into the fetch, so the columns it reads
      * never leave the nodes. A column that nothing else reads is no longer fetched.
      */
-    private static LogicalPlan computeInTheFetch(LogicalPlan plan) {
+    private static LogicalPlan computeInTheFetch(LogicalPlan plan, List<Attribute> output) {
         LogicalPlan computing = plan.transformUp(Eval.class, PlanFetch::absorbIntoTheFetchBelow);
         if (computing == plan) {
             return plan;
         }
         AttributeSet.Builder read = AttributeSet.builder();
         computing.forEachDown(node -> read.addAll(node.references()));
+        read.addAll(output);
         AttributeSet reads = read.build();
         return computing.transformDown(
             Fetch.class,
@@ -1297,8 +1298,8 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /**
-     * A {@code WHERE} or a {@code LIMIT} only drops rows and an {@code EVAL} works on one row at a time, so the {@code EVAL}
-     * moves below them, to the fetch.
+     * An {@code EVAL} moves below a {@code WHERE} or a {@code LIMIT} only for the calls a field loader evaluates. The other
+     * columns stay above, so they never run on a row the {@code WHERE} or the {@code LIMIT} dropped.
      */
     private static LogicalPlan absorbIntoTheFetchBelow(Eval eval) {
         List<UnaryPlan> rowDroppers = new ArrayList<>();
@@ -1310,17 +1311,21 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         if (below instanceof Fetch fetch == false) {
             return eval;
         }
-        LogicalPlan absorbed = absorb(eval, (Fetch) below);
+        List<Alias> kept = new ArrayList<>();
+        LogicalPlan absorbed = absorb(eval, (Fetch) below, rowDroppers.isEmpty() == false, kept);
         if (absorbed == eval) {
             return eval;
         }
         for (int i = rowDroppers.size() - 1; i >= 0; i--) {
             absorbed = rowDroppers.get(i).replaceChild(absorbed);
         }
-        return absorbed;
+        return kept.isEmpty() ? absorbed : new Eval(eval.source(), absorbed, kept);
     }
 
-    private static LogicalPlan absorb(Eval eval, Fetch fetch) {
+    /**
+     * @param callsOnly whether only the calls a field loader evaluates move, the other aliases are added to {@code kept}
+     */
+    private static LogicalPlan absorb(Eval eval, Fetch fetch, boolean callsOnly, List<Alias> kept) {
         // the nodes read fields of the documents, not columns that crossed the exchange
         Map<NameId, Attribute> fields = new HashMap<>();
         fetch.fetchedAttributes().stream().filter(FieldAttribute.class::isInstance).forEach(field -> fields.put(field.id(), field));
@@ -1337,9 +1342,14 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         for (Alias alias : eval.fields()) {
             AttributeSet computedNow = computedSoFar.build();
             Expression child = alias.child().transformUp(Attribute.class, attribute -> fields.getOrDefault(attribute.id(), attribute));
-            if (child.references()
+            boolean computable = child.references()
                 .stream()
-                .allMatch(read -> read instanceof FieldAttribute && fields.containsKey(read.id()) || computedNow.contains(read)) == false) {
+                .allMatch(read -> read instanceof FieldAttribute && fields.containsKey(read.id()) || computedNow.contains(read));
+            if (callsOnly && (computable == false || EvaluatedOnDataNodes.hoistable(child) == false)) {
+                kept.add(alias);
+                continue;
+            }
+            if (computable == false) {
                 return eval;
             }
             hoistable |= child.anyMatch(EvaluatedOnDataNodes::hoistable);

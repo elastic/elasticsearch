@@ -37,9 +37,11 @@ AFTER_IN_WS
 // `mode(DEFAULT_MODE)` replaces (rather than pushes) so the stack depth matches
 // the EXPRESSION_MODE → DEFAULT_MODE pairing the existing FROM_RP / PROJECT_RP /
 // etc. (each `popMode, popMode`) expect when closing the subquery.
+//
+// The predicate keeps value lists starting with a field named like, or after, a keyword, as in `IN (ts)` or `IN (ts_start, 1)`.
 IN_SUBQUERY_LP
     : '(' (WS | LINE_COMMENT | MULTILINE_COMMENT)*
-      ('from' | 'row' | 'show' | 'ts' | 'promql')
+      ('from' | 'row' | 'show' | 'ts' | 'promql') {this.startsSourceCommand()}?
       { this.rewindToTokenStart(1); }
       -> type(LP), mode(DEFAULT_MODE)
     ;

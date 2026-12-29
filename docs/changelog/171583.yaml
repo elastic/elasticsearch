@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171583
+summary: Add block-aligned disk cache for data reads
+type: enhancement

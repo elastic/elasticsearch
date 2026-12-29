@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.xpack.esql.datasources.cache.CachingStorageProvider;
+import org.elasticsearch.xpack.esql.datasources.cache.StorageProviderCache;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
@@ -31,6 +33,26 @@ class QueryBudgetedStorageProvider extends DelegatingStorageProvider {
     QueryBudgetedStorageProvider(StorageProvider delegate, QueryConcurrencyBudget budget) {
         this.delegate = delegate;
         this.budget = budget;
+    }
+
+    /**
+     * Wraps {@code provider} with per-query concurrency budget enforcement, pushing the wrapper
+     * beneath {@link CachingStorageProvider} (and through pooled/deferred leases while preserving
+     * lazy borrow and lease return) so cache hits consume no query permit and every miss GET
+     * fanned out by the cache acquires its own permit independently.
+     */
+    static StorageProvider wrap(StorageProvider provider, QueryConcurrencyBudget budget) {
+        return StorageProviderCache.wrapLeased(provider, inner -> wrapDirect(inner, budget));
+    }
+
+    private static StorageProvider wrapDirect(StorageProvider provider, QueryConcurrencyBudget budget) {
+        if (provider instanceof FileSourceFactory.DeferredPoolLease deferred) {
+            return deferred.wrappingDelegate(inner -> wrap(inner, budget));
+        }
+        if (provider instanceof CachingStorageProvider caching) {
+            return caching.wrappingDelegate(inner -> wrapDirect(inner, budget));
+        }
+        return new QueryBudgetedStorageProvider(provider, budget);
     }
 
     @Override

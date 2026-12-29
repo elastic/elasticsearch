@@ -19,6 +19,8 @@ import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
+import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.DiskCacheStatsCounters;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
@@ -92,6 +94,9 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
     public static final long DEFAULT_META_SLAB_SIZE_BYTES = 32L * 1024L * 1024L;
     public static final long DEFAULT_DATA_SLAB_SIZE_BYTES = 128L * 1024L * 1024L;
     public static final long DEFAULT_MAX_ENTRY_BYTES = 16L * 1024L * 1024L;
+    public static final long DEFAULT_BLOCK_SIZE_BYTES = 2L * 1024L * 1024L;
+    public static final long MIN_BLOCK_SIZE_BYTES = 1L * 1024L * 1024L;
+    public static final long MAX_BLOCK_SIZE_BYTES = 4L * 1024L * 1024L;
     public static final long DEFAULT_MAX_PENDING_WRITE_BYTES = 64L * 1024L * 1024L;
     public static final long MIN_EFFECTIVE_MAX_BYTES = 32L * 1024L * 1024L;
     public static final long MIN_DISK_HEADROOM_BYTES = 1024L * 1024L * 1024L;
@@ -163,6 +168,53 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
                 throw new IllegalArgumentException("length must be positive, got [" + length + "]");
             }
         }
+    }
+
+    /** Cache key for a fixed-size, file-offset-aligned block in file-absolute coordinates. */
+    public record BlockKey(StorageIdentity storageIdentity, String canonicalUri, String version, long fileLength, long blockIndex) {
+        public BlockKey {
+            Objects.requireNonNull(storageIdentity, "storageIdentity must not be null");
+            Objects.requireNonNull(canonicalUri, "canonicalUri must not be null");
+            Objects.requireNonNull(version, "version must not be null");
+            if (fileLength <= 0) {
+                throw new IllegalArgumentException("fileLength must be positive, got [" + fileLength + "]");
+            }
+            if (blockIndex < 0) {
+                throw new IllegalArgumentException("blockIndex must be non-negative, got [" + blockIndex + "]");
+            }
+        }
+    }
+
+    /**
+     * Snapshot of block-aligned read telemetry (adapter surface for per-query profile reporting;
+     * reconcile {@code oversizedBypasses} with {@code bypass_oversized}).
+     */
+    public record BlockStats(
+        long blockHits,
+        long blockPartialHits,
+        long blockMisses,
+        long rangeFallbackHits,
+        long rangeFallbackMisses,
+        long alignExpandExtraBytes,
+        long oversizedBypasses
+    ) {}
+
+    /** Parses and validates {@code esql.external.cache.disk.block_size} (power of two in {@code [1 MiB, 4 MiB]}). */
+    public static ByteSizeValue parseBlockSize(String raw, String settingName) {
+        ByteSizeValue value = ByteSizeValue.parseBytesSizeValue(raw, settingName);
+        long bytes = value.getBytes();
+        if (bytes < MIN_BLOCK_SIZE_BYTES || bytes > MAX_BLOCK_SIZE_BYTES || Long.bitCount(bytes) != 1) {
+            throw new IllegalArgumentException("invalid " + settingName + " [" + raw + "]; must be a power of two between [1mb] and [4mb]");
+        }
+        return value;
+    }
+
+    private static int defaultBlockSizeForLayout(Layout layout, long maxEntryBytes) {
+        if (layout.dataMaxSlabs() <= 0 || layout.dataSlabSizeBytes() <= 0L) {
+            return (int) DEFAULT_BLOCK_SIZE_BYTES;
+        }
+        long cap = Math.min(DEFAULT_BLOCK_SIZE_BYTES, Math.min(layout.dataSlabSizeBytes(), maxEntryBytes));
+        return (int) Math.max(1L, Long.highestOneBit(cap));
     }
 
     /**
@@ -637,14 +689,27 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         static final int BIT_MASK = (WORDS_PER_FILTER * Long.SIZE) - 1;
         static final int ROTATE_THRESHOLD = 100_000;
 
+        private static final long RANGE_KEY_DOMAIN = 0x52414E47454B4559L;
+        private static final long BLOCK_KEY_DOMAIN = 0x424C4F434B4B4559L;
+
         private long[] active = new long[WORDS_PER_FILTER];
         private long[] previous = new long[WORDS_PER_FILTER];
         private int activeCount;
         private int rotationCount;
 
         synchronized boolean shouldAdmit(RangeKey key) {
-            long h1 = hashKey(key, 0x9E3779B97F4A7C15L);
-            long h2 = hashKey(key, 0xBF58476D1CE4E5B9L);
+            long h1 = hashKey(key, 0x9E3779B97F4A7C15L ^ RANGE_KEY_DOMAIN);
+            long h2 = hashKey(key, 0xBF58476D1CE4E5B9L ^ RANGE_KEY_DOMAIN);
+            return checkAndAdd(h1, h2);
+        }
+
+        synchronized boolean shouldAdmit(BlockKey key) {
+            long h1 = hashBlockKey(key, 0x9E3779B97F4A7C15L ^ BLOCK_KEY_DOMAIN);
+            long h2 = hashBlockKey(key, 0xBF58476D1CE4E5B9L ^ BLOCK_KEY_DOMAIN);
+            return checkAndAdd(h1, h2);
+        }
+
+        private boolean checkAndAdd(long h1, long h2) {
             int p0 = (int) (h1 & BIT_MASK);
             int p1 = (int) ((h1 >>> 20) & BIT_MASK);
             int p2 = (int) (h2 & BIT_MASK);
@@ -702,6 +767,16 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             h = mix64(h ^ key.fileLength());
             h = mix64(h ^ key.offset());
             h = mix64(h ^ key.length());
+            return h;
+        }
+
+        private static long hashBlockKey(BlockKey key, long seed) {
+            long h = mix64(seed ^ key.storageIdentity().hashCode());
+            h = hashString(h, key.canonicalUri());
+            h = mix64(h ^ 0xD6E8FEB86659FD93L);
+            h = hashString(h, key.version());
+            h = mix64(h ^ key.fileLength());
+            h = mix64(h ^ key.blockIndex());
             return h;
         }
 
@@ -833,6 +908,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
     private final RotatingBloomDoorkeeper doorkeeper;
     private final int maxEntries;
     private final long maxPendingWriteBytes;
+    private final int blockSizeBytes;
     private final int queueCapacity;
     private final int maxPendingStreamingProducers;
     private final long maxPendingStreamingHeapBytes;
@@ -876,6 +952,13 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
     private final AtomicLong evictions = new AtomicLong();
     private final AtomicLong relocations = new AtomicLong();
     private final AtomicLong corruptOrIoErrors = new AtomicLong();
+    private final AtomicLong blockHits = new AtomicLong();
+    private final AtomicLong blockPartialHits = new AtomicLong();
+    private final AtomicLong blockMisses = new AtomicLong();
+    private final AtomicLong rangeFallbackHits = new AtomicLong();
+    private final AtomicLong rangeFallbackMisses = new AtomicLong();
+    private final AtomicLong alignExpandExtraBytes = new AtomicLong();
+    private final AtomicLong oversizedBypasses = new AtomicLong();
     private volatile ExternalSourceMetrics metrics = ExternalSourceMetrics.NOOP;
     @Nullable
     private volatile Consumer<FooterByteCache.Key> beforeFooterRecheckForTests;
@@ -921,7 +1004,35 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         Settings settings,
         @Nullable ClusterSettings clusterSettings
     ) throws IOException {
+        return openFromDataPath(
+            cacheDir,
+            fileStore,
+            configuredMaxBytes,
+            rangeReadsEnabled,
+            dataAdmission,
+            (int) DEFAULT_BLOCK_SIZE_BYTES,
+            settings,
+            clusterSettings
+        );
+    }
+
+    @Nullable
+    public static DiskSlabByteCache openFromDataPath(
+        Path cacheDir,
+        @Nullable FileStore fileStore,
+        long configuredMaxBytes,
+        boolean rangeReadsEnabled,
+        DataAdmission dataAdmission,
+        int blockSizeBytes,
+        Settings settings,
+        @Nullable ClusterSettings clusterSettings
+    ) throws IOException {
         Objects.requireNonNull(cacheDir, "cacheDir must not be null");
+        if (blockSizeBytes < MIN_BLOCK_SIZE_BYTES || blockSizeBytes > MAX_BLOCK_SIZE_BYTES || Integer.bitCount(blockSizeBytes) != 1) {
+            throw new IllegalArgumentException(
+                "blockSizeBytes must be a power of two between [1mb] and [4mb], got [" + blockSizeBytes + "]"
+            );
+        }
         if (configuredMaxBytes <= 0) {
             return null;
         }
@@ -944,9 +1055,15 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             );
             return null;
         }
+        Layout layout = computeLayout(positive(effectiveMaxBytes, "effectiveMaxBytes"), rangeReadsEnabled);
+        if (layout.dataMaxSlabs() > 0 && blockSizeBytes > layout.dataSlabSizeBytes()) {
+            throw new IllegalArgumentException(
+                "esql.external.cache.disk.block_size [" + blockSizeBytes + "] exceeds data slab size [" + layout.dataSlabSizeBytes() + "]"
+            );
+        }
         return new DiskSlabByteCache(
             cacheDir,
-            computeLayout(positive(effectiveMaxBytes, "effectiveMaxBytes"), rangeReadsEnabled),
+            layout,
             DEFAULT_MAX_ENTRY_BYTES,
             DEFAULT_MAX_PENDING_WRITE_BYTES,
             DEFAULT_QUEUE_CAPACITY,
@@ -957,7 +1074,8 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             System::nanoTime,
             Files::deleteIfExists,
             DiskSlabByteCache::openDefaultChannel,
-            probe
+            probe,
+            blockSizeBytes
         );
     }
 
@@ -1110,6 +1228,40 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         SlabChannelFactory channelFactory,
         @Nullable DiskSpaceProbe diskSpaceProbe
     ) throws IOException {
+        this(
+            cacheDir,
+            layout,
+            maxEntryBytes,
+            maxPendingWriteBytes,
+            queueCapacity,
+            dataAdmission,
+            maxPendingStreamingProducers,
+            maxPendingStreamingHeapBytes,
+            pressureWindowNanos,
+            nanoClock,
+            slabDeleter,
+            channelFactory,
+            diskSpaceProbe,
+            defaultBlockSizeForLayout(layout, maxEntryBytes)
+        );
+    }
+
+    DiskSlabByteCache(
+        Path cacheDir,
+        Layout layout,
+        long maxEntryBytes,
+        long maxPendingWriteBytes,
+        int queueCapacity,
+        DataAdmission dataAdmission,
+        int maxPendingStreamingProducers,
+        long maxPendingStreamingHeapBytes,
+        long pressureWindowNanos,
+        LongSupplier nanoClock,
+        SlabDeleter slabDeleter,
+        SlabChannelFactory channelFactory,
+        @Nullable DiskSpaceProbe diskSpaceProbe,
+        int blockSizeBytes
+    ) throws IOException {
         this.cacheDir = Objects.requireNonNull(cacheDir, "cacheDir must not be null");
         Objects.requireNonNull(layout, "layout must not be null");
         this.dataAdmission = Objects.requireNonNull(dataAdmission, "dataAdmission must not be null");
@@ -1119,6 +1271,20 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         this.diskSpaceProbe = diskSpaceProbe;
         positive(maxEntryBytes, "maxEntryBytes");
         positive(maxPendingWriteBytes, "maxPendingWriteBytes");
+        if (blockSizeBytes <= 0 || Integer.bitCount(blockSizeBytes) != 1) {
+            throw new IllegalArgumentException("blockSizeBytes must be a positive power of two, got [" + blockSizeBytes + "]");
+        }
+        if (layout.dataMaxSlabs() > 0
+            && layout.dataSlabSizeBytes() > 0L
+            && blockSizeBytes > Math.min(maxEntryBytes, layout.dataSlabSizeBytes())) {
+            throw new IllegalArgumentException(
+                "blockSizeBytes ["
+                    + blockSizeBytes
+                    + "] must not exceed data ring max entry ["
+                    + Math.min(maxEntryBytes, layout.dataSlabSizeBytes())
+                    + "]"
+            );
+        }
         if (queueCapacity <= 0) {
             throw new IllegalArgumentException("queueCapacity must be positive, got [" + queueCapacity + "]");
         }
@@ -1131,6 +1297,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         }
         this.maxEntries = layout.maxEntries();
         this.maxPendingWriteBytes = maxPendingWriteBytes;
+        this.blockSizeBytes = blockSizeBytes;
         this.queueCapacity = queueCapacity;
         this.maxPendingStreamingProducers = maxPendingStreamingProducers;
         this.maxPendingStreamingHeapBytes = maxPendingStreamingHeapBytes;
@@ -1265,6 +1432,23 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         return slot != null && isExpired(slot) == false;
     }
 
+    /** Returns {@code true} if block {@code key} is currently indexed, unexpired, and the cache is open. */
+    boolean hasBlockEntry(BlockKey key) {
+        if (key == null || dataRing == null || closed.get()) {
+            return false;
+        }
+        SlabSlot slot = index.get(key);
+        return slot != null && isExpired(slot) == false;
+    }
+
+    public int blockSizeBytes() {
+        return blockSizeBytes;
+    }
+
+    boolean isDataRingEnabled() {
+        return dataRing != null;
+    }
+
     /** Records a range lookup miss. */
     void recordMiss() {
         misses.incrementAndGet();
@@ -1277,6 +1461,71 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
 
     void recordDataBypass(String reason, long bytes) {
         metrics.recordDiskCacheBypass(reason, bytes);
+    }
+
+    void recordBlockHit() {
+        blockHits.incrementAndGet();
+    }
+
+    /**
+     * Records a partial block-hit request and any alignment-expansion bytes. Callers attribute the
+     * backing-storage miss centrally once per request when dispatching a miss/fallback GET via
+     * {@link #recordDataFallbackMiss(DiskCacheStatsCounters)}.
+     */
+    void recordBlockPartialHit(long extraBytes) {
+        blockPartialHits.incrementAndGet();
+        if (extraBytes > 0L) {
+            alignExpandExtraBytes.addAndGet(extraBytes);
+        }
+    }
+
+    /**
+     * Records a single data-cache miss across global, APM, and optional per-query profile counters
+     * for partial-hit, evicted-lease, corrupt-slot, or read-error fallback GETs without touching
+     * {@code blockMisses} or alignment-expansion counters.
+     */
+    void recordDataFallbackMiss(@Nullable DiskCacheStatsCounters stats) {
+        misses.incrementAndGet();
+        recordMiss(stats, Kind.DATA);
+    }
+
+    void recordBlockMiss(long extraBytes) {
+        recordBlockMiss(extraBytes, null);
+    }
+
+    void recordBlockMiss(long extraBytes, @Nullable DiskCacheStatsCounters stats) {
+        blockMisses.incrementAndGet();
+        misses.incrementAndGet();
+        recordMiss(stats, Kind.DATA);
+        if (extraBytes > 0L) {
+            alignExpandExtraBytes.addAndGet(extraBytes);
+        }
+    }
+
+    void recordRangeFallbackHit() {
+        rangeFallbackHits.incrementAndGet();
+    }
+
+    void recordRangeFallbackMiss() {
+        recordRangeFallbackMiss(null);
+    }
+
+    void recordRangeFallbackMiss(@Nullable DiskCacheStatsCounters stats) {
+        rangeFallbackMisses.incrementAndGet();
+        misses.incrementAndGet();
+        recordMiss(stats, Kind.DATA);
+    }
+
+    void recordOversizedBypass() {
+        oversizedBypasses.incrementAndGet();
+    }
+
+    void recordOversizedBypass(long length, @Nullable DiskCacheStatsCounters stats) {
+        oversizedBypasses.incrementAndGet();
+        if (stats != null) {
+            stats.recordDataBypassOversized(length);
+        }
+        metrics.recordDiskCacheBypass(ExternalSourceMetrics.CACHE_BYPASS_OVERSIZED, length);
     }
 
     /** Submits a disk hit {@code pread} onto the dedicated bounded disk-read executor. */
@@ -1335,9 +1584,6 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             byte[] dst = new byte[lease.length()];
             if (readInto(lease, ByteBuffer.wrap(dst), stats, recordMissOnAbsent)) {
                 return dst;
-            }
-            if (recordMissOnAbsent && stats != null) {
-                stats.recordMetadataMiss();
             }
             return null;
         } finally {
@@ -1677,17 +1923,27 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         if (dataRing == null) {
             return null;
         }
-        return tryAcquireReadInternal(key, Kind.DATA, stats);
+        return tryAcquireReadInternal(key, Kind.DATA, stats, true);
+    }
+
+    /** Acquires a read lease for a {@link BlockKey} without incrementing global {@code misses}. */
+    @Nullable
+    public ReadLease tryAcquireRead(BlockKey key) {
+        return tryAcquireRead(key, null);
+    }
+
+    /** Acquires a read lease for a {@link BlockKey} without incrementing global {@code misses}. */
+    @Nullable
+    public ReadLease tryAcquireRead(BlockKey key, @Nullable DiskCacheStatsCounters stats) {
+        if (dataRing == null) {
+            return null;
+        }
+        return tryAcquireReadInternal(key, Kind.DATA, stats, false);
     }
 
     @Nullable
     public ReadLease tryAcquireMetadataRead(Object key) {
-        return tryAcquireReadInternal(key, Kind.METADATA, currentPlanningDiskCacheStats());
-    }
-
-    @Nullable
-    private ReadLease tryAcquireReadInternal(Object key, Kind kind, @Nullable DiskCacheStatsCounters stats) {
-        return tryAcquireReadInternal(key, kind, stats, true);
+        return tryAcquireReadInternal(key, Kind.METADATA, currentPlanningDiskCacheStats(), true);
     }
 
     @Nullable
@@ -1805,6 +2061,125 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
             return false;
         } finally {
             dst.limit(savedLimit);
+        }
+    }
+
+    /**
+     * Reads {@code [sliceOffset, sliceOffset + sliceLength)} from a {@link ReadLease} after
+     * verifying {@link CRC32C} over the full stored slot. Partial hits deliberately read and verify
+     * the entire slot because the stored CRC32C covers the whole slot (retained by necessity for
+     * data integrity). Full-block reads delegate straight to {@link #readInto(ReadLease, ByteBuffer)}
+     * with zero extra allocation or copy. Partial-slice scratch buffers are allocated via
+     * {@link DirectBufferFactory#allocateWritableWindow(int)} and released strictly through
+     * {@code scratchFactory} so all memory stays breaker-tracked (zero untracked direct buffers)
+     * and oversized, oddly-limited, or read-only factory buffers cannot corrupt reads.
+     */
+    public boolean readSliceInto(ReadLease lease, int sliceOffset, int sliceLength, ByteBuffer dst, DirectBufferFactory scratchFactory) {
+        return readSliceInto(lease, sliceOffset, sliceLength, dst, scratchFactory, null);
+    }
+
+    /**
+     * Reads {@code [sliceOffset, sliceOffset + sliceLength)} from a {@link ReadLease} after
+     * verifying {@link CRC32C} over the full stored slot, attributing hits and hit bytes to
+     * {@code stats} when supplied.
+     */
+    public boolean readSliceInto(
+        ReadLease lease,
+        int sliceOffset,
+        int sliceLength,
+        ByteBuffer dst,
+        DirectBufferFactory scratchFactory,
+        @Nullable DiskCacheStatsCounters stats
+    ) {
+        return readSliceInto(lease, sliceOffset, sliceLength, dst, scratchFactory, stats, true);
+    }
+
+    /**
+     * Reads {@code [sliceOffset, sliceOffset + sliceLength)} from a {@link ReadLease} after
+     * verifying {@link CRC32C} over the full stored slot. When {@code recordMissOnFailure} is
+     * {@code false}, corrupt/short/IO failures still evict the slot and bump
+     * {@code corruptOrIoErrors} so callers performing fallback GETs own miss attribution once.
+     */
+    boolean readSliceInto(
+        ReadLease lease,
+        int sliceOffset,
+        int sliceLength,
+        ByteBuffer dst,
+        DirectBufferFactory scratchFactory,
+        @Nullable DiskCacheStatsCounters stats,
+        boolean recordMissOnFailure
+    ) {
+        int expectedLen = lease.slot.length;
+        if (sliceOffset < 0 || sliceLength < 0 || sliceLength > expectedLen || sliceOffset > expectedLen - sliceLength) {
+            throw new IllegalArgumentException(
+                "invalid slice [" + sliceOffset + ", +" + sliceLength + "] for slot length [" + expectedLen + "]"
+            );
+        }
+        if (dst.remaining() < sliceLength) {
+            throw new IllegalArgumentException(
+                "destination buffer too small: remaining [" + dst.remaining() + "] < slice length [" + sliceLength + "]"
+            );
+        }
+        if (sliceOffset == 0 && sliceLength == expectedLen) {
+            return readInto(lease, dst, stats, recordMissOnFailure);
+        }
+        long committed = lease.slab.committedBytes;
+        if (lease.slot.offset < 0 || expectedLen <= 0 || committed < expectedLen || lease.slot.offset > committed - expectedLen) {
+            handleCorruptOrIoError(
+                lease,
+                "slot bounds [" + lease.slot.offset + "+" + expectedLen + "] exceed committed [" + committed + "]",
+                recordMissOnFailure
+            );
+            return false;
+        }
+        final DirectReadBuffer scratchBuf;
+        try {
+            scratchBuf = scratchFactory.allocateWritableWindow(expectedLen);
+        } catch (IOException e) {
+            logger.debug("disk cache scratch allocation failed for slot [{}@{}]; failing open", lease.slot.slabId, lease.slot.offset, e);
+            return false;
+        }
+        try (scratchBuf) {
+            ByteBuffer scratch = scratchBuf.buffer().duplicate();
+            int scratchStart = scratch.position();
+            long fileOffset = lease.slot.offset;
+            int read = Channels.readFromFileChannel(lease.slab.channel, fileOffset, scratch);
+            if (read != expectedLen) {
+                handleCorruptOrIoError(
+                    lease,
+                    "short read at offset [" + fileOffset + "]: got " + read + " of " + expectedLen,
+                    recordMissOnFailure
+                );
+                return false;
+            }
+            scratch.position(scratchStart).limit(scratchStart + expectedLen);
+            int actualCrc = computeCrc32c(scratch.duplicate());
+            if (actualCrc != lease.slot.crc32c) {
+                handleCorruptOrIoError(
+                    lease,
+                    "CRC32C mismatch for slot ["
+                        + lease.slot.slabId
+                        + "@"
+                        + fileOffset
+                        + "]: expected "
+                        + lease.slot.crc32c
+                        + ", actual "
+                        + actualCrc,
+                    recordMissOnFailure
+                );
+                return false;
+            }
+            if (sliceLength > 0) {
+                scratch.position(scratchStart + sliceOffset).limit(scratchStart + sliceOffset + sliceLength);
+                dst.put(scratch);
+            }
+            lease.slot.hit = true;
+            hits.incrementAndGet();
+            recordHit(stats, lease.slot.kind, sliceLength);
+            return true;
+        } catch (IOException e) {
+            handleCorruptOrIoError(lease, e.getMessage(), recordMissOnFailure);
+            return false;
         }
     }
 
@@ -2000,7 +2375,54 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         }
     }
 
+    /**
+     * Enqueues a non-blocking async write for a fixed-size {@link BlockKey} using the existing
+     * bounded on-heap staging path (off-heap staging with breaker charging is a follow-up). Skips
+     * immediately when {@code key} is already indexed and live or has an active queued write, then
+     * applies the rotating Bloom doorkeeper before copying or enqueueing.
+     */
+    public boolean offerBlockAsync(BlockKey key, ByteBuffer src) {
+        return offerBlockAsync(key, src, null);
+    }
+
+    /**
+     * Enqueues a non-blocking async write for {@code src} under {@link BlockKey}, attributing
+     * doorkeeper rejects, drops, committed writes, and triggered evictions to {@code stats} when
+     * supplied.
+     */
+    public boolean offerBlockAsync(BlockKey key, ByteBuffer src, @Nullable DiskCacheStatsCounters stats) {
+        if (dataRing == null || key == null || src == null || closed.get()) {
+            return false;
+        }
+        int len = src.remaining();
+        if (len <= 0 || len > blockSizeBytes || len > dataRing.maxEntryBytes) {
+            return false;
+        }
+        if (key.blockIndex() * (long) blockSizeBytes >= key.fileLength()) {
+            return false;
+        }
+        if (len != BlockReadPlanner.expectedBlockLength(key.blockIndex(), key.fileLength(), blockSizeBytes)) {
+            return false;
+        }
+        if (hasBlockEntry(key)) {
+            return false;
+        }
+        if (admitBlockKey(key) == false) {
+            doorkeeperRejects.incrementAndGet();
+            metrics.recordDiskCacheNotAdmitted(true);
+            if (stats != null) {
+                stats.recordDataNotAdmitted();
+            }
+            return false;
+        }
+        return offerCopyAsync(key, Kind.DATA, src, false, 0L, null, null, stats, true);
+    }
+
     private boolean admitDataKey(RangeKey key) {
+        return doorkeeper == null || doorkeeper.shouldAdmit(key);
+    }
+
+    private boolean admitBlockKey(BlockKey key) {
         return doorkeeper == null || doorkeeper.shouldAdmit(key);
     }
 
@@ -2014,6 +2436,20 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         @Nullable Runnable onCommittedInsert,
         @Nullable DiskCacheStatsCounters stats
     ) {
+        return offerCopyAsync(key, kind, src, hasExpiry, expiresAtNanos, publishAction, onCommittedInsert, stats, false);
+    }
+
+    private boolean offerCopyAsync(
+        Object key,
+        Kind kind,
+        ByteBuffer src,
+        boolean hasExpiry,
+        long expiresAtNanos,
+        @Nullable PublishAction publishAction,
+        @Nullable Runnable onCommittedInsert,
+        @Nullable DiskCacheStatsCounters stats,
+        boolean skipIfLiveOrPending
+    ) {
         SlabRing ring = ringFor(kind);
         if (ring == null) {
             return false;
@@ -2021,6 +2457,13 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         int len = src.remaining();
         if (len <= 0 || len > ring.maxEntryBytes || closed.get()) {
             return false;
+        }
+        if (skipIfLiveOrPending) {
+            synchronized (publishLock) {
+                if (hasLiveEntryLocked(key) || activeWrites.containsKey(key)) {
+                    return false;
+                }
+            }
         }
         if (tryReserveWriteBytes(len) == false) {
             drops.incrementAndGet();
@@ -2035,6 +2478,9 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
                 if (closed.get()) {
                     drops.incrementAndGet();
                     recordDrop(stats, kind);
+                    return false;
+                }
+                if (skipIfLiveOrPending && (hasLiveEntryLocked(key) || activeWrites.containsKey(key))) {
                     return false;
                 }
                 PendingWrite pw = new PendingWrite(key);
@@ -2069,6 +2515,11 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
                 pendingWriteBytes.addAndGet(-len);
             }
         }
+    }
+
+    private boolean hasLiveEntryLocked(Object key) {
+        SlabSlot slot = index.get(key);
+        return slot != null && isExpired(slot) == false;
     }
 
     private boolean tryReserveWriteBytes(int len) {
@@ -2174,7 +2625,7 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
         corruptOrIoErrors.incrementAndGet();
         if (recordMiss) {
             misses.incrementAndGet();
-            metrics.recordDiskCacheMiss(lease.slot.kind == Kind.DATA);
+            recordMiss(lease.stats, lease.slot.kind);
         }
         logger.debug("disk cache read failed open for key [{}]: [{}]", lease.key, reason);
     }
@@ -2815,6 +3266,46 @@ public final class DiskSlabByteCache implements ExternalByteCache, Closeable {
     }
 
     // === Telemetry & test inspection ===
+
+    public BlockStats blockStats() {
+        return new BlockStats(
+            blockHits.get(),
+            blockPartialHits.get(),
+            blockMisses.get(),
+            rangeFallbackHits.get(),
+            rangeFallbackMisses.get(),
+            alignExpandExtraBytes.get(),
+            oversizedBypasses.get()
+        );
+    }
+
+    public long blockHits() {
+        return blockHits.get();
+    }
+
+    public long blockPartialHits() {
+        return blockPartialHits.get();
+    }
+
+    public long blockMisses() {
+        return blockMisses.get();
+    }
+
+    public long rangeFallbackHits() {
+        return rangeFallbackHits.get();
+    }
+
+    public long rangeFallbackMisses() {
+        return rangeFallbackMisses.get();
+    }
+
+    public long alignExpandExtraBytes() {
+        return alignExpandExtraBytes.get();
+    }
+
+    public long oversizedBypasses() {
+        return oversizedBypasses.get();
+    }
 
     public long hits() {
         return hits.get();

@@ -55,8 +55,8 @@ class java.text.AttributedString {
   (String)
   (String,Map)
   void addAttribute(AttributedCharacterIterator.Attribute,Object)
-  void addAttribute(AttributedCharacterIterator.Attribute,Object,int,int)
-  void addAttributes(Map,int,int)
+  void org.elasticsearch.painless.api.NotInlinedMethods addAttribute(AttributedCharacterIterator.Attribute,Object,int,int)
+  void org.elasticsearch.painless.api.NotInlinedMethods addAttributes(Map,int,int)
   AttributedCharacterIterator getIterator()
   AttributedCharacterIterator getIterator(AttributedCharacterIterator.Attribute[])
   AttributedCharacterIterator getIterator(AttributedCharacterIterator.Attribute[],int,int)
@@ -82,7 +82,7 @@ class java.text.Bidi {
   boolean isLeftToRight()
   boolean isMixed()
   boolean isRightToLeft()
-  void reorderVisually(byte[],int,Object[],int,int)
+  void org.elasticsearch.painless.api.NotInlinedMethods reorderVisually(byte[],int,Object[],int,int)
   boolean requiresBidi(char[],int,int)
 }
 
@@ -358,7 +358,7 @@ class java.text.MessageFormat {
   Locale getLocale()
   Object[] parse(String)
   Object[] parse(String,ParsePosition)
-  void setFormat(int,Format)
+  void org.elasticsearch.painless.api.NotInlinedMethods setFormat(int,Format)
   void setFormatByArgumentIndex(int,Format)
   void setFormats(Format[])
   void setFormatsByArgumentIndex(Format[])

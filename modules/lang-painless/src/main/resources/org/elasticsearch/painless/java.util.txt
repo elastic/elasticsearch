@@ -395,11 +395,11 @@ class java.util.BitSet {
   void andNot(BitSet)
   int cardinality()
   void clear()
-  void clear(int)
-  void clear(int,int)
+  void org.elasticsearch.painless.api.NotInlinedMethods clear(int)
+  void org.elasticsearch.painless.api.NotInlinedMethods clear(int,int)
   def clone()
-  void flip(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bitSetGrowBytes"]
-  void flip(int,int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bitSetGrowBytes"]
+  void org.elasticsearch.painless.api.NotInlinedMethods flip(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bitSetGrowBytes"]
+  void org.elasticsearch.painless.api.NotInlinedMethods flip(int,int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bitSetGrowBytes"]
   boolean intersects(BitSet)
   boolean isEmpty()
   int length()
@@ -408,9 +408,9 @@ class java.util.BitSet {
   void or(BitSet) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bitSetGrowBytes"]
   int previousClearBit(int)
   int previousSetBit(int)
-  void set(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bitSetGrowBytes"]
-  void set(int,int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bitSetGrowBytes"]
-  void set(int,int,boolean) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bitSetGrowBytes"]
+  void org.elasticsearch.painless.api.NotInlinedMethods set(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bitSetGrowBytes"]
+  void org.elasticsearch.painless.api.NotInlinedMethods set(int,int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bitSetGrowBytes"]
+  void org.elasticsearch.painless.api.NotInlinedMethods set(int,int,boolean) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bitSetGrowBytes"]
   int size()
   byte[] toByteArray()
   long[] toLongArray()
@@ -473,7 +473,7 @@ class java.util.Calendar {
   boolean after(Object)
   boolean before(Object)
   void clear()
-  void clear(int)
+  void org.elasticsearch.painless.api.NotInlinedMethods clear(int)
   def clone()
   int compareTo(Calendar)
   int get(int)
@@ -502,7 +502,7 @@ class java.util.Calendar {
   boolean isSet(int)
   boolean isWeekDateSupported()
   void roll(int,int)
-  void set(int,int)
+  void org.elasticsearch.painless.api.NotInlinedMethods set(int,int)
   void set(int,int,int)
   void set(int,int,int,int,int)
   void set(int,int,int,int,int,int)
@@ -519,7 +519,7 @@ class java.util.Calendar {
 class java.util.Calendar$Builder {
   ()
   Calendar build()
-  Calendar.Builder set(int,int)
+  Calendar.Builder org.elasticsearch.painless.api.NotInlinedMethods set(int,int)
   Calendar.Builder setCalendarType(String)
   Calendar.Builder setDate(int,int,int)
   Calendar.Builder setFields(int[])
@@ -569,7 +569,7 @@ class java.util.Collections {
   void reverse(List)
   Comparator reverseOrder()
   Comparator reverseOrder(Comparator)
-  void rotate(List,int)
+  void org.elasticsearch.painless.api.NotInlinedMethods rotate(List,int)
   void shuffle(List) @nondeterministic
   void shuffle(List,Random)
   Set singleton(def) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="collectionsSingletonBytes"]
@@ -577,7 +577,7 @@ class java.util.Collections {
   Map singletonMap(def,def) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="collectionsSingletonMapBytes"]
   void sort(List)
   void sort(List,Comparator)
-  void swap(List,int,int)
+  void org.elasticsearch.painless.api.NotInlinedMethods swap(List,int,int)
   Collection unmodifiableCollection(Collection) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="collectionsWrapCollectionBytes"]
   List unmodifiableList(List) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="collectionsWrapListBytes"]
   Map unmodifiableMap(Map) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="collectionsWrapMapBytes"]
@@ -704,9 +704,9 @@ class java.util.HexFormat {
   String suffix()
   boolean isUpperCase()
   String formatHex(byte[])
-  String formatHex(byte[],int,int)
+  String org.elasticsearch.painless.api.NotInlinedMethods formatHex(byte[],int,int)
   byte[] parseHex(CharSequence)
-  byte[] parseHex(CharSequence,int,int)
+  byte[] org.elasticsearch.painless.api.NotInlinedMethods parseHex(CharSequence,int,int)
 }
 
 class java.util.IdentityHashMap {
@@ -1061,13 +1061,13 @@ class java.util.Vector {
   def elementAt(int)
   Enumeration elements()
   def firstElement()
-  void insertElementAt(def,int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="vectorInsertBytes"]
+  void org.elasticsearch.painless.api.NotInlinedMethods insertElementAt(def,int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="vectorInsertBytes"]
   def lastElement()
   int lastIndexOf(def,int)
   void removeAllElements()
   boolean removeElement(def)
-  void removeElementAt(int)
-  void setElementAt(def,int)
+  void org.elasticsearch.painless.api.NotInlinedMethods removeElementAt(int)
+  void org.elasticsearch.painless.api.NotInlinedMethods setElementAt(def,int)
   def clone()
 }
 

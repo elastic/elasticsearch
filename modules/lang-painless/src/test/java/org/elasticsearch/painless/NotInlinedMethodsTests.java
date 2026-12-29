@@ -19,8 +19,10 @@ import org.elasticsearch.painless.spi.PainlessTestScript;
 import java.lang.invoke.MethodHandleInfo;
 import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Method;
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.text.Bidi;
+import java.text.MessageFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -205,6 +207,107 @@ public class NotInlinedMethodsTests extends ScriptTestCase {
         assertEquals("ab1", exec("String s = 'ab'; s += 1; return s;"));
         assertEquals("1x2", exec("int a = 1; long b = 2; return a + 'x' + b;"));
         assertEquals("3", exec("return '' + (1 + 2);"));
+    }
+
+    public void testScriptCallsReplacedNumberAndCharacterMethods() {
+        assertEquals("LATIN CAPITAL LETTER A", exec("return Character.getName(65);"));
+        assertEquals(1, exec("char[] c = new char[2]; return Character.toChars(65, c, 0);"));
+        assertEquals("101", exec("return Integer.toBinaryString(5);"));
+        assertEquals("ff", exec("return Integer.toHexString(255);"));
+        assertEquals("10", exec("return Integer.toOctalString(8);"));
+        assertEquals("ff", exec("return Integer.toString(255, 16);"));
+        assertEquals("4294967295", exec("return Integer.toUnsignedString(-1);"));
+        assertEquals("ffffffff", exec("return Integer.toUnsignedString(-1, 16);"));
+        assertEquals("101", exec("return Long.toBinaryString(5L);"));
+        assertEquals("ff", exec("return Long.toHexString(255L);"));
+        assertEquals("10", exec("return Long.toOctalString(8L);"));
+        assertEquals("ff", exec("return Long.toString(255L, 16);"));
+        assertEquals("18446744073709551615", exec("return Long.toUnsignedString(-1L);"));
+        assertEquals("ffffffffffffffff", exec("return Long.toUnsignedString(-1L, 16);"));
+        assertEquals(new BigDecimal("1024"), exec("return new BigDecimal('2').pow(10);"));
+        assertEquals(new BigInteger("7"), exec("return new BigInteger('5').setBit(1);"));
+        assertEquals(new BigInteger("4"), exec("return new BigInteger('5').clearBit(0);"));
+        assertEquals(new BigInteger("4"), exec("return new BigInteger('5').flipBit(0);"));
+        assertEquals(new BigInteger("20"), exec("return new BigInteger('5').shiftLeft(2);"));
+        assertEquals(new BigInteger("2"), exec("return new BigInteger('5').shiftRight(1);"));
+        assertEquals("101", exec("return new BigInteger('5').toString(2);"));
+    }
+
+    public void testScriptCallsReplacedStringMethods() {
+        assertEquals("bc", exec("char[] c = new char[] {(char) 97, (char) 98, (char) 99}; return String.copyValueOf(c, 1, 2);"));
+        assertEquals(98, exec("char[] c = new char[2]; 'abc'.getChars(0, 2, c, 0); return (int) c[1];"));
+        assertEquals("bcd", exec("return 'abcd'.substring(1);"));
+        assertEquals("bc", exec("return 'abcd'.substring(1, 3);"));
+    }
+
+    public void testScriptCallsReplacedStringBuilderMethods() {
+        for (String type : List.of("StringBuilder", "StringBuffer")) {
+            String init = type + " s = new " + type + "('abc'); ";
+            assertEquals("abcy", exec(init + "s.append('xyz', 1, 2); return s.toString();"));
+            assertEquals("abc5", exec(init + "s.append(5); return s.toString();"));
+            assertEquals("bc", exec(init + "s.delete(0, 1); return s.toString();"));
+            assertEquals("ac", exec(init + "s.deleteCharAt(1); return s.toString();"));
+            assertEquals(98, exec(init + "char[] c = new char[2]; s.getChars(0, 2, c, 0); return (int) c[1];"));
+            assertEquals("Xbc", exec(init + "s.replace(0, 1, 'X'); return s.toString();"));
+            assertEquals("Zbc", exec(init + "s.setCharAt(0, (char) 'Z'); return s.toString();"));
+            assertEquals("a", exec(init + "s.setLength(1); return s.toString();"));
+            assertEquals("bc", exec(init + "return s.substring(1, 3);"));
+            assertEquals("bc", exec(init + "return s.substring(1);"));
+            assertEquals("a5bc", exec(init + "s.insert(1, 5); return s.toString();"));
+        }
+        assertEquals("aby", exec("Appendable a = new StringBuilder('ab'); a.append('xyz', 1, 2); return a.toString();"));
+    }
+
+    public void testScriptCallsReplacedUtilityMethods() {
+        assertEquals(4, exec("return WeekFields.of(DayOfWeek.MONDAY, 4).getMinimalDaysInFirstWeek();"));
+        assertEquals(
+            4,
+            exec(
+                "BitSet b = new BitSet(); b.set(1); b.set(2, 4); b.flip(0); b.flip(5, 7); "
+                    + "b.clear(1); b.clear(2, 3); b.set(7, 9, true); b.set(5, 7, false); return b.cardinality();"
+            )
+        );
+        assertEquals(2000, exec("Calendar c = Calendar.getInstance(); c.set(Calendar.YEAR, 2000); return c.get(Calendar.YEAR);"));
+        assertEquals(false, exec("Calendar c = Calendar.getInstance(); c.clear(Calendar.MONTH); return c.isSet(Calendar.MONTH);"));
+        assertEquals(2000, exec("return new Calendar.Builder().set(Calendar.YEAR, 2000).build().get(Calendar.YEAR);"));
+        assertEquals("0203", exec("return HexFormat.of().formatHex(new byte[] {(byte) 1, (byte) 2, (byte) 3}, 1, 3);"));
+        assertArrayEquals(new byte[] { 2 }, (byte[]) exec("return HexFormat.of().parseHex('0203', 0, 2);"));
+        assertEquals(
+            List.of(7),
+            exec(
+                "Vector v = new Vector(); v.add(1); v.insertElementAt(5, 0); v.setElementAt(7, 1); "
+                    + "v.removeElementAt(0); return new ArrayList(v);"
+            )
+        );
+        assertEquals(
+            List.of(1, 3, 2),
+            exec("List l = new ArrayList(); l.add(1); l.add(2); l.add(3); Collections.swap(l, 0, 2); Collections.rotate(l, 1); return l;")
+        );
+        assertArrayEquals(new String[] { "a", "b,c" }, (String[]) exec("return /,/.split('a,b,c', 2);"));
+    }
+
+    public void testScriptCallsReplacedTextMethods() {
+        assertArrayEquals(
+            new Object[] { "b", "a" },
+            (Object[]) exec(
+                "byte[] l = new byte[] {(byte) 1, (byte) 1}; Object[] o = new Object[] {'a', 'b'}; "
+                    + "Bidi.reorderVisually(l, 0, o, 0, 2); return o;"
+            )
+        );
+        // A script cannot create a MessageFormat, so only the lookup shows that setFormat is replaced.
+        assertThat(
+            lookup().lookupPainlessMethod(MessageFormat.class, false, "setFormat", 2).javaMethod().getDeclaringClass(),
+            equalTo(NotInlinedMethods.class)
+        );
+        assertEquals(
+            true,
+            exec(
+                "AttributedString s = new AttributedString('abc'); "
+                    + "s.addAttribute(AttributedCharacterIterator.Attribute.LANGUAGE, 'en', 0, 2); "
+                    + "Map m = new HashMap(); m.put(AttributedCharacterIterator.Attribute.LANGUAGE, 'fr'); s.addAttributes(m, 2, 3); "
+                    + "return s.getIterator().getAllAttributeKeys().size() == 1;"
+            )
+        );
     }
 
     public void testEveryMethodReplacesOneAllowlistedMethod() {

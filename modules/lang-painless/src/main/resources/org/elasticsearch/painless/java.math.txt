@@ -44,7 +44,7 @@ class java.math.BigDecimal {
   BigDecimal negate(MathContext) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigDecimalUnaryBytes"]
   BigDecimal plus() @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigDecimalUnaryBytes"]
   BigDecimal plus(MathContext) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigDecimalUnaryBytes"]
-  BigDecimal pow(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigDecimalPowBytes"]
+  BigDecimal org.elasticsearch.painless.api.NotInlinedMethods pow(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigDecimalPowBytes"]
   BigDecimal pow(int,MathContext) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigDecimalPowBytes"]
   int precision()
   BigDecimal remainder(BigDecimal) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigDecimalBinaryBytes"]
@@ -80,11 +80,11 @@ class java.math.BigInteger {
   int bitCount()
   int bitLength()
   byte byteValueExact()
-  BigInteger clearBit(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerSetBitBytes"]
+  BigInteger org.elasticsearch.painless.api.NotInlinedMethods clearBit(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerSetBitBytes"]
   int compareTo(BigInteger)
   BigInteger divide(BigInteger) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerDivideBytes"]
   BigInteger[] divideAndRemainder(BigInteger) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerDivideAndRemainderBytes"]
-  BigInteger flipBit(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerSetBitBytes"]
+  BigInteger org.elasticsearch.painless.api.NotInlinedMethods flipBit(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerSetBitBytes"]
   BigInteger gcd(BigInteger) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerGcdBytes"]
   int getLowestSetBit()
   int intValueExact()
@@ -100,15 +100,15 @@ class java.math.BigInteger {
   BigInteger or(BigInteger) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerBitwiseBytes"]
   BigInteger pow(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerPowBytes"]
   BigInteger remainder(BigInteger) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerModBytes"]
-  BigInteger setBit(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerSetBitBytes"]
-  BigInteger shiftLeft(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerShiftLeftBytes"]
-  BigInteger shiftRight(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerShiftRightBytes"]
+  BigInteger org.elasticsearch.painless.api.NotInlinedMethods setBit(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerSetBitBytes"]
+  BigInteger org.elasticsearch.painless.api.NotInlinedMethods shiftLeft(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerShiftLeftBytes"]
+  BigInteger org.elasticsearch.painless.api.NotInlinedMethods shiftRight(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerShiftRightBytes"]
   short shortValueExact()
   int signum()
   BigInteger subtract(BigInteger) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerAddBytes"]
   boolean testBit(int)
   byte[] toByteArray() @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerToByteArrayBytes"]
-  String toString(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerToStringBytes"]
+  String org.elasticsearch.painless.api.NotInlinedMethods toString(int) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerToStringBytes"]
   BigInteger valueOf(long) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerValueOfBytes"]
   BigInteger xor(BigInteger) @allocates[class="org.elasticsearch.painless.AllocationEstimators", method="bigIntegerBitwiseBytes"]
 }

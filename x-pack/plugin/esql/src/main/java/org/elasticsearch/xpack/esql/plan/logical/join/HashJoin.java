@@ -248,18 +248,6 @@ public class HashJoin extends Join implements SubPlanJoin, SortPreserving {
         };
     }
 
-    /**
-     * The ES|QL command this join runs, which names it in the errors of its checks, or {@code null} for a PromQL vector match,
-     * whose command checks it.
-     */
-    private String esqlCommand() {
-        return switch (kind) {
-            case PROMQL_ONE_TO_ONE, PROMQL_MANY_TO_ONE, PROMQL_MANY_TO_ONE_OUTER -> null;
-            case ESQL_LEFT_OUTER_JOIN -> "LEFT OUTER JOIN";
-            case ESQL_INNER_JOIN -> "INNER JOIN";
-        };
-    }
-
     @Override
     public boolean expressionsResolved() {
         return true;
@@ -329,17 +317,18 @@ public class HashJoin extends Join implements SubPlanJoin, SortPreserving {
     @Override
     public void postOptimizationVerification(Failures failures) {
         super.postOptimizationVerification(failures);
-        String command = esqlCommand();
-        if (command == null) {
+        if (buildSideIsSeparateQuery() == false) {
+            // PromQL checks its own vector matches.
             return;
         }
         for (Attribute field : addedFields) {
             if (SUPPORTED_PAYLOAD_TYPES.contains(field.dataType()) == false) {
+                // The optimizer can turn a LEFT OUTER JOIN into an inner join, so name the command from its source, not its kind.
                 failures.add(
                     fail(
                         field,
-                        "{} cannot return column [{}] of type [{}]; remove it from the subquery with KEEP or DROP",
-                        command,
+                        "[{}] cannot return column [{}] of type [{}]; remove it from the subquery with KEEP or DROP",
+                        sourceText(),
                         field.name(),
                         field.dataType()
                     )
@@ -391,4 +380,11 @@ public class HashJoin extends Join implements SubPlanJoin, SortPreserving {
         DENSE_VECTOR,
         FLATTENED
     );
+
+    /**
+     * Whether the join can return a right-side column of this type. Keys have their own, narrower, rules.
+     */
+    public static boolean isSupportedPayloadType(DataType type) {
+        return SUPPORTED_PAYLOAD_TYPES.contains(type);
+    }
 }

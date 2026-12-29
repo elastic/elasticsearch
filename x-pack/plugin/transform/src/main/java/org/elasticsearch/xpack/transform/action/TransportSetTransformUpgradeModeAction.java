@@ -150,6 +150,7 @@ public class TransportSetTransformUpgradeModeAction extends AbstractTransportSet
                     project.id(),
                     task.getId(),
                     task.getAllocationId(),
+                    AWAITING_UPGRADE.getReason(),
                     AWAITING_UPGRADE.getExplanation(),
                     l.delegateResponse((ll, ex) -> {
                         // ignore ResourceNotFoundException since a delete task is already unassigned

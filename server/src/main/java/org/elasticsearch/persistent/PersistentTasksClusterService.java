@@ -389,13 +389,15 @@ public final class PersistentTasksClusterService implements ClusterStateListener
      * @param taskId           the id of a persistent task
      * @param taskAllocationId the expected allocation id of the persistent task
      * @param reason           the reason for unassigning the task from any node
+     * @param explanation      the human-readable explanation of the reason
      * @param listener         the listener that will be called when task is unassigned
      */
     public void unassignPersistentTask(
         @Nullable final ProjectId projectIdHint,
         final String taskId,
         final long taskAllocationId,
-        final String reason,
+        final Assignment.Reason reason,
+        final String explanation,
         final ActionListener<PersistentTask<?>> listener
     ) {
         submitUnbatchedTask(
@@ -412,7 +414,7 @@ public final class PersistentTasksClusterService implements ClusterStateListener
                         // The allocationId is shared between cluster-scoped and project-scoped tasks from all projects.
                         // Therefore new or reassigned task must begin with the current max.
                         return tasksInProgress.setLastAllocationId(currentState)
-                            .reassignTask(taskId, unassignedAssignment(reason))
+                            .reassignTask(taskId, new Assignment(null, reason, explanation))
                             .buildAndUpdate(currentState, projectId);
                     } else {
                         throw new ResourceNotFoundException(
@@ -849,10 +851,6 @@ public final class PersistentTasksClusterService implements ClusterStateListener
             assert intersection.isEmpty() : "duplicated task ID found between cluster and project persistent tasks " + intersection;
         }
         return true;
-    }
-
-    private static Assignment unassignedAssignment(String reason) {
-        return new Assignment(null, Assignment.Reason.fromExplanation(null, reason), reason);
     }
 
     /**

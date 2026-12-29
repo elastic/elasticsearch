@@ -219,20 +219,15 @@ public final class PersistentTasksCustomMetadata extends AbstractNamedDiffable<M
              */
             RESET_IN_PROGRESS,
             /**
+             * The task was aborted locally by the node it was assigned to.
+             */
+            LOCALLY_ABORTED,
+            /**
              * Unexpected reason from a pre-9.7 node that does not match a well-known category.
              */
             @Deprecated(forRemoval = true)
             @UpdateForV10(owner = UpdateForV10.Owner.DISTRIBUTED)
             UNEXPECTED_PRE_9_7;
-
-            private static final Reason[] VALUES = values();
-
-            static Reason fromOrdinal(int ordinal) {
-                if (ordinal < 0 || ordinal >= VALUES.length) {
-                    return UNEXPECTED_PRE_9_7;
-                }
-                return VALUES[ordinal];
-            }
 
             /**
              * Infers the reason from the executor node and explanation string.
@@ -242,7 +237,7 @@ public final class PersistentTasksCustomMetadata extends AbstractNamedDiffable<M
              * Assignment constants (e.g. {@link PersistentTasks#INITIAL_ASSIGNMENT}). Since old nodes have
              * these strings baked in, they must not be changed without also updating this method.
              */
-            public static Reason fromExplanation(@Nullable String executorNode, String explanation) {
+            static Reason fromExplanation(@Nullable String executorNode, String explanation) {
                 if (executorNode != null) {
                     return ASSIGNED;
                 }
@@ -253,8 +248,10 @@ public final class PersistentTasksCustomMetadata extends AbstractNamedDiffable<M
                     case "no appropriate nodes found for the assignment" -> NO_NODE_FOUND;
                     case "persistent task is awaiting node assignment.", "datafeed awaiting job assignment.",
                         "datafeed awaiting job relocation." -> AWAITING_LAZY_ASSIGNMENT;
-                    case "persistent task cannot be assigned while upgrade mode is enabled." -> AWAITING_UPGRADE;
-                    case "persistent task will not be assigned as a feature reset is in progress." -> RESET_IN_PROGRESS;
+                    case "persistent task cannot be assigned while upgrade mode is enabled.",
+                        "Transform task will not be assigned while upgrade mode is enabled." -> AWAITING_UPGRADE;
+                    case "persistent task will not be assigned as a feature reset is in progress.",
+                        "Transform task will not be assigned as a feature reset is in progress." -> RESET_IN_PROGRESS;
                     default -> UNEXPECTED_PRE_9_7;
                 };
             }
@@ -273,6 +270,7 @@ public final class PersistentTasksCustomMetadata extends AbstractNamedDiffable<M
             this.explanation = explanation;
             assert reason == Reason.UNEXPECTED_PRE_9_7
                 || reason == Reason.NO_NODE_FOUND
+                || reason == Reason.LOCALLY_ABORTED
                 || reason == Reason.fromExplanation(executorNode, explanation) : "reason does not round-trip via fromExplanation";
         }
 
@@ -386,7 +384,7 @@ public final class PersistentTasksCustomMetadata extends AbstractNamedDiffable<M
             String executorNode = in.readOptionalString();
             String explanation = in.readString();
             if (in.getTransportVersion().supports(PERSISTENT_TASK_ASSIGNMENT_REASON)) {
-                assignment = new Assignment(executorNode, Assignment.Reason.fromOrdinal(in.readByte()), explanation);
+                assignment = new Assignment(executorNode, in.readEnum(Assignment.Reason.class), explanation);
             } else {
                 assignment = new Assignment(executorNode, Assignment.Reason.fromExplanation(executorNode, explanation), explanation);
             }
@@ -403,7 +401,7 @@ public final class PersistentTasksCustomMetadata extends AbstractNamedDiffable<M
             out.writeOptionalString(assignment.executorNode);
             out.writeString(assignment.explanation);
             if (out.getTransportVersion().supports(PERSISTENT_TASK_ASSIGNMENT_REASON)) {
-                out.writeByte((byte) assignment.reason.ordinal());
+                out.writeEnum(assignment.reason);
             }
             out.writeOptionalLong(allocationIdOnLastStatusUpdate);
         }

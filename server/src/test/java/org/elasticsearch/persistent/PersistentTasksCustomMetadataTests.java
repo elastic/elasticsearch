@@ -27,6 +27,7 @@ import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.persistent.TestPersistentTasksPlugin.State;
 import org.elasticsearch.persistent.TestPersistentTasksPlugin.TestParams;
 import org.elasticsearch.persistent.TestPersistentTasksPlugin.TestPersistentTasksExecutor;
+import org.elasticsearch.test.EnumSerializationTestUtils;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.ParseField;
@@ -37,6 +38,7 @@ import org.elasticsearch.xcontent.XContentType;
 
 import java.util.Arrays;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
 
@@ -242,6 +244,21 @@ public class PersistentTasksCustomMetadataTests extends BasePersistentTasksCusto
             PersistentTasksCustomMetadata.Assignment.Reason.fromExplanation(null, "datafeed awaiting job relocation.")
         );
 
+        assertEquals(
+            PersistentTasksCustomMetadata.Assignment.Reason.AWAITING_UPGRADE,
+            PersistentTasksCustomMetadata.Assignment.Reason.fromExplanation(
+                null,
+                "Transform task will not be assigned while upgrade mode is enabled."
+            )
+        );
+        assertEquals(
+            PersistentTasksCustomMetadata.Assignment.Reason.RESET_IN_PROGRESS,
+            PersistentTasksCustomMetadata.Assignment.Reason.fromExplanation(
+                null,
+                "Transform task will not be assigned as a feature reset is in progress."
+            )
+        );
+
         // Unknown explanation defaults to UNEXPECTED_PRE_9_7
         assertEquals(
             PersistentTasksCustomMetadata.Assignment.Reason.UNEXPECTED_PRE_9_7,
@@ -259,18 +276,19 @@ public class PersistentTasksCustomMetadataTests extends BasePersistentTasksCusto
         );
     }
 
-    public void testAssignmentReasonFromOrdinal() {
-        for (PersistentTasksCustomMetadata.Assignment.Reason reason : PersistentTasksCustomMetadata.Assignment.Reason.values()) {
-            assertEquals(reason, PersistentTasksCustomMetadata.Assignment.Reason.fromOrdinal(reason.ordinal()));
-        }
-        // Out of bounds returns UNEXPECTED_PRE_9_7
-        assertEquals(
-            PersistentTasksCustomMetadata.Assignment.Reason.UNEXPECTED_PRE_9_7,
-            PersistentTasksCustomMetadata.Assignment.Reason.fromOrdinal(-1)
-        );
-        assertEquals(
-            PersistentTasksCustomMetadata.Assignment.Reason.UNEXPECTED_PRE_9_7,
-            PersistentTasksCustomMetadata.Assignment.Reason.fromOrdinal(PersistentTasksCustomMetadata.Assignment.Reason.values().length)
+    public void testAssignmentReasonSerialization() {
+        EnumSerializationTestUtils.assertEnumSerialization(
+            PersistentTasksCustomMetadata.Assignment.Reason.class,
+            PersistentTasksCustomMetadata.Assignment.Reason.ASSIGNED,
+            PersistentTasksCustomMetadata.Assignment.Reason.TASK_CREATED,
+            PersistentTasksCustomMetadata.Assignment.Reason.NODE_LEFT,
+            PersistentTasksCustomMetadata.Assignment.Reason.ASSIGNMENT_DISABLED,
+            PersistentTasksCustomMetadata.Assignment.Reason.NO_NODE_FOUND,
+            PersistentTasksCustomMetadata.Assignment.Reason.AWAITING_LAZY_ASSIGNMENT,
+            PersistentTasksCustomMetadata.Assignment.Reason.AWAITING_UPGRADE,
+            PersistentTasksCustomMetadata.Assignment.Reason.RESET_IN_PROGRESS,
+            PersistentTasksCustomMetadata.Assignment.Reason.LOCALLY_ABORTED,
+            PersistentTasksCustomMetadata.Assignment.Reason.UNEXPECTED_PRE_9_7
         );
     }
 
@@ -412,8 +430,8 @@ public class PersistentTasksCustomMetadataTests extends BasePersistentTasksCusto
         builder.endObject();
 
         // Remove the reason field to simulate pre-9.7 XContent
-        String json = BytesReference.bytes(builder).utf8ToString();
-        json = json.replace("\"reason\":\"TASK_CREATED\",", "");
+        String json = BytesReference.bytes(builder).utf8ToString().replace(",\"reason\":\"TASK_CREATED\"", "");
+        assertThat(json, not(containsString("\"reason\"")));
 
         try (XContentParser parser = createParser(XContentType.JSON.xContent(), json)) {
             PersistentTasksCustomMetadata parsed = PersistentTasksCustomMetadata.fromXContent(parser);
@@ -434,6 +452,7 @@ public class PersistentTasksCustomMetadataTests extends BasePersistentTasksCusto
             case AWAITING_LAZY_ASSIGNMENT -> "persistent task is awaiting node assignment.";
             case AWAITING_UPGRADE -> "persistent task cannot be assigned while upgrade mode is enabled.";
             case RESET_IN_PROGRESS -> "persistent task will not be assigned as a feature reset is in progress.";
+            case LOCALLY_ABORTED -> "some local abort reason";
             case UNEXPECTED_PRE_9_7 -> "some unknown reason";
         };
     }

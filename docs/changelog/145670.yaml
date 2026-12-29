@@ -1,6 +1,6 @@
-area: Machine Learning
+area: Task Management
 issues:
   - 53711
 pr: 145670
-summary: Replace string matching with constant comparison for disabled persistent task assignment
+summary: Add a structured reason to persistent task assignments
 type: enhancement

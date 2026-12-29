@@ -429,7 +429,9 @@ public class PersistentTasksClusterServiceTests extends ESTestCase {
         if (removedProjectHadTasks) {
             removedProjectBuilder.putCustom(
                 PersistentTasksCustomMetadata.TYPE,
-                PersistentTasksCustomMetadata.builder().addTask("_task_1", "test", null, new Assignment("_node_1", Assignment.Reason.ASSIGNED, "_reason")).build()
+                PersistentTasksCustomMetadata.builder()
+                    .addTask("_task_1", "test", null, new Assignment("_node_1", Assignment.Reason.ASSIGNED, "_reason"))
+                    .build()
             );
         }
         final ClusterState previous = ClusterState.builder(new ClusterName("_name"))
@@ -577,6 +579,7 @@ public class PersistentTasksClusterServiceTests extends ESTestCase {
             Metadata.DEFAULT_PROJECT_ID,
             unassignedId,
             tasks.getLastAllocationId(),
+            Assignment.Reason.LOCALLY_ABORTED,
             "unassignment test",
             ActionTestUtils.assertNoFailureListener(task -> {
                 assertThat(task.getAssignment().getExecutorNode(), is(nullValue()));
@@ -610,6 +613,7 @@ public class PersistentTasksClusterServiceTests extends ESTestCase {
             Metadata.DEFAULT_PROJECT_ID,
             "missing-task",
             tasks.getLastAllocationId(),
+            Assignment.Reason.LOCALLY_ABORTED,
             "unassignment test",
             ActionListener.wrap(task -> fail(), e -> {
                 assertThat(e, instanceOf(ResourceNotFoundException.class));
@@ -636,7 +640,7 @@ public class PersistentTasksClusterServiceTests extends ESTestCase {
             l -> service.completePersistentTask(removedProject, taskId, allocationId, null, l),
             l -> service.updatePersistentTaskState(removedProject, taskId, allocationId, null, l),
             l -> service.removePersistentTask(removedProject, taskId, l),
-            l -> service.unassignPersistentTask(removedProject, taskId, allocationId, "test", l)
+            l -> service.unassignPersistentTask(removedProject, taskId, allocationId, Assignment.Reason.LOCALLY_ABORTED, "test", l)
         );
         for (var update : updates) {
             final var e = safeAwaitFailure(update);

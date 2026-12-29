@@ -171,7 +171,7 @@ public interface PersistentTasks {
             objects -> {
                 String executorNode = (String) objects[0];
                 String explanation = (String) objects[1];
-                @UpdateForV10(owner = UpdateForV10.Owner.DISTRIBUTED)
+                @UpdateForV10(owner = UpdateForV10.Owner.DISTRIBUTED) // in v11 this field is no longer optional
                 String reasonStr = (String) objects[2];
                 if (reasonStr != null) {
                     Assignment.Reason reason;
@@ -208,7 +208,9 @@ public interface PersistentTasks {
             TASK_DESCRIPTION_PARSER = (XContentParser p, Void c, String name) -> parser.parse(p, new TaskDescriptionBuilder<>(name), name);
 
             // Assignment parser
-            ASSIGNMENT_PARSER.declareStringOrNull(constructorArg(), new ParseField("executor_node"));
+            // Not declared as required since it is null when the task is unassigned, and ConstructingObjectParser rejects a null required
+            // arg if an optional one is missing, which is the case when parsing an assignment without a reason.
+            ASSIGNMENT_PARSER.declareStringOrNull(optionalConstructorArg(), new ParseField("executor_node"));
             ASSIGNMENT_PARSER.declareStringOrNull(constructorArg(), new ParseField("explanation"));
             ASSIGNMENT_PARSER.declareStringOrNull(optionalConstructorArg(), new ParseField("reason"));
 

@@ -9,8 +9,11 @@ package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.BytesRefVector;
 import org.elasticsearch.compute.data.DocBlock;
 import org.elasticsearch.compute.data.DocVector;
+import org.elasticsearch.compute.data.IntBlock;
+import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.AbstractPageMappingToIteratorOperator;
 import org.elasticsearch.compute.operator.DriverContext;
@@ -30,7 +33,9 @@ import java.util.List;
  * {@link CollectionContainer} written by {@link CollectionContainerCodec}, or null for a parent without children. One input
  * position stays one output position, but an input page is given back as several pages when its containers take more than
  * {@code outputPageBytes}. The children come from {@link NestedChildren}, the reader {@code NESTED_EXPAND} uses, so a node that
- * has no access to the parent's index can still read them through the value.
+ * has no access to the parent's index can still read them through the value. Consecutive positions of the same document, as
+ * {@code NESTED_EXPAND} gives one per nested object, read its children once and share one container in an
+ * {@link OrdinalBytesRefBlock}.
  */
 public final class NestedContainerPackOperator extends AbstractPageMappingToIteratorOperator {
     /**
@@ -82,12 +87,70 @@ public final class NestedContainerPackOperator extends AbstractPageMappingToIter
             return appendBlocks(page, ReleasableIterator.single(context.blockFactory().newConstantNullBlock(page.getPositionCount())));
         }
         DocVector docs = ((DocBlock) page.getBlock(factory.docChannel())).asVector();
-        return new Packed(page, children.expand(docs, NestedChildren.PAGE_SIZE));
+        int[] runs = runs(docs);
+        if (runs == null) {
+            return new Packed(page, null, null, children.expand(docs, NestedChildren.PAGE_SIZE));
+        }
+        DocVector firsts = null;
+        NestedChildren.Expansion expansion = null;
+        try {
+            firsts = docs.filter(false, firstPositions(runs));
+            expansion = children.expand(firsts, NestedChildren.PAGE_SIZE);
+            Packed packed = new Packed(page, runs, firsts, expansion);
+            firsts = null;
+            expansion = null;
+            return packed;
+        } finally {
+            Releasables.closeExpectNoException(expansion, firsts);
+        }
     }
 
-    /** Slices of {@code page} with their containers. Owns {@code page} until the last slice is given or it is closed. */
+    /**
+     * The run of each position of {@code docs}, where a run is consecutive positions of the same document, or null when no two
+     * consecutive positions are the same document.
+     */
+    @Nullable
+    private static int[] runs(DocVector docs) {
+        int[] runs = null;
+        for (int p = 1; p < docs.getPositionCount(); p++) {
+            if (sameDocument(docs, p - 1, p)) {
+                runs = new int[docs.getPositionCount()];
+                break;
+            }
+        }
+        if (runs == null) {
+            return null;
+        }
+        for (int p = 1; p < runs.length; p++) {
+            runs[p] = sameDocument(docs, p - 1, p) ? runs[p - 1] : runs[p - 1] + 1;
+        }
+        return runs;
+    }
+
+    private static boolean sameDocument(DocVector docs, int first, int second) {
+        return docs.docs().getInt(first) == docs.docs().getInt(second)
+            && docs.segments().getInt(first) == docs.segments().getInt(second)
+            && docs.shards().getInt(first) == docs.shards().getInt(second);
+    }
+
+    private static int[] firstPositions(int[] runs) {
+        int[] firsts = new int[runs[runs.length - 1] + 1];
+        for (int p = runs.length - 1; p >= 0; p--) {
+            firsts[runs[p]] = p;
+        }
+        return firsts;
+    }
+
+    /**
+     * Slices of {@code page} with their containers. Owns {@code page}, {@code expanded} and {@code expansion} until the last slice
+     * is given or it is closed. With {@code runs}, {@code expansion} reads {@code expanded}, the first position of each run.
+     */
     private final class Packed implements ReleasableIterator<Page> {
         private final Page page;
+        @Nullable
+        private final int[] runs;
+        @Nullable
+        private DocVector expanded;
         private final NestedChildren.Expansion expansion;
         /** The rows being packed. A parent's children can go on in the rows after them. */
         @Nullable
@@ -95,8 +158,10 @@ public final class NestedContainerPackOperator extends AbstractPageMappingToIter
         private int nextRow;
         private int nextParent;
 
-        private Packed(Page page, NestedChildren.Expansion expansion) {
+        private Packed(Page page, @Nullable int[] runs, @Nullable DocVector expanded, NestedChildren.Expansion expansion) {
             this.page = page;
+            this.runs = runs;
+            this.expanded = expanded;
             this.expansion = expansion;
         }
 
@@ -127,6 +192,9 @@ public final class NestedContainerPackOperator extends AbstractPageMappingToIter
         }
 
         private Block packUntilPageIsFull() {
+            if (runs != null) {
+                return packRunsUntilPageIsFull();
+            }
             try (BytesRefBlock.Builder packed = context.blockFactory().newBytesRefBlockBuilder(page.getPositionCount() - nextParent)) {
                 long bytes = 0;
                 while (hasNext() && bytes < factory.outputPageBytes()) {
@@ -137,16 +205,81 @@ public final class NestedContainerPackOperator extends AbstractPageMappingToIter
             }
         }
 
+        /**
+         * Packs each run once into a dictionary that its positions point to. A run is not split between pages: its positions
+         * after the first take no bytes.
+         */
+        private Block packRunsUntilPageIsFull() {
+            int positions = page.getPositionCount() - nextParent;
+            BytesRefBlock dictionary = null;
+            IntBlock ordinals = null;
+            Block result = null;
+            try {
+                int start = nextParent;
+                int containers = 0;
+                try (
+                    BytesRefBlock.Builder values = context.blockFactory().newBytesRefBlockBuilder(positions);
+                    IntBlock.Builder positionOrdinals = context.blockFactory().newIntBlockBuilder(positions)
+                ) {
+                    long bytes = 0;
+                    int run = -1;
+                    boolean runHasChildren = false;
+                    while (hasNext() && (bytes < factory.outputPageBytes() || runs[nextParent] == run)) {
+                        if (runs[nextParent] != run) {
+                            run = runs[nextParent];
+                            runHasChildren = hasChildren(run);
+                            if (runHasChildren) {
+                                bytes += appendChildren(values, run);
+                                containers++;
+                            }
+                        }
+                        if (runHasChildren) {
+                            positionOrdinals.appendInt(containers - 1);
+                        } else {
+                            positionOrdinals.appendNull();
+                        }
+                        nextParent++;
+                    }
+                    dictionary = values.build();
+                    ordinals = positionOrdinals.build();
+                }
+                if (containers == 0) {
+                    result = context.blockFactory().newConstantNullBlock(nextParent - start);
+                } else {
+                    BytesRefVector dictionaryVector = dictionary.asVector();
+                    dictionaryVector.incRef();
+                    result = new OrdinalBytesRefBlock(ordinals, dictionaryVector);
+                    ordinals = null;
+                }
+                return result;
+            } finally {
+                Releasables.closeExpectNoException(dictionary, ordinals);
+            }
+        }
+
         /** Appends the container of {@code parent}, or null when it has no children, and returns the bytes it takes. */
         private int packParent(BytesRefBlock.Builder packed, int parent) {
-            if (hasRowOf(parent) == false) {
-                throw new IllegalStateException("the parent at [" + parent + "] has no row");
-            }
-            if (rows.isChild(nextRow) == false) {
-                nextRow++;
+            if (hasChildren(parent) == false) {
                 packed.appendNull();
                 return 0;
             }
+            return appendChildren(packed, parent);
+        }
+
+        /** Whether {@code parent} has children. Without them, the row of nulls the expansion gives for it is used up. */
+        private boolean hasChildren(int parent) {
+            if (hasRowOf(parent) == false) {
+                throw new IllegalStateException("the parent at [" + parent + "] has no row");
+            }
+            if (rows.isChild(nextRow)) {
+                return true;
+            }
+            nextRow++;
+            return false;
+        }
+
+        /** Appends the container of the children of {@code parent} and returns the bytes it takes. */
+        private int appendChildren(BytesRefBlock.Builder packed, int parent) {
             try (CollectionContainer objects = readChildren(parent)) {
                 return CollectionContainerCodec.append(packed, objects, context.blockFactory());
             }
@@ -203,6 +336,13 @@ public final class NestedContainerPackOperator extends AbstractPageMappingToIter
             return end;
         }
 
+        private void releaseExpanded() {
+            if (expanded != null) {
+                expanded.close();
+                expanded = null;
+            }
+        }
+
         private void releaseRows() {
             if (rows != null) {
                 Releasables.closeExpectNoException(rows.fields());
@@ -212,7 +352,7 @@ public final class NestedContainerPackOperator extends AbstractPageMappingToIter
 
         @Override
         public void close() {
-            Releasables.closeExpectNoException(this::releaseRows, page, expansion);
+            Releasables.closeExpectNoException(this::releaseRows, page, expansion, this::releaseExpanded);
         }
     }
 

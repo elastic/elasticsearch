@@ -181,6 +181,13 @@ public class LuceneTopNSourceBenchmark {
     @Param({ "1", "4" })
     public int drivers;
 
+    /**
+     * {@code true} enables the data stream timestamp mapper, which lets an ascending sort on {@code @timestamp} of a match-all query
+     * read only the tail of each segment of an index sorted descending.
+     */
+    @Param({ "false", "true" })
+    public String dataStream;
+
     @Param({ "lucene", "batched" })
     public String collector;
 
@@ -193,7 +200,7 @@ public class LuceneTopNSourceBenchmark {
 
     @Setup
     public void setup() throws IOException {
-        mapperService = mapperService(mode, indexSort);
+        mapperService = mapperService(mode, indexSort, dataStream.equals("true"));
         Path path = Path.of(System.getProperty("java.io.tmpdir"), "lucene-topn-bench", indexKey());
         // Benchmark threads with the same parameters share the index
         synchronized (LuceneTopNSourceBenchmark.class) {
@@ -261,7 +268,11 @@ public class LuceneTopNSourceBenchmark {
             () -> 0,
             QueryWarnings.NOOP,
             new SharedSortBound(sorts.size()),
-            LuceneTopNSourceOperator.CollectorKind.valueOf(collector.toUpperCase(Locale.ROOT))
+            switch (collector) {
+                case "lucene" -> LuceneTopNSourceOperator.CollectorKind.LUCENE;
+                case "batched" -> LuceneTopNSourceOperator.CollectorKind.AUTO;
+                default -> throw new IllegalArgumentException("unknown collector [" + collector + "]");
+            }
         );
         // Like a node, create the operators of every driver before any of them runs
         List<SourceOperator> operators = new ArrayList<>(drivers);
@@ -285,10 +296,10 @@ public class LuceneTopNSourceBenchmark {
     }
 
     private String indexKey() {
-        return String.format(Locale.ROOT, "v%d-%s-%s-%s-%d-%d", DATA_VERSION, mode, indexSort, timestamps, segments, docs);
+        return String.format(Locale.ROOT, "v%d-%s-%s-%s-%d-%d-%s", DATA_VERSION, mode, indexSort, timestamps, segments, docs, dataStream);
     }
 
-    private static MapperService mapperService(String mode, String indexSort) {
+    private static MapperService mapperService(String mode, String indexSort, boolean dataStream) {
         Settings.Builder settings = Settings.builder()
             .put("index.number_of_replicas", 0)
             .put("index.number_of_shards", 1)
@@ -338,7 +349,8 @@ public class LuceneTopNSourceBenchmark {
             null
         );
         String mapping = """
-            {"_doc": {"properties": {"@timestamp": {"type": "date"}, "host": {"properties": {"name": {"type": "keyword"}}}}}}""";
+            {"_doc": {%s"properties": {"@timestamp": {"type": "date"}, "host": {"properties": {"name": {"type": "keyword"}}}}}}"""
+            .formatted(dataStream ? "\"_data_stream_timestamp\": {\"enabled\": true}, " : "");
         try {
             mapperService.merge("_doc", new CompressedXContent(mapping), MapperService.MergeReason.MAPPING_UPDATE);
         } catch (IOException e) {
@@ -488,18 +500,21 @@ public class LuceneTopNSourceBenchmark {
                                 for (int limit : new int[] { 1, 100, 10_000 }) {
                                     for (int drivers : new int[] { 1, 4 }) {
                                         for (String collector : List.of("lucene", "batched")) {
-                                            LuceneTopNSourceBenchmark bench = new LuceneTopNSourceBenchmark();
-                                            bench.mode = mode;
-                                            bench.indexSort = indexSort;
-                                            bench.timestamps = timestamps;
-                                            bench.segments = segments;
-                                            bench.docs = 20_000;
-                                            bench.order = order;
-                                            bench.query = query;
-                                            bench.limit = limit;
-                                            bench.drivers = drivers;
-                                            bench.collector = collector;
-                                            bench.check();
+                                            for (String dataStream : List.of("false", "true")) {
+                                                LuceneTopNSourceBenchmark bench = new LuceneTopNSourceBenchmark();
+                                                bench.mode = mode;
+                                                bench.indexSort = indexSort;
+                                                bench.timestamps = timestamps;
+                                                bench.segments = segments;
+                                                bench.docs = 20_000;
+                                                bench.order = order;
+                                                bench.query = query;
+                                                bench.limit = limit;
+                                                bench.drivers = drivers;
+                                                bench.collector = collector;
+                                                bench.dataStream = dataStream;
+                                                bench.check();
+                                            }
                                         }
                                     }
                                 }

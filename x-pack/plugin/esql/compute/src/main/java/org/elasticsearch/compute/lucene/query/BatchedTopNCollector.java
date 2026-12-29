@@ -42,17 +42,20 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.index.ComputedKeySortField;
 import org.elasticsearch.index.IndexSortParser;
 import org.elasticsearch.index.IndexSortParser.NonDecreasingKey;
+import org.elasticsearch.index.fielddata.fieldcomparator.LongValuesComparatorSource;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.NumberFieldMapper;
 import org.elasticsearch.search.sort.FieldSortBuilder;
+import org.elasticsearch.search.sort.SortAndFormats;
 import org.elasticsearch.search.sort.SortBuilder;
 import org.elasticsearch.search.sort.SortOrder;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.LongUnaryOperator;
 
 /**
@@ -169,6 +172,15 @@ final class BatchedTopNCollector implements TopNCollector {
 
     private LuceneScorer scorer;
     private LeafReaderContext leaf;
+    /**
+     * Reads only the tail of a segment that holds the top N, or {@code null}.
+     */
+    @Nullable
+    private final LongValuesComparatorSource matchTail;
+    /**
+     * The first document of the tail of {@link #leaf}, or zero.
+     */
+    private int tailStart;
     @Nullable
     private BlockLoader.ColumnAtATimeReader reader;
     /**
@@ -239,27 +251,14 @@ final class BatchedTopNCollector implements TopNCollector {
             || (fieldType instanceof NumberFieldMapper.NumberFieldType number && number.numberType() == NumberFieldMapper.NumberType.LONG);
     }
 
-    /**
-     * Whether the index sort of the shard leads with a key of the sort field that lets the collector stop early.
-     */
-    static boolean sortedOnQueryKey(ShardContext shardContext, List<SortBuilder<?>> sorts) {
-        List<LeafReaderContext> leaves = shardContext.searcher().getIndexReader().leaves();
-        if (leaves.isEmpty()) {
-            return false;
-        }
-        FieldSortBuilder sort = (FieldSortBuilder) sorts.getFirst();
-        String field = shardContext.fieldType(sort.getFieldName()).name();
-        Sort indexSort = leaves.getFirst().reader().getMetaData().sort();
-        return nonDecreasingKey(shardContext, indexSort, field, sort.order() == SortOrder.ASC, "_first".equals(sort.missing())) != null;
-    }
-
     BatchedTopNCollector(
         ShardContext shardContext,
         DriverContext driverContext,
         List<SortBuilder<?>> sorts,
         int limit,
-        @Nullable LuceneTopNCollector.SharedBound shared
-    ) {
+        @Nullable LuceneTopNCollector.SharedBound shared,
+        boolean matchesAllDocs
+    ) throws IOException {
         assert supports(shardContext, sorts, false);
         FieldSortBuilder sort = (FieldSortBuilder) sorts.getFirst();
         MappedFieldType fieldType = shardContext.fieldType(sort.getFieldName());
@@ -272,6 +271,7 @@ final class BatchedTopNCollector implements TopNCollector {
         this.missingFirst = "_first".equals(sort.missing());
         this.missingKey = missingFirst ? Long.MIN_VALUE : Long.MAX_VALUE;
         this.shared = shared;
+        this.matchTail = matchesAllDocs ? matchTail(shardContext, sorts) : null;
         this.resolution = shared != null && fieldType instanceof DateFieldMapper.DateFieldType date ? date.resolution() : null;
         this.hasPoints = fieldType.indexType().hasPoints();
         // Compacting soon after the top N fills keeps the bound tight
@@ -365,16 +365,34 @@ final class BatchedTopNCollector implements TopNCollector {
             leafKey = nonDecreasing == null ? null : nonDecreasing.key();
             leafKeyFrom = nonDecreasing == null ? Long.MIN_VALUE : nonDecreasing.from();
             points = pruningPoints(leaf.reader());
+            tailStart = matchTail == null ? 0 : Math.max(0, matchTail.matchTailStart(leaf, field, limit));
             releaseCompetitiveDocs();
             competitiveCost = leaf.reader().maxDoc();
             hasCompetitiveBound = false;
             boundChanges = 0;
             nextCompetitiveUpdate = 1;
         }
+        scorer.skipTo(tailStart);
         Long bound = effectiveBoundKey();
         if (bound != null && cannotBeatBound(leaf.reader(), bound)) {
             scorer.markAsDone();
         }
+    }
+
+    /**
+     * The comparator source of the sort if the query, which matches every document, only needs the tail of a segment for it, or
+     * {@code null}. The same sort that Lucene's collectors use decides.
+     */
+    @Nullable
+    private static LongValuesComparatorSource matchTail(ShardContext shardContext, List<SortBuilder<?>> sorts) throws IOException {
+        Optional<SortAndFormats> sort = shardContext.buildSort(sorts, true);
+        if (sort.isPresent() && sort.get().sort.getSort().length == 1) {
+            if (sort.get().sort.getSort()[0].getComparatorSource() instanceof LongValuesComparatorSource source
+                && source.isMatchTailQuery()) {
+                return source;
+            }
+        }
+        return null;
     }
 
     /**

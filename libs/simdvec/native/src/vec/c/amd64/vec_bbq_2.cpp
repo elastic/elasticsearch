@@ -59,12 +59,11 @@ static inline int64_t dotd1qN_inner_avx512(const int8_t* a, const int8_t* q, con
     return sum;
 }
 
-// 2-bit doc x 4-bit query, both doc bit planes in one pass. The doc is two contiguous planes of
-// length/2 bytes (low bit, then high bit), the query four planes of length/2 bytes. The per-lane partial
-// sums are weighted by 2^(query bit + doc bit) before a single horizontal reduction per vector, rather
-// than one per (doc plane, query plane) pair.
-static inline int64_t dotd2q4_inner_avx512(const int8_t* a, const int8_t* q, const int32_t length) {
-    constexpr int query_bits = 4;
+// Score both length/2-byte doc planes against a 2- or 4-bit query in one pass. Weight the per-lane
+// sums by 2^(query bit + doc bit) before a single horizontal reduction per vector.
+template <int query_bits>
+static inline int64_t dotd2qN_inner_avx512(const int8_t* a, const int8_t* q, const int32_t length) {
+    static_assert(query_bits == 2 || query_bits == 4);
     const int32_t bit_length = length / 2;
     __m512i lo[query_bits];
     __m512i hi[query_bits];
@@ -369,9 +368,7 @@ EXPORT int64_t vec_dotd2q2_2(
     const int8_t* query_ptr,
     const int32_t length
 ) {
-    int64_t lower = dotd1qN_inner_avx512<2>(a_ptr, query_ptr, length/2);
-    int64_t upper = dotd1qN_inner_avx512<2>(a_ptr + length/2, query_ptr, length/2);
-    return lower + (upper << 1);
+    return dotd2qN_inner_avx512<2>(a_ptr, query_ptr, length);
 }
 
 EXPORT void vec_dotd2q2_bulk_2(
@@ -380,7 +377,7 @@ EXPORT void vec_dotd2q2_bulk_2(
     const int32_t length,
     const int32_t count,
     f32_t* results) {
-    dotd2q_inner_bulk<int8_t, sequential_mapper, dotd1qN_inner_avx512<2>>(a, query, length, length, NULL, count, results);
+    dotd2q_inner_bulk<int8_t, sequential_mapper, dotd2qN_inner_avx512<2>>(a, query, length, length, NULL, count, results);
 }
 
 EXPORT void vec_dotd2q2_bulk_masked_2(
@@ -392,7 +389,7 @@ EXPORT void vec_dotd2q2_bulk_masked_2(
     const int32_t count,
     f32_t* results) {
     const int32_t block_mask = clamp_mask(mask, count);
-    dotd2q_inner_bulk<int8_t, masked_mapper, dotd1qN_inner_avx512<2>, masked_output>(
+    dotd2q_inner_bulk<int8_t, masked_mapper, dotd2qN_inner_avx512<2>, masked_output>(
         a, query, length, pitch, &block_mask, __builtin_popcount((uint32_t)block_mask), results);
 }
 
@@ -402,7 +399,7 @@ EXPORT void vec_dotd2q2_bulk_sparse_2(
     const int32_t length,
     const int32_t count,
     f32_t* results) {
-    dotd2q_inner_bulk<const int8_t*, sparse_mapper, dotd1qN_inner_avx512<2>>
+    dotd2q_inner_bulk<const int8_t*, sparse_mapper, dotd2qN_inner_avx512<2>>
         ((const int8_t* const*)addresses, query, length, 0, NULL, count, results);
 }
 
@@ -411,7 +408,7 @@ EXPORT int64_t vec_dotd2q4_2(
     const int8_t* query_ptr,
     const int32_t length
 ) {
-    return dotd2q4_inner_avx512(a_ptr, query_ptr, length);
+    return dotd2qN_inner_avx512<4>(a_ptr, query_ptr, length);
 }
 
 EXPORT void vec_dotd2q4_bulk_2(
@@ -420,7 +417,7 @@ EXPORT void vec_dotd2q4_bulk_2(
     const int32_t length,
     const int32_t count,
     f32_t* results) {
-    dotd_striped_inner_bulk<int8_t, sequential_mapper, dotd2q4_inner_avx512>(a, query, length, length, NULL, count, results);
+    dotd_striped_inner_bulk<int8_t, sequential_mapper, dotd2qN_inner_avx512<4>>(a, query, length, length, NULL, count, results);
 }
 
 EXPORT void vec_dotd2q4_bulk_masked_2(
@@ -432,7 +429,7 @@ EXPORT void vec_dotd2q4_bulk_masked_2(
     const int32_t count,
     f32_t* results) {
     const int32_t block_mask = clamp_mask(mask, count);
-    dotd_striped_inner_bulk<int8_t, masked_mapper, dotd2q4_inner_avx512, masked_output>(
+    dotd_striped_inner_bulk<int8_t, masked_mapper, dotd2qN_inner_avx512<4>, masked_output>(
         a, query, length, pitch, &block_mask, __builtin_popcount((uint32_t)block_mask), results);
 }
 
@@ -442,7 +439,7 @@ EXPORT void vec_dotd2q4_bulk_sparse_2(
     const int32_t length,
     const int32_t count,
     f32_t* results) {
-    dotd_striped_inner_bulk<const int8_t*, sparse_mapper, dotd2q4_inner_avx512>
+    dotd_striped_inner_bulk<const int8_t*, sparse_mapper, dotd2qN_inner_avx512<4>>
         ((const int8_t* const*)addresses, query, length, 0, NULL, count, results);
 }
 

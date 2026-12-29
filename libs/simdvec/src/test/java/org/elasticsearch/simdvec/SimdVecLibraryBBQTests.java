@@ -106,6 +106,20 @@ public class SimdVecLibraryBBQTests extends SimdVecLibraryTests {
         }
     }
 
+    public void testMaxDotProduct() {
+        assumeTrue(notSupportedMsg(), supported());
+        // Set every bit plane to one to exercise the maximum per-byte sum before the SIMD reduction.
+        var doc = new byte[size];
+        var query = new byte[size];
+        Arrays.fill(doc, maxIndexValue);
+        Arrays.fill(query, maxQueryValue);
+        int docBytes = BBQTestUtils.numBytes(size, type.dataBits());
+        var docSegment = arena.allocate(docBytes).copyFrom(MemorySegment.ofArray(packDoc(doc)));
+        var querySegment = arena.allocate(queryBytes(size)).copyFrom(MemorySegment.ofArray(packQuery(query)));
+        long expected = (long) size * maxIndexValue * maxQueryValue;
+        assertEquals(expected, nativeSimilarity(docSegment, querySegment, docBytes));
+    }
+
     private record TestData(
         byte[] unpackedQueryVector,
         byte[] queryVector,

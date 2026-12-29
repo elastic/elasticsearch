@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
-import org.elasticsearch.Build;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.index.IndexRequest;
@@ -104,7 +103,6 @@ public class EqlCommandIT extends AbstractEsqlIntegTestCase {
 
     @Before
     public void setupIndex() {
-        assumeTrue("EQL command is snapshot-only", Build.current().isSnapshot());
         assertAcked(
             client().admin()
                 .indices()
@@ -191,14 +189,14 @@ public class EqlCommandIT extends AbstractEsqlIntegTestCase {
         try (EsqlQueryResponse resp = run(query)) {
             assertColumnNames(
                 resp.columns(),
-                List.of("_sequence", "_sequence_stage", "join_keys", "@timestamp", "event.category", "process.name", "process.pid")
+                List.of("_sequence", "_sequence_stage", "_join_keys", "@timestamp", "event.category", "process.name", "process.pid")
             );
             assertColumnTypes(resp.columns(), List.of("long", "integer", "keyword", "date", "keyword", "keyword", "long"));
 
             List<List<Object>> rows = getValuesList(resp);
             assertThat(rows, hasSize(2)); // one sequence, two events (process then network), unnested
 
-            // Row 0: the process event (stage 0). join_keys is the pid the sequence matched on.
+            // Row 0: the process event (stage 0). _join_keys is the pid the sequence matched on.
             assertEquals(0L, rows.get(0).get(0));
             assertEquals(0, rows.get(0).get(1));
             assertEquals("100", Objects.toString(rows.get(0).get(2)));
@@ -247,6 +245,7 @@ public class EqlCommandIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testProfileCountsEveryEqlPage() {
+        assumeTrue("requires query pragmas", canUseQueryPragmas());
         QueryPragmas onePerPage = new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), 1).build());
         String query = "EQL " + INDEX + " \"sequence by process.pid [process where true] [network where true]\"";
         try (EsqlQueryResponse resp = run(syncEsqlQueryRequest(query).profile(true).pragmas(onePerPage))) {
@@ -323,6 +322,7 @@ public class EqlCommandIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testRowsConvertedOneRowPerPageMatchTheDefaultPages() {
+        assumeTrue("requires query pragmas", canUseQueryPragmas());
         QueryPragmas onePerPage = new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), 1).build());
         String sequence = "\"sequence by process.pid [process where true] [network where true]\"";
         for (String query : List.of(
@@ -520,9 +520,10 @@ public class EqlCommandIT extends AbstractEsqlIntegTestCase {
             VerificationException.class,
             () -> run("EQL " + INDEX + " \"process where between(process.name) == \\\"x\\\"\"").close()
         );
-        assertThat(e.getMessage(), startsWith("line 1:1: EQL query failed: line 1:"));
-        assertThat(e.getMessage(), containsString(" of the EQL query: "));
-        assertThat(e.getMessage(), containsString("[between]"));
+        assertThat(
+            e.getMessage(),
+            equalTo("line 1:1: EQL query failed: line 1:15 of the EQL query: error building [between]: expects three or four arguments")
+        );
     }
 
     public void testSeveralEqlProblemsAreListedOnePerLine() {

@@ -81,6 +81,12 @@ public interface ExternalByteCache {
         return loaded;
     }
 
+    /**
+     * Records bytes fetched from source storage for a metadata entry independently of cache
+     * admission (for example, when the fetched bytes exceed {@link #maxEntryBytes()}).
+     */
+    default void recordMetadataBytesFromSource(@Nullable FooterByteCache.Key key, long bytes) {}
+
     /** Clears cached entries (primarily for test isolation). */
     default void invalidateAll() {}
 
@@ -104,6 +110,15 @@ public interface ExternalByteCache {
      * {@link FooterByteCache} adapter), or {@code false} when backed by external/SSD storage.
      */
     default boolean isHeapBacked() {
+        return false;
+    }
+
+    /**
+     * Returns {@code true} when this store is experiencing asynchronous write pressure (such as
+     * queued/in-flight write saturation or recent pinned-wrap drops / write I/O failures) and
+     * background warming should back off.
+     */
+    default boolean isUnderWritePressure() {
         return false;
     }
 

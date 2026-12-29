@@ -3613,4 +3613,58 @@ public class ExternalSliceQueueTests extends ESTestCase {
             worker.join(5000);
         }
     }
+
+    public void testNextSplitsForBrokerPreferringWindowAndWorkStealing() {
+        FileSplit s1 = fileSplit("s3://bucket/w1.parquet");
+        FileSplit s2 = fileSplit("s3://bucket/w2.parquet");
+        FileSplit s3 = fileSplit("s3://bucket/w3.parquet");
+        FileSplit s4 = fileSplit("s3://bucket/w4.parquet");
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(s1, s2, s3, s4), continuation("tok-w"));
+
+        // Prefer s3 only within window=3; fills remaining slot FIFO from head (s1).
+        List<ExternalSplit> first = queue.nextSplitsForBrokerPreferring(2, s -> s == s3, 3, 2);
+        assertEquals(List.of(s3, s1), first);
+
+        // Next pull prefers s4 (beyond window=1), so work-steals head (s2).
+        List<ExternalSplit> second = queue.nextSplitsForBrokerPreferring(1, s -> s == s4, 1, 2);
+        assertEquals(List.of(s2), second);
+        assertEquals(List.of(s4), queue.nextSplitsForBrokerPreferring(2, s -> false, 2, 2));
+    }
+
+    public void testNextSplitsForBrokerPreferringHeadSkipBudgetReleasesLease() {
+        FileSplit head = fileSplit("s3://bucket/head.parquet");
+        FileSplit pref1 = fileSplit("s3://bucket/pref1.parquet");
+        FileSplit pref2 = fileSplit("s3://bucket/pref2.parquet");
+        FileSplit pref3 = fileSplit("s3://bucket/pref3.parquet");
+        AtomicInteger page1Released = new AtomicInteger();
+        ListingContinuation cont = continuation("tok-h", null, page1Released::incrementAndGet);
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(head, pref1, pref2, pref3), cont, 0, 0);
+
+        // Skip budget = 2: first two pulls may bypass head for preferred splits.
+        assertEquals(List.of(pref1), queue.nextSplitsForBrokerPreferring(1, s -> s != head, 4, 2));
+        assertEquals(0, page1Released.get());
+        assertEquals(List.of(pref2), queue.nextSplitsForBrokerPreferring(1, s -> s != head, 4, 2));
+        assertEquals(0, page1Released.get());
+
+        // Third pull hits head skip budget -> MUST take head unconditionally.
+        assertEquals(List.of(head), queue.nextSplitsForBrokerPreferring(1, s -> s != head, 4, 2));
+        assertEquals(0, page1Released.get());
+
+        // Draining the last split immediately releases the page lease and zeroes residentFiles.
+        assertEquals(List.of(pref3), queue.nextSplitsForBrokerPreferring(1, s -> s != head, 4, 2));
+        assertEquals(1, page1Released.get());
+        assertEquals(0, queue.residentFiles());
+    }
+
+    public void testNextSplitsForBrokerPreferringIgnoresRankedTopNOrder() {
+        FileSplit low = splitWithLongRange("s3://bucket/low.parquet", "value", 1, 10);
+        FileSplit mid = splitWithLongRange("s3://bucket/mid.parquet", "value", 20, 30);
+        FileSplit high = splitWithLongRange("s3://bucket/high.parquet", "value", 100, 200);
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(low, mid, high), continuation("tok-topn"));
+        queue.reorder(SplitThresholdSkip.bestFirstOrder("value", ElementType.LONG, false, false));
+
+        // Even though predicate prefers `low`, ranked TopN queue must preserve best-first [high, mid, low].
+        List<ExternalSplit> taken = queue.nextSplitsForBrokerPreferring(3, s -> s == low, 3, 2);
+        assertEquals(List.of(high, mid, low), taken);
+    }
 }

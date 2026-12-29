@@ -839,7 +839,9 @@ final class FileSourceFactory implements ExternalSourceFactory {
             public void onResponse(SplitDiscoveryResult result) {
                 final SplitDiscoveryResult coalesced;
                 try {
-                    coalesced = queue.hasPagedStatsFold() ? result : coalesceRefillPage(result, queue.coalesceFloor());
+                    coalesced = queue.hasPagedStatsFold()
+                        ? result
+                        : coalesceRefillPage(result, queue.coalesceFloor(), queue.affinityNodeIds());
                 } catch (Throwable t) {
                     try {
                         Releasables.close(result.planningReservation());
@@ -1046,10 +1048,19 @@ final class FileSourceFactory implements ExternalSourceFactory {
      * keeps {@code floor = 0} so listing order is preserved.
      */
     static SplitDiscoveryResult coalesceRefillPage(SplitDiscoveryResult result, int floor) {
+        return coalesceRefillPage(result, floor, List.of());
+    }
+
+    /**
+     * Per-page coalescing for a reducing scan, bucketing splits by HRW owner from
+     * {@code affinityNodeIds} when non-empty so every child of a {@link CoalescedSplit} shares
+     * one preferred owner.
+     */
+    static SplitDiscoveryResult coalesceRefillPage(SplitDiscoveryResult result, int floor, List<String> affinityNodeIds) {
         if (floor < 1 || SplitCoalescer.shouldCoalesce(result.splits().size()) == false) {
             return result;
         }
-        return result.withSplits(SplitCoalescer.coalesce(result.splits(), floor));
+        return result.withSplits(SplitCoalescer.coalesce(result.splits(), floor, affinityNodeIds));
     }
 
     private static <T> void runPagedIo(

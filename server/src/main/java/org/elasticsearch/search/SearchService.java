@@ -82,6 +82,7 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.query.Rewriteable;
 import org.elasticsearch.index.query.SearchExecutionContext;
+import org.elasticsearch.index.search.stats.CoordinatorSearchLoad;
 import org.elasticsearch.index.shard.GlobalCheckpointListeners;
 import org.elasticsearch.index.shard.IndexEventListener;
 import org.elasticsearch.index.shard.IndexShard;
@@ -140,6 +141,7 @@ import org.elasticsearch.search.rank.feature.RankFeatureResult;
 import org.elasticsearch.search.rank.feature.RankFeatureShardPhase;
 import org.elasticsearch.search.rank.feature.RankFeatureShardRequest;
 import org.elasticsearch.search.rescore.RescorerBuilder;
+import org.elasticsearch.search.scheduling.CoordinatorQueryLoad;
 import org.elasticsearch.search.scheduling.FailedSearchLoadHeader;
 import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.search.scheduling.QueryScheduler;
@@ -2577,6 +2579,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
 
     private static void checkKeepAliveLimit(long keepAlive, long maxKeepAlive) {
         if (keepAlive > maxKeepAlive) {
+            // QuerySnapshots in ES|QL parses this message to learn the cap. Keep them in sync.
             throw new IllegalArgumentException(
                 "Keep alive for request ("
                     + TimeValue.timeValueMillis(keepAlive)
@@ -3143,25 +3146,35 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 CanMatchShardResponse canMatchShardResponse = canMatch(canMatchContext, true);
                 responses.add(new CanMatchNodeResponse.ResponseOrFailure(canMatchShardResponse));
 
-                if (searchRequestAttributes == null) {
-                    // Do an initial extraction of the search request attributes which should mostly be the same across shards
-                    searchRequestAttributes = SearchRequestAttributesExtractor.extractAttributes(
-                        shardSearchRequest,
-                        canMatchContext.getTimeRangeFilterFromMillis(),
-                        shardSearchRequest.nowInMillis()
-                    );
-                } else if (canMatchContext.getTimeRangeFilterFromMillis() != null
-                    && searchRequestAttributes.containsKey(TIME_RANGE_FILTER_FROM_ATTRIBUTE) == false) {
-                        // Add in the time_range_filter_from attribute if it was missing before due to skipped empty shards
-                        SearchRequestAttributesExtractor.addTimeRangeAttribute(
+                // search metrics leave out system indices
+                if (indexService.getMetadata().isSystem() == false) {
+                    if (searchRequestAttributes == null) {
+                        // Do an initial extraction of the search request attributes which should mostly be the same across shards
+                        searchRequestAttributes = SearchRequestAttributesExtractor.extractAttributes(
+                            shardSearchRequest,
                             canMatchContext.getTimeRangeFilterFromMillis(),
-                            shardSearchRequest.nowInMillis(),
+                            shardSearchRequest.nowInMillis()
+                        );
+                    } else {
+                        // The shards of a node can belong to different indices
+                        SearchRequestAttributesExtractor.addTargetAttribute(
+                            shardSearchRequest.shardId().getIndexName(),
                             searchRequestAttributes
                         );
+                        if (canMatchContext.getTimeRangeFilterFromMillis() != null
+                            && searchRequestAttributes.containsKey(TIME_RANGE_FILTER_FROM_ATTRIBUTE) == false) {
+                            // Add in the time_range_filter_from attribute if it was missing before due to skipped empty shards
+                            SearchRequestAttributesExtractor.addTimeRangeAttribute(
+                                canMatchContext.getTimeRangeFilterFromMillis(),
+                                shardSearchRequest.nowInMillis(),
+                                searchRequestAttributes
+                            );
+                        }
                     }
 
-                indexShard.getSearchOperationListener()
-                    .onCanMatchPhase(searchRequestAttributes, System.nanoTime() - shardCanMatchStartTimeInNanos);
+                    indexShard.getSearchOperationListener()
+                        .onCanMatchPhase(searchRequestAttributes, System.nanoTime() - shardCanMatchStartTimeInNanos);
+                }
             } catch (Exception e) {
                 responses.add(new CanMatchNodeResponse.ResponseOrFailure(e));
             }
@@ -3460,6 +3473,18 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
 
     public IndicesService getIndicesService() {
         return indicesService;
+    }
+
+    /**
+     * An executor on {@code delegate} for the coordination work of the query of {@code task}. The time the query waits for it goes to
+     * {@code load}, and the shard tasks of the query on this node do not report it again.
+     */
+    public Executor coordinatorExecutor(Task task, Executor delegate, CoordinatorQueryLoad load) {
+        return queryScheduler.executor(new TaskId(clusterService.localNode().getId(), task.getId()), delegate, load, new QueryLoad());
+    }
+
+    public CoordinatorSearchLoad coordinatorSearchLoad() {
+        return indicesService.coordinatorSearchLoad();
     }
 
     /**

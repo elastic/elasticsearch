@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_tdigest.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_TDIGEST function
 :class: text-center
 :::
+
+```esql
+TO_TDIGEST(field)
+```
 
 
 :::{include} ../parameters/to_tdigest.md

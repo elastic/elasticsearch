@@ -29,7 +29,8 @@ import org.elasticsearch.xcontent.Text;
  * cursor moves on.
  *
  * <p>A cursor that has to come back to where it stands, to read a row again or to read ahead, {@link #copy() copies} itself:
- * a copy carries the cursor's decoding state, so it costs the same whatever the column's encoding.
+ * a copy carries the cursor's decoding state, so it costs the same whatever the column's encoding. Such a copy also marks where
+ * a {@link #slice slice} of the column starts.
  *
  * <h2>Usage</h2>
  *
@@ -140,6 +141,37 @@ public abstract class EscfColumnCursor {
     /** An independent cursor standing where this one stands, which takes constant time whatever the column's encoding. */
     public abstract EscfColumnCursor copy();
 
+    /**
+     * Returns a view over the column's rows from the first one up to, not including, the one this cursor is on, sharing the
+     * column's data. A cursor past the last row slices to the end of the column; one that has not moved yet cannot start or end a
+     * slice.
+     */
+    public final EscfColumn slice() {
+        if (row < 0) {
+            throw new IllegalStateException("cannot slice up to an ESCF column cursor that has not moved yet");
+        }
+        return column.sliceInternal(null, this);
+    }
+
+    /**
+     * Like {@link #slice()} but starts at the row {@code start} is on. To cut a window, {@link #copy()} the cursor where the window
+     * starts, move the cursor to where it ends and slice from the copy; the cursor then stands at the start of the next window.
+     *
+     * @param start a cursor of the same column that has moved and is not past this one
+     */
+    public final EscfColumn slice(EscfColumnCursor start) {
+        if (start.column != column) {
+            throw new IllegalArgumentException("cannot slice a column from a cursor of another column");
+        }
+        if (start.row < 0) {
+            throw new IllegalArgumentException("cannot slice from an ESCF column cursor that has not moved yet");
+        }
+        if (start.row > row) {
+            throw new IllegalArgumentException("cannot slice from row [" + start.row + "] back to row [" + row + "]");
+        }
+        return column.sliceInternal(start, this);
+    }
+
     /** The row the cursor is on, which the readers decode; throws when the cursor is not on a row. */
     final int current() {
         if (row < 0 || row >= column.docCount) {
@@ -220,7 +252,18 @@ public abstract class EscfColumnCursor {
      * memory, or a copy of their own for a value that spans pages, so they must not be modified but can be held on to as long as
      * the column lives.
      */
-    public BytesRef binaryValue(BytesRef scratch) {
+    public final BytesRef binaryValue(BytesRef scratch) {
+        return binaryValue(scratch, true);
+    }
+
+    /**
+     * As {@link #binaryValue(BytesRef)}, for callers that may not need to hold on to the bytes.
+     *
+     * @param retainValues {@code false} if the caller is done with the bytes before it reads another value from this cursor: a value
+     *                     that spans pages then goes into a buffer the cursor reuses rather than into a new array. {@code true}
+     *                     gives the guarantee of {@link #binaryValue(BytesRef)}.
+     */
+    public BytesRef binaryValue(BytesRef scratch, boolean retainValues) {
         throw notA("binary");
     }
 

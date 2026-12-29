@@ -468,6 +468,12 @@ public interface EsqlBaseParserVisitor<T> extends ParseTreeVisitor<T> {
    */
   T visitRerankCommand(EsqlBaseParser.RerankCommandContext ctx);
   /**
+   * Visit a parse tree produced by {@link EsqlBaseParser#decisionCommand}.
+   * @param ctx the parse tree
+   * @return the visitor result
+   */
+  T visitDecisionCommand(EsqlBaseParser.DecisionCommandContext ctx);
+  /**
    * Visit a parse tree produced by {@link EsqlBaseParser#completionCommand}.
    * @param ctx the parse tree
    * @return the visitor result

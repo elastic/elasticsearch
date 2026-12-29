@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/to_degrees.svg
-:alt: Embedded
+:alt: Syntax diagram for the TO_DEGREES function
 :class: text-center
 :::
+
+```esql
+TO_DEGREES(number)
+```
 
 
 :::{include} ../parameters/to_degrees.md

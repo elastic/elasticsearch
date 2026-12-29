@@ -11,6 +11,7 @@ import org.apache.logging.log4j.Level;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.data.DocVector;
+import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexVersion;
@@ -89,6 +90,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.compute.operator.topn.TopNOperator.InputOrdering.SORTED;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -632,27 +634,74 @@ public class PlanFetchTests extends ESTestCase {
     }
 
     /**
-     * With {@code AUTO}, a {@code FORK} stays eager: its cost is not modeled yet. The rule logs why at debug level.
+     * With {@code AUTO}, a {@code FORK} whose fetch loads {@code _source} gets the fetch phase, also over one shard. The
+     * data node cuts the rows of each branch, but only the coordinator drops the rows the cut after the merge doesn't keep.
      */
-    @TestLogging(value = "org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch.PlanFetch:DEBUG", reason = "asserts the DEBUG event")
-    public void testAutoKeepsAForkEager() {
+    public void testAutoFetchesAForkThatLoadsTheSourceOfOneShard() {
         assumeQuerySnapshot();
         String query = "FROM employees METADATA _source" + FORK_BRANCHES + " | SORT hire_date DESC | LIMIT 10 | KEEP first_name, _source";
+        FetchExec fetch = single(plan(employeesWithShards(1), query, AUTO, configuration(Settings.EMPTY)), FetchExec.class);
+        assertThat(names(fetch.fetchedAttributes()), containsInAnyOrder("first_name", "_source"));
+    }
+
+    /**
+     * With {@code AUTO}, a {@code FUSE} whose fetch loads a {@code text} field gets the fetch phase. The round trip is paid
+     * anyway, so the fetch loads the other columns too.
+     */
+    public void testAutoFetchesAFuseThatLoadsAText() {
+        assumeQuerySnapshot();
+        String query = "FROM books METADATA _id, _index, _score"
+            + " | FORK (WHERE year > 1900 | SORT year DESC | LIMIT 50) (WHERE year < 2000 | SORT year DESC | LIMIT 50)"
+            + " | FUSE | SORT _score DESC | LIMIT 10 | KEEP title, book_no, _score";
+        FetchExec fetch = single(plan(books(), query, AUTO, configuration(Settings.EMPTY)), FetchExec.class);
+        assertThat(namesAndTypes(fetch.fetchedAttributes()), containsInAnyOrder("title:TEXT", "book_no:KEYWORD"));
+    }
+
+    /**
+     * With {@code AUTO}, a {@code FORK} whose fetch loads neither {@code _source} nor a {@code text} field saves too little
+     * to pay for the round trip. The rule logs why at debug level.
+     */
+    @TestLogging(value = "org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch.PlanFetch:DEBUG", reason = "asserts the DEBUG event")
+    public void testAutoKeepsAForkWithoutSourceOrTextEager() {
+        assumeQuerySnapshot();
+        String query = "FROM employees" + FORK_BRANCHES + " | SORT hire_date DESC | LIMIT 10 | KEEP first_name, emp_no, hire_date";
         MockLog.assertThatLogger(
-            () -> assertEager(plan(employeesWithShards(3), query, AUTO, configuration(Settings.EMPTY))),
+            () -> assertEager(plan(query, AUTO)),
             PlanFetch.class,
             new MockLog.SeenEventExpectation(
-                "a fork",
+                "no large column",
                 PlanFetch.class.getCanonicalName(),
                 Level.DEBUG,
-                "fetch phase not planned: the cost of the fetch phase of a [FORK] is not modeled yet"
+                "fetch phase not planned: the fetch loads no [_source] or [text] field, so it saves too little to pay for its round trip"
             )
         );
-        assertThat(
-            "the plan can use the fetch phase",
-            plan(employeesWithShards(3), query, ALWAYS, configuration(Settings.EMPTY)).collect(FetchExec.class),
-            hasSize(1)
+        assertThat("the plan can use the fetch phase", plan(query, ALWAYS).collect(FetchExec.class), hasSize(1));
+    }
+
+    /**
+     * With {@code AUTO}, the branches of a {@code FORK} must keep at least twice the rows of the cut after the merge, so
+     * that the cut drops at least half of them. One row less keeps the plan eager.
+     */
+    @TestLogging(value = "org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch.PlanFetch:DEBUG", reason = "asserts the DEBUG event")
+    public void testAutoNeedsBranchesThatKeepTwiceTheRowsOfTheCut() {
+        assumeQuerySnapshot();
+        String query = "FROM employees METADATA _source"
+            + " | FORK (WHERE salary > 1000 | SORT hire_date DESC | LIMIT 10) (WHERE languages > 2 | SORT hire_date DESC | LIMIT %s)"
+            + " | SORT hire_date DESC | LIMIT 10 | KEEP _source";
+        String fewer = Strings.format(query, 9);
+        MockLog.assertThatLogger(
+            () -> assertEager(plan(fewer, AUTO)),
+            PlanFetch.class,
+            new MockLog.SeenEventExpectation(
+                "few branch rows",
+                PlanFetch.class.getCanonicalName(),
+                Level.DEBUG,
+                "fetch phase not planned: the branches of the [FORK] keep [19] rows, fewer than twice the [10] rows of the cut,"
+                    + " so the fetch saves too little to pay for its round trip"
+            )
         );
+        assertThat("the plan can use the fetch phase", plan(fewer, ALWAYS).collect(FetchExec.class), hasSize(1));
+        assertThat("twice is enough", plan(Strings.format(query, 10), AUTO).collect(FetchExec.class), hasSize(1));
     }
 
     /**
@@ -1113,15 +1162,19 @@ public class PlanFetchTests extends ESTestCase {
         assertThat("the same branches over one index get the fetch phase", applyTo(sameIndices).collect(Fetch.class), hasSize(1));
     }
 
-    /** Rows from a remote cluster cannot be fetched yet, so a branch over one keeps the plan eager. */
-    public void testAForkBranchOverARemoteClusterStaysEager() {
+    /** The branches of a {@code FORK} may read remote clusters, if every branch reads the same ones. */
+    public void testAForkOverARemoteClusterFetches() {
         assumeQuerySnapshot();
         Attribute firstName = field("first_name", DataType.KEYWORD);
         Attribute sort = field("sort", DataType.LONG);
         List<Attribute> output = List.of(firstName, sort);
-        EsRelation remote = relation("idx", output, Map.of("remote", List.of("idx")));
-        LogicalPlan plan = forkPlan(firstName, sort, List.of(remote, remote));
-        assertThat(applyTo(plan), sameInstance(plan));
+        EsRelation both = relation("idx", output, Map.of("", List.of("idx"), "remote", List.of("idx")));
+        Fetch fetch = single(applyTo(forkPlan(firstName, sort, List.of(both, both))), Fetch.class);
+        assertThat(fetch.originalIndices().keySet(), containsInAnyOrder("", "remote"));
+
+        EsRelation remoteOnly = relation("idx", output, Map.of("remote", List.of("idx")));
+        LogicalPlan otherClusters = forkPlan(firstName, sort, List.of(both, remoteOnly));
+        assertThat(applyTo(otherClusters), sameInstance(otherClusters));
     }
 
     /** An aggregation before the cut builds each row from several documents, so no row has one {@code _doc}. */
@@ -1233,10 +1286,70 @@ public class PlanFetchTests extends ESTestCase {
         assertThat(names(fetch.child().output()), equalTo(List.of("_doc", "unmapped_kw", "sort")));
     }
 
-    /** Rows from a remote cluster cannot be fetched yet, the plan stays eager. */
-    public void testRemoteClusterStaysEager() {
-        LogicalPlan plan = topNPlan(List.of(field("first_name", DataType.KEYWORD)), Map.of("remote", List.of("idx")));
-        assertThat(applyTo(plan), sameInstance(plan));
+    /**
+     * A fetch from a remote cluster carries the index expressions of every cluster it reads. A cluster without a matching index
+     * has no document to fetch.
+     */
+    public void testFetchesFromRemoteClusters() {
+        assumeQuerySnapshot();
+        Map<String, List<String>> concreteIndices = Map.of("", List.of("idx"), "remote", List.of("idx"), "empty", List.of());
+        LogicalPlan plan = applyTo(topNPlan(List.of(field("first_name", DataType.KEYWORD)), concreteIndices));
+        Fetch fetch = single(plan, Fetch.class);
+        assertThat(names(fetch.fetchedAttributes()), equalTo(List.of("first_name")));
+        assertThat(fetch.originalIndices(), equalTo(Map.of("", List.of("idx"), "remote", List.of("idx"))));
+        assertTrue("the documents name the readers of the snapshot", QuerySnapshots.needed(plan, TransportVersion.current()));
+    }
+
+    /**
+     * Every node of every cluster takes part in a fetch across clusters. One that is too old keeps the plan eager. A fetch from
+     * the local cluster doesn't need the newer version.
+     */
+    public void testAFetchFromARemoteClusterNeedsEveryNodeToSupportIt() {
+        assumeQuerySnapshot();
+        List<Attribute> returned = List.of(field("first_name", DataType.KEYWORD));
+        TransportVersion tooOld = TransportVersionUtils.getPreviousVersion(PlanFetch.REMOTE_MINIMUM);
+        LogicalPlan remote = topNPlan(returned, Map.of("remote", List.of("idx")));
+        assertThat(applyTo(remote, ALWAYS, tooOld), sameInstance(remote));
+        assertThat(applyTo(remote, ALWAYS, PlanFetch.REMOTE_MINIMUM).collect(Fetch.class), hasSize(1));
+        LogicalPlan local = topNPlan(returned, Map.of("", List.of("idx")));
+        assertThat(applyTo(local, ALWAYS, tooOld).collect(Fetch.class), hasSize(1));
+    }
+
+    /** Only a query that can fetch from a remote cluster pays for the names its snapshot opens on. */
+    public void testOnlyThePragmaMayFetchFromARemoteCluster() {
+        assumeQuerySnapshot();
+        for (String from : List.of("remote:idx", "idx,remote:idx", "*:idx", "(FROM idx), (FROM remote:idx)")) {
+            LogicalPlan query = TEST_PARSER.parseQuery("FROM " + from + " | SORT a | LIMIT 10");
+            assertTrue(from, PlanFetch.mayFetchFromARemoteCluster(query, randomFrom(FetchPhaseMode.values()), true));
+            assertFalse(from, PlanFetch.mayFetchFromARemoteCluster(query, randomFrom(FetchPhaseMode.values()), false));
+            assertFalse(from, PlanFetch.mayFetchFromARemoteCluster(query, FetchPhaseMode.AUTO, null));
+        }
+        LogicalPlan local = TEST_PARSER.parseQuery("FROM idx | SORT a | LIMIT 10");
+        assertFalse(PlanFetch.mayFetchFromARemoteCluster(local, FetchPhaseMode.ALWAYS, true));
+    }
+
+    /** With {@code AUTO}, a query across clusters stays eager, also one that loads {@code _source}. */
+    public void testAutoKeepsARemoteClusterEager() {
+        assumeQuerySnapshot();
+        Attribute source = new MetadataAttribute(Source.EMPTY, "_source", DataType.SOURCE, false);
+        LogicalPlan remote = topNPlan(List.of(source), Map.of("", List.of("idx"), "remote", List.of("idx")));
+        assertThat(applyTo(remote, AUTO, TransportVersion.current()), sameInstance(remote));
+        assertThat("the plan can use the fetch phase", applyTo(remote).collect(Fetch.class), hasSize(1));
+    }
+
+    /** With {@code AUTO}, a {@code FORK} across clusters stays eager, also one that gets the fetch phase over local indices. */
+    public void testAutoKeepsAForkOverARemoteClusterEager() {
+        assumeQuerySnapshot();
+        Attribute text = field("title", DataType.TEXT);
+        Attribute sort = field("sort", DataType.LONG);
+        List<Attribute> output = List.of(text, sort);
+        EsRelation local = relation("idx", output, Map.of("", List.of("idx")));
+        LogicalPlan localFork = forkPlan(text, sort, List.of(local, local));
+        assertThat(applyTo(localFork, AUTO, TransportVersion.current()).collect(Fetch.class), hasSize(1));
+
+        EsRelation both = relation("idx", output, Map.of("", List.of("idx"), "remote", List.of("idx")));
+        LogicalPlan remoteFork = forkPlan(text, sort, List.of(both, both));
+        assertThat(applyTo(remoteFork, AUTO, TransportVersion.current()), sameInstance(remoteFork));
     }
 
     /** A local TopN only cuts the rows of one node, so it doesn't pick the global winners the fetch loads. */
@@ -1342,16 +1455,13 @@ public class PlanFetchTests extends ESTestCase {
         assertThat(plan(query, ALWAYS, configuration, PlanFetch.SNAPSHOT_MINIMUM).collect(FetchExec.class), hasSize(1));
     }
 
-    /** A {@code FORK} that fetches takes the query's snapshot. The same {@code FORK} loading every column eagerly doesn't. */
+    /** A {@code FORK} that fetches takes the query's snapshot. The fetch after a plain {@code TopN} doesn't. */
     public void testAForkThatFetchesNeedsASnapshot() {
         assumeQuerySnapshot();
         String query = "FROM employees" + FORK_BRANCHES + " | SORT hire_date DESC | LIMIT 10 | KEEP first_name, emp_no, hire_date";
         LogicalPlan fetched = logicalPlan(query, ALWAYS);
         assertThat(fetched.collect(Fetch.class), hasSize(1));
         assertTrue(QuerySnapshots.needed(fetched, TransportVersion.current()));
-        LogicalPlan eager = logicalPlan(query, DISABLED);
-        assertThat(eager.collect(Fetch.class), empty());
-        assertFalse(QuerySnapshots.needed(eager, TransportVersion.current()));
         LogicalPlan topN = logicalPlan(BASIC, ALWAYS);
         assertThat(topN.collect(Fetch.class), hasSize(1));
         assertFalse("the fetch after a plain TopN keeps its own contexts", QuerySnapshots.needed(topN, TransportVersion.current()));
@@ -1519,11 +1629,15 @@ public class PlanFetchTests extends ESTestCase {
     }
 
     private static LogicalPlan applyTo(LogicalPlan plan) {
+        return applyTo(plan, ALWAYS, TransportVersion.current());
+    }
+
+    private static LogicalPlan applyTo(LogicalPlan plan, EsqlFlags flags, TransportVersion minimumVersion) {
         LogicalOptimizerContext context = new LogicalOptimizerContext(
             configuration(Settings.EMPTY),
             FoldContext.small(),
-            TransportVersion.current(),
-            ALWAYS
+            minimumVersion,
+            flags
         );
         return new PlanFetch().apply(plan, context);
     }
@@ -1544,11 +1658,13 @@ public class PlanFetchTests extends ESTestCase {
     }
 
     private static EsRelation relation(String index, List<Attribute> output, Map<String, List<String>> concreteIndices) {
+        Map<String, List<String>> originalIndices = new HashMap<>();
+        concreteIndices.keySet().forEach(cluster -> originalIndices.put(cluster, List.of(index)));
         return new EsRelation(
             Source.EMPTY,
             index,
             IndexMode.STANDARD,
-            Map.of("", List.of(index)),
+            concreteIndices.isEmpty() ? Map.of("", List.of(index)) : originalIndices,
             concreteIndices,
             Map.of(index, new IndexProperties(IndexMode.STANDARD, 0)),
             output

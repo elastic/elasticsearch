@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
-import org.elasticsearch.Build;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
@@ -72,7 +71,6 @@ public class EqlCommandCpsIT extends AbstractEsqlIntegTestCase {
 
     @Before
     public void setupIndex() {
-        assumeTrue("EQL command is snapshot-only", Build.current().isSnapshot());
         assertAcked(
             prepareCreate(INDEX).setSettings(Settings.builder().put("index.number_of_shards", 1))
                 .setMapping("@timestamp", "type=date", "event.category", "type=keyword", "process.name", "type=keyword")

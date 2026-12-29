@@ -25,6 +25,7 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.lucene.search.TopDocsAndMaxScore;
+import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
@@ -35,6 +36,8 @@ import org.elasticsearch.common.util.concurrent.EsExecutors.TaskTrackingConfig;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.EsThreadPoolExecutor;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.search.stats.CoordinatorSearchLoad;
+import org.elasticsearch.index.search.stats.SearchStatsSettings;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.SearchHit;
@@ -59,6 +62,7 @@ import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.lookup.Source;
 import org.elasticsearch.search.query.QuerySearchResult;
+import org.elasticsearch.search.scheduling.CoordinatorQueryLoad;
 import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
@@ -76,6 +80,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -800,46 +805,99 @@ public class QueryPhaseResultConsumerTests extends ESTestCase {
     }
 
     /**
-     * The docs each shard matched weigh the merge, until a shard runs with hit counting disabled, as later shards of a sorted
-     * search do once enough hits are counted: from then on every consumed shard counts as one result.
+     * The docs a shard matched weigh a merge once the merge takes its result in, not when the result is consumed, and the final
+     * reduce takes in the results that are left. Once a shard runs with hit counting disabled, as later shards of a sorted search do
+     * once enough hits are counted, every merged shard counts as one result.
      */
-    public void testDocsMatchedAreUnknownOnceAShardDoesNotCountHits() {
+    public void testDocsMatchedAreRecordedWhenAMergeTakesTheResultIn() throws Exception {
         SearchRequest searchRequest = new SearchRequest("index");
         searchRequest.source(new SearchSourceBuilder().aggregation(new SumAggregationBuilder("test")));
-        int shards = between(2, 5);
+        searchRequest.setBatchedReduceSize(2);
+        boolean uncounted = randomBoolean();
         try (
             QueryPhaseResultConsumer consumer = new QueryPhaseResultConsumer(
                 searchRequest,
                 executor,
                 newLimitedBreaker(ByteSizeValue.ofMb(64)),
-                searchPhaseController,
+                reducingController(() -> {}),
                 () -> false,
                 SearchProgressListener.NOOP,
-                shards + 1,
+                4,
                 e -> {
                     throw new AssertionError("unexpected partial merge failure", e);
                 }
             )
         ) {
             consumer.mergeLoad(new QueryLoad().charging((nanos, cpuNanos, finishNanos) -> {}));
-            long[] counts = new long[shards];
-            for (int i = 0; i < shards; i++) {
-                counts[i] = randomLongBetween(0, 1000);
-                QuerySearchResult result = queryResultWithAggs(i, new TotalHits(counts[i], TotalHits.Relation.EQUAL_TO));
-                consumer.consumeResult(result, () -> {});
+            long[] counts = new long[3];
+            CountDownLatch merged = new CountDownLatch(1);
+            for (int i = 0; i < 3; i++) {
+                counts[i] = randomLongBetween(1, 1000);
+                TotalHits totalHits = uncounted && i == 1
+                    ? Lucene.TOTAL_HITS_GREATER_OR_EQUAL_TO_ZERO
+                    : new TotalHits(counts[i], TotalHits.Relation.EQUAL_TO);
+                QuerySearchResult result = queryResultWithAggs(i, totalHits);
+                // the third result forks a merge of the first two, whose completion runs the callback of the third
+                consumer.consumeResult(result, i == 2 ? merged::countDown : () -> {});
                 result.decRef();
             }
-            for (int i = 0; i < shards; i++) {
-                assertThat(consumer.docsMatched(new ShardId("index", "uuid", i)), equalTo(counts[i]));
-            }
+            assertTrue(merged.await(10, TimeUnit.SECONDS));
+            ShardId buffered = new ShardId("index", "uuid", 2);
+            assertThat("buffered, no merge took it in", consumer.docsMatched(buffered), equalTo(0L));
+            assertThat(consumer.docsMatched(new ShardId("index", "uuid", 0)), equalTo(uncounted ? 1L : counts[0]));
+            assertThat(consumer.docsMatched(new ShardId("index", "uuid", 1)), equalTo(uncounted ? 1L : counts[1]));
 
-            QuerySearchResult uncounted = queryResultWithAggs(shards, Lucene.TOTAL_HITS_GREATER_OR_EQUAL_TO_ZERO);
-            consumer.consumeResult(uncounted, () -> {});
-            uncounted.decRef();
-            for (int i = 0; i <= shards; i++) {
-                assertThat(consumer.docsMatched(new ShardId("index", "uuid", i)), equalTo(1L));
+            consumer.reduce();
+            assertThat("the final reduce took it in", consumer.docsMatched(buffered), equalTo(uncounted ? 1L : counts[2]));
+        }
+    }
+
+    /**
+     * A merge on the coordinator is charged to the indices of the results it took in, not to those of the results received and left
+     * in the buffer.
+     */
+    public void testCoordinatorMergeIsChargedToTheIndicesOfTheResultsItTookIn() throws Exception {
+        SearchRequest searchRequest = new SearchRequest("index", "other");
+        searchRequest.source(new SearchSourceBuilder().aggregation(new SumAggregationBuilder("test")));
+        searchRequest.setBatchedReduceSize(2);
+        AtomicLong clock = new AtomicLong(TimeUnit.HOURS.toNanos(1));
+        CoordinatorSearchLoad node = new CoordinatorSearchLoad(
+            new SearchStatsSettings(ClusterSettings.createBuiltInClusterSettings(Settings.EMPTY)),
+            clock::get
+        );
+        ShardId first = new ShardId("index", "uuid", 0);
+        ShardId second = new ShardId("index", "uuid", 1);
+        ShardId buffered = new ShardId("other", "other-uuid", 0);
+        CoordinatorQueryLoad load = new CoordinatorQueryLoad(node);
+        load.setShards(List.of(first, second, buffered), 0);
+        try (
+            QueryPhaseResultConsumer consumer = new QueryPhaseResultConsumer(
+                searchRequest,
+                executor,
+                newLimitedBreaker(ByteSizeValue.ofMb(64)),
+                reducingController(() -> {}),
+                () -> false,
+                SearchProgressListener.NOOP,
+                4,
+                e -> {
+                    throw new AssertionError("unexpected partial merge failure", e);
+                }
+            )
+        ) {
+            consumer.coordinatorLoad(load);
+            CountDownLatch merged = new CountDownLatch(1);
+            List<ShardId> shards = List.of(first, second, buffered);
+            for (int i = 0; i < shards.size(); i++) {
+                QuerySearchResult result = queryResultWithAggs(shards.get(i), i, new TotalHits(1, TotalHits.Relation.EQUAL_TO));
+                // the third result forks a merge of the first two, whose completion runs the callback of the third
+                consumer.consumeResult(result, i == 2 ? merged::countDown : () -> {});
+                result.decRef();
             }
-            assertThat("not consumed yet", consumer.docsMatched(new ShardId("index", "uuid", shards + 1)), equalTo(0L));
+            assertTrue(merged.await(10, TimeUnit.SECONDS));
+
+            // by shards the other index would have a third
+            consumer.coordinatorMerge().charge(TimeUnit.SECONDS.toNanos(3), TimeUnit.SECONDS.toNanos(3), clock.get());
+            assertThat(node.stats().keySet(), equalTo(Set.of(first.getIndex())));
         }
     }
 
@@ -907,9 +965,13 @@ public class QueryPhaseResultConsumerTests extends ESTestCase {
     }
 
     private static QuerySearchResult queryResultWithAggs(int shardIndex, TotalHits totalHits) {
+        return queryResultWithAggs(new ShardId("index", "uuid", shardIndex), shardIndex, totalHits);
+    }
+
+    private static QuerySearchResult queryResultWithAggs(ShardId shardId, int shardIndex, TotalHits totalHits) {
         QuerySearchResult result = new QuerySearchResult(
             new ShardSearchContextId("", shardIndex),
-            new SearchShardTarget("node", new ShardId("index", "uuid", shardIndex), null),
+            new SearchShardTarget("node", shardId, null),
             null
         );
         result.topDocs(new TopDocsAndMaxScore(new TopDocs(totalHits, new ScoreDoc[0]), Float.NaN), new DocValueFormat[0]);

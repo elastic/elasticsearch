@@ -42,7 +42,6 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
-import org.elasticsearch.xpack.esql.datasources.spi.TestConnectionNotSupportedException;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -525,27 +524,27 @@ public class AzureStorageProviderTests extends ESTestCase {
 
     /**
      * Container-scoped credentials deny the account-wide Get Account Info call with 403
-     * {@code AuthorizationPermissionMismatch}. That must map to untestable — the credentials
+     * {@code AuthorizationPermissionMismatch}. That is not a failure of the test — the credentials
      * are valid for the bucket, they just lack account-wide listing rights.
-     * A null error-code 403 also maps to untestable (conservative: we don't know which kind it is).
+     * A 403 without an error code is not container-scoped: it may come from a proxy that never reached Azure.
      */
-    public void testContainerScoped403IsUntestable() {
+    public void testContainerScoped403IsContainerScoped() {
         assertTrue(
             "AuthorizationPermissionMismatch must be considered container-scoped",
             AzureStorageProvider.isContainerScoped403(blobStorageExceptionWithErrorCode(403, "AuthorizationPermissionMismatch"))
         );
-        assertTrue(
-            "null error code must be treated as container-scoped (conservative)",
+        assertFalse(
+            "null error code must not be treated as container-scoped",
             AzureStorageProvider.isContainerScoped403(new BlobStorageException("403 bare", new StatusOnlyHttpResponse(403), null))
         );
     }
 
     /**
      * Wrong-key credentials return 403 {@code AuthenticationFailed}. That must NOT be treated as
-     * untestable — the credentials are definitively wrong, and the probe must report failure so the
-     * user knows to fix them rather than "create a dataset to validate access".
+     * container-scoped — the credentials are definitively wrong, and the probe must report failure so the
+     * user knows to fix them.
      */
-    public void testAuthenticationFailed403IsNotUntestable() {
+    public void testAuthenticationFailed403IsNotContainerScoped() {
         assertFalse(
             "AuthenticationFailed must not be treated as container-scoped",
             AzureStorageProvider.isContainerScoped403(blobStorageExceptionWithErrorCode(403, "AuthenticationFailed"))
@@ -656,32 +655,29 @@ public class AzureStorageProviderTests extends ESTestCase {
         assertNotNull(provider);
     }
 
-    public void testTestConnectionAnonymousIsUntestable() {
+    public void testTestConnectionAnonymousSucceeds() {
         // testConnection() short-circuits on isAnonymous() before attempting to build the client.
         AzureConfiguration config = AzureConfiguration.fromFields(null, null, null, null, null, "anonymous");
         AzureStorageProvider provider = new AzureStorageProvider(config, null, null);
-        TestConnectionNotSupportedException ex = expectThrows(TestConnectionNotSupportedException.class, provider::testConnection);
-        assertThat(ex.getMessage(), containsString("anonymous"));
+        provider.testConnection();
     }
 
-    public void testTestConnectionManagedIdentityWithoutAccountIsUntestable() {
-        // managed_identity without account or endpoint: pre-check in testConnection() short-circuits
+    public void testTestConnectionManagedIdentityWithoutAccountSucceeds() {
+        // managed_identity without account or endpoint: pre-check in testConnection() returns
         // before calling clients(null), so no client is built and no network call is made.
         AzureConfiguration config = AzureConfiguration.fromFields(null, null, null, null, null, "managed_identity");
         AzureStorageProvider provider = new AzureStorageProvider(config, null, null);
-        TestConnectionNotSupportedException ex = expectThrows(TestConnectionNotSupportedException.class, provider::testConnection);
-        assertThat(ex.getMessage(), containsString("managed_identity"));
+        provider.testConnection();
     }
 
-    public void testTestConnectionFederatedIdentityWithoutAccountIsUntestable() {
-        // federated_identity without account or endpoint: the pre-check in testConnection() short-circuits
+    public void testTestConnectionFederatedIdentityWithoutAccountSucceeds() {
+        // federated_identity without account or endpoint: the pre-check in testConnection() returns
         // before any client call. tenant_id + client_id are required by validation when auth=federated_identity.
         AzureConfiguration config = AzureConfiguration.fromMap(
             Map.of("auth", "federated_identity", "tenant_id", "test-tenant", "client_id", "test-client")
         );
         AzureStorageProvider provider = new AzureStorageProvider(config, null, null);
-        TestConnectionNotSupportedException ex = expectThrows(TestConnectionNotSupportedException.class, provider::testConnection);
-        assertThat(ex.getMessage(), containsString("federated_identity"));
+        provider.testConnection();
     }
 
     public void testCollectChildrenSinglePageOneRequestBudget() throws Exception {

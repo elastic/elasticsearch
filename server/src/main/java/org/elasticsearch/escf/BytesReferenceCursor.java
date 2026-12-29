@@ -9,6 +9,7 @@
 
 package org.elasticsearch.escf;
 
+import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefIterator;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -106,6 +107,8 @@ final class BytesReferenceCursor {
     /** The number of bytes in the current page. */
     private int length;
     private int page = -1;
+    /** Holds the last value that spanned pages and was read without retaining it; every such read overwrites it. */
+    private byte[] spanningBytes = BytesRef.EMPTY_BYTES;
 
     private BytesReferenceCursor(Pages pages) {
         this.pages = pages;
@@ -124,7 +127,7 @@ final class BytesReferenceCursor {
         this.page = other.page;
     }
 
-    /** A cursor over the same pages that starts at the page this one is at and moves on its own. */
+    /** A cursor over the same pages that starts at the page this one is at and moves on its own, sharing no buffer with it. */
     BytesReferenceCursor copy() {
         return new BytesReferenceCursor(this);
     }
@@ -148,11 +151,14 @@ final class BytesReferenceCursor {
     }
 
     /**
-     * The {@code count} bytes at {@code position}, in {@code scratch}, which is repointed at them and returned. The bytes are never
-     * reused: they are the page's own when they lie within one page and a copy of their own when they span pages, so they stay
-     * valid as long as the underlying reference does, but must not be modified.
+     * The {@code count} bytes at {@code position}, in {@code scratch}, which is repointed at them and returned. The bytes must not
+     * be modified. They are the page's own when they lie within one page; bytes that span pages are copied together.
+     *
+     * @param retainValues {@code true} to give bytes that span pages an array of their own, so that they stay valid as long as the
+     *                     underlying reference does; {@code false} to put them in a buffer of this cursor instead, which saves the
+     *                     allocation but leaves them valid only until the next call
      */
-    BytesRef bytesRef(int position, int count, BytesRef scratch) {
+    BytesRef bytesRef(int position, int count, BytesRef scratch, boolean retainValues) {
         final int i = position - start;
         // a negative count would pass the bounds check, so it is left to the range check of the out-of-line path
         if (count >= 0 && i >= 0 && i <= length - count) {
@@ -161,7 +167,7 @@ final class BytesReferenceCursor {
             scratch.length = count;
             return scratch;
         }
-        return bytesRefSpanning(position, count, scratch);
+        return bytesRefSpanning(position, count, scratch, retainValues);
     }
 
     /**
@@ -203,7 +209,7 @@ final class BytesReferenceCursor {
         return value;
     }
 
-    private BytesRef bytesRefSpanning(int position, int count, BytesRef scratch) {
+    private BytesRef bytesRefSpanning(int position, int count, BytesRef scratch, boolean retainValues) {
         checkRange(position, count);
         // no bytes to point at, which may be at the very end of the reference, past every page
         if (count == 0) {
@@ -220,8 +226,13 @@ final class BytesReferenceCursor {
             scratch.length = count;
             return scratch;
         }
-        // the value spans pages, so copy it into an array of its own, which the caller may hold on to
-        final byte[] copy = new byte[count];
+        // the value spans pages, so copy it together, into an array of its own if the caller may hold on to it
+        final byte[] copy;
+        if (retainValues) {
+            copy = new byte[count];
+        } else {
+            copy = spanningBytes = ArrayUtil.growNoCopy(spanningBytes, count);
+        }
         int copied = 0;
         while (copied < count) {
             moveTo(position + copied);

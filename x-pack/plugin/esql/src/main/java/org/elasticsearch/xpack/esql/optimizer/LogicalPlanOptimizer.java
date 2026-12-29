@@ -25,7 +25,9 @@ import org.elasticsearch.xpack.esql.optimizer.rules.logical.CombineProjections;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ConstantFolding;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.DeduplicateAggs;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ExtractAggregateCommonFilter;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.ExtractOnDataNodes;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.FoldNull;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.HoistOnDataNodes;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.HoistOrderByBeforeInlineJoin;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.HoistProjects;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.HoistRemoteEnrichLimit;
@@ -91,6 +93,7 @@ import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceTsInfoWithMet
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.RewriteDateFunctionComparisons;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.RewriteSumOfExpressionPlusConstant;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.RewriteUngroupedMvCountValues;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.SearchExpandedChildrenByMappedName;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SelectSlicesFromFilter;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SetAsOptimized;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SimplifyComparisonsArithmetics;
@@ -141,6 +144,13 @@ import java.util.List;
  */
 public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan, LogicalOptimizerContext> {
 
+    /** Once the filters are pushed through the renames, see {@link SearchExpandedChildrenByMappedName}. */
+    private static final Batch<LogicalPlan> SEARCH_EXPANDED_CHILDREN_BY_MAPPED_NAME = new Batch<>(
+        "Search Expanded Children By Mapped Name",
+        Limiter.ONCE,
+        new SearchExpandedChildrenByMappedName()
+    );
+
     private static final List<RuleExecutor.Batch<LogicalPlan>> RULES = List.of(
         substitutions(),
         operators(),
@@ -162,8 +172,11 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
         new Batch<>("Single Pass Time Series", Limiter.ONCE, new UseSinglePassTimeSeriesAggregate()),
         cleanup(),
         warnings(),
+        SEARCH_EXPANDED_CHILDREN_BY_MAPPED_NAME,
         // After every other rule, which treat the subquery of a JOIN as a query of its own.
         new Batch<>("Replace Subquery Joins", Limiter.ONCE, new ReplaceSubqueryJoinWithHashJoin()),
+        // After the columns are pruned, and before the fetch phase, so the fetch doesn't load what these functions read.
+        new Batch<>("Hoist Functions To The Data Nodes", Limiter.ONCE, new ExtractOnDataNodes(), new HoistOnDataNodes()),
         // Last, so no other rule meets a Fetch, and the plan already has the cut and the commands the mapper splits it at.
         new Batch<>("Plan Fetch", Limiter.ONCE, new PlanFetch()),
         new Batch<>("Set as Optimized", Limiter.ONCE, new SetAsOptimized())
@@ -176,6 +189,8 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
 
     private static final List<Batch<LogicalPlan>> POST_SUBSTITUTION_BATCHES = List.of(
         POST_SUBSTITUTION_FILTER_PUSHDOWN,
+        // The pushdown can carry a search through a rename again. On a search it already renamed, it changes nothing.
+        SEARCH_EXPANDED_CHILDREN_BY_MAPPED_NAME,
         new Batch<>("Set as Optimized", Limiter.ONCE, new SetAsOptimized())
     );
 

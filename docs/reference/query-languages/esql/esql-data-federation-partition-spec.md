@@ -34,7 +34,7 @@ lag(column, duration)
 lead(column, duration)
 ```
 
-`transform` is one of `identity`, `year`, `month`, `day`, `hour`. `unit` is `epoch_second` or `epoch_millis`
+`transform` is one of `identity`, `year`, `month`, `day`, `hour`, `minute`. `unit` is `epoch_second` or `epoch_millis`
 (default `epoch_millis`, omit it) and applies only to temporal transforms. Units are epoch values, named like
 [Elasticsearch date formats](/reference/elasticsearch/mapping-reference/mapping-date-format.md). Transforms and units are
 case-insensitive. Keys and column names are case-sensitive. `duration` is a time value such as `15m`, `1h`, or `90s`.
@@ -65,7 +65,7 @@ A spec in that mode is rejected. `template` keeps `partition_path` and does not 
 A filter like `WHERE ts > T` skips folders whose UTC time range falls entirely outside the filter. A filter
 with only a lower bound skips nonmatching files after Elasticsearch lists them. A range with lower and
 upper bounds can also narrow the folders Elasticsearch lists. For each configured time unit (`year`,
-`month`, `day`, or `hour`), Elasticsearch creates an `IN` list from UTC calendar values. It omits
+`month`, `day`, `hour`, or `minute`), Elasticsearch creates an `IN` list from UTC calendar values. It omits
 this optimization when the list contains every possible value for that unit or more than 64 values.
 Elasticsearch can still skip individual files after listing the folders.
 

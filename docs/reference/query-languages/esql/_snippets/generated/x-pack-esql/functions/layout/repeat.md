@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/repeat.svg
-:alt: Embedded
+:alt: Syntax diagram for the REPEAT function
 :class: text-center
 :::
+
+```esql
+REPEAT(string, number)
+```
 
 
 :::{include} ../parameters/repeat.md

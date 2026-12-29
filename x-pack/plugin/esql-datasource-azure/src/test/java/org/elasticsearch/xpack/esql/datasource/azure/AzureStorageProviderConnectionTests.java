@@ -20,14 +20,11 @@ import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.mocksocket.MockHttpServer;
 import org.elasticsearch.test.AzureReactorThreadFilter;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.datasources.spi.TestConnectionNotSupportedException;
 
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.time.Duration;
-
-import static org.hamcrest.Matchers.containsString;
 
 /**
  * Tests {@link AzureStorageProvider#testConnection()} via a real {@link BlobServiceClient} pointed at a
@@ -48,10 +45,10 @@ public class AzureStorageProviderConnectionTests extends ESTestCase {
 
     /**
      * When {@code getAccountInfo()} returns 403 with {@code x-ms-error-code: AuthorizationPermissionMismatch},
-     * {@link AzureStorageProvider#testConnection()} must throw {@link TestConnectionNotSupportedException}
-     * with a user-visible message directing the user to create a dataset.
+     * {@link AzureStorageProvider#testConnection()} must return normally: the credentials were accepted
+     * but are scoped narrower than the account-level probe.
      */
-    public void testTestConnectionContainerScoped403IsUntestable() throws IOException {
+    public void testTestConnectionContainerScoped403Succeeds() throws IOException {
         HttpServer server = MockHttpServer.createHttp(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
         server.createContext("/", exchange -> {
             exchange.getResponseHeaders().add("x-ms-error-code", "AuthorizationPermissionMismatch");
@@ -62,8 +59,7 @@ public class AzureStorageProviderConnectionTests extends ESTestCase {
         try {
             BlobServiceClient client = newBlobServiceClient(server);
             AzureStorageProvider provider = new AzureStorageProvider(client);
-            TestConnectionNotSupportedException ex = expectThrows(TestConnectionNotSupportedException.class, provider::testConnection);
-            assertThat(ex.userReason(), containsString("dataset"));
+            provider.testConnection();
         } finally {
             server.stop(0);
         }
@@ -71,8 +67,8 @@ public class AzureStorageProviderConnectionTests extends ESTestCase {
 
     /**
      * When {@code getAccountInfo()} returns 403 with {@code x-ms-error-code: AuthenticationFailed},
-     * {@link AzureStorageProvider#testConnection()} must NOT catch the exception as untestable —
-     * wrong credentials must propagate so the coordinator maps them to {@code failure}.
+     * {@link AzureStorageProvider#testConnection()} must NOT swallow the exception —
+     * wrong credentials must propagate so the API reports a failure.
      * <p>
      * This is the regression guard for the {@code isContainerScoped403} guard: if the guard is
      * removed or widened to all 403s, this test catches the regression.
@@ -82,6 +78,27 @@ public class AzureStorageProviderConnectionTests extends ESTestCase {
         server.createContext("/", exchange -> {
             exchange.getResponseHeaders().add("x-ms-error-code", "AuthenticationFailed");
             exchange.sendResponseHeaders(403, 0);
+            exchange.close();
+        });
+        server.start();
+        try {
+            BlobServiceClient client = newBlobServiceClient(server);
+            AzureStorageProvider provider = new AzureStorageProvider(client);
+            BlobStorageException ex = expectThrows(BlobStorageException.class, provider::testConnection);
+            assertEquals(403, ex.getStatusCode());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    /**
+     * A 403 without {@code x-ms-error-code} (for example from an egress proxy that never reached Azure) is not proof
+     * that the credentials were accepted, so it must be reported as a failure.
+     */
+    public void testTestConnectionBare403IsFailure() throws IOException {
+        HttpServer server = MockHttpServer.createHttp(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/", exchange -> {
+            exchange.sendResponseHeaders(403, -1);
             exchange.close();
         });
         server.start();

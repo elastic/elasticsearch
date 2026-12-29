@@ -621,10 +621,6 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         ensureSearchHits(indexName, totalDocs);
     }
 
-    @TestLogging(
-        value = "org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService:DEBUG",
-        reason = "the timeout extension is logged at DEBUG"
-    )
     public void testSearchRecoveryWarmingTimeoutReevaluationWhenSourceStartsShuttingDown() throws Exception {
         final var relocationTimeoutSlice = TimeValue.timeValueMillis(200);
         final var gracePeriodCap = TimeValue.timeValueSeconds(4);
@@ -687,11 +683,11 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
 
         final var warmingServiceOnTargetNode = getSharedBlobCacheWarmingService(targetSearchNode);
         warmingServiceOnTargetNode.holdSearchWarmingCompletion();
-        try (var mockLog = MockLog.capture(SharedBlobCacheWarmingService.class)) {
+        try (var mockLog = MockLog.capture(SearchRecoveryWarmingWaitService.class)) {
             mockLog.addExpectation(
                 new MockLog.SeenEventExpectation(
                     "timeout extended while the relocation source is still healthy",
-                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    SearchRecoveryWarmingWaitService.class.getCanonicalName(),
                     Level.INFO,
                     "*cache warming timeout extended by ["
                         + relocationTimeoutSlice.getStringRep()
@@ -702,7 +698,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             mockLog.addExpectation(
                 new MockLog.SeenEventExpectation(
                     "timeout extended after the relocation source started shutting down",
-                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    SearchRecoveryWarmingWaitService.class.getCanonicalName(),
                     Level.INFO,
                     "*cache warming timeout extended by*-> relocation source shutting down*"
                 )
@@ -710,7 +706,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             mockLog.addExpectation(
                 new MockLog.PatternSeenEventExpectation(
                     "timed out under the shutdown plan, having warmed real bytes",
-                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    SearchRecoveryWarmingWaitService.class.getCanonicalName(),
                     Level.WARN,
                     ".*cache warming timed out after.*\\(relocation source shutting down.*"
                         + "bytes to warm \\[[1-9][^]]*\\], bytes warmed \\[[1-9][^]]*\\].*"
@@ -762,10 +758,6 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         assertThat(evaluationsPerShard(warmingServiceOnTargetNode).values(), hasItem(greaterThan(2L)));
     }
 
-    @TestLogging(
-        value = "org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService:DEBUG",
-        reason = "the timeout extension is logged at DEBUG"
-    )
     public void testSearchRecoveryWarmingTimeoutIsNotReevaluatedWhenDisabled() {
         final var relocationTimeoutSlice = TimeValue.timeValueMillis(200);
         final int numberOfShards = randomIntBetween(1, 3);
@@ -805,11 +797,11 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
 
         final var warmingServiceOnTargetNode = getSharedBlobCacheWarmingService(targetSearchNode);
         warmingServiceOnTargetNode.holdSearchWarmingCompletion();
-        try (var mockLog = MockLog.capture(SharedBlobCacheWarmingService.class)) {
+        try (var mockLog = MockLog.capture(SearchRecoveryWarmingWaitService.class)) {
             mockLog.addExpectation(
                 new MockLog.PatternSeenEventExpectation(
                     "timed out after the initial slice",
-                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    SearchRecoveryWarmingWaitService.class.getCanonicalName(),
                     Level.WARN,
                     ".*cache warming timed out after \\[[^]]+\\] \\(relocation source not shutting down, no cluster shutdown\\).*"
                 )
@@ -817,7 +809,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             mockLog.addExpectation(
                 new MockLog.UnseenEventExpectation(
                     "timeout never extended",
-                    SharedBlobCacheWarmingService.class.getCanonicalName(),
+                    SearchRecoveryWarmingWaitService.class.getCanonicalName(),
                     Level.INFO,
                     "*cache warming timeout extended*"
                 )

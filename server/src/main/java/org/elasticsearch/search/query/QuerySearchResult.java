@@ -430,6 +430,8 @@ public final class QuerySearchResult extends SearchPhaseResult {
 
     public void readFromWithId(ShardSearchContextId id, StreamInput in) throws IOException {
         readFromWithId(id, in, false);
+        // a request cache hit skips the query phase, so release the aggregation context here instead of in aggregations()
+        releaseAggsContext();
     }
 
     private void readFromWithId(ShardSearchContextId id, StreamInput in, boolean delayedAggregations) throws IOException {

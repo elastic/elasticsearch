@@ -84,6 +84,40 @@ public class BidirectionalBatchExchangeBaseTests extends ESTestCase {
         assertThat("the after hook of the task runs once", afters.get(), equalTo(1));
     }
 
+    /** A pool that rejects a task calls its rejection hook and then its after hook, without running it. */
+    public void testRejectedAbstractRunnablesGetTheirAfterHook() {
+        AtomicReference<Runnable> submitted = new AtomicReference<>();
+        Executor metered = side(submitted::set).meteredExecutor();
+        AtomicInteger afters = new AtomicInteger();
+        AtomicReference<Exception> rejection = new AtomicReference<>();
+        metered.execute(new AbstractRunnable() {
+            @Override
+            protected void doRun() {
+                throw new AssertionError("rejected tasks do not run");
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                throw new AssertionError(e);
+            }
+
+            @Override
+            public void onRejection(Exception e) {
+                rejection.set(e);
+            }
+
+            @Override
+            public void onAfter() {
+                afters.incrementAndGet();
+            }
+        });
+        AbstractRunnable wrapper = (AbstractRunnable) submitted.get();
+        wrapper.onRejection(new IllegalArgumentException("rejected"));
+        wrapper.onAfter();
+        assertThat(rejection.get(), instanceOf(IllegalArgumentException.class));
+        assertThat("the task's own after hook runs once on a rejection", afters.get(), equalTo(1));
+    }
+
     public void testAbstractRunnablesAreCounted() {
         assumeTrue("needs thread CPU time", Constants.WINDOWS == false && ThreadCpuTimer.currentNanos() >= 0);
         AtomicReference<Runnable> submitted = new AtomicReference<>();

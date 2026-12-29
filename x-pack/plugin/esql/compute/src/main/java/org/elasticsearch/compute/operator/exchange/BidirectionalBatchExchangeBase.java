@@ -149,9 +149,23 @@ public abstract class BidirectionalBatchExchangeBase implements Releasable {
         return command -> {
             if (command instanceof AbstractRunnable abstractRunnable) {
                 executor.execute(new AbstractRunnable() {
+                    private volatile boolean started;
+
                     @Override
                     protected void doRun() {
+                        started = true;
                         cpuTracker.meteredCpu(abstractRunnable::run);
+                    }
+
+                    /**
+                     * The pool calls this after a rejection too, and then the task has not run, so its own hook has not either.
+                     * When it ran, the task called its own hook already.
+                     */
+                    @Override
+                    public void onAfter() {
+                        if (started == false) {
+                            abstractRunnable.onAfter();
+                        }
                     }
 
                     @Override

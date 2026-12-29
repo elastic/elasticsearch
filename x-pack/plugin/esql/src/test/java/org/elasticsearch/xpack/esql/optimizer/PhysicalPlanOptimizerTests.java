@@ -10458,6 +10458,44 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
         assertThat(Expressions.names(fragmentProject.projections()), containsInAnyOrder("dense_vector", "long"));
     }
 
+    /** A vector function after a cut runs in the fragment of the data nodes, so the coordinator receives its result. */
+    public void testVectorFunctionsAfterACutRunOnTheDataNodes() {
+        String query = """
+            from test_all
+            | sort long
+            | limit 10
+            | eval s = v_dot_product(dense_vector, [1.0, 2.0, 3.0])
+            | keep s
+            """;
+
+        // the local TopN of the fragment is not serialized
+        QueryPragmas pragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.EVALUATE_ON_DATA_NODES.getKey(), true).build());
+        var logicalOptimizer = new LogicalPlanOptimizer(
+            logicalOptimizerContext(configuration(pragmas), FoldContext.small(), testAllMapping.minimumVersion())
+        );
+        var logical = logicalOptimizer.optimize(testAllMapping.analyzer().analyze(TEST_PARSER.parseQuery(query)));
+        PhysicalPlan plan = mapper.map(new Versioned<>(logical, testAllMapping.minimumVersion()));
+        PhysicalPlan optimized = testData.physicalOptimizer().optimize(plan);
+
+        var project = as(optimized, ProjectExec.class);
+        assertThat(Expressions.names(project.projections()), contains("s"));
+
+        var topN = as(project.child(), TopNExec.class);
+        // the exchange carries the score and the sort key, not the vector
+        var exchange = asRemoteExchange(topN.child());
+        assertThat(Expressions.names(exchange.output()), containsInAnyOrder("s", "long"));
+
+        var fragment = as(exchange.child(), FragmentExec.class);
+        var fragmentProject = as(fragment.fragment(), Project.class);
+        var fragmentTopN = as(fragmentProject.child(), TopN.class);
+        var fragmentEval = as(fragmentTopN.child(), Eval.class);
+        assertThat(fragmentEval.fields(), hasSize(1));
+        assertThat(fragmentEval.fields().get(0).name(), equalTo("s"));
+        assertThat(fragmentEval.fields().get(0).child(), instanceOf(DotProduct.class));
+        var localTopN = as(fragmentEval.child(), TopN.class);
+        assertTrue(localTopN.local());
+    }
+
     private void assertLookupJoinFieldNames(String query, TestDataSource data, List<Set<String>> expectedFieldNames) {
         assertLookupJoinFieldNames(query, data, expectedFieldNames, false);
     }
@@ -10739,7 +10777,7 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
     public void testReductionPlanForLimit() {
         var plan = physicalPlan("FROM test | LIMIT 10");
         Tuple<PhysicalPlan, PhysicalPlan> plans = PlannerUtils.breakPlanBetweenCoordinatorAndDataNode(plan, config);
-        PhysicalPlan reduction = ((PlannerUtils.ReducedPlan) PlannerUtils.reductionPlan(plans.v2())).plan();
+        PhysicalPlan reduction = ((PlannerUtils.LimitReduction) PlannerUtils.reductionPlan(plans.v2())).plan();
         LimitExec limitExec = as(reduction, LimitExec.class);
         assertThat(limitExec.estimatedRowSize(), equalTo(2276));
     }

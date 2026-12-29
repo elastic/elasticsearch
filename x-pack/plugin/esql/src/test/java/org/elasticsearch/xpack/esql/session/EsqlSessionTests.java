@@ -42,6 +42,7 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.indices.TestIndexNameExpressionResolver;
 import org.elasticsearch.iplocation.api.IpLocationService;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
@@ -93,6 +94,8 @@ import org.elasticsearch.xpack.esql.datasources.cache.StatisticsKey;
 import org.elasticsearch.xpack.esql.datasources.cache.TestDatasetIdentities;
 import org.elasticsearch.xpack.esql.datasources.glob.FolderRangePredicate;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
+import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
+import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.dsltranslate.ViewRequestFilterRewriter;
@@ -169,6 +172,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getFieldAttribute;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.rewriteDatasetsUnsecured;
 import static org.elasticsearch.xpack.esql.core.tree.Source.EMPTY;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -1192,6 +1196,149 @@ public class EsqlSessionTests extends ESTestCase {
                 equalTo(Set.of("remote"))
             );
         }
+    }
+
+    /**
+     * A dataset is read on the local cluster only, so a LOOKUP JOIN over one resolves its lookup index on the local cluster.
+     * The scope is checked after {@link EsqlCCSUtils#onlyRunning}, as the lookup index resolution uses it: an index read
+     * anywhere in the query, such as in an IN subquery, registers its cluster, and from then on {@code onlyRunning} no longer
+     * falls back to the local cluster for an empty scope.
+     */
+    public void testComputeLookupJoinIndexScopeDatasetSource() {
+        String local = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
+        {
+            // the IN subquery reads a local index, which registers the local cluster
+            var plan = parseWithDataset("""
+                FROM employees_ds
+                | LOOKUP JOIN teams_lookup ON emp_no
+                | WHERE emp_no IN (FROM employees_idx | KEEP emp_no)
+                | KEEP emp_no, team""");
+            var resolution = createIndexResolution("employees_idx");
+            assertThat(lookupIndexScope(plan, "teams_lookup", resolution), equalTo(Set.of(local)));
+        }
+        {
+            // the IN subquery reads a remote index, which registers the remote cluster but does not feed the join
+            var plan = parseWithDataset("""
+                FROM employees_ds
+                | WHERE emp_no IN (FROM remote:employees_idx | KEEP emp_no)
+                | LOOKUP JOIN teams_lookup ON emp_no""");
+            var resolution = createIndexResolution("remote:employees_idx");
+            assertThat(lookupIndexScope(plan, "teams_lookup", resolution), equalTo(Set.of(local)));
+        }
+        {
+            // the query reads no index and registers no cluster, so onlyRunning falls back to the local cluster
+            var plan = parseWithDataset("FROM employees_ds | LOOKUP JOIN teams_lookup ON emp_no");
+            var resolution = createIndexResolution();
+            assertThat(lookupIndexScope(plan, "teams_lookup", resolution), equalTo(Set.of(local)));
+        }
+        {
+            // the dataset is only read by the IN subquery, so it does not feed the join
+            var plan = parseWithDataset("""
+                FROM remote:employees_idx
+                | WHERE emp_no IN (FROM employees_ds | KEEP emp_no)
+                | LOOKUP JOIN teams_lookup ON emp_no""");
+            var resolution = createIndexResolution("remote:employees_idx");
+            assertThat(lookupIndexScope(plan, "teams_lookup", resolution), equalTo(Set.of("remote")));
+        }
+        {
+            // a union of a remote index and a dataset feeds the join from both clusters
+            var plan = parseWithDataset("FROM remote:employees_idx, (FROM employees_ds) | LOOKUP JOIN teams_lookup ON emp_no");
+            var resolution = createIndexResolution("remote:employees_idx");
+            assertThat(lookupIndexScope(plan, "teams_lookup", resolution), equalTo(Set.of(local, "remote")));
+        }
+    }
+
+    /**
+     * A dataset is read on the local cluster only, so an ENRICH over one is scoped to the local cluster. The ENRICH counterpart
+     * of {@link #testComputeLookupJoinIndexScopeDatasetSource}, checked through {@link EsqlSession#computeEnrichScopes}, which
+     * applies {@link EsqlCCSUtils#onlyRunning}. An {@code ENRICH _remote:} policy is resolved on this scope alone: when an IN
+     * subquery read a local index, the empty scope failed the query with "remote clusters are unavailable" instead of the error
+     * that rejects a remote ENRICH after a dataset.
+     */
+    public void testComputeEnrichScopeDatasetSource() {
+        String local = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
+        {
+            // the IN subquery reads a local index, which registers the local cluster
+            var plan = parseWithDataset("""
+                FROM employees_ds
+                | ENRICH _remote:policy ON emp_no
+                | WHERE emp_no IN (FROM employees_idx | KEEP emp_no)""");
+            var resolution = createIndexResolution("employees_idx");
+            assertThat(enrichScope(plan, resolution), equalTo(Set.of(local)));
+        }
+        {
+            // the IN subquery reads a remote index, which registers the remote cluster but does not feed the enrich; the policy
+            // is then not looked up locally, see AnalyzerExternalTests#testRemoteEnrichWithUnresolvedPolicyAfterDatasetIsRejected
+            var plan = parseWithDataset("""
+                FROM employees_ds
+                | ENRICH _remote:policy ON emp_no
+                | WHERE emp_no IN (FROM remote:employees_idx | KEEP emp_no)""");
+            var resolution = createIndexResolution("remote:employees_idx");
+            assertThat(enrichScope(plan, resolution), equalTo(Set.of(local)));
+        }
+        {
+            // the query reads no index and registers no cluster, so onlyRunning falls back to the local cluster
+            var plan = parseWithDataset("FROM employees_ds | ENRICH _remote:policy ON emp_no");
+            var resolution = createIndexResolution();
+            assertThat(enrichScope(plan, resolution), equalTo(Set.of(local)));
+        }
+        {
+            // a union of a remote index and a dataset feeds the enrich from both clusters
+            var plan = parseWithDataset("FROM remote:employees_idx, (FROM employees_ds) | ENRICH _remote:policy ON emp_no");
+            var resolution = createIndexResolution("remote:employees_idx");
+            assertThat(enrichScope(plan, resolution), equalTo(Set.of(local, "remote")));
+        }
+    }
+
+    /**
+     * The lookup index scope as {@code EsqlSession#preAnalyzeLookupIndex} computes it: the clusters that feed the join,
+     * filtered through {@link EsqlCCSUtils#onlyRunning} with the clusters the index resolution registered.
+     */
+    private static Set<String> lookupIndexScope(LogicalPlan plan, String lookupIndex, Map<IndexPattern, IndexResolution> resolution) {
+        EsqlExecutionInfo executionInfo = executionInfoWithClusters(resolution);
+        return EsqlCCSUtils.onlyRunning(executionInfo, EsqlSession.computeLookupJoinIndexScope(plan, lookupIndex, resolution));
+    }
+
+    /**
+     * The scope of the single ENRICH named {@code policy} in {@code plan}, as {@link EsqlSession#computeEnrichScopes} computes it
+     * with the clusters the index resolution registered.
+     */
+    private static Set<String> enrichScope(LogicalPlan plan, Map<IndexPattern, IndexResolution> resolution) {
+        Enrich enrich = enrichNamed(plan, "policy");
+        EsqlExecutionInfo executionInfo = executionInfoWithClusters(resolution);
+        return EsqlSession.computeEnrichScopes(List.of(enrich), resolution, executionInfo).get(enrich.source());
+    }
+
+    /**
+     * An {@link EsqlExecutionInfo} with the clusters of {@code resolution} registered, as the main index resolution does.
+     */
+    private static EsqlExecutionInfo executionInfoWithClusters(Map<IndexPattern, IndexResolution> resolution) {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        for (IndexResolution indexResolution : resolution.values()) {
+            EsqlCCSUtils.initCrossClusterState(indexResolution, executionInfo);
+        }
+        return executionInfo;
+    }
+
+    /**
+     * Parses {@code query} into the plan pre-analysis sees: IN subqueries resolved into joins, as the view resolution does,
+     * and {@code FROM employees_ds} rewritten into an {@link UnresolvedExternalRelation}, as the dataset resolution does.
+     */
+    private static LogicalPlan parseWithDataset(String query) {
+        DataSource dataSource = new DataSource("s3_main", "test", null, Map.of());
+        Dataset dataset = new Dataset("employees_ds", new DataSourceReference("s3_main"), "s3://bucket/employees.parquet", null, Map.of());
+        ProjectMetadata project = ProjectMetadata.builder(ProjectId.DEFAULT)
+            .putCustom(DataSourceMetadata.TYPE, new DataSourceMetadata(Map.of("s3_main", dataSource)))
+            .datasets(Map.of("employees_ds", dataset))
+            .build();
+        LogicalPlan plan = rewriteDatasetsUnsecured(
+            InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query)),
+            project,
+            TestIndexNameExpressionResolver.newInstance(),
+            false
+        );
+        assertTrue("employees_ds must be rewritten to an external relation", plan.anyMatch(UnresolvedExternalRelation.class::isInstance));
+        return plan;
     }
 
     /**

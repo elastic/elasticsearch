@@ -141,6 +141,9 @@ public class CommonStats implements Writeable, ToXContentFragment {
                 case Mappings -> nodeMappings = new NodeMappingStats();
                 case DenseVector -> denseVectorStats = new DenseVectorStats();
                 case SparseVector -> sparseVectorStats = new SparseVectorStats();
+                case CoordinatorLoad -> {
+                    // selects the per index entries of the node stats, it is no stat of its own
+                }
                 default -> throw new IllegalStateException("Unknown Flag: " + flag);
             }
         }

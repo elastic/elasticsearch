@@ -10,32 +10,46 @@
 package org.elasticsearch.cluster;
 
 import org.elasticsearch.cluster.ClusterInfo.NodeAndShard;
+import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
 
 import java.util.Map;
 
 /**
- * The search demand of a specific search copy, the search demand of a shard (the sum of all search copies)
- * and the search capacity of each node
+ * The search demand of a specific search copy, the search demand of a shard (the sum of all search copies),
+ * the demand of the coordination work of the queries of an index, and the search capacity of each node
  */
 public record SearchLoadMetrics(
     Map<NodeAndShard, SearchCopyDemand> searchCopyDemands,
     Map<String, NodeSearchCapacity> nodeSearchCapacities,
-    Map<ShardId, SearchCopyDemand> perShardDemands
+    Map<ShardId, SearchCopyDemand> perShardDemands,
+    Map<Index, SearchCopyDemand> coordinatorDemands
 ) {
 
-    public static final SearchLoadMetrics EMPTY = new SearchLoadMetrics(Map.of(), Map.of(), Map.of());
+    public static final SearchLoadMetrics EMPTY = new SearchLoadMetrics(Map.of(), Map.of(), Map.of(), Map.of());
 
     public SearchLoadMetrics {
         searchCopyDemands = Map.copyOf(searchCopyDemands);
         nodeSearchCapacities = Map.copyOf(nodeSearchCapacities);
         perShardDemands = Map.copyOf(perShardDemands);
+        coordinatorDemands = Map.copyOf(coordinatorDemands);
+    }
+
+    /**
+     * Search load metrics with per-shard demand and no coordination demand.
+     */
+    public SearchLoadMetrics(
+        Map<NodeAndShard, SearchCopyDemand> searchCopyDemands,
+        Map<String, NodeSearchCapacity> nodeSearchCapacities,
+        Map<ShardId, SearchCopyDemand> perShardDemands
+    ) {
+        this(searchCopyDemands, nodeSearchCapacities, perShardDemands, Map.of());
     }
 
     /**
      * Search load metrics with no per-shard demand.
      */
     public SearchLoadMetrics(Map<NodeAndShard, SearchCopyDemand> searchCopyDemands, Map<String, NodeSearchCapacity> nodeSearchCapacities) {
-        this(searchCopyDemands, nodeSearchCapacities, Map.of());
+        this(searchCopyDemands, nodeSearchCapacities, Map.of(), Map.of());
     }
 }

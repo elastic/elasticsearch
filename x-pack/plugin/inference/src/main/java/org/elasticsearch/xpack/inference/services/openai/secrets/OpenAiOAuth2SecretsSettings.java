@@ -14,6 +14,7 @@ import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.inference.SecretSettings;
 import org.elasticsearch.inference.SettingsConfiguration;
 import org.elasticsearch.inference.TaskType;
+import org.elasticsearch.inference.configuration.AuthenticationMethod;
 import org.elasticsearch.inference.configuration.SettingsConfigurationFieldType;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xpack.inference.common.oauth2.OAuth2Secrets;
@@ -83,6 +84,7 @@ public class OpenAiOAuth2SecretsSettings extends OpenAiSecretSettings {
                 .setSensitive(true)
                 .setUpdatable(true)
                 .setType(SettingsConfigurationFieldType.STRING)
+                .setAuthenticationMethod(AuthenticationMethod.OAUTH2)
                 .build()
         );
     }

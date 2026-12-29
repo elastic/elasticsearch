@@ -25,9 +25,12 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * The metrics of queries of any language, so that they can be compared. The query sink of each language records into them with the
- * attributes of its own metrics, and only the ones declared in {@link #ATTRIBUTES} are kept. A new shared attribute is declared here
- * and supplied under the same name by each language. The Kibana context is the one of the query log, and only on the cost counters.
+ * The metrics of Query DSL, ES|QL and PromQL queries, so that they can be compared. The query sink of each language records into them
+ * with the attributes of its own metrics, and only the ones declared in {@link #ATTRIBUTES} are kept. A new shared attribute is declared
+ * here and supplied under the same name by each language. The Kibana context is the one of the query log, and only on the cost counters.
+ * <p>
+ * EQL and SQL are not recorded, but the searches they run are counted as {@code dsl}, and so are the child searches of a search, such as
+ * those of a compound retriever. A search that failed before its indices were resolved has no time range.
  */
 public final class QueryMetrics {
 

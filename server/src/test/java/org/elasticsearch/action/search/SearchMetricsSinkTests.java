@@ -1,0 +1,135 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+package org.elasticsearch.action.search;
+
+import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
+import org.elasticsearch.common.logging.activity.QueryMetrics;
+import org.elasticsearch.index.store.DirectoryMetrics;
+import org.elasticsearch.rest.action.search.SearchResponseMetrics;
+import org.elasticsearch.search.SearchHits;
+import org.elasticsearch.search.SearchResponseUtils;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
+import org.elasticsearch.tasks.TaskCancelHelper;
+import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.telemetry.InstrumentType;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.RecordingMeterRegistry;
+import org.elasticsearch.test.ESTestCase;
+
+import java.util.List;
+import java.util.Map;
+
+import static org.elasticsearch.common.logging.activity.QueryMetrics.LANGUAGE_ATTRIBUTE;
+import static org.elasticsearch.common.logging.activity.QueryMetrics.OUTCOME_ATTRIBUTE;
+import static org.elasticsearch.common.logging.activity.QueryMetrics.TIME_RANGE_ATTRIBUTE;
+import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
+
+public class SearchMetricsSinkTests extends ESTestCase {
+
+    private final RecordingMeterRegistry meterRegistry = new RecordingMeterRegistry();
+    private final SearchMetricsSink sink = new SearchMetricsSink(
+        new SearchResponseMetrics(meterRegistry),
+        new QueryMetrics(meterRegistry),
+        index -> index.startsWith(".")
+    );
+
+    public void testSuccessWithTimeRange() {
+        SearchTask task = task(Map.of(TIME_RANGE_ATTRIBUTE, "1_hour"));
+        accept(task, new SearchRequest(), true);
+        assertThat(total(), equalTo(List.of(counted("success", "1_hour"))));
+    }
+
+    public void testFailedBeforeItsIndicesAreResolved() {
+        // no metric attributes yet, so only the shared metrics count it, without a time range
+        sink.accept(context(task(null), new SearchRequest(), null));
+        assertThat(total(), equalTo(List.of(counted("failed", null))));
+        assertThat(measurements(InstrumentType.LONG_COUNTER, SearchResponseMetrics.RESPONSE_COUNT_TOTAL_COUNTER_NAME), empty());
+    }
+
+    public void testCancelled() {
+        SearchTask task = task(Map.of());
+        TaskCancelHelper.cancel(task, "channel closed");
+        sink.accept(context(task, new SearchRequest(), null));
+        assertThat(total(), equalTo(List.of(counted("cancelled", null))));
+    }
+
+    public void testCostOfAFailedSearch() {
+        SearchTask task = task(Map.of());
+        DirectoryMetrics.Builder builder = new DirectoryMetrics.Builder();
+        builder.add(SearchLoadMetrics.NAME, new SearchLoadMetrics(3, 2, 1));
+        DirectoryMetrics soFar = builder.build();
+        task.setDirectoryMetricsSoFar(() -> soFar);
+        sink.accept(context(task, new SearchRequest(), null));
+        assertThat(measurements(InstrumentType.LONG_COUNTER, QueryMetrics.QUERY_LOAD_TIME), hasSize(1));
+        assertThat(measurements(InstrumentType.LONG_COUNTER, QueryMetrics.QUERY_LOAD_TIME).getFirst().getLong(), equalTo(3L));
+    }
+
+    /** The cluster that got the request records the query, with the load of its remote clusters. */
+    public void testFromRemoteIsNotRecordedInQueryMetrics() {
+        SearchRequest remote = SearchRequest.subSearchRequest(
+            TaskId.EMPTY_TASK_ID,
+            new SearchRequest(),
+            new String[] { "logs" },
+            SearchRequest.DEFAULT_INDICES_OPTIONS,
+            "remote",
+            0,
+            true
+        );
+        accept(task(Map.of()), remote, true);
+        assertThat(total(), empty());
+        assertThat(measurements(InstrumentType.LONG_COUNTER, QueryMetrics.QUERY_LOAD_TIME), empty());
+    }
+
+    public void testSystemSearchIsNotRecorded() {
+        SearchRequest request = new SearchRequest(".kibana");
+        accept(task(Map.of()), request, true);
+        assertThat(total(), empty());
+    }
+
+    private void accept(SearchTask task, SearchRequest request, boolean withResponse) {
+        SearchResponse response = withResponse ? SearchResponseUtils.successfulResponse(SearchHits.EMPTY_WITH_TOTAL_HITS) : null;
+        try {
+            sink.accept(context(task, request, response));
+        } finally {
+            if (response != null) {
+                response.decRef();
+            }
+        }
+    }
+
+    private List<Measurement> total() {
+        return measurements(InstrumentType.LONG_COUNTER, QueryMetrics.QUERY_TOTAL);
+    }
+
+    private List<Measurement> measurements(InstrumentType type, String name) {
+        return meterRegistry.getRecorder().getMeasurements(type, name);
+    }
+
+    private static Measurement counted(String outcome, String timeRange) {
+        Map<String, Object> attributes = timeRange == null
+            ? Map.of(LANGUAGE_ATTRIBUTE, "dsl", OUTCOME_ATTRIBUTE, outcome)
+            : Map.of(LANGUAGE_ATTRIBUTE, "dsl", OUTCOME_ATTRIBUTE, outcome, TIME_RANGE_ATTRIBUTE, timeRange);
+        return new Measurement(1L, attributes, false);
+    }
+
+    private static SearchTask task(Map<String, Object> metricAttributes) {
+        SearchTask task = new SearchTask(1, "test", TransportSearchAction.NAME, () -> "", TaskId.EMPTY_TASK_ID, Map.of());
+        if (metricAttributes != null) {
+            task.setMetricAttributes(metricAttributes, 0);
+        }
+        return task;
+    }
+
+    private static SearchCaptureContext context(SearchTask task, SearchRequest request, SearchResponse response) {
+        return new SearchCaptureContext(task, new NamedWriteableRegistry(List.of()), request, null, response, 1L, null);
+    }
+}

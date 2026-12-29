@@ -521,11 +521,6 @@ tests:
   - :x-pack:plugin:esql-datasource-orc:test
   method: testCloseProgressesWhileLazyOpenBlocksAndClosesLateStream
   issue: https://github.com/elastic/elasticsearch/issues/171780
-- class: org.elasticsearch.xpack.esql.action.EsqlStreamCancelIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testWriterCompletionIsCompletedWhenTheClientDisconnects
-  issue: https://github.com/elastic/elasticsearch/issues/171808
 - class: org.elasticsearch.xpack.deprecation.logging.DeprecationIndexingComponentTests
   tasks:
   - :x-pack:plugin:deprecation:test

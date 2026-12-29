@@ -553,6 +553,24 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | LOOKUP JOIN ne_lookup ON id | WHERE MATCH(items.sku, \"a\") | KEEP id");
     }
 
+    public void testMatchOnDateAndDateNanosChildIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne_dates | NESTED_EXPAND items | WHERE MATCH(items.ts, \"2020-01-01\") | KEEP id",
+            containsString("[MATCH] function cannot search [items.ts]: only a field mapped as one type can be searched")
+        );
+    }
+
+    public void testMatchOnRenamedDateAndDateNanosChildIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne_dates | NESTED_EXPAND items | RENAME items.ts AS t | WHERE MATCH(t, \"2020-01-01\") | KEEP id",
+            containsString("[MATCH] function cannot search [t]: only a field mapped as one type can be searched")
+        );
+    }
+
+    public void testMatchOnDateChildOfASingleIndexIsAccepted() {
+        nestedAnalyzer().query("FROM ne_dates_millis | NESTED_EXPAND items | WHERE MATCH(items.ts, \"2020-01-01\") | KEEP id");
+    }
+
     public void testMatchOnExpandedChildInAStatsFilterIsRejected() {
         nestedAnalyzer().error(
             "FROM ne | NESTED_EXPAND items | STATS c = COUNT(*) WHERE MATCH(items.sku, \"a\")",

@@ -153,6 +153,47 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
         });
     }
 
+    /**
+     * An ascending sort on an index in descending order of the sort field, with points and no skipper, where the bound tightens on
+     * nearly every range of the collector and a sparse filter leaves a few documents in each.
+     */
+    public void testTopNWhenTheBoundTightensOnEveryRange() throws IOException {
+        MapperService mapperService = createMapperService("""
+            {"_doc": {"properties": {"v": {"type": "date"}, "k": {"type": "keyword"}}}}""");
+        int docCount = between(20_000, 60_000);
+        withLuceneIndex(mapperService, iw -> {
+            for (int i = 0; i < docCount; i++) {
+                long v = START + (docCount - i) * 1000L;
+                iw.addDocuments(
+                    mapperService.documentMapper()
+                        .parse(source(Integer.toString(i), b -> b.field("k", randomFrom("a", "b", "c", "d")).field("v", v), null))
+                        .docs()
+                );
+            }
+            iw.forceMerge(1);
+        }, reader -> {
+            IndexSearcher searcher = new ContextIndexSearcher(
+                reader,
+                IndexSearcher.getDefaultSimilarity(),
+                null,
+                TrivialQueryCachingPolicy.NEVER,
+                false
+            );
+            var ctx = createSearchExecutionContext(mapperService, searcher);
+            ShardContext shardContext = new EsPhysicalOperationProviders.DefaultShardContext(0, () -> {}, ctx, AliasFilter.EMPTY);
+            Query query = new TermQueryBuilder("k", "a").toQuery(ctx);
+            FieldSortBuilder sort = new FieldSortBuilder("v").order(SortOrder.ASC).missing("_last");
+            int limit = between(1, 100);
+            List<Long> expected = topN(reader, limit, true, false, docsOf(searcher, query));
+            for (var kind : LuceneTopNSourceOperator.CollectorKind.values()) {
+                LimitedBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(100));
+                List<Integer> emitted = run(shardContext, query, List.of(sort), limit, kind, breaker);
+                assertThat(breaker.getUsed(), equalTo(0L));
+                assertThat(kind + " limit " + limit, topN(reader, limit, true, false, emitted), equalTo(expected));
+            }
+        });
+    }
+
     private void checkTopN(
         String type,
         Settings settings,

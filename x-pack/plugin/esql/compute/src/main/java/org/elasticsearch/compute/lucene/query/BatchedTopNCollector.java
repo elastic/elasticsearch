@@ -208,6 +208,11 @@ final class BatchedTopNCollector implements TopNCollector {
     private long competitiveCost;
     private long competitiveBound;
     private boolean hasCompetitiveBound;
+    /**
+     * The times the bound changed since the leaf started, and the count at which the competitive documents are updated next.
+     */
+    private long boundChanges;
+    private long nextCompetitiveUpdate;
 
     private final Selector selector = new Selector();
     private final Sorter sorter = new Sorter();
@@ -363,6 +368,8 @@ final class BatchedTopNCollector implements TopNCollector {
             releaseCompetitiveDocs();
             competitiveCost = leaf.reader().maxDoc();
             hasCompetitiveBound = false;
+            boundChanges = 0;
+            nextCompetitiveUpdate = 1;
         }
         Long bound = effectiveBoundKey();
         if (bound != null && cannotBeatBound(leaf.reader(), bound)) {
@@ -646,6 +653,12 @@ final class BatchedTopNCollector implements TopNCollector {
         if (hasCompetitiveBound && bound == competitiveBound) {
             return;
         }
+        // Walking the points costs more than the documents it saves when the bound tightens on every range, so each update waits
+        // for twice as many changes as the last
+        if (++boundChanges < nextCompetitiveUpdate) {
+            return;
+        }
+        nextCompetitiveUpdate = 2 * boundChanges;
         hasCompetitiveBound = true;
         competitiveBound = bound;
         long min = ascending ? Long.MIN_VALUE : bound;

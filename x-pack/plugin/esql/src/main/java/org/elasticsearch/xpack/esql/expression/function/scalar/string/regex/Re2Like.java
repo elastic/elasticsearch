@@ -12,7 +12,6 @@ import org.apache.lucene.search.MultiTermQuery;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.CharacterRunAutomaton;
 import org.apache.lucene.util.automaton.Operations;
-import org.apache.lucene.util.automaton.RegExp;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.TransportVersion;
@@ -21,6 +20,7 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.common.lucene.RegexpComplement;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.mapper.AbstractScriptFieldType;
 import org.elasticsearch.index.mapper.MappedFieldType;
@@ -266,8 +266,7 @@ public class Re2Like extends RegexMatch<Re2Pattern> implements AnyNullIsNull, Tr
         breaker.addEstimateBytesAndMaybeBreak(a.ramBytesUsed(), NAME);
         try {
             // the Lucene side is built as the old label matcher built it, every step charged to the budget
-            // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/162974): was RegExp.ALL | RegExp.DEPRECATED_COMPLEMENT
-            Automaton nfa = new CircuitBreakingRegExp(lucene, RegExp.ALL, 0).toAutomaton(breaker, NAME);
+            Automaton nfa = new CircuitBreakingRegExp(lucene, RegexpComplement.ALL, 0).toAutomaton(breaker, NAME);
             breaker.addEstimateBytesAndMaybeBreak(nfa.ramBytesUsed(), NAME);
             Automaton b = CircuitBreakingOperations.determinize(nfa, Operations.DEFAULT_DETERMINIZE_WORK_LIMIT, breaker, NAME);
             breaker.addEstimateBytesAndMaybeBreak(b.ramBytesUsed(), NAME);

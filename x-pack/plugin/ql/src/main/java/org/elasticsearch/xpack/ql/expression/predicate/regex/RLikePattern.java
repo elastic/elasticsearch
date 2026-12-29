@@ -8,7 +8,7 @@ package org.elasticsearch.xpack.ql.expression.predicate.regex;
 
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.Operations;
-import org.apache.lucene.util.automaton.RegExp;
+import org.elasticsearch.common.lucene.RegexpComplement;
 
 import java.util.Objects;
 
@@ -22,7 +22,10 @@ public class RLikePattern extends AbstractStringPattern {
 
     @Override
     public Automaton createAutomaton() {
-        return Operations.determinize(new RegExp(regexpPattern, RegExp.ALL).toAutomaton(), Operations.DEFAULT_DETERMINIZE_WORK_LIMIT);
+        return Operations.determinize(
+            RegexpComplement.toAutomaton(regexpPattern, RegexpComplement.ALL, 0),
+            Operations.DEFAULT_DETERMINIZE_WORK_LIMIT
+        );
     }
 
     @Override

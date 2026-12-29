@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.esql.core.expression.predicate.regex;
 
+import org.apache.lucene.util.automaton.Automaton;
+import org.apache.lucene.util.automaton.Operations;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
 
@@ -105,6 +107,22 @@ public class StringPatternTests extends ESTestCase {
         assertNotNull(exactMatchRLike("foo#?"));
         assertNotNull(exactMatchRLike("#|foo"));
         assertNotNull(exactMatchRLike("foo|#"));
+    }
+
+    public void testRegexComplement() {
+        // ~ is the complement operator, so a~b matches a, then anything but b
+        assertNull(exactMatchRLike("a~b"));
+        assertTrue(rlikeMatchesAll("~a|a"));
+
+        Automaton automaton = rlike("a~b").createAutomaton(false);
+        assertTrue(Operations.run(automaton, "a"));
+        assertTrue(Operations.run(automaton, "ac"));
+        assertTrue(Operations.run(automaton, "a~b"));
+        assertFalse(Operations.run(automaton, "ab"));
+
+        Automaton caseInsensitive = rlike("a~b").createAutomaton(true);
+        assertTrue(Operations.run(caseInsensitive, "Ac"));
+        assertFalse(Operations.run(caseInsensitive, "AB"));
     }
 
     public void testWildcardExtractPrefix() {

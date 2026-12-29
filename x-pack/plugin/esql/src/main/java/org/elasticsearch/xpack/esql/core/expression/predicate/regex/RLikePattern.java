@@ -12,6 +12,7 @@ import org.apache.lucene.util.automaton.RegExp;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
+import org.elasticsearch.common.lucene.RegexpComplement;
 import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 
@@ -39,7 +40,8 @@ public class RLikePattern extends AbstractStringPattern implements Writeable {
     protected Automaton doCreateAutomaton(boolean ignoreCase) {
         int matchFlags = ignoreCase ? RegExp.CASE_INSENSITIVE : 0;
         return Operations.determinize(
-            new RegExp(regexpPattern, RegExp.ALL, matchFlags).toAutomaton(),
+            // parse(...).toAutomaton() leaves a StackOverflowError to createAutomaton, which reports it as too deep
+            RegexpComplement.parse(regexpPattern, RegexpComplement.ALL, matchFlags).toAutomaton(),
             Operations.DEFAULT_DETERMINIZE_WORK_LIMIT
         );
     }

@@ -86,4 +86,11 @@ public class StringPatternTests extends ESTestCase {
         assertTrue(exactMatch("abc"));
         assertTrue(exactMatch("12345"));
     }
+
+    public void testRegexComplement() throws Exception {
+        // ~ is the complement operator, so a~b is not the literal string a~b
+        assertFalse(exactMatch("a~b"));
+        assertTrue(matchesAll("~a|a"));
+        assertFalse(matchesAll("~a"));
+    }
 }

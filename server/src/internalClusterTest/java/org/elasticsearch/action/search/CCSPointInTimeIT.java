@@ -10,12 +10,14 @@
 package org.elasticsearch.action.search;
 
 import org.apache.lucene.search.TotalHits;
+import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.index.query.RangeQueryBuilder;
 import org.elasticsearch.plugins.Plugin;
@@ -497,6 +499,7 @@ public class CCSPointInTimeIT extends AbstractMultiClustersTestCase {
 
         var emptyExpressions = emptyIndexExpressions();
         emptyExpressions.add(new String[] { "no-local-pit-*" });
+        emptyExpressions.add(new String[] { "*,-*" });
         for (String[] expressions : emptyExpressions) {
             String pattern = Strings.arrayToCommaDelimitedString(expressions);
             var request = new OpenPointInTimeRequest(expressions).keepAlive(TimeValue.timeValueMinutes(1));
@@ -516,6 +519,15 @@ public class CCSPointInTimeIT extends AbstractMultiClustersTestCase {
             } finally {
                 closePointInTime(pitId);
             }
+
+            var strictWildcards = IndicesOptions.WildcardOptions.builder(request.indicesOptions().wildcardOptions())
+                .allowEmptyExpressions(false);
+            var strictRequest = new OpenPointInTimeRequest(expressions).keepAlive(request.keepAlive())
+                .indicesOptions(IndicesOptions.builder(request.indicesOptions()).wildcardOptions(strictWildcards).build());
+            expectThrows(
+                IndexNotFoundException.class,
+                () -> localClient.execute(TransportOpenPointInTimeAction.TYPE, strictRequest).actionGet()
+            );
         }
     }
 

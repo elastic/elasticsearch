@@ -894,6 +894,81 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
     }
 
     /**
+     * A good fit needs just the sample. A marginal miss can still pass the full check, whereas a large shift
+     * to orthogonal directions must replace W.
+     */
+    public void testReuseIfFitsSamplesBeforeFullCheck() throws IOException {
+        int dim = 128;
+        int nDims = reuseTestQuantizer().nDims(dim);
+        int count = dim * 10; // a full training sample for this quantizer
+        long fitBytes = AsymmetricHashingQuantizer.sampledEnergyBytes(count, dim, nDims);
+        long trainingBytes = AsymmetricHashingQuantizer.trainingBytes(count, dim, nDims, count, 0);
+        float[] centroid = new float[dim];
+        float[][] axes = new float[dim][dim];
+        float[] wT = new float[nDims * dim];
+        for (int i = 0; i < dim; i++) {
+            axes[i][i] = 1;
+            if (i < nDims) {
+                wT[i * dim + i] = 1;
+            }
+        }
+        // W keeps the first nDims axes exactly, and none of the others.
+        var candidate = AshProjectionMatrix.of(wT, dim, nDims, UUID.randomUUID(), count, 1f);
+        // With this quantizer's seed the fit sample includes 54 of the first 60 vectors: just over 5% of the
+        // 1024 sampled vectors, while 60 is just under 5% of the full 1280. Only the full check will keep W.
+        for (int shifted : new int[] { 0, 60, count / 2 }) {
+            // A sample hit needs no training memory. On a miss, the two reservations must not overlap.
+            CircuitBreaker breaker = VectorTestUtils.segmentBuildBreaker(shifted == 0 ? fitBytes : trainingBytes);
+            var quantizer = breakerTestQuantizer(breaker);
+            AtomicInteger reads = new AtomicInteger();
+            CheckedIntFunction<float[], IOException> vectors = ord -> {
+                if (reads.getAndIncrement() == 0) {
+                    assertThat(breaker.getUsed(), equalTo(fitBytes));
+                }
+                return axes[ord % nDims + (ord < shifted ? nDims : 0)];
+            };
+            var result = quantizer.reuseIfFits(
+                vectors,
+                count,
+                dim,
+                ord -> centroid,
+                candidate,
+                AshPostingsListWriter.RETAINED_ENERGY_TOLERANCE
+            );
+            assertThat(breaker.getUsed(), equalTo(0L));
+            assertThat(breaker.getTrippedCount(), equalTo(0L));
+            if (shifted == 0) {
+                assertThat(reads.get(), equalTo(AsymmetricHashingQuantizer.FIT_CHECK_SAMPLE_SIZE));
+            } else {
+                assertThat(reads.get(), equalTo(AsymmetricHashingQuantizer.FIT_CHECK_SAMPLE_SIZE + count));
+            }
+            if (shifted == count / 2) {
+                assertThat(result.matrix().id(), not(equalTo(candidate.id())));
+            } else {
+                assertThat(result.matrix(), sameInstance(candidate));
+            }
+        }
+
+        CircuitBreaker breaker = VectorTestUtils.segmentBuildBreaker(fitBytes);
+        CheckedIntFunction<float[], IOException> failingReader = ord -> {
+            assertThat(breaker.getUsed(), equalTo(fitBytes));
+            throw new IOException("cannot read the merge sample");
+        };
+        expectThrows(
+            IOException.class,
+            () -> breakerTestQuantizer(breaker).reuseIfFits(
+                failingReader,
+                count,
+                dim,
+                ord -> centroid,
+                candidate,
+                AshPostingsListWriter.RETAINED_ENERGY_TOLERANCE
+            )
+        );
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
      * {@code reuseIfFits} replaces a W after a shift to directions orthogonal to its subspace, which brings down what W
      * retains of the merged vectors.
      */

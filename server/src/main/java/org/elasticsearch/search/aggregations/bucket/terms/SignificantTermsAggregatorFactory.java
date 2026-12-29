@@ -239,6 +239,7 @@ public class SignificantTermsAggregatorFactory extends ValuesSourceAggregatorFac
 
         this.aggregatorSupplier = aggregatorSupplier;
         this.includeExclude = includeExclude;
+        IncludeExclude.validateRegex(includeExclude);
         this.executionHint = executionHint;
         this.backgroundFilter = backgroundFilter;
         this.bucketCountThresholds = bucketCountThresholds;

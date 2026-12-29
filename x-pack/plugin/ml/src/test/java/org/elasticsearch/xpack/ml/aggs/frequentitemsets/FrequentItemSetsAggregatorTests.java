@@ -53,6 +53,7 @@ import java.util.stream.Collectors;
 import static org.elasticsearch.core.Tuple.tuple;
 import static org.elasticsearch.xpack.ml.aggs.frequentitemsets.FrequentItemSetsAggregationBuilder.EXECUTION_HINT_ALLOWED_MODES;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.containsString;
 
 public class FrequentItemSetsAggregatorTests extends AggregatorTestCase {
 
@@ -91,6 +92,45 @@ public class FrequentItemSetsAggregatorTests extends AggregatorTestCase {
             null,
             randomFrom(EXECUTION_HINT_ALLOWED_MODES)
         );
+    }
+
+    /**
+     * A numeric field builds no filter, so the include/exclude regex of a field is validated before the aggregator is
+     * built: a malformed pattern is rejected on it as on a keyword field.
+     */
+    public void testIncludeExcludeRegexIsValidated() throws IOException {
+        MappedFieldType keywordType = new KeywordFieldMapper.KeywordFieldType(KEYWORD_FIELD1);
+        MappedFieldType intType = new NumberFieldMapper.NumberFieldType(INT_FIELD, NumberFieldMapper.NumberType.INTEGER);
+        for (String field : List.of(KEYWORD_FIELD1, INT_FIELD)) {
+            for (IncludeExclude includeExclude : List.of(
+                new IncludeExclude("[", null, null, null),
+                new IncludeExclude(null, "[", null, null)
+            )) {
+                FrequentItemSetsAggregationBuilder builder = new FrequentItemSetsAggregationBuilder(
+                    "fi",
+                    List.of(new MultiValuesSourceFieldConfig.Builder().setFieldName(field).setIncludeExclude(includeExclude).build()),
+                    FrequentItemSetsAggregationBuilder.DEFAULT_MINIMUM_SUPPORT,
+                    FrequentItemSetsAggregationBuilder.DEFAULT_MINIMUM_SET_SIZE,
+                    FrequentItemSetsAggregationBuilder.DEFAULT_SIZE,
+                    null,
+                    randomFrom(EXECUTION_HINT_ALLOWED_MODES)
+                );
+                IllegalArgumentException e = expectThrows(
+                    IllegalArgumentException.class,
+                    () -> testCase(
+                        iw -> iw.addDocument(
+                            List.of(
+                                new SortedSetDocValuesField(KEYWORD_FIELD1, new BytesRef("item-1")),
+                                new NumericDocValuesField(INT_FIELD, 1)
+                            )
+                        ),
+                        results -> fail("the regex must be rejected"),
+                        new AggTestConfig(builder, keywordType, intType)
+                    )
+                );
+                assertThat(e.getMessage(), containsString("unexpected end-of-string"));
+            }
+        }
     }
 
     public void testKeywordsArray() throws IOException {

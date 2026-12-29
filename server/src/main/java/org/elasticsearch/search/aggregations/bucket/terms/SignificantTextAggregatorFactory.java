@@ -101,6 +101,7 @@ public class SignificantTextAggregatorFactory extends AggregatorFactory {
         }
 
         this.includeExclude = includeExclude;
+        IncludeExclude.validateRegex(includeExclude);
         this.backgroundFilter = backgroundFilter;
         this.filterDuplicateText = filterDuplicateText;
         this.bucketCountThresholds = bucketCountThresholds;

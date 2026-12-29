@@ -69,6 +69,7 @@ import java.util.function.Consumer;
 
 import static java.util.stream.Collectors.toList;
 import static org.elasticsearch.index.mapper.SeqNoFieldMapper.PRIMARY_TERM_NAME;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 public class RareTermsAggregatorTests extends AggregatorTestCase {
@@ -224,6 +225,28 @@ public class RareTermsAggregatorTests extends AggregatorTestCase {
             aggregation -> aggregation.field(KEYWORD_FIELD).maxDocCount(1),
             agg -> assertEquals(0, agg.getBuckets().size())
         );
+    }
+
+    /**
+     * An unmapped field builds no filter, so the include/exclude regex is validated before the aggregator is built: a
+     * malformed pattern is rejected on it as on a mapped field.
+     */
+    public void testIncludeExcludeRegexIsValidated() {
+        IncludeExclude includeExclude = randomBoolean()
+            ? new IncludeExclude("[", null, null, null)
+            : new IncludeExclude(null, "[", null, null);
+        for (String field : List.of(KEYWORD_FIELD, "unmapped")) {
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> testSearchCase(
+                    new MatchAllDocsQuery(),
+                    dataset,
+                    aggregation -> aggregation.field(field).includeExclude(includeExclude),
+                    agg -> fail("the regex must be rejected")
+                )
+            );
+            assertThat(e.getMessage(), containsString("unexpected end-of-string"));
+        }
     }
 
     public void testUnmapped() throws Exception {

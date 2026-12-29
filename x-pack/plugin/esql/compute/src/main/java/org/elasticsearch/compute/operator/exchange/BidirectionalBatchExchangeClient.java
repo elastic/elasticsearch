@@ -270,11 +270,11 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
         // Must be acquired here (on the Driver thread, before the async setup) so the refs
         // are visible before any transport callback can release them.
         ActionListener<Void> sinkCompletionRef = responseRefs.acquireListener();
-        worker.sinkRef = ActionListener.wrap(sinkCompletionRef::onResponse, e -> {
+        worker.sinkRef = checkpointing(ActionListener.wrap(sinkCompletionRef::onResponse, e -> {
             notifyFailure(e);
             sinkCompletionRef.onFailure(e);
-        });
-        worker.statusRef = responseRefs.acquireListener();
+        }));
+        worker.statusRef = checkpointing(responseRefs.acquireListener());
         initializeWorker(worker);
         logger.debug("Created new worker: workerId={}, serverNode={}, totalWorkers={}", workerId, serverNode.getId(), workers.size());
         return worker;

@@ -457,12 +457,12 @@ public final class BidirectionalBatchExchangeServer extends BidirectionalBatchEx
             // Sink ref: collects the original error (e.g. RemoteTransportException wrapping
             // CircuitBreakingException) when the remote sink fetch fails during page deserialization.
             // The FailureCollector unwraps TransportException to get the real cause.
-            ActionListener<Void> sinkRef = responseCoordinator.acquire();
+            ActionListener<Void> sinkRef = checkpointing(responseCoordinator.acquire());
 
             // Driver ref: collects the driver's error (e.g. TaskCancelledException("remote sinks failed"))
             // which is less informative. The FailureCollector categorizes it as CANCELLATION and
             // prefers CLIENT/SERVER errors from the sink channel.
-            driverResponseRef = responseCoordinator.acquire();
+            driverResponseRef = checkpointing(responseCoordinator.acquire());
 
             // Connect to the client's sink handler for client-to-server exchange
             // This should be called after the client has created its sink handler

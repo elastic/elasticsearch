@@ -142,6 +142,34 @@ public abstract class BidirectionalBatchExchangeBase implements Releasable {
     }
 
     /**
+     * Wraps a listener so that it first adds the CPU time that the calling thread's open measurement of {@link #cpuTracker} has used
+     * so far. Use it for the listeners that count down the completion of an exchange: the thread that completes the last one reads
+     * the total, and a measurement that another thread still has open, such as the callback that completed an earlier one, has not
+     * added its time yet, and {@link CpuTracker#checkpoint()} only covers the thread that calls it. The total stays a lower bound: what a
+     * callback uses after it released its reference is not in it, so release the reference as the last thing a callback does.
+     */
+    protected final ActionListener<Void> checkpointing(ActionListener<Void> listener) {
+        return new ActionListener<>() {
+            @Override
+            public void onResponse(Void unused) {
+                cpuTracker.checkpoint();
+                listener.onResponse(unused);
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                cpuTracker.checkpoint();
+                listener.onFailure(e);
+            }
+
+            @Override
+            public String toString() {
+                return "checkpointing[" + listener + "]";
+            }
+        };
+    }
+
+    /**
      * An executor that runs every task in {@link #cpuTracker}. Tasks that are {@link AbstractRunnable}s stay so, because the thread
      * pools call their failure and rejection hooks.
      */

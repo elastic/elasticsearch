@@ -8,6 +8,7 @@
 package org.elasticsearch.compute.operator.exchange;
 
 import org.apache.lucene.util.Constants;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.compute.operator.ThreadCpuTimer;
@@ -116,6 +117,44 @@ public class BidirectionalBatchExchangeBaseTests extends ESTestCase {
         wrapper.onAfter();
         assertThat(rejection.get(), instanceOf(IllegalArgumentException.class));
         assertThat("the task's own after hook runs once on a rejection", afters.get(), equalTo(1));
+    }
+
+    /**
+     * The thread that completes the last reference of an exchange reads the total. A callback that completed an earlier reference is
+     * still running on another thread, inside its measurement, and its time must be in the total by then.
+     */
+    public void testCheckpointingListenersAddTheTimeUsedSoFar() {
+        assumeTrue("needs thread CPU time", Constants.WINDOWS == false && ThreadCpuTimer.currentNanos() >= 0);
+        BidirectionalBatchExchangeBase side = side(r -> {});
+        long[] seenByTheNextThread = new long[2];
+        long[] seenOnFailure = new long[1];
+        ActionListener<Void> released = ActionListener.running(() -> seenByTheNextThread[1] = side.cpuTracker.cpuNanos());
+        ActionListener<Void> plain = ActionListener.running(() -> seenByTheNextThread[0] = side.cpuTracker.cpuNanos());
+        side.cpuTracker.meteredCpu(() -> {
+            long x = 0;
+            for (int i = 0; i < 20_000_000; i++) {
+                x += i % 7;
+            }
+            assertThat(x, greaterThan(0L));
+            plain.onResponse(null);
+            side.checkpointing(released).onResponse(null);
+        });
+        assertThat("without a checkpoint the open measurement has added nothing", seenByTheNextThread[0], equalTo(0L));
+        assertThat("with it, the time used so far is in the total", seenByTheNextThread[1], greaterThan(0L));
+
+        // A failure releases the reference too
+        BidirectionalBatchExchangeBase failing = side(r -> {});
+        failing.cpuTracker.meteredCpu(() -> {
+            long x = 0;
+            for (int i = 0; i < 20_000_000; i++) {
+                x += i % 7;
+            }
+            assertThat(x, greaterThan(0L));
+            failing.checkpointing(
+                ActionListener.wrap(r -> fail("expected a failure"), e -> seenOnFailure[0] = failing.cpuTracker.cpuNanos())
+            ).onFailure(new IllegalStateException("failed"));
+        });
+        assertThat("a failure checkpoints too", seenOnFailure[0], greaterThan(0L));
     }
 
     public void testAbstractRunnablesAreCounted() {

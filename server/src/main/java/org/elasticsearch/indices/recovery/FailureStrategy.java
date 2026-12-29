@@ -11,10 +11,8 @@ package org.elasticsearch.indices.recovery;
 
 /// How a recovery failure should be handled. Chosen by callers of [RecoveryListener#onRecoveryFailure] at failure
 /// time and consumed by [org.elasticsearch.indices.cluster.IndicesClusterStateService#handleRecoveryFailure] (except
-/// [#ABORT], which is dropped before reaching it). Note that `handleRecoveryFailure` may override the requested
-/// strategy when necessary (e.g. convert [#RETRY] into [#FAIL_SEND]).
+/// [#ABORT], which is dropped before reaching it).
 public enum FailureStrategy {
-    RETRY,
     ABORT,
     FAIL_SILENT,
 

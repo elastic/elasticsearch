@@ -1,0 +1,6 @@
+ExchangeSinkExec[[_doc{f}#0, _score{m}#1, long{f}#2],false]
+\_FragmentExec[filter=null, estimatedRowSize=0, reducer=[], fragment=[<>
+Project[[_doc{f}#0, _score{m}#1, long{f}#2]]
+\_TopN[[Order[_score{m}#1,DESC,FIRST], Order[long{f}#2,ASC,LAST]],100[INTEGER],false]
+  \_Filter[MATCH(text{f}#3,hello[KEYWORD])]
+    \_EsRelation[all_types][_doc{f}#0, !alias_integer, boolean{f}#4, byte{f}#5, constant_keyword-foo{f}#6, date{f}#7, date_nanos{f}#8, dense_vector{f}#9, double{f}#10, float{f}#11, half_float{f}#12, integer{f}#13, ip{f}#14, keyword{f}#15, long{f}#2, scaled_float{f}#16, semantic_text{f}#17, short{f}#18, text{f}#3, unsigned_long{f}#19, version{f}#20, wildcard{f}#21, _score{m}#1]<>]]

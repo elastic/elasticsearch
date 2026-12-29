@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
@@ -77,6 +78,34 @@ public class AsyncConcurrencyLimiterTests extends ESTestCase {
         assertEquals(List.of(0, 1, 2), order);
         assertEquals(1, limiter.availablePermits());
         assertEquals(0, limiter.asyncWaiterCount());
+    }
+
+    public void testSpeculativeReleaseDoesNotAffectOrdinaryWaiter() {
+        var limiter = new ConcurrencyLimiter("s3", new ExternalSourceSettings.BlobStoreConcurrency(1, false));
+        var speculation = new StorageRetryCancellation.Speculation(() -> false);
+        speculation.run(limiter::acquireChecked);
+        var cancelled = new AtomicBoolean();
+        var followup = new PlainActionFuture<Void>();
+        limiter.acquireAsync(() -> false, Runnable::run).addListener(ActionListener.wrap(unused -> {
+            try {
+                StorageRetryCancellation.registerCancel(() -> cancelled.set(true));
+                limiter.acquireAsync(() -> false, Runnable::run).addListener(followup);
+            } finally {
+                limiter.release();
+            }
+        }, followup::onFailure));
+
+        speculation.run(() -> {
+            limiter.release();
+            assertSame(speculation, StorageRetryCancellation.currentSpeculation());
+        });
+        speculation.abandon();
+        assertTrue(followup.isDone());
+        followup.actionGet();
+        assertFalse(cancelled.get());
+        assertFalse(speculation.needsFallback());
+        limiter.release();
+        assertEquals(1, limiter.availablePermits());
     }
 
     public void testAcquireAsyncCancelDoesNotTakePermit() throws Exception {

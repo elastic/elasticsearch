@@ -41,6 +41,14 @@ final class ExternalSplitBrokerRegistry {
             channel.sendResponse(new IllegalStateException("external split broker not found for session [" + request.sessionId() + "]"));
             return;
         }
-        broker.nextSplits(request.maxSplits(), task instanceof CancellableTask ct ? ct : null, new ChannelActionListener<>(channel));
+        String pullerNodeId = task != null && task.getParentTaskId() != null && task.getParentTaskId().isSet()
+            ? task.getParentTaskId().getNodeId()
+            : null;
+        broker.nextSplits(
+            request.maxSplits(),
+            pullerNodeId,
+            task instanceof CancellableTask ct ? ct : null,
+            new ChannelActionListener<>(channel)
+        );
     }
 }

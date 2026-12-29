@@ -1,7 +1,7 @@
 {
   "indices.put_index_template": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-put-index-template",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-put-index-template",
       "description": "Create or update an index template"
     },
     "stability": "stable",

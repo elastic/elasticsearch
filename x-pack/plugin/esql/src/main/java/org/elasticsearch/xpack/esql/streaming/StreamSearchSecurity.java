@@ -81,9 +81,9 @@ public class StreamSearchSecurity {
     }
 
     /**
-     * The check of a delete, the same as {@link #getStreamAndCheckAuthentication(String, StreamMetadata, long)} without the expiry: a
-     * stream that has expired but is still stored can be deleted by its owner, as an expired async result can. It has a name of its own
-     * so that a read does not call it by mistake.
+     * The check of a delete, the same as {@link #getStreamAndCheckAuthentication(String, StreamMetadata, long)} without the expiry: it
+     * only decides who may ask. The delete still finds an expired stream not stored, as the deleter checks the expiry itself. It has a
+     * name of its own so that a read does not call it by mistake.
      */
     public StreamMetadata getStreamForDeleteAndCheckAuthentication(String id, @Nullable StreamMetadata metadata) throws IOException {
         return checkOwner(id, metadata);

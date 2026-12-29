@@ -1,0 +1,5 @@
+area: Snapshot/Restore
+issues: []
+pr: 170987
+summary: Isolate Azure upload retries on a shared stream
+type: bug

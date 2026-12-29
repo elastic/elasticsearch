@@ -1,7 +1,7 @@
 {
   "ccr.forget_follower": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-ccr-forget-follower",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-ccr-forget-follower",
       "description": "Forget a follower"
     },
     "stability": "stable",

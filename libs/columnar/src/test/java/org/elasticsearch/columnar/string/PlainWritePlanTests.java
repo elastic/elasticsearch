@@ -10,51 +10,62 @@ package org.elasticsearch.columnar.string;
 
 import org.elasticsearch.test.ESTestCase;
 
+import java.util.Arrays;
+
 public class PlainWritePlanTests extends ESTestCase {
 
-    private static final PlainWritePlan WRITES_VALUES_AND_CHECKS_ORDER = new PlainWritePlan(false, false, true, false);
-    private static final PlainWritePlan STREAMS_VALUES = new PlainWritePlan(false, true, false, false);
-    private static final PlainWritePlan CAPTURES_BOUNDS = new PlainWritePlan(true, false, false, false);
-    private static final PlainWritePlan CAPTURES_BOUNDS_AND_SKIPS_VALUE_READS = new PlainWritePlan(true, false, false, true);
-
-    public void testEveryCombinationOfWhatTheColumnAsksAndWhatItsValuesCanDo() {
-        // NOTE: the columns are requested, output, inputsStream and mayBeSorted, then the plan they give.
-        // NOTE: no skip index, no output, inputs cannot stream: values are written from values and the order is checked.
-        assertPlan(false, false, false, false, WRITES_VALUES_AND_CHECKS_ORDER);
-        // NOTE: no skip index, no output, inputs cannot stream: ascending inputs change nothing.
-        assertPlan(false, false, false, true, WRITES_VALUES_AND_CHECKS_ORDER);
-        // NOTE: no skip index, no output, inputs stream and are not ascending: values are streamed.
-        assertPlan(false, false, true, false, STREAMS_VALUES);
-        // NOTE: no skip index, no output, inputs stream but may be ascending: written from values so the order is checked.
-        assertPlan(false, false, true, true, WRITES_VALUES_AND_CHECKS_ORDER);
-        // NOTE: skip index off, output present: the output is ignored, inputs cannot stream, the order is checked.
-        assertPlan(false, true, false, false, WRITES_VALUES_AND_CHECKS_ORDER);
-        // NOTE: skip index off, output present: the output is ignored, ascending inputs change nothing.
-        assertPlan(false, true, false, true, WRITES_VALUES_AND_CHECKS_ORDER);
-        // NOTE: skip index off, output present: the output is ignored, non ascending inputs are streamed.
-        assertPlan(false, true, true, false, STREAMS_VALUES);
-        // NOTE: skip index off, output present: the output is ignored, ascending inputs are written from values.
-        assertPlan(false, true, true, true, WRITES_VALUES_AND_CHECKS_ORDER);
-        // NOTE: skip index on but no output to write it to: no bounds, inputs cannot stream, the order is checked.
-        assertPlan(true, false, false, false, WRITES_VALUES_AND_CHECKS_ORDER);
-        // NOTE: skip index on but no output to write it to: no bounds, ascending inputs change nothing.
-        assertPlan(true, false, false, true, WRITES_VALUES_AND_CHECKS_ORDER);
-        // NOTE: skip index on but no output to write it to: no bounds, non ascending inputs are streamed.
-        assertPlan(true, false, true, false, STREAMS_VALUES);
-        // NOTE: skip index on but no output to write it to: no bounds, ascending inputs are written from values.
-        assertPlan(true, false, true, true, WRITES_VALUES_AND_CHECKS_ORDER);
-        // NOTE: bounds are captured: values are needed in hand, and inputs that cannot stream report no repeats to skip.
-        assertPlan(true, true, false, false, CAPTURES_BOUNDS);
-        // NOTE: bounds are captured: the region proves the order, so ascending inputs need no writer order check or repeat skip.
-        assertPlan(true, true, false, true, CAPTURES_BOUNDS);
-        // NOTE: bounds are captured: streaming inputs are written from values, but the repeats they report are not read.
-        assertPlan(true, true, true, false, CAPTURES_BOUNDS_AND_SKIPS_VALUE_READS);
-        // NOTE: bounds are captured: ascending streaming inputs are written from values, repeats are not read, no writer check.
-        assertPlan(true, true, true, true, CAPTURES_BOUNDS_AND_SKIPS_VALUE_READS);
+    private static PlainSkipKind randomKind() {
+        return randomFrom(SortedSeparatorsSkip.INSTANCE, BloomSkip.forWriting(between(1, 16)), ChunkRangeSkip.INSTANCE);
     }
 
-    private static void assertPlan(boolean requested, boolean output, boolean inputsStream, boolean mayBeSorted, PlainWritePlan expected) {
-        final String inputs = "requested=" + requested + " output=" + output + " inputsStream=" + inputsStream + " sorted=" + mayBeSorted;
+    private static PlainSkipKind[] randomKinds() {
+        return randomBoolean()
+            ? new PlainSkipKind[] { randomKind() }
+            : new PlainSkipKind[] { BloomSkip.forWriting(between(1, 16)), ChunkRangeSkip.INSTANCE };
+    }
+
+    public void testAColumnThatCapturesNothingStreamsOnlyInputsThatCannotBeSorted() {
+        for (boolean asked : new boolean[] { false, true }) {
+            final PlainSkipKind[] requested = asked ? randomKinds() : PlainWritePlan.NO_KINDS;
+            // Nothing is captured where no region is asked for, or where there is no output to write one to.
+            final boolean output = asked == false && randomBoolean();
+            assertPlan(requested, output, false, false, new PlainWritePlan(PlainWritePlan.NO_KINDS, false, true, false));
+            assertPlan(requested, output, false, true, new PlainWritePlan(PlainWritePlan.NO_KINDS, false, true, false));
+            assertPlan(requested, output, true, false, new PlainWritePlan(PlainWritePlan.NO_KINDS, true, false, false));
+            assertPlan(requested, output, true, true, new PlainWritePlan(PlainWritePlan.NO_KINDS, false, true, false));
+        }
+        assertPlan(randomKinds(), false, true, false, new PlainWritePlan(PlainWritePlan.NO_KINDS, true, false, false));
+    }
+
+    public void testAColumnThatAsksForRegionsAndCanWriteThemCapturesTheValues() {
+        final PlainSkipKind[] requested = randomKinds();
+        final boolean sorted = randomBoolean();
+        assertPlan(requested, true, false, sorted, new PlainWritePlan(requested, false, false, false));
+        assertPlan(requested, true, true, sorted, new PlainWritePlan(requested, false, false, true));
+    }
+
+    public void testTheBoundsOfChunksAreARegionBesideTheFilters() {
+        final PlainSkipKind[] requested = { BloomSkip.forWriting(between(1, 16)), ChunkRangeSkip.INSTANCE };
+        final boolean sorted = randomBoolean();
+        assertPlan(requested, true, false, sorted, new PlainWritePlan(requested, false, false, false));
+        assertPlan(requested, true, true, sorted, new PlainWritePlan(requested, false, false, true));
+    }
+
+    private static void assertPlan(
+        PlainSkipKind[] requested,
+        boolean output,
+        boolean inputsStream,
+        boolean mayBeSorted,
+        PlainWritePlan expected
+    ) {
+        final String inputs = "requested="
+            + Arrays.toString(requested)
+            + " output="
+            + output
+            + " inputsStream="
+            + inputsStream
+            + " sorted="
+            + mayBeSorted;
         assertEquals(inputs, expected, PlainWritePlan.of(requested, output, inputsStream, mayBeSorted));
     }
 }

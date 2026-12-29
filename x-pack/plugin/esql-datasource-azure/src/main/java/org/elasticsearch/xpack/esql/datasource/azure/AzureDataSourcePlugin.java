@@ -85,7 +85,8 @@ public class AzureDataSourcePlugin extends Plugin implements DataSourcePlugin {
             () -> new AzureStorageProvider(null, environment, executor, maxConnections),
             AzureConfiguration::fromQueryConfig,
             cfg -> new AzureStorageProvider(cfg, environment, executor, maxConnections),
-            services.credentialPolicy()
+            services.credentialPolicy(),
+            AzureConfiguration.queryFieldNames()
         );
         StorageProviderFactory azureFactory = StorageProviderFactory.withTestConnection(azureBase, config -> {
             AzureConfiguration cfg = AzureConfiguration.fromQueryConfig(config).value();

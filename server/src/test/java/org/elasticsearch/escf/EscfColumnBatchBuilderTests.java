@@ -255,7 +255,7 @@ public class EscfColumnBatchBuilderTests extends ESTestCase {
 
     private static Map<String, Object> reconstruct(EscfBatch batch, int row) throws IOException {
         try (XContentBuilder builder = JsonXContent.contentBuilder()) {
-            SourceRowToXContent.writeRow(batch.row(row), batch.schema(), builder);
+            SourceRowToXContent.writeRow(batch.rowCursor().advanceTo(row), batch.schema(), builder);
             return XContentHelper.convertToMap(BytesReference.bytes(builder), false, XContentType.JSON).v2();
         }
     }

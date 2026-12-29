@@ -264,15 +264,16 @@ stack: preview 9.7+
 
 Use `POST /_query/data_source/_test` to verify that a configuration can reach its backend before saving it. The data source does not need to exist in cluster state — the endpoint accepts the same `type` and `settings` fields as the `PUT` request.
 
-The response contains a `status` field with one of three values:
+The test either succeeds or fails:
 
-| Status | Meaning |
+| Result | Response |
 |---|---|
-| `success` | The probe ran on every eligible node and the backend is reachable with the given credentials. |
-| `failure` | The probe ran but the backend was unreachable or rejected the credentials. An `error` field contains a human-readable reason. |
-| `untestable` | The configuration cannot be verified at the data source level. An optional `message` field, when present, explains why. Common reasons: the backend type has no connectivity probe; credentials are scoped to a container or bucket rather than the account; authentication uses anonymous or managed-identity access that requires a dataset path to resolve the endpoint; or no eligible node could complete the probe. The configuration may still be correct — create a dataset and run a query to validate access. |
+| Success | `200 OK` with an empty object, `{}`. |
+| Failure | `400 Bad Request` with a standard {{es}} error. The reason is the message of the probe, which for S3, GCS and Azure is the cloud provider library's message. |
 
-The probe runs on every eligible node in parallel, with a 30-second timeout per node. If any node cannot complete the probe, the result is `untestable` rather than `success`.
+The probe runs on every eligible node in parallel, with a 30-second timeout per node. Any failing node fails the test, including a node that doesn't answer in time.
+
+A success means the settings are valid and the credentials were accepted, or that there was nothing to verify: anonymous access, credentials scoped narrower than the probe, and types without a probe all succeed. It doesn't mean a particular bucket or container is reachable. Network or egress problems usually show up when you first query a dataset. The exception is S3: the test calls the Security Token Service, so every node must be able to reach it, in addition to S3, for the test to succeed.
 
 ::::{tab-set}
 :group: api-ref
@@ -314,19 +315,21 @@ curl -X POST "${ELASTICSEARCH_URL}/_query/data_source/_test" \
 Example responses:
 
 ```json
-{ "status": "success" }
+{}
 ```
 
 ```json
-{ "status": "failure", "error": "The AWS Access Key Id you provided does not exist in our records." }
-```
-
-```json
-{ "status": "untestable", "message": "Anonymous access targets public buckets; create a dataset to validate read access." }
+{
+  "error": {
+    "type": "status_exception",
+    "reason": "The security token included in the request is invalid."
+  },
+  "status": 400
+}
 ```
 
 :::{note}
-An unknown `type` value returns a `400 Bad Request` rather than a `failure` status, because the type is not registered — it is a client error, not a connectivity problem.
+An unknown `type` value, invalid settings and a malformed body also return a `400 Bad Request`.
 :::
 -->
 

@@ -62,8 +62,8 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.StatelessThreadPools;
 import org.elasticsearch.xpack.stateless.TestUtils;
+import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeout.TimeoutContext;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.AbstractWarmingTask;
-import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.SearchRecoveryWaitOutcome;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.Type;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.WarmSearchBlobRegionTask;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReader;
@@ -1828,10 +1828,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 final var warmDuration = searchRecoveryWarmDurations(meterRegistry).getFirst();
                 assertThat(
                     warmDuration.attributes(),
-                    hasEntry(
-                        SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY,
-                        SearchRecoveryWaitOutcome.RECOVERY_CANCELLED.name()
-                    )
+                    hasEntry(SearchRecoveryMetricAttributes.OUTCOME_ATTRIBUTE_KEY, SearchRecoveryWaitOutcome.RECOVERY_CANCELLED.name())
                 );
                 assertThat("regions queued after the cancellation were fetched", reads, equalTo(List.of(bccBlob.blobName() + "@0")));
             } finally {
@@ -2069,7 +2066,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 mock(WarmingRatioProvider.class),
                 Map.of(), // don't do any warming besides the regular shard recovery kind: FakeStatelessNode has no BCC blob data
                 () -> {},
-                SubscribableListener.newSucceeded(Map.of()),
+                SubscribableListener.newSucceeded(SearchRecoveryMetricAttributes.noWait(TimeoutContext.SKIP, 0L)),
                 NO_RECOVERY_WAIT_TO_CANCEL,
                 future
             );
@@ -2417,7 +2414,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 mock(WarmingRatioProvider.class),
                 null,
                 () -> {},
-                SubscribableListener.newSucceeded(Map.of()),
+                SubscribableListener.newSucceeded(SearchRecoveryMetricAttributes.noWait(TimeoutContext.SKIP, 0L)),
                 NO_RECOVERY_WAIT_TO_CANCEL,
                 refillCacheCompletionListener
             );
@@ -3807,8 +3804,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
     /// The search recovery warm durations recorded so far, one per recovery whose warming has finished
     private static List<Measurement> searchRecoveryWarmDurations(RecordingMeterRegistry meterRegistry) {
-        return meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARM_DURATION_METRIC);
+        return meterRegistry.getRecorder().getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryMetrics.WARM_DURATION_METRIC);
     }
 
     public void testMergeWarmingRecordsDurationMetric() throws Exception {

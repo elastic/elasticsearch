@@ -247,7 +247,11 @@ public class PercolatorFieldMapperTests extends ESSingleNodeTestCase {
             XContentFactory.jsonBuilder().startObject().field(fieldName, queryBuilder).endObject()
         );
         try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
-            RowSource rowSource = new RowSource(SourceRowXContentParser.buildSchemaTree(batch.schema()), batch.row(0), XContentType.JSON);
+            RowSource rowSource = new RowSource(
+                SourceRowXContentParser.buildSchemaTree(batch.schema()),
+                batch.rowCursor().advanceTo(0),
+                XContentType.JSON
+            );
             ParsedDocument doc = mapperService.documentMapper()
                 .parse(new SourceToParse("1", rowSource, null, Map.of(), Map.of(), XContentMeteringParserDecorator.NOOP, null));
 

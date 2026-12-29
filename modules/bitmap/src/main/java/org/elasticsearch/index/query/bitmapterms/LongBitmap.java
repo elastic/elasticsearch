@@ -21,9 +21,11 @@ import org.roaringbitmap.RoaringArray;
 import org.roaringbitmap.RoaringBitmap;
 import org.roaringbitmap.RunContainer;
 
-import java.io.ByteArrayInputStream;
-import java.io.DataInputStream;
+import java.io.EOFException;
 import java.io.IOException;
+import java.nio.BufferUnderflowException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.SortedMap;
@@ -54,6 +56,13 @@ public final class LongBitmap implements BitmapValues {
     private static final long BITMAP_CONTAINER_SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(BitmapContainer.class);
     private static final long RUN_CONTAINER_SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(RunContainer.class);
     private static final int FULL_HASH_MAX_CARDINALITY = 16;
+
+    // From the RoaringBitmap format spec; the library keeps these private.
+    private static final int SERIAL_COOKIE_NO_RUNCONTAINER = 12346;
+    private static final int SERIAL_COOKIE = 12347;
+    private static final int NO_OFFSET_THRESHOLD = 4;
+    private static final int ARRAY_CONTAINER_MAX_SIZE = 4096;
+    private static final int BITMAP_CONTAINER_BYTES = 8192;
 
     /** High 32 bits of each bucket, ascending in unsigned order. */
     private final int[] highs;
@@ -175,26 +184,161 @@ public final class LongBitmap implements BitmapValues {
      * @throws IllegalArgumentException if a valid bitmap is followed by trailing bytes
      */
     public static LongBitmap deserializePortable(byte[] bytes) throws IOException {
-        ByteArrayInputStream in = new ByteArrayInputStream(bytes);
-        DataInputStream data = new DataInputStream(in);
-        long bucketCount = Long.reverseBytes(data.readLong());
-        // As lenient as Roaring64NavigableMap: keys may arrive in any order, and a repeated key replaces
-        // the bucket read before it.
+        return deserializePortable(bytes, 0, -1);
+    }
+
+    /**
+     * Like {@link #deserializePortable(byte[])}, but only builds the buckets whose high 32 bits lie in
+     * {@code [minHigh, maxHigh]}, compared as unsigned. Buckets holding negative values are always kept, so
+     * {@link #hasNegativeValues()} reports them whatever the range.
+     * <p>
+     * Every bucket is validated in place, including container ordering and cardinalities. A malformed
+     * request must fail independently of the shard range, which may reflect documents hidden by
+     * document-level security.
+     *
+     * @throws IOException if the bytes are truncated or are not a valid serialized bitmap
+     * @throws IllegalArgumentException if a valid bitmap is followed by trailing bytes
+     */
+    public static LongBitmap deserializePortable(byte[] bytes, int minHigh, int maxHigh) throws IOException {
+        ByteBuffer buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
         SortedMap<Integer, RoaringBitmap> bucketsByHigh = newBuckets();
-        for (long i = 0; i < bucketCount; i++) {
-            int high = Integer.reverseBytes(data.readInt());
-            RoaringBitmap lows = new RoaringBitmap();
-            lows.deserialize(data);
-            bucketsByHigh.put(high, lows);
+        try {
+            long bucketCount = buffer.getLong();
+            if (bucketCount < 0) {
+                throw new IOException("invalid bucket count " + bucketCount);
+            }
+            // As lenient as Roaring64NavigableMap: keys may arrive in any order, and a repeated key replaces
+            // the bucket read before it.
+            for (long i = 0; i < bucketCount; i++) {
+                int high = buffer.getInt();
+                int start = buffer.position();
+                validateSerializedBitmap(buffer);
+                if (keepsBucket(high, minHigh, maxHigh)) {
+                    RoaringBitmap lows = new RoaringBitmap();
+                    lows.deserialize(buffer.slice(start, buffer.position() - start));
+                    bucketsByHigh.put(high, lows);
+                }
+            }
+        } catch (BufferUnderflowException | IndexOutOfBoundsException | IllegalArgumentException e) {
+            // ByteBuffer reports reading past the end as any of these; the library's own reader surfaces several.
+            EOFException eof = new EOFException("truncated or malformed 64-bit RoaringBitmap");
+            eof.initCause(e);
+            throw eof;
         }
         // The reader stops at the end of the bitmap and ignores anything after it. These bytes come
         // from a search request, so reject leftovers instead of silently accepting bitmap + garbage.
-        if (in.available() != 0) {
+        if (buffer.hasRemaining()) {
             throw new IllegalArgumentException(
-                "found " + in.available() + " trailing byte(s) after a valid 64-bit RoaringBitmap; the value is malformed"
+                "found " + buffer.remaining() + " trailing byte(s) after a valid 64-bit RoaringBitmap; the value is malformed"
             );
         }
         return new LongBitmap(bucketsByHigh);
+    }
+
+    /**
+     * Whether a bucket is decoded: its high half lies in {@code [minHigh, maxHigh]} compared as
+     * unsigned, a range that is empty when {@code minHigh} is the greater, or it holds negative values,
+     * which are kept so that {@link #hasNegativeValues()} reports them whatever the range.
+     */
+    private static boolean keepsBucket(int high, int minHigh, int maxHigh) {
+        return high < 0 || (Integer.compareUnsigned(high, minHigh) >= 0 && Integer.compareUnsigned(high, maxHigh) <= 0);
+    }
+
+    /**
+     * Validates and advances past one standard 32-bit RoaringBitmap without allocating containers.
+     * Like the library's deserializer, reads the containers sequentially and ignores the optional offset table.
+     * <p>
+     * The library has no equivalent: {@link RoaringBitmap#deserialize(ByteBuffer)} leaves the buffer's
+     * position unchanged, and {@code ImmutableRoaringBitmap} finds the end through the offset table,
+     * which the deserializer ignores, so crafted bytes could be read differently by the two.
+     */
+    // TODO: use the library once it can validate and skip a serialized bitmap (https://github.com/RoaringBitmap/RoaringBitmap/pull/933)
+    // and read portable bitmaps from a ByteBuffer (https://github.com/RoaringBitmap/RoaringBitmap/pull/934),
+    // or decode only a range of high 32 bits (proposed in https://github.com/RoaringBitmap/RoaringBitmap/pull/934).
+    private static void validateSerializedBitmap(ByteBuffer buffer) throws IOException {
+        int cookie = buffer.getInt();
+        boolean hasRuns = (cookie & 0xFFFF) == SERIAL_COOKIE;
+        if (hasRuns == false && cookie != SERIAL_COOKIE_NO_RUNCONTAINER) {
+            throw new IOException("I failed to find one of the right cookies. " + cookie);
+        }
+        int containers = hasRuns ? (cookie >>> 16) + 1 : buffer.getInt();
+        if (containers < 0 || containers > (1 << 16)) {
+            throw new IOException("invalid container count " + containers);
+        }
+        int runFlags = buffer.position();
+        if (hasRuns) {
+            skip(buffer, (containers + 7) / 8);
+        }
+        int descriptors = buffer.position();
+        skip(buffer, 4 * containers);
+        if (hasRuns == false || containers >= NO_OFFSET_THRESHOLD) {
+            skip(buffer, 4 * containers);
+        }
+        int previousKey = -1;
+        for (int k = 0; k < containers; k++) {
+            int key = buffer.getChar(descriptors + 4 * k);
+            if (key <= previousKey) {
+                throw new IOException("container keys must be strictly increasing");
+            }
+            previousKey = key;
+            int cardinality = 1 + buffer.getChar(descriptors + 4 * k + 2);
+            if (hasRuns && (buffer.get(runFlags + k / 8) & (1 << (k % 8))) != 0) {
+                validateRunContainer(buffer, cardinality);
+            } else if (cardinality > ARRAY_CONTAINER_MAX_SIZE) {
+                validateBitmapContainer(buffer, cardinality);
+            } else {
+                validateArrayContainer(buffer, cardinality);
+            }
+        }
+    }
+
+    private static void validateRunContainer(ByteBuffer buffer, int cardinality) throws IOException {
+        int runs = buffer.getChar();
+        if (runs == 0) {
+            throw new IOException("run container without runs");
+        }
+        int previousEnd = -1;
+        int count = 0;
+        for (int i = 0; i < runs; i++) {
+            int start = buffer.getChar();
+            int end = start + buffer.getChar(); // The wire length excludes the first value.
+            if (start <= previousEnd || end > Character.MAX_VALUE) {
+                throw new IOException("invalid run bounds");
+            }
+            count += end - start + 1;
+            previousEnd = end;
+        }
+        if (count != cardinality) {
+            throw new IOException("run container cardinality mismatch");
+        }
+    }
+
+    private static void validateBitmapContainer(ByteBuffer buffer, int cardinality) throws IOException {
+        int count = 0;
+        for (int i = 0; i < BITMAP_CONTAINER_BYTES / Long.BYTES; i++) {
+            count += Long.bitCount(buffer.getLong());
+        }
+        if (count != cardinality) {
+            throw new IOException("bitmap container cardinality mismatch");
+        }
+    }
+
+    private static void validateArrayContainer(ByteBuffer buffer, int cardinality) throws IOException {
+        int previous = -1;
+        for (int i = 0; i < cardinality; i++) {
+            int value = buffer.getChar();
+            if (value <= previous) {
+                throw new IOException("array container values must be strictly increasing");
+            }
+            previous = value;
+        }
+    }
+
+    private static void skip(ByteBuffer buffer, int bytes) {
+        if (bytes > buffer.remaining()) {
+            throw new BufferUnderflowException();
+        }
+        buffer.position(buffer.position() + bytes);
     }
 
     /** Builds a bitmap holding {@code values}. */

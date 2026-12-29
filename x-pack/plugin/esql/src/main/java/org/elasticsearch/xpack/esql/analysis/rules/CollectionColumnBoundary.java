@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.analysis.rules;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -25,6 +26,7 @@ import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
+import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.rule.Rule;
 
 import java.util.HashSet;
@@ -39,6 +41,9 @@ import java.util.Set;
  * <p>
  * The children a collection column carries are read only while the plan is analyzed. This is the last rule that reads them, so it
  * leaves the plan without them, as it is written to other nodes.
+ * <p>
+ * An index's nested parent and a dataset's list of structs are such columns. A dataset's other lists and its maps have the unsupported
+ * type, and are unsupported columns like any other.
  * <p>
  * This is transitional: once the column holds the nested objects of its row as its value, it is read like any other column, and
  * only the stripping of the children is left. Which collections it covers is decided by their type, see {@link #isCollectionColumn},
@@ -83,6 +88,39 @@ public final class CollectionColumnBoundary extends Rule<LogicalPlan, LogicalPla
      */
     public static boolean isMappedParent(Expression expression) {
         return expression instanceof FieldAttribute field && field.isCollection();
+    }
+
+    /**
+     * Whether {@code NESTED_EXPAND} and {@code NESTED_ANY} find a collection by this column: a collection column, or the mapped parent
+     * of an index read without the nested type, such as a LOOKUP JOIN index, whose documents the commands then refuse to read.
+     */
+    public static boolean namesACollection(Expression expression) {
+        return isCollectionColumn(expression) || isMappedParent(expression);
+    }
+
+    /**
+     * The column of {@code output} called {@code name}, or {@code null}. A later column of the name replaces an earlier one, and a
+     * synthetic column is none.
+     */
+    @Nullable
+    public static Attribute column(List<Attribute> output, String name) {
+        Attribute column = null;
+        for (Attribute attribute : output) {
+            if (attribute.synthetic() == false && attribute.name().equals(name)) {
+                column = attribute;
+            }
+        }
+        return column;
+    }
+
+    /**
+     * Whether {@code plan} reads an index that maps a nested collection, also where a node does not know the nested type and the
+     * parent is an unsupported column, see {@link #isMappedParent}.
+     */
+    public static boolean mapsACollection(LogicalPlan plan) {
+        return plan.anyMatch(
+            p -> p instanceof EsRelation relation && relation.output().stream().anyMatch(CollectionColumnBoundary::isMappedParent)
+        );
     }
 
     /**
@@ -144,13 +182,17 @@ public final class CollectionColumnBoundary extends Rule<LogicalPlan, LogicalPla
 
     /**
      * Rejects a read of a collection column as a value anywhere in {@code plan}, and gives the names of the collection columns that a
-     * {@code NESTED_EXPAND} in {@code plan} expanded. Only an expansion below a read, and not one after it or in another branch, makes
-     * that read one of an expanded collection.
+     * {@code NESTED_EXPAND} in {@code plan} expanded. Only an expansion below a read, and not one after it, in another branch or on
+     * the right side of a join, whose rows are not those of the read, makes that read one of an expanded collection.
      */
     private static Set<String> checkNoCollectionReads(LogicalPlan plan) {
         Set<String> expanded = new HashSet<>();
+        LogicalPlan rows = plan instanceof Join join ? join.left() : null;
         for (LogicalPlan child : plan.children()) {
-            expanded.addAll(checkNoCollectionReads(child));
+            Set<String> expandedInChild = checkNoCollectionReads(child);
+            if (rows == null || child == rows) {
+                expanded.addAll(expandedInChild);
+            }
         }
         checkNoCollectionRead(plan, expanded);
         if (plan instanceof AbstractNestedExpand expand) {
@@ -160,7 +202,7 @@ public final class CollectionColumnBoundary extends Rule<LogicalPlan, LogicalPla
     }
 
     private static void checkNoCollectionRead(LogicalPlan plan, Set<String> expanded) {
-        if (plan instanceof EsRelation || plan instanceof MergePlan || plan instanceof Project || plan instanceof AbstractNestedExpand) {
+        if (plan instanceof LeafPlan || plan instanceof MergePlan || plan instanceof Project || plan instanceof AbstractNestedExpand) {
             return;
         }
         if (plan instanceof Eval eval) {

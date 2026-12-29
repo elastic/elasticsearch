@@ -34,7 +34,8 @@ import static org.elasticsearch.xcontent.ConstructingObjectParser.constructorArg
 
 /**
  * This class represents a group of one or more {@link InferenceString} which will produce a single embedding when passed to an embedding
- * provider. Conceptually, this object is equivalent to a "content" object in the embedding request, e.g.
+ * provider. It is also used by {@link DecisionRequest} for the parts of the single input that decisions are made about.
+ * Conceptually, this object is equivalent to a "content" object in the embedding request, e.g.
  * <pre>
  * "input": {
  *   "content": [
@@ -70,7 +71,12 @@ public final class InferenceStringGroup implements Accountable, Writeable, ToXCo
     private static final long SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(InferenceStringGroup.class);
 
     static {
-        PARSER.declareObjectArray(constructorArg(), InferenceString.PARSER::apply, new ParseField(CONTENT_FIELD));
+        // Not InferenceString.PARSER, which silently drops an entry that is not an object when it is followed by one
+        PARSER.declareObjectArray(
+            constructorArg(),
+            (parser, context) -> InferenceString.parseObject(parser),
+            new ParseField(CONTENT_FIELD)
+        );
     }
 
     private final List<InferenceString> inferenceStrings;

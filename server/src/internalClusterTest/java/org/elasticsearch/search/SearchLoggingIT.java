@@ -54,6 +54,7 @@ import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.script.Script;
 import org.elasticsearch.script.ScriptType;
 import org.elasticsearch.search.builder.PointInTimeBuilder;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.test.AbstractSearchCancellationTestCase;
 import org.elasticsearch.test.ActivityLoggingUtils;
 import org.elasticsearch.test.ESIntegTestCase;
@@ -71,6 +72,14 @@ import java.util.Map;
 import static org.elasticsearch.action.search.SearchLogProducer.QUERY_FIELD_SEARCH_HITS;
 import static org.elasticsearch.action.search.SearchLogProducer.QUERY_FIELD_SEARCH_HITS_GTE;
 import static org.elasticsearch.common.logging.activity.ActivityLogProducer.EVENT_OUTCOME_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_ID_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_LEAF_ID_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_LEAF_NAME_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_LEAF_TYPE_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_NAME_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_OBJECT_ID_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_OBJECT_TYPE_FIELD;
+import static org.elasticsearch.common.logging.activity.ActivityLogProducer.KIBANA_TYPE_FIELD;
 import static org.elasticsearch.common.logging.activity.QueryLogging.ES_QUERY_FIELDS_PREFIX;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_INDICES;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_IS_SYSTEM;
@@ -241,6 +250,25 @@ public class SearchLoggingIT extends AbstractSearchCancellationTestCase {
         assertThat(Integer.valueOf(message.get(QUERY_FIELD_SHARDS + "successful")), greaterThan(0));
         assertThat(Integer.valueOf(message.getOrDefault(QUERY_FIELD_SHARDS + "skipped", "0")), equalTo(0));
         assertThat(Integer.valueOf(message.get(QUERY_FIELD_SHARDS + "failed")), greaterThan(0));
+    }
+
+    public void testKibanaContext() {
+        setupIndex();
+
+        client().filterWithHeader(Map.of(Task.X_OPAQUE_ID_HTTP_HEADER, "req;kibana:dashboard:dashboards:d;control:optionsList:c"))
+            .prepareSearch(INDEX_NAME)
+            .setQuery(matchQuery("field1", "quick"))
+            .get()
+            .decRef();
+        Map<String, String> message = getMessageData(appender.getLastEventAndReset());
+        assertThat(message.get(KIBANA_TYPE_FIELD), equalTo("dashboard"));
+        assertThat(message.get(KIBANA_NAME_FIELD), equalTo("dashboards"));
+        assertThat(message.get(KIBANA_ID_FIELD), equalTo("d"));
+        assertThat(message.get(KIBANA_LEAF_TYPE_FIELD), equalTo("control"));
+        assertThat(message.get(KIBANA_LEAF_NAME_FIELD), equalTo("optionsList"));
+        assertThat(message.get(KIBANA_LEAF_ID_FIELD), equalTo("c"));
+        assertThat(message.get(KIBANA_OBJECT_TYPE_FIELD), equalTo("dashboard"));
+        assertThat(message.get(KIBANA_OBJECT_ID_FIELD), equalTo("d"));
     }
 
     public void testIndicesFieldIsArray() {

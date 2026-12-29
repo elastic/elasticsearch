@@ -490,6 +490,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
             } else {
                 provider = storageRegistry.provider(storagePath);
             }
+            provider = BudgetedStorageProvider.wrap(provider, BudgetedStorageProvider.currentGate());
 
             StorageObject storageObject = provider.newObject(storagePath);
             if (storageObject.exists() == false) {
@@ -545,6 +546,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
             } else {
                 provider = storageRegistry.provider(storagePath);
             }
+            provider = BudgetedStorageProvider.wrap(provider, BudgetedStorageProvider.currentGate());
             int schemaSampleShare = hint != null ? hint.schemaSampleShare() : 1;
             prototype = unwrappedDatasetReader(location, config);
             reader = readerForListedObject(location, storagePath.objectName(), config).withSchemaSampleShare(schemaSampleShare);
@@ -613,7 +615,8 @@ final class FileSourceFactory implements ExternalSourceFactory {
             settings,
             splitDiscoveryExecutor,
             listingService,
-            warnings
+            warnings,
+            null
         );
     }
 
@@ -708,9 +711,17 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 // the reader sees a pushed filter at all — that rides withPushedFilter above, straight off the plan.
                 // Suppressing it here would strand a drifted file with an un-adapted predicate, so it stays keyed on
                 // the pushed expressions alone.
-                FilterPushdownSupport pushdownSupport = (pushedExpressions != null && pushedExpressions.isEmpty() == false)
-                    ? format.filterPushdownSupport()
-                    : null;
+                FilterPushdownSupport pushdownSupport = null;
+                if (pushedExpressions != null && pushedExpressions.isEmpty() == false) {
+                    FilterPushdownSupport baseSupport = format.filterPushdownSupport();
+                    if (baseSupport != null) {
+                        Set<String> physicalMv = PhysicalNames.translateColumnNames(
+                            SourceStatisticsSerializer.multivaluedColumnNames(context.sourceMetadata()),
+                            context.declaredReadSpec().renames()
+                        );
+                        pushdownSupport = baseSupport.withMultivaluedColumns(physicalMv);
+                    }
+                }
 
                 // Per-query fairness: draw a dynamic slice of the per-scheme permit budget so one query cannot starve the
                 // rest on the same backend. Storage also carries reactive retry/backoff (per-store 503 backoff) from the
@@ -828,7 +839,9 @@ final class FileSourceFactory implements ExternalSourceFactory {
             public void onResponse(SplitDiscoveryResult result) {
                 final SplitDiscoveryResult coalesced;
                 try {
-                    coalesced = queue.hasPagedStatsFold() ? result : coalesceRefillPage(result, queue.coalesceFloor());
+                    coalesced = queue.hasPagedStatsFold()
+                        ? result
+                        : coalesceRefillPage(result, queue.coalesceFloor(), queue.affinityNodeIds());
                 } catch (Throwable t) {
                     try {
                         Releasables.close(result.planningReservation());
@@ -1035,10 +1048,19 @@ final class FileSourceFactory implements ExternalSourceFactory {
      * keeps {@code floor = 0} so listing order is preserved.
      */
     static SplitDiscoveryResult coalesceRefillPage(SplitDiscoveryResult result, int floor) {
+        return coalesceRefillPage(result, floor, List.of());
+    }
+
+    /**
+     * Per-page coalescing for a reducing scan, bucketing splits by HRW owner from
+     * {@code affinityNodeIds} when non-empty so every child of a {@link CoalescedSplit} shares
+     * one preferred owner.
+     */
+    static SplitDiscoveryResult coalesceRefillPage(SplitDiscoveryResult result, int floor, List<String> affinityNodeIds) {
         if (floor < 1 || SplitCoalescer.shouldCoalesce(result.splits().size()) == false) {
             return result;
         }
-        return result.withSplits(SplitCoalescer.coalesce(result.splits(), floor));
+        return result.withSplits(SplitCoalescer.coalesce(result.splits(), floor, affinityNodeIds));
     }
 
     private static <T> void runPagedIo(

@@ -1,7 +1,7 @@
 {
   "slm.execute_lifecycle": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-slm-execute-lifecycle",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-slm-execute-lifecycle",
       "description": "Run a policy"
     },
     "stability": "stable",

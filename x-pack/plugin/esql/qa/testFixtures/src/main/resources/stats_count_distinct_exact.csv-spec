@@ -1,0 +1,312 @@
+countDistinctExactOfLongParity
+required_capability: fn_count_distinct_exact
+// tag::count_distinct_exact[]
+FROM employees
+| STATS exact = COUNT_DISTINCT_EXACT(languages.long), parity = COALESCE(TO_LONG(MV_COUNT(VALUES(languages.long))), TO_LONG(0))
+// end::count_distinct_exact[]
+;
+
+exact:long | parity:long
+5          | 5
+;
+
+countDistinctExactOfIntegerParity
+required_capability: fn_count_distinct_exact
+FROM employees
+| STATS exact = COUNT_DISTINCT_EXACT(languages), parity = COALESCE(TO_LONG(MV_COUNT(VALUES(languages))), TO_LONG(0));
+
+exact:long | parity:long
+5          | 5
+;
+
+countDistinctExactOfShortParity
+required_capability: fn_count_distinct_exact
+FROM employees
+| STATS exact = COUNT_DISTINCT_EXACT(languages.short), parity = COALESCE(TO_LONG(MV_COUNT(VALUES(languages.short))), TO_LONG(0));
+
+exact:long | parity:long
+5          | 5
+;
+
+countDistinctExactOfByteParity
+required_capability: fn_count_distinct_exact
+FROM employees
+| STATS exact = COUNT_DISTINCT_EXACT(languages.byte), parity = COALESCE(TO_LONG(MV_COUNT(VALUES(languages.byte))), TO_LONG(0));
+
+exact:long | parity:long
+5          | 5
+;
+
+countDistinctExactOfDoubleParity
+required_capability: fn_count_distinct_exact
+FROM employees
+| STATS exact = COUNT_DISTINCT_EXACT(height), parity = COALESCE(TO_LONG(MV_COUNT(VALUES(height))), TO_LONG(0));
+
+exact:long | parity:long
+54         | 54
+;
+
+countDistinctExactOfDoubleSpecialValues
+required_capability: fn_count_distinct_exact
+ROW s = ["-0.0", "0.0", "0.0"]
+| MV_EXPAND s
+| EVAL x = TO_DOUBLE(s)
+| STATS exact = COUNT_DISTINCT_EXACT(x), parity = COALESCE(TO_LONG(MV_COUNT(VALUES(x))), TO_LONG(0));
+
+exact:long | parity:long
+2          | 2
+;
+
+countDistinctExactOfBooleanParity
+required_capability: fn_count_distinct_exact
+FROM employees
+| STATS exact = COUNT_DISTINCT_EXACT(still_hired), parity = COALESCE(TO_LONG(MV_COUNT(VALUES(still_hired))), TO_LONG(0));
+
+exact:long | parity:long
+2          | 2
+;
+
+countDistinctExactOfKeywordParity
+required_capability: fn_count_distinct_exact
+FROM employees
+| STATS g = COUNT_DISTINCT_EXACT(gender), gp = COALESCE(TO_LONG(MV_COUNT(VALUES(gender))), TO_LONG(0)),
+        fn = COUNT_DISTINCT_EXACT(first_name), fnp = COALESCE(TO_LONG(MV_COUNT(VALUES(first_name))), TO_LONG(0));
+
+g:long | gp:long | fn:long | fnp:long
+2      | 2       | 90      | 90
+;
+
+countDistinctExactOfIpParity
+required_capability: fn_count_distinct_exact
+FROM hosts
+| STATS exact0 = COUNT_DISTINCT_EXACT(ip0), parity0 = COALESCE(TO_LONG(MV_COUNT(VALUES(ip0))), TO_LONG(0)),
+        exact1 = COUNT_DISTINCT_EXACT(ip1), parity1 = COALESCE(TO_LONG(MV_COUNT(VALUES(ip1))), TO_LONG(0));
+
+exact0:long | parity0:long | exact1:long | parity1:long
+7           | 7            | 8           | 8
+;
+
+countDistinctExactOfDatesParity
+required_capability: fn_count_distinct_exact
+FROM employees
+| EVAL d = DATE_TRUNC(1 year, hire_date)
+| STATS exact = COUNT_DISTINCT_EXACT(d), parity = COALESCE(TO_LONG(MV_COUNT(VALUES(d))), TO_LONG(0));
+
+exact:long | parity:long
+14         | 14
+;
+
+countDistinctExactOfDateNanosParity
+required_capability: fn_count_distinct_exact
+FROM date_nanos
+| WHERE millis > "2020-01-01"
+| STATS exact = COUNT_DISTINCT_EXACT(nanos), parity = COALESCE(TO_LONG(MV_COUNT(VALUES(nanos))), TO_LONG(0));
+
+exact:long | parity:long
+7          | 7
+;
+
+countDistinctExactOfUnsignedLongParity
+required_capability: fn_count_distinct_exact
+ROW s = ["1", "2", "2", "18446744073709551615"]
+| MV_EXPAND s
+| EVAL u = TO_UNSIGNED_LONG(s)
+| STATS exact = COUNT_DISTINCT_EXACT(u), parity = COALESCE(TO_LONG(MV_COUNT(VALUES(u))), TO_LONG(0));
+
+exact:long | parity:long
+3          | 3
+;
+
+countDistinctExactOfSpatialGridTypesParity
+required_capability: fn_count_distinct_exact
+FROM airports
+| EVAL gh = ST_GEOHASH(location, 2), gt = ST_GEOTILE(location, 3), gx = ST_GEOHEX(location, 1)
+| STATS gh_e = COUNT_DISTINCT_EXACT(gh), gh_p = COALESCE(TO_LONG(MV_COUNT(VALUES(gh))), TO_LONG(0)),
+        gt_e = COUNT_DISTINCT_EXACT(gt), gt_p = COALESCE(TO_LONG(MV_COUNT(VALUES(gt))), TO_LONG(0)),
+        gx_e = COUNT_DISTINCT_EXACT(gx), gx_p = COALESCE(TO_LONG(MV_COUNT(VALUES(gx))), TO_LONG(0));
+
+gh_e:long | gh_p:long | gt_e:long | gt_p:long | gx_e:long | gx_p:long
+279       | 279       | 30        | 30        | 276       | 276
+;
+
+countDistinctExactGroupedWithNullAndMultivalue
+required_capability: fn_count_distinct_exact
+FROM employees
+| STATS exact = COUNT_DISTINCT_EXACT(height), parity = COALESCE(TO_LONG(MV_COUNT(VALUES(height))), TO_LONG(0))
+  BY languages
+| SORT languages;
+
+exact:long | parity:long | languages:i
+13         | 13          | 1
+16         | 16          | 2
+14         | 14          | 3
+15         | 15          | 4
+20         | 20          | 5
+10         | 10          | null
+;
+
+countDistinctExactMultivalueFieldAndGroup
+required_capability: fn_count_distinct_exact
+ROW g = ["a", "b"], x = [1, 2, 2]
+| STATS exact = COUNT_DISTINCT_EXACT(x), parity = COALESCE(TO_LONG(MV_COUNT(VALUES(x))), TO_LONG(0)) BY g
+| SORT g;
+
+exact:long | parity:long | g:keyword
+2          | 2           | a
+2          | 2           | b
+;
+
+countDistinctExactGroupedAllNullReturnsZero
+required_capability: fn_count_distinct_exact
+FROM employees
+| EVAL g = CASE(emp_no == 10001, "a", "b"), x = CASE(emp_no == 10001, 1, null)
+| STATS exact = COUNT_DISTINCT_EXACT(x) BY g
+| SORT g;
+
+exact:long | g:keyword
+1          | a
+0          | b
+;
+
+countDistinctExactWithFilterAndInlineStats
+required_capability: fn_count_distinct_exact
+FROM employees
+| INLINE STATS exact = COUNT_DISTINCT_EXACT(height) WHERE languages == 1,
+               vals = VALUES(height) WHERE languages == 1
+  BY gender
+| EVAL parity = COALESCE(TO_LONG(MV_COUNT(vals)), TO_LONG(0))
+| KEEP exact, parity, gender
+| SORT gender
+| LIMIT 1;
+
+exact:long | parity:long | gender:keyword
+3          | 3           | F
+;
+
+countDistinctExactIncludeEmptyBucketsReturnsZero
+required_capability: fn_count_distinct_exact
+required_capability_coordinator: bucket_include_empty_buckets
+FROM employees
+| WHERE hire_date >= "1985-01-01T00:00:00Z" AND hire_date < "1986-01-01T00:00:00Z"
+| STATS exact = COUNT_DISTINCT_EXACT(emp_no)
+  BY month = BUCKET(hire_date, 20, "1985-01-01T00:00:00Z", "1986-01-01T00:00:00Z", {"include_empty_buckets": true})
+| SORT month;
+
+exact:long | month:date
+0          | 1985-01-01T00:00:00.000Z
+2          | 1985-02-01T00:00:00.000Z
+0          | 1985-03-01T00:00:00.000Z
+0          | 1985-04-01T00:00:00.000Z
+1          | 1985-05-01T00:00:00.000Z
+0          | 1985-06-01T00:00:00.000Z
+1          | 1985-07-01T00:00:00.000Z
+0          | 1985-08-01T00:00:00.000Z
+1          | 1985-09-01T00:00:00.000Z
+2          | 1985-10-01T00:00:00.000Z
+4          | 1985-11-01T00:00:00.000Z
+0          | 1985-12-01T00:00:00.000Z
+;
+
+countDistinctExactLiteralOnEmptyInput
+required_capability: fn_count_distinct_exact
+FROM event_empty
+| STATS exact = COUNT_DISTINCT_EXACT(1);
+
+exact:long
+0
+;
+
+countDistinctExactLiteralWithFalseFilter
+required_capability: fn_count_distinct_exact
+FROM employees
+| STATS exact = COUNT_DISTINCT_EXACT(1) WHERE false;
+
+exact:long
+0
+;
+
+countDistinctExactLiteralOnThreeRows
+required_capability: fn_count_distinct_exact
+ROW x = [1, 2, 3]
+| MV_EXPAND x
+| STATS exact = COUNT_DISTINCT_EXACT(1);
+
+exact:long
+1
+;
+
+countDistinctExactMultivalueLiteral
+required_capability: fn_count_distinct_exact
+ROW x = 1
+| STATS exact = COUNT_DISTINCT_EXACT([1, 2, 2]);
+
+exact:long
+2
+;
+
+countDistinctExactNullLiteral
+required_capability: fn_count_distinct_exact
+FROM employees
+| STATS exact = COUNT_DISTINCT_EXACT(null);
+
+exact:long
+0
+;
+
+countDistinctExactFieldWithFalseFilter
+required_capability: fn_count_distinct_exact
+FROM employees
+| STATS exact = COUNT_DISTINCT_EXACT(emp_no) WHERE false;
+
+exact:long
+0
+;
+
+countDistinctExactEmptyRelationAfterWhereFalse
+required_capability: fn_count_distinct_exact
+FROM employees
+| WHERE false
+| STATS exact = COUNT_DISTINCT_EXACT(emp_no);
+
+exact:long
+0
+;
+
+countDistinctExactEmptyRelationBooleanField
+required_capability: fn_count_distinct_exact
+FROM employees
+| WHERE false
+| STATS exact = COUNT_DISTINCT_EXACT(still_hired);
+
+exact:long
+0
+;
+
+countDistinctExactGroupedDoubleSignedZero
+required_capability: fn_count_distinct_exact
+ROW s = ["-0.0", "0.0", "0.0"]
+| MV_EXPAND s
+| EVAL x = TO_DOUBLE(s), g = 1
+| STATS exact = COUNT_DISTINCT_EXACT(x), parity = COALESCE(TO_LONG(MV_COUNT(VALUES(x))), TO_LONG(0)) BY g;
+
+exact:long | parity:long | g:integer
+2          | 2           | 1
+;
+
+countDistinctExactLiteralDoubleSignedZero
+required_capability: fn_count_distinct_exact
+ROW x = 1
+| STATS exact = COUNT_DISTINCT_EXACT([-0.0, 0.0, 0.0]);
+
+exact:long
+2
+;
+
+countDistinctExactLiteralDoubleSignedZeroFalseFilter
+required_capability: fn_count_distinct_exact
+ROW x = 1
+| STATS exact = COUNT_DISTINCT_EXACT([-0.0, 0.0]) WHERE false;
+
+exact:long
+0
+;

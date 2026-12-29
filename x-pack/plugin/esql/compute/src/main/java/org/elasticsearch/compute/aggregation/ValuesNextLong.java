@@ -28,16 +28,22 @@ public class ValuesNextLong implements Releasable {
         this.hashes = HashImplFactory.newLongHash(blockFactory);
     }
 
-    void add(int groupId, int v) {
+    /**
+     * Records {@code (groupId, v)} and returns {@code true} if the pair was newly inserted.
+     */
+    boolean add(int groupId, int v) {
         /*
          * Encode the groupId and value into a single long -
          * the top 32 bits for the group, the bottom 32 for the value.
          */
-        hashes.add((((long) groupId) << Integer.SIZE) | (v & 0xFFFFFFFFL));
+        return hashes.add((((long) groupId) << Integer.SIZE) | (v & 0xFFFFFFFFL)) >= 0;
     }
 
-    void add(int groupId, float v) {
-        add(groupId, Float.floatToIntBits(v));
+    /**
+     * Records {@code (groupId, v)} using IEEE bit representation and returns {@code true} if the pair was newly inserted.
+     */
+    boolean add(int groupId, float v) {
+        return add(groupId, Float.floatToIntBits(v));
     }
 
     int getInt(ValuesNextPreparedForEmitting prepared, int index) {

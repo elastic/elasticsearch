@@ -30,12 +30,18 @@ public class ValuesNextLongLong implements Releasable {
         this.hashes = HashImplFactory.newLongLongHash(blockFactory);
     }
 
-    void add(int groupId, long v) {
-        hashes.add(groupId, v);
+    /**
+     * Records {@code (groupId, v)} and returns {@code true} if the pair was newly inserted.
+     */
+    boolean add(int groupId, long v) {
+        return hashes.add(groupId, v) >= 0;
     }
 
-    void add(int groupId, double v) {
-        add(groupId, Double.doubleToLongBits(v));
+    /**
+     * Records {@code (groupId, v)} using IEEE bit representation and returns {@code true} if the pair was newly inserted.
+     */
+    boolean add(int groupId, double v) {
+        return add(groupId, Double.doubleToLongBits(v));
     }
 
     long getLong(ValuesNextPreparedForEmitting prepared, int index) {

@@ -52,6 +52,7 @@ import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.reindex.ReindexPlugin;
 import org.elasticsearch.search.SearchHits;
 import org.elasticsearch.search.SearchResponseUtils;
+import org.elasticsearch.search.SearchService;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.Measurement;
@@ -113,10 +114,12 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
     public void testRemovesExpiredStreamsAndLeavesTheOthers() {
         List<String> expired = new ArrayList<>();
         List<String> live = new ArrayList<>();
-        for (int i = 0; i < between(1, 4); i++) {
+        int expiredCount = between(1, 4);
+        for (int i = 0; i < expiredCount; i++) {
             expired.add(expiredStream(between(0, 10)));
         }
-        for (int i = 0; i < between(1, 4); i++) {
+        int liveCount = between(1, 4);
+        for (int i = 0; i < liveCount; i++) {
             live.add(completedStream(between(0, 10)));
         }
 
@@ -742,6 +745,51 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
         } finally {
             service.close();
             terminate(threadPool);
+        }
+    }
+
+    public void testRemovesExpiredStreamsWithoutExpensiveQueries() {
+        List<String> expired = List.of(expiredStream(1), expiredStream(0), expiredStream(2));
+        List<String> live = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            live.add(completedStream(1));
+        }
+        AtomicInteger searches = new AtomicInteger();
+        ExpiredStreamReaper reaper = new ExpiredStreamReaper("the test", new FilterClient(storeClient()) {
+            @Override
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (request instanceof SearchRequest) {
+                    searches.incrementAndGet();
+                }
+                super.doExecute(action, request, listener);
+            }
+        },
+            node -> true,
+            () -> false,
+            System::currentTimeMillis,
+            relativeMillis::get,
+            StreamMetrics.NOOP,
+            2,
+            ExpiredStreamReaper.MAX_STREAMS_PER_RUN
+        );
+
+        updateClusterSettings(Settings.builder().put(SearchService.ALLOW_EXPENSIVE_QUERIES.getKey(), false));
+        try {
+            assertThat(run(reaper), equalTo(new Result(3, 3, 0, 0)));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(SearchService.ALLOW_EXPENSIVE_QUERIES.getKey()));
+        }
+
+        assertThat("the second search reaches the first stream that has not expired", searches.get(), equalTo(2));
+        for (String id : expired) {
+            assertThat(storedDocuments(id), equalTo(0L));
+        }
+        for (String id : live) {
+            assertThat("the metadata and one page", storedDocuments(id), equalTo(2L));
         }
     }
 
@@ -1665,10 +1713,12 @@ public class ExpiredStreamReaperIT extends AbstractStoredStreamIntegTestCase {
     /** As when the primary of shard 0 moves during a run. No stream loses its metadata before its pages. */
     public void testTwoReapersAtOnce() {
         List<String> ids = new ArrayList<>();
-        for (int i = 0; i < between(2, 5); i++) {
+        int ended = between(2, 5);
+        for (int i = 0; i < ended; i++) {
             ids.add(expiredStream(between(0, 5)));
         }
-        for (int i = 0; i < between(1, 3); i++) {
+        int running = between(1, 3);
+        for (int i = 0; i < running; i++) {
             Writer writer = createStream(streamId(randomNonNegativeLong())).append(1).append(1);
             setExpiration(writer.id, 0);
             ids.add(writer.id);

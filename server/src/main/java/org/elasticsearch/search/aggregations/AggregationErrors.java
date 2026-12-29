@@ -93,6 +93,14 @@ public class AggregationErrors {
         return new IllegalArgumentException("Unsupported script value [" + actual + "], expected a number, date, or boolean");
     }
 
+    public static RuntimeException unsupportedNumericValueScriptString(String actual) {
+        return new IllegalArgumentException(
+            "Unsupported script value ["
+                + actual
+                + "], expected a number, date, or boolean; use [value_type: \"string\"] if the script returns strings"
+        );
+    }
+
     /**
      * Indicates that a multivalued field was found where we only support a single valued field
      * @return an appropriate exception

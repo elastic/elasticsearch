@@ -574,7 +574,11 @@ public abstract class ValuesSource {
                             final Object run = script.execute();
                             // A null result means "no value" for this input value, like the bytes value-script path
                             if (run != null) {
-                                values[j++] = ((Number) run).longValue();
+                                if (run instanceof String s) {
+                                    throw AggregationErrors.unsupportedNumericValueScriptString(s);
+                                }
+                                CollectionUtils.ensureNoSelfReferences(run, "ValuesSource.Numeric.WithScript script");
+                                values[j++] = ScriptLongValues.toLongValue(run);
                             }
                         }
                         resize(j);
@@ -615,7 +619,11 @@ public abstract class ValuesSource {
                             final Object run = script.execute();
                             // A null result means "no value" for this input value, like the bytes value-script path
                             if (run != null) {
-                                values[j++] = ((Number) run).doubleValue();
+                                if (run instanceof String s) {
+                                    throw AggregationErrors.unsupportedNumericValueScriptString(s);
+                                }
+                                CollectionUtils.ensureNoSelfReferences(run, "ValuesSource.Numeric.WithScript script");
+                                values[j++] = ScriptDoubleValues.toDoubleValue(run);
                             }
                         }
                         resize(j);

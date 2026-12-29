@@ -490,3 +490,42 @@ setup:
   - match: { hits.total: 5 }
   - length: { hits.hits: 5 }
   - match: { aggregations.distinct_int.value: 5 }
+
+---
+"Numeric value script returning string":
+  - requires:
+      cluster_features: ["gte_v9.0.0"]
+      reason: "Search capabilities were introduced in 9.0.0"
+  - do:
+      capabilities: [ numeric_value_script_unsupported_type_bad_request ]
+      catch: bad_request
+      search:
+        index: test_1
+        rest_total_hits_as_int: true
+        body:
+          size: 0
+          aggs:
+            distinct_int:
+              cardinality:
+                field: int_field
+                script:
+                  source: "_value.toString()"
+
+---
+"Numeric value script returning string with value_type string":
+  - do:
+      search:
+        index: test_1
+        rest_total_hits_as_int: true
+        body:
+          size: 0
+          aggs:
+            distinct_int:
+              cardinality:
+                field: int_field
+                value_type: string
+                script:
+                  source: "_value.toString() + '_tag'"
+
+  - match: { hits.total: 4 }
+  - match: { aggregations.distinct_int.value: 4 }

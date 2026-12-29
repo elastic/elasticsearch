@@ -69,6 +69,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.SharedErrorBudget;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.function.scalar.ip.CIDRMatch;
@@ -467,6 +468,115 @@ public class ParquetListExpandTests extends ESTestCase {
         FormatReadContext limited = contextBuilder(columns, 100).errorPolicy(ErrorPolicy.LENIENT).rowLimit(7).build();
         List<String> seven = read(reader, storage(file), limited);
         assertEquals(Collections.nCopies(7, "good," + NumericUtils.asLongUnsigned(2)), seven);
+    }
+
+    /**
+     * With a pushed filter and a LIMIT, expansion must not decode or cast scalar columns on
+     * source rows past the LIMIT under STRICT.
+     */
+    public void testLimitWithFilterDoesNotCastScalarPastLimit() throws IOException {
+        List<List<Elem>> rows = IntStream.range(0, 20).mapToObj(i -> List.of(new Elem((long) i, "ok"))).toList();
+        int rowLimit = 5;
+        byte[] file = write("standard", rows, 20, 100, i -> i < rowLimit ? "7" : "bad_code");
+        List<DatasetField> declared = List.of(
+            DatasetField.value("id", DataType.LONG, false),
+            DatasetField.value("code", DataType.INTEGER, true),
+            DatasetField.value("items.x", DataType.LONG, true)
+        );
+        FormatReader reader = reader(X, S).withPushedFilter(new ParquetPushedExpressions(List.of(idIn(0, 15))))
+            .withDeclaredTypeColumns(Set.of("code"));
+        FormatReadContext ctx = contextBuilder(List.of("id", "code", "items.x"), 100).readSchema(declared)
+            .errorPolicy(ErrorPolicy.STRICT)
+            .rowLimit(rowLimit)
+            .build();
+        List<String> out = read(reader, storage(file), ctx);
+        assertEquals(List.of("0,7,0", "1,7,1", "2,7,2", "3,7,3", "4,7,4"), out);
+    }
+
+    /**
+     * List expansion with LIMIT 10 must decode full batchSize batches and still enforce the
+     * STRICT error boundary by source row position.
+     */
+    public void testListExpandRowLimitDecodesFullBatches() throws IOException {
+        int totalRows = 20_000;
+        int rowLimit = 10;
+        int batchSize = 4096;
+        int matchStart = 19_980;
+        int matchEnd = matchStart + rowLimit;
+        List<List<Elem>> rows = IntStream.range(0, totalRows).mapToObj(i -> List.of(new Elem((long) i, "ok"))).toList();
+        byte[] file = write("standard", rows, totalRows, totalRows, i -> i == matchEnd ? "bad_code" : "7");
+        List<DatasetField> declared = List.of(
+            DatasetField.value("id", DataType.LONG, false),
+            DatasetField.value("code", DataType.INTEGER, true),
+            DatasetField.value("items.x", DataType.LONG, true)
+        );
+        FormatReader reader = reader(X, S).withPushedFilter(new ParquetPushedExpressions(List.of(idIn(matchStart, matchEnd + 1))))
+            .withDeclaredTypeColumns(Set.of("code"));
+        FormatReadContext ctx = contextBuilder(List.of("id", "code", "items.x"), batchSize).readSchema(declared)
+            .errorPolicy(ErrorPolicy.STRICT)
+            .rowLimit(rowLimit)
+            .build();
+        int batches = 0;
+        List<String> out = new ArrayList<>();
+        try (CloseableIterator<Page> iter = reader.read(storage(file), ctx)) {
+            while (iter.hasNext()) {
+                batches++;
+                out.addAll(rowsOf(iter.next()));
+            }
+        }
+        assertEquals(rowLimit, out.size());
+        assertEquals(matchStart + ",7," + matchStart, out.getFirst());
+        assertEquals((matchEnd - 1) + ",7," + (matchEnd - 1), out.getLast());
+        // ListExpander also stops at the list column's Parquet page boundaries, so compare against
+        // the same scan without a row limit: LIMIT 10 must not shrink batches below page boundaries.
+        FormatReader noLimitReader = reader(X, S).withPushedFilter(new ParquetPushedExpressions(List.of(idIn(matchStart, matchEnd))))
+            .withDeclaredTypeColumns(Set.of("code"));
+        FormatReadContext noLimitCtx = contextBuilder(List.of("id", "code", "items.x"), batchSize).readSchema(declared)
+            .errorPolicy(ErrorPolicy.STRICT)
+            .build();
+        int noLimitBatches = 0;
+        try (CloseableIterator<Page> iter = noLimitReader.read(storage(file), noLimitCtx)) {
+            while (iter.hasNext()) {
+                noLimitBatches++;
+                iter.next().releaseBlocks();
+            }
+        }
+        assertEquals("list-expansion LIMIT must match un-limited batch count", noLimitBatches, batches);
+    }
+
+    /**
+     * Expansion with a STRICT declared-type list child must not fail on malformed elements past
+     * {@code rowLimit} (statically capped input batch).
+     */
+    public void testLimitWithDeclaredIntListChildDoesNotCastPastLimit() throws IOException {
+        int rowLimit = 5;
+        List<List<Elem>> rows = IntStream.range(0, 20).mapToObj(i -> List.of(new Elem((long) i, i < rowLimit ? "7" : "bad_elem"))).toList();
+        byte[] file = write("standard", rows, 20, 100, i -> "c");
+        FormatReader reader = reader(X, DatasetField.value("s", DataType.INTEGER, true)).withDeclaredTypeColumns(Set.of("items.s"));
+        FormatReadContext ctx = contextBuilder(List.of("items.x", "items.s"), 100).errorPolicy(ErrorPolicy.STRICT)
+            .rowLimit(rowLimit)
+            .build();
+        assertEquals(List.of("0,7", "1,7", "2,7", "3,7", "4,7"), read(reader, storage(file), ctx));
+    }
+
+    /**
+     * Under {@code skip_row}, list element losses on source rows past the {@code rowLimit}-th
+     * expanded output row must not be charged to {@code max_errors}.
+     */
+    public void testSkipRowExpansionDoesNotChargeElementLossPastLimit() throws IOException {
+        int rowLimit = 5;
+        List<List<Elem>> rows = List.of(
+            List.of(new Elem(0L, "1"), new Elem(1L, "2"), new Elem(2L, "3"), new Elem(3L, "4"), new Elem(4L, "5")),
+            List.of(new Elem(5L, "bad_elem"))
+        );
+        byte[] file = write("standard", rows, 20, 100, i -> "c");
+        FormatReader reader = reader(X, DatasetField.value("s", DataType.INTEGER, true)).withDeclaredTypeColumns(Set.of("items.s"));
+        ErrorPolicy policy = new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, 0L, 0.0, false);
+        FormatReadContext ctx = contextBuilder(List.of("items.x", "items.s"), 100).errorPolicy(policy)
+            .sharedErrorBudget(SharedErrorBudget.forPolicy(policy, "skip_row_expand_limit.parquet"))
+            .rowLimit(rowLimit)
+            .build();
+        assertEquals(List.of("0,1", "1,2", "2,3", "3,4", "4,5"), read(reader, storage(file), ctx));
     }
 
     /**

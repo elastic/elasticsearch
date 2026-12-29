@@ -37,7 +37,7 @@ FROM employees
 
 Every node that takes part in the query has to support this, including the nodes of the remote clusters it searches. While a cluster is being upgraded, or if a remote cluster runs an older version, these casts fail the query with the verification error they had before, even if the node that receives the query is already on a version that supports them.
 
-The other arguments of the function are still checked. For example, `TO_IP(salary, {"unknown": "x"})` fails because `unknown` is not a valid option.
+The other arguments of the function are still checked. For example, `TO_IP(first_name, {"unknown": "x"})` fails because `unknown` is not a valid option.
 
 These functions don't have a `null` result of the right type for an input they can't convert, so they fail the query instead:
 

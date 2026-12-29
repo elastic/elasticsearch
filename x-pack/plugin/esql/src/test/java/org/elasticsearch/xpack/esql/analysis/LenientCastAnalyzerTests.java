@@ -143,6 +143,28 @@ public class LenientCastAnalyzerTests extends AnalyzerTestCase {
     }
 
     /**
+     * A cast that is an operand of an expression that can't take its result, like {@code salary::ip + 1}, fails with the error of that
+     * expression at every version, not with the error of the cast that it had before. Resolving a cast can't depend on the version of
+     * the nodes, so it resolves and the expression around it is the one that fails. When the expression takes the result, like
+     * {@code ==} takes an {@code ip}, the error of the cast comes back below {@link ConvertFunction#LENIENT_CAST}.
+     */
+    public void testCastOperandOfExpressionThatRejectsItsResult() {
+        Matcher<String> plusOfIp = containsString(
+            "first argument of [salary::ip + 1] must be [date_nanos, datetime, numeric or dense_vector], "
+                + "found value [salary::ip] type [ip]"
+        );
+        defaultAnalyzer().error("FROM test | EVAL x = salary::ip + 1 | KEEP x | LIMIT 1", plusOfIp);
+
+        String query = "FROM test | WHERE salary::ip == \"10.0.0.1\" | KEEP emp_no | LIMIT 1";
+        if (lenient()) {
+            assertTrue("expected a resolved plan for [" + query + "]", defaultAnalyzer().query(query).resolved());
+            assertWarnings("[salary] of type [integer] cannot be converted to [IP] and will be null.");
+        } else {
+            defaultAnalyzer().error(query, invalidInput("salary::ip", "salary", "integer"));
+        }
+    }
+
+    /**
      * Conversions whose result depends on the type of their input, that need a constant, or that parse strings keep failing.
      */
     public void testConversionsThatStayStrict() {

@@ -242,6 +242,7 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
         private volatile Map<String, NodeSearchCapacity> nodeSearchCapacities = Map.of();
         private volatile Map<ShardId, SearchCopyDemand> perShardDemands = Map.of();
         private volatile Map<Index, SearchCopyDemand> coordinatorDemands = Map.of();
+        private volatile Map<ClusterInfo.NodeAndShard, Map<String, SearchCopyDemand>> searchCopyWindowDemands = Map.of();
         private volatile IndicesStatsSummary indicesStatsSummary;
 
         private final boolean collectStoreStats = diskThresholdEnabled || snapshotRestoreAllocationEnabled;
@@ -383,6 +384,7 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
                         nodeSearchCapacities = searchLoadMetrics.nodeSearchCapacities();
                         perShardDemands = searchLoadMetrics.perShardDemands();
                         coordinatorDemands = searchLoadMetrics.coordinatorDemands();
+                        searchCopyWindowDemands = searchLoadMetrics.searchCopyWindowDemands();
                     }
 
                     @Override
@@ -392,6 +394,7 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
                         nodeSearchCapacities = Map.of();
                         perShardDemands = Map.of();
                         coordinatorDemands = Map.of();
+                        searchCopyWindowDemands = Map.of();
                     }
                 }, l -> searchLoadMetricsCollector.collectSearchLoadMetrics(clusterStateSupplier.get(), l));
             }
@@ -627,7 +630,8 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
                 searchCopyDemands,
                 nodeSearchCapacities,
                 perShardDemands,
-                coordinatorDemands
+                coordinatorDemands,
+                searchCopyWindowDemands
             );
             currentClusterInfo = newClusterInfo;
             return newClusterInfo;

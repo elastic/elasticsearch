@@ -74,6 +74,7 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
     static final TransportVersion SEARCH_LOAD_METRICS_IN_CLUSTER_INFO = TransportVersion.fromName("search_load_metrics_in_cluster_info");
     static final TransportVersion PER_SHARD_DEMANDS_IN_CLUSTER_INFO = TransportVersion.fromName("per_shard_demands_in_cluster_info");
     static final TransportVersion COORDINATOR_DEMANDS_IN_CLUSTER_INFO = TransportVersion.fromName("search_coordinator_load");
+    static final TransportVersion SEARCH_COPY_WINDOW_DEMANDS_IN_CLUSTER_INFO = TransportVersion.fromName("search_load_windows");
 
     private final Map<String, DiskUsage> leastAvailableSpaceUsage;
     private final Map<String, DiskUsage> mostAvailableSpaceUsage;
@@ -100,6 +101,8 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
     // the total search demand for a shard
     final Map<ShardId, SearchCopyDemand> perShardDemands;
     final Map<Index, SearchCopyDemand> coordinatorDemands;
+    // the search demand of each load window of a search copy, for the shards that split their load between windows
+    final Map<NodeAndShard, Map<String, SearchCopyDemand>> searchCopyWindowDemands;
     // max heap size per node ID
     final Map<String, ByteSizeValue> maxHeapSizePerNode;
     final Set<String> nodeIdsWriteLoadHotspotting;
@@ -201,12 +204,14 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             searchCopyDemands,
             nodeSearchCapacities,
             perShardDemands,
+            Map.of(),
             Map.of()
         );
     }
 
     /**
-     * As above, with {@code coordinatorDemands}, see {@link #getCoordinatorDemands()}.
+     * As above, with {@code coordinatorDemands} and {@code searchCopyWindowDemands}, see {@link #getCoordinatorDemands()} and
+     * {@link #getSearchCopyWindowDemands()}.
      */
     public ClusterInfo(
         Map<String, DiskUsage> leastAvailableSpaceUsage,
@@ -230,7 +235,8 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         Map<NodeAndShard, SearchCopyDemand> searchCopyDemands,
         Map<String, NodeSearchCapacity> nodeSearchCapacities,
         Map<ShardId, SearchCopyDemand> perShardDemands,
-        Map<Index, SearchCopyDemand> coordinatorDemands
+        Map<Index, SearchCopyDemand> coordinatorDemands,
+        Map<NodeAndShard, Map<String, SearchCopyDemand>> searchCopyWindowDemands
     ) {
         this(
             leastAvailableSpaceUsage,
@@ -256,6 +262,7 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             nodeSearchCapacities,
             perShardDemands,
             coordinatorDemands,
+            searchCopyWindowDemands,
             IndexHeapUsages.of(estimatedShardHeapUsages, defaultShardHeapUsageForShardsWithoutMetrics)
         );
     }
@@ -284,6 +291,7 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         Map<String, NodeSearchCapacity> nodeSearchCapacities,
         Map<ShardId, SearchCopyDemand> perShardDemands,
         Map<Index, SearchCopyDemand> coordinatorDemands,
+        Map<NodeAndShard, Map<String, SearchCopyDemand>> searchCopyWindowDemands,
         IndexHeapUsages estimatedIndexHeapUsages
     ) {
         this.leastAvailableSpaceUsage = Map.copyOf(leastAvailableSpaceUsage);
@@ -312,6 +320,7 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         this.nodeSearchCapacities = Map.copyOf(nodeSearchCapacities);
         this.perShardDemands = Map.copyOf(perShardDemands);
         this.coordinatorDemands = Map.copyOf(coordinatorDemands);
+        this.searchCopyWindowDemands = immutableCopyOf(searchCopyWindowDemands);
     }
 
     public ClusterInfo(StreamInput in) throws IOException {
@@ -397,6 +406,14 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         } else {
             this.coordinatorDemands = Map.of();
         }
+        if (in.getTransportVersion().supports(SEARCH_COPY_WINDOW_DEMANDS_IN_CLUSTER_INFO)) {
+            this.searchCopyWindowDemands = in.readImmutableMap(
+                NodeAndShard::new,
+                windows -> windows.readImmutableMap(StreamInput::readString, SearchCopyDemand::new)
+            );
+        } else {
+            this.searchCopyWindowDemands = Map.of();
+        }
     }
 
     /**
@@ -428,6 +445,7 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         builder.shardToNodeIds = shardToNodeIds;
         builder.perShardDemands = perShardDemands;
         builder.coordinatorDemands = coordinatorDemands;
+        builder.searchCopyWindowDemands = searchCopyWindowDemands;
         builder.estimatedIndexHeapUsages = estimatedIndexHeapUsages;
         return builder;
     }
@@ -500,6 +518,13 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         if (out.getTransportVersion().supports(COORDINATOR_DEMANDS_IN_CLUSTER_INFO)) {
             out.writeMap(this.coordinatorDemands, StreamOutput::writeWriteable, StreamOutput::writeWriteable);
         }
+        if (out.getTransportVersion().supports(SEARCH_COPY_WINDOW_DEMANDS_IN_CLUSTER_INFO)) {
+            out.writeMap(
+                this.searchCopyWindowDemands,
+                StreamOutput::writeWriteable,
+                (windows, demands) -> windows.writeMap(demands, StreamOutput::writeString, StreamOutput::writeWriteable)
+            );
+        }
     }
 
     @Override
@@ -566,7 +591,7 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             endArray() // end "reserved_sizes"
             // NOTE: We don't serialize estimatedHeapUsages/nodeUsageStatsForThreadPools/shardWriteLoads/maxHeapSizePerNode/
             // nodeIdsWriteLoadHotspotting/estimatedShardHeapUsages/nodeCacheSizeAndCommitments/shardCacheRequirements/shardSearchLoads/
-            // searchCopyDemands/nodeSearchCapacities/perShardDemands/coordinatorDemands at
+            // searchCopyDemands/nodeSearchCapacities/perShardDemands/coordinatorDemands/searchCopyWindowDemands at
             // this stage, to avoid committing to API
             // payloads until the features are settled
         );
@@ -709,6 +734,23 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
     }
 
     /**
+     * Returns the demand of each load window of a search copy, by window name, for the shards that split their load between windows
+     * (see {@code SearchLoadWindows}). A copy that is absent, like every copy of a shard without windows, has no windows.
+     */
+    public Map<NodeAndShard, Map<String, SearchCopyDemand>> getSearchCopyWindowDemands() {
+        return searchCopyWindowDemands;
+    }
+
+    /**
+     * An immutable copy of {@code demands}, also of the maps inside.
+     */
+    static Map<NodeAndShard, Map<String, SearchCopyDemand>> immutableCopyOf(Map<NodeAndShard, Map<String, SearchCopyDemand>> demands) {
+        final var copy = new HashMap<NodeAndShard, Map<String, SearchCopyDemand>>(demands.size());
+        demands.forEach((copyKey, windows) -> copy.put(copyKey, Map.copyOf(windows)));
+        return Map.copyOf(copy);
+    }
+
+    /**
      * Returns the shard size for the given shardId or <code>null</code> if that metric is not available.
      */
     @Override
@@ -795,7 +837,8 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             && searchCopyDemands.equals(that.searchCopyDemands)
             && nodeSearchCapacities.equals(that.nodeSearchCapacities)
             && perShardDemands.equals(that.perShardDemands)
-            && coordinatorDemands.equals(that.coordinatorDemands);
+            && coordinatorDemands.equals(that.coordinatorDemands)
+            && searchCopyWindowDemands.equals(that.searchCopyWindowDemands);
     }
 
     @Override
@@ -822,7 +865,8 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             searchCopyDemands,
             nodeSearchCapacities,
             perShardDemands,
-            coordinatorDemands
+            coordinatorDemands,
+            searchCopyWindowDemands
         );
     }
 
@@ -959,6 +1003,7 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         private Map<String, NodeSearchCapacity> nodeSearchCapacities = Map.of();
         private Map<ShardId, SearchCopyDemand> perShardDemands = Map.of();
         private Map<Index, SearchCopyDemand> coordinatorDemands = Map.of();
+        private Map<NodeAndShard, Map<String, SearchCopyDemand>> searchCopyWindowDemands = Map.of();
         // Derived from dataPath, carried over by toBuilder(); null means compute at build time
         private Map<ShardId, Set<String>> shardToNodeIds;
         // Derived from the shard heap estimates, carried over by toBuilder(); null means compute at build time
@@ -989,6 +1034,7 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
                 nodeSearchCapacities,
                 perShardDemands,
                 coordinatorDemands,
+                searchCopyWindowDemands,
                 estimatedIndexHeapUsages != null
                     ? estimatedIndexHeapUsages
                     : IndexHeapUsages.of(estimatedShardHeapUsages, defaultShardHeapUsageForShardsWithoutMetrics)
@@ -1111,6 +1157,11 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
 
         public Builder coordinatorDemands(Map<Index, SearchCopyDemand> coordinatorDemands) {
             this.coordinatorDemands = coordinatorDemands;
+            return this;
+        }
+
+        public Builder searchCopyWindowDemands(Map<NodeAndShard, Map<String, SearchCopyDemand>> searchCopyWindowDemands) {
+            this.searchCopyWindowDemands = searchCopyWindowDemands;
             return this;
         }
     }

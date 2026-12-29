@@ -915,3 +915,27 @@ FROM employees
 sum:long | value:integer
 4824855  | 10046
 ;
+
+# ----------------------------------------------------------------------------------------------------------------------
+
+Grouped LAST over multiple sorts sharing a keyword field
+required_capability: fix_aggs_multiple_input_fields
+
+FROM employees
+| EVAL asc_sort = TO_LONG(emp_no), desc_sort = -TO_LONG(emp_no)
+| STATS
+    first_by_asc = LAST(first_name, asc_sort),
+    first_by_desc = LAST(first_name, desc_sort),
+    last_by_desc = LAST(last_name, desc_sort)
+  BY languages
+| SORT languages
+;
+
+first_by_asc:keyword | first_by_desc:keyword | last_by_desc:keyword | languages:integer
+Valdiodio            | Kyoichi               | Maliniak             | 1
+Valter               | Georgi                | Facello              | 2
+Remzi                | Anneke                | Preusig              | 3
+Hironobu             | Parto                 | Bamford              | 4
+Arumugam             | Bezalel               | Simmel               | 5
+Otmar                | Mayuko                | Warwick              | null
+;

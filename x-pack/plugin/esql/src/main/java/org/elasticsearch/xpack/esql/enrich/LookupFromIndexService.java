@@ -26,6 +26,7 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockStreamInput;
 import org.elasticsearch.compute.data.LocalCircuitBreaker;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.operator.Warnings;
@@ -57,8 +58,7 @@ import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.datasources.ExternalSourceAuthorizer;
-import org.elasticsearch.xpack.esql.datasources.ExternalSourceDatasets;
+import org.elasticsearch.xpack.esql.datasources.ReceivedExternalPlans;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
@@ -275,9 +275,10 @@ public class LookupFromIndexService extends AbstractLookupService<LookupFromInde
         List<Page> pages,
         BlockFactory blockFactory,
         long bytesRead,
+        long cpuNanos,
         Collection<String> warnings
     ) {
-        return new LookupResponse(pages, blockFactory, null, bytesRead, List.copyOf(warnings));
+        return new LookupResponse(pages, blockFactory, null, bytesRead, cpuNanos, List.copyOf(warnings));
     }
 
     @Override
@@ -548,13 +549,22 @@ public class LookupFromIndexService extends AbstractLookupService<LookupFromInde
         @Nullable
         private final String planString;
         private final long bytesRead;
+        private final long cpuNanos;
         private final List<String> warnings;
 
-        LookupResponse(List<Page> pages, BlockFactory blockFactory, @Nullable String planString, long bytesRead, List<String> warnings) {
+        LookupResponse(
+            List<Page> pages,
+            BlockFactory blockFactory,
+            @Nullable String planString,
+            long bytesRead,
+            long cpuNanos,
+            List<String> warnings
+        ) {
             super(blockFactory);
             this.pages = pages;
             this.planString = planString;
             this.bytesRead = bytesRead;
+            this.cpuNanos = cpuNanos;
             this.warnings = warnings == null ? List.of() : warnings;
         }
 
@@ -585,6 +595,7 @@ public class LookupFromIndexService extends AbstractLookupService<LookupFromInde
                         .map(s -> HeaderWarning.decodeAndUnescape(HeaderWarning.extractWarningValueFromWarningHeader(s, false)))
                         .toList();
                 }
+                this.cpuNanos = in.getTransportVersion().supports(DriverCompletionInfo.ESQL_LOOKUP_CPU_NANOS) ? in.readVLong() : 0L;
                 this.pages = readPages;
                 success = true;
             } finally {
@@ -609,6 +620,9 @@ public class LookupFromIndexService extends AbstractLookupService<LookupFromInde
             if (out.getTransportVersion().supports(ESQL_LOOKUP_RESPONSE_WARNINGS)) {
                 out.writeStringCollection(warnings);
             }
+            if (out.getTransportVersion().supports(DriverCompletionInfo.ESQL_LOOKUP_CPU_NANOS)) {
+                out.writeVLong(cpuNanos);
+            }
         }
 
         @Nullable
@@ -619,6 +633,11 @@ public class LookupFromIndexService extends AbstractLookupService<LookupFromInde
         @Override
         public long bytesRead() {
             return bytesRead;
+        }
+
+        @Override
+        public long cpuNanos() {
+            return cpuNanos;
         }
 
         @Override
@@ -653,12 +672,13 @@ public class LookupFromIndexService extends AbstractLookupService<LookupFromInde
             return Objects.equals(pages, that.pages)
                 && Objects.equals(planString, that.planString)
                 && bytesRead == that.bytesRead
+                && cpuNanos == that.cpuNanos
                 && Objects.equals(warnings, that.warnings);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(pages, planString, bytesRead, warnings);
+            return Objects.hash(pages, planString, bytesRead, cpuNanos, warnings);
         }
 
         @Override
@@ -670,13 +690,13 @@ public class LookupFromIndexService extends AbstractLookupService<LookupFromInde
     /**
      * The pre-join plan arrives over the wire and is planned here with the lookup optimizers. An external source has
      * no place in it: {@code LOOKUP JOIN} against a dataset is refused at analysis, so a plan carrying one was not
-     * built by a coordinator, and nothing on this path authorizes or rebinds a dataset. Refused before any planning
-     * rule sees it, with the same refusal the compute handlers give such a plan.
+     * built by a coordinator. Refused before any planning rule sees it, with the same refusal the compute handlers give
+     * such a plan.
      */
     @Override
     protected void doLookup(LookupRequest request, CancellableTask task, ActionListener<AbstractLookupService.LookupResponse> listener) {
-        if (ExternalSourceDatasets.hasExternalNode(request.rightPreJoinPlan)) {
-            listener.onFailure(ExternalSourceAuthorizer.unexpectedShape("a lookup join"));
+        if (ReceivedExternalPlans.readsExternalData(request.rightPreJoinPlan)) {
+            listener.onFailure(ReceivedExternalPlans.unexpectedShapeRefusal("a lookup join"));
             return;
         }
         if (request.getClientToServerId() != null) {
@@ -853,7 +873,7 @@ public class LookupFromIndexService extends AbstractLookupService<LookupFromInde
                 /*
                  * Send an empty page without warnings to signal the end of the stream.
                  */
-                ignored -> responseListener.onResponse(new LookupResponse(List.of(), blockFactory, planString, 0L, List.of())),
+                ignored -> responseListener.onResponse(new LookupResponse(List.of(), blockFactory, planString, 0L, 0L, List.of())),
                 responseListener::onFailure
             )
         );

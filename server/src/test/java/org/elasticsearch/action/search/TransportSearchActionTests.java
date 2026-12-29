@@ -49,6 +49,7 @@ import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.cluster.routing.GlobalRoutingTable;
 import org.elasticsearch.cluster.routing.IndexRoutingTable;
 import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
+import org.elasticsearch.cluster.routing.RecoveryPriority;
 import org.elasticsearch.cluster.routing.RoutingTable;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.ShardRoutingState;
@@ -64,6 +65,7 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.io.stream.DelayableWriteable;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.logging.activity.ActivityLogWriterProvider;
+import org.elasticsearch.common.logging.activity.QuerySinkRegistry;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.transport.TransportAddress;
@@ -72,14 +74,12 @@ import org.elasticsearch.common.util.concurrent.CountDown;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.query.InnerHitBuilder;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
@@ -114,17 +114,16 @@ import org.elasticsearch.search.profile.SearchProfileQueryPhaseResult;
 import org.elasticsearch.search.profile.SearchProfileResults;
 import org.elasticsearch.search.profile.SearchProfileShardResult;
 import org.elasticsearch.search.profile.aggregation.AggregationProfileShardResult;
+import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.search.sort.SortBuilders;
 import org.elasticsearch.search.suggest.SuggestBuilder;
 import org.elasticsearch.search.suggest.term.TermSuggestionBuilder;
 import org.elasticsearch.search.vectors.KnnSearchBuilder;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.telemetry.TelemetryProvider;
-import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.test.transport.MockTransportService;
-import org.elasticsearch.threadpool.DefaultBuiltInExecutorBuilders;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.NodeDisconnectedException;
@@ -178,6 +177,7 @@ import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.mock;
@@ -596,7 +596,8 @@ public class TransportSearchActionTests extends ESTestCase {
                 (r, l) -> setOnce.set(Tuple.tuple(r, l)),
                 service,
                 null,
-                newLimitedBreaker(ByteSizeValue.ofMb(100))
+                newLimitedBreaker(ByteSizeValue.ofMb(100)),
+                TransportRequestOptions.EMPTY
             );
             if (localIndices == null) {
                 assertNull(setOnce.get());
@@ -620,6 +621,11 @@ public class TransportSearchActionTests extends ESTestCase {
     }
 
     public void testCCSRemoteReduce() throws Exception {
+        testCCSRemoteReduce(false);
+        testCCSRemoteReduce(true);
+    }
+
+    private void testCCSRemoteReduce(boolean local) throws Exception {
         int numClusters = randomIntBetween(1, 10);
         DiscoveryNode[] nodes = new DiscoveryNode[numClusters];
         Map<String, OriginalIndices> remoteIndicesByCluster = new HashMap<>();
@@ -627,7 +633,6 @@ public class TransportSearchActionTests extends ESTestCase {
         boolean skipUnavailable = randomBoolean();
         MockTransportService[] mockTransportServices = startTransport(numClusters, nodes, remoteIndicesByCluster, builder, skipUnavailable);
         Settings settings = builder.build();
-        boolean local = randomBoolean();
         OriginalIndices localIndices = local ? new OriginalIndices(new String[] { "index" }, SearchRequest.DEFAULT_INDICES_OPTIONS) : null;
         int totalClusters = numClusters + (local ? 1 : 0);
         TransportSearchAction.SearchTimeProvider timeProvider = new TransportSearchAction.SearchTimeProvider(0, 0, () -> 0);
@@ -674,7 +679,8 @@ public class TransportSearchActionTests extends ESTestCase {
                     (r, l) -> setOnce.set(Tuple.tuple(r, l)),
                     service,
                     null,
-                    newLimitedBreaker(ByteSizeValue.ofMb(100))
+                    newLimitedBreaker(ByteSizeValue.ofMb(100)),
+                    TransportRequestOptions.EMPTY
                 );
                 if (localIndices == null) {
                     assertNull(setOnce.get());
@@ -703,9 +709,9 @@ public class TransportSearchActionTests extends ESTestCase {
                 }
             }
 
-            // using from: 5 and size: 6
+            // using from: 3 and size: 2
             {
-                SearchSourceBuilder sourceBuilder = new SearchSourceBuilder().from(5).size(6);
+                SearchSourceBuilder sourceBuilder = new SearchSourceBuilder().from(3).size(2).trackTotalHitsUpTo(7);
                 SearchRequest searchRequest = new SearchRequest(new String[] { "*", "*:*" }, sourceBuilder);
                 final CountDownLatch latch = new CountDownLatch(1);
                 SetOnce<Tuple<SearchRequest, ActionListener<SearchResponse>>> setOnce = new SetOnce<>();
@@ -733,7 +739,8 @@ public class TransportSearchActionTests extends ESTestCase {
                     (r, l) -> setOnce.set(Tuple.tuple(r, l)),
                     service,
                     null,
-                    newLimitedBreaker(ByteSizeValue.ofMb(100))
+                    newLimitedBreaker(ByteSizeValue.ofMb(100)),
+                    TransportRequestOptions.EMPTY
                 );
                 if (localIndices == null) {
                     assertNull(setOnce.get());
@@ -747,6 +754,13 @@ public class TransportSearchActionTests extends ESTestCase {
 
                 SearchResponse searchResponse = response.get();
                 try {
+                    if (totalClusters > 1) {
+                        try (SearchResponseMerger merger = task.getSearchResponseMergerSupplier().get()) {
+                            assertEquals(3, merger.from);
+                            assertEquals(2, merger.size);
+                            assertEquals(7, merger.trackTotalHitsUpTo);
+                        }
+                    }
                     assertEquals(0, searchResponse.getClusters().getClusterStateCount(SearchResponse.Cluster.Status.SKIPPED));
                     assertEquals(0, searchResponse.getClusters().getClusterStateCount(SearchResponse.Cluster.Status.RUNNING));
                     assertEquals(0, searchResponse.getClusters().getClusterStateCount(SearchResponse.Cluster.Status.PARTIAL));
@@ -824,7 +838,8 @@ public class TransportSearchActionTests extends ESTestCase {
                     (r, l) -> setOnce.set(Tuple.tuple(r, l)),
                     service,
                     null,
-                    newLimitedBreaker(ByteSizeValue.ofMb(100))
+                    newLimitedBreaker(ByteSizeValue.ofMb(100)),
+                    TransportRequestOptions.EMPTY
                 );
                 if (localIndices == null) {
                     assertNull(setOnce.get());
@@ -930,7 +945,8 @@ public class TransportSearchActionTests extends ESTestCase {
                     (r, l) -> setOnce.set(Tuple.tuple(r, l)),
                     service,
                     null,
-                    newLimitedBreaker(ByteSizeValue.ofMb(100))
+                    newLimitedBreaker(ByteSizeValue.ofMb(100)),
+                    TransportRequestOptions.EMPTY
                 );
                 if (localIndices == null) {
                     assertNull(setOnce.get());
@@ -984,7 +1000,8 @@ public class TransportSearchActionTests extends ESTestCase {
                     (r, l) -> setOnce.set(Tuple.tuple(r, l)),
                     service,
                     null,
-                    newLimitedBreaker(ByteSizeValue.ofMb(100))
+                    newLimitedBreaker(ByteSizeValue.ofMb(100)),
+                    TransportRequestOptions.EMPTY
                 );
                 if (localIndices == null) {
                     assertNull(setOnce.get());
@@ -1060,7 +1077,8 @@ public class TransportSearchActionTests extends ESTestCase {
                     (r, l) -> setOnce.set(Tuple.tuple(r, l)),
                     service,
                     null,
-                    newLimitedBreaker(ByteSizeValue.ofMb(100))
+                    newLimitedBreaker(ByteSizeValue.ofMb(100)),
+                    TransportRequestOptions.EMPTY
                 );
                 if (localIndices == null) {
                     assertNull(setOnce.get());
@@ -1152,42 +1170,36 @@ public class TransportSearchActionTests extends ESTestCase {
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
-    /** The handler charges a remote response's bytes from when they arrive until the transport releases them. */
-    public void testRemoteResponseHandlerReservesResponseBytes() {
-        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofKb(1));
-        var handler = new TransportSearchAction.RemoteResponseHandler(ActionListener.noop(), EsExecutors.DIRECT_EXECUTOR_SERVICE, breaker);
-        Releasable reservation = handler.reserveResponseBytes(100);
-        assertThat(breaker.getUsed(), equalTo(100L));
-        reservation.close();
-        assertThat(breaker.getUsed(), equalTo(0L));
+    /**
+     * A search that resolved lookup values charges the request that sends it to a remote cluster to the request breaker while the
+     * request is written. A trip while it is written is a trip on this node, so it fails the search even though every cluster can be
+     * skipped.
+     */
+    public void testCCSRemoteReduceFailsWhenTheRequestTripsWhileWritten() throws Exception {
+        for (int numClusters : new int[] { 1, 2 }) {
+            CircuitBreaker requestBreaker = newLimitedBreaker(ByteSizeValue.ZERO);
+            CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(100));
+            Tuple<SearchResponse, Exception> result = ccsRemoteReduce(
+                numClusters,
+                breaker,
+                TransportRequestOptions.of(null, TransportRequestOptions.Type.REG, requestBreaker),
+                newSearchTask(),
+                new SearchRequest().preference("null_target"),
+                remote -> {}
+            );
+            assertNull(result.v1());
+            assertThat(result.v2(), instanceOf(CircuitBreakingException.class));
+            assertThat(requestBreaker.getTrippedCount(), greaterThan(0L));
+            assertThat(requestBreaker.getUsed(), equalTo(0L));
+            assertBusy(() -> assertThat(breaker.getUsed(), equalTo(0L)));
+        }
     }
 
-    /**
-     * A trip reserving a response reaches the listener as the trip itself, which marks it as this node's failure rather than the remote
-     * cluster's. Other transport failures pass through unchanged.
-     */
-    public void testRemoteResponseHandlerReportsItsOwnTrip() {
-        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofBytes(10));
-        AtomicReference<Exception> tripFailure = new AtomicReference<>();
-        var trippingHandler = new TransportSearchAction.RemoteResponseHandler(
-            ActionListener.wrap(r -> fail("unexpected response"), tripFailure::set),
-            EsExecutors.DIRECT_EXECUTOR_SERVICE,
-            breaker
-        );
-        CircuitBreakingException trip = expectThrows(CircuitBreakingException.class, () -> trippingHandler.reserveResponseBytes(100));
-        trippingHandler.handleException(new RemoteTransportException("Failed to reserve memory", trip));
-        assertSame(trip, tripFailure.get());
-        assertThat(breaker.getUsed(), equalTo(0L));
-
-        AtomicReference<Exception> otherFailure = new AtomicReference<>();
-        var handler = new TransportSearchAction.RemoteResponseHandler(
-            ActionListener.wrap(r -> fail("unexpected response"), otherFailure::set),
-            EsExecutors.DIRECT_EXECUTOR_SERVICE,
-            breaker
-        );
-        TransportException failure = new RemoteTransportException("remote failed", new ElasticsearchException("boom"));
-        handler.handleException(failure);
-        assertSame(failure, otherFailure.get());
+    public void testRemoteResponseHandlerReservesUnderTheMergerLabel() {
+        var breaker = new SearchResponseMergerTests.LabelRecordingBreaker();
+        var handler = new TransportSearchAction.RemoteResponseHandler(ActionListener.noop(), EsExecutors.DIRECT_EXECUTOR_SERVICE, breaker);
+        handler.reserveResponseBytes(100).close();
+        assertThat(breaker.charged, contains(SearchResponseMerger.BREAKER_LABEL));
     }
 
     /**
@@ -1386,7 +1398,8 @@ public class TransportSearchActionTests extends ESTestCase {
                 1,
                 0,
                 0,
-                ShardSearchFailure.EMPTY_ARRAY,
+                List.of(),
+                List.of(),
                 SearchResponse.Clusters.EMPTY,
                 null,
                 null,
@@ -1502,6 +1515,21 @@ public class TransportSearchActionTests extends ESTestCase {
         SearchRequest searchRequest,
         Consumer<MockTransportService> setUpRemote
     ) throws Exception {
+        return ccsRemoteReduce(numClusters, breaker, TransportRequestOptions.EMPTY, task, searchRequest, setUpRemote);
+    }
+
+    /**
+     * Same as {@link #ccsRemoteReduce(int, CircuitBreaker, SearchTask, SearchRequest, Consumer)}, sending the search to the remote
+     * clusters with {@code remoteRequestOptions}.
+     */
+    private Tuple<SearchResponse, Exception> ccsRemoteReduce(
+        int numClusters,
+        CircuitBreaker breaker,
+        TransportRequestOptions remoteRequestOptions,
+        SearchTask task,
+        SearchRequest searchRequest,
+        Consumer<MockTransportService> setUpRemote
+    ) throws Exception {
         DiscoveryNode[] nodes = new DiscoveryNode[numClusters];
         Map<String, OriginalIndices> remoteIndicesByCluster = new HashMap<>();
         Settings.Builder builder = Settings.builder();
@@ -1545,7 +1573,8 @@ public class TransportSearchActionTests extends ESTestCase {
                 service,
                 // Connects to a remote cluster that isn't connected yet, instead of skipping it.
                 TimeValue.timeValueSeconds(30),
-                breaker
+                breaker,
+                remoteRequestOptions
             );
             // As long as the search may wait to connect.
             awaitLatch(latch, 30, TimeUnit.SECONDS);
@@ -1573,7 +1602,8 @@ public class TransportSearchActionTests extends ESTestCase {
                 1,
                 0,
                 100,
-                ShardSearchFailure.EMPTY_ARRAY,
+                List.of(),
+                List.of(),
                 SearchResponse.Clusters.EMPTY,
                 null,
                 null,
@@ -1625,7 +1655,8 @@ public class TransportSearchActionTests extends ESTestCase {
                     null,
                     false,
                     null,
-                    null
+                    null,
+                    TransportRequestOptions.EMPTY
                 );
                 awaitLatch(latch, 5, TimeUnit.SECONDS);
                 assertNotNull(response.get());
@@ -1660,7 +1691,8 @@ public class TransportSearchActionTests extends ESTestCase {
                     null,
                     false,
                     null,
-                    null
+                    null,
+                    TransportRequestOptions.EMPTY
                 );
                 awaitLatch(latch, 5, TimeUnit.SECONDS);
                 assertEquals(numClusters, clusters.getClusterStateCount(SearchResponse.Cluster.Status.FAILED));
@@ -1718,7 +1750,8 @@ public class TransportSearchActionTests extends ESTestCase {
                     null,
                     false,
                     null,
-                    null
+                    null,
+                    TransportRequestOptions.EMPTY
                 );
                 awaitLatch(latch, 5, TimeUnit.SECONDS);
                 assertEquals(numDisconnectedClusters, clusters.getClusterStateCount(SearchResponse.Cluster.Status.FAILED));
@@ -1754,7 +1787,8 @@ public class TransportSearchActionTests extends ESTestCase {
                     null,
                     false,
                     null,
-                    null
+                    null,
+                    TransportRequestOptions.EMPTY
                 );
                 awaitLatch(latch, 5, TimeUnit.SECONDS);
                 assertNotNull(response.get());
@@ -1806,7 +1840,8 @@ public class TransportSearchActionTests extends ESTestCase {
                     null,
                     false,
                     null,
-                    null
+                    null,
+                    TransportRequestOptions.EMPTY
                 );
                 awaitLatch(latch, 5, TimeUnit.SECONDS);
                 assertEquals(0, clusters.getClusterStateCount(SearchResponse.Cluster.Status.SKIPPED));
@@ -1820,6 +1855,66 @@ public class TransportSearchActionTests extends ESTestCase {
                 }
             });
             assertEquals(0, service.getConnectionManager().size());
+        } finally {
+            for (MockTransportService mockTransportService : mockTransportServices) {
+                mockTransportService.close();
+            }
+        }
+    }
+
+    /**
+     * A search that resolved lookup values and does not minimize round trips charges the search shards request that it sends to each
+     * remote cluster to the request breaker while the request is written. A trip while it is written is a trip on this node, not a failure
+     * of the remote cluster, so it fails the search even though every cluster can be skipped.
+     */
+    public void testCollectSearchShardsFailsWhenTheRequestTripsWhileWritten() throws Exception {
+        int numClusters = randomIntBetween(1, 3);
+        DiscoveryNode[] nodes = new DiscoveryNode[numClusters];
+        Map<String, OriginalIndices> remoteIndicesByCluster = new HashMap<>();
+        Settings.Builder builder = Settings.builder();
+        MockTransportService[] mockTransportServices = startTransport(numClusters, nodes, remoteIndicesByCluster, builder, true);
+        CircuitBreaker requestBreaker = newLimitedBreaker(ByteSizeValue.ZERO);
+        try (
+            MockTransportService service = MockTransportService.createNewService(
+                builder.build(),
+                VersionInformation.CURRENT,
+                TransportVersion.current(),
+                threadPool,
+                null
+            )
+        ) {
+            service.start();
+            service.acceptIncomingRequests();
+            CountDownLatch latch = new CountDownLatch(1);
+            AtomicReference<Exception> failure = new AtomicReference<>();
+            var clusters = new SearchResponse.Clusters(null, remoteIndicesByCluster, false, clusterAlias -> true);
+            TransportSearchAction.collectSearchShards(
+                new TaskId("n", 1),
+                IndicesOptions.lenientExpandOpen(),
+                null,
+                null,
+                false,
+                new MatchAllQueryBuilder(),
+                randomBoolean(),
+                null,
+                remoteIndicesByCluster,
+                clusters,
+                new TransportSearchAction.SearchTimeProvider(0, 0, () -> 0),
+                service,
+                new LatchedActionListener<>(ActionListener.wrap(r -> fail("no response expected"), failure::set), latch),
+                // Connects to a remote cluster that isn't connected yet, instead of skipping it.
+                TimeValue.timeValueSeconds(30),
+                false,
+                null,
+                null,
+                TransportRequestOptions.of(null, TransportRequestOptions.Type.REG, requestBreaker)
+            );
+            awaitLatch(latch, 30, TimeUnit.SECONDS);
+            assertThat(failure.get(), instanceOf(CircuitBreakingException.class));
+            assertThat(clusters.getClusterStateCount(SearchResponse.Cluster.Status.SKIPPED), equalTo(0));
+            assertThat(clusters.getClusterStateCount(SearchResponse.Cluster.Status.FAILED), equalTo(numClusters));
+            assertThat(requestBreaker.getTrippedCount(), greaterThan(0L));
+            assertThat(requestBreaker.getUsed(), equalTo(0L));
         } finally {
             for (MockTransportService mockTransportService : mockTransportServices) {
                 mockTransportService.close();
@@ -1987,7 +2082,7 @@ public class TransportSearchActionTests extends ESTestCase {
             1,
             0,
             100L,
-            ShardSearchFailure.EMPTY_ARRAY,
+            List.of(),
             SearchResponse.Clusters.EMPTY
         );
     }
@@ -2548,7 +2643,7 @@ public class TransportSearchActionTests extends ESTestCase {
         ActionFilters actionFilters = mock(ActionFilters.class);
         when(actionFilters.filters()).thenReturn(new ActionFilter[0]);
         TransportVersion transportVersion = TransportVersionUtils.getNextVersion(TransportVersion.minimumCCSVersion(), true);
-        ThreadPool threadPool = new ThreadPool(settings, MeterRegistry.NOOP, new DefaultBuiltInExecutorBuilders());
+        ThreadPool threadPool = new TestThreadPool(TransportSearchAction.class.getSimpleName(), settings);
         try {
             TransportService transportService = MockTransportService.createNewService(
                 Settings.EMPTY,
@@ -2582,6 +2677,12 @@ public class TransportSearchActionTests extends ESTestCase {
                         .nodes(DiscoveryNodes.builder().add(localNode).localNodeId(localNode.getId()))
                         .build()
                 );
+            // coordinate() opens the part whose breaker the search charges. This search fails the compatibility check before using it.
+            QueryScheduler queryScheduler = new QueryScheduler(System::nanoTime);
+            when(searchService.coordinate(any())).thenAnswer(invocation -> {
+                SearchTask searchTask = invocation.getArgument(0);
+                return queryScheduler.part(new TaskId(localNode.getId(), searchTask.getId()), searchTask.getId());
+            });
 
             TransportSearchAction action = new TransportSearchAction(
                 threadPool,
@@ -2600,6 +2701,7 @@ public class TransportSearchActionTests extends ESTestCase {
                 new SearchResponseMetrics(TelemetryProvider.NOOP.getMeterRegistry()),
                 client,
                 new UsageService(),
+                new QuerySinkRegistry(List.of()),
                 new TestActionActionLoggingFieldsProvider(),
                 ActivityLogWriterProvider.NOOP,
                 CrossProjectModeDecider.NOOP
@@ -2632,8 +2734,7 @@ public class TransportSearchActionTests extends ESTestCase {
         }
     }
 
-    public void testValidateAndResolveSearchSliceRoutingDefaultsToAllWhenEnabled() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+    public void testValidateAndResolveSearchSliceRoutingRequiresSliceWhenEnabled() {
         SearchRequest request = new SearchRequest("slice-enabled-index");
         IndexMetadata metadata = IndexMetadata.builder("slice-enabled-index")
             .settings(
@@ -2643,12 +2744,19 @@ public class TransportSearchActionTests extends ESTestCase {
                     .put("index.slice.enabled", true)
             )
             .build();
-        TransportSearchAction.validateAndResolveSearchSliceRouting(request, Map.of(metadata.getIndex(), metadata), request.indices());
-        assertNull("omitting _slice on a slice-enabled index should default to _all (null routing)", request.routing());
+        SearchSliceMissingException e = expectThrows(
+            SearchSliceMissingException.class,
+            () -> TransportSearchAction.validateAndResolveSearchSliceRouting(
+                request,
+                Map.of(metadata.getIndex(), metadata),
+                request.indices()
+            )
+        );
+        assertThat(e.getMessage(), containsString("[_slice] is required when [index.slice.enabled] is true"));
+        assertThat(e.getMessage(), not(containsString("slice-enabled-index")));
     }
 
     public void testValidateAndResolveSearchSliceRoutingRejectsRoutingWhenSliceEnabled() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         SearchRequest request = new SearchRequest("slice-enabled-index");
         request.routing("r1");
         IndexMetadata metadata = IndexMetadata.builder("slice-enabled-index")
@@ -2672,7 +2780,6 @@ public class TransportSearchActionTests extends ESTestCase {
     }
 
     public void testValidateAndResolveSearchSliceRoutingAcceptsSliceWhenDisabled() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         SearchRequest request = new SearchRequest("slice-disabled-index");
         request.searchSlice("s1");
         IndexMetadata metadata = IndexMetadata.builder("slice-disabled-index")
@@ -2693,7 +2800,6 @@ public class TransportSearchActionTests extends ESTestCase {
     }
 
     public void testValidateAndResolveSearchSliceRoutingAcceptsMixedTargets() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         SearchRequest request = new SearchRequest("slice-enabled-index", "slice-disabled-index");
         request.routing("s1,s2");
         request.searchSlice("s1,s2");
@@ -2721,29 +2827,7 @@ public class TransportSearchActionTests extends ESTestCase {
         assertEquals("s1,s2", request.routing());
     }
 
-    public void testValidateAndResolveSearchSliceRoutingNormalizesAllToNullRouting() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-        SearchRequest request = new SearchRequest("slice-enabled-index");
-        request.searchSlice(SliceIndexing.SLICE_ALL);
-        IndexMetadata enabled = IndexMetadata.builder("slice-enabled-index")
-            .settings(
-                settings(IndexVersion.current()).put(IndexMetadata.SETTING_INDEX_UUID, "slice-enabled-uuid")
-                    .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
-                    .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
-                    .put("index.slice.enabled", true)
-            )
-            .build();
-        String requestedSlice = TransportSearchAction.validateAndResolveSearchSliceRouting(
-            request,
-            Map.of(enabled.getIndex(), enabled),
-            request.indices()
-        );
-        assertEquals(SliceIndexing.SLICE_ALL, requestedSlice);
-        assertNull(request.routing());
-    }
-
     public void testValidateAndResolveSearchSliceRoutingAllowsSliceForRemoteResolution() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         SearchRequest request = new SearchRequest("remote:idx");
         request.routing("s1");
         request.searchSlice("s1");
@@ -2752,8 +2836,7 @@ public class TransportSearchActionTests extends ESTestCase {
         assertEquals("s1", request.routing());
     }
 
-    public void testValidateAndResolveSearchSliceRoutingAllowsPitWhenSliceEnabled() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+    public void testValidateAndResolveSearchSliceRoutingRequiresSliceForPitWhenSliceEnabled() {
         SearchRequest request = new SearchRequest("slice-enabled-index").source(
             new SearchSourceBuilder().pointInTimeBuilder(new PointInTimeBuilder(BytesArray.EMPTY))
         );
@@ -2765,17 +2848,18 @@ public class TransportSearchActionTests extends ESTestCase {
                     .put("index.slice.enabled", true)
             )
             .build();
-        String requestedSlice = TransportSearchAction.validateAndResolveSearchSliceRouting(
-            request,
-            Map.of(enabled.getIndex(), enabled),
-            request.indices()
+        SearchSliceMissingException e = expectThrows(
+            SearchSliceMissingException.class,
+            () -> TransportSearchAction.validateAndResolveSearchSliceRouting(
+                request,
+                Map.of(enabled.getIndex(), enabled),
+                request.indices()
+            )
         );
-        assertNull(requestedSlice);
-        assertNull(request.routing());
+        assertThat(e.getMessage(), containsString("[_slice] is required when [index.slice.enabled] is true"));
     }
 
     public void testValidateAndResolveSearchSliceRoutingKeepsSliceRoutingForPit() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         SearchRequest request = new SearchRequest("slice-enabled-index").source(
             new SearchSourceBuilder().pointInTimeBuilder(new PointInTimeBuilder(BytesArray.EMPTY))
         );
@@ -2955,7 +3039,6 @@ public class TransportSearchActionTests extends ESTestCase {
     }
 
     public void testIgnoreIndicesWithoutSlices() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         final ProjectId projectId = randomProjectIdOrDefault();
         final ProjectMetadata.Builder project = ProjectMetadata.builder(projectId);
         for (String index : List.of("sliced", "plain")) {
@@ -2979,12 +3062,8 @@ public class TransportSearchActionTests extends ESTestCase {
         final SearchRequest named = new SearchRequest(indices).searchSlice(randomFrom("s1", "s1,s2"));
         assertThat(TransportSearchAction.ignoreIndicesWithoutSlices(projectState, named, indices), arrayContaining("sliced"));
 
-        // every slice, no slice or a routing value searches every index
-        for (SearchRequest request : List.of(
-            new SearchRequest(indices).searchSlice(SliceIndexing.SLICE_ALL),
-            new SearchRequest(indices),
-            new SearchRequest(indices).routing("s1")
-        )) {
+        // no slice or a routing value searches every index
+        for (SearchRequest request : List.of(new SearchRequest(indices), new SearchRequest(indices).routing("s1"))) {
             assertThat(TransportSearchAction.ignoreIndicesWithoutSlices(projectState, request, indices), arrayContaining(indices));
         }
     }
@@ -3020,7 +3099,7 @@ public class TransportSearchActionTests extends ESTestCase {
                     notReadyRouting.addShard(
                         shardRouting.moveToUnassigned(
                             new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, null),
-                            ShardRouting.RecoveryPriority.UNASSIGNED_EXPECTED
+                            RecoveryPriority.UNASSIGNED_EXPECTED
                         )
                     );
                 } else {

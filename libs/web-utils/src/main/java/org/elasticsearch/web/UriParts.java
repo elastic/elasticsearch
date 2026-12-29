@@ -56,9 +56,9 @@ public class UriParts {
     }
 
     public static Map<String, Object> parse(String uriString) {
-        final var uriParts = new UriPartsMapCollector();
-        parse(uriString, uriParts);
-        return uriParts;
+        final Map<String, Object> map = new HashMap<>();
+        parse(uriString, new UriPartsMapCollector(map));
+        return map;
     }
 
     @SuppressForbidden(reason = "URL.getPath is used only if URI.getPath is unavailable")
@@ -169,74 +169,84 @@ public class UriParts {
     /**
      * A default implementation of {@link UriPartsCollector} that writes to a {@link Map}.
      */
-    public static final class UriPartsMapCollector extends HashMap<String, Object> implements UriPartsCollector {
+    private static final class UriPartsMapCollector implements UriPartsCollector {
+
+        private final Map<String, Object> map;
+
+        /**
+         * @param map the map to put the collected values into; the caller keeps the reference and reads the results from it
+         */
+        UriPartsMapCollector(Map<String, Object> map) {
+            this.map = map;
+        }
+
         @Override
         public void domain(String domain) {
             if (domain != null) {
-                put(DOMAIN, domain);
+                map.put(DOMAIN, domain);
             }
         }
 
         @Override
         public void fragment(String fragment) {
             if (fragment != null) {
-                put(FRAGMENT, fragment);
+                map.put(FRAGMENT, fragment);
             }
         }
 
         @Override
         public void path(String path) {
             if (path != null) {
-                put(PATH, path);
+                map.put(PATH, path);
             }
         }
 
         @Override
         public void extension(String extension) {
             if (extension != null) {
-                put(EXTENSION, extension);
+                map.put(EXTENSION, extension);
             }
         }
 
         @Override
         public void port(int port) {
             if (port >= 0) {
-                put(PORT, port);
+                map.put(PORT, port);
             }
         }
 
         @Override
         public void query(String query) {
             if (query != null) {
-                put(QUERY, query);
+                map.put(QUERY, query);
             }
         }
 
         @Override
         public void scheme(String scheme) {
             if (scheme != null) {
-                put(SCHEME, scheme);
+                map.put(SCHEME, scheme);
             }
         }
 
         @Override
         public void userInfo(String userInfo) {
             if (userInfo != null) {
-                put(USER_INFO, userInfo);
+                map.put(USER_INFO, userInfo);
             }
         }
 
         @Override
         public void username(String username) {
             if (username != null) {
-                put(USERNAME, username);
+                map.put(USERNAME, username);
             }
         }
 
         @Override
         public void password(String password) {
             if (password != null) {
-                put(PASSWORD, password);
+                map.put(PASSWORD, password);
             }
         }
     }

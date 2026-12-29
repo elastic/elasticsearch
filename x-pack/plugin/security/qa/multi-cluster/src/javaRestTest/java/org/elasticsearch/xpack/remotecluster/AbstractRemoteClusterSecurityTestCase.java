@@ -278,6 +278,23 @@ public abstract class AbstractRemoteClusterSecurityTestCase extends ESRestTestCa
         updateClusterSettings(builder.build());
     }
 
+    /**
+     * Removes the given remote cluster from the query cluster, closing its connection, so that the next
+     * {@link #configureRemoteCluster} call opens a fresh one. Call this after restarting the fulfilling cluster: the query cluster
+     * does not retry a failed connection on its own, and if the restarted node happens to bind the same address, re-applying the
+     * same connection settings does not trigger a reconnect either.
+     */
+    protected void removeRemoteCluster(String clusterAlias) throws IOException {
+        updateClusterSettings(
+            Settings.builder()
+                .putNull("cluster.remote." + clusterAlias + ".mode")
+                .putNull("cluster.remote." + clusterAlias + ".skip_unavailable")
+                .putNull("cluster.remote." + clusterAlias + ".proxy_address")
+                .putNull("cluster.remote." + clusterAlias + ".seeds")
+                .build()
+        );
+    }
+
     protected void checkRemoteConnection(
         String clusterAlias,
         ElasticsearchCluster targetFulfillingCluster,

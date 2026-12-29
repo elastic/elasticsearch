@@ -108,15 +108,31 @@ public class GetDatasetAction extends ActionType<GetDatasetAction.Response> {
 
     public static class Response extends ActionResponse implements ToXContentObject {
 
-        private final Collection<Dataset> datasets;
+        static final String EFFECTIVE_STATE = "effective_state";
 
-        public Response(Collection<Dataset> datasets) {
+        private final Collection<Dataset> datasets;
+        private final Map<String, String> effectiveStates;
+
+        /**
+         * @param datasets the datasets to return
+         * @param effectiveStates by dataset name, {@code "open"} or {@code "closed"}: whether queries can read the dataset, which
+         *                        depends on its data source as well as on its own state. Computed by the node that answers, so
+         *                        it is not part of the dataset and not serialized.
+         */
+        public Response(Collection<Dataset> datasets, Map<String, String> effectiveStates) {
             Objects.requireNonNull(datasets, "datasets cannot be null");
+            Objects.requireNonNull(effectiveStates, "effectiveStates cannot be null");
             this.datasets = datasets;
+            this.effectiveStates = effectiveStates;
         }
 
         public Collection<Dataset> getDatasets() {
             return datasets;
+        }
+
+        /** {@code "open"} or {@code "closed"}, whether queries can read {@code datasetName}, counting its data source. */
+        public String getEffectiveState(String datasetName) {
+            return effectiveStates.get(datasetName);
         }
 
         @Override
@@ -129,7 +145,10 @@ public class GetDatasetAction extends ActionType<GetDatasetAction.Response> {
             builder.startObject();
             builder.startArray("datasets");
             for (Dataset ds : datasets) {
-                ds.toXContent(builder, params);
+                builder.startObject();
+                ds.toXContentFields(builder, params);
+                builder.field(EFFECTIVE_STATE, effectiveStates.get(ds.name()));
+                builder.endObject();
             }
             builder.endArray();
             builder.endObject();
@@ -142,14 +161,14 @@ public class GetDatasetAction extends ActionType<GetDatasetAction.Response> {
                 return true;
             }
             if (o instanceof Response response) {
-                return this.datasets.equals(response.datasets);
+                return this.datasets.equals(response.datasets) && this.effectiveStates.equals(response.effectiveStates);
             }
             return false;
         }
 
         @Override
         public int hashCode() {
-            return datasets.hashCode();
+            return Objects.hash(datasets, effectiveStates);
         }
 
         @Override

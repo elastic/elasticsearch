@@ -57,6 +57,7 @@ public class LookupFromIndexServiceResponseTests extends AbstractWireSerializing
             blockFactory,
             planString,
             0L,
+            randomNonNegativeLong(),
             randomList(0, 3, () -> randomAlphaOfLength(10))
         );
     }
@@ -121,6 +122,7 @@ public class LookupFromIndexServiceResponseTests extends AbstractWireSerializing
             instance.blockFactory,
             planString,
             instance.bytesRead() + 1L,
+            instance.cpuNanos(),
             instance.warnings()
         );
     }
@@ -162,6 +164,7 @@ public class LookupFromIndexServiceResponseTests extends AbstractWireSerializing
             origFactory,
             "test-plan-string",
             0L,
+            0L,
             List.of()
         );
         try {
@@ -188,6 +191,7 @@ public class LookupFromIndexServiceResponseTests extends AbstractWireSerializing
             origFactory,
             null,
             0L,
+            0L,
             List.of()
         );
         try {
@@ -206,6 +210,51 @@ public class LookupFromIndexServiceResponseTests extends AbstractWireSerializing
             }
         } finally {
             origWithoutPlan.decRef();
+        }
+    }
+
+    /**
+     * The CPU time of the lookup driver travels with the response, and a node that predates it reads 0.
+     */
+    public void testCpuNanosSerialization() throws IOException {
+        BlockFactory senderFactory = blockFactory();
+        BlockFactory receiverFactory = blockFactory();
+        long cpuNanos = randomLongBetween(1, Long.MAX_VALUE);
+        LookupFromIndexService.LookupResponse original = new LookupFromIndexService.LookupResponse(
+            List.of(randomPage(senderFactory)),
+            senderFactory,
+            null,
+            0L,
+            cpuNanos,
+            List.of()
+        );
+        try {
+            LookupFromIndexService.LookupResponse current = copyInstance(
+                original,
+                getNamedWriteableRegistry(),
+                (out, v) -> v.writeTo(out),
+                in -> new LookupFromIndexService.LookupResponse(in, receiverFactory, new ThreadContext(Settings.EMPTY)),
+                TransportVersion.current()
+            );
+            try {
+                assertThat(current.cpuNanos(), equalTo(cpuNanos));
+            } finally {
+                current.decRef();
+            }
+            LookupFromIndexService.LookupResponse old = copyInstance(
+                original,
+                getNamedWriteableRegistry(),
+                (out, v) -> v.writeTo(out),
+                in -> new LookupFromIndexService.LookupResponse(in, receiverFactory, new ThreadContext(Settings.EMPTY)),
+                TransportVersionUtils.getPreviousVersion(DriverCompletionInfo.ESQL_LOOKUP_CPU_NANOS)
+            );
+            try {
+                assertThat(old.cpuNanos(), equalTo(0L));
+            } finally {
+                old.decRef();
+            }
+        } finally {
+            original.decRef();
         }
     }
 
@@ -242,6 +291,7 @@ public class LookupFromIndexServiceResponseTests extends AbstractWireSerializing
             writeToFactory,
             null,
             0L,
+            0L,
             List.of()
         );
         try (BytesStreamOutput out = new BytesStreamOutput()) {
@@ -260,6 +310,7 @@ public class LookupFromIndexServiceResponseTests extends AbstractWireSerializing
             originalPages,
             senderFactory,
             randomBoolean() ? randomAlphaOfLength(20) : null,
+            0L,
             0L,
             List.of()
         );
@@ -306,6 +357,7 @@ public class LookupFromIndexServiceResponseTests extends AbstractWireSerializing
             senderFactory,
             randomAlphaOfLength(20), // ensure non-null planString so trailing bytes exist to truncate
             0L,
+            0L,
             List.of()
         );
         BytesReference wireBytes;
@@ -344,6 +396,7 @@ public class LookupFromIndexServiceResponseTests extends AbstractWireSerializing
             List.of(randomPage(senderFactory)),
             senderFactory,
             null,
+            0L,
             0L,
             List.of("some warning", "another warning")
         );

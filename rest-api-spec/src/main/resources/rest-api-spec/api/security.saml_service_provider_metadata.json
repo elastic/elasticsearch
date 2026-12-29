@@ -1,7 +1,7 @@
 {
   "security.saml_service_provider_metadata": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-saml-service-provider-metadata",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-saml-service-provider-metadata",
       "description": "Create SAML service provider metadata"
     },
     "stability": "stable",

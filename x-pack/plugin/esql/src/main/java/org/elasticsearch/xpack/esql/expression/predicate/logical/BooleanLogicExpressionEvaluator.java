@@ -32,7 +32,17 @@ public record BooleanLogicExpressionEvaluator(BinaryLogic bl, ExpressionEvaluato
             ExpressionEvaluator.Factory {
         @Override
         public ExpressionEvaluator get(DriverContext driverContext) {
-            return new BooleanLogicExpressionEvaluator(bl, leftEval.get(driverContext), rightEval.get(driverContext));
+            ExpressionEvaluator left = leftEval.get(driverContext);
+            boolean success = false;
+            try {
+                BooleanLogicExpressionEvaluator evaluator = new BooleanLogicExpressionEvaluator(bl, left, rightEval.get(driverContext));
+                success = true;
+                return evaluator;
+            } finally {
+                if (success == false) {
+                    Releasables.closeExpectNoException(left);
+                }
+            }
         }
 
         @Override

@@ -17,6 +17,7 @@ import org.elasticsearch.action.ActionRequestValidationException;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.search.SearchTransportService;
+import org.elasticsearch.action.search.ShardResponseReservation;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.HandledTransportAction;
 import org.elasticsearch.cluster.node.DiscoveryNode;
@@ -41,6 +42,7 @@ import org.elasticsearch.search.fetch.FetchSearchResult;
 import org.elasticsearch.search.fetch.ShardFetchSearchRequest;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.transport.TransportException;
 import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportService;
 
@@ -115,6 +117,8 @@ public class TransportFetchPhaseCoordinationAction extends HandledTransportActio
         private final LongConsumer requestBytesConsumer;
         private final LongConsumer resultBytesConsumer;
         private final Consumer<Exception> onCoordinatorTrip;
+        // The options that the fetch request is sent to the data node with. Not serialized, like the consumers.
+        private final TransportRequestOptions dataNodeRequestOptions;
 
         public Request(
             ShardFetchSearchRequest shardFetchRequest,
@@ -124,12 +128,33 @@ public class TransportFetchPhaseCoordinationAction extends HandledTransportActio
             LongConsumer resultBytesConsumer,
             Consumer<Exception> onCoordinatorTrip
         ) {
+            this(
+                shardFetchRequest,
+                dataNode,
+                headers,
+                requestBytesConsumer,
+                resultBytesConsumer,
+                onCoordinatorTrip,
+                TransportRequestOptions.EMPTY
+            );
+        }
+
+        public Request(
+            ShardFetchSearchRequest shardFetchRequest,
+            DiscoveryNode dataNode,
+            Map<String, String> headers,
+            LongConsumer requestBytesConsumer,
+            LongConsumer resultBytesConsumer,
+            Consumer<Exception> onCoordinatorTrip,
+            TransportRequestOptions dataNodeRequestOptions
+        ) {
             this.shardFetchRequest = shardFetchRequest;
             this.dataNode = dataNode;
             this.headers = headers;
             this.requestBytesConsumer = requestBytesConsumer;
             this.resultBytesConsumer = resultBytesConsumer;
             this.onCoordinatorTrip = onCoordinatorTrip;
+            this.dataNodeRequestOptions = dataNodeRequestOptions;
         }
 
         public Request(StreamInput in) throws IOException {
@@ -140,6 +165,7 @@ public class TransportFetchPhaseCoordinationAction extends HandledTransportActio
             this.requestBytesConsumer = l -> {};
             this.resultBytesConsumer = l -> {};
             this.onCoordinatorTrip = e -> {};
+            this.dataNodeRequestOptions = TransportRequestOptions.EMPTY;
         }
 
         @Override
@@ -264,18 +290,35 @@ public class TransportFetchPhaseCoordinationAction extends HandledTransportActio
                 // the final FetchSearchResult bytes tracked by countingReader below.
                 responseStream.setChunkBytesConsumer(request.resultBytesConsumer);
             }
+            // The data node's result carries the last chunk, or all hits if it fell back to a classic fetch
+            final ShardResponseReservation reservation = new ShardResponseReservation(
+                circuitBreaker,
+                ShardResponseReservation.FETCH_BREAKER_LABEL,
+                request.onCoordinatorTrip
+            );
             transportService.sendRequest(
                 request.getDataNode(),
                 FETCH_ID_ACTION_NAME,
                 isRemote ? SearchTransportService.countingRequest(fetchReq, request.requestBytesConsumer) : fetchReq,
-                TransportRequestOptions.EMPTY,
+                request.dataNodeRequestOptions,
                 new ActionListenerResponseHandler<>(
                     childListener,
                     isRemote
                         ? SearchTransportService.countingReader(FetchSearchResult::new, request.resultBytesConsumer)
                         : FetchSearchResult::new,
                     EsExecutors.DIRECT_EXECUTOR_SERVICE
-                )
+                ) {
+                    @Override
+                    public Releasable reserveResponseBytes(int bytes) {
+                        return reservation.reserve(bytes);
+                    }
+
+                    @Override
+                    public void handleException(TransportException e) {
+                        reservation.reportTrip(e);
+                        super.handleException(e);
+                    }
+                }
             );
         }
     }

@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.datasources.spi;
 
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 
 import java.util.List;
 import java.util.function.Consumer;
@@ -23,7 +22,7 @@ public final class RangeReadContext {
     private final int batchSize;
     private final long rangeStart;
     private final long rangeEnd;
-    private final List<Attribute> resolvedAttributes;
+    private final List<DatasetField> resolvedAttributes;
     private final ErrorPolicy errorPolicy;
     /** See {@link #informationalWarningSink()}. */
     @Nullable
@@ -57,7 +56,7 @@ public final class RangeReadContext {
         int batchSize,
         long rangeStart,
         long rangeEnd,
-        List<Attribute> resolvedAttributes,
+        List<DatasetField> resolvedAttributes,
         ErrorPolicy errorPolicy
     ) {
         this(projectedColumns, batchSize, rangeStart, rangeEnd, resolvedAttributes, errorPolicy, null);
@@ -73,7 +72,7 @@ public final class RangeReadContext {
         int batchSize,
         long rangeStart,
         long rangeEnd,
-        List<Attribute> resolvedAttributes,
+        List<DatasetField> resolvedAttributes,
         ErrorPolicy errorPolicy,
         @Nullable Consumer<String> informationalWarningSink
     ) {
@@ -98,7 +97,7 @@ public final class RangeReadContext {
         int batchSize,
         long rangeStart,
         long rangeEnd,
-        List<Attribute> resolvedAttributes,
+        List<DatasetField> resolvedAttributes,
         ErrorPolicy errorPolicy,
         @Nullable Consumer<String> informationalWarningSink,
         int rowLimit
@@ -115,7 +114,7 @@ public final class RangeReadContext {
         int batchSize,
         long rangeStart,
         long rangeEnd,
-        List<Attribute> resolvedAttributes,
+        List<DatasetField> resolvedAttributes,
         ErrorPolicy errorPolicy,
         @Nullable Consumer<String> informationalWarningSink,
         int rowLimit,
@@ -144,7 +143,7 @@ public final class RangeReadContext {
         int batchSize,
         long rangeStart,
         long rangeEnd,
-        List<Attribute> resolvedAttributes,
+        List<DatasetField> resolvedAttributes,
         ErrorPolicy errorPolicy,
         @Nullable Consumer<String> informationalWarningSink,
         int rowLimit,
@@ -179,7 +178,7 @@ public final class RangeReadContext {
         return rangeEnd;
     }
 
-    public List<Attribute> resolvedAttributes() {
+    public List<DatasetField> resolvedAttributes() {
         return resolvedAttributes;
     }
 

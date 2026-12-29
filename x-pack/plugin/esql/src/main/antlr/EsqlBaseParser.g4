@@ -44,6 +44,7 @@ sourceCommand
     | showCommand
     | timeSeriesCommand
     | promqlCommand
+    | eqlCommand
     // in development
     | {this.isDevVersion()}? explainCommand
     | {EsqlCapabilities.Cap.EXTERNAL_COMMAND.isEnabled()}? externalCommand
@@ -80,10 +81,14 @@ processingCommand
     | mmrCommand
     | highlightCommand
     | denseVectorCommand
+    | decisionCommand
+    | describeCommand
+    | fillNullCommand
     // in development
     | {this.isDevVersion()}? lookupCommand
     | dedupCommand
-    | {this.isDevVersion()}? fillNullCommand
+    | {this.isDevVersion()}? intoCommand
+    | {EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled()}? nestedExpandCommand
     ;
 
 whereCommand
@@ -118,6 +123,10 @@ externalCommand
     : DEV_EXTERNAL stringOrParameter commandNamedParameters
     ;
 
+eqlCommand
+    : EQL indexPattern (COMMA indexPattern)* stringOrParameter metadata? commandNamedParameters
+    ;
+
 indexPatternAndMetadataFields
     : indexPatternOrSubquery (COMMA indexPatternOrSubquery)* metadata?
     ;
@@ -135,6 +144,7 @@ subquerySourceCommand
     : fromCommand
     | rowCommand
     | timeSeriesCommand
+    | eqlCommand
     ;
 
 indexPattern
@@ -298,6 +308,10 @@ mvExpandCommand
     : MV_EXPAND qualifiedName
     ;
 
+nestedExpandCommand
+    : DEV_NESTED_EXPAND qualifiedName
+    ;
+
 explainCommand
     : DEV_EXPLAIN subqueryExpression
     ;
@@ -356,6 +370,10 @@ rerankCommand
     : RERANK (targetField=qualifiedName ASSIGN)? queryText=constant ON rerankFields=fields commandNamedParameters
     ;
 
+decisionCommand
+    : DECISION decisions=fields ON inputFields=fields commandNamedParameters
+    ;
+
 completionCommand
     : COMPLETION (targetField=qualifiedName ASSIGN)? prompt=primaryExpression commandNamedParameters
     ;
@@ -393,6 +411,10 @@ tsCollapseCommand
     : TS_COLLAPSE
     ;
 
+describeCommand
+    : DESCRIBE
+    ;
+
 //
 // In development
 //
@@ -404,6 +426,10 @@ dedupCommand
     : DEDUP
     ;
 
+intoCommand
+    : DEV_INTO indexPattern commandNamedParameters
+    ;
+
 highlightCommand
     : HIGHLIGHT (prefixKeyword=identifier ASSIGN prefix=string)? queryExpression=booleanExpression? (ON highlightFields=qualifiedNamePatterns)? commandNamedParameters
     ;
@@ -413,7 +439,7 @@ qualifiedNames
     ;
 
 fillNullCommand
-    : DEV_FILLNULL fillNullValue ON qualifiedNamePatterns
+    : FILLNULL fillNullValue ON qualifiedNamePatterns
     ;
 
 fillNullValue
@@ -445,7 +471,7 @@ setField
     ;
 
 letCommand
-    : DEV_LET letBinding SEMICOLON
+    : LET letBinding SEMICOLON
     ;
 
 letBinding

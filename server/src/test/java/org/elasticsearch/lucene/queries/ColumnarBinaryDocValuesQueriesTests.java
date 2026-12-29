@@ -17,6 +17,7 @@ import org.apache.lucene.document.BinaryDocValuesField;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.FieldType;
+import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.IndexWriter;
@@ -36,19 +37,27 @@ import org.elasticsearch.columnar.ColumNARDocValuesFormat;
 import org.elasticsearch.columnar.ColumnarFieldType;
 import org.elasticsearch.columnar.ColumnarStringAutomatonQuery;
 import org.elasticsearch.columnar.ColumnarStringTermQuery;
+import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.ScanBudget;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
 import org.elasticsearch.columnar.string.StringBinaryPayload;
 import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.columnar.string.StringColumnOptionsSelector;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.core.BytesChargeable;
+import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
+import org.elasticsearch.search.internal.ContextIndexSearcher;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntFunction;
 
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
 
 /**
@@ -189,6 +198,62 @@ public class ColumnarBinaryDocValuesQueriesTests extends ESTestCase {
         }
     }
 
+    /**
+     * A scan of a column reserves what the column says it needs, not the default for a reader that
+     * cannot say, and gives it back when the search is done.
+     */
+    public void testScanReservesTheColumnsOwnEstimateAndReleasesIt() throws IOException {
+        final boolean singleValued = randomBoolean();
+        try (Directory dir = newDirectory()) {
+            final IndexWriterConfig config = new IndexWriterConfig().setCodec(columnarCodec(singleValued))
+                .setMergePolicy(new LogDocMergePolicy());
+            try (IndexWriter writer = new IndexWriter(dir, config)) {
+                for (String value : values(between(300, 1500), d -> "alpha-" + d)) {
+                    final Document doc = new Document();
+                    doc.add(singleValued ? new BinaryDocValuesField(FIELD, new BytesRef(value)) : payloadField(FIELD, value));
+                    writer.addDocument(doc);
+                }
+                writer.forceMerge(1);
+            }
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                final BinaryDocValues column = reader.leaves().get(0).reader().getBinaryDocValues(FIELD);
+                assertThat(column, instanceOf(BytesChargeable.class));
+                final long expected = ((BytesChargeable) column).bytesToCharge();
+                assertThat("a scan of a column has something to reserve", expected, greaterThan(0L));
+
+                final AtomicLong reserved = new AtomicLong();
+                final AtomicLong held = new AtomicLong();
+                final CircuitBreaker breaker = new NoopCircuitBreaker("test") {
+                    @Override
+                    public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+                        if (TrackingBinaryDocValues.DECODE_BREAKER_LABEL.equals(label)) {
+                            reserved.addAndGet(bytes);
+                        }
+                        held.addAndGet(bytes);
+                    }
+
+                    @Override
+                    public void addWithoutBreaking(long bytes) {
+                        held.addAndGet(bytes);
+                    }
+                };
+                final ContextIndexSearcher searcher = new ContextIndexSearcher(
+                    reader,
+                    IndexSearcher.getDefaultSimilarity(),
+                    IndexSearcher.getDefaultQueryCache(),
+                    IndexSearcher.getDefaultQueryCachingPolicy(),
+                    true
+                );
+                searcher.setCircuitBreaker(breaker);
+
+                searcher.count(wildcard(FIELD, "alpha-1*9", singleValued));
+
+                assertEquals("the column's own estimate is reserved", expected, reserved.get());
+                assertEquals("and released once the leaf is done", 0L, held.get());
+            }
+        }
+    }
+
     public void testQueriesBuiltForTheOtherFramingAreRejectedOnAColumn() throws IOException {
         final boolean singleValued = randomBoolean();
         try (Directory dir = newDirectory()) {
@@ -300,7 +365,8 @@ public class ColumnarBinaryDocValuesQueriesTests extends ESTestCase {
             (fieldName, type) -> NumericPipeline::defaultPipeline,
             field -> ColumnarFieldType.STRING,
             ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
-            StringColumnOptionsSelector.always(StringColumnOptions.DEFAULT.withSingleValued(singleValued))
+            StringColumnOptionsSelector.always(StringColumnOptions.DEFAULT.withSingleValued(singleValued)),
+            FormatVersion.CURRENT
         );
         return new FilterCodec(base.getName(), base) {
             private final DocValuesFormat perField = new PerFieldDocValuesFormat() {

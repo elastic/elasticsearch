@@ -72,6 +72,9 @@ public record EndpointMetadata(
     public static final TransportVersion CAPABILITIES_TEMPLATES_ADDED = TransportVersion.fromName(
         "inference_api_chat_completion_template_added"
     );
+    public static final TransportVersion CAPABILITIES_RERANK_ADDED = TransportVersion.fromName(
+        "inference_endpoint_metadata_capabilities_rerank_added"
+    );
     public static final EndpointMetadata EMPTY_INSTANCE = new EndpointMetadata(
         ModelIdentity.EMPTY_INSTANCE,
         Heuristics.EMPTY_INSTANCE,
@@ -447,27 +450,43 @@ public record EndpointMetadata(
      * @param reasoning     reasoning effort capability; {@code null} when the endpoint does not support reasoning effort control
      * @param contextWindow context window limits; {@code null} when not advertised by the upstream service
      * @param templates     template policy; {@code null} when the endpoint accepts either messages or a template
+     * @param rerank        rerank scoring capability; {@code null} when the endpoint does not advertise one
      */
     public record Capabilities(
         @Nullable ReasoningCapability reasoning,
         @Nullable ContextWindow contextWindow,
-        @Nullable TemplatesCapability templates
+        @Nullable TemplatesCapability templates,
+        @Nullable RerankCapability rerank
     ) implements ToXContentObject, Writeable {
 
-        public static final Capabilities EMPTY_INSTANCE = new Capabilities(null, null, null);
+        public static final Capabilities EMPTY_INSTANCE = new Capabilities(null, null, null, null);
 
         public static final String REASONING_FIELD_NAME = "reasoning";
         public static final String CONTEXT_WINDOW_FIELD_NAME = "context_window";
         public static final String TEMPLATES_FIELD_NAME = "templates";
+        public static final String RERANK_FIELD_NAME = "rerank";
 
         private static final ConstructingObjectParser<Capabilities, Void> PARSER = new ConstructingObjectParser<>(
             "endpoint_metadata_capabilities",
             true,
-            args -> new Capabilities((ReasoningCapability) args[0], (ContextWindow) args[1], (TemplatesCapability) args[2])
+            args -> new Capabilities(
+                (ReasoningCapability) args[0],
+                (ContextWindow) args[1],
+                (TemplatesCapability) args[2],
+                (RerankCapability) args[3]
+            )
         );
 
         public Capabilities(@Nullable ReasoningCapability reasoning, @Nullable ContextWindow contextWindow) {
-            this(reasoning, contextWindow, null);
+            this(reasoning, contextWindow, null, null);
+        }
+
+        public Capabilities(
+            @Nullable ReasoningCapability reasoning,
+            @Nullable ContextWindow contextWindow,
+            @Nullable TemplatesCapability templates
+        ) {
+            this(reasoning, contextWindow, templates, null);
         }
 
         static {
@@ -486,6 +505,11 @@ public record EndpointMetadata(
                 (p, c) -> TemplatesCapability.parse(p),
                 new ParseField(TEMPLATES_FIELD_NAME)
             );
+            PARSER.declareObject(
+                ConstructingObjectParser.optionalConstructorArg(),
+                (p, c) -> RerankCapability.parse(p),
+                new ParseField(RERANK_FIELD_NAME)
+            );
         }
 
         public static Capabilities parse(XContentParser parser) throws IOException {
@@ -496,7 +520,8 @@ public record EndpointMetadata(
             this(
                 in.readOptionalWriteable(ReasoningCapability::new),
                 in.readOptionalWriteable(ContextWindow::new),
-                in.getTransportVersion().supports(CAPABILITIES_TEMPLATES_ADDED) ? in.readOptionalWriteable(TemplatesCapability::new) : null
+                in.getTransportVersion().supports(CAPABILITIES_TEMPLATES_ADDED) ? in.readOptionalWriteable(TemplatesCapability::new) : null,
+                in.getTransportVersion().supports(CAPABILITIES_RERANK_ADDED) ? in.readOptionalWriteable(RerankCapability::new) : null
             );
         }
 
@@ -512,6 +537,9 @@ public record EndpointMetadata(
             if (templates != null) {
                 builder.field(TEMPLATES_FIELD_NAME, templates);
             }
+            if (rerank != null) {
+                builder.field(RERANK_FIELD_NAME, rerank);
+            }
             builder.endObject();
             return builder;
         }
@@ -522,6 +550,9 @@ public record EndpointMetadata(
             out.writeOptionalWriteable(contextWindow);
             if (out.getTransportVersion().supports(CAPABILITIES_TEMPLATES_ADDED)) {
                 out.writeOptionalWriteable(templates);
+            }
+            if (out.getTransportVersion().supports(CAPABILITIES_RERANK_ADDED)) {
+                out.writeOptionalWriteable(rerank);
             }
         }
 
@@ -730,6 +761,92 @@ public record EndpointMetadata(
         @Override
         public void writeTo(StreamOutput out) throws IOException {
             out.writeEnum(policy);
+        }
+    }
+
+    /**
+     * How a rerank model scores the documents of a request. This describes the model, not how callers should use it: a caller that
+     * splits a large input into several requests must know whether scores from different requests are comparable.
+     * <ul>
+     *     <li>{@link #POINTWISE}: each document is scored independently, so scores are comparable across requests.</li>
+     *     <li>{@link #LISTWISE}: the documents of a request are scored jointly, so a score depends on the other documents in the
+     *     same request and is not comparable across requests.</li>
+     *     <li>{@link #UNKNOWN}: the upstream service advertised a scoring this node does not know about. Callers must not assume
+     *     scores are comparable across requests, so they should treat it like {@link #LISTWISE} and avoid splitting the input.</li>
+     * </ul>
+     * The values are serialized by ordinal: append new values at the end and gate them on a new transport version.
+     */
+    public enum RerankScoring {
+        POINTWISE,
+        LISTWISE,
+        UNKNOWN;
+
+        /**
+         * @return the matching scoring, or {@link #UNKNOWN} when the name is not a scoring this node knows about, so a newer
+         * upstream service can add values without breaking older nodes
+         */
+        public static RerankScoring fromString(String name) {
+            try {
+                return valueOf(name.trim().toUpperCase(Locale.ROOT));
+            } catch (IllegalArgumentException e) {
+                return UNKNOWN;
+            }
+        }
+
+        @Override
+        public String toString() {
+            return name().toLowerCase(Locale.ROOT);
+        }
+    }
+
+    /**
+     * Rerank capability advertised by the upstream service. Elasticsearch stores and displays it so callers can decide how to shape
+     * their requests; it never enforces anything, because the upstream service may be ahead of the stored copy.
+     *
+     * @param scoring how the model scores documents, never {@code null}; a scoring this node does not know about is
+     *                {@link RerankScoring#UNKNOWN}
+     */
+    public record RerankCapability(RerankScoring scoring) implements ToXContentObject, Writeable {
+
+        public static final String SCORING_FIELD_NAME = "scoring";
+
+        private static final ConstructingObjectParser<RerankCapability, Void> PARSER = new ConstructingObjectParser<>(
+            "endpoint_metadata_rerank_capability",
+            true,
+            args -> args[0] instanceof String scoringString ? new RerankCapability(RerankScoring.fromString(scoringString)) : null
+        );
+
+        static {
+            PARSER.declareString(ConstructingObjectParser.optionalConstructorArg(), new ParseField(SCORING_FIELD_NAME));
+        }
+
+        public RerankCapability {
+            Objects.requireNonNull(scoring);
+        }
+
+        /**
+         * @return the parsed capability, or {@code null} when the scoring is missing
+         */
+        @Nullable
+        public static RerankCapability parse(XContentParser parser) throws IOException {
+            return PARSER.apply(parser, null);
+        }
+
+        public RerankCapability(StreamInput in) throws IOException {
+            this(in.readEnum(RerankScoring.class));
+        }
+
+        @Override
+        public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
+            builder.startObject();
+            builder.field(SCORING_FIELD_NAME, scoring.toString());
+            builder.endObject();
+            return builder;
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            out.writeEnum(scoring);
         }
     }
 

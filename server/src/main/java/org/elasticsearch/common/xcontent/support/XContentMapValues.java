@@ -630,7 +630,10 @@ public class XContentMapValues {
      * @param map the map to search and modify in-place.
      * @param newValue the new value to assign to the path.
      * @param failOnMultiMap whether the insertion should fail with an {@link IllegalArgumentException}
-     *                       if the path can be resolved in multiple ways.
+     *                       if the path can be resolved in multiple ways. When {@code false} the traversal is also lenient about
+     *                       values it cannot descend into: {@code null} and scalar list elements are skipped, and a scalar sitting on
+     *                       a prefix of the path is ignored so that longer dotted keys (or the fallback of adding the remaining path
+     *                       as a new key of the deepest map) are tried instead of failing.
      *
      * @throws IllegalArgumentException If either the path cannot be fully traversed.
      */
@@ -640,7 +643,7 @@ public class XContentMapValues {
             return;
         }
 
-        List<SuffixMap> suffixMaps = extractSuffixMaps(pathElements, 0, map);
+        List<SuffixMap> suffixMaps = extractSuffixMaps(pathElements, 0, map, failOnMultiMap == false);
         if (suffixMaps.isEmpty()) {
             // This should never happen. Throw in case it does for some reason.
             throw new IllegalStateException("extractSuffixMaps returned an empty suffix map list");
@@ -655,11 +658,19 @@ public class XContentMapValues {
 
     record SuffixMap(String suffix, Map<String, Object> map) {}
 
-    private static List<SuffixMap> extractSuffixMaps(String[] pathElements, int index, Object currentValue) {
+    private static boolean isTraversable(Object value) {
+        return value instanceof Map<?, ?> || value instanceof List<?>;
+    }
+
+    private static List<SuffixMap> extractSuffixMaps(String[] pathElements, int index, Object currentValue, boolean lenient) {
         if (currentValue instanceof List<?> valueList) {
             List<SuffixMap> suffixMaps = new ArrayList<>(valueList.size());
             for (Object o : valueList) {
-                suffixMaps.addAll(extractSuffixMaps(pathElements, index, o));
+                if (lenient && isTraversable(o) == false) {
+                    // e.g. an object array with a null element: there is nothing in it to insert into
+                    continue;
+                }
+                suffixMaps.addAll(extractSuffixMaps(pathElements, index, o, lenient));
             }
 
             return suffixMaps;
@@ -674,10 +685,12 @@ public class XContentMapValues {
                     if (index + 1 == pathElements.length) {
                         // We found the complete path
                         suffixMaps.add(new SuffixMap(key, map));
-                    } else {
+                    } else if (lenient == false || isTraversable(map.get(key))) {
                         // We've matched that path partially, keep traversing to try to match it fully
-                        suffixMaps.addAll(extractSuffixMaps(pathElements, index + 1, map.get(key)));
+                        suffixMaps.addAll(extractSuffixMaps(pathElements, index + 1, map.get(key), lenient));
                     }
+                    // else: a leaf value sits on this prefix (e.g. "v": "k" next to "v.vector": [...] with subobjects disabled).
+                    // It cannot hold the rest of the path, so keep looking at longer keys.
                 }
 
                 if (++index < pathElements.length) {

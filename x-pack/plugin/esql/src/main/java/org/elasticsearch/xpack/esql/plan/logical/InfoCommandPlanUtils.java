@@ -20,16 +20,24 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
  */
 public final class InfoCommandPlanUtils {
 
+    /**
+     * Start of the warning of a query whose info commands read less than the time range that it asked for, see
+     * {@code esql.query.metrics_info_max_time_range}. The limit follows in brackets. The APIs that are built on these
+     * commands recognize the warning by it, to report it the way that their clients expect.
+     */
+    public static final String TIME_RANGE_LIMIT_WARNING_PREFIX = "METRICS_INFO and TS_INFO are limited to the most recent ";
+
     private InfoCommandPlanUtils() {}
 
     /**
-     * Ensures the TS source relation beneath an info command requests {@code _doc} metadata.
+     * Ensures the TS source relation beneath an info command requests {@code _doc} metadata. A name the user wrote is read
+     * through {@link MetadataAttribute#metadataName}, since the parser hands it over unresolved.
      */
     public static LogicalPlan injectDocAttribute(Source source, LogicalPlan input) {
         return input.transformDown(r -> {
             if (r instanceof UnresolvedRelation unresolved) {
                 for (NamedExpression field : unresolved.metadataFields()) {
-                    if (field.name().equals(MetadataAttribute.DOC)) {
+                    if (MetadataAttribute.metadataName(field).equals(MetadataAttribute.DOC)) {
                         return r;
                     }
                 }

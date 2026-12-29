@@ -16,6 +16,23 @@ A shard in Elasticsearch is a Lucene index, and a Lucene index is broken down in
 The merge process uses auto-throttling to balance the use of hardware resources between merging and other activities like search.
 
 
+## Merge policy [merge-policy]
+
+$$$index-merge-policy-type$$$
+
+`index.merge.policy.type` {applies_to}`serverless: all`
+:   ([Dynamic](/reference/elasticsearch/index-settings/index-modules.md#dynamic-index-settings), string) How segments are selected for merging. Changes take effect the next time the shard starts.
+
+    `unset` (default)
+    :   * {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` `time_based` for data streams and the `time_series`, `logsdb`, and `logsdb_columnar` index modes, otherwise `tiered`. Only applies to new indices.
+        * {applies_to}`stack: ga 9.0-9.6` `time_based` for indices with a `@timestamp` field, otherwise `tiered`.
+
+    `tiered`
+    :   Best for indices with frequent updates or deletes.
+
+    `time_based`
+    :   Best for append-mostly data indexed in time order.
+
 ## Merge scheduling [merge-scheduling]
 
 The merge scheduler controls the execution of merge operations when they are needed.
@@ -34,9 +51,16 @@ The merge scheduler supports the following *dynamic* index settings:
 $$$index-merge-scheduler-max-thread-count$$$
 
 `index.merge.scheduler.max_thread_count`
-:   The maximum number of threads on a **single** shard that may be merging at once. Defaults to half the number of processors the JVM sees on the node, with a minimum of 1, which works well for a good solid-state-disk (SSD). If your index is on spinning platter drives instead, decrease this to 1. This default is independent of [`node.processors`](/reference/elasticsearch/configuration-reference/thread-pool-settings.md#node.processors). With `include_defaults`, the reported default is the unclamped value computed on the responding node; it may differ from the value a data node actually uses after clamping to `max_merge_count`, and from data nodes with a different processor count.
+:   The maximum number of threads on a **single** shard that may be merging at once. The default and how {{es}} applies it depend on the version.
 
-    If `max_thread_count` would exceed `index.merge.scheduler.max_merge_count`, Elasticsearch reduces it to `max_merge_count` when the index is opened or its settings change, and logs a warning. That can happen when `max_thread_count` is left unset and `max_merge_count` is set explicitly, especially across nodes with different processor counts, or when both are set with `max_thread_count` greater than `max_merge_count`.
+    * {applies_to}`stack: ga 9.4+` The default is half the number of processors the JVM sees on the node, with a minimum of 1. This default is independent of [`node.processors`](/reference/elasticsearch/configuration-reference/thread-pool-settings.md#node.processors). If `max_thread_count` is greater than `index.merge.scheduler.max_merge_count`, {{es}} reduces it to `max_merge_count`.
+    * {applies_to}`stack: ga 9.0-9.3` The default is `Math.max(1, Math.min(4, node.processors / 2))`.
+
+    The default works well for a good solid-state-disk (SSD). If your index is on spinning platter drives instead, decrease this to 1.
+
+    If you return default values with the `include_defaults` parameter of the [get index settings API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-get-settings), the default shown is calculated on the node that handles the request. A data node can use a different value if it has a different number of processors.
+
+    {applies_to}`stack: ga 9.4+` When {{es}} reduces `max_thread_count` to `max_merge_count`, the default shown with `include_defaults` is not the value the data node uses.
 
 $$$index-merge-scheduler-max-merge-count$$$
 

@@ -261,9 +261,12 @@ class IndicesAndAliasesResolver {
      */
     ResolvedIndices resolvePITIndices(SearchRequest request) {
         assert request.pointInTimeBuilder() != null;
-        var indices = SearchContextId.decodeIndices(request.pointInTimeBuilder().getEncodedId());
+        return resolvePITIndices(SearchContextId.decodeIndices(request.pointInTimeBuilder().getEncodedId()), request.allowsRemoteIndices());
+    }
+
+    private ResolvedIndices resolvePITIndices(String[] indices, boolean allowsRemoteIndices) {
         final ResolvedIndices split;
-        if (request.allowsRemoteIndices()) {
+        if (allowsRemoteIndices) {
             split = remoteClusterResolver.splitLocalAndRemoteIndexNames(indices);
         } else {
             split = new ResolvedIndices(Arrays.asList(indices), Collections.emptyList());

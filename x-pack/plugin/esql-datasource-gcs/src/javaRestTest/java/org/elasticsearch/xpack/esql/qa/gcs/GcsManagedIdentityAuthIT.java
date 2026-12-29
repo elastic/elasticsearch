@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.qa.gcs;
 
 import fixture.gcs.GoogleCloudStorageHttpFixture;
+import fixture.gcs.GoogleCloudStorageHttpHandler.ListFieldsMode;
 
 import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
 
@@ -77,7 +78,12 @@ public class GcsManagedIdentityAuthIT extends ESRestTestCase {
     // library calls on the metadata server when GCE_METADATA_HOST is set.
     private static final String METADATA_TOKEN_PATH = "computeMetadata/v1/instance/service-accounts/default/token";
 
-    private static final GoogleCloudStorageHttpFixture fixture = new GoogleCloudStorageHttpFixture(true, BUCKET, METADATA_TOKEN_PATH);
+    private static final GoogleCloudStorageHttpFixture fixture = new GoogleCloudStorageHttpFixture(
+        true,
+        BUCKET,
+        METADATA_TOKEN_PATH,
+        ListFieldsMode.OPTIONAL
+    );
 
     // The DEFAULT distribution already bundles repository-gcs, workload-identity, and every
     // esql-datasource-* module this test needs, so no .module()/.plugin() calls are required.

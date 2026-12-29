@@ -63,6 +63,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.NotEquals;
 import org.junit.After;
 import org.junit.Before;
 
@@ -90,6 +91,7 @@ import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.xpack.esql.datasource.parquet.OptimizedParquetColumnIterator.ReadinessPhase;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThan;
 
 /**
@@ -314,6 +316,85 @@ public class OptimizedParquetColumnIteratorReadinessTests extends ESTestCase {
         } finally {
             allowPhase2.countDown();
         }
+    }
+
+    /**
+     * The first group of an all-match filtered LIMIT waits on a ticket; once granted, the scan reads exactly the
+     * groups the limit needs, leaves nothing queued and releases every reservation.
+     */
+    public void testAllMatchLimitAfterOpenTicketGrant() throws Exception {
+        ParquetIoWatermark watermark = new ParquetIoWatermark(1 << 20);
+        NodeByteBudget.Hold blocker = occupyOvershoot(watermark);
+        try (CloseableIterator<Page> iter = openAllMatchLimit(watermark, 3)) {
+            OptimizedParquetColumnIterator opci = (OptimizedParquetColumnIterator) iter;
+            assertEquals(ReadinessPhase.OPEN_PENDING, opci.readinessPhase());
+            opci.setPrefetchDepth(3);
+            releaseOvershoot(watermark, blocker);
+            blocker = null;
+            assertEquals(List.of(0, 1, 2), drainIds(iter, Integer.MAX_VALUE));
+            assertEquals(0, opci.pendingPrefetchCount());
+        } finally {
+            if (blocker != null) {
+                releaseOvershoot(watermark, blocker);
+            }
+        }
+        assertLedgerClear(watermark);
+    }
+
+    /**
+     * Cancelling the queued all-match groups that covered the limit drops their credit with them: the groups the
+     * limit still needs are fetched again rather than failing the scan.
+     */
+    public void testCancelledAllMatchGroupsAreFetchedAgain() throws Exception {
+        ParquetIoWatermark watermark = new ParquetIoWatermark(1 << 20);
+        try (CloseableIterator<Page> iter = openAllMatchLimit(watermark, 3)) {
+            OptimizedParquetColumnIterator opci = (OptimizedParquetColumnIterator) iter;
+            opci.setPrefetchDepth(5);
+            opci.refillPrefetchQueue();
+            assertEquals("three all-match groups cover the limit", List.of(0, 1, 2), opci.pendingPrefetchOrdinals());
+            List<Integer> ids = new ArrayList<>(drainIds(iter, 1));
+            opci.revokeOvershootOnPark();
+            assertEquals(0, opci.pendingPrefetchCount());
+            ids.addAll(drainIds(iter, Integer.MAX_VALUE));
+            assertEquals(List.of(0, 1, 2), ids);
+        }
+        assertLedgerClear(watermark);
+    }
+
+    /** {@code WHERE id < 100 | LIMIT limit} over {@link #multiRowGroupFile()}: statistics prove every group all-match. */
+    private CloseableIterator<Page> openAllMatchLimit(ParquetIoWatermark watermark, int limit) throws IOException {
+        ReferenceAttribute idAttr = new ReferenceAttribute(Source.EMPTY, "id", DataType.INTEGER);
+        Expression filter = new LessThan(Source.EMPTY, idAttr, new Literal(Source.EMPTY, 100, DataType.INTEGER), null);
+        ParquetFormatReader reader = optimizedReader().withIoWatermark(watermark)
+            .withPushedFilter(new ParquetPushedExpressions(List.of(filter)));
+        return reader.read(
+            new ImmediateAsyncStorage(multiRowGroupFile(), asyncIo),
+            FormatReadContext.builder().batchSize(64).rowLimit(limit).build()
+        );
+    }
+
+    /** Drives {@code iter} through readiness until it ends or {@code maxPages} pages were taken, returning the ids. */
+    private static List<Integer> drainIds(CloseableIterator<Page> iter, int maxPages) {
+        List<Integer> ids = new ArrayList<>();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        int pages = 0;
+        while (pages < maxPages && iter.isExhausted() == false) {
+            assertTrue("scan did not finish; ids so far " + ids, System.nanoTime() < deadline);
+            if (iter.waitForReady().isDone() == false) {
+                continue;
+            }
+            Page page = iter.tryAdvance();
+            if (page == null) {
+                continue;
+            }
+            pages++;
+            IntBlock block = page.getBlock(0);
+            for (int p = 0; p < page.getPositionCount(); p++) {
+                ids.add(block.getInt(p));
+            }
+            page.releaseBlocks();
+        }
+        return ids;
     }
 
     public void testRevokeLookAheadDoesNotConsumeNextGroupRetry() throws Exception {
@@ -1023,6 +1104,184 @@ public class OptimizedParquetColumnIteratorReadinessTests extends ESTestCase {
             allowPhase2.countDown();
         }
         assertLedgerClear(watermark);
+    }
+
+    /**
+     * Once LIMIT is filled, a prefetch of the next row group cannot add rows: {@code waitForReady()}
+     * must report ready (so {@code tryAdvance()} returns EOF and the prefetch is cancelled) instead
+     * of parking on a GET that is still in flight.
+     */
+    public void testExhaustedLimitIsReadyWithoutWaitingForNextGroupIo() throws Exception {
+        byte[] parquet = twoColumnSparseGroupsFile();
+        long group1Start = phaseSizes(parquet, 1).startingPos();
+        long group2Start = phaseSizes(parquet, 2).startingPos();
+        assertThat(
+            "group 1 must sit outside the footer tail so the gated GET is a real miss",
+            group1Start,
+            lessThan((long) parquet.length - ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES)
+        );
+        CountDownLatch allowGroup1 = new CountDownLatch(1);
+        AtomicInteger gatedGroup1Reads = new AtomicInteger();
+        ParquetIoWatermark watermark = new ParquetIoWatermark(1 << 20);
+        GatedOnDemandStorage storage = new GatedOnDemandStorage(parquet, asyncIo, new AtomicBoolean(true), allowGroup1, pos -> {
+            boolean gated = pos >= group1Start && pos < group2Start;
+            if (gated) {
+                gatedGroup1Reads.incrementAndGet();
+            }
+            return gated;
+        });
+        ReferenceAttribute idAttr = new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG);
+        // id != 10 keeps group 0 off the trivially-passing path and does not prune group 1.
+        Expression filter = new NotEquals(Source.EMPTY, idAttr, new Literal(Source.EMPTY, 10L, DataType.LONG), null);
+        ParquetFormatReader reader = optimizedReader().withIoWatermark(watermark)
+            .withPushedFilter(new ParquetPushedExpressions(List.of(filter)));
+        try (CloseableIterator<Page> iter = reader.read(storage, FormatReadContext.builder().batchSize(64).rowLimit(1).build())) {
+            Page[] first = new Page[1];
+            assertBusy(() -> {
+                if (first[0] == null && iter.waitForReady().isDone()) {
+                    first[0] = iter.tryAdvance();
+                }
+                assertNotNull(first[0]);
+            }, 5, TimeUnit.SECONDS);
+            Page page = first[0];
+            try {
+                assertEquals(1, page.getPositionCount());
+            } finally {
+                page.releaseBlocks();
+            }
+            assertBusy(() -> assertThat("group 1 GET must be in flight behind the gate", gatedGroup1Reads.get(), greaterThan(0)));
+            assertEquals("the gate must still be closed", 1, allowGroup1.getCount());
+            assertTrue("LIMIT is filled: ready without the gated group-1 GET", iter.waitForReady().isDone());
+            assertNull(iter.tryAdvance());
+            assertTrue(iter.isExhausted());
+            assertEquals("the gate must still be closed", 1, allowGroup1.getCount());
+            // The scan ended at LIMIT: the gated group-1 prefetch is cancelled and its reservation returned
+            // now, while the iterator is still open and the GET is still parked, not only at close().
+            assertBusy(() -> {
+                assertEquals(0, watermark.used());
+                assertEquals(0, watermark.waiterCount());
+            }, 5, TimeUnit.SECONDS);
+        } finally {
+            allowGroup1.countDown();
+        }
+        assertLedgerClear(watermark);
+    }
+
+    /**
+     * A ticket still waiting for an admission slot when LIMIT ends the scan is abandoned: its waiter leaves
+     * the queue immediately, and when the slot frees the ticket is not granted and no GET starts.
+     */
+    public void testLimitEofAbandonsPendingTicket() throws Exception {
+        byte[] parquet = smallFile();
+        ParquetIoWatermark watermark = new ParquetIoWatermark(1);
+        AtomicInteger dataReads = new AtomicInteger();
+        NodeByteBudget.Hold blocker = occupyOvershoot(watermark);
+        try (CloseableIterator<Page> iter = open(countingDataReads(parquet, dataReads), watermark)) {
+            OptimizedParquetColumnIterator opci = (OptimizedParquetColumnIterator) iter;
+            assertEquals(ReadinessPhase.OPEN_PENDING, opci.readinessPhase());
+            assertBusy(() -> assertEquals("the first group's ticket is queued", 1, watermark.waiterCount()), 5, TimeUnit.SECONDS);
+            opci.endScan();
+            assertBusy(() -> assertEquals("EOF abandons the pending ticket", 0, watermark.waiterCount()), 5, TimeUnit.SECONDS);
+            releaseOvershoot(watermark, blocker);
+            blocker = null;
+            assertEquals(0, watermark.used());
+            assertEquals("an abandoned ticket must not start a GET", 0, dataReads.get());
+            assertNull(iter.tryAdvance());
+            assertTrue(iter.isExhausted());
+        } finally {
+            if (blocker != null) {
+                releaseOvershoot(watermark, blocker);
+            }
+        }
+        assertLedgerClear(watermark);
+    }
+
+    /**
+     * A ticket already granted but not yet consumed when LIMIT ends the scan is dropped: its reservation is
+     * returned while the iterator is still open, and consuming it must not start a GET for a group no row
+     * can come from.
+     */
+    public void testLimitEofDropsGrantedTicketWithoutStartingIo() throws Exception {
+        byte[] parquet = smallFile();
+        ParquetIoWatermark watermark = new ParquetIoWatermark(1);
+        AtomicInteger dataReads = new AtomicInteger();
+        NodeByteBudget.Hold blocker = occupyOvershoot(watermark);
+        try (CloseableIterator<Page> iter = open(countingDataReads(parquet, dataReads), watermark)) {
+            OptimizedParquetColumnIterator opci = (OptimizedParquetColumnIterator) iter;
+            assertBusy(() -> assertEquals(1, watermark.waiterCount()), 5, TimeUnit.SECONDS);
+            releaseOvershoot(watermark, blocker);
+            blocker = null;
+            // Granted but nothing has consumed it: only tryAdvance()/hasNext() start the GET.
+            assertBusy(() -> assertTrue("ticket must be granted", watermark.used() > 0), 5, TimeUnit.SECONDS);
+            opci.endScan();
+            // Checked before any further tryAdvance(): that call also discards a published grant once exhausted, which
+            // would hide an endScan() that stopped dropping it. The production EOF call returns right after endScan().
+            assertBusy(
+                () -> assertEquals("the granted reservation is returned while still open", 0, watermark.used()),
+                5,
+                TimeUnit.SECONDS
+            );
+            assertNull(iter.tryAdvance());
+            assertTrue(iter.isExhausted());
+            assertEquals("a dropped grant must not start a GET", 0, dataReads.get());
+        } finally {
+            if (blocker != null) {
+                releaseOvershoot(watermark, blocker);
+            }
+        }
+        assertLedgerClear(watermark);
+    }
+
+    /**
+     * A TopN threshold that rules out every remaining row group ends the scan in {@code hasNext()}: the ticket still
+     * waiting for the next group is abandoned at once, not held until {@code close()}.
+     */
+    public void testNoFurtherCandidatesAbandonsPendingTicket() throws Exception {
+        byte[] parquet = multiRowGroupFile();
+        ParquetIoWatermark watermark = new ParquetIoWatermark(1 << 20);
+        SharedNumericThreshold channel = new SharedNumericThreshold.Supplier(false, false).get();
+        channel.offer(0L);
+        DynamicThreshold threshold = descIntThreshold(channel);
+        try (
+            threshold;
+            CloseableIterator<Page> iter = openThreshold(
+                new ImmediateAsyncStorage(parquet, EsExecutors.DIRECT_EXECUTOR_SERVICE),
+                watermark,
+                threshold
+            )
+        ) {
+            OptimizedParquetColumnIterator opci = (OptimizedParquetColumnIterator) iter;
+            assertTrue(iter.waitForReady().isDone());
+            Page first = iter.tryAdvance();
+            assertNotNull(first);
+            first.releaseBlocks();
+            NodeByteBudget.Hold blocker = occupyOvershoot(watermark);
+            try {
+                Page page;
+                while ((page = iter.tryAdvance()) != null) {
+                    page.releaseBlocks();
+                }
+                assertEquals(ReadinessPhase.GROUP_TICKET_PENDING, opci.readinessPhase());
+                assertEquals("the next group's ticket is queued", 1, watermark.waiterCount());
+                channel.markNoFurtherCandidates();
+                assertFalse(iter.hasNext());
+                assertBusy(() -> assertEquals("early stop abandons the pending ticket", 0, watermark.waiterCount()), 5, TimeUnit.SECONDS);
+            } finally {
+                releaseOvershoot(watermark, blocker);
+            }
+        }
+        assertLedgerClear(watermark);
+    }
+
+    /**
+     * Storage that counts every async read. The footer is read synchronously at open, so after open any
+     * count is a row-group GET started by the iterator.
+     */
+    private ImmediateAsyncStorage countingDataReads(byte[] parquet, AtomicInteger dataReads) {
+        return new GatedOnDemandStorage(parquet, asyncIo, new AtomicBoolean(true), new CountDownLatch(0), pos -> {
+            dataReads.incrementAndGet();
+            return false;
+        });
     }
 
     public void testNoMatchReleasesGroupReservation() throws Exception {

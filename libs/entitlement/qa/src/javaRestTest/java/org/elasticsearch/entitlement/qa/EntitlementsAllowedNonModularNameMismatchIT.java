@@ -33,13 +33,13 @@ public class EntitlementsAllowedNonModularNameMismatchIT extends AbstractEntitle
         OVERRIDE_DESCRIPTOR_NAME
     );
 
-    public EntitlementsAllowedNonModularNameMismatchIT(@Name("actionName") String actionName) {
-        super(actionName, true);
+    public EntitlementsAllowedNonModularNameMismatchIT(@Name("className") String className, @Name("methodName") String methodName) {
+        super(className, methodName, true);
     }
 
     @ParametersFactory
     public static Iterable<Object[]> data() {
-        return RestEntitlementsCheckAction.getCheckActionsAllowedInPlugins().stream().map(action -> new Object[] { action }).toList();
+        return parameters(RestEntitlementsCheckAction.ALLOWED_IN_PLUGINS);
     }
 
     @Override

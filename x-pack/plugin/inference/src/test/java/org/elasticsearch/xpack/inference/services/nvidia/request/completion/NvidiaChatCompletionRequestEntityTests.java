@@ -40,7 +40,6 @@ public class NvidiaChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "%s",
-                "n": 1,
                 "stream": %b
             }
             """, INPUT_VALUE, ROLE_VALUE, MODEL_VALUE, isStreaming));
@@ -56,7 +55,6 @@ public class NvidiaChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "%s",
-                "n": 1,
                 "stream": %b
             }
             """, INPUT_VALUE, ROLE_VALUE, MODEL_VALUE, isStreaming));

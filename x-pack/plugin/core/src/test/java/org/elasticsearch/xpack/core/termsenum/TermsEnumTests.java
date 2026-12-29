@@ -7,18 +7,29 @@
 
 package org.elasticsearch.xpack.core.termsenum;
 
+import org.elasticsearch.action.ActionListenerResponseHandler;
+import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
+import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.action.support.WriteRequest;
+import org.elasticsearch.cluster.node.DiscoveryNode;
+import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.network.NetworkAddress;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESSingleNodeTestCase;
 import org.elasticsearch.test.InternalSettingsPlugin;
+import org.elasticsearch.transport.TransportResponse;
+import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xpack.core.LocalStateCompositeXPackPlugin;
 import org.elasticsearch.xpack.core.XPackSettings;
+import org.elasticsearch.xpack.core.termsenum.action.NodeTermsEnumRequest;
 import org.elasticsearch.xpack.core.termsenum.action.TermsEnumAction;
 import org.elasticsearch.xpack.core.termsenum.action.TermsEnumRequest;
 import org.elasticsearch.xpack.core.termsenum.action.TermsEnumResponse;
@@ -27,12 +38,14 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.util.Collection;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAllSuccessful;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.elasticsearch.xcontent.XContentFactory.jsonBuilder;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsString;
 
 public class TermsEnumTests extends ESSingleNodeTestCase {
 
@@ -169,6 +182,23 @@ public class TermsEnumTests extends ESSingleNodeTestCase {
             ).get();
             expectMatches(response, "205.0.1.2", "2001:db8::1:0:0:1");
         }
+        {
+            TermsEnumResponse response = client().execute(
+                TermsEnumAction.INSTANCE,
+                new TermsEnumRequest(indexName).field("ip_addr").searchAfter("205.0.1.2")
+            ).get();
+            expectMatches(response, "2001:db8::1:0:0:1");
+        }
+        for (String hostname : List.of("localhost", "example.com")) {
+            TermsEnumResponse response = client().execute(
+                TermsEnumAction.INSTANCE,
+                new TermsEnumRequest(indexName).field("ip_addr").searchAfter(hostname)
+            ).get();
+            assertFalse(response.isComplete());
+            assertTrue(response.getTerms().isEmpty());
+            assertEquals(1, response.getFailedShards());
+            assertThat(response.getShardFailures().get(0).reason(), containsString("is not an IP string literal."));
+        }
     }
 
     private static void expectMatches(TermsEnumResponse response, String... expectedTerms) {
@@ -279,5 +309,74 @@ public class TermsEnumTests extends ESSingleNodeTestCase {
         assertTrue(response.isComplete());
         assertEquals(0, response.getFailedShards());
         assertThat(response.getTerms(), contains("only-mapped"));
+    }
+
+    public void testSliceEnabledIndexIsRejected() {
+        createSliceIndices();
+        SearchSliceMissingException e = expectThrows(SearchSliceMissingException.class, () -> termsEnumOn("sliced"));
+        assertThat(
+            e.getMessage(),
+            containsString("[_slice] is required when [index.slice.enabled] is true for _terms_enum, which does not support slices yet")
+        );
+    }
+
+    public void testWildcardMatchingSliceEnabledIndexIsRejected() {
+        createSliceIndices();
+        expectThrows(SearchSliceMissingException.class, () -> termsEnumOn("*"));
+    }
+
+    public void testSliceEnabledIndexAmongSeveralIsRejected() {
+        createSliceIndices();
+        expectThrows(SearchSliceMissingException.class, () -> termsEnumOn("plain", "sliced"));
+    }
+
+    public void testIndexWithoutSlicesIsUnaffected() {
+        createSliceIndices();
+        assertThat(termsEnumOn("plain").getTerms(), contains("a", "b"));
+    }
+
+    /** The data node rejects a slice-enabled index even when the coordinator's check is bypassed by sending the shard request directly. */
+    public void testDataNodeRejectsSliceEnabledIndex() {
+        createSliceIndices();
+        TransportService transportService = getInstanceFromNode(TransportService.class);
+        DiscoveryNode node = getInstanceFromNode(ClusterService.class).localNode();
+        NodeTermsEnumRequest request = new NodeTermsEnumRequest(
+            OriginalIndices.NONE,
+            node.getId(),
+            Set.of(new ShardId(resolveIndex("sliced"), 0)),
+            new TermsEnumRequest("sliced").field("tag"),
+            System.currentTimeMillis()
+        );
+        SearchSliceMissingException e = safeAwaitAndUnwrapFailure(
+            SearchSliceMissingException.class,
+            TransportResponse.class,
+            listener -> transportService.sendRequest(
+                node,
+                TermsEnumAction.NAME + "[s]",
+                request,
+                new ActionListenerResponseHandler<TransportResponse>(listener, in -> {
+                    throw new AssertionError("expected the shard request to fail");
+                }, EsExecutors.DIRECT_EXECUTOR_SERVICE)
+            )
+        );
+        assertThat(
+            e.getMessage(),
+            containsString("[_slice] is required when [index.slice.enabled] is true for _terms_enum, which does not support slices yet")
+        );
+    }
+
+    private TermsEnumResponse termsEnumOn(String... indices) {
+        return client().execute(TermsEnumAction.INSTANCE, new TermsEnumRequest(indices).field("tag")).actionGet();
+    }
+
+    private void createSliceIndices() {
+        createIndex("sliced", Settings.builder().put(IndexSettings.SLICE_ENABLED.getKey(), true).build(), "tag", "type=keyword");
+        createIndex("plain", Settings.EMPTY, "tag", "type=keyword");
+        // documents of a slice-enabled index are routed by slice name
+        client().index(new IndexRequest("sliced").id("1").routing("acme").setRoutingFromSlice(true).source("tag", "a")).actionGet();
+        client().index(new IndexRequest("sliced").id("2").routing("globex").setRoutingFromSlice(true).source("tag", "b")).actionGet();
+        client().index(new IndexRequest("plain").id("1").source("tag", "a")).actionGet();
+        client().index(new IndexRequest("plain").id("2").source("tag", "b")).actionGet();
+        indicesAdmin().prepareRefresh("sliced", "plain").get();
     }
 }

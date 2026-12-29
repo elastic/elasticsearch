@@ -17,12 +17,17 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression;
+import org.elasticsearch.xpack.esql.expression.function.blockloader.EvaluatedOnDataNodes;
+import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.RoundTo;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.CompoundOutputEvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
+import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
@@ -31,10 +36,13 @@ import org.elasticsearch.xpack.esql.plan.physical.RegexExtractExec;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.core.expression.Attribute.rawTemporaryName;
 
@@ -78,11 +86,66 @@ import static org.elasticsearch.xpack.esql.core.expression.Attribute.rawTemporar
  * </p>
  */
 public class PushExpressionsToFieldLoad extends ParameterizedRule<PhysicalPlan, PhysicalPlan, LocalPhysicalOptimizerContext> {
+    private final boolean readsByDoc;
+
+    public PushExpressionsToFieldLoad() {
+        this(false);
+    }
+
+    /**
+     * @param readsByDoc whether the plan loads fields by the {@code _doc} that an exchange delivers, as a node reduce plan does. Such
+     *                   an exchange is a source of the fields like an {@link EsQueryExec} is, and only the {@link EvaluatedOnDataNodes}
+     *                   calls are pushed, as the others run on few rows.
+     */
+    public PushExpressionsToFieldLoad(boolean readsByDoc) {
+        this.readsByDoc = readsByDoc;
+    }
 
     @Override
     public PhysicalPlan apply(PhysicalPlan plan, LocalPhysicalOptimizerContext context) {
-        PushRule rule = new PushRule(context);
+        PushRule rule = new PushRule(context, fieldsReadPerRow(plan));
         return plan.transformDown(PhysicalPlan.class, rule::doRule);
+    }
+
+    /**
+     * The fields {@code plan} reads per row, except where a field is only checked with {@code IS NOT NULL} outside
+     * a {@link FilterExec}, which loading the field's presence can answer.
+     */
+    static Set<NameId> fieldsReadPerRow(PhysicalPlan plan) {
+        Set<NameId> reads = new HashSet<>();
+        collectReads(plan, reads);
+        return reads;
+    }
+
+    /**
+     * Collects the reads of {@code node} and the nodes below it, skipping the nodes above an aggregation: those read
+     * once per group, not per row. Returns whether {@code node} is or sits above an aggregation.
+     */
+    private static boolean collectReads(PhysicalPlan node, Set<NameId> reads) {
+        boolean aggregatedBelow = false;
+        for (PhysicalPlan child : node.children()) {
+            aggregatedBelow |= collectReads(child, reads);
+        }
+        if (aggregatedBelow == false) {
+            boolean presenceIsEnough = node instanceof FilterExec == false;
+            for (Expression expression : node.expressions()) {
+                collectReads(expression, presenceIsEnough, reads);
+            }
+        }
+        return aggregatedBelow || node instanceof AggregateExec;
+    }
+
+    private static void collectReads(Expression expression, boolean presenceIsEnough, Set<NameId> reads) {
+        if (presenceIsEnough && expression instanceof IsNotNull isNotNull && isNotNull.field() instanceof FieldAttribute) {
+            return;
+        }
+        if (expression instanceof FieldAttribute field) {
+            reads.add(field.id());
+            return;
+        }
+        for (Expression child : expression.children()) {
+            collectReads(child, presenceIsEnough, reads);
+        }
     }
 
     /**
@@ -111,9 +174,13 @@ public class PushExpressionsToFieldLoad extends ParameterizedRule<PhysicalPlan, 
             if (plan.children().isEmpty()) {
                 if (plan instanceof EsQueryExec exec && exec.indexMode() != IndexMode.LOOKUP) {
                     counts.put(plan, 1);
-                } else {
-                    counts.put(plan, UNSUPPORTED);
-                }
+                } else if (readsByDoc
+                    && plan instanceof ExchangeSourceExec exchange
+                    && exchange.output().stream().anyMatch(EsQueryExec::isDocAttribute)) {
+                        counts.put(plan, 1);
+                    } else {
+                        counts.put(plan, UNSUPPORTED);
+                    }
             } else {
                 int total = 0;
                 for (PhysicalPlan child : plan.children()) {
@@ -134,12 +201,15 @@ public class PushExpressionsToFieldLoad extends ParameterizedRule<PhysicalPlan, 
         private final Map<Attribute.IdIgnoringWrapper, Attribute> addedAttrs = new HashMap<>();
 
         private final LocalPhysicalOptimizerContext context;
+        /** The fields the plan reads per row, not counting the {@code IS NOT NULL} checks that presence can answer. */
+        private final Set<NameId> fieldsReadPerRow;
         private final Primaries primaries = new Primaries();
 
         private boolean addedNewAttribute = false;
 
-        private PushRule(LocalPhysicalOptimizerContext context) {
+        private PushRule(LocalPhysicalOptimizerContext context, Set<NameId> fieldsReadPerRow) {
             this.context = context;
+            this.fieldsReadPerRow = fieldsReadPerRow;
         }
 
         private PhysicalPlan doRule(PhysicalPlan plan) {
@@ -164,8 +234,21 @@ public class PushExpressionsToFieldLoad extends ParameterizedRule<PhysicalPlan, 
         }
 
         private PhysicalPlan transformPotentialInvocation(PhysicalPlan plan) {
+            Set<Expression> lazy = Collections.newSetFromMap(new IdentityHashMap<>());
+            boolean markedCall = plan.expressions().stream().anyMatch(e -> e.anyMatch(x -> x instanceof EvaluatedOnDataNodes));
+            if (markedCall && context.configuration().pragmas().evaluateOnDataNodes()) {
+                plan.forEachExpression(Expression.class, e -> {
+                    if (e instanceof Case || e instanceof Coalesce) {
+                        // only the first condition or argument is evaluated for every row
+                        e.children().stream().skip(1).forEach(child -> child.forEachDown(lazy::add));
+                    }
+                });
+            }
             PhysicalPlan transformedPlan = plan.transformExpressionsOnly(Expression.class, e -> {
-                if (e instanceof BlockLoaderExpression ble) {
+                // a loader evaluates the call for every row, so a lazy child would lose its guard
+                if (e instanceof BlockLoaderExpression ble
+                    && (readsByDoc == false || e instanceof EvaluatedOnDataNodes)
+                    && (e instanceof EvaluatedOnDataNodes == false || lazy.contains(e) == false)) {
                     return transformExpression(plan, e, ble);
                 }
                 return e;
@@ -182,11 +265,19 @@ public class PushExpressionsToFieldLoad extends ParameterizedRule<PhysicalPlan, 
         }
 
         private Expression transformExpression(PhysicalPlan nodeWithExpression, Expression e, BlockLoaderExpression ble) {
+            if (ble instanceof IsNotNull isNotNull && pushIsNotNull(nodeWithExpression, isNotNull) == false) {
+                return e;
+            }
             BlockLoaderExpression.PushedBlockLoaderExpression fuse = ble.tryPushToFieldLoading(context.searchStats());
             if (fuse == null) {
                 return e;
             }
             if (fuse.field().field() instanceof UnionTypeEsField) {
+                return e;
+            }
+            // Only a field the node reads from its input is loaded beside it. An expression can read other fields, such as the
+            // child fields a NESTED_ANY predicate loads from the nested documents itself.
+            if (nodeWithExpression.references().contains(fuse.field()) == false) {
                 return e;
             }
             if (primaries.canPush(nodeWithExpression) == false) {
@@ -201,6 +292,17 @@ public class PushExpressionsToFieldLoad extends ParameterizedRule<PhysicalPlan, 
             }
             addedNewAttribute = true;
             return replaceFieldsForFieldTransformations(e, fuse);
+        }
+
+        /**
+         * Load only whether a field has a value for {@code field IS NOT NULL} when nothing else reads the field per row.
+         * Otherwise the field is loaded anyway, and loading its presence too only adds work. A filter on
+         * {@code IS NOT NULL} is answered by Lucene instead.
+         */
+        private boolean pushIsNotNull(PhysicalPlan nodeWithExpression, IsNotNull isNotNull) {
+            return nodeWithExpression instanceof FilterExec == false
+                && isNotNull.field() instanceof FieldAttribute field
+                && fieldsReadPerRow.contains(field.id()) == false;
         }
 
         private PhysicalPlan transformProject(ProjectExec project) {

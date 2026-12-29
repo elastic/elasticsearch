@@ -11,10 +11,13 @@ package org.elasticsearch.escf;
 
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.index.IndexableFieldType;
+import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.ColumnarBinaryDocValuesField;
 import org.elasticsearch.sourcebatch.LuceneColumn;
+import org.elasticsearch.sourcebatch.Slicer;
 
 /**
  * The doc-values column of a field whose values the ColumNAR codec stores, for a batch in which some documents hold no value.
@@ -62,6 +65,24 @@ public final class ColumnarPayloadColumn extends LuceneBinaryColumn {
         return new ColumnarPayloadColumn(column, name, fieldType, densityOf(column), null, valuelessDocs, typeWhenValueless);
     }
 
+    /**
+     * Whether to emit the terms column for a batch. Even when empty, the column must be emitted if the batch contains valueless
+     * documents, so Lucene sees the field's index options during schema validation. The empty column produces no postings.
+     *
+     * @param terms          the terms column being built, or {@code null} if the field indexes no terms
+     * @param valuelessDocs  the documents whose payload holds no value, or {@code null} if the field does not track them
+     */
+    public static boolean shouldEmitTermsColumn(@Nullable EscfColumnBuilder terms, @Nullable FixedBitSet valuelessDocs) {
+        if (terms == null) {
+            return false;
+        }
+        return terms.isEmpty() == false || hasValuelessDocs(valuelessDocs);
+    }
+
+    private static boolean hasValuelessDocs(@Nullable FixedBitSet valuelessDocs) {
+        return valuelessDocs != null && valuelessDocs.nextSetBit(0) != DocIdSetIterator.NO_MORE_DOCS;
+    }
+
     /** The type the {@link #rowFieldCursor() row cursor} gives {@code doc}, which is {@link #fieldType()} for all but the valueless. */
     public IndexableFieldType fieldTypeFor(int doc) {
         return valuelessDocs.get(doc) ? typeWhenValueless : fieldType();
@@ -69,8 +90,8 @@ public final class ColumnarPayloadColumn extends LuceneBinaryColumn {
 
     @Override
     protected IndexableField fieldFor(int doc, BytesRef value) {
-        // A plain Field cannot carry the valueless type over a BytesRef — it is tokenized, and that constructor rejects it — and
-        // would be inverted as the single term its bytes spell. The payload field states the type and inverts into nothing.
+        // A plain Field would be inverted as the single term its bytes spell, and cannot carry a tokenized valueless type over a BytesRef
+        // at all, since that constructor rejects it. The payload field states the type and inverts into nothing.
         if (valuelessDocs.get(doc)) {
             return ColumnarBinaryDocValuesField.encoded(name(), value, false, typeWhenValueless);
         }
@@ -92,16 +113,20 @@ public final class ColumnarPayloadColumn extends LuceneBinaryColumn {
     }
 
     @Override
-    public ColumnarPayloadColumn slice(int from, int count) {
-        final EscfColumn sliced = data.sliceInternal(from, count);
-        return new ColumnarPayloadColumn(
-            sliced,
-            name(),
-            fieldType(),
-            densityOf(sliced),
-            EscfColumn.windowValidity(filter, from, count),
-            EscfColumn.windowValidity(valuelessDocs, from, count),
-            typeWhenValueless
-        );
+    public Slicer<ColumnarPayloadColumn> slicer() {
+        return new ColumnSlicer<>(data) {
+            @Override
+            ColumnarPayloadColumn wrap(int from, EscfColumn rows) {
+                return new ColumnarPayloadColumn(
+                    rows,
+                    name(),
+                    fieldType(),
+                    densityOf(rows),
+                    EscfColumn.windowValidity(filter, from, rows.docCount),
+                    EscfColumn.windowValidity(valuelessDocs, from, rows.docCount),
+                    typeWhenValueless
+                );
+            }
+        };
     }
 }

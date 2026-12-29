@@ -67,6 +67,10 @@ public class StatelessDirectIORestIT extends ESRestTestCase {
 
         // restarting the index node results in retrieving the commited docs from the cache
         cluster.restartNodeInPlace(0, true);
+        // the restarted node will use a different port, but clients are not updated accordingly
+        // dead hosts are removed internally, but another process picking up the old port can lead to random failures.
+        closeClients();
+        initClient();
         assertThat(getNodesInfo(client()).keySet(), hasSize(2));
         ensureGreen(indexName);
 

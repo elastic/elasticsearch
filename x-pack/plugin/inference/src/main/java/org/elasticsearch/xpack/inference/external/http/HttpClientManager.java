@@ -8,9 +8,11 @@
 package org.elasticsearch.xpack.inference.external.http;
 
 import org.apache.hc.client5.http.config.ConnectionConfig;
+import org.apache.hc.client5.http.config.TlsConfig;
 import org.apache.hc.client5.http.impl.nio.PoolingAsyncClientConnectionManager;
 import org.apache.hc.client5.http.impl.nio.PoolingAsyncClientConnectionManagerBuilder;
 import org.apache.hc.core5.http.nio.ssl.TlsStrategy;
+import org.apache.hc.core5.http2.HttpVersionPolicy;
 import org.apache.hc.core5.pool.PoolStats;
 import org.apache.hc.core5.util.Timeout;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -28,6 +30,7 @@ import org.elasticsearch.xpack.inference.logging.ThrottlerManager;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.elasticsearch.core.Strings.format;
 import static org.elasticsearch.xpack.inference.services.elastic.ElasticInferenceServiceSettings.ELASTIC_INFERENCE_SERVICE_SSL_CONFIGURATION_PREFIX;
@@ -89,6 +92,7 @@ public class HttpClientManager implements Closeable {
     private final PoolingAsyncClientConnectionManager connectionManager;
     private IdleConnectionEvictor connectionEvictor;
     private final HttpClient httpClient;
+    private final AtomicBoolean isClosed = new AtomicBoolean(false);
 
     private volatile TimeValue evictionInterval;
     private volatile TimeValue connectionMaxIdle;
@@ -190,7 +194,9 @@ public class HttpClientManager implements Closeable {
             connectionConfig.setTimeToLive(org.apache.hc.core5.util.TimeValue.ofMilliseconds(connectionTtl.millis()));
         }
 
-        var builder = PoolingAsyncClientConnectionManagerBuilder.create().setDefaultConnectionConfig(connectionConfig.build());
+        var builder = PoolingAsyncClientConnectionManagerBuilder.create()
+            .setDefaultConnectionConfig(connectionConfig.build())
+            .setDefaultTlsConfig(TlsConfig.custom().setVersionPolicy(HttpVersionPolicy.FORCE_HTTP_1).build());
 
         // When no TLS strategy is provided the builder installs the default one, which uses the JVM's default SSL context,
         // matching the 4.x client's default SSL session strategy.
@@ -223,6 +229,11 @@ public class HttpClientManager implements Closeable {
     }
 
     public void start() {
+        // Never start, if the client manager was closed
+        if (isClosed.get()) {
+            logger.warn("Ignoring request to start the http client manager because it was already closed");
+            return;
+        }
         httpClient.start();
         connectionEvictor.start();
     }
@@ -237,8 +248,11 @@ public class HttpClientManager implements Closeable {
 
     @Override
     public void close() throws IOException {
-        httpClient.close();
-        connectionEvictor.close();
+        // Make sure closing the client manager is idempotent
+        if (isClosed.compareAndSet(false, true)) {
+            httpClient.close();
+            connectionEvictor.close();
+        }
     }
 
     private void setMaxConnections(int maxConnections) {
@@ -258,6 +272,11 @@ public class HttpClientManager implements Closeable {
     void setEvictionInterval(TimeValue evictionInterval) {
         logger.debug(() -> format("Eviction thread's interval time updated to [%s]", evictionInterval));
         this.evictionInterval = evictionInterval;
+
+        // Do not restart the evictor if the manager was closed, otherwise it would never be stopped again
+        if (isClosed.get()) {
+            return;
+        }
 
         connectionEvictor.close();
         connectionEvictor = createConnectionEvictor();

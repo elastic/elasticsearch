@@ -25,6 +25,10 @@ import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.search.Weight;
+import org.elasticsearch.core.BytesChargeable;
+import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
+import org.elasticsearch.search.internal.ContextIndexSearcher;
+import org.elasticsearch.search.internal.ContextIndexSearcher.LeafCharger;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -36,15 +40,23 @@ abstract class ShapeDocValuesQuery<GEOMETRY> extends Query {
 
     private final String field;
     private final CoordinateEncoder encoder;
+    private final GeometryDocValueFormat format;
     private final ShapeField.QueryRelation relation;
     private final GEOMETRY[] geometries;
 
-    ShapeDocValuesQuery(String field, CoordinateEncoder encoder, ShapeField.QueryRelation relation, GEOMETRY[] geometries) {
+    ShapeDocValuesQuery(
+        String field,
+        CoordinateEncoder encoder,
+        GeometryDocValueFormat format,
+        ShapeField.QueryRelation relation,
+        GEOMETRY[] geometries
+    ) {
         if (field == null) {
             throw new IllegalArgumentException("field must not be null");
         }
         this.field = field;
         this.encoder = encoder;
+        this.format = format;
         this.relation = relation;
         this.geometries = geometries;
     }
@@ -77,13 +89,17 @@ abstract class ShapeDocValuesQuery<GEOMETRY> extends Query {
             return false;
         }
         ShapeDocValuesQuery<?> other = (ShapeDocValuesQuery<?>) obj;
-        return field.equals(other.field) && relation == other.relation && Arrays.equals(geometries, other.geometries);
+        return field.equals(other.field)
+            && format == other.format
+            && relation == other.relation
+            && Arrays.equals(geometries, other.geometries);
     }
 
     @Override
     public int hashCode() {
         int h = classHash();
         h = 31 * h + field.hashCode();
+        h = 31 * h + format.hashCode();
         h = 31 * h + relation.hashCode();
         h = 31 * h + Arrays.hashCode(geometries);
         return h;
@@ -98,14 +114,17 @@ abstract class ShapeDocValuesQuery<GEOMETRY> extends Query {
 
     @Override
     public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) {
+        final LeafCharger charger = ContextIndexSearcher.getLeafCharger(searcher);
         if (relation == ShapeField.QueryRelation.CONTAINS) {
-            return getContainsWeight(scoreMode, boost);
+            return getContainsWeight(scoreMode, boost, charger);
         } else {
-            return getStandardWeight(scoreMode, boost);
+            return getStandardWeight(scoreMode, boost, charger);
         }
     }
 
-    private ConstantScoreWeight getStandardWeight(ScoreMode scoreMode, float boost) {
+    private ConstantScoreWeight getStandardWeight(ScoreMode scoreMode, float boost, LeafCharger charger) {
+        // TODO: charge the memory of this tree to the circuit breaker. It grows with the vertices of the geometries and is built
+        // again for every shard.
         final Component2D component2D = create(geometries);
         return new ConstantScoreWeight(this, boost) {
 
@@ -121,7 +140,12 @@ abstract class ShapeDocValuesQuery<GEOMETRY> extends Query {
                         if (values == null) {
                             return new ConstantScoreScorer(0f, scoreMode, DocIdSetIterator.empty());
                         }
-                        final GeometryDocValueReader reader = new GeometryDocValueReader();
+                        charger.charge(
+                            context,
+                            values instanceof BytesChargeable chargeable ? chargeable : TrackingBinaryDocValues.ESTIMATE,
+                            TrackingBinaryDocValues.DECODE_BREAKER_LABEL
+                        );
+                        final GeometryDocValueReader reader = new GeometryDocValueReader(format);
                         final Component2DVisitor visitor = Component2DVisitor.getVisitor(component2D, relation, encoder);
                         final TwoPhaseIterator iterator = new TwoPhaseIterator(values) {
                             @Override
@@ -154,7 +178,8 @@ abstract class ShapeDocValuesQuery<GEOMETRY> extends Query {
         };
     }
 
-    private ConstantScoreWeight getContainsWeight(ScoreMode scoreMode, float boost) {
+    private ConstantScoreWeight getContainsWeight(ScoreMode scoreMode, float boost, LeafCharger charger) {
+        // TODO: charge the memory of these trees to the circuit breaker, see getStandardWeight.
         final List<Component2D> components2D = new ArrayList<>(geometries.length);
         for (GEOMETRY geometry : geometries) {
             add(components2D, geometry);
@@ -173,11 +198,16 @@ abstract class ShapeDocValuesQuery<GEOMETRY> extends Query {
                         if (values == null) {
                             return new ConstantScoreScorer(0f, scoreMode, DocIdSetIterator.empty());
                         }
+                        charger.charge(
+                            context,
+                            values instanceof BytesChargeable chargeable ? chargeable : TrackingBinaryDocValues.ESTIMATE,
+                            TrackingBinaryDocValues.DECODE_BREAKER_LABEL
+                        );
                         final Component2DVisitor[] visitors = new Component2DVisitor[components2D.size()];
                         for (int i = 0; i < components2D.size(); i++) {
                             visitors[i] = Component2DVisitor.getVisitor(components2D.get(i), relation, encoder);
                         }
-                        final GeometryDocValueReader reader = new GeometryDocValueReader();
+                        final GeometryDocValueReader reader = new GeometryDocValueReader(format);
                         final TwoPhaseIterator iterator = new TwoPhaseIterator(values) {
 
                             @Override

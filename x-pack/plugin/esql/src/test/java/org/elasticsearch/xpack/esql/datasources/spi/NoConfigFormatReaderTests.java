@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.esql.datasources.spi;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -98,7 +97,7 @@ public class NoConfigFormatReaderTests extends ESTestCase {
         }
 
         @Override
-        public List<Attribute> schema(StorageObject object) throws IOException {
+        public List<DatasetField> schema(StorageObject object) throws IOException {
             return Collections.emptyList();
         }
 
@@ -166,7 +165,7 @@ public class NoConfigFormatReaderTests extends ESTestCase {
         }
 
         @Override
-        public List<Attribute> schema(StorageObject object) throws IOException {
+        public List<DatasetField> schema(StorageObject object) throws IOException {
             return Collections.emptyList();
         }
 

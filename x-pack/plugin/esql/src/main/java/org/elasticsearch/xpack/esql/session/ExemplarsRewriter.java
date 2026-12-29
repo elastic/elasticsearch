@@ -15,6 +15,7 @@ import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.common.Failure;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -27,6 +28,7 @@ import org.elasticsearch.xpack.esql.core.expression.function.scalar.UnaryScalarF
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.MissingEsField;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ConvertFunction;
@@ -45,6 +47,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Keep;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
+import org.elasticsearch.xpack.esql.plan.logical.Rename;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
@@ -82,6 +85,12 @@ public final class ExemplarsRewriter {
      */
     private static final String TRACE_ID_FIELD = "trace_id";
     private static final String SPAN_ID_FIELD = "span_id";
+    /**
+     * The column holding the full document of an exemplar. It is not named {@code _source}, as that is the name of a metadata field:
+     * an exemplars query returns documents that the query does not name an index for, so their source is a regular column of its
+     * output, that the commands and clients consuming the output handle like the other columns.
+     */
+    public static final String EXEMPLAR_SOURCE_COLUMN = "exemplar_source";
 
     private ExemplarsRewriter() {}
 
@@ -133,7 +142,10 @@ public final class ExemplarsRewriter {
     /**
      * Replaces the analyzed metrics query with the most recent exemplars of the metrics it aggregates under its filters, read from all
      * resolved exemplar data streams. The metrics query has been verified with {@link #verifyMetricsQuery} before analysis. Without a
-     * configured {@link ExemplarsSettings#limit() limit}, the analyzer applies the default limit of a regular query.
+     * configured {@link ExemplarsSettings#limit() limit}, the analyzer applies the default limit of a regular query, unless
+     * {@code unlimitedResults} is set ({@code _query/stream} with {@code store} {@code none}). Then no limit applies, so the exemplars
+     * are not sorted: every matching exemplar is returned anyway, so a SORT would only add a full blocking sort that nothing bounds.
+     * This mirrors the implicit {@code @timestamp} sort of the analyzer.
      * <p>
      * Analysis has translated the {@code TS ... | STATS} command to a time series aggregation of per-time-series aggregate functions,
      * which carry the filter of the {@code STATS} aggregate they belong to. A {@code PROMQL} command has been translated to one time
@@ -146,7 +158,8 @@ public final class ExemplarsRewriter {
         LogicalPlan analyzedMetricsQuery,
         Collection<IndexResolution> metricsResolutions,
         @Nullable IndexResolution exemplarsResolution,
-        ExemplarsSettings settings
+        ExemplarsSettings settings,
+        boolean unlimitedResults
     ) {
         Source source = analyzedMetricsQuery.source();
         TimeSeriesMetadataAttribute timeseries = settings.includeTimeseries() ? FieldAttribute.timeSeriesAttribute(source) : null;
@@ -176,6 +189,16 @@ public final class ExemplarsRewriter {
         Expression filter = aggregationFilters.isEmpty() ? Literal.FALSE : Predicates.combineOr(aggregationFilters);
         exemplars = new Filter(source, exemplars, filter);
         exemplars = new Keep(source, exemplars, exemplarProjections(source, timeseries));
+        exemplars = new Rename(
+            source,
+            exemplars,
+            List.of(new Alias(source, EXEMPLAR_SOURCE_COLUMN, new UnresolvedAttribute(source, SourceFieldMapper.NAME)))
+        );
+        if (settings.limit() == null && unlimitedResults) {
+            // With no limit every matching exemplar is returned, so there is nothing for the order to decide, and a SORT would only
+            // add a full blocking sort that nothing bounds when results are unlimited.
+            return exemplars;
+        }
         Order mostRecentFirst = new Order(
             source,
             new UnresolvedAttribute(source, MetadataAttribute.TIMESTAMP_FIELD),
@@ -189,8 +212,8 @@ public final class ExemplarsRewriter {
     /**
      * The columns an exemplars query returns, in output order: the exemplar's timestamp, the metric it belongs to, its observed
      * value and the trace and span it was recorded in, then the dimensions identifying its series when {@code timeseries} is requested,
-     * and finally its full document. The named columns are left unresolved so that analysis binds them against the exemplar data
-     * streams, or nullifies the ones none of them maps.
+     * and finally its full document, which {@link #exemplarsQuery} renames to {@link #EXEMPLAR_SOURCE_COLUMN}. The named columns
+     * are left unresolved so that analysis binds them against the exemplar data streams, or nullifies the ones none of them maps.
      */
     private static List<NamedExpression> exemplarProjections(Source source, @Nullable TimeSeriesMetadataAttribute timeseries) {
         List<NamedExpression> projections = new ArrayList<>(7);
@@ -313,6 +336,11 @@ public final class ExemplarsRewriter {
      * for {@code IS NULL} or {@code IS NOT NULL} (looking through conversion functions). Any other reference to a metric would select
      * exemplars by their own value rather than by the series they belong to, and a condition on a value computed by an {@code EVAL}
      * cannot be evaluated on exemplars, so such conjuncts are dropped.
+     * <p>
+     * A field the metrics indices do not map is treated as a dimension: the series do not have it, so a condition on it selects the
+     * series the way a condition on a dimension would. Prometheus behaves the same, matching a label the series do not have against
+     * the empty string. The metrics query runs with {@code unmapped_fields="nullify"} (see {@code EsqlSession}), so such a field reaches
+     * this point as a nullified field rather than failing analysis.
      */
     private static List<Expression> exemplarConjuncts(Expression condition) {
         List<Expression> conjuncts = new ArrayList<>();
@@ -331,7 +359,9 @@ public final class ExemplarsRewriter {
                 return false;
             }
             FieldAttribute field = (FieldAttribute) reference;
-            if (field.isDimension() == false && field.fieldName().string().equals(MetadataAttribute.TIMESTAMP_FIELD) == false) {
+            if (field.isDimension() == false
+                && field.field() instanceof MissingEsField == false
+                && field.fieldName().string().equals(MetadataAttribute.TIMESTAMP_FIELD) == false) {
                 return false;
             }
         }
@@ -477,6 +507,13 @@ public final class ExemplarsRewriter {
         }
         // The original indices stay as they are: they name the patterns to resolve shards from, which the concrete indices then select
         // from, and a cluster left without any index is skipped by the compute service.
-        return new EsIndex(esIndex.name(), esIndex.mapping(), timeSeriesIndices, esIndex.originalIndices(), concreteIndices);
+        return new EsIndex(
+            esIndex.name(),
+            esIndex.mapping(),
+            timeSeriesIndices,
+            esIndex.originalIndices(),
+            concreteIndices,
+            esIndex.fieldSemantics()
+        );
     }
 }

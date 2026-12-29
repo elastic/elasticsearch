@@ -16,19 +16,20 @@ import org.elasticsearch.cluster.metadata.DatasetMetadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.externalResolutionFor;
 
 /**
  * Golden tests for filter and sort pushdown to Lucene.
@@ -235,7 +236,6 @@ public class PushdownGoldenTests extends UnmappedGoldenTestCase {
     }
 
     public void testFromUnionOfIndexTimeSeriesAndExternalDatasetSubqueries() {
-        assumeTrue("Requires FROM subquery support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         assumeTrue("Requires external data source subquery support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
         String query = """
             FROM (FROM employees | EVAL name = first_name | KEEP name),
@@ -252,9 +252,6 @@ public class PushdownGoldenTests extends UnmappedGoldenTestCase {
     }
 
     public void testFromUnionOfIndexTimeSeriesRateAndExternalDatasetSubqueries() {
-        assumeTrue("Requires FROM subquery support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
-        assumeTrue("Requires TS source inside a FROM subquery", EsqlCapabilities.Cap.SUBQUERY_WITH_TS.isEnabled());
-        assumeTrue("Requires external data source subquery support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
         String query = """
             FROM (FROM employees | EVAL name = first_name | KEEP name),
                  (TS k8s
@@ -451,10 +448,10 @@ public class PushdownGoldenTests extends UnmappedGoldenTestCase {
 
     /** Pre-resolved {@code emp_no}/{@code name}/{@code salary} schema for the {@code golden_salaries} external dataset. */
     private static ExternalSourceResolution salariesExternalSourceResolution() {
-        List<Attribute> schema = List.of(
-            referenceAttribute("emp_no", DataType.INTEGER),
-            referenceAttribute("name", DataType.KEYWORD),
-            referenceAttribute("salary", DataType.DOUBLE)
+        List<DatasetField> schema = List.of(
+            datasetColumn("emp_no", DataType.INTEGER, false),
+            datasetColumn("name", DataType.KEYWORD, false),
+            datasetColumn("salary", DataType.DOUBLE, false)
         );
         ExternalSourceMetadata metadata = new ExternalSourceMetadata() {
             @Override
@@ -463,7 +460,7 @@ public class PushdownGoldenTests extends UnmappedGoldenTestCase {
             }
 
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return schema;
             }
 
@@ -472,7 +469,8 @@ public class PushdownGoldenTests extends UnmappedGoldenTestCase {
                 return "parquet";
             }
         };
-        return new ExternalSourceResolution(
+        return externalResolutionFor(
+            salariesDatasetMetadata(),
             Map.of(SALARIES_RESOURCE, new ExternalSourceResolution.ResolvedSource(metadata, FileList.UNRESOLVED, Map.of()))
         );
     }

@@ -10,8 +10,10 @@
 package org.elasticsearch.sourcebatch;
 
 import org.elasticsearch.common.util.ByteUtils;
+import org.elasticsearch.xcontent.XContentString;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 
 /**
  * A forward-only reader over a key-value structure in the batch key-value format (see {@link SourceBatchEncodeHelper}).
@@ -23,7 +25,8 @@ import java.nio.charset.StandardCharsets;
  *
  * <p>Value data sizes follow the same rules as {@link InlineArrayReader} elements:
  * INT/FLOAT=4 bytes LE, LONG/DOUBLE=8 bytes LE, STRING=i32 length LE + UTF-8 bytes,
- * NULL/TRUE/FALSE=0 bytes, KEY_VALUE/UNION_ARRAY/FIXED_ARRAY=i32 length LE + payload bytes.
+ * NULL/TRUE/FALSE=0 bytes, KEY_VALUE/UNION_ARRAY/FIXED_ARRAY=i32 length LE + payload bytes,
+ * DOUBLE_TEXT=i32 length LE + f64 LE + UTF-8 bytes of the client's spelling.
  *
  * <p>Usage: call {@link #next()} to advance to each entry, then use {@link #key()} and the
  * appropriate value accessor. {@code next()} handles all positioning — value accessors are
@@ -103,12 +106,43 @@ public final class KeyValueReader {
     }
 
     public double doubleValue() {
-        return Double.longBitsToDouble(ByteUtils.readLongLE(data, dataStart));
+        // A DOUBLE_TEXT value is length-prefixed; the double follows the prefix.
+        int start = currentType == SourceValueType.DOUBLE_TEXT ? dataStart + 4 : dataStart;
+        return Double.longBitsToDouble(ByteUtils.readLongLE(data, start));
     }
 
+    /** The string of a STRING value, or the stored spelling of a DOUBLE_TEXT value. */
     public String stringValue() {
         int len = ByteUtils.readIntLE(data, dataStart);
+        if (currentType == SourceValueType.DOUBLE_TEXT) {
+            return new String(data, dataStart + 4 + Long.BYTES, len - Long.BYTES, StandardCharsets.UTF_8);
+        }
         return new String(data, dataStart + 4, len, StandardCharsets.UTF_8);
+    }
+
+    /**
+     * The UTF-8 bytes of the current STRING value, or of the stored spelling of a DOUBLE_TEXT value, as a view of the packed bytes,
+     * without decoding or copying them.
+     */
+    public XContentString.UTF8Bytes utf8Value() {
+        int len = ByteUtils.readIntLE(data, dataStart);
+        if (currentType == SourceValueType.DOUBLE_TEXT) {
+            return new XContentString.UTF8Bytes(data, dataStart + 4 + Long.BYTES, len - Long.BYTES);
+        }
+        return new XContentString.UTF8Bytes(data, dataStart + 4, len);
+    }
+
+    /**
+     * A copy of the payload of the current variable-length value (a STRING, KEY_VALUE, UNION_ARRAY or FIXED_ARRAY), without its length
+     * prefix: for an array the packed inline array, which {@code EscfRowBuffer#arrayField} takes as it is.
+     */
+    public byte[] valueBytes() {
+        return Arrays.copyOfRange(data, dataStart + 4, dataStart + 4 + ByteUtils.readIntLE(data, dataStart));
+    }
+
+    /** The payload length in bytes of the current variable-length value, read from its length prefix without decoding it. */
+    public int valueLength() {
+        return ByteUtils.readIntLE(data, dataStart);
     }
 
     /**

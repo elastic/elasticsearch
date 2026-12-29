@@ -65,7 +65,8 @@ public class InternalDistributionArchiveCheckPlugin implements Plugin<Project> {
         TaskProvider<CheckFileLinesTask> checkNotice = registerCheckNoticeTask(project, checkExtraction);
         TaskProvider<Task> checkModulesTask = InternalDistributionModuleCheckTaskProvider.registerCheckModulesTask(
             project,
-            checkExtraction
+            checkExtraction,
+            archiveExtractionDir
         );
         TaskProvider<Task> checkTask = project.getTasks().named("check");
         checkTask.configure(task -> {
@@ -93,12 +94,12 @@ public class InternalDistributionArchiveCheckPlugin implements Plugin<Project> {
 
     private File calculateArchiveExtractionDir(Project project) {
         if (project.getName().contains("tar")) {
-            return new File(project.getBuildDir(), "tar-extracted");
+            return project.getLayout().getBuildDirectory().dir("tar-extracted").get().getAsFile();
         }
         if (project.getName().contains("zip") == false) {
             throw new GradleException("Expecting project name containing 'zip' or 'tar'.");
         }
-        return new File(project.getBuildDir(), "zip-extracted");
+        return project.getLayout().getBuildDirectory().dir("zip-extracted").get().getAsFile();
     }
 
     private static TaskProvider<Task> registerCheckMlCppNoticeTask(

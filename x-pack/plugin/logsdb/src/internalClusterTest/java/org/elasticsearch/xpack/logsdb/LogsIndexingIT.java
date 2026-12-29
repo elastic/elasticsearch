@@ -32,7 +32,6 @@ import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESSingleNodeTestCase;
 import org.elasticsearch.test.InternalSettingsPlugin;
 import org.elasticsearch.xcontent.XContentType;
-import org.elasticsearch.xpack.core.XPackPlugin;
 
 import java.time.Instant;
 import java.util.Collection;
@@ -94,7 +93,7 @@ public class LogsIndexingIT extends ESSingleNodeTestCase {
 
     @Override
     protected Collection<Class<? extends Plugin>> getPlugins() {
-        return List.of(InternalSettingsPlugin.class, XPackPlugin.class, LogsDBPlugin.class, DataStreamsPlugin.class);
+        return List.of(InternalSettingsPlugin.class, LogsDBLocalStateXPackPlugin.class, DataStreamsPlugin.class);
     }
 
     @Override

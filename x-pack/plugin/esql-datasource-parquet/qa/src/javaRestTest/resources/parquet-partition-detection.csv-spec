@@ -95,9 +95,10 @@ count:long | bucket:keyword
 10         | lang=__HIVE_DEFAULT_PARTITION__
 ;
 
-// A filter on the template-derived column must prune the five non-matching Parquet files before scanning. The
-// retained FilterExec still evaluates the predicate after the source, so the result count alone would pass even
-// without pruning; documents_found distinguishes that failure (100 rows emitted) from the pruned scan (17).
+// A filter on the template-derived column must select one Parquet file (17 rows). COUNT(*) of that
+// equality folds from footers, so a node with the fold reads nothing (documents_found 0). A node
+// without it still scans the matching file (17). The retained filter would make the count pass
+// even if every file were scanned; documents_found above 17 is that failure (100 rows emitted).
 templateDerivedPartitionColumnPrunesFiles
 required_capability: dataset_in_from_command
 required_capability: partition_detection_on_read_path
@@ -107,7 +108,7 @@ FROM employees_hive_template_pruned
 | WHERE bucket == "lang=3"
 | STATS count = COUNT(*);
 
-documents_found: 17
+documents_found: 0..17
 
 count:long
 17

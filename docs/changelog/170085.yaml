@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 169670
+pr: 170085
+summary: Hand out no page from a discarding buffer
+type: bug

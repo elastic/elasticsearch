@@ -7,10 +7,12 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPattern;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
@@ -19,6 +21,8 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvGrea
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvIntersects;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvLess;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLike;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
@@ -309,6 +313,122 @@ public class FilterAdaptationTests extends ESTestCase {
         }
     }
 
+    public void testAdaptFilter_unpushableWidenedLeavesDoNotNarrowConjunct() {
+        Expression yEqualsTwo = eqLong("y", 2);
+        List<Expression> shapes = List.of(
+            new Or(SRC, new IsNotNull(SRC, doubleFieldAttr("x")), yEqualsTwo),
+            new Or(SRC, new Not(SRC, new IsNull(SRC, doubleFieldAttr("x"))), yEqualsTwo),
+            new Or(SRC, eqDouble("x", 1.0), yEqualsTwo),
+            new Or(SRC, new In(SRC, doubleFieldAttr("x"), List.of(doubleLiteral(1.0))), yEqualsTwo),
+            new Not(SRC, new And(SRC, new IsNull(SRC, doubleFieldAttr("x")), yEqualsTwo))
+        );
+        Set<String> presentColumns = Set.of("x", "y", "w");
+        Set<String> unpushableColumns = Set.of("x");
+        Expression independent = gtLong("w", 3);
+
+        for (Expression shape : shapes) {
+            assertEquals(
+                shape + " must remain entirely unpushed",
+                List.of(),
+                FilterAdaptation.adaptFilterForFile(List.of(shape), presentColumns, Map.of(), unpushableColumns)
+            );
+            assertEquals(
+                shape + " must not prevent an independent conjunct from being pushed",
+                List.of(independent),
+                FilterAdaptation.adaptFilterForFile(List.of(shape, independent), presentColumns, Map.of(), unpushableColumns)
+            );
+        }
+
+        assertEquals(
+            "an actually absent x keeps its exact null semantics",
+            List.of(yEqualsTwo),
+            FilterAdaptation.adaptFilterForFile(List.of(shapes.get(0)), Set.of("y"), Map.of(), Set.of())
+        );
+    }
+
+    public void testAdaptFilter_unrecognizedLeavesOnUnpushableColumnDoNotNarrowConjunct() {
+        Expression yEqualsTwo = eqLong("y", 2);
+        List<Expression> leaves = List.of(
+            new WildcardLike(SRC, keywordFieldAttr("x"), new WildcardPattern("1*")),
+            new StartsWith(SRC, keywordFieldAttr("x"), keywordLiteral("1"))
+        );
+        Set<String> presentColumns = Set.of("x", "y", "w");
+        Set<String> unpushableColumns = Set.of("x");
+        Expression independent = gtLong("w", 3);
+
+        for (Expression leaf : leaves) {
+            for (Expression shape : List.of(
+                new Or(SRC, leaf, yEqualsTwo),
+                new Or(SRC, new Not(SRC, leaf), yEqualsTwo),
+                new Not(SRC, new And(SRC, leaf, yEqualsTwo))
+            )) {
+                assertEquals(
+                    shape + " must remain entirely unpushed",
+                    List.of(),
+                    FilterAdaptation.adaptFilterForFile(List.of(shape), presentColumns, Map.of(), unpushableColumns)
+                );
+                assertEquals(
+                    shape + " must not prevent an independent conjunct from being pushed",
+                    List.of(independent),
+                    FilterAdaptation.adaptFilterForFile(List.of(shape, independent), presentColumns, Map.of(), unpushableColumns)
+                );
+            }
+            assertEquals(
+                leaf + " on a column with no unpushable widening",
+                List.of(leaf),
+                FilterAdaptation.adaptFilterForFile(List.of(leaf), presentColumns, Map.of(), Set.of())
+            );
+        }
+    }
+
+    public void testAdaptFilter_notMissingColumnAlongsidePresentConjunctFailsWholeAnd() {
+        // NOT(missing == 1) is SQL UNKNOWN (not TRUE), so alongside a present YES conjunct it must
+        // fail the whole AND rather than leaving [present == 2] (which would leak rows on File A
+        // once FilterExec is dropped for YES conjuncts).
+        Expression notMissing = new Not(SRC, eqLong("missing", 1L));
+        Expression present = eqLong("present", 2L);
+        assertEquals(List.of(), FilterAdaptation.adaptFilterForFile(List.of(notMissing, present), Set.of("present")));
+
+        // Contrast with NOT(IS NOT NULL(missing)): IS NOT NULL(missing) IS boolean FALSE, so
+        // NOT(FALSE) is TRUE and simplifies away cleanly.
+        Expression notIsNotNullMissing = new Not(SRC, new IsNotNull(SRC, longFieldAttr("missing")));
+        assertEquals(List.of(present), FilterAdaptation.adaptFilterForFile(List.of(notIsNotNullMissing, present), Set.of("present")));
+    }
+
+    public void testAdaptFilter_inOnWidenedInt32ToLongColumnIsWithheld() {
+        Expression in = new In(SRC, longFieldAttr("v"), List.of(longLiteral(1L), longLiteral(3_000_000_000L)));
+        Expression other = eqLong("w", 3L);
+        List<Expression> result = FilterAdaptation.adaptFilterForFile(List.of(in, other), Set.of("v", "w"), Map.of("v", DataType.INTEGER));
+        assertEquals(List.of(other), result);
+    }
+
+    public void testAdaptFilter_notOverAndWithMissingColumnDeclinesInsteadOfCollapsing() {
+        // SQL 3VL: when a = 0, b = 0 and `missing` is absent (= NULL),
+        // (missing = 1 AND a = 1) = (UNKNOWN AND FALSE) = FALSE, so NOT(...) = TRUE and the OR is TRUE!
+        // Collapsing (missing = 1 AND a = 1) to UNKNOWN would simplify NOT(...) OR b = 1 to b = 1 and drop (a=0, b=0).
+        Expression missingEq1 = eqLong("missing", 1L);
+        Expression aEq1 = eqLong("a", 1L);
+        Expression bEq1 = eqLong("b", 1L);
+        Expression cEq2 = eqLong("c", 2L);
+        Expression notAndOrB = new Or(SRC, new Not(SRC, new And(SRC, missingEq1, aEq1)), bEq1);
+
+        assertEquals(List.of(), FilterAdaptation.adaptFilterForFile(List.of(notAndOrB), Set.of("a", "b")));
+        assertEquals(List.of(cEq2), FilterAdaptation.adaptFilterForFile(List.of(notAndOrB, cEq2), Set.of("a", "b", "c")));
+
+        // NOT(missing = 1 OR b = 1): when b = 0, inner is UNKNOWN OR FALSE = UNKNOWN -> NOT(UNKNOWN) = UNKNOWN (drops row).
+        // Must NOT simplify to NOT(b = 1) which would be TRUE when b = 0.
+        Expression notOr = new Not(SRC, new Or(SRC, missingEq1, bEq1));
+        assertEquals(List.of(), FilterAdaptation.adaptFilterForFile(List.of(notOr), Set.of("b")));
+        assertEquals(List.of(cEq2), FilterAdaptation.adaptFilterForFile(List.of(notOr, cEq2), Set.of("b", "c")));
+
+        // Positive (non-negated) (missing = 1 AND a = 1) OR b = 1 is TRUE iff b = 1 is TRUE, so positive OR may simplify.
+        Expression posAndOrB = new Or(SRC, new And(SRC, missingEq1, aEq1), bEq1);
+        assertEquals(List.of(bEq1), FilterAdaptation.adaptFilterForFile(List.of(posAndOrB), Set.of("a", "b")));
+
+        // Top-level [missing = 1 AND a = 1, c = 2] is never TRUE on any row -> empty adapted list (no partial push dropping first).
+        assertEquals(List.of(), FilterAdaptation.adaptFilterForFile(List.of(new And(SRC, missingEq1, aEq1), cEq2), Set.of("a", "c")));
+    }
+
     private static FieldAttribute fieldAttr(String name) {
         return new FieldAttribute(SRC, name, new EsField(name, DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE));
     }
@@ -329,8 +449,24 @@ public class FilterAdaptationTests extends ESTestCase {
         return new FieldAttribute(SRC, name, new EsField(name, DataType.LONG, Map.of(), false, EsField.TimeSeriesFieldType.NONE));
     }
 
+    private static FieldAttribute doubleFieldAttr(String name) {
+        return new FieldAttribute(SRC, name, new EsField(name, DataType.DOUBLE, Map.of(), false, EsField.TimeSeriesFieldType.NONE));
+    }
+
+    private static FieldAttribute keywordFieldAttr(String name) {
+        return new FieldAttribute(SRC, name, new EsField(name, DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE));
+    }
+
+    private static Literal keywordLiteral(String value) {
+        return new Literal(SRC, new BytesRef(value), DataType.KEYWORD);
+    }
+
     private static Literal longLiteral(long value) {
         return new Literal(SRC, value, DataType.LONG);
+    }
+
+    private static Literal doubleLiteral(double value) {
+        return new Literal(SRC, value, DataType.DOUBLE);
     }
 
     private static Expression gtLong(String column, long value) {
@@ -343,5 +479,9 @@ public class FilterAdaptationTests extends ESTestCase {
 
     private static Expression eqLong(String column, long value) {
         return new Equals(SRC, longFieldAttr(column), longLiteral(value));
+    }
+
+    private static Expression eqDouble(String column, double value) {
+        return new Equals(SRC, doubleFieldAttr(column), doubleLiteral(value));
     }
 }

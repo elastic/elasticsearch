@@ -76,6 +76,14 @@ public class LongLongSwissHashTests extends ESTestCase {
         this.expectedIdPageCount = expectedIdPageCount;
     }
 
+    public void testPackedIdAndHashOffsets() {
+        assertEquals(2_147_483_640L, LongLongSwissHash.BigCore.idOffset(268_435_455));
+        assertEquals(2_147_483_648L, LongLongSwissHash.BigCore.idOffset(268_435_456));
+        assertEquals(4_294_967_288L, LongLongSwissHash.BigCore.idOffset(536_870_911));
+        assertEquals(4_294_967_296L, LongLongSwissHash.BigCore.idOffset(536_870_912));
+        assertEquals(8_589_934_584L, LongLongSwissHash.BigCore.idOffset(1_073_741_823));
+    }
+
     public void testValues() {
         Set<Long> values1 = randomValues(count);
         Set<Long> values2 = randomValues(count);
@@ -332,6 +340,14 @@ public class LongLongSwissHashTests extends ESTestCase {
         }
     }
 
+    public void testExceedsMaxSize() {
+        try (var hash = new LongLongSwissHash(new TestRecycler(), NoopCircuitBreaker.INSTANCE)) {
+            int requested = randomIntBetween(LongLongSwissHash.MAX_SIZE + 1, Integer.MAX_VALUE);
+            var error = expectThrows(IllegalArgumentException.class, () -> hash.ensureCapacity(requested));
+            assertThat(error.getMessage(), equalTo("maximum hash size [939524096] exceeded: requested [" + requested + "]"));
+        }
+    }
+
     private long[] makeSameBucketKeys(long base, int mask, int count) {
         long[] result = new long[count];
         for (int i = 0; i < count; i++) {
@@ -382,6 +398,25 @@ public class LongLongSwissHashTests extends ESTestCase {
             values.add(randomLong());
         }
         return values;
+    }
+
+    public void testRamBytesUsedIncludesKeyPages() {
+        TestRecycler recycler = new TestRecycler();
+        CircuitBreaker breaker = NoopCircuitBreaker.INSTANCE;
+        try (LongLongSwissHash hash = new LongLongSwissHash(recycler, breaker)) {
+            long smallBytes = hash.ramBytesUsed();
+            assertTrue("SmallCore ramBytesUsed must include key page: " + smallBytes, smallBytes >= PageCacheRecycler.PAGE_SIZE_IN_BYTES);
+            int target = LongLongSwissHash.INITIAL_CAPACITY * 4;
+            for (int i = 0; i < target; i++) {
+                hash.add(i, i * 3L);
+            }
+            long expectedKeyPagesBytes = (long) hash.keyPages().length * PageCacheRecycler.PAGE_SIZE_IN_BYTES;
+            assertTrue("expected multiple key pages", hash.keyPages().length > 1);
+            assertTrue(
+                "BigCore ramBytesUsed (" + hash.ramBytesUsed() + ") must include key pages (" + expectedKeyPagesBytes + ")",
+                hash.ramBytesUsed() > expectedKeyPagesBytes
+            );
+        }
     }
 
     static class TestRecycler extends PageCacheRecycler {

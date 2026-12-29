@@ -56,7 +56,7 @@ public class AnalysisKuromojiFactoryTests extends AnalysisFactoryTestCase {
         return settings(Map.of("user_dictionary_rules", USER_DICTIONARY_RULES)).affects(
             "user_dictionary_rules",
             OTHER_USER_DICTIONARY_RULES
-        ).ignored("lenient", "true", "false");
+        ).ignored("lenient", "true", "false").covered("user_dictionary", "file content keyed via rules SHA; KuromojiAnalyzerSharingTests");
     }
 
     @Override
@@ -74,7 +74,11 @@ public class AnalysisKuromojiFactoryTests extends AnalysisFactoryTestCase {
         filters.put("kuromoji_stemmer", settings().affects("minimum_length", "5"));
         filters.put(
             "ja_stop",
-            settings().affects("stopwords", List.of("foo")).affects("ignore_case", "true").affects("remove_trailing", "false")
+            settings().affects("stopwords", List.of("foo"))
+                .affects("ignore_case", "true")
+                .affects("remove_trailing", "false")
+                // ignore_case only applies to the default list when it is named explicitly, so the implicit default keys apart.
+                .alsoWith(settings(Map.of("ignore_case", "true")).affects("stopwords", "_japanese_"))
         );
         // An unrecognized mode falls back to index.
         filters.put("kuromoji_completion", settings().affects("mode", "query").ignored("mode", "index", "unknown"));

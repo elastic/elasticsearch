@@ -1,0 +1,8 @@
+FROM all_types METADATA _score
+| SORT long DESC
+| LIMIT 100
+| WHERE MATCH(TO_TEXT(CONCAT(keyword, " hello")), "hello")
+| EVAL s = _score + V_DOT_PRODUCT(dense_vector, [0.78354394, 0.089722395, 0.88437265])
+| SORT s DESC, long
+| LIMIT 10
+| KEEP long, s

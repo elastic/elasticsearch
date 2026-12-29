@@ -19,8 +19,6 @@ import spock.lang.Specification
  * <p>
  * Uses a real {@link ProjectBuilder}-backed project to exercise the name-based REST integ test
  * detection path (plain {@link Test} tasks registered via {@link RestIntegTestsExtension#register}).
- * The {@code StandaloneRestIntegTestTask} type-based path is covered by legacy functional tests
- * (e.g. {@code LegacyYamlRestTestPluginFuncTest}).
  */
 class RestIntegTestsExtensionSpec extends Specification {
 
@@ -85,6 +83,18 @@ class RestIntegTestsExtensionSpec extends Specification {
         realized == false
         restTasks == ["yamlRestTest", "javaRestTest"]
         !restTasks.contains("unitTest")
+    }
+
+    def "registered plain Test tasks are cacheable"() {
+        when:
+        extension.register("cachedRestTest") {}
+        Test task = project.tasks.getByName("cachedRestTest") as Test
+
+        then:
+        // Registered tasks rely on Gradle's Test being a @CacheableTask itself.
+        // TaskOutputsInternal is Gradle internal API; it is the only way to inspect the specs without running a build.
+        task.outputs.cacheIfSpecs*.displayName == ["Annotated with @CacheableTask"]
+        task.outputs.doNotCacheIfSpecs.isEmpty()
     }
 
     def "action registered via configureEach before register() still fires for that task"() {

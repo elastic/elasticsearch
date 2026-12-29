@@ -12,6 +12,7 @@ package org.elasticsearch.columnar.numeric;
 import org.apache.lucene.index.DocValuesSkipper;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
+import org.elasticsearch.columnar.substrate.BlockWindows;
 
 import java.io.IOException;
 
@@ -28,8 +29,8 @@ public interface SkipIndexCodec {
     /** Frozen identifier persisted in column metadata. Never reuse or repurpose an id. */
     byte id();
 
-    /** A fresh writer fed the column's values in doc order during the value-encode pass. */
-    Writer writer();
+    /** A fresh writer fed the column's values during the value-encode pass, its intervals on {@code windows}. */
+    Writer writer(BlockWindows windows);
 
     /** A reader over the skip region this codec wrote, positioned by {@code meta} within {@code data}. */
     DocValuesSkipper reader(NumericColumnMetadata.Skipper meta, IndexInput data) throws IOException;

@@ -10,8 +10,10 @@ package org.elasticsearch.xpack.esql.datasources.spi;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.datasources.FileSetFingerprint;
 import org.elasticsearch.xpack.esql.datasources.PartitionMetadata;
+import org.elasticsearch.xpack.esql.datasources.cache.ListingCacheKey;
 
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Indexed view over a resolved set of files from an external data source.
@@ -138,6 +140,18 @@ public interface FileList {
 
     long size(int i);
 
+    /**
+     * Total size of the listed files, leaving out those whose size the listing did not report. Unlike
+     * {@link #estimatedBytes()}, which is the heap this list occupies, this is the data it points at.
+     */
+    default long totalSizeInBytes() {
+        long total = 0;
+        for (int i = 0, count = fileCount(); i < count; i++) {
+            total += Math.max(0, size(i));
+        }
+        return total;
+    }
+
     long lastModifiedMillis(int i);
 
     /**
@@ -258,5 +272,45 @@ public interface FileList {
             bytes += HeapEstimates.stringBytes(warnings.get(i));
         }
         return bytes;
+    }
+
+    /**
+     * Query-local provenance certifying the canonical {@code ListingExtents.UNBOUNDED} cache key and the
+     * pre-probe invalidation generation under which this listing was computed.
+     */
+    record CanonicalListingProvenance(ListingCacheKey canonicalKey, long generation) {
+        public CanonicalListingProvenance {
+            Objects.requireNonNull(canonicalKey, "canonicalKey");
+            if (generation < 0L) {
+                throw new IllegalArgumentException("generation must be >= 0, got " + generation);
+            }
+        }
+    }
+
+    /**
+     * Returns query-local {@link CanonicalListingProvenance} when a bounded async Phase-1 load certified
+     * this listing against the canonical {@code ListingExtents.UNBOUNDED} key and pre-probe generation,
+     * or {@code null} otherwise. Newly constructed, filtered, or pruned lists inherit {@code null} so
+     * subsets never claim parent provenance. SPI implementations must not override this method; only
+     * {@link #withCanonicalListingProvenance} may attach provenance.
+     */
+    @Nullable
+    default CanonicalListingProvenance canonicalListingProvenance() {
+        return null;
+    }
+
+    /**
+     * Attaches query-local {@link CanonicalListingProvenance} to {@code listing}. Returns {@code listing}
+     * unchanged when it is unresolved or empty (preserving {@link #UNRESOLVED} and {@link #EMPTY}
+     * sentinel identity), and unwraps an existing provenance wrapper before rewrapping.
+     */
+    static FileList withCanonicalListingProvenance(FileList listing, CanonicalListingProvenance provenance) {
+        Objects.requireNonNull(listing, "listing");
+        Objects.requireNonNull(provenance, "provenance");
+        if (listing.isResolved() == false || listing.isEmpty()) {
+            return listing;
+        }
+        FileList base = listing instanceof CanonicalProvenanceFileList wrapped ? wrapped.delegate() : listing;
+        return new CanonicalProvenanceFileList(base, provenance);
     }
 }

@@ -15,7 +15,6 @@ import org.elasticsearch.xpack.ml.datafeed.LinkedClusterState;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorUtils;
-import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlDataExtractor;
 
 import java.io.IOException;
 import java.util.List;
@@ -45,26 +44,13 @@ public class ChunkedDataExtractor implements DataExtractor {
     /** Let us set a minimum chunk span of 1 minute */
     private static final long MIN_CHUNK_SPAN = 60000L;
 
-    /**
-     * Burst headroom when sizing an initial ES|QL chunk: target {@link #DEFAULT_ESQL_CHUNK_DOCS} rows per chunk, which is
-     * {@link EsqlDataExtractor#INJECTED_ROW_LIMIT} divided by this factor. A wrong estimate is corrected by shrinking the
-     * chunk when a result hits the injected limit (companion stack change).
-     */
-    private static final long CHUNK_HEADROOM_FACTOR = 5L;
-
-    /**
-     * Target rows per initial ES|QL chunk when chunk span is auto. ES|QL has no scroll; oversized chunks truncate at
-     * {@link EsqlDataExtractor#INJECTED_ROW_LIMIT}.
-     */
-    private static final long DEFAULT_ESQL_CHUNK_DOCS = EsqlDataExtractor.INJECTED_ROW_LIMIT / CHUNK_HEADROOM_FACTOR;
-
     private final DataExtractorFactory dataExtractorFactory;
     private final ChunkedDataExtractorContext context;
     private long currentStart;
     private long currentEnd;
     private long chunkSpan;
-    private boolean isCancelled;
-    private DataExtractor currentExtractor;
+    private volatile boolean isCancelled;
+    private volatile DataExtractor currentExtractor;
     private List<LinkedClusterState> lastLinkedClusterStates = List.of();
 
     ChunkedDataExtractor(DataExtractorFactory dataExtractorFactory, ChunkedDataExtractorContext context) {
@@ -111,17 +97,12 @@ public class ChunkedDataExtractor implements DataExtractor {
         try {
             dataSummary = summaryExtractor.getSummary();
         } catch (ResourceNotFoundException e) {
-            List<LinkedClusterState> failedStates = summaryExtractor.getLinkedClusterStates();
-            if (failedStates.isEmpty() == false) {
-                lastLinkedClusterStates = DataExtractorUtils.preferRicherLinkedClusterStates(lastLinkedClusterStates, failedStates);
-            }
+            recordFailedExtractorStates(summaryExtractor);
             throw e;
         }
         if (dataSummary.hasData()) {
             long earliestTime = context.timeAligner().alignToFloor(dataSummary.earliestTime());
-            // ES|QL summary MIN may precede the queried window (e.g. DATE_TRUNC). Jump forward so an
-            // unbounded range skips empty chunks.
-            currentStart = context.hasEsqlQuery() ? Math.max(currentStart, earliestTime) : earliestTime;
+            currentStart = earliestTime;
             currentEnd = currentStart;
 
             if (context.chunkSpan() != null) {
@@ -129,14 +110,6 @@ public class ChunkedDataExtractor implements DataExtractor {
             } else if (context.hasAggregations()) {
                 // This heuristic is a direct copy of the manual chunking config auto-creation done in {@link DatafeedConfig}
                 chunkSpan = DatafeedConfig.DEFAULT_AGGREGATION_CHUNKING_BUCKETS * context.histogramInterval();
-            } else if (context.hasEsqlQuery()) {
-                long timeSpread = dataSummary.latestTime() - dataSummary.earliestTime();
-                if (timeSpread <= 0) {
-                    chunkSpan = context.end() - currentEnd;
-                } else {
-                    // Same uniform-density heuristic as DSL below: totalHits over timeSpread, target DEFAULT_ESQL_CHUNK_DOCS rows.
-                    chunkSpan = Math.max(MIN_CHUNK_SPAN, DEFAULT_ESQL_CHUNK_DOCS * timeSpread / dataSummary.totalHits());
-                }
             } else {
                 long timeSpread = dataSummary.latestTime() - dataSummary.earliestTime();
                 if (timeSpread <= 0) {
@@ -161,6 +134,15 @@ public class ChunkedDataExtractor implements DataExtractor {
         }
     }
 
+    /** Remembers the cluster states of an extractor whose query failed, so DatafeedJob can report them. */
+    private void recordFailedExtractorStates(DataExtractor failed) {
+        List<LinkedClusterState> failedStates = failed.getLinkedClusterStates();
+        if (failedStates.isEmpty()) {
+            return;
+        }
+        lastLinkedClusterStates = DataExtractorUtils.preferRicherLinkedClusterStates(lastLinkedClusterStates, failedStates);
+    }
+
     private Result getNextStream() throws IOException {
         SearchInterval lastSearchInterval = new SearchInterval(context.start(), context.end());
         while (hasNext()) {
@@ -178,9 +160,8 @@ public class ChunkedDataExtractor implements DataExtractor {
             } catch (IOException | RuntimeException e) {
                 // Capture states from the inner extractor before rethrowing so that
                 // getLinkedClusterStates() gives accurate data to DatafeedJob's catch block.
-                List<LinkedClusterState> innerStates = currentExtractor.getLinkedClusterStates();
-                if (innerStates.isEmpty() == false) {
-                    lastLinkedClusterStates = DataExtractorUtils.preferRicherLinkedClusterStates(lastLinkedClusterStates, innerStates);
+                if (currentExtractor != null) {
+                    recordFailedExtractorStates(currentExtractor);
                 }
                 throw e;
             }
@@ -217,7 +198,16 @@ public class ChunkedDataExtractor implements DataExtractor {
                 setUpChunkedSearch();
             }
         }
-        return new Result(lastSearchInterval, Optional.empty(), lastLinkedClusterStates);
+        return new DataResult(lastSearchInterval, Optional.empty(), lastLinkedClusterStates);
+    }
+
+    /** Installs a new delegate extractor for the current chunk window. */
+    private void installExtractor(DataExtractor newExtractor) {
+        currentExtractor = newExtractor;
+        // cancel() sets the flag before cancelling the delegate; re-check after install so a cancel during replacement still reaches it.
+        if (isCancelled) {
+            newExtractor.cancel();
+        }
     }
 
     private void advanceTime() {
@@ -227,7 +217,7 @@ public class ChunkedDataExtractor implements DataExtractor {
         }
         currentStart = currentEnd;
         currentEnd = Math.min(currentStart + chunkSpan, context.end());
-        currentExtractor = dataExtractorFactory.newExtractor(currentStart, currentEnd);
+        installExtractor(dataExtractorFactory.newExtractor(currentStart, currentEnd));
         LOGGER.debug("[{}] advances time to [{}, {})", context.jobId(), currentStart, currentEnd);
     }
 
@@ -238,10 +228,11 @@ public class ChunkedDataExtractor implements DataExtractor {
 
     @Override
     public void cancel() {
-        if (currentExtractor != null) {
-            currentExtractor.cancel();
-        }
         isCancelled = true;
+        DataExtractor delegate = currentExtractor;
+        if (delegate != null) {
+            delegate.cancel();
+        }
     }
 
     @Override

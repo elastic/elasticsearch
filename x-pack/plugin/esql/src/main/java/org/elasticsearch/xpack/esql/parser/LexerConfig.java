@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.parser;
 
 import org.antlr.v4.runtime.CharStream;
+import org.antlr.v4.runtime.IntStream;
 import org.antlr.v4.runtime.Lexer;
 
 /**
@@ -18,6 +19,7 @@ public abstract class LexerConfig extends Lexer {
     // is null when running inside the IDEA plugin
     EsqlConfig config;
     private int promqlDepth = 0;
+    private int promqlBracketDepth = 0;
 
     public LexerConfig() {}
 
@@ -59,6 +61,22 @@ public abstract class LexerConfig extends Lexer {
         return promqlDepth > 0;
     }
 
+    // Needed by the PromQL lexer: like Prometheus, a colon inside brackets separates a subquery range from its step,
+    // as in [5m:1m], and elsewhere may start a metric name, as in :9
+    void incPromqlBracketDepth() {
+        promqlBracketDepth++;
+    }
+
+    void decPromqlBracketDepth() {
+        if (promqlBracketDepth > 0) {
+            promqlBracketDepth--;
+        }
+    }
+
+    boolean isInPromqlBrackets() {
+        return promqlBracketDepth > 0;
+    }
+
     /**
      * Rewinds the lexer back to the position of the token currently being matched,
      * keeping the first {@code charsToKeep} characters as part of the emitted token
@@ -84,5 +102,26 @@ public abstract class LexerConfig extends Lexer {
         _input.seek(_tokenStartCharIndex + charsToKeep);
         getInterpreter().setLine(_tokenStartLine);
         getInterpreter().setCharPositionInLine(_tokenStartCharPositionInLine + charsToKeep);
+    }
+
+    boolean startsSourceCommand() {
+        int next = _input.LA(1);
+        if (next == '(' || next == '[') {
+            return true;
+        }
+        if (next == '/') {
+            int afterNext = _input.LA(2);
+            return afterNext == '/' || afterNext == '*';
+        }
+        int i = 1;
+        while (isWhitespace(_input.LA(i))) {
+            i++;
+        }
+        int afterWhitespace = _input.LA(i);
+        return i > 1 && afterWhitespace != ',' && afterWhitespace != ')' && afterWhitespace != IntStream.EOF;
+    }
+
+    private static boolean isWhitespace(int c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
     }
 }

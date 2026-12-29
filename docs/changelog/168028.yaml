@@ -1,0 +1,5 @@
+area: Search
+issues: []
+pr: 168028
+summary: Return a parse error instead of NPE for non-object rescore array elements
+type: bug

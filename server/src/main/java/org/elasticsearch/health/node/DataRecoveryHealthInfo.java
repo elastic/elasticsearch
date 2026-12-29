@@ -19,9 +19,9 @@ import java.io.IOException;
 import java.util.Map;
 
 /**
- * Recovery point summaries that the elected master, the only node that can load repository data, sends to the health node.
+ * Backup summaries that the elected master, the only node that can load repository data, sends to the health node.
  * <ul>
- *   <li>A project without recovery points is present, with {@link ProjectSummary#NONE} start times and zero counts.
+ *   <li>A project without backups is present, with {@link ProjectSummary#NONE} start times and zero counts.
  *   <li>A project that is absent has no summary available: it has no recovery repository configured, or its repository could not be
  *       read. Readers tell these apart from the project's own settings, and treat a configured project without a summary as unknown.
  *   <li>An empty map means a snapshot was published but no project has a summary.
@@ -60,46 +60,46 @@ public record DataRecoveryHealthInfo(Map<ProjectId, ProjectSummary> projects, lo
     }
 
     /**
-     * The recovery points of one project: its completed snapshots, successful or partial, that are not being deleted.
+     * The backups of one project: its completed snapshots, successful or partial, that are not being deleted.
      *
-     * @param newestRecoveryPointStartMillis start time of the newest recovery point, or {@link #NONE}
-     * @param oldestRecoveryPointStartMillis start time of the oldest recovery point, or {@link #NONE}
-     * @param recoveryPointCount             number of recovery points
-     * @param partialRecoveryPointCount      number of partial snapshots among them
-     * @param incompleteSourceCount          number of indices and data streams not fully captured in the newest recovery point
+     * @param newestBackupStartMillis start time of the newest backup, or {@link #NONE}
+     * @param oldestBackupStartMillis start time of the oldest backup, or {@link #NONE}
+     * @param backupCount             number of backups
+     * @param partialBackupCount      number of partial snapshots among them
+     * @param incompleteSourceCount   number of indices and data streams not fully captured in the newest backup
      */
     public record ProjectSummary(
-        long newestRecoveryPointStartMillis,
-        long oldestRecoveryPointStartMillis,
-        int recoveryPointCount,
-        int partialRecoveryPointCount,
+        long newestBackupStartMillis,
+        long oldestBackupStartMillis,
+        int backupCount,
+        int partialBackupCount,
         int incompleteSourceCount
     ) implements Writeable {
 
-        /** Marks a start time that does not exist because the project has no recovery points. */
+        /** Marks a start time that does not exist because the project has no backups. */
         public static final long NONE = -1L;
 
         public ProjectSummary {
-            final boolean consistent = recoveryPointCount == 0
-                ? newestRecoveryPointStartMillis == NONE
-                    && oldestRecoveryPointStartMillis == NONE
-                    && partialRecoveryPointCount == 0
+            final boolean consistent = backupCount == 0
+                ? newestBackupStartMillis == NONE
+                    && oldestBackupStartMillis == NONE
+                    && partialBackupCount == 0
                     && incompleteSourceCount == 0
-                : recoveryPointCount > 0
-                    && oldestRecoveryPointStartMillis >= 0
-                    && oldestRecoveryPointStartMillis <= newestRecoveryPointStartMillis
-                    && partialRecoveryPointCount >= 0
-                    && partialRecoveryPointCount <= recoveryPointCount
+                : backupCount > 0
+                    && oldestBackupStartMillis >= 0
+                    && oldestBackupStartMillis <= newestBackupStartMillis
+                    && partialBackupCount >= 0
+                    && partialBackupCount <= backupCount
                     && incompleteSourceCount >= 0;
             if (consistent == false) {
                 throw new IllegalArgumentException(
                     Strings.format(
-                        "inconsistent recovery point summary: newest start [%d], oldest start [%d], recovery points [%d], partial [%d], "
+                        "inconsistent backup summary: newest start [%d], oldest start [%d], backups [%d], partial [%d], "
                             + "incomplete sources [%d]",
-                        newestRecoveryPointStartMillis,
-                        oldestRecoveryPointStartMillis,
-                        recoveryPointCount,
-                        partialRecoveryPointCount,
+                        newestBackupStartMillis,
+                        oldestBackupStartMillis,
+                        backupCount,
+                        partialBackupCount,
                         incompleteSourceCount
                     )
                 );
@@ -112,15 +112,15 @@ public record DataRecoveryHealthInfo(Map<ProjectId, ProjectSummary> projects, lo
 
         @Override
         public void writeTo(StreamOutput out) throws IOException {
-            out.writeLong(newestRecoveryPointStartMillis);
-            out.writeLong(oldestRecoveryPointStartMillis);
-            out.writeVInt(recoveryPointCount);
-            out.writeVInt(partialRecoveryPointCount);
+            out.writeLong(newestBackupStartMillis);
+            out.writeLong(oldestBackupStartMillis);
+            out.writeVInt(backupCount);
+            out.writeVInt(partialBackupCount);
             out.writeVInt(incompleteSourceCount);
         }
 
-        public boolean hasRecoveryPoints() {
-            return recoveryPointCount > 0;
+        public boolean hasBackups() {
+            return backupCount > 0;
         }
     }
 }

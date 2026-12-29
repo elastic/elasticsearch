@@ -111,8 +111,19 @@ class FetchSearchPhase extends SearchPhase {
         if (queryAndFetchOptimization) {
             assert assertConsistentWithQueryAndFetchOptimization();
             // query AND fetch optimization
-            // These hits arrive inside the query result, uncharged on the coordinator: a known gap.
-            moveToNextPhase(searchPhaseShardResults, NO_COORDINATOR_FETCH_CHARGE, reducedQueryPhase, phaseStartTimeInNanos);
+            // The hits arrive inside the query result, so they are charged here as a fetch result would be. There is one shard, so at
+            // most one result.
+            FetchSearchPhaseResults fetchCharge = new FetchSearchPhaseResults(numShards, context.circuitBreaker());
+            context.addReleasable(fetchCharge);
+            for (SearchPhaseResult shardResult : searchPhaseShardResults.asList()) {
+                try {
+                    fetchCharge.reserve(shardResult.fetchResult());
+                } catch (CircuitBreakingException e) {
+                    context.failOnCoordinatorTrip(NAME, e);
+                    return;
+                }
+            }
+            moveToNextPhase(searchPhaseShardResults, fetchCharge::transferCharge, reducedQueryPhase, phaseStartTimeInNanos);
         } else {
             ScoreDoc[] scoreDocs = reducedQueryPhase.sortedTopDocs().scoreDocs();
             // no docs to fetch -- sidestep everything and return

@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.telemetry;
 
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.capabilities.TelemetryAware;
 import org.elasticsearch.xpack.esql.core.expression.function.Function;
 import org.elasticsearch.xpack.esql.core.util.Check;
@@ -18,6 +19,7 @@ import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 
 import java.util.Collection;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -41,6 +43,7 @@ public class PlanTelemetry {
     private final Set<String> externalStorageTypes = new TreeSet<>();
     private final Set<String> externalFormats = new TreeSet<>();
     private QuerySourceCommand sourceCommand = QuerySourceCommand.UNKNOWN;
+    private final Set<IndexMode> indexModes = EnumSet.noneOf(IndexMode.class);
 
     public PlanTelemetry(EsqlFunctionRegistry functionRegistry, List<QuerySettingDef<?>> applicableSettings) {
         this.functionRegistry = functionRegistry;
@@ -93,6 +96,17 @@ public class PlanTelemetry {
             return null;
         }
         return values.size() == 1 ? values.iterator().next() : ExternalSourceMetrics.MIXED;
+    }
+
+    public void indexModes(Set<IndexMode> indexModes) {
+        this.indexModes.addAll(indexModes);
+    }
+
+    /**
+     * The {@code index.mode} of every index the query reads.
+     */
+    public Set<IndexMode> indexModes() {
+        return indexModes;
     }
 
     public void sourceCommand(QuerySourceCommand sourceCommand) {

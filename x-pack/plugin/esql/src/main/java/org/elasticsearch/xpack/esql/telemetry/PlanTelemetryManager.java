@@ -11,6 +11,7 @@ import org.elasticsearch.action.search.SearchRequestAttributesExtractor;
 import org.elasticsearch.action.search.TimeRangeBucket;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.telemetry.metric.LongCounter;
 import org.elasticsearch.telemetry.metric.LongHistogram;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
@@ -47,6 +48,7 @@ public class PlanTelemetryManager {
     private final LongCounter linkedProjectsHistogram;
     private final LongHistogram queryDurationHistogram;
     private final LongCounter queryCounter;
+    private final LongCounter indexModeCounter;
 
     /**
      * Number of times a command is used.
@@ -108,6 +110,13 @@ public class PlanTelemetryManager {
      * settings.
      */
     public static final String VIEW_RESOLVED_SETTINGS_METRICS = "es.esql.view_resolved_settings.queries.total";
+
+    /**
+     * Queries that read an index of an {@code index.mode}, by {@link #INDEX_MODE} and {@link #SUCCESS}.
+     * If a query reads N indices of one mode, or several modes, it is counted once per mode.
+     * Queries that fail before analysis completes, and {@code EXPLAIN} queries, are not counted.
+     */
+    public static final String INDEX_MODE_METRICS = "es.esql.index_modes.queries.total";
 
     /**
      * Histogram of linked projects per ES|QL query.
@@ -194,6 +203,11 @@ public class PlanTelemetryManager {
     public static final String FEATURE_NAME = "feature_name";
 
     /**
+     * Attribute of {@link #INDEX_MODE_METRICS}: the {@code index.mode} of the indices the query reads.
+     */
+    public static final String INDEX_MODE = "es_esql_index_mode";
+
+    /**
      * the query was executed successfully or not
      */
     public static final String SUCCESS = "success";
@@ -258,6 +272,11 @@ public class PlanTelemetryManager {
             "ESQL queries on the coordinator, by source command, time range filter age and outcome",
             "unit"
         );
+        indexModeCounter = meterRegistry.registerLongCounter(
+            INDEX_MODE_METRICS,
+            "ESQL index modes, total number of queries that read an index of the mode",
+            "unit"
+        );
     }
 
     /**
@@ -271,6 +290,7 @@ public class PlanTelemetryManager {
         metrics.viewSettings().forEach((key, value) -> incViewSetting(key, value, success));
         metrics.viewResolvedSettings()
             .forEach((name, labels) -> labels.forEach(label -> incResolvedSetting(viewResolvedSettingsCounter, name, label, success)));
+        metrics.indexModes().forEach(indexMode -> incIndexMode(indexMode, success));
         if (metrics.linkedProjectsCount() != null) {
             linkedProjectsHistogram.incrementBy(1, Map.of("es_linked_projects_count", metrics.linkedProjectsCount()));
         }
@@ -318,6 +338,10 @@ public class PlanTelemetryManager {
             ageMillis = age.isNegative() ? Long.MIN_VALUE : Long.MAX_VALUE;
         }
         return TimeRangeBucket.resolve(ageMillis);
+    }
+
+    private void incIndexMode(IndexMode indexMode, boolean success) {
+        this.indexModeCounter.incrementBy(1, Map.ofEntries(Map.entry(INDEX_MODE, indexMode.getName()), Map.entry(SUCCESS, success)));
     }
 
     private void incCommand(String name, int count, boolean success) {

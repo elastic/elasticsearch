@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.generator.Column;
 import org.elasticsearch.xpack.esql.generator.QueryExecuted;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator;
+import org.elasticsearch.xpack.esql.generator.command.pipe.SubqueryJoinGenerator;
 import org.elasticsearch.xpack.esql.generator.command.source.FromGenerator;
 
 import java.io.IOException;
@@ -306,10 +307,12 @@ final class IntoRoundTrip {
     ) {
         String cmdText = current.commandString().toUpperCase(Locale.ROOT);
         String commandName = current.commandName();
-        // A FORK, or a FROM with subqueries, holds whole branches in its text, and a branch can sample or truncate rows without a SORT.
-        boolean branchesSampleOrTruncate = Set.of("fork", "from").contains(commandName) && SAMPLES_OR_TRUNCATES.matcher(cmdText).find();
-        // A subquery in FROM can hold any command, including one of the nondeterministic ones.
-        boolean branchesHoldNondeterministicCommand = "from".equals(commandName)
+        // A FORK, a FROM with subqueries, or a JOIN on a subquery holds whole branches in its text, and a branch can sample or truncate
+        // rows without a SORT. The subquery of a JOIN always ends in an unsorted LIMIT.
+        boolean branchesSampleOrTruncate = Set.of("fork", "from", SubqueryJoinGenerator.SUBQUERY_JOIN).contains(commandName)
+            && SAMPLES_OR_TRUNCATES.matcher(cmdText).find();
+        // A subquery in FROM or JOIN can hold any command, including one of the nondeterministic ones.
+        boolean branchesHoldNondeterministicCommand = Set.of("from", SubqueryJoinGenerator.SUBQUERY_JOIN).contains(commandName)
             && NONDETERMINISTIC_COMMANDS.stream().anyMatch(command -> cmdText.contains(command.toUpperCase(Locale.ROOT)));
         // An explicit limit keeps arbitrary rows if it cuts any. The previous result may itself have been cut by the implicit limit, so
         // when it has a size at which that could be, there is no telling what this limit leaves out.

@@ -51,6 +51,10 @@ abstract sealed class CoalesceBytesRefEvaluator implements ExpressionEvaluator p
                 }
             };
         }
+        boolean[] eagerEvalSafe = new boolean[childEvaluators.size()];
+        for (int i = 0; i < eagerEvalSafe.length; i++) {
+            eagerEvalSafe[i] = childEvaluators.get(i).eagerEvalSafeInLazy();
+        }
         return new ExpressionEvaluator.Factory() {
             @Override
             public ExpressionEvaluator get(DriverContext context) {
@@ -58,7 +62,7 @@ abstract sealed class CoalesceBytesRefEvaluator implements ExpressionEvaluator p
                     // comment to make spotless happy about line breaks
                     context,
                     childEvaluators.stream().map(x -> x.get(context)).toList(),
-                    childEvaluators.stream().map(ExpressionEvaluator.Factory::eagerEvalSafeInLazy).toList()
+                    eagerEvalSafe
                 );
             }
 
@@ -206,13 +210,13 @@ abstract sealed class CoalesceBytesRefEvaluator implements ExpressionEvaluator p
      * literals, run on the whole page and need no filtering.
      */
     static final class CoalesceBytesRefLazyEvaluator extends CoalesceBytesRefEvaluator {
-        private final List<Boolean> eagerEvalSafe;
+        private final boolean[] eagerEvalSafe;
 
         CoalesceBytesRefLazyEvaluator(
             // comment to make spotless happy about line breaks
             DriverContext driverContext,
             List<ExpressionEvaluator> evaluators,
-            List<Boolean> eagerEvalSafe
+            boolean[] eagerEvalSafe
         ) {
             super(driverContext, evaluators);
             this.eagerEvalSafe = eagerEvalSafe;
@@ -226,6 +230,7 @@ abstract sealed class CoalesceBytesRefEvaluator implements ExpressionEvaluator p
             try {
                 blocks[0] = lastFullBlock;
                 // Position p's value is at valuePosition[p] of blocks[valueBlock[p]], and it's null if valueBlock[p] is -1.
+                // These arrays are page-sized and short-lived, so they're deliberately not tracked by the breaker.
                 int[] valueBlock = new int[positionCount];
                 int[] valuePosition = new int[positionCount];
                 int[] remaining = new int[positionCount];
@@ -240,7 +245,7 @@ abstract sealed class CoalesceBytesRefEvaluator implements ExpressionEvaluator p
                 }
                 for (int b = 1; b < blocks.length && remainingCount > 0; b++) {
                     int e = firstToEvaluate + b - 1;
-                    boolean fullPage = eagerEvalSafe.get(e);
+                    boolean fullPage = eagerEvalSafe[e];
                     if (fullPage) {
                         blocks[b] = (BytesRefBlock) evaluators.get(e).eval(page);
                     } else {

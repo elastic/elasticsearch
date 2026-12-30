@@ -50,6 +50,10 @@ abstract sealed class CoalesceTDigestEvaluator implements ExpressionEvaluator pe
                 }
             };
         }
+        boolean[] eagerEvalSafe = new boolean[childEvaluators.size()];
+        for (int i = 0; i < eagerEvalSafe.length; i++) {
+            eagerEvalSafe[i] = childEvaluators.get(i).eagerEvalSafeInLazy();
+        }
         return new ExpressionEvaluator.Factory() {
             @Override
             public ExpressionEvaluator get(DriverContext context) {
@@ -57,7 +61,7 @@ abstract sealed class CoalesceTDigestEvaluator implements ExpressionEvaluator pe
                     // comment to make spotless happy about line breaks
                     context,
                     childEvaluators.stream().map(x -> x.get(context)).toList(),
-                    childEvaluators.stream().map(ExpressionEvaluator.Factory::eagerEvalSafeInLazy).toList()
+                    eagerEvalSafe
                 );
             }
 
@@ -204,13 +208,13 @@ abstract sealed class CoalesceTDigestEvaluator implements ExpressionEvaluator pe
      * literals, run on the whole page and need no filtering.
      */
     static final class CoalesceTDigestLazyEvaluator extends CoalesceTDigestEvaluator {
-        private final List<Boolean> eagerEvalSafe;
+        private final boolean[] eagerEvalSafe;
 
         CoalesceTDigestLazyEvaluator(
             // comment to make spotless happy about line breaks
             DriverContext driverContext,
             List<ExpressionEvaluator> evaluators,
-            List<Boolean> eagerEvalSafe
+            boolean[] eagerEvalSafe
         ) {
             super(driverContext, evaluators);
             this.eagerEvalSafe = eagerEvalSafe;
@@ -223,6 +227,7 @@ abstract sealed class CoalesceTDigestEvaluator implements ExpressionEvaluator pe
             try {
                 blocks[0] = lastFullBlock;
                 // Position p's value is at valuePosition[p] of blocks[valueBlock[p]], and it's null if valueBlock[p] is -1.
+                // These arrays are page-sized and short-lived, so they're deliberately not tracked by the breaker.
                 int[] valueBlock = new int[positionCount];
                 int[] valuePosition = new int[positionCount];
                 int[] remaining = new int[positionCount];
@@ -237,7 +242,7 @@ abstract sealed class CoalesceTDigestEvaluator implements ExpressionEvaluator pe
                 }
                 for (int b = 1; b < blocks.length && remainingCount > 0; b++) {
                     int e = firstToEvaluate + b - 1;
-                    boolean fullPage = eagerEvalSafe.get(e);
+                    boolean fullPage = eagerEvalSafe[e];
                     if (fullPage) {
                         blocks[b] = (TDigestBlock) evaluators.get(e).eval(page);
                     } else {

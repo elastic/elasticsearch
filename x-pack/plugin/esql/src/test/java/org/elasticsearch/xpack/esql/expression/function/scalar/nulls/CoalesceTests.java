@@ -16,7 +16,7 @@ import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.DoubleRangeBlockBuilder;
-import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.LongRangeBlockBuilder;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.TDigestHolder;
@@ -51,6 +51,7 @@ import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
@@ -127,6 +128,19 @@ public class CoalesceTests extends AbstractScalarFunctionTestCase {
                 })
             );
         }
+        noNullsSuppliers.add(new TestCaseSupplier(List.of(DataType.DOUBLE, DataType.DOUBLE), () -> {
+            Double first = randomBoolean() ? null : randomDouble();
+            Double second = randomDouble();
+            return new TestCaseSupplier.TestCase(
+                List.of(
+                    new TestCaseSupplier.TypedData(first, DataType.DOUBLE, "first"),
+                    new TestCaseSupplier.TypedData(second, DataType.DOUBLE, "second")
+                ),
+                "CoalesceDoubleEagerEvaluator[values=[Attribute[channel=0], Attribute[channel=1]]]",
+                DataType.DOUBLE,
+                equalTo(first == null ? second : first)
+            );
+        }));
         noNullsSuppliers.add(new TestCaseSupplier(List.of(DataType.DATETIME, DataType.DATETIME), () -> {
             Long firstDate = randomBoolean() ? null : ZonedDateTime.parse("2023-12-04T10:15:30Z").toInstant().toEpochMilli();
             Long secondDate = ZonedDateTime.parse("2023-12-05T10:45:00Z").toInstant().toEpochMilli();
@@ -407,10 +421,21 @@ public class CoalesceTests extends AbstractScalarFunctionTestCase {
      * while a safe one is run on the whole page.
      */
     public void testLaterChildrenOnlySeeStillNullRows() {
+        DataType type = testCase.expectedType();
+        assumeFalse("null has no values to merge", type == DataType.NULL);
+        ElementType elementType = PlannerUtils.toElementType(type);
+        boolean supportsMultiValues = EnumSet.of(
+            ElementType.BOOLEAN,
+            ElementType.INT,
+            ElementType.LONG,
+            ElementType.FLOAT,
+            ElementType.DOUBLE,
+            ElementType.BYTES_REF
+        ).contains(elementType);
         List<Expression> fields = new ArrayList<>();
         Layout.Builder builder = new Layout.Builder();
         for (int i = 0; i < 4; i++) {
-            EsField esField = new EsField("f" + i, DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
+            EsField esField = new EsField("f" + i, type, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
             fields.add(new FieldAttribute(Source.EMPTY, "f" + i, esField));
         }
         Coalesce exp = build(Source.EMPTY, fields);
@@ -474,26 +499,21 @@ public class CoalesceTests extends AbstractScalarFunctionTestCase {
         List<Object> expected = new ArrayList<>(Collections.nCopies(positions, null));
         try {
             for (int f = 0; f < blocks.length; f++) {
-                try (LongBlock.Builder values = blockFactory.newLongBlockBuilder(positions)) {
+                try (Block.Builder values = elementType.newBlockBuilder(positions, blockFactory)) {
                     for (int p = 0; p < positions; p++) {
-                        Object value = null;
-                        switch (between(0, 3)) {
-                            case 0, 1 -> values.appendNull();
-                            case 2 -> {
-                                long single = randomLong();
-                                values.appendLong(single);
-                                value = single;
-                            }
-                            default -> {
-                                List<Long> multiple = List.of(randomLong(), randomLong());
-                                values.beginPositionEntry();
-                                multiple.forEach(values::appendLong);
-                                values.endPositionEntry();
-                                value = multiple;
-                            }
+                        if (randomBoolean()) {
+                            values.appendNull();
+                            continue;
                         }
-                        if (expected.get(p) == null) {
-                            expected.set(p, value);
+                        Object literal = randomLiteral(type).value();
+                        if (supportsMultiValues && literal instanceof List<?> == false && randomBoolean()) {
+                            literal = List.of(literal, randomLiteral(type).value());
+                        }
+                        try (Block value = BlockUtils.constantBlock(blockFactory, literal, 1)) {
+                            values.copyFrom(value, 0, 1);
+                            if (expected.get(p) == null) {
+                                expected.set(p, toJavaObject(value, 0));
+                            }
                         }
                     }
                     blocks[f] = values.build();

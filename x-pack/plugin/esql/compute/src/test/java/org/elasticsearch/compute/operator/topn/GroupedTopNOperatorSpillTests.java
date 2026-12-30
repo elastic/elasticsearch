@@ -739,15 +739,24 @@ public class GroupedTopNOperatorSpillTests extends ComputeTestCase {
         try (GroupedTopNOperator op = factory(limit, GroupedTopNOperator.OutputOrdering.SORTED).get(ctx)) {
             int rounds = 0;
             int next = 0;
+            long blockedSince = -1;
             while (op.isFinished() == false) {
-                // a round per operation the store holds, and the budget leaves the merge a fan-in of two: hundreds of runs
-                // merged in passes take about a million rounds
-                assertThat("the operator makes progress", ++rounds, lessThanOrEqualTo(20_000_000));
                 if (op.isBlocked().listener().isDone() == false) {
+                    // blocked on an operation the store holds or on the codec thread: how long that takes is the
+                    // scheduler's business, so the wait is bounded by time rather than counted
+                    long now = System.nanoTime();
+                    if (blockedSince < 0) {
+                        blockedSince = now;
+                    }
+                    assertThat("the operator is unblocked in time", now - blockedSince, lessThanOrEqualTo(TimeUnit.SECONDS.toNanos(30)));
                     store.releaseRandom();
                     Thread.onSpinWait();
                     continue;
                 }
+                blockedSince = -1;
+                // a round per step the operator takes, and the budget leaves the merge a fan-in of two: hundreds of runs
+                // merged in passes take tens of thousands of steps
+                assertThat("the operator makes progress", ++rounds, lessThanOrEqualTo(2_000_000));
                 if (next < input.size()) {
                     if (op.needsInput()) {
                         op.addInput(input.get(next++));

@@ -36,6 +36,7 @@ import org.elasticsearch.xpack.ml.notifications.AnomalyDetectionAuditor;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.Semaphore;
 import java.util.function.LongUnaryOperator;
 import java.util.function.Supplier;
 
@@ -44,6 +45,9 @@ import static org.elasticsearch.xpack.ml.MachineLearning.CCS_STABILIZATION_FLOOR
 import static org.elasticsearch.xpack.ml.MachineLearning.DELAYED_DATA_CHECK_FREQ;
 
 public class DatafeedJobBuilder {
+
+    // A lag of a shared ingest pipeline must not start a query_delay measurement in all datafeeds of the node at once.
+    private static final int MAX_QUERY_DELAY_MEASUREMENTS_PER_NODE = 2;
 
     private final Client client;
     private final NamedXContentRegistry xContentRegistry;
@@ -59,6 +63,8 @@ public class DatafeedJobBuilder {
     // here and silently strip the cloud token from the datafeed runner's field_caps probe.
     private final Supplier<CloudCredentialManager> cloudCredentialManagerSupplier;
     private final DatafeedSearchTelemetry searchTelemetry;
+    // One builder runs on each node, so its permits are the node's.
+    private final Semaphore queryDelayMeasurementPermits = new Semaphore(MAX_QUERY_DELAY_MEASUREMENTS_PER_NODE);
 
     private volatile long delayedDataCheckFreq;
     private volatile int ccsStabilizationCycles;
@@ -285,6 +291,14 @@ public class DatafeedJobBuilder {
             annotationPersister,
             currentTimeSupplier,
             delayedDataDetector,
+            DelayedDataDetectorFactory.buildQueryDelayMeasurement(
+                job,
+                effectiveDatafeedConfig,
+                frequency.millis(),
+                parentTaskAssigningClient,
+                xContentRegistry,
+                queryDelayMeasurementPermits
+            ),
             datafeedConfig.getMaxEmptySearches(),
             datafeedConfig.getMaxConsecutiveExtractionFailures(),
             latestFinalBucketEndMs,

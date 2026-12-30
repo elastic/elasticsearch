@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 
 import java.io.InputStream;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -24,9 +25,19 @@ public record EsqlResult(
     SearchInterval searchInterval,
     Optional<InputStream> data,
     List<LinkedClusterState> linkedClusterStates,
-    long rowCount
+    long rowCount,
+    Map<Long, DataExtractor.DocCounts> docCounts
 ) implements DataExtractor.Result {
     public EsqlResult {
         linkedClusterStates = List.copyOf(Objects.requireNonNull(linkedClusterStates));
+    }
+
+    public EsqlResult(
+        SearchInterval searchInterval,
+        Optional<InputStream> data,
+        List<LinkedClusterState> linkedClusterStates,
+        long rowCount
+    ) {
+        this(searchInterval, data, linkedClusterStates, rowCount, Map.of());
     }
 }

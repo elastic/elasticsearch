@@ -1,0 +1,5 @@
+area: Machine Learning
+issues: []
+pr: 171429
+summary: Measure `query_delay` before the delayed data warning
+type: enhancement

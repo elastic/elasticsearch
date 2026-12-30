@@ -40,7 +40,9 @@ import org.elasticsearch.xpack.ml.extractor.SourceSupplier;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
@@ -72,6 +74,7 @@ class ScrollDataExtractor implements DataExtractor {
     private List<LinkedClusterState> lastLinkedClusterStates = List.of();
     private final List<String> failedClearScrollIds = new ArrayList<>();
     private boolean fullPagePending;
+    private Map<Long, DocCounts> batchDocCounts = Map.of();
     private final int scrollPageSize;
 
     ScrollDataExtractor(
@@ -141,11 +144,17 @@ class ScrollDataExtractor implements DataExtractor {
         if (hasNext() == false) {
             throw new NoSuchElementException();
         }
+        batchDocCounts = Map.of();
         Optional<InputStream> stream = tryNextStream();
         if (stream.isPresent() == false) {
             hasNext = false;
         }
-        return new DataResult(new SearchInterval(context.queryContext.start, context.queryContext.end), stream, lastLinkedClusterStates);
+        return new DataResult(
+            new SearchInterval(context.queryContext.start, context.queryContext.end),
+            stream,
+            lastLinkedClusterStates,
+            batchDocCounts
+        );
     }
 
     private Optional<InputStream> tryNextStream() throws IOException {
@@ -275,6 +284,7 @@ class ScrollDataExtractor implements DataExtractor {
         fullPagePending = hitCount == context.scrollSize;
 
         BytesStreamOutput outputStream = new BytesStreamOutput();
+        Map<Long, DocCounts> docCounts = new HashMap<>();
 
         SearchHit lastHit = hits.getAt(hits.getHits().length - 1);
         lastTimestamp = context.extractedFields.timeFieldValue(lastHit, new SourceSupplier(lastHit));
@@ -294,8 +304,11 @@ class ScrollDataExtractor implements DataExtractor {
                     }
                 }
                 hitProcessor.process(hit, sourceSupplier);
+                // A scroll sends every document in its scope, so both counts are the same.
+                docCounts.merge(context.extractedFields.timeFieldValue(hit, sourceSupplier), new DocCounts(1, 1, false), DocCounts::plus);
             }
         }
+        batchDocCounts = docCounts;
         return outputStream.bytes().streamInput();
     }
 

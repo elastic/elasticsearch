@@ -31,6 +31,12 @@ class RollupDataExtractor extends AbstractAggregationDataExtractor {
     }
 
     @Override
+    protected boolean countsDocuments() {
+        // The doc_count of a rollup bucket is not comparable with the count of the delayed data check.
+        return false;
+    }
+
+    @Override
     protected RollupSearchAction.RequestBuilder buildSearchRequest(SearchSourceBuilder searchSourceBuilder) {
         SearchRequest searchRequest = new SearchRequest().indices(context.queryContext.indices)
             .indicesOptions(context.queryContext.indicesOptions)

@@ -21,6 +21,7 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.aggregations.AggregationBuilders;
+import org.elasticsearch.search.aggregations.InternalAggregation;
 import org.elasticsearch.search.aggregations.InternalAggregations;
 import org.elasticsearch.search.aggregations.bucket.composite.CompositeAggregationBuilder;
 import org.elasticsearch.search.aggregations.bucket.composite.DateHistogramValuesSourceBuilder;
@@ -487,6 +488,43 @@ public class CompositeAggregationDataExtractorTests extends ESTestCase {
         );
     }
 
+    public void testScopeCountHistogramShouldBeOnTheFirstPageOnly() throws IOException {
+        CompositeAggregationDataExtractor extractor = new CompositeAggregationDataExtractor(
+            compositeAggregationBuilder,
+            client,
+            createContext(1000L, 4000L),
+            timingStatsReporter,
+            DatafeedSearchTelemetry.NOOP,
+            aggregatedSearchRequestBuilder
+        );
+        ArgumentCaptor<SearchRequest> searchRequestCaptor = ArgumentCaptor.forClass(SearchRequest.class);
+        InternalAggregations firstPage = createCompositeAndScopeAggs(
+            createCompositeBuckets(10),
+            Map.of("time_bucket", 1000L),
+            AggregationTestUtils.createHistogramAggregation(
+                CompositeAggregationDataExtractor.SCOPE_COUNT_AGG_NAME,
+                Arrays.asList(AggregationTestUtils.createHistogramBucket(1000L, 25), AggregationTestUtils.createHistogramBucket(3000L, 4))
+            )
+        );
+        InternalAggregations secondPage = createCompositeAndScopeAggs(createCompositeBuckets(1), null, null);
+        ActionFuture<SearchResponse> firstResponse = toActionFuture(createSearchResponse(firstPage));
+        ActionFuture<SearchResponse> secondResponse = toActionFuture(createSearchResponse(secondPage));
+        when(client.execute(eq(TransportSearchAction.TYPE), searchRequestCaptor.capture())).thenReturn(firstResponse)
+            .thenReturn(secondResponse);
+
+        DataExtractor.Result first = extractor.next();
+        DataExtractor.Result second = extractor.next();
+
+        List<SearchRequest> requests = searchRequestCaptor.getAllValues();
+        assertThat(requests.get(0).toString(), containsString(CompositeAggregationDataExtractor.SCOPE_COUNT_AGG_NAME));
+        assertThat(requests.get(1).toString().contains(CompositeAggregationDataExtractor.SCOPE_COUNT_AGG_NAME), is(false));
+        // The composite pages hold 10 documents, one for each of the 10 buckets, and the scope holds 29.
+        assertThat(first.docCounts().values().stream().mapToLong(DataExtractor.DocCounts::sent).sum(), equalTo(10L));
+        assertThat(first.docCounts().values().stream().mapToLong(DataExtractor.DocCounts::inScope).sum(), equalTo(29L));
+        assertThat(second.docCounts().values().stream().mapToLong(DataExtractor.DocCounts::sent).sum(), equalTo(1L));
+        assertThat(second.docCounts().values().stream().mapToLong(DataExtractor.DocCounts::inScope).sum(), equalTo(0L));
+    }
+
     public void testExtractionSetsProjectRouting() throws IOException {
         List<InternalComposite.InternalBucket> buckets = Collections.singletonList(
             createCompositeBucket(
@@ -550,6 +588,22 @@ public class CompositeAggregationDataExtractorTests extends ESTestCase {
             );
         }
         return buckets;
+    }
+
+    private InternalAggregations createCompositeAndScopeAggs(
+        List<InternalComposite.InternalBucket> buckets,
+        Map<String, Object> afterKey,
+        InternalAggregation scopeCount
+    ) {
+        InternalComposite compositeAggregation = mock(InternalComposite.class);
+        when(compositeAggregation.getName()).thenReturn("buckets");
+        when(compositeAggregation.afterKey()).thenReturn(afterKey);
+        when(compositeAggregation.getBuckets()).thenReturn(buckets);
+        List<InternalAggregation> aggs = new ArrayList<>(List.of(compositeAggregation));
+        if (scopeCount != null) {
+            aggs.add(scopeCount);
+        }
+        return AggregationTestUtils.createAggs(aggs);
     }
 
     private CompositeAggregationDataExtractorContext createContext(long start, long end) {

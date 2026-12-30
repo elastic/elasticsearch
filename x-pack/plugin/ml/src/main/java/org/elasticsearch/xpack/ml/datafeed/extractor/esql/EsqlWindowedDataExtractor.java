@@ -26,8 +26,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 
@@ -117,17 +119,42 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
                 emptyWindowsSinceProbe = 0;
             }
             // A window at its minimum length that reaches the row limit is posted in part.
-            if (documents.size() >= rowLimit) {
+            boolean truncated = documents.size() >= rowLimit;
+            if (truncated) {
                 // Windows are posted in time order, so the interval grows to the end of the latest truncated window.
                 incompleteInterval = Optional.of(
                     incompleteInterval.map(first -> new SearchInterval(first.startMs(), window.endMs())).orElse(window)
                 );
             }
-            return new EsqlResult(window, toStream(documents), linkedClusterStates, documents.size());
+            return new EsqlResult(
+                window,
+                toStream(documents),
+                linkedClusterStates,
+                documents.size(),
+                docCounts(window, documents, truncated)
+            );
         }
         // A cancelled read drops its rows, so it covers no bucket. Otherwise the summary found no rows in the range.
         SearchInterval covered = new SearchInterval(context.start(), cancelled ? context.start() : context.end());
         return new EsqlResult(covered, Optional.empty(), linkedClusterStates, 0);
+    }
+
+    /**
+     * Every row counts as the summary count of its bucket, for the documents in scope and the documents sent.
+     * The buckets of a truncated window are incomplete.
+     */
+    private Map<Long, DocCounts> docCounts(SearchInterval window, List<BucketDocument> documents, boolean truncated) {
+        Map<Long, DocCounts> counts = new HashMap<>();
+        for (BucketDocument document : documents) {
+            counts.merge(document.bucket() * bucketSpanMs, new DocCounts(document.count(), document.count(), false), DocCounts::plus);
+        }
+        if (truncated) {
+            for (long bucketStart = Math.floorDiv(window.startMs(), bucketSpanMs) * bucketSpanMs; bucketStart < window
+                .endMs(); bucketStart += bucketSpanMs) {
+                counts.merge(bucketStart, DocCounts.incompleteOnly(), DocCounts::plus);
+            }
+        }
+        return counts;
     }
 
     /**
@@ -209,6 +236,10 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
         List<? extends ColumnInfo> columns = response.columns();
         EsqlDataExtractor.checkRequiredColumns(columns, context);
         Iterator<Object> times = response.column(EsqlToJsonProcessor.indexOfColumn(columns, context.timeField())).iterator();
+        String countField = context.requiredSummaryCountField();
+        Iterator<Object> summaryCounts = countField == null
+            ? null
+            : response.column(EsqlToJsonProcessor.indexOfColumn(columns, countField)).iterator();
         var timeWindow = new EsqlToJsonProcessor.TimeWindow(context.jobId(), context.timeField(), window.startMs(), window.endMs());
         ByteArrayOutputStream scratch = new ByteArrayOutputStream();
         List<BucketDocument> documents = new ArrayList<>();
@@ -218,7 +249,8 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
                 Object time = times.next();
                 processor.process(rows.next(), time);
                 long bucket = Math.floorDiv(EsqlDatafeedColumnValues.toEpochMillis(time), bucketSpanMs);
-                documents.add(new BucketDocument(bucket, scratch.toByteArray()));
+                long count = summaryCounts == null ? 1L : summaryCounts.next() instanceof Number n ? n.longValue() : 0L;
+                documents.add(new BucketDocument(bucket, scratch.toByteArray(), count));
                 scratch.reset();
             }
         }
@@ -227,7 +259,7 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
         return documents;
     }
 
-    private record BucketDocument(long bucket, byte[] json) {}
+    private record BucketDocument(long bucket, byte[] json, long count) {}
 
     private static Optional<InputStream> toStream(List<BucketDocument> documents) throws IOException {
         if (documents.isEmpty()) {

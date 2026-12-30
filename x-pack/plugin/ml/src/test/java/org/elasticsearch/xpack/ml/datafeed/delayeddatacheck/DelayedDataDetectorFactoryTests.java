@@ -26,9 +26,12 @@ import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlBucketEventCounter
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
+import java.util.concurrent.Semaphore;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.Mockito.mock;
 
 public class DelayedDataDetectorFactoryTests extends ESTestCase {
@@ -114,6 +117,27 @@ public class DelayedDataDetectorFactoryTests extends ESTestCase {
         );
         SearchBucketEventCounter counter = (SearchBucketEventCounter) detector.getBucketEventCounter();
         assertThat(counter.getIndicesOptions().resolveCrossProjectIndexExpression(), equalTo(false));
+    }
+
+    public void testMeasurementShouldBeBuiltForBucketSpansBelowOneHourWithTheCheckEnabled() {
+        DatafeedConfig enabled = createDatafeed(true, null);
+        long frequencyMs = TimeValue.timeValueMinutes(1).millis();
+
+        assertThat(buildMeasurement(createJob(TimeValue.timeValueMinutes(15)), enabled, frequencyMs), notNullValue());
+        assertThat(buildMeasurement(createJob(TimeValue.timeValueMinutes(59)), enabled, frequencyMs), notNullValue());
+        assertThat(buildMeasurement(createJob(TimeValue.timeValueHours(1)), enabled, frequencyMs), nullValue());
+        assertThat(buildMeasurement(createJob(TimeValue.timeValueMinutes(15)), createDatafeed(false, null), frequencyMs), nullValue());
+    }
+
+    private QueryDelayMeasurement buildMeasurement(Job job, DatafeedConfig datafeedConfig, long frequencyMs) {
+        return DelayedDataDetectorFactory.buildQueryDelayMeasurement(
+            job,
+            datafeedConfig,
+            frequencyMs,
+            mock(Client.class),
+            xContentRegistry(),
+            new Semaphore(2)
+        );
     }
 
     private Job createJob(TimeValue bucketSpan) {

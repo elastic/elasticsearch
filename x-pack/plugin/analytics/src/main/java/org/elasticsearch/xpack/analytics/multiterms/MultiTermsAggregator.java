@@ -47,6 +47,7 @@ import org.elasticsearch.search.aggregations.bucket.terms.TermsAggregator;
 import org.elasticsearch.search.aggregations.support.AggregationContext;
 import org.elasticsearch.search.aggregations.support.ValuesSource;
 import org.elasticsearch.search.aggregations.support.ValuesSourceConfig;
+import org.elasticsearch.search.profile.aggregation.ProfilingAggregator;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -144,7 +145,8 @@ class MultiTermsAggregator extends DeferableBucketAggregator {
 
     @Override
     protected boolean shouldDefer(Aggregator aggregator) {
-        return collectMode == SubAggCollectionMode.BREADTH_FIRST && aggsUsedForSorting.contains(aggregator) == false;
+        return collectMode == SubAggCollectionMode.BREADTH_FIRST
+            && aggsUsedForSorting.contains(ProfilingAggregator.unwrap(aggregator)) == false;
     }
 
     List<TermValues> termValuesList(LeafReaderContext ctx) throws IOException {

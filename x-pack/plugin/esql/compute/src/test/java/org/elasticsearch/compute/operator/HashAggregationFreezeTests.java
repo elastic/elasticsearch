@@ -9,6 +9,7 @@ package org.elasticsearch.compute.operator;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
@@ -20,6 +21,7 @@ import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.spill.CreditBreaker;
 import org.elasticsearch.compute.test.CannedSourceOperator;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.compute.test.TestDriverFactory;
@@ -329,6 +331,173 @@ public class HashAggregationFreezeTests extends ComputeTestCase {
             PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
             store.shutdown(shutdown);
             releaseUntilDone(store, shutdown);
+        }
+    }
+
+    /**
+     * What the final stage keeps on its driver's credit between pages. Nothing while it is not armed: the query holds
+     * under half its budget, and the stage must cost what it costs without a scope. Once another operator of the query
+     * holds half the budget the stage is armed, and keeps what a page may add reserved from page to page rather than
+     * reserving and returning it around each: pages that grow nothing leave the credit as it was, at no more than the
+     * estimate of the largest page, and the end of the input gives it back.
+     */
+    public void testReservationKeptWhileArmed() throws Exception {
+        List<ElementType> keys = List.of(ElementType.LONG);
+        int rowsPerPage = between(50, 500);
+        int pages = between(8, 12);
+        // every page carries the same groups: the pages after the first grow nothing
+        List<List<Object>> rows = new ArrayList<>();
+        for (int page = 0; page < pages; page++) {
+            for (int r = 0; r < rowsPerPage; r++) {
+                rows.add(List.of((long) r, randomIntBetween(-1_000_000, 1_000_000)));
+            }
+        }
+        MemorySpillStore store = new MemorySpillStore(
+            MemorySpillStore.Completion.INLINE,
+            null,
+            Long.MAX_VALUE,
+            "test.spill",
+            new Random(randomLong())
+        );
+        long budget = ByteSizeValue.ofMb(64).getBytes();
+        try {
+            Map<List<Object>, Long> unarmed = null;
+            for (boolean armed : new boolean[] { false, true }) {
+                DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(budget), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+                Stages stages = stages(keys);
+                List<Page> partials = partials(() -> spillingDriverContext(ctx), stages, rows, rowsPerPage);
+                assertThat(partials, hasSize(pages));
+                CircuitBreaker query = ctx.queryScope().breaker();
+                CreditBreaker credit = ctx.queryView();
+                // what the rest of the query holds: the pressure that arms the stage, or none
+                long others = armed ? budget / 2 : 0;
+                query.addWithoutBreaking(others);
+                List<Page> results = new ArrayList<>();
+                try (Operator op = stages.last().get(ctx)) {
+                    long largestEstimate = 0;
+                    for (int p = 0; p < pages; p++) {
+                        largestEstimate = Math.max(largestEstimate, 2 * partials.get(p).ramBytesUsedByBlocks());
+                        op.addInput(partials.get(p));
+                        assertTrue(op.needsInput());
+                        if (armed == false) {
+                            assertThat("nothing is reserved until the stage is armed", credit.credit(), equalTo(0L));
+                        } else if (p >= pages / 2) {
+                            // the first pages grow the groups and warm the driver's local breaker; the rest grow nothing
+                            assertThat("page [" + p + "] left the reservation whole", credit.credit(), equalTo(largestEstimate));
+                        }
+                        assertThat("at most the estimate is held", credit.credit(), lessThanOrEqualTo(largestEstimate));
+                    }
+                    op.finish();
+                    assertThat("the end of the input returns the reservation", credit.credit(), equalTo(0L));
+                    Page page;
+                    while ((page = op.getOutput()) != null) {
+                        results.add(page);
+                    }
+                    assertTrue(op.isFinished());
+                    assertNull("the budget was never crossed", freezeOf(op.status()));
+                } finally {
+                    query.addWithoutBreaking(-others);
+                }
+                Map<List<Object>, Long> sums = sums(results, stages.k());
+                if (armed) {
+                    assertThat(sums, equalTo(unarmed));
+                } else {
+                    unarmed = sums;
+                }
+            }
+        } finally {
+            closeSpillingScopes();
+            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+            store.shutdown(shutdown);
+            shutdown.get(30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * The breaker refuses what an armed stage lacks for a page: that is the freeze, at the safe point before the page,
+     * and not a failure of the query. The groups of the pages before it stay, the page's new groups go to a run, and
+     * the result is the resident run's.
+     */
+    public void testRefusedReservationFreezes() throws Exception {
+        List<ElementType> keys = List.of(ElementType.LONG);
+        int rowsPerPage = 8000;
+        List<List<Object>> rows = new ArrayList<>();
+        // the first page's few groups are the frozen ones; half the second page's rows are groups of their own
+        for (int r = 0; r < rowsPerPage; r++) {
+            rows.add(List.of((long) (r % 10), randomIntBetween(-1_000_000, 1_000_000)));
+        }
+        for (int r = 0; r < rowsPerPage; r++) {
+            rows.add(List.of((long) (r % 2 == 0 ? r % 10 : 100 + r), randomIntBetween(-1_000_000, 1_000_000)));
+        }
+        Map<List<Object>, Long> expected = runChain(
+            this::residentDriverContext,
+            residentDriverContext(),
+            keys,
+            rows,
+            rowsPerPage,
+            Freeze.NONE
+        );
+        MemorySpillStore store = new MemorySpillStore(
+            MemorySpillStore.Completion.INLINE,
+            null,
+            Long.MAX_VALUE,
+            "test.spill",
+            new Random(randomLong())
+        );
+        long limit = ByteSizeValue.ofMb(64).getBytes();
+        // a budget the query gets half way to and never crosses: the breaker's limit comes first
+        long budget = ByteSizeValue.ofMb(100).getBytes();
+        List<Page> results = new ArrayList<>();
+        try {
+            DriverContext ctx = spillingDriverContext(
+                blockFactory(ByteSizeValue.ofBytes(limit)),
+                ByteSizeValue.ofBytes(budget),
+                0,
+                store,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE
+            );
+            Stages stages = stages(keys);
+            List<Page> partials = partials(() -> spillingDriverContext(ctx), stages, rows, rowsPerPage);
+            assertThat(partials, hasSize(2));
+            CircuitBreaker query = ctx.queryScope().breaker();
+            long others = budget / 2;
+            query.addWithoutBreaking(others);
+            HashAggregationOperator.FreezeStatus freeze;
+            try (Operator op = stages.last().get(ctx)) {
+                op.addInput(partials.get(0));
+                assertNull("the first page is resident", freezeOf(op.status()));
+                // room to route the second page, and not for the twice its size the stage would reserve
+                long squeeze = limit - query.getUsed() - partials.get(1).ramBytesUsedByBlocks() * 3 / 2;
+                query.addWithoutBreaking(squeeze);
+                try {
+                    op.addInput(partials.get(1));
+                } finally {
+                    query.addWithoutBreaking(-squeeze);
+                }
+                op.finish();
+                int rounds = 0;
+                while (op.isFinished() == false) {
+                    assertThat("the operator makes progress", ++rounds, lessThanOrEqualTo(10_000));
+                    assertTrue("an inline store never blocks", op.isBlocked().listener().isDone());
+                    Page page = op.getOutput();
+                    if (page != null) {
+                        results.add(page);
+                    }
+                }
+                freeze = freezeOf(op.status());
+            } finally {
+                query.addWithoutBreaking(-others);
+            }
+            assertNotNull("the stage froze", freeze);
+            assertThat("on the first page's groups", freeze.groupsFrozen(), equalTo(10L));
+            assertThat("the second page's new groups went to a run", freeze.rowsSpilled(), equalTo((long) rowsPerPage / 2));
+            assertThat(sums(results, stages.k()), equalTo(expected));
+        } finally {
+            Releasables.close(results);
+            closeSpillingScopes();
+            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+            store.shutdown(shutdown);
+            shutdown.get(30, TimeUnit.SECONDS);
         }
     }
 

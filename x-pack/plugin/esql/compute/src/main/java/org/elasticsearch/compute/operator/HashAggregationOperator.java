@@ -437,6 +437,11 @@ public class HashAggregationOperator implements Operator {
     /** The overflow and the replay, present exactly when {@link #scope} is. */
     @Nullable
     private final SpillReplay spill;
+    /** The driver's credit, which an armed operator keeps a page's growth reserved on; null without {@link #scope}. */
+    @Nullable
+    private final CreditBreaker credit;
+    /** Whether this operator reserved on {@link #credit} and has not given the rest back. */
+    private boolean reserved;
     private final int depth;
     private final int seed;
     /** The groups present at the freeze: a looked-up id outside this set is a key the hash reserved, not one it holds. */
@@ -551,6 +556,7 @@ public class HashAggregationOperator implements Operator {
             this.spill = this.scope == null
                 ? null
                 : new SpillReplay(driverContext, this.scope, new ReplayHost(), "hash-aggregation", depth, seed);
+            this.credit = this.scope == null ? null : driverContext.queryView();
             success = true;
         } finally {
             if (success == false) {
@@ -789,6 +795,7 @@ public class HashAggregationOperator implements Operator {
                     this.pendingInputPage = null;
                 }
                 if (finished) {
+                    releaseReserve();
                     emit();
                     out = nextOutputPage();
                 }
@@ -822,6 +829,7 @@ public class HashAggregationOperator implements Operator {
         finished = true;
         // a page held for the writer has rows of the frozen groups to merge first: the route emits once it has gone
         if (pendingInputPage == null && held == null) {
+            releaseReserve();
             emit();
         }
         if (spill != null) {
@@ -1073,6 +1081,7 @@ public class HashAggregationOperator implements Operator {
     public void close() {
         Releasable heldRelease = held == null ? () -> {} : held::releaseBlocks;
         Releasables.close(
+            this::releaseReserve,
             blockHash,
             () -> Releasables.close(aggregators),
             output,
@@ -1112,61 +1121,82 @@ public class HashAggregationOperator implements Operator {
     }
 
     /**
-     * The input path under a scope that spills: resident until the query would cross its budget, or the reservation
-     * before a page fails with headroom in hand, then frozen. After the freeze a row of a group the hash holds merges
-     * into it, a row of any other group goes to a partition's run.
+     * The input path under a scope that spills: resident until the operator, armed, finds at the safe point before a
+     * page that the query would cross its budget or that the breaker refuses what the page may add, then frozen. After
+     * the freeze a row of a group the hash holds merges into it, a row of any other group goes to a partition's run.
      */
     private void addInputSpilling(Page page) {
         // the page is the operator's from here on: a throw before it was admitted, routed or held releases it
         boolean handedOver = false;
         try {
-            spill.checkSpillFailure();
             if (spill.frozen()) {
-                handedOver = true;
-                routeOrHold(page);
-                return;
-            }
-            spill.maybeAcquireHeadroom();
-            spill.resolveHeadroom();
-            CreditBreaker view = null;
-            // until headroom is in hand the operator could not freeze, so the page goes in as it does without a scope:
-            // no estimate, no reservation, and a trip fails the query as it does today
-            if (spill.mayFreeze()) {
-                // what a page may add: its keys and their states, about the page itself again
-                long estimate = 2 * page.ramBytesUsedByBlocks();
-                if (spill.shouldFreeze(estimate)) {
-                    freeze("the query would cross its budget");
-                    handedOver = true;
-                    routeOrHold(page);
-                    return;
-                }
-                // the reservation before the page is the backstop at a safe point: it fails here, with the hash and
-                // the states untouched, rather than in the middle of the page, and that failure is the freeze
-                view = driverContext.queryView();
-                if (view != null) {
-                    try {
-                        view.reserve(estimate, "hash aggregation page");
-                    } catch (CircuitBreakingException e) {
-                        freeze("the reservation before the page failed");
-                        handedOver = true;
-                        routeOrHold(page);
-                        return;
-                    }
-                }
-            }
-            try {
+                // only a frozen operator appends, so only one has a failed append to learn of
+                spill.checkSpillFailure();
+            } else if (freezeBeforePage(page) == false) {
                 handedOver = true;
                 addInputResident(page);
-            } finally {
-                if (view != null) {
-                    view.releaseReserve();
-                }
+                return;
             }
+            handedOver = true;
+            routeOrHold(page);
         } catch (RuntimeException e) {
             if (handedOver == false) {
                 page.releaseBlocks();
             }
             throw e;
+        }
+    }
+
+    /**
+     * The safe point before a page while the groups are resident; true when the operator froze at it. Until the
+     * operator is armed, see {@link QueryScope#mayArm}, it asks that one question and the page goes in as it does
+     * without a scope: no estimate, no reservation, and a trip fails the query as it does today. Once armed it keeps
+     * what a page may add reserved on the driver's credit, across pages: a page that grows nothing leaves the
+     * reservation whole, which the next page learns from one read, and only what the state grew by is charged again.
+     * So an armed driver holds at most that estimate beyond what it uses. The query crossing its budget with the
+     * charge, or the breaker refusing it, is the freeze: here, with the hash and the states untouched, rather than a
+     * failure in the middle of the page.
+     */
+    private boolean freezeBeforePage(Page page) {
+        spill.maybeAcquireHeadroom();
+        spill.resolveHeadroom();
+        if (spill.mayFreeze() == false) {
+            return false;
+        }
+        // what a page may add: its keys and their states, about the page itself again
+        long estimate = 0;
+        for (int b = 0; b < page.getBlockCount(); b++) {
+            estimate += 2 * page.getBlock(b).ramBytesUsed();
+        }
+        // the reservation is part of what the query holds, so only what it lacks is new to the budget and the breaker
+        long missing = credit == null ? estimate : estimate - credit.credit();
+        if (missing <= 0) {
+            return false;
+        }
+        if (spill.shouldFreeze(missing)) {
+            freeze("the query would cross its budget");
+            return true;
+        }
+        if (credit != null) {
+            try {
+                credit.reserve(missing, "hash aggregation page");
+                reserved = true;
+            } catch (CircuitBreakingException e) {
+                freeze("the reservation before the page failed");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Gives back what this operator reserved and no page consumed: at the freeze, after which no page grows the groups,
+     * when the input ends and at the close.
+     */
+    private void releaseReserve() {
+        if (reserved) {
+            reserved = false;
+            credit.releaseReserve();
         }
     }
 
@@ -1187,6 +1217,8 @@ public class HashAggregationOperator implements Operator {
         PagedBytesBuilder row = new PagedBytesBuilder(blockFactory.bigArrays().recycler(), blockFactory.breaker(), "group-key-encoder", 64);
         keyEncoder = new GroupKeyEncoder(channels, types, row);
         spill.freeze(reason, groupsFrozen);
+        // after the frozen set and the encoder, which a reservation the breaker would not extend still paid for
+        releaseReserve();
     }
 
     private void routeOrHold(Page page) {

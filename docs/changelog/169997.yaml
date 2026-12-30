@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169997
+summary: Build ordinal blocks for sparse ordinals
+type: enhancement

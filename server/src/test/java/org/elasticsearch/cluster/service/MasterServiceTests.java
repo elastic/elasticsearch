@@ -1776,15 +1776,15 @@ public class MasterServiceTests extends ESTestCase {
                 safeAwait(latch);
             }
 
-            // check that we timeout if commit took too long
-            {
+            // A zero or expired timeout must notify at commit, before the master applies the state.
+            for (var ackTimeout : List.of(TimeValue.ZERO, TimeValue.timeValueMillis(scaledRandomIntBetween(1, 100000)))) {
                 final CountDownLatch latch = new CountDownLatch(2);
 
-                final TimeValue ackTimeout = TimeValue.timeValueMillis(scaledRandomIntBetween(0, 100000));
-
                 publisherRef.set((clusterChangedEvent, publishListener, ackListener) -> {
-                    publishListener.onResponse(null);
+                    assertEquals(2L, latch.getCount());
                     ackListener.onCommit(TimeValue.timeValueMillis(ackTimeout.millis() + randomInt(100)));
+                    assertEquals(1L, latch.getCount());
+                    publishListener.onResponse(null);
                     ackListener.onNodeAck(node1, null);
                     ackListener.onNodeAck(node2, null);
                     ackListener.onNodeAck(node3, null);

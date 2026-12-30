@@ -3311,13 +3311,17 @@ public class ComputeService {
         QueryScheduler.QueryPart computePart = admittedPart != null
             ? admittedPart
             : searchService.queryScheduler().part(context.queryId(), task.getId());
+        // The compute's lease on its spill scope, once it has one, for the failure below to release.
+        Releasable openedLease = null;
 
         try {
             BigArrays queryBigArrays = computePart.bigArrays(bigArrays);
             BlockFactory queryBlockFactory = blockFactory.newQueryFactory(computePart.breaker(), queryBigArrays);
             // The compute's own scope, over the query's factory, so that what it allocates is charged to the query like the
             // rest of the compute; null unless spilling is on. The test pragmas replace the setting's budget and the
-            // own-state minimum. Every path from here on completes the wrapped listener, which releases the lease.
+            // own-state minimum. What ends the compute releases the lease, next to the part: the completion of the drivers,
+            // or the failure below when none ran. The listener is not wrapped to do that: wrapped, it is no
+            // ComputeCompletionListener any more, and a compute that fails would not report what its drivers did.
             final QueryScope.Lease computeLease = spillScopes.open(
                 context.queryId(),
                 queryBlockFactory,
@@ -3325,9 +3329,7 @@ public class ComputeService {
                 computePart,
                 context.configuration().pragmas()
             );
-            if (computeLease != null) {
-                listener = ActionListener.runAfter(listener, computeLease::close);
-            }
+            openedLease = computeLease;
             final QueryScope queryScope = computeLease == null ? null : computeLease.scope();
             var workerThreadPool = transportService.getThreadPool();
             int esqlWorkerPoolSize = workerThreadPool.info(EsqlPlugin.computePool()).getMax();
@@ -3570,7 +3572,8 @@ public class ComputeService {
                     }
                 }
                 sinkStopHooks.close();
-                try (computePart) {
+                // the drivers first, then the scope they spilled to, then the part that counts the query's memory
+                try (computePart; computeLease) {
                     Releasables.close(drivers);
                 }
             }));
@@ -3581,6 +3584,7 @@ public class ComputeService {
             // no driver ran, but preparing them took time and may have charged the query's breaker
             chargeRunningSoFar(context.queryLoad());
             long peakMemoryBytes = computePart.peakMemoryBytes();
+            Releasables.close(openedLease);
             computePart.close();
             if (context.description().equals(DATA_DESCRIPTION)) {
                 Releasables.close(context.searchContexts().iterable());

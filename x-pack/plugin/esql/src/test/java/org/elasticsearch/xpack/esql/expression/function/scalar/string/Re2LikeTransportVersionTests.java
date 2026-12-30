@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.RLike;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.Re2Like;
 
+import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
@@ -77,11 +78,12 @@ public class Re2LikeTransportVersionTests extends ESTestCase {
      * matching them on an older node would select other series, or fail there.
      */
     public void testRefusesPatternTheSyntaxesReadDifferently() {
-        String regex = randomFrom("a~b", "a&b", "a@", "<1-5>", "\"a\"", "(?:a|b)c");
-        Re2Like re2Like = new Re2Like(Source.EMPTY, getFieldAttribute("label"), new Re2Pattern(regex));
-        TransportVersion version = TransportVersionUtils.randomVersionNotSupporting(ESQL_RE2_LIKE);
-        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> re2Like.forTransportVersion(version));
-        assertThat(e.getMessage(), containsString("[" + regex + "] can't be matched until every node is upgraded"));
+        for (String regex : List.of("a~b", "a&b", "a@", "<1-5>", "\"a\"", "(?:a|b)c")) {
+            Re2Like re2Like = new Re2Like(Source.EMPTY, getFieldAttribute("label"), new Re2Pattern(regex));
+            TransportVersion version = TransportVersionUtils.randomVersionNotSupporting(ESQL_RE2_LIKE);
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> re2Like.forTransportVersion(version));
+            assertThat(e.getMessage(), containsString("[" + regex + "] can't be matched until every node is upgraded"));
+        }
     }
 
     /**

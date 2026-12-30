@@ -312,6 +312,9 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
             throw new IllegalArgumentException("maximum hash size [" + MAX_SIZE + "] exceeded");
         }
         ensureKeyCapacity(Math.toIntExact(needed));
+        if (seenNull) {
+            ensureNullCapacity(Math.toIntExact(needed));
+        }
         if (smallCore != null) {
             for (int i = 0; i < length; i++) {
                 final int id = add2(w0s[i], w1s[i], 0L);
@@ -688,6 +691,9 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
         }
         final int pagesNeeded = ((minEntries - 1) >>> ENTRIES_PER_PAGE_SHIFT) + 1;
         if (useLongNullMask) {
+            if (nullLongPages != null && pagesNeeded <= nullLongPages.length && nullLongPages[pagesNeeded - 1] != null) {
+                return;
+            }
             if (nullLongPages == null) {
                 final long outerBytes = RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) pagesNeeded
                     * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
@@ -733,6 +739,9 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
                 }
             }
         } else {
+            if (nullBytePages != null && pagesNeeded <= nullBytePages.length && nullBytePages[pagesNeeded - 1] != null) {
+                return;
+            }
             if (nullBytePages == null) {
                 final long outerBytes = RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) pagesNeeded
                     * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
@@ -1133,6 +1142,10 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
         }
 
         int addImpl(long[] key, int off, long nullMask, long hash) {
+            return addImpl(key, off, nullMask, hash, false, seenNull);
+        }
+
+        private int addImpl(long[] key, int off, long nullMask, long hash, boolean preSized, boolean trackNulls) {
             final byte ctrl = control(hash);
             final int storedHash = storedHash(hash);
             int group = storedHash & mask;
@@ -1154,9 +1167,11 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
                 if (empty != 0) {
                     final int insertSlot = (group + Long.numberOfTrailingZeros(empty)) & mask;
                     final int id = size;
-                    ensureKeyCapacity(id + 1);
-                    if (seenNull) {
-                        ensureNullCapacity(id + 1);
+                    if (preSized == false) {
+                        ensureKeyCapacity(id + 1);
+                        if (trackNulls) {
+                            ensureNullCapacity(id + 1);
+                        }
                     }
                     storeKey(id, key, off, nullMask);
                     final long packed = ((long) id << 32) | Integer.toUnsignedLong(storedHash);
@@ -1171,6 +1186,10 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
         }
 
         int addImpl2(long w0, long w1, long nullMask, long hash) {
+            return addImpl2(w0, w1, nullMask, hash, false, seenNull);
+        }
+
+        private int addImpl2(long w0, long w1, long nullMask, long hash, boolean preSized, boolean trackNulls) {
             final byte ctrl = control(hash);
             final int storedHash = storedHash(hash);
             int group = storedHash & mask;
@@ -1192,9 +1211,11 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
                 if (empty != 0) {
                     final int insertSlot = (group + Long.numberOfTrailingZeros(empty)) & mask;
                     final int id = size;
-                    ensureKeyCapacity(id + 1);
-                    if (seenNull) {
-                        ensureNullCapacity(id + 1);
+                    if (preSized == false) {
+                        ensureKeyCapacity(id + 1);
+                        if (trackNulls) {
+                            ensureNullCapacity(id + 1);
+                        }
                     }
                     storeKey2(id, w0, w1, nullMask);
                     final long packed = ((long) id << 32) | Integer.toUnsignedLong(storedHash);
@@ -1209,6 +1230,7 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
         }
 
         void batchAdd2(long[] w0s, long[] w1s, int[] ids, int length) {
+            final boolean trackNulls = seenNull;
             int offset = 0;
             long dummy = 0;
             while (offset < length) {
@@ -1226,7 +1248,7 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
                 }
                 for (int i = 0; i < chunkSize; i++) {
                     final int idx = offset + i;
-                    final int id = addImpl2(w0s[idx], w1s[idx], 0L, batchHashes[i]);
+                    final int id = addImpl2(w0s[idx], w1s[idx], 0L, batchHashes[i], true, trackNulls);
                     ids[idx] = id >= 0 ? id : -1 - id;
                 }
                 offset += chunkSize;
@@ -1235,6 +1257,7 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
         }
 
         void batchAdd(long[] keys, long[] nullMasks, int[] ids, int length) {
+            final boolean trackNulls = seenNull;
             int offset = 0;
             long dummy = 0;
             while (offset < length) {
@@ -1254,7 +1277,7 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
                 for (int i = 0; i < chunkSize; i++) {
                     final int idx = offset + i;
                     final long nm = nullMasks == null ? 0L : nullMasks[idx];
-                    final int id = addImpl(keys, idx * wordCount, nm, batchHashes[i]);
+                    final int id = addImpl(keys, idx * wordCount, nm, batchHashes[i], true, trackNulls);
                     ids[idx] = id >= 0 ? id : -1 - id;
                 }
                 offset += chunkSize;

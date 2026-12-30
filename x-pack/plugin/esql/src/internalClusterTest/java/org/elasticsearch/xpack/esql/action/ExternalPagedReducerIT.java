@@ -2247,29 +2247,29 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
                 String label = "pattern=" + patternSuffixes[pi] + " detection=" + detection;
 
                 String ds = registerColdDataset(dsPrefix + "_keep_sort", root, patternSuffixes[pi], opts);
-                CountingStorageProvider.reset();
-                CountingStorageProvider.listPageSize(PAGE_SIZE);
-                try (EsqlQueryResponse r = query(coordinator, "FROM " + ds + " | KEEP p, id | SORT p", pagedReducers())) {
-                    assertThat(label + " KEEP+SORT p", getValuesList(r), equalTo(allRowsByP));
-                }
+                assertThat(
+                    label + " KEEP+SORT p",
+                    queryColdPaged(coordinator, "FROM " + ds + " | KEEP p, id | SORT p", label + " KEEP+SORT"),
+                    equalTo(allRowsByP)
+                );
                 ds = registerColdDataset(dsPrefix + "_topn", root, patternSuffixes[pi], opts);
-                CountingStorageProvider.reset();
-                CountingStorageProvider.listPageSize(PAGE_SIZE);
-                try (EsqlQueryResponse r = query(coordinator, "FROM " + ds + " | SORT p DESC | LIMIT 2 | KEEP p, id", pagedReducers())) {
-                    assertThat(label + " TopN p", getValuesList(r), equalTo(List.of(List.of(6, 6), List.of(5, 5))));
-                }
+                assertThat(
+                    label + " TopN p",
+                    queryColdPaged(coordinator, "FROM " + ds + " | SORT p DESC | LIMIT 2 | KEEP p, id", label + " TopN"),
+                    equalTo(List.of(List.of(6, 6), List.of(5, 5)))
+                );
                 ds = registerColdDataset(dsPrefix + "_where", root, patternSuffixes[pi], opts);
-                CountingStorageProvider.reset();
-                CountingStorageProvider.listPageSize(PAGE_SIZE);
-                try (EsqlQueryResponse r = query(coordinator, "FROM " + ds + " | WHERE p == 5 | KEEP p, id", pagedReducers())) {
-                    assertThat(label + " WHERE p==5", getValuesList(r), equalTo(List.of(List.of(5, 5))));
-                }
+                assertThat(
+                    label + " WHERE p + id == 10",
+                    queryColdPaged(coordinator, "FROM " + ds + " | WHERE p + id == 10 | KEEP p, id", label + " WHERE"),
+                    equalTo(List.of(List.of(5, 5)))
+                );
                 ds = registerColdDataset(dsPrefix + "_stats", root, patternSuffixes[pi], opts);
-                CountingStorageProvider.reset();
-                CountingStorageProvider.listPageSize(PAGE_SIZE);
-                try (EsqlQueryResponse r = query(coordinator, "FROM " + ds + " | STATS c = COUNT(p), n = COUNT(*)", pagedReducers())) {
-                    assertThat(label + " STATS COUNT(p)", getValuesList(r), equalTo(List.of(List.of(6L, 6L))));
-                }
+                assertThat(
+                    label + " STATS COUNT(p)",
+                    queryColdEagerStats(coordinator, "FROM " + ds + " | STATS c = COUNT(p), n = COUNT(*)", label + " STATS"),
+                    equalTo(List.of(List.of(6L, 6L)))
+                );
                 awaitRequestBreakerZero(coordinator);
             }
         }
@@ -2284,23 +2284,23 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         }
         Map<String, Object> mixedOpts = Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1);
         String mixedDs = registerColdDataset("hive_past_sample_mixed_keep_sort", mixedRoot, "/*/*.csv", mixedOpts);
-        CountingStorageProvider.reset();
-        CountingStorageProvider.listPageSize(PAGE_SIZE);
-        try (EsqlQueryResponse r = query(coordinator, "FROM " + mixedDs + " | KEEP id, p | SORT id", pagedReducers())) {
-            assertThat("mixed KEEP+SORT", getValuesList(r), equalTo(Arrays.asList(List.of(1, 1), List.of(2, 2), Arrays.asList(3, null))));
-        }
+        assertThat(
+            "mixed KEEP+SORT",
+            queryColdPaged(coordinator, "FROM " + mixedDs + " | KEEP id, p | SORT id", "mixed KEEP+SORT"),
+            equalTo(Arrays.asList(List.of(1, 1), List.of(2, 2), Arrays.asList(3, null)))
+        );
         mixedDs = registerColdDataset("hive_past_sample_mixed_where", mixedRoot, "/*/*.csv", mixedOpts);
-        CountingStorageProvider.reset();
-        CountingStorageProvider.listPageSize(PAGE_SIZE);
-        try (EsqlQueryResponse r = query(coordinator, "FROM " + mixedDs + " | WHERE p == 2 | KEEP id, p", pagedReducers())) {
-            assertThat("mixed WHERE p==2", getValuesList(r), equalTo(List.of(List.of(2, 2))));
-        }
+        assertThat(
+            "mixed WHERE p + id == 4",
+            queryColdPaged(coordinator, "FROM " + mixedDs + " | WHERE p + id == 4 | KEEP id, p", "mixed WHERE"),
+            equalTo(List.of(List.of(2, 2)))
+        );
         mixedDs = registerColdDataset("hive_past_sample_mixed_stats", mixedRoot, "/*/*.csv", mixedOpts);
-        CountingStorageProvider.reset();
-        CountingStorageProvider.listPageSize(PAGE_SIZE);
-        try (EsqlQueryResponse r = query(coordinator, "FROM " + mixedDs + " | STATS c = COUNT(p), n = COUNT(*)", pagedReducers())) {
-            assertThat("mixed STATS COUNT(p)", getValuesList(r), equalTo(List.of(List.of(2L, 3L))));
-        }
+        assertThat(
+            "mixed STATS COUNT(p)",
+            queryColdEagerStats(coordinator, "FROM " + mixedDs + " | STATS c = COUNT(p), n = COUNT(*)", "mixed STATS"),
+            equalTo(List.of(List.of(2L, 3L)))
+        );
         awaitRequestBreakerZero(coordinator);
 
         // Plain row query (no SORT/STATS), LIMIT, STATS BY p, STATS COUNT(p) BY v, multi-level Hive, shadowed physical p.
@@ -2332,51 +2332,41 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
             "hive"
         );
         String multiDs = registerColdDataset("hive_past_sample_multi_keep", multiRoot, "/*/*/*.csv", multiOpts);
-        CountingStorageProvider.reset();
-        CountingStorageProvider.listPageSize(PAGE_SIZE);
-        try (EsqlQueryResponse r = query(coordinator, "FROM " + multiDs + " | KEEP p, q, id", pagedReducers())) {
-            List<List<Object>> rows = new ArrayList<>(getValuesList(r));
+        {
+            List<List<Object>> rows = new ArrayList<>(queryColdPaged(coordinator, "FROM " + multiDs + " | KEEP p, q, id", "multi KEEP"));
             rows.sort((a, b) -> Integer.compare((Integer) a.get(2), (Integer) b.get(2)));
             assertThat("multi plain KEEP", rows, equalTo(expectedMultiRows));
         }
         multiDs = registerColdDataset("hive_past_sample_multi_limit", multiRoot, "/*/*/*.csv", multiOpts);
-        CountingStorageProvider.reset();
-        CountingStorageProvider.listPageSize(PAGE_SIZE);
-        try (EsqlQueryResponse r = query(coordinator, "FROM " + multiDs + " | KEEP p, q, id | LIMIT 8", pagedReducers())) {
-            List<List<Object>> rows = new ArrayList<>(getValuesList(r));
+        {
+            List<List<Object>> rows = new ArrayList<>(
+                queryColdPaged(coordinator, "FROM " + multiDs + " | KEEP p, q, id | LIMIT 8", "multi LIMIT")
+            );
             rows.sort((a, b) -> Integer.compare((Integer) a.get(2), (Integer) b.get(2)));
             assertThat("multi LIMIT", rows, equalTo(expectedMultiRows));
         }
         multiDs = registerColdDataset("hive_past_sample_multi_stats_by_p", multiRoot, "/*/*/*.csv", multiOpts);
-        CountingStorageProvider.reset();
-        CountingStorageProvider.listPageSize(PAGE_SIZE);
-        try (EsqlQueryResponse r = query(coordinator, "FROM " + multiDs + " | STATS c = COUNT(*) BY p | SORT p", pagedReducers())) {
-            assertThat(
-                "multi STATS BY p",
-                getValuesList(r),
-                equalTo(List.of(List.of(2L, 1), List.of(2L, 2), List.of(2L, 3), List.of(2L, 4)))
-            );
-        }
+        assertThat(
+            "multi STATS BY p",
+            queryColdPaged(coordinator, "FROM " + multiDs + " | STATS c = COUNT(*) BY p | SORT p", "multi STATS BY p"),
+            equalTo(List.of(List.of(2L, 1), List.of(2L, 2), List.of(2L, 3), List.of(2L, 4)))
+        );
         multiDs = registerColdDataset("hive_past_sample_multi_stats_by_v", multiRoot, "/*/*/*.csv", multiOpts);
-        CountingStorageProvider.reset();
-        CountingStorageProvider.listPageSize(PAGE_SIZE);
-        try (
-            EsqlQueryResponse r = query(
+        assertThat(
+            "multi STATS COUNT(p,q) BY v",
+            queryColdPaged(
                 coordinator,
                 "FROM " + multiDs + " | STATS cp = COUNT(p), cq = COUNT(q), n = COUNT(*) BY v",
-                pagedReducers()
-            )
-        ) {
-            assertThat("multi STATS COUNT(p,q) BY v", getValuesList(r), equalTo(List.of(List.of(8L, 8L, 8L, "g"))));
-        }
+                "multi STATS COUNT(p,q) BY v"
+            ),
+            equalTo(List.of(List.of(8L, 8L, 8L, "g")))
+        );
         multiDs = registerColdDataset("hive_past_sample_multi_where", multiRoot, "/*/*/*.csv", multiOpts);
-        CountingStorageProvider.reset();
-        CountingStorageProvider.listPageSize(PAGE_SIZE);
-        try (
-            EsqlQueryResponse r = query(coordinator, "FROM " + multiDs + " | WHERE p == 3 AND q == 30 | KEEP id | SORT id", pagedReducers())
-        ) {
-            assertThat("multi WHERE p==3 AND q==30", getValuesList(r), equalTo(List.of(List.of(30), List.of(31))));
-        }
+        assertThat(
+            "multi WHERE p + q == 33 AND p + id >= 33",
+            queryColdPaged(coordinator, "FROM " + multiDs + " | WHERE p + q == 33 AND p + id >= 33 | KEEP id | SORT id", "multi WHERE"),
+            equalTo(List.of(List.of(30), List.of(31)))
+        );
         awaitRequestBreakerZero(coordinator);
 
         // Parquet homogeneous past sample (partition_sample_size=1).
@@ -2402,27 +2392,23 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
             "hive"
         );
         String pqDs = registerColdDataset("hive_past_sample_pq_keep_sort", pqRoot, "/*/*.parquet", pqOpts);
-        CountingStorageProvider.reset();
-        CountingStorageProvider.listPageSize(PAGE_SIZE);
-        try (EsqlQueryResponse r = query(coordinator, "FROM " + pqDs + " | KEEP p, id | SORT p", pagedReducers())) {
-            assertThat(
-                "pq KEEP+SORT p",
-                getValuesList(r),
-                equalTo(List.of(List.of(1, 1L), List.of(2, 2L), List.of(3, 3L), List.of(4, 4L), List.of(5, 5L)))
-            );
-        }
+        assertThat(
+            "pq KEEP+SORT p",
+            queryColdPaged(coordinator, "FROM " + pqDs + " | KEEP p, id | SORT p", "pq KEEP+SORT"),
+            equalTo(List.of(List.of(1, 1L), List.of(2, 2L), List.of(3, 3L), List.of(4, 4L), List.of(5, 5L)))
+        );
         pqDs = registerColdDataset("hive_past_sample_pq_where", pqRoot, "/*/*.parquet", pqOpts);
-        CountingStorageProvider.reset();
-        CountingStorageProvider.listPageSize(PAGE_SIZE);
-        try (EsqlQueryResponse r = query(coordinator, "FROM " + pqDs + " | WHERE p == 4 | KEEP p, id", pagedReducers())) {
-            assertThat("pq WHERE p==4", getValuesList(r), equalTo(List.of(List.of(4, 4L))));
-        }
+        assertThat(
+            "pq WHERE p + id == 8",
+            queryColdPaged(coordinator, "FROM " + pqDs + " | WHERE p + id == 8 | KEEP p, id", "pq WHERE"),
+            equalTo(List.of(List.of(4, 4L)))
+        );
         pqDs = registerColdDataset("hive_past_sample_pq_stats", pqRoot, "/*/*.parquet", pqOpts);
-        CountingStorageProvider.reset();
-        CountingStorageProvider.listPageSize(PAGE_SIZE);
-        try (EsqlQueryResponse r = query(coordinator, "FROM " + pqDs + " | STATS c = COUNT(p), n = COUNT(*)", pagedReducers())) {
-            assertThat("pq STATS COUNT(p)", getValuesList(r), equalTo(List.of(List.of(5L, 5L))));
-        }
+        assertThat(
+            "pq STATS COUNT(p)",
+            queryColdEagerStats(coordinator, "FROM " + pqDs + " | STATS c = COUNT(p), n = COUNT(*)", "pq STATS"),
+            equalTo(List.of(List.of(5L, 5L)))
+        );
         awaitRequestBreakerZero(coordinator);
 
         // Also check eagerPragmas() (external_paged_reducers=false) on fresh cold multi-level datasets.
@@ -2439,6 +2425,29 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
             assertThat("eager multi WHERE p==4", getValuesList(r), equalTo(List.of(List.of(2L))));
         }
         awaitRequestBreakerZero(coordinator);
+    }
+
+    private List<List<Object>> queryColdPaged(String coordinator, String q, String label) {
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        try (EsqlQueryResponse r = queryWithProfile(coordinator, q, pagedReducers())) {
+            EsqlQueryProfile profile = r.getExecutionInfo().queryProfile();
+            assertEquals(label + " listing mode", EsqlQueryProfile.ExternalListingMode.PAGED_LOCAL, profile.externalListingMode());
+            assertThat(label + " refill pages", profile.externalListingRefillPages(), greaterThan(0));
+            return getValuesList(r);
+        }
+    }
+
+    // Ungrouped STATS COUNT(p) on a sampled Hive dataset runs EAGER_STATS (full Phase-1 listing).
+    private List<List<Object>> queryColdEagerStats(String coordinator, String q, String label) {
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        try (EsqlQueryResponse r = queryWithProfile(coordinator, q, pagedReducers())) {
+            EsqlQueryProfile profile = r.getExecutionInfo().queryProfile();
+            assertEquals(label + " listing mode", EsqlQueryProfile.ExternalListingMode.EAGER, profile.externalListingMode());
+            assertEquals(label + " refill pages", 0, profile.externalListingRefillPages());
+            return getValuesList(r);
+        }
     }
 
     private String registerColdDataset(String name, Path sourceRoot, String patternSuffix, Map<String, Object> opts) throws IOException {

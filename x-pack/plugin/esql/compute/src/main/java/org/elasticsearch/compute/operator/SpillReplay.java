@@ -635,7 +635,9 @@ final class SpillReplay implements Releasable {
             PageRunWriter writer = overflow;
             driverContext.addAsyncAction();
             writer.abort(ActionListener.running(driverContext::removeAsyncAction));
-        } else if (headroom != null && headroom.isDone() == false) {
+        } else if (headroom != null && overflow == null) {
+            // in flight, or landed since the look above: the listener aborts the writer either way, and not on a second
+            // look at the headroom, which a creation landing in between would pass unseen with its buffers charged
             driverContext.addAsyncAction();
             headroom.completion()
                 .addListener(

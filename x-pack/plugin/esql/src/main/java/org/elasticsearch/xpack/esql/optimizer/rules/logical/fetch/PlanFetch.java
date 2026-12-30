@@ -1058,7 +1058,8 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * <p>
      * Once the round trip is paid, the fetch defers every column {@link #demand} allows, not only the large ones.
      * <p>
-     * A fetch that computes columns from inputs the nodes never send saves those inputs like a large column.
+     * A fetch that computes columns from inputs the nodes never send saves those inputs for every row the nodes keep. Where the
+     * cut sits over one relation, it still has to pass the shard check. After a {@code FORK} it pays off as it is.
      * <p>
      * A fetch from a remote cluster costs more, see {@link #tooLittleAcrossClusters}, so it must pass that check too.
      */
@@ -1122,7 +1123,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /**
-     * {@link #paysOff} for a cut over the rows of a {@code FORK}.
+     * {@link #paysOff} for a cut over the rows of a {@code FORK}. A fetch that computes columns pays off as it is, otherwise:
      * <ul>
      *     <li>The branches must keep at least twice the rows of the cut. When they fill their limits, the cut drops at least
      *     half of the rows whose columns the eager plan loads.</li>
@@ -1136,6 +1137,9 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * @param branchRows how many rows the branches keep together at most
      */
     private static Shape paysOffAfterAFork(Candidate candidate, long branchRows, boolean computesInTheFetch) {
+        if (computesInTheFetch) {
+            return candidate;
+        }
         long rowsOfTheCut = limitOf(candidate.cut());
         if (branchRows < 2 * rowsOfTheCut) {
             return new Declined(
@@ -1146,7 +1150,7 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
                     + "] rows of the cut, so the fetch saves too little to pay for its round trip"
             );
         }
-        if (computesInTheFetch == false && candidate.fetched().stream().noneMatch(PlanFetch::isLarge)) {
+        if (candidate.fetched().stream().noneMatch(PlanFetch::isLarge)) {
             return new Declined("the fetch loads no [_source] or [text] field, so it saves too little to pay for its round trip");
         }
         return candidate;
@@ -1374,8 +1378,9 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /**
-     * An {@code EVAL} moves below a {@code WHERE} or a {@code LIMIT} only for the calls a field loader evaluates. The other
-     * columns stay above, so they never run on a row the {@code WHERE} or the {@code LIMIT} dropped.
+     * The aliases of an {@code EVAL} that the nodes can compute move into the fetch, and the others stay in an {@code EVAL}
+     * above. Below a {@code WHERE} or a {@code LIMIT} only the calls a field loader evaluates move, so the other columns never
+     * run on a row the {@code WHERE} or the {@code LIMIT} dropped.
      */
     private static LogicalPlan absorbIntoTheFetchBelow(Eval eval) {
         List<UnaryPlan> rowDroppers = new ArrayList<>();
@@ -1399,7 +1404,8 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /**
-     * @param callsOnly whether only the calls a field loader evaluates move, the other aliases are added to {@code kept}
+     * @param callsOnly whether only the calls a field loader evaluates move. The aliases that don't move, because the nodes can't
+     *                  compute them or because of {@code callsOnly}, are added to {@code kept}.
      */
     private static LogicalPlan absorb(Eval eval, Fetch fetch, boolean callsOnly, List<Alias> kept) {
         // the nodes read fields of the documents, not columns that crossed the exchange
@@ -1421,12 +1427,9 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             boolean computable = child.references()
                 .stream()
                 .allMatch(read -> read instanceof FieldAttribute && fields.containsKey(read.id()) || computedNow.contains(read));
-            if (callsOnly && (computable == false || EvaluatedOnDataNodes.hoistable(child) == false)) {
+            if (computable == false || (callsOnly && EvaluatedOnDataNodes.hoistable(child) == false)) {
                 kept.add(alias);
                 continue;
-            }
-            if (computable == false) {
-                return eval;
             }
             hoistable |= child.anyMatch(EvaluatedOnDataNodes::hoistable);
             absorbed.add(alias.replaceChild(child));

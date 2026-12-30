@@ -270,6 +270,28 @@ public class VectorSimilarityAfterCutGoldenTests extends GoldenTestCase {
         runWithTheAutoFetchPhase(new QueryPragmas(Settings.EMPTY));
     }
 
+    private void runSmallBranchesWithTheAutoFetchPhase(QueryPragmas pragmas) {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        builder(SCORE_AFTER_A_FUSE.replace("LIMIT 20", "LIMIT 5")).stages(EnumSet.of(Stage.LOGICAL_OPTIMIZATION))
+            .searchStats(new EsqlTestUtils.TestSearchStats())
+            .pragmas(pragmas)
+            .flags(EsqlFlags.withFetchPhase(EsqlFlags.FetchPhaseMode.AUTO))
+            .singleConcreteIndex()
+            .since(PlanFetch.COMPUTED_MINIMUM)
+            .nestedPath("fetch")
+            .run();
+    }
+
+    /** Branches that keep fewer rows than twice the cut don't stop a fetch that computes the score: the vectors never cross. */
+    public void testAutoPlansTheFetchThatComputesTheScoreOverSmallBranches() {
+        runSmallBranchesWithTheAutoFetchPhase(PRAGMAS);
+    }
+
+    /** Without the fetch computing, the same branches save too little, and the plan stays eager. */
+    public void testAutoKeepsSmallBranchesEagerWithoutTheFetchComputing() {
+        runSmallBranchesWithTheAutoFetchPhase(new QueryPragmas(Settings.EMPTY));
+    }
+
     /** A filter after the cut only drops rows, so the score below it is computed by the fetch too. */
     public void testScoreAfterAFilterWithTheFetchPhase() {
         assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
@@ -304,6 +326,28 @@ public class VectorSimilarityAfterCutGoldenTests extends GoldenTestCase {
             | SORT _score DESC, long
             | LIMIT 10
             | WHERE integer != 0
+            | EVAL s = V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265]), r = long / integer
+            | KEEP long, s, r
+            """).stages(EnumSet.of(Stage.LOGICAL_OPTIMIZATION))
+            .searchStats(new EsqlTestUtils.TestSearchStats())
+            .pragmas(PRAGMAS)
+            .flags(EsqlFlags.withFetchPhase(EsqlFlags.FetchPhaseMode.ALWAYS))
+            .singleConcreteIndex()
+            .since(PlanFetch.COMPUTED_MINIMUM)
+            .nestedPath("fetch")
+            .run();
+    }
+
+    /** A column the nodes can't compute stays above the fetch, and doesn't keep the score from moving into it. */
+    public void testScoreMovesWithAColumnTheNodesCannotCompute() {
+        assumeTrue("the fetch of a FORK reads the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        builder("""
+            FROM all_types METADATA _id, _index, _score
+            | KEEP long, integer, dense_vector, _id, _index, _score
+            | FORK (WHERE long > 1 | SORT long DESC | LIMIT 20) (WHERE long < 100 | SORT long ASC | LIMIT 20)
+            | FUSE
+            | SORT _score DESC, long
+            | LIMIT 10
             | EVAL s = V_COSINE(dense_vector, [0.78354394, 0.089722395, 0.88437265]), r = long / integer
             | KEEP long, s, r
             """).stages(EnumSet.of(Stage.LOGICAL_OPTIMIZATION))

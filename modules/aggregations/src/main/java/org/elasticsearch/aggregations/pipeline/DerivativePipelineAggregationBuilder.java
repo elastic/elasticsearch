@@ -213,7 +213,7 @@ public class DerivativePipelineAggregationBuilder extends AbstractPipelineAggreg
             }
         }
 
-        if (bucketsPaths == null) {
+        if (bucketsPaths == null || bucketsPaths.length == 0) {
             throw new ParsingException(
                 parser.getTokenLocation(),
                 "Missing required field ["

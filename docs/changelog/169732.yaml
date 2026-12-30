@@ -1,0 +1,6 @@
+area: Security
+issues:
+ - 90125
+pr: 169732
+summary: Handle a missing `users_roles` file in the `elasticsearch-users` CLI
+type: bug

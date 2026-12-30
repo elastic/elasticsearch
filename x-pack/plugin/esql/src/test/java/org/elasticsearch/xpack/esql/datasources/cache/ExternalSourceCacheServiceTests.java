@@ -2194,7 +2194,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
      * Concurrent misses for one key coalesce into a single loader call even when that load fails, and the
      * failure is not retained — a later resolve may load successfully.
      */
-    public void testFailedSchemaLoadCoalescesAndIsNotRetained() throws Exception {
+        public void testFailedSchemaLoadCoalescesAndIsNotRetained() throws Exception {
         try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
             AtomicInteger loaderCalls = new AtomicInteger();
             SchemaCacheKey key = SchemaCacheKey.build(
@@ -2206,33 +2206,49 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             RuntimeException boom = new RuntimeException("schema load failed");
 
             int threadCount = 8;
-            CountDownLatch startLatch = new CountDownLatch(1);
+            CountDownLatch leaderEntered = new CountDownLatch(1);
+            CountDownLatch releaseFailure = new CountDownLatch(1);
             CountDownLatch doneLatch = new CountDownLatch(threadCount);
             ExecutorService exec = Executors.newFixedThreadPool(threadCount);
+            List<Thread> workerThreads = new java.util.concurrent.CopyOnWriteArrayList<>();
             List<Throwable> unexpected = new java.util.concurrent.CopyOnWriteArrayList<>();
 
-            for (int i = 0; i < threadCount; i++) {
-                exec.submit(() -> {
-                    try {
-                        startLatch.await();
-                        service.getOrComputeSchema(key, k -> {
-                            loaderCalls.incrementAndGet();
-                            Thread.sleep(50);
-                            throw boom;
-                        });
-                        unexpected.add(new AssertionError("expected loader failure"));
-                    } catch (Exception e) {
-                        if (e != boom) {
-                            unexpected.add(e);
+            try {
+                for (int i = 0; i < threadCount; i++) {
+                    exec.submit(() -> {
+                        workerThreads.add(Thread.currentThread());
+                        try {
+                            service.getOrComputeSchema(key, k -> {
+                                loaderCalls.incrementAndGet();
+                                leaderEntered.countDown();
+                                assertTrue(releaseFailure.await(30, TimeUnit.SECONDS));
+                                throw boom;
+                            });
+                            unexpected.add(new AssertionError("expected loader failure"));
+                        } catch (Exception e) {
+                            if (e != boom) {
+                                unexpected.add(e);
+                            }
+                        } finally {
+                            doneLatch.countDown();
                         }
-                    } finally {
-                        doneLatch.countDown();
-                    }
+                    });
+                }
+
+                assertTrue(leaderEntered.await(30, TimeUnit.SECONDS));
+                assertBusy(() -> {
+                    assertEquals(threadCount, workerThreads.size());
+                    long waitingCount = workerThreads.stream()
+                        .filter(t -> t.getState() == Thread.State.WAITING || t.getState() == Thread.State.TIMED_WAITING)
+                        .count();
+                    assertEquals("all threads must be inside the loader or waiting on the coalesced flight", threadCount, waitingCount);
                 });
+
+                releaseFailure.countDown();
+                assertTrue(doneLatch.await(30, TimeUnit.SECONDS));
+            } finally {
+                exec.shutdownNow();
             }
-            startLatch.countDown();
-            doneLatch.await();
-            exec.shutdown();
 
             assertTrue("unexpected outcomes: " + unexpected, unexpected.isEmpty());
             assertEquals("failed loads must still coalesce to one loader call", 1, loaderCalls.get());
@@ -2243,6 +2259,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             assertEquals(1, service.usageStats().get("schema_cache.count"));
         }
     }
+
 
     public void testUsageStatsReportsCorrectly() throws Exception {
         try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {

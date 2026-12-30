@@ -24,6 +24,14 @@ class GeoLineDecomposer {
 
     private static final double DATELINE = 180;
 
+    /**
+     * Maximum number of additional dateline crossings (beyond the first crossing of each segment) allowed for a whole geometry.
+     * A legitimate geographic segment crosses the dateline at most once, so additional crossings only come from unnormalized,
+     * multi-revolution longitudes. Every crossing allocates a new {@link Line}, so this budget must be shared across the whole
+     * geometry (including all lines of a multi-line or geometry collection) to bound the memory used while decomposing it.
+     */
+    static final int MAX_EXTRA_CROSSINGS = 10_000;
+
     private GeoLineDecomposer() {
         // no instances
     }
@@ -41,18 +49,34 @@ class GeoLineDecomposer {
     }
 
     /**
+     * Tracks the extra dateline crossings of a whole geometry. A single instance must be shared by all calls that decompose
+     * parts of the same geometry, so that the limit cannot be bypassed by spreading crossings over many segments or lines.
+     */
+    static final class CrossingBudget {
+        private int extraCrossings = 0;
+
+        private void consumeExtraCrossing(double lon) {
+            if (++extraCrossings > MAX_EXTRA_CROSSINGS) {
+                throw new IllegalArgumentException(
+                    "Longitude value [" + lon + "] is out of valid range for geo_shape; consider normalizing coordinates to [-180, 180]"
+                );
+            }
+        }
+    }
+
+    /**
      * Splits the specified lines in the Multiline by datelines and adds them to the supplied lines array
      */
-    public static void decomposeMultiLine(MultiLine multiLine, List<Line> collector) {
+    public static void decomposeMultiLine(MultiLine multiLine, List<Line> collector, CrossingBudget budget) {
         for (Line line : multiLine) {
-            decomposeLine(line, collector);
+            decomposeLine(line, collector, budget);
         }
     }
 
     /**
      * Splits the specified line by datelines and adds them to the supplied lines array
      */
-    public static void decomposeLine(Line line, List<Line> collector) {
+    public static void decomposeLine(Line line, List<Line> collector, CrossingBudget budget) {
         if (line.isEmpty()) {
             return;
         }
@@ -65,21 +89,22 @@ class GeoLineDecomposer {
             lons[i] = lonLat[0];
             lats[i] = lonLat[1];
         }
-        decompose(lons, lats, collector);
+        decompose(lons, lats, collector, budget);
     }
 
     /**
      * Decompose a linestring given as array of coordinates by anti-meridian.
      */
-    private static void decompose(double[] lons, double[] lats, List<Line> collector) {
+    private static void decompose(double[] lons, double[] lats, List<Line> collector, CrossingBudget budget) {
         int offset = 0;
 
         double shift = 0;
         int i = 1;
         // Tracks dateline crossings for the current segment (same i). Resets when i advances.
-        // A legitimate geographic line segment can cross the dateline at most once; allowing a generous
-        // limit here guards against extreme coordinate values causing effectively-infinite loops while
-        // still permitting deliberately-unwrapped multi-revolution paths in tests and edge cases.
+        // A legitimate geographic line segment can cross the dateline at most once; any further crossings
+        // are charged to the geometry-wide budget, which guards against extreme coordinate values causing
+        // effectively-infinite loops or unbounded allocations, while still permitting deliberately-unwrapped
+        // multi-revolution paths in tests and edge cases.
         int segmentCrossings = 0;
         while (i < lons.length) {
             // Check where the line is going east (+1), west (-1) or directly north/south (0)
@@ -99,13 +124,8 @@ class GeoLineDecomposer {
                 shift = newShift;
                 double t = intersection(lons[i - 1] + shift, lons[i] + shift);
                 if (Double.isNaN(t) == false) {
-                    segmentCrossings++;
-                    if (segmentCrossings > 10_000) {
-                        throw new IllegalArgumentException(
-                            "Longitude value ["
-                                + lons[i]
-                                + "] is out of valid range for geo_shape; consider normalizing coordinates to [-180, 180]"
-                        );
+                    if (++segmentCrossings > 1) {
+                        budget.consumeExtraCrossing(lons[i]);
                     }
                     // Found intersection, all previous segments are now part of the linestring
                     double[] partLons = Arrays.copyOfRange(lons, offset, i + 1);

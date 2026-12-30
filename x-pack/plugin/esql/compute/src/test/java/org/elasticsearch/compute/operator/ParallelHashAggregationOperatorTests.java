@@ -18,7 +18,9 @@ import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.PartitionedHashTable;
+import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.compute.aggregation.CountAggregatorFunction;
@@ -756,6 +758,151 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             assertWideKeysSpillWithinTheBreaker(budget, config, rowsPerPage, 400 * rowsPerPage, EsExecutors.DIRECT_EXECUTOR_SERVICE);
         } finally {
             ThreadPool.terminate(four, 30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * The same, step by step and without a race: the one worker's thread is held inside its first spilled generation's
+     * write, in the codec, with the worker's lock. The driver can then neither hash nor split, and may queue only what
+     * the queue was sized for: the input is refused and the operator blocked until the write goes on.
+     */
+    public void testAFullInputIsRefusedWhileTheWorkerWrites() throws Exception {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        int pagesPerWorker = 4;
+        Thread driver = Thread.currentThread();
+        ThreadLocal<Runnable> settle = new ThreadLocal<>();
+        CountDownLatch writeMayGoOn = new CountDownLatch(1);
+        AtomicBoolean held = new AtomicBoolean();
+        // this thread hands a task to the pool and waits until it has ended or is held in the codec: every page is
+        // then hashed and split by the pool's thread, none by this one
+        Executor workers = command -> {
+            CountDownLatch settled = new CountDownLatch(1);
+            threadPool.generic().execute(() -> {
+                settle.set(settled::countDown);
+                try {
+                    command.run();
+                } finally {
+                    settle.remove();
+                    settled.countDown();
+                }
+            });
+            if (Thread.currentThread() == driver) {
+                safeAwait(settled);
+            }
+        };
+        Executor codec = command -> {
+            Runnable settled = settle.get();
+            if (settled != null && writeMayGoOn.getCount() > 0) {
+                held.set(true);
+                settled.run();
+                safeAwait(writeMayGoOn);
+            }
+            command.run();
+        };
+        DriverContext driverContext = spillingDriverContext(ByteSizeValue.ofMb(1), 0, newStore(), codec);
+        var config = new HashAggregationOperator.ParallelConfig(
+            workers,
+            1,
+            pagesPerWorker,
+            1024,
+            HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD
+        );
+        HashAggregationOperator hash = sumByWideKeysOperator(driverContext, config, 4);
+        ParallelHashAggregationOperator op = new ParallelHashAggregationOperator(config, hash);
+        hash.close();
+        WideKeysSource source = new WideKeysSource(driverContext.blockFactory(), 4, Integer.MAX_VALUE, 64);
+        try {
+            for (int fed = 0; held.get() == false; fed++) {
+                assertThat("a megabyte is crossed by a few megabytes of keys", fed, lessThan(400));
+                assertTrue("nothing has spilled", op.needsInput());
+                op.addInput(source.getOutput());
+            }
+            for (int queued = 0; op.needsInput(); queued++) {
+                assertThat("the input takes no more than it was sized for", queued, lessThan(pagesPerWorker));
+                op.addInput(source.getOutput());
+            }
+            assertFalse("the driver waits for room", op.isBlocked().listener().isDone());
+            writeMayGoOn.countDown();
+            assertBusy(() -> assertTrue(op.isBlocked().listener().isDone()));
+            assertBusy(() -> assertTrue(op.needsInput()));
+        } finally {
+            writeMayGoOn.countDown();
+            op.close();
+        }
+        driverContext.finish();
+        PlainActionFuture<Void> asyncActionsDone = new PlainActionFuture<>();
+        driverContext.waitForAsyncActions(asyncActionsDone);
+        asyncActionsDone.get(30, TimeUnit.SECONDS);
+    }
+
+    /**
+     * A pool that takes no worker task, as a saturated one does, under a registry that spills. The driver finds the
+     * input full with no task to drain it, and drains it itself as it does before a spill: with one worker, and with
+     * counts of pages per worker that the drains of {@code addInput} step over, it would wait for room nobody makes.
+     */
+    public void testARejectingPoolOnceSpillingLeavesTheDriverToDrain() {
+        for (int[] shape : new int[][] { { 1, 10, 4 }, { 1, 4, 4 }, { 2, 5, 5 } }) {
+            var config = new HashAggregationOperator.ParallelConfig(
+                ParallelHashAggregationOperatorTests::reject,
+                shape[0],
+                shape[1],
+                1024,
+                HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD
+            );
+            long budget = ByteSizeValue.ofMb(shape[2]).getBytes();
+            assertWideKeysSpillWithinTheBreaker(budget, config, 64, (int) (3 * budget / (4 * 124)), EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        }
+    }
+
+    /**
+     * A pool that runs the first few worker tasks and rejects the rest, as one that fills up while the query runs: the
+     * tasks that ran leave the input at a size the drains of {@code addInput} are not aligned with, and a task rejected
+     * while the driver waits for room has to wake it.
+     */
+    public void testAPoolThatStartsRejectingOnceSpillingLeavesTheDriverToDrain() {
+        TestThreadPool four = new TestThreadPool(
+            getTestName(),
+            new FixedExecutorBuilder(Settings.EMPTY, "four", 4, 1024, "four", EsExecutors.TaskTrackingConfig.DEFAULT)
+        );
+        try {
+            Executor pool = four.executor("four");
+            for (int acceptFirst : new int[] { 1, 3, 8 }) {
+                AtomicInteger taken = new AtomicInteger();
+                Executor startsRejecting = command -> {
+                    if (taken.getAndIncrement() < acceptFirst) {
+                        pool.execute(command);
+                    } else {
+                        reject(command);
+                    }
+                };
+                var config = new HashAggregationOperator.ParallelConfig(
+                    startsRejecting,
+                    2,
+                    ParallelHashAggregationOperator.PAGE_PER_WORKER,
+                    1024,
+                    HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD
+                );
+                long budget = ByteSizeValue.ofMb(8).getBytes();
+                assertWideKeysSpillWithinTheBreaker(
+                    budget,
+                    config,
+                    64,
+                    (int) (3 * budget / (4 * 124)),
+                    EsExecutors.DIRECT_EXECUTOR_SERVICE
+                );
+            }
+        } finally {
+            ThreadPool.terminate(four, 30, TimeUnit.SECONDS);
+        }
+    }
+
+    /** What a pool does with a task it has no room for. */
+    private static void reject(Runnable command) {
+        AbstractRunnable task = (AbstractRunnable) command;
+        try {
+            task.onRejection(new EsRejectedExecutionException("the pool is full"));
+        } finally {
+            task.onAfter();
         }
     }
 

@@ -282,12 +282,18 @@ public final class ParallelHashAggregationOperator implements Operator {
                 // the workers are behind the source: what waits for them stays the count the budget was sized for, where
                 // a registry that has not spilled queues on. A task that finds its worker locked gives up, and the one
                 // holding the lock looks at the input again once it lets go, so the page that filled it is not stranded
+                SubscribableListener<Void> progressBefore = progress;
                 for (Worker worker : workers) {
                     scheduleWorker(worker);
                 }
+                if (scheduledOrRunningWorkers.get() == 0) {
+                    // the pool took none of them: this thread drains, as it does for a registry that has not spilled
+                    processInputPagesWithMainThread();
+                }
                 IsBlockedResult full = in.waitForWriting();
                 if (full.listener().isDone() == false) {
-                    blocked = full;
+                    // a task rejected from here on signals progress, and the driver comes back to drain
+                    blocked = anyOf(full, progressBefore);
                     return false;
                 }
             }

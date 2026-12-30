@@ -111,6 +111,7 @@ public class TransportEsqlStreamDeleteActionIT extends AbstractEsqlIntegTestCase
 
     @Before
     public void setUpStreams() {
+        AbstractStoredStreamIntegTestCase.stopMaintenanceServices();
         updateClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), true));
         streams = new StoredStreams(node -> createRestClient(node));
         httpNode = streams.httpNode();

@@ -49,6 +49,11 @@ public class StreamResultsMaintenanceServiceIT extends AbstractStoredStreamInteg
         return plugins;
     }
 
+    @Override
+    protected boolean needsMaintenanceServices() {
+        return true;
+    }
+
     public void testExpiredStreamsAreRemoved() throws Exception {
         // the nodes, and with them their counters, are shared with the other runs of this test
         long deletedBefore = countedByTheNodes(StreamMetrics.REAPER_DELETED_TOTAL);

@@ -82,6 +82,7 @@ import org.elasticsearch.xpack.core.security.authc.AuthenticationField;
 import org.elasticsearch.xpack.core.security.authc.AuthenticationServiceField;
 import org.elasticsearch.xpack.core.security.authc.support.AuthenticationContextSerializer;
 import org.elasticsearch.xpack.esql.datasources.datasource.TestEncryptionServicePlugin;
+import org.elasticsearch.xpack.esql.streaming.AbstractStoredStreamIntegTestCase;
 import org.elasticsearch.xpack.esql.streaming.StreamId;
 import org.elasticsearch.xpack.esql.streaming.StreamMetadata;
 import org.elasticsearch.xpack.esql.streaming.StreamResultsMaintenanceService;
@@ -522,6 +523,7 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
      * superuser.
      */
     public void testExpiredStreamsAreRemovedAsTheInternalUser() throws Exception {
+        AbstractStoredStreamIntegTestCase.stopMaintenanceServices();
         int docCount = indexDocs();
         String expired = storeStream(Map.of("Authorization", basicAuthHeaderValue(USER_1, PASSWORD)));
         String live = storeStream(Map.of("Authorization", basicAuthHeaderValue(USER_2, PASSWORD)));

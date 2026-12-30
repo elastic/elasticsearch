@@ -46,6 +46,7 @@ import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
 import org.elasticsearch.xpack.esql.action.StreamQueryTestUtils.StoredRead;
 import org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesAction;
+import org.elasticsearch.xpack.esql.streaming.AbstractStoredStreamIntegTestCase;
 import org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor;
 import org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest;
 import org.elasticsearch.xpack.esql.streaming.StoredStreamPageProducer;
@@ -137,6 +138,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
 
     @Before
     public void setUpStreams() throws IOException {
+        AbstractStoredStreamIntegTestCase.stopMaintenanceServices();
         updateClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), true));
         // The cluster may have dedicated master nodes. A read runs on a data node, as the stream GET does.
         readNode = internalCluster().getRandomDataNodeName();

@@ -43,8 +43,11 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.elasticsearch.compute.operator.topn.TopNEncoder.DEFAULT_UNSORTABLE;
 import static org.hamcrest.Matchers.equalTo;
@@ -911,6 +914,86 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
             PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
             store.shutdown(shutdown);
             shutdown.get(30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * A run that was armed and never switched, the budget never being crossed, asks nothing more of the store at the
+     * finish than to drop the writer it did not use: the store here completes nothing by itself, not even the writer's
+     * creation, and the output is all there without one completion being released. No run is reported.
+     */
+    public void testAnArmedRunThatNeverSwitchedDoesNotWaitForTheStore() throws Exception {
+        runArmedNeverSwitched(MemorySpillStore.Completion.DEFERRED, false);
+    }
+
+    /**
+     * The same with a store that has the writer in hand and fails whatever it is asked at the finish: every value is in
+     * memory, so the query answers.
+     */
+    public void testAnArmedRunThatNeverSwitchedDoesNotDependOnTheStore() throws Exception {
+        runArmedNeverSwitched(MemorySpillStore.Completion.INLINE, true);
+    }
+
+    private void runArmedNeverSwitched(MemorySpillStore.Completion completion, boolean failAtTheFinish) throws Exception {
+        int rows = 1_000;
+        long[] keys = uniqueKeys(rows);
+        BytesRef[] values = randomValues(rows, 1024, 1024);
+        List<Page> expected = runResident(keys, values, rows, true, 100, null);
+        MemorySpillStore store = new MemorySpillStore(
+            completion,
+            threadPool.generic(),
+            Long.MAX_VALUE,
+            "test.spill",
+            new Random(randomLong())
+        );
+        List<Page> actual = new ArrayList<>();
+        Set<String> asked = ConcurrentHashMap.newKeySet();
+        AtomicBoolean failing = new AtomicBoolean();
+        store.setFailureInjection(operation -> {
+            asked.add(operation);
+            return failing.get() ? new IOException("the disk is gone") : null;
+        });
+        try {
+            // 1.2 MB of rows and half a megabyte of writer buffers under a budget of 2 MB: armed past 1 MB, never crossed
+            DriverContext ctx = spillingDriverContext(ByteSizeValue.ofMb(2), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+            TopNOperator op = factory(rows, true, 100, null).get(ctx);
+            try {
+                for (Page page : input(ctx.blockFactory(), keys, values, 50)) {
+                    assertTrue(op.needsInput());
+                    op.addInput(page);
+                }
+                assertNotNull("a run was armed", op.valueStore());
+                assertThat("the writer was asked for", store.operationsAccepted(), equalTo(1));
+                failing.set(failAtTheFinish);
+                op.finish();
+                Page page;
+                while ((page = op.getOutput()) != null) {
+                    actual.add(page);
+                }
+                assertTrue("the output did not wait for the store", op.isFinished());
+                assertRows(expected, actual);
+                TopNOperatorStatus status = (TopNOperatorStatus) op.status();
+                assertThat(status.rowsSpilled(), equalTo(0L));
+                assertThat("no run is reported", status.spill().spillRuns(), equalTo(0));
+                assertThat(status.spill().spilledBytes(), equalTo(0L));
+            } finally {
+                Releasables.close(actual);
+                op.close();
+                ctx.finish();
+                PlainActionFuture<Void> quiet = new PlainActionFuture<>();
+                ctx.waitForAsyncActions(quiet);
+                releaseUntilDone(store, quiet);
+            }
+            assertThat("the unused writer is dropped, no more", asked, equalTo(Set.of("createWriter", "abort")));
+            assertThat("nothing is left in the store", store.bytesInUse(), equalTo(0L));
+        } finally {
+            Releasables.close(expected);
+            // the scopes' close and the shutdown are the test's own, not the operator's
+            store.setFailureInjection(operation -> null);
+            closeSpillingScopes();
+            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+            store.shutdown(shutdown);
+            releaseUntilDone(store, shutdown);
         }
     }
 

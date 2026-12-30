@@ -1186,8 +1186,8 @@ public class TopNOperator implements Operator, Accountable {
         }
 
         /**
-         * The rows still resident go to the lane when it can take them; then the lane's segment is sealed, and
-         * {@link #outputReady} builds the result once that and what else is in flight have landed.
+         * The rows still resident go to the lane when it can take them; then the lane {@link #endLane() ends}, and
+         * {@link #outputReady} builds the result once its seal and what else is in flight have landed.
          */
         void finish() {
             if (finished) {
@@ -1217,7 +1217,20 @@ public class TopNOperator implements Operator, Accountable {
             if (spilling && lane.compacting() == false && lane.ready()) {
                 spillResident();
             }
-            lane.sealForGood();
+            endLane();
+        }
+
+        /**
+         * The lane takes no more values: its segment is sealed if it holds any. A run that was armed and never sent a
+         * value has nothing to seal, so its writer goes unused, aborted like one of an operator that is closed: the
+         * output then neither waits for the store nor depends on it, and no run is reported that holds nothing.
+         */
+        void endLane() {
+            if (rowsSpilled == 0) {
+                lane.close();
+            } else {
+                lane.sealForGood();
+            }
         }
 
         /**
@@ -1346,7 +1359,7 @@ public class TopNOperator implements Operator, Accountable {
      */
     void sealForMerge() {
         if (run != null) {
-            run.lane.sealForGood();
+            run.endLane();
         }
     }
 

@@ -171,6 +171,21 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
     }
 
     @Override
+    public void bulkAddRaw(long[] key1s, long[] key2s, int[] rawIds, int length) {
+        if (bigCore == null || nextGrowSize <= bulkThreshold) {
+            for (int i = 0; i < length; i++) {
+                rawIds[i] = Math.toIntExact(add(key1s[i], key2s[i]));
+            }
+            return;
+        }
+        final long needed = (long) size + length;
+        if (nextGrowSize <= needed) {
+            bigCore.grow(Math.toIntExact(needed + 1));
+        }
+        bigCore.batchAddRaw(key1s, key2s, rawIds, length);
+    }
+
+    @Override
     public Status status() {
         return smallCore != null ? smallCore.status() : bigCore.status();
     }
@@ -527,6 +542,30 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
                 for (int r = 0; r < chunkSize; r++) {
                     final int id = addImpl(key1s[offset + r], key2s[offset + r], batchHashes[r]);
                     ids[offset + r] = id >= 0 ? id : -1 - id;
+                }
+                offset += chunkSize;
+            }
+            SINK_HANDLE.setOpaque(this, dummy);
+        }
+
+        private void batchAddRaw(long[] key1s, long[] key2s, int[] rawIds, int length) {
+            int offset = 0;
+            long dummy = 0;
+            while (offset < length) {
+                final int chunkSize = Math.min(length - offset, CHUNK_SIZE);
+                for (int i = 0; i < chunkSize; i++) {
+                    final int absIdx = offset + i;
+                    final long hash = hash(key1s[absIdx], key2s[absIdx]);
+                    batchHashes[i] = hash;
+                    batchPagesRefs[i] = idPages[((int) hash & mask) >> ID_PAGE_SHIFT];
+                }
+                for (int i = 0; i < chunkSize; i++) {
+                    final int group = ((int) batchHashes[i]) & mask;
+                    dummy ^= controlData[group];
+                    dummy ^= batchPagesRefs[i][(int) (idOffset(group) & PAGE_MASK)];
+                }
+                for (int r = 0; r < chunkSize; r++) {
+                    rawIds[offset + r] = addImpl(key1s[offset + r], key2s[offset + r], batchHashes[r]);
                 }
                 offset += chunkSize;
             }

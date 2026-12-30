@@ -212,6 +212,25 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
     }
 
     /**
+     * Adds {@code length} keys in bulk, writing raw signed ids into {@code rawIds}.
+     * Uses batched software prefetching when {@link #shouldPrefetch()} holds; otherwise falls back to scalar {@link #add(long)}.
+     */
+    @Override
+    public void bulkAddRaw(long[] keys, int[] rawIds, int length) {
+        if (shouldPrefetch() == false) {
+            for (int i = 0; i < length; i++) {
+                rawIds[i] = Math.toIntExact(add(keys[i]));
+            }
+            return;
+        }
+        final long needed = (long) size + length;
+        if (nextGrowSize <= needed) {
+            bigCore.grow(Math.toIntExact(needed + 1));
+        }
+        bigCore.batchAddRaw(keys, rawIds, length);
+    }
+
+    /**
      * Whether the table is large enough (and on the big core) that batched
      * software prefetch outweighs its overhead.
      */
@@ -578,6 +597,30 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
         private int add(final long key, final int hash) {
             maybeGrow();
             return bigCore.addImpl(key, hash);
+        }
+
+        private static final int BATCH_CHUNK_SIZE = 128;
+        private final int[] batchHashes = new int[BATCH_CHUNK_SIZE];
+        @SuppressWarnings("unused")
+        private volatile int batchPrefetchSink;
+
+        private void batchAddRaw(long[] keys, int[] rawIds, int length) {
+            int offset = 0;
+            int sink = 0;
+            while (offset < length) {
+                final int chunkSize = Math.min(length - offset, BATCH_CHUNK_SIZE);
+                for (int i = 0; i < chunkSize; i++) {
+                    batchHashes[i] = hash(keys[offset + i]);
+                }
+                for (int i = 0; i < chunkSize; i++) {
+                    sink ^= prefetch(batchHashes[i]);
+                }
+                for (int r = 0; r < chunkSize; r++) {
+                    rawIds[offset + r] = addImpl(keys[offset + r], batchHashes[r]);
+                }
+                offset += chunkSize;
+            }
+            batchPrefetchSink = sink;
         }
 
         private int addImpl(final long key, final int hash) {

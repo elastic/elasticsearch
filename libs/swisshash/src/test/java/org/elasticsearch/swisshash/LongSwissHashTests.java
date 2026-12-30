@@ -432,6 +432,36 @@ public class LongSwissHashTests extends ESTestCase {
         return values;
     }
 
+    public void testBulkAddRaw() {
+        int oldThreshold = LongSwissHash.PREFETCH_THRESHOLD;
+        LongSwissHash.PREFETCH_THRESHOLD = between(1, 512);
+        try {
+            TestRecycler recycler = new TestRecycler();
+            CircuitBreaker breaker = NoopCircuitBreaker.INSTANCE;
+            try (LongSwissHash bulk = new LongSwissHash(recycler, breaker); LongSwissHash scalar = new LongSwissHash(recycler, breaker)) {
+                int batchLen = 300;
+                long[] keys = new long[batchLen];
+                int[] rawIds = new int[batchLen];
+                // Covers smallCore fallback, transition past PREFETCH_THRESHOLD, multi-chunk prefetch, and intra-batch duplicates.
+                for (int b = 0; b < 10; b++) {
+                    for (int i = 0; i < batchLen; i++) {
+                        long v = (i % 32 == 0 && i > 0) ? (i - 32) + b * 192L : i + b * 192L;
+                        keys[i] = v;
+                    }
+                    bulk.bulkAddRaw(keys, rawIds, batchLen);
+                    for (int i = 0; i < batchLen; i++) {
+                        int expected = Math.toIntExact(scalar.add(keys[i]));
+                        assertThat("batch=" + b + " i=" + i, rawIds[i], equalTo(expected));
+                    }
+                }
+                assertTrue("expected table to cross PREFETCH_THRESHOLD", bulk.shouldPrefetch());
+                assertThat(bulk.size(), equalTo(scalar.size()));
+            }
+        } finally {
+            LongSwissHash.PREFETCH_THRESHOLD = oldThreshold;
+        }
+    }
+
     static class TestRecycler extends PageCacheRecycler {
         private final List<MyV<?>> open = new ArrayList<>();
 

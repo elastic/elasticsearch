@@ -419,6 +419,34 @@ public class LongLongSwissHashTests extends ESTestCase {
         }
     }
 
+    public void testBulkAddRaw() {
+        TestRecycler recycler = new TestRecycler();
+        CircuitBreaker breaker = NoopCircuitBreaker.INSTANCE;
+        try (
+            LongLongSwissHash bulk = new LongLongSwissHash(recycler, breaker, 64);
+            LongLongSwissHash scalar = new LongLongSwissHash(recycler, breaker, 64)
+        ) {
+            int batchLen = 128;
+            long[] k1 = new long[batchLen];
+            long[] k2 = new long[batchLen];
+            int[] rawIds = new int[batchLen];
+            // Covers smallCore fallback, transition to bigCore, crossing bulkThreshold=64, and intra-batch duplicates.
+            for (int b = 0; b < 4; b++) {
+                for (int i = 0; i < batchLen; i++) {
+                    int v = (i % 40 == 0 && i > 0) ? i - 40 : i + b * 64;
+                    k1[i] = v & 7;
+                    k2[i] = v;
+                }
+                bulk.bulkAddRaw(k1, k2, rawIds, batchLen);
+                for (int i = 0; i < batchLen; i++) {
+                    int expected = Math.toIntExact(scalar.add(k1[i], k2[i]));
+                    assertThat("batch=" + b + " i=" + i, rawIds[i], equalTo(expected));
+                }
+            }
+            assertThat(bulk.size(), equalTo(scalar.size()));
+        }
+    }
+
     static class TestRecycler extends PageCacheRecycler {
         private final List<MyV<?>> open = new ArrayList<>();
 

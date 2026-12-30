@@ -23,6 +23,8 @@ $$$runtime-emit-method$$$
 `emit`
 :   (Required) Accepts the values from the script valuation. Scripts can call the `emit` method multiple times to emit multiple values.
 
+    When you retrieve multiple values with `fields`, their order can differ from the order of the `emit` calls. For example, `keyword` values are sorted lexicographically, and `long` values are sorted numerically. A `long` script that emits `3`, `2`, and `1` returns `[1, 2, 3]` in the search hit.
+
     The `emit` method applies only to scripts used in a [runtime fields context](/reference/scripting-languages/painless/painless-api-examples.md#painless-execute-runtime-context).
 
     ::::{important}

@@ -267,16 +267,7 @@ public class CrossClusterFetchPhaseIT extends AbstractCrossClusterTestCase {
      * a fetch from the local cluster alone, take none.
      */
     public void testOnlyAFetchAcrossClustersTakesASnapshot() {
-        AtomicInteger snapshots = new AtomicInteger();
-        for (TransportService service : cluster(LOCAL_CLUSTER).getInstances(TransportService.class)) {
-            ((MockTransportService) service).addRequestHandlingBehavior(
-                TransportOpenPointInTimeAction.OPEN_SHARD_READER_CONTEXT_NAME,
-                (handler, request, channel, task) -> {
-                    snapshots.incrementAndGet();
-                    handler.messageReceived(request, channel, task);
-                }
-            );
-        }
+        AtomicInteger snapshots = countSnapshotReaders();
         String cut = " | SORT ts DESC | LIMIT 12 | KEEP ts, a, t";
 
         run(LOCAL_AND_REMOTE + cut, false).close();
@@ -288,13 +279,62 @@ public class CrossClusterFetchPhaseIT extends AbstractCrossClusterTestCase {
     }
 
     /**
-     * Without the pragma, a query across clusters keeps loading its columns eagerly.
+     * Without the pragma, a query across clusters fetches the {@code _source} of its rows if it can return 1000 of them, which is
+     * the default limit. It returns the rows the eager query returns.
      */
-    public void testAQueryAcrossClustersStaysEagerByDefault() {
-        String query = LOCAL_AND_REMOTE + " METADATA _source | SORT ts DESC | LIMIT 12 | KEEP ts, a, _source";
-        try (EsqlQueryResponse response = runQuery(EsqlQueryRequest.syncEsqlQueryRequest(query).profile(true))) {
-            assertThat(fetchedDocuments(response), equalTo(0L));
+    public void testByDefaultFetchesTheSourceOfManyRows() {
+        String query = randomFrom(LOCAL_AND_REMOTE + " METADATA _source", "FROM (" + LOCAL_AND_REMOTE + " METADATA _source)")
+            + " | SORT ts DESC"
+            + randomFrom("", " | LIMIT 1000")
+            + " | KEEP ts, a, _source";
+        List<List<Object>> eager;
+        try (EsqlQueryResponse response = run(query, false)) {
+            eager = EsqlTestUtils.getValuesList(response);
         }
+        assertThat(eager, hasSize(2 * DOCS_PER_CLUSTER));
+        try (EsqlQueryResponse response = runByDefault(query)) {
+            assertThat(EsqlTestUtils.getValuesList(response), equalTo(eager));
+            assertThat(fetchedDocuments(response), equalTo((long) eager.size()));
+        }
+        assertThat(served.get(REMOTE_CLUSTER_1).get(), greaterThan(0));
+    }
+
+    /**
+     * Without the pragma, a query across clusters loads its columns eagerly if it returns fewer rows or no {@code _source}. Then it
+     * takes no snapshot either.
+     */
+    public void testByDefaultLoadsFewRowsAndOtherColumnsEagerly() {
+        AtomicInteger snapshots = countSnapshotReaders();
+        for (String query : List.of(
+            LOCAL_AND_REMOTE + " METADATA _source | SORT ts DESC | LIMIT 999 | KEEP ts, a, _source",
+            LOCAL_AND_REMOTE + " | SORT ts DESC | LIMIT 1000 | KEEP ts, a, t"
+        )) {
+            try (EsqlQueryResponse response = runByDefault(query)) {
+                assertThat(query, fetchedDocuments(response), equalTo(0L));
+            }
+        }
+        assertThat(snapshots.get(), equalTo(0));
+    }
+
+    /**
+     * Counts the readers that the snapshots of the queries open on the local cluster.
+     */
+    private AtomicInteger countSnapshotReaders() {
+        AtomicInteger readers = new AtomicInteger();
+        for (TransportService service : cluster(LOCAL_CLUSTER).getInstances(TransportService.class)) {
+            ((MockTransportService) service).addRequestHandlingBehavior(
+                TransportOpenPointInTimeAction.OPEN_SHARD_READER_CONTEXT_NAME,
+                (handler, request, channel, task) -> {
+                    readers.incrementAndGet();
+                    handler.messageReceived(request, channel, task);
+                }
+            );
+        }
+        return readers;
+    }
+
+    private EsqlQueryResponse runByDefault(String query) {
+        return runQuery(EsqlQueryRequest.syncEsqlQueryRequest(query).profile(true).allowPartialResults(false));
     }
 
     /**

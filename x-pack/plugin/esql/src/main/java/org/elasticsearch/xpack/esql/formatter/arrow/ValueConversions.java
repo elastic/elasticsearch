@@ -8,12 +8,19 @@
 package org.elasticsearch.xpack.esql.formatter.arrow;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.compress.NotXContentException;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentFactory;
+import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.versionfield.Version;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 
 /**
  * Utilities to convert some of byte-encoded ESQL values into to a format more suitable
@@ -29,20 +36,32 @@ public class ValueConversions {
     }
 
     /**
-     * Convert any xcontent source to json
+     * Convert any xcontent source to json, or {@code null} if the value cannot be recognised as xcontent, e.g. a value that is
+     * neither valid nor compressed xcontent, and not YAML stored without its leading "---" either.
      */
     public static BytesRef sourceToJson(BytesRef value, BytesRef scratch) {
+        var valueArray = new BytesArray(value);
+        // A non-decompressing sniff is enough to fast-path the common case of an already-JSON source; anything else, including a
+        // compressed source, falls through to the general-purpose, decompression-aware parser below.
+        if (XContentHelper.xContentType(valueArray) == XContentType.JSON) {
+            return value;
+        }
         try {
-            var valueArray = new BytesArray(value);
-            XContentType xContentType = XContentHelper.xContentType(valueArray);
-            if (xContentType == XContentType.JSON) {
-                return value;
-            } else {
-                String json = XContentHelper.convertToJson(valueArray, false, xContentType);
-                return new BytesRef(json);
+            XContentType sourceType = XContentHelper.xContentTypeOfSource(valueArray);
+            try (
+                XContentParser parser = sourceType != null
+                    ? XContentHelper.createParserNotCompressed(XContentParserConfiguration.EMPTY, valueArray, sourceType)
+                    : XContentHelper.createParser(XContentParserConfiguration.EMPTY, valueArray)
+            ) {
+                parser.nextToken();
+                XContentBuilder builder = XContentFactory.jsonBuilder();
+                builder.copyCurrentStructure(parser);
+                return new BytesRef(Strings.toString(builder));
             }
+        } catch (NotXContentException e) {
+            return null;
         } catch (IOException e) {
-            throw new RuntimeException(e);
+            throw new UncheckedIOException(e);
         }
     }
 }

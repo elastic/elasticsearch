@@ -309,6 +309,27 @@ final class RowRanges {
     }
 
     /**
+     * The first {@code count} selected rows at or after {@code from}, as offsets from it.
+     *
+     * @throws IllegalStateException if fewer rows are selected there
+     */
+    int[] positionsFrom(long from, int count) {
+        int[] positions = UninitializedArrays.newIntArray(count);
+        int found = 0;
+        int idx = Arrays.binarySearch(ends, from);
+        // The first range ending after from.
+        for (int r = idx >= 0 ? idx + 1 : -idx - 1; r < starts.length && found < count; r++) {
+            for (long row = Math.max(from, starts[r]); row < ends[r] && found < count; row++) {
+                positions[found++] = (int) (row - from);
+            }
+        }
+        if (found < count) {
+            throw new IllegalStateException("only [" + found + "] of [" + count + "] rows selected from row [" + from + "] in " + this);
+        }
+        return positions;
+    }
+
+    /**
      * Returns a fresh iterator over every selected row index in ascending order.
      */
     PrimitiveIterator.OfLong rowIndexes() {

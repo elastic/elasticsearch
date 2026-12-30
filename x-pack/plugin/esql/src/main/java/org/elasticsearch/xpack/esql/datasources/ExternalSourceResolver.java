@@ -778,6 +778,27 @@ public class ExternalSourceResolver {
     }
 
     /**
+     * Publishes one gather's admission verdict and, when {@code filesResolved >= 0}, how many files it resolved.
+     * The attributes are re-derived the way {@link #recordDiscovery}'s callers derive them for the pass this gather
+     * follows (listing scheme, {@link #effectiveSchemaResolution}, truncation), so the series join. Best-effort:
+     * never throws, as it runs in the gather's completion.
+     */
+    private void recordGather(FileList list, Map<String, Object> config, boolean refused, int filesResolved) {
+        try {
+            String scheme = list.fileCount() > 0 ? list.path(0).scheme() : null;
+            FormatReader.SchemaResolution schemaResolution = effectiveSchemaResolution(config);
+            if (refused) {
+                metrics.recordSchemaFanOutRefused(scheme, schemaResolution, list.isTruncated());
+            }
+            if (filesResolved >= 0) {
+                metrics.recordMetadataFilesResolved(filesResolved, scheme, schemaResolution, list.isTruncated());
+            }
+        } catch (Exception e) {
+            LOGGER.trace("telemetry: recordGather failed", e);
+        }
+    }
+
+    /**
      * Records one failed discovery/resolution attempt, classified from the exception the caller will see (so the
      * recorded status is the one the client gets) and attributed to the storage scheme of {@code path}.
      * Best-effort ({@link ExternalSourceMetrics#recordDiscoveryFailure} self-guards).
@@ -4188,16 +4209,23 @@ public class ExternalSourceResolver {
             // while this frame and readAllFileMetadata's map still hold every file's schema list — and while
             // overlay and the next path's listing are still running on this stack.
             List<SourceMetadata> out = null;
+            boolean refused = admission != null && admission.stillAdmitting() == false;
             try {
                 Exception e = failure.get();
                 if (e != null) {
+                    // A failed gather's partial count would read as an early stop; only the verdict is recorded.
+                    recordGather(fileList, config, refused, -1);
                     listener.onFailure(e);
                     return;
                 }
                 out = new ArrayList<>(fileCount);
+                int resolved = 0;
                 for (int i = 0; i < fileCount; i++) {
-                    out.add(results.get(i));
+                    SourceMetadata meta = results.get(i);
+                    resolved += meta != null ? 1 : 0;
+                    out.add(meta);
                 }
+                recordGather(fileList, config, refused, resolved);
                 listener.onResponse(out);
             } finally {
                 out = null;

@@ -5829,7 +5829,10 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
     public void testTargetShardRetriesTimeOutWhenSourceShardIsNotAvailable() {
         startMasterOnlyNode();
         startIndexNode(
-            Settings.builder().put(SplitTargetService.START_SPLIT_RETRY_TIMEOUT.getKey(), TimeValue.timeValueMillis(250)).build()
+            Settings.builder()
+                .put(SplitTargetService.RESOLVE_SOURCE_SHARD_TIMEOUT.getKey(), TimeValue.timeValueMillis(250))
+                .put(SplitTargetService.START_SPLIT_RETRY_TIMEOUT.getKey(), TimeValue.timeValueMillis(250))
+                .build()
         );
         startSearchNodes(2);
         ensureStableCluster(4);
@@ -5978,6 +5981,7 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         @Override
         public List<Setting<?>> getSettings() {
             return List.of(
+                SplitTargetService.RESOLVE_SOURCE_SHARD_TIMEOUT,
                 SplitTargetService.START_SPLIT_RETRY_TIMEOUT,
                 DefaultWarmingRatioProviderFactory.SEARCH_RECOVERY_WARMING_RATIO_SETTING
             );

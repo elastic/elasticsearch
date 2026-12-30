@@ -125,6 +125,24 @@ public final class ExternalSourceMetrics {
      */
     public static final String DISCOVERY_FAILURES_TOTAL = "es.esql.datasources.discovery.failures.total";
 
+    /**
+     * Files whose metadata one per-file gather resolved for a path, from storage or the schema cache (the anchor
+     * file included), on the {@link #DISCOVERY_FILES_SCANNED} attributes. Recorded only by passes that run a
+     * successful gather, so it has fewer samples than {@link #DISCOVERY_FILES_SCANNED}. Below the listed file count
+     * when the gather stopped early: a {@link #DISCOVERY_SCHEMA_FAN_OUT_REFUSED_TOTAL refused} fan-out, or a
+     * non-cacheable one, whose remaining reads would buy nothing. A fan-out sized from the anchor stops at 1; one
+     * sized at a later file can reach that file's index plus the read permits. Not object-store I/O: a warm gather
+     * resolves every file without a request.
+     */
+    public static final String DISCOVERY_METADATA_FILES_RESOLVED = "es.esql.datasources.discovery.metadata_files_resolved.histogram";
+
+    /**
+     * Multi-file gathers whose schema fan-out was refused schema-cache admission, on the
+     * {@link #DISCOVERY_FILES_SCANNED} attributes. A refused fan-out retains no entry and may stop reading per-file
+     * metadata early (see {@link #DISCOVERY_METADATA_FILES_RESOLVED}).
+     */
+    public static final String DISCOVERY_SCHEMA_FAN_OUT_REFUSED_TOTAL = "es.esql.datasources.discovery.schema_fan_out.refused.total";
+
     /** Rows parsed out of a format reader by the external-source scan operator. */
     public static final String PARSE_ROWS_TOTAL = "es.esql.datasources.parse.rows.total";
 
@@ -443,6 +461,8 @@ public final class ExternalSourceMetrics {
     private final LongHistogram discoveryFilesScanned;
     private final LongHistogram discoveryBytesListed;
     private final LongCounter discoveryFailuresTotal;
+    private final LongHistogram discoveryMetadataFilesResolved;
+    private final LongCounter discoverySchemaFanOutRefusedTotal;
     private final LongCounter parseRowsTotal;
     private final LongHistogram parseDuration;
     private final LongHistogram parseCpuDuration;
@@ -589,6 +609,16 @@ public final class ExternalSourceMetrics {
         this.discoveryFailuresTotal = meterRegistry.registerLongCounter(
             DISCOVERY_FAILURES_TOTAL,
             "ES|QL external-data-source discovery attempts that failed to resolve",
+            "unit"
+        );
+        this.discoveryMetadataFilesResolved = meterRegistry.registerLongHistogram(
+            DISCOVERY_METADATA_FILES_RESOLVED,
+            "Files whose metadata one ES|QL external-data-source multi-file gather resolved, from storage or cache",
+            "unit"
+        );
+        this.discoverySchemaFanOutRefusedTotal = meterRegistry.registerLongCounter(
+            DISCOVERY_SCHEMA_FAN_OUT_REFUSED_TOTAL,
+            "ES|QL external-data-source multi-file gathers refused schema-cache admission",
             "unit"
         );
         this.parseRowsTotal = meterRegistry.registerLongCounter(
@@ -957,6 +987,30 @@ public final class ExternalSourceMetrics {
             }
         } catch (Exception e) {
             logger.trace("telemetry: recordDiscovery failed", e);
+        }
+    }
+
+    /**
+     * Records how many files one multi-file metadata gather resolved, on the attributes of the discovery pass it
+     * follows (see {@link #recordDiscovery}). Best-effort (self-guarded).
+     */
+    public void recordMetadataFilesResolved(long files, String scheme, FormatReader.SchemaResolution schemaResolution, boolean truncated) {
+        try {
+            discoveryMetadataFilesResolved.record(Math.max(0L, files), typeSchemaResolutionAttrs(scheme, schemaResolution, truncated));
+        } catch (Exception e) {
+            logger.trace("telemetry: recordMetadataFilesResolved failed", e);
+        }
+    }
+
+    /**
+     * Records one multi-file gather whose schema fan-out was refused cache admission, on the attributes of the
+     * discovery pass it follows. Best-effort (self-guarded).
+     */
+    public void recordSchemaFanOutRefused(String scheme, FormatReader.SchemaResolution schemaResolution, boolean truncated) {
+        try {
+            discoverySchemaFanOutRefusedTotal.incrementBy(1, typeSchemaResolutionAttrs(scheme, schemaResolution, truncated));
+        } catch (Exception e) {
+            logger.trace("telemetry: recordSchemaFanOutRefused failed", e);
         }
     }
 

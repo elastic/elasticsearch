@@ -1,0 +1,6 @@
+area: Compute Engine
+issues:
+ - 169854
+pr: 171886
+summary: Write dotted INTO columns as objects
+type: enhancement

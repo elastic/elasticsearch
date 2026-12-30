@@ -11,6 +11,7 @@ package org.elasticsearch.action.search;
 
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.io.stream.StreamInput;
@@ -136,9 +137,12 @@ public class ShardResponseReservationTests extends ESTestCase {
         List<Exception> trips = new ArrayList<>();
         ShardResponseReservation reservation = new ShardResponseReservation(breaker, ShardResponseReservation.BREAKER_LABEL, trips::add);
         try (Releasable arrived = reservation.reserve(60); StreamInput in = reservation.chargeDecoded(StreamInput.wrap(new byte[0]))) {
-            assertNotNull(in.chargeDecodedBytes(chunk - 1, "ignored"));
+            assertNotNull(in.chargeDecodedBytes(chunk - 1, ChildMemoryCircuitBreaker.CATEGORY_FETCH));
             assertThat("over the limit, but not checked yet", breaker.getUsed(), equalTo(60 + chunk - 1));
-            CircuitBreakingException trip = expectThrows(CircuitBreakingException.class, () -> in.chargeDecodedBytes(1, "ignored"));
+            CircuitBreakingException trip = expectThrows(
+                CircuitBreakingException.class,
+                () -> in.chargeDecodedBytes(1, ChildMemoryCircuitBreaker.CATEGORY_FETCH)
+            );
             assertThat("the charge that tripped is not held", breaker.getUsed(), equalTo(60 + chunk - 1));
             assertThat(reservation.reservedTotal(), equalTo(60L));
 
@@ -156,11 +160,11 @@ public class ShardResponseReservationTests extends ESTestCase {
         var breaker = new SearchResponseMergerTests.LabelRecordingBreaker();
         ShardResponseReservation reservation = new ShardResponseReservation(breaker, "label", e -> {});
         try (StreamInput in = reservation.chargeDecoded(StreamInput.wrap(new byte[0]))) {
-            in.chargeDecodedBytes(ShardResponseReservation.DECODED_CHUNK_BYTES - 1, "ignored");
+            in.chargeDecodedBytes(ShardResponseReservation.DECODED_CHUNK_BYTES - 1, ChildMemoryCircuitBreaker.CATEGORY_FETCH);
             // Reaches a chunk, so it is checked
-            in.chargeDecodedBytes(1, "ignored");
+            in.chargeDecodedBytes(1, ChildMemoryCircuitBreaker.CATEGORY_FETCH);
             // Not checked, since the count restarted
-            BooleanSupplier held = in.chargeDecodedBytes(1, "ignored");
+            BooleanSupplier held = in.chargeDecodedBytes(1, ChildMemoryCircuitBreaker.CATEGORY_FETCH);
             assertThat(breaker.charged, contains("label"));
 
             assertTrue(held.getAsBoolean());

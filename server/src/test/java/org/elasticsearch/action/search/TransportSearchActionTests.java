@@ -70,6 +70,8 @@ import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.common.document.DocumentField;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.DelayableWriteable;
+import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
+import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.logging.activity.ActivityLogWriterProvider;
@@ -107,6 +109,7 @@ import org.elasticsearch.search.DummyQueryBuilder;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchHitRamUsageEstimator;
 import org.elasticsearch.search.SearchHits;
+import org.elasticsearch.search.SearchModule;
 import org.elasticsearch.search.SearchResponseUtils;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.SearchShardTarget;
@@ -175,6 +178,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.stream.IntStream;
 
 import static org.elasticsearch.action.search.SearchRequest.DEFAULT_PRE_FILTER_SHARD_SIZE;
 import static org.elasticsearch.test.InternalAggregationTestCase.emptyReduceContextBuilder;
@@ -1351,6 +1355,46 @@ public class TransportSearchActionTests extends ESTestCase {
         handler.handleException(new RemoteTransportException("Failed to deserialize response", trip));
         assertSame(trip, failure.get());
         assertTrue(TransportSearchAction.isTripOnThisNode(failure.get()));
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * The profile of a remote response carries the search source, whose terms values are charged when they are read from a request. They
+     * are not charged here, since a trip after the hits are read would leak them.
+     */
+    public void testRemoteResponseProfileIsNotChargedWhileRead() throws IOException {
+        SearchProfileResults profile = new SearchProfileResults(Map.of());
+        List<String> terms = IntStream.range(0, 50_000).mapToObj(i -> "term" + i).toList();
+        profile.setOriginalSource(new SearchSourceBuilder().query(new TermsQueryBuilder("field", terms)));
+        SearchHits hits = new SearchHits(
+            new SearchHit[] { hit(0, new BytesArray("{}"), "x") },
+            new TotalHits(1, TotalHits.Relation.EQUAL_TO),
+            1F
+        );
+        final ReleasableBytesReference bytes;
+        try {
+            bytes = serializeAndRelease(SearchResponseUtils.response(hits).profileResults(profile).build());
+        } finally {
+            hits.decRef();
+        }
+        // The terms values take more than a chunk, so charging them would check the breaker and trip it.
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofBytes(bytes.length() + ShardResponseReservation.DECODED_CHUNK_BYTES));
+        var handler = remoteResponseHandler(ActionListener.wrap(r -> {}, ESTestCase::fail), breaker);
+        var registry = new NamedWriteableRegistry(new SearchModule(Settings.EMPTY, List.of()).getNamedWriteables());
+        try (
+            Releasable arrived = handler.reserveResponseBytes(bytes.length());
+            StreamInput in = new NamedWriteableAwareStreamInput(bytes.streamInput(), registry)
+        ) {
+            SearchResponse response = handler.read(in);
+            try {
+                assertThat(breaker.getUsed() - bytes.length(), both(greaterThan(0L)).and(lessThan(4096L)));
+                handler.handleResponse(response);
+            } finally {
+                response.decRef();
+            }
+        }
+        bytes.close();
+        assertFalse("a hit still holds the bytes of the response", bytes.hasReferences());
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 

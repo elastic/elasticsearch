@@ -34,7 +34,7 @@ import java.util.function.Consumer;
  * this node while the request is written is reported the same way, see {@link #reportTrip}. A remote cluster's response in a CCS search
  * and a relayed get async search response work the same way.
  * <p>
- * A handler can also charge the objects read from the response, see {@link #chargeDecoded}.
+ * A handler can also charge the hits read from the response, see {@link #chargeDecoded}.
  * <p>
  * Holds the state of one response, so each request needs its own.
  */
@@ -74,7 +74,7 @@ public final class ShardResponseReservation {
     }
 
     /**
-     * A stream to read the response from, which charges the objects its reader reports with {@link StreamInput#chargeDecodedBytes} until
+     * A stream to read the response from, which charges the hits its reader reports with {@link StreamInput#chargeDecodedBytes} until
      * {@link #releaseDecoded}. They are on the heap together with the bytes they are read from, which {@link #reserve} charges. They are
      * charged under the label of this reservation and don't count towards {@link #reservedTotal()}.
      * <p>
@@ -86,7 +86,11 @@ public final class ShardResponseReservation {
             private long uncheckedBytes;
 
             @Override
-            public BooleanSupplier chargeDecodedBytes(long bytes, String ignoredLabel) {
+            public BooleanSupplier chargeDecodedBytes(long bytes, String category) {
+                if (ChildMemoryCircuitBreaker.CATEGORY_FETCH.equals(category) == false) {
+                    // Only hits are charged. A trip after they are read, such as for the query in a profile, would leak them.
+                    return null;
+                }
                 if (uncheckedBytes + bytes >= DECODED_CHUNK_BYTES) {
                     // Also checks what was charged without a check before, since the breaker checks its whole use
                     addAndRecordTrip(bytes);

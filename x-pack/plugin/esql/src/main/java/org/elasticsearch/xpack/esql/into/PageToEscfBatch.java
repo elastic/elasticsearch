@@ -174,15 +174,15 @@ final class PageToEscfBatch {
         Scratch scratch
     ) {
         switch (toKind(type)) {
-            case LONG -> appendLongs(batch.column(name), (LongBlock) block, rows, count, scratch);
-            case INT -> appendInts(batch.column(name), (IntBlock) block, rows, count, scratch);
-            case DOUBLE -> appendDoubles(batch.column(name), (DoubleBlock) block, rows, count, scratch);
-            case DENSE_VECTOR -> appendDenseVectors(batch.column(name), (FloatBlock) block, rows, count, scratch);
-            case BOOLEAN -> appendBooleans(batch.column(name), (BooleanBlock) block, rows, count);
-            case UNSIGNED_LONG -> appendUnsignedLongs(batch.column(name), (LongBlock) block, rows, count);
-            case KEYWORD -> appendKeywords(batch.column(name), (BytesRefBlock) block, rows, count, scratch);
-            case SOURCE -> appendSources(batch.column(name), (BytesRefBlock) block, rows, count, scratch);
-            case STRINGIFIED -> appendStringified(batch.column(name), type, block, rows, count, scratch);
+            case LONG -> appendLongs(batch.pathColumn(name), (LongBlock) block, rows, count, scratch);
+            case INT -> appendInts(batch.pathColumn(name), (IntBlock) block, rows, count, scratch);
+            case DOUBLE -> appendDoubles(batch.pathColumn(name), (DoubleBlock) block, rows, count, scratch);
+            case DENSE_VECTOR -> appendDenseVectors(batch.pathColumn(name), (FloatBlock) block, rows, count, scratch);
+            case BOOLEAN -> appendBooleans(batch.pathColumn(name), (BooleanBlock) block, rows, count);
+            case UNSIGNED_LONG -> appendUnsignedLongs(batch.pathColumn(name), (LongBlock) block, rows, count);
+            case KEYWORD -> appendKeywords(batch.pathColumn(name), (BytesRefBlock) block, rows, count, scratch);
+            case SOURCE -> appendSources(batch.pathColumn(name), (BytesRefBlock) block, rows, count, scratch);
+            case STRINGIFIED -> appendStringified(batch.pathColumn(name), type, block, rows, count, scratch);
             case GEO_POINT -> appendObjects(
                 batch.objectColumns(name),
                 block,

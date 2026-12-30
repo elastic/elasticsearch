@@ -75,6 +75,50 @@ public final class EscfColumnBatchBuilder implements Releasable {
         return leafBuilder(ROOT, name, true);
     }
 
+    /**
+     * As {@link #column(String)}, for a field whose name is a path: the leaf is the last part of {@code path}, under an object for
+     * each part before it, so that {@code a.b.c} is the leaf {@code c} of the object {@code b} of the object {@code a}.
+     *
+     * <p>A document parser reads a dotted name as the objects it stands for, but each name by itself: two leaves with the names
+     * {@code a.values} and {@code a.counts} reach the mapper of {@code a} as an object with {@code values} and an object with
+     * {@code counts}. A field that takes its values as one object, such as a {@code histogram} or an
+     * {@code aggregate_metric_double}, refuses both. Under one object they reach it as one.
+     *
+     * <p>A name with an empty or blank part, such as {@code a..b} or {@code .a}, is not a path. It is the top-level leaf
+     * {@code path}, as {@link #column(String)} adds it, and whoever reads the batch refuses it as it would any such name.
+     */
+    public EscfColumnBuilder pathColumn(String path) {
+        if (isPath(path) == false) {
+            return column(path);
+        }
+        int parent = ROOT;
+        int start = 0;
+        for (int dot = path.indexOf('.'); dot >= 0; dot = path.indexOf('.', start)) {
+            parent = object(parent, path.substring(start, dot));
+            start = dot + 1;
+        }
+        return leafBuilder(parent, path.substring(start), true);
+    }
+
+    /** Whether {@code name} has a dot, and something other than whitespace before, after and between its dots. */
+    private static boolean isPath(String name) {
+        boolean dotted = false;
+        boolean named = false;
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c == '.') {
+                if (named == false) {
+                    return false;
+                }
+                dotted = true;
+                named = false;
+            } else if (Character.isWhitespace(c) == false) {
+                named = true;
+            }
+        }
+        return dotted && named;
+    }
+
     /** Returns the index of the object {@code name} under {@code parent}, adding it if it is new. */
     int object(int parent, String name) {
         return schema.appendNonLeaf(name, parent);

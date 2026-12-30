@@ -607,6 +607,93 @@ public class PageToEscfBatchTests extends ComputeTestCase {
         );
     }
 
+    /**
+     * The columns of a field that takes its values as one object, such as a histogram, are named by the path of the field and their
+     * name in the object. They are written as that object, since a destination that reads each dotted name on its own sees them as
+     * two objects, each with a field of the one that it needs.
+     */
+    public void testColumnsOfADottedPathAreWrittenAsOneObject() throws IOException {
+        try (
+            DoubleBlock.Builder p75 = blockFactory().newDoubleBlockBuilder(1);
+            DoubleBlock.Builder values = blockFactory().newDoubleBlockBuilder(1);
+            LongBlock.Builder counts = blockFactory().newLongBlockBuilder(1);
+            BytesRefBlock.Builder id = blockFactory().newBytesRefBlockBuilder(1)
+        ) {
+            p75.appendDouble(120.5);
+            values.beginPositionEntry().appendDouble(100.0).appendDouble(200.0).appendDouble(400.0).endPositionEntry();
+            counts.beginPositionEntry().appendLong(3).appendLong(2).appendLong(1).endPositionEntry();
+            id.appendBytesRef(new BytesRef("h1"));
+            assertThat(
+                rows(
+                    List.of("load_time.p75", "load_time.histogram.values", "load_time.histogram.counts", "_id"),
+                    List.of(DataType.DOUBLE, DataType.DOUBLE, DataType.LONG, DataType.KEYWORD),
+                    p75.build(),
+                    values.build(),
+                    counts.build(),
+                    id.build()
+                ),
+                equalTo(
+                    List.of(
+                        Map.of(
+                            "load_time",
+                            Map.of("p75", 120.5, "histogram", Map.of("values", List.of(100.0, 200.0, 400.0), "counts", List.of(3, 2, 1))),
+                            "_id",
+                            "h1"
+                        )
+                    )
+                )
+            );
+        }
+    }
+
+    /** A row without a value for a column of a path has none for it in the object, and the object is still there for the others. */
+    public void testNullInAColumnOfADottedPathLeavesTheRestOfTheObject() throws IOException {
+        try (LongBlock.Builder min = blockFactory().newLongBlockBuilder(2); LongBlock.Builder max = blockFactory().newLongBlockBuilder(2)) {
+            min.appendLong(1);
+            min.appendNull();
+            max.appendLong(5);
+            max.appendLong(6);
+            assertThat(
+                rows(List.of("m.min", "m.max"), List.of(DataType.LONG, DataType.LONG), min.build(), max.build()),
+                equalTo(List.of(Map.of("m", Map.of("min", 1, "max", 5)), Map.of("m", Map.of("max", 6))))
+            );
+        }
+    }
+
+    /** The objects of the paths are the same ones in a later page, so that a batch of several pages writes one object for a path. */
+    public void testColumnsOfADottedPathInSeveralPagesShareTheirObject() throws IOException {
+        try (EscfColumnBatchBuilder builder = new EscfColumnBatchBuilder(bigArrays.bytesRefRecycler())) {
+            for (long page = 0; page < 2; page++) {
+                try (
+                    LongBlock.Builder values = blockFactory().newLongBlockBuilder(1);
+                    LongBlock.Builder counts = blockFactory().newLongBlockBuilder(1)
+                ) {
+                    values.appendLong(page);
+                    counts.appendLong(10 + page);
+                    appendPage(
+                        builder,
+                        List.of("h.values", "h.counts"),
+                        List.of(DataType.LONG, DataType.LONG),
+                        values.build(),
+                        counts.build()
+                    );
+                }
+            }
+            assertThat(
+                toMaps(builder),
+                equalTo(List.of(Map.of("h", Map.of("values", 0, "counts", 10)), Map.of("h", Map.of("values", 1, "counts", 11))))
+            );
+        }
+    }
+
+    /** A name with an empty part is not a path, so it is written as it is and its destination refuses it as it does any such name. */
+    public void testNameThatIsNotAPathIsWrittenAsItIs() throws IOException {
+        try (LongBlock.Builder b = blockFactory().newLongBlockBuilder(1)) {
+            b.appendLong(1);
+            assertThat(rows(List.of("a..b"), List.of(DataType.LONG), b.build()), equalTo(List.of(Map.of("a..b", 1))));
+        }
+    }
+
     public void testFlattenedShapes() throws IOException {
         record Shape(String json, List<String> leafs, Map<String, Object> source) {}
         List<Shape> shapes = List.of(
@@ -936,16 +1023,24 @@ public class PageToEscfBatchTests extends ComputeTestCase {
     }
 
     private List<Map<String, Object>> rows(List<DataType> types, Block... blocks) throws IOException {
+        return rows(IntStream.range(0, types.size()).mapToObj(i -> "c" + i).toList(), types, blocks);
+    }
+
+    private List<Map<String, Object>> rows(List<String> names, List<DataType> types, Block... blocks) throws IOException {
         try (EscfColumnBatchBuilder builder = new EscfColumnBatchBuilder(bigArrays.bytesRefRecycler())) {
-            appendPage(builder, types, blocks);
+            appendPage(builder, names, types, blocks);
             return builder.docCount() == 0 ? List.of() : toMaps(builder);
         }
     }
 
     /** Appends the page of {@code blocks}, with columns named {@code c0}, {@code c1}..., and releases it. */
     private static void appendPage(EscfColumnBatchBuilder builder, List<DataType> types, Block... blocks) {
+        appendPage(builder, IntStream.range(0, types.size()).mapToObj(i -> "c" + i).toList(), types, blocks);
+    }
+
+    /** Appends the page of {@code blocks}, with columns named {@code names}, and releases it. */
+    private static void appendPage(EscfColumnBatchBuilder builder, List<String> names, List<DataType> types, Block... blocks) {
         Page page = new Page(blocks);
-        List<String> names = IntStream.range(0, types.size()).mapToObj(i -> "c" + i).toList();
         try {
             PageToEscfBatch.append(builder, page, names, types);
         } finally {

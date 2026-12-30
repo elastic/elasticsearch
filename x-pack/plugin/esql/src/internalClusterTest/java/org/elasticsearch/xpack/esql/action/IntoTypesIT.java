@@ -271,6 +271,86 @@ public class IntoTypesIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
+     * A field whose value is an object, such as a histogram, can be built in the query as a column for each of its fields, named by
+     * the path of the field and the name of the field of the object. A destination parses each dotted name of a document on its own,
+     * so the columns of one field must reach it as one object, or its mapper sees the {@code values} and the {@code counts} of a
+     * histogram as two objects that are each missing one of them.
+     */
+    public void testColumnsOfAnObjectValuedFieldAreWrittenAsOneObject() {
+        String mapping = """
+            {
+              "dynamic": "%s",
+              "properties": {
+                "load_time": {
+                  "properties": {
+                    "p75": { "type": "double" },
+                    "histogram": { "type": "histogram" }
+                  }
+                }
+              }
+            }""";
+        String reference = "dotted-histogram-reference";
+        assertAcked(indicesAdmin().prepareCreate(reference).setMapping(Strings.format(mapping, "strict")));
+        client().prepareIndex(reference).setId("h1").setSource("""
+            {"load_time": {"p75": 120.5, "histogram": {"values": [100.0, 200.0, 400.0], "counts": [3, 2, 1]}}}""", XContentType.JSON).get();
+        refresh(reference);
+        String read = " | KEEP load_time.p75, load_time.histogram";
+        try (EsqlQueryResponse expected = run("FROM " + reference + read)) {
+            List<List<Object>> expectedValues = getValuesList(expected);
+            assertThat(expectedValues.getFirst().getFirst(), equalTo(120.5));
+            for (String indexMode : List.of("standard", "columnar")) {
+                for (String dynamic : List.of("false", "strict")) {
+                    String destination = "dotted-histogram-" + indexMode + "-" + dynamic;
+                    assertAcked(
+                        indicesAdmin().prepareCreate(destination)
+                            .setSettings(Settings.builder().put("index.mode", indexMode).put("index.number_of_shards", 1))
+                            .setMapping(Strings.format(mapping, dynamic))
+                    );
+                    try (EsqlQueryResponse written = run("""
+                        ROW `load_time.p75` = 120.5,
+                            `load_time.histogram.values` = [100.0, 200.0, 400.0],
+                            `load_time.histogram.counts` = [3, 2, 1],
+                            _id = "h1"
+                        | INTO\s""" + destination + " WITH {\"collisions\": \"replace\"}")) {
+                        // total, created, updated, version_conflicts, failures, failure_details
+                        assertThat(
+                            indexMode + " " + dynamic,
+                            getValuesList(written),
+                            equalTo(List.of(Arrays.asList(1L, 1L, 0L, 0L, 0L, null)))
+                        );
+                    }
+                    refresh(destination);
+                    try (EsqlQueryResponse readBack = run("FROM " + destination + read)) {
+                        assertThat(indexMode + " " + dynamic, getValuesList(readBack), equalTo(expectedValues));
+                    }
+                }
+            }
+        }
+    }
+
+    /** The same for the metrics of an {@code aggregate_metric_double}, which a destination also takes as one object. */
+    public void testColumnsOfAnAggregateMetricDoubleAreWrittenAsOneObject() {
+        String destination = "dotted-metric-destination";
+        assertAcked(indicesAdmin().prepareCreate(destination).setMapping("""
+            {
+              "dynamic": "strict",
+              "properties": {
+                "m": { "type": "aggregate_metric_double", "metrics": [ "min", "max" ], "default_metric": "max" }
+              }
+            }"""));
+        try (EsqlQueryResponse written = run("ROW `m.min` = 1.5, `m.max` = 7.5 | INTO " + destination)) {
+            // total, created, updated, version_conflicts, failures, failure_details
+            assertThat(getValuesList(written), equalTo(List.of(Arrays.asList(1L, 1L, 0L, 0L, 0L, null))));
+        }
+        refresh(destination);
+        try (EsqlQueryResponse readBack = run("FROM " + destination + " | KEEP m")) {
+            String metrics = getValuesList(readBack).getFirst().getFirst().toString();
+            assertThat(metrics, containsString("1.5"));
+            assertThat(metrics, containsString("7.5"));
+        }
+    }
+
+    /**
      * A point is written as its {@code lat} and {@code lon}. An object that does not map them and is strict is not checked for them
      * when the query is planned: it refuses the rows when they are written.
      */

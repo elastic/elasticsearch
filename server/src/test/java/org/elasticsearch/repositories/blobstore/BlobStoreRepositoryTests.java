@@ -40,6 +40,7 @@ import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.Numbers;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.UUIDs;
+import org.elasticsearch.common.blobstore.BlobContainer;
 import org.elasticsearch.common.blobstore.OperationPurpose;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.ClusterSettings;
@@ -55,6 +56,8 @@ import org.elasticsearch.env.TestEnvironment;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.snapshots.blobstore.BlobStoreIndexShardSnapshot;
+import org.elasticsearch.index.snapshots.blobstore.BlobStoreIndexShardSnapshots;
+import org.elasticsearch.index.snapshots.blobstore.SnapshotFiles;
 import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.repositories.FinalizeSnapshotContext.UpdatedShardGenerations;
 import org.elasticsearch.repositories.IndexId;
@@ -88,6 +91,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
@@ -177,6 +181,54 @@ public class BlobStoreRepositoryTests extends ESSingleNodeTestCase {
             .sorted((s1, s2) -> s1.getName().compareTo(s2.getName()))
             .toList();
         assertThat(snapshotIds, equalTo(originalSnapshots));
+    }
+
+    /**
+     * Snapshots that upload files never give a file info an offset, so the shard-level metadata they write stays readable by older
+     * versions. Clone and delete rewrite that metadata, and must not add offsets either.
+     */
+    public void testUploadingSnapshotsNeverWriteOffsets() throws Exception {
+        final BlobStoreRepository repository = setupRepo();
+        final String indexName = "test-idx";
+        createIndex(indexName, indexSettings(1, 0).build());
+        ensureGreen();
+        for (int snapshot = 1; snapshot <= 3; snapshot++) {
+            for (int i = between(1, 20); i > 0; i--) {
+                prepareIndex(indexName).setSource("text", randomAlphaOfLength(10)).get();
+            }
+            indicesAdmin().prepareFlush(indexName).get();
+            clusterAdmin().prepareCreateSnapshot(TEST_REQUEST_TIMEOUT, TEST_REPO_NAME, "snap-" + snapshot)
+                .setWaitForCompletion(true)
+                .setIndices(indexName)
+                .get();
+        }
+        assertAcked(
+            clusterAdmin().prepareCloneSnapshot(TEST_REQUEST_TIMEOUT, TEST_REPO_NAME, "snap-1", "clone-1").setIndices(indexName).get()
+        );
+        assertAcked(clusterAdmin().prepareDeleteSnapshot(TEST_REQUEST_TIMEOUT, TEST_REPO_NAME, "snap-2").get());
+
+        final RepositoryData repositoryData = ESBlobStoreRepositoryIntegTestCase.getRepositoryData(repository);
+        final IndexId indexId = repositoryData.resolveIndexId(indexName);
+        final BlobContainer shardContainer = repository.shardContainer(indexId, 0);
+        final BlobStoreIndexShardSnapshots shardGeneration = repository.getBlobStoreIndexShardSnapshots(
+            indexId,
+            0,
+            repositoryData.shardGenerations().getShardGen(indexId, 0)
+        );
+        assertThat(
+            shardGeneration.snapshots().stream().map(SnapshotFiles::snapshot).collect(Collectors.toSet()),
+            equalTo(Set.of("snap-1", "snap-3", "clone-1"))
+        );
+        for (SnapshotId snapshotId : repositoryData.getSnapshotIds()) {
+            for (BlobStoreIndexShardSnapshot.FileInfo fileInfo : repository.loadShardSnapshot(shardContainer, snapshotId).indexFiles()) {
+                assertFalse(snapshotId + " has a file with an offset: " + fileInfo, fileInfo.isCopied());
+            }
+        }
+        for (SnapshotFiles snapshotFiles : shardGeneration) {
+            for (BlobStoreIndexShardSnapshot.FileInfo fileInfo : snapshotFiles.indexFiles()) {
+                assertFalse(snapshotFiles.snapshot() + " has a file with an offset: " + fileInfo, fileInfo.isCopied());
+            }
+        }
     }
 
     public void testReadAndWriteSnapshotsThroughIndexFile() throws Exception {

@@ -306,63 +306,48 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
 
     /**
      * Adds a batch of 2-word non-null keys ({@code wordCount == 2}) with prefetching when {@link #shouldPrefetch()} is true.
-     * Writes group ordinals (non-negative ids) into {@code ids[0..length-1]}.
+     * Writes group ordinals (non-negative ids) into {@code ids[0..length-1]}. Defers table growth and page allocation
+     * until a genuinely new key is inserted so batches of existing keys never grow or trip the breaker.
      */
     public void bulkAdd2(long[] w0s, long[] w1s, int[] ids, int length) {
         assert wordCount == 2 : wordCount;
-        final long needed = (long) size + length;
-        if (needed > MAX_SIZE) {
-            throw new IllegalArgumentException("maximum hash size [" + MAX_SIZE + "] exceeded");
-        }
-        ensureKeyCapacity(Math.toIntExact(needed));
-        if (seenNull) {
-            ensureNullCapacity(Math.toIntExact(needed));
-        }
-        if (smallCore != null) {
-            for (int i = 0; i < length; i++) {
-                final int id = add2(w0s[i], w1s[i], 0L);
-                ids[i] = id >= 0 ? id : -1 - id;
-            }
+        if (length <= 0) {
             return;
         }
-        if (nextGrowSize <= needed) {
-            bigCore.grow(Math.toIntExact(needed + 1));
+        int offset = 0;
+        if (smallCore != null) {
+            while (offset < length && smallCore != null) {
+                final int id = add2(w0s[offset], w1s[offset], 0L);
+                ids[offset] = id >= 0 ? id : -1 - id;
+                offset++;
+            }
         }
-        bigCore.batchAdd2(w0s, w1s, ids, length);
+        while (offset < length) {
+            offset = bigCore.batchAdd2(w0s, w1s, ids, offset, length);
+        }
     }
 
     /**
      * Adds a batch of {@code wordCount}-word keys (row-interleaved in {@code keys} starting at {@code 0})
      * with prefetching when {@link #shouldPrefetch()} is true. Writes non-negative group ids into {@code ids[0..length-1]}.
+     * Defers table growth, null-tracking enablement, and page allocation until a genuinely new key is inserted.
      */
     public void bulkAdd(long[] keys, long[] nullMasks, int[] ids, int length) {
-        final long needed = (long) size + length;
-        if (needed > MAX_SIZE) {
-            throw new IllegalArgumentException("maximum hash size [" + MAX_SIZE + "] exceeded");
-        }
-        ensureKeyCapacity(Math.toIntExact(needed));
-        if (nullMasks != null && seenNull == false) {
-            for (int i = 0; i < length; i++) {
-                if (nullMasks[i] != 0L) {
-                    enableNullTracking(Math.toIntExact(needed));
-                    break;
-                }
-            }
-        } else if (seenNull) {
-            ensureNullCapacity(Math.toIntExact(needed));
-        }
-        if (smallCore != null) {
-            for (int i = 0; i < length; i++) {
-                final long nm = nullMasks == null ? 0L : nullMasks[i];
-                final int id = add(keys, i * wordCount, nm);
-                ids[i] = id >= 0 ? id : -1 - id;
-            }
+        if (length <= 0) {
             return;
         }
-        if (nextGrowSize <= needed) {
-            bigCore.grow(Math.toIntExact(needed + 1));
+        int offset = 0;
+        if (smallCore != null) {
+            while (offset < length && smallCore != null) {
+                final long nm = nullMasks == null ? 0L : nullMasks[offset];
+                final int id = add(keys, offset * wordCount, nm);
+                ids[offset] = id >= 0 ? id : -1 - id;
+                offset++;
+            }
         }
-        bigCore.batchAdd(keys, nullMasks, ids, length);
+        while (offset < length) {
+            offset = bigCore.batchAdd(keys, nullMasks, ids, offset, length);
+        }
     }
 
     /** Copies the {@code wordCount} words for {@code id} into {@code dst[dstOff..dstOff+wordCount-1]}. */
@@ -1082,6 +1067,7 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
         static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(BigCore.class);
 
         private static final byte EMPTY = (byte) 0x80;
+        private static final int GROWN_SENTINEL = Integer.MIN_VALUE;
         private static final int ID_AND_HASH = Integer.BYTES + Integer.BYTES;
         private static final int ID_PAGE_SHIFT = PAGE_SHIFT - 3;
 
@@ -1185,10 +1171,10 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
         }
 
         int addImpl(long[] key, int off, long nullMask, long hash) {
-            return addImpl(key, off, nullMask, hash, false, seenNull);
+            return addImpl(key, off, nullMask, hash, false, false, seenNull);
         }
 
-        private int addImpl(long[] key, int off, long nullMask, long hash, boolean preSized, boolean trackNulls) {
+        private int addImpl(long[] key, int off, long nullMask, long hash, boolean preSized, boolean deferGrow, boolean trackNulls) {
             final byte ctrl = control(hash);
             final int storedHash = storedHash(hash);
             int group = storedHash & mask;
@@ -1211,6 +1197,15 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
                     final int insertSlot = (group + Long.numberOfTrailingZeros(empty)) & mask;
                     final int id = size;
                     if (preSized == false) {
+                        if (deferGrow) {
+                            if (id >= MAX_SIZE) {
+                                throw new IllegalArgumentException("maximum hash size [" + MAX_SIZE + "] exceeded");
+                            }
+                            if (id >= nextGrowSize) {
+                                grow(id + 1);
+                                return GROWN_SENTINEL;
+                            }
+                        }
                         ensureKeyCapacity(id + 1);
                         if (trackNulls) {
                             ensureNullCapacity(id + 1);
@@ -1229,10 +1224,10 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
         }
 
         int addImpl2(long w0, long w1, long nullMask, long hash) {
-            return addImpl2(w0, w1, nullMask, hash, false, seenNull);
+            return addImpl2(w0, w1, nullMask, hash, false, false, seenNull);
         }
 
-        private int addImpl2(long w0, long w1, long nullMask, long hash, boolean preSized, boolean trackNulls) {
+        private int addImpl2(long w0, long w1, long nullMask, long hash, boolean preSized, boolean deferGrow, boolean trackNulls) {
             final byte ctrl = control(hash);
             final int storedHash = storedHash(hash);
             int group = storedHash & mask;
@@ -1255,6 +1250,15 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
                     final int insertSlot = (group + Long.numberOfTrailingZeros(empty)) & mask;
                     final int id = size;
                     if (preSized == false) {
+                        if (deferGrow) {
+                            if (id >= MAX_SIZE) {
+                                throw new IllegalArgumentException("maximum hash size [" + MAX_SIZE + "] exceeded");
+                            }
+                            if (id >= nextGrowSize) {
+                                grow(id + 1);
+                                return GROWN_SENTINEL;
+                            }
+                        }
                         ensureKeyCapacity(id + 1);
                         if (trackNulls) {
                             ensureNullCapacity(id + 1);
@@ -1272,9 +1276,9 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
             }
         }
 
-        void batchAdd2(long[] w0s, long[] w1s, int[] ids, int length) {
+        int batchAdd2(long[] w0s, long[] w1s, int[] ids, int startOffset, int length) {
             final boolean trackNulls = seenNull;
-            int offset = 0;
+            int offset = startOffset;
             long dummy = 0;
             while (offset < length) {
                 final int chunkSize = Math.min(length - offset, CHUNK_SIZE);
@@ -1289,19 +1293,38 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
                     dummy ^= controlData[group];
                     dummy ^= batchPageRefs[i][(int) (idOffset(group) & PAGE_MASK)];
                 }
-                for (int i = 0; i < chunkSize; i++) {
-                    final int idx = offset + i;
-                    final int id = addImpl2(w0s[idx], w1s[idx], 0L, batchHashes[i], true, trackNulls);
-                    ids[idx] = id >= 0 ? id : -1 - id;
+                final long needed = (long) size + chunkSize;
+                final boolean preSized = needed <= nextGrowSize
+                    && needed <= ((long) allocatedKeyPages << ENTRIES_PER_PAGE_SHIFT)
+                    && (trackNulls == false || needed <= ((long) allocatedNullPages << ENTRIES_PER_PAGE_SHIFT));
+                if (preSized) {
+                    for (int i = 0; i < chunkSize; i++) {
+                        final int idx = offset + i;
+                        final int id = addImpl2(w0s[idx], w1s[idx], 0L, batchHashes[i], true, false, trackNulls);
+                        ids[idx] = id >= 0 ? id : -1 - id;
+                    }
+                } else {
+                    for (int i = 0; i < chunkSize; i++) {
+                        final int idx = offset + i;
+                        final int id = addImpl2(w0s[idx], w1s[idx], 0L, batchHashes[i], false, true, trackNulls);
+                        if (id == GROWN_SENTINEL) {
+                            SINK_HANDLE.setOpaque(this, dummy);
+                            final int inserted = bigCore.addImpl2(w0s[idx], w1s[idx], 0L, batchHashes[i]);
+                            ids[idx] = inserted >= 0 ? inserted : -1 - inserted;
+                            return idx + 1;
+                        }
+                        ids[idx] = id >= 0 ? id : -1 - id;
+                    }
                 }
                 offset += chunkSize;
             }
             SINK_HANDLE.setOpaque(this, dummy);
+            return length;
         }
 
-        void batchAdd(long[] keys, long[] nullMasks, int[] ids, int length) {
-            final boolean trackNulls = seenNull;
-            int offset = 0;
+        int batchAdd(long[] keys, long[] nullMasks, int[] ids, int startOffset, int length) {
+            boolean trackNulls = seenNull;
+            int offset = startOffset;
             long dummy = 0;
             while (offset < length) {
                 final int chunkSize = Math.min(length - offset, CHUNK_SIZE);
@@ -1317,15 +1340,52 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
                     dummy ^= controlData[group];
                     dummy ^= batchPageRefs[i][(int) (idOffset(group) & PAGE_MASK)];
                 }
-                for (int i = 0; i < chunkSize; i++) {
-                    final int idx = offset + i;
-                    final long nm = nullMasks == null ? 0L : nullMasks[idx];
-                    final int id = addImpl(keys, idx * wordCount, nm, batchHashes[i], true, trackNulls);
-                    ids[idx] = id >= 0 ? id : -1 - id;
+                final long needed = (long) size + chunkSize;
+                final boolean preSized = (nullMasks == null || trackNulls)
+                    && needed <= nextGrowSize
+                    && needed <= ((long) allocatedKeyPages << ENTRIES_PER_PAGE_SHIFT)
+                    && (trackNulls == false || needed <= ((long) allocatedNullPages << ENTRIES_PER_PAGE_SHIFT));
+                if (preSized) {
+                    for (int i = 0; i < chunkSize; i++) {
+                        final int idx = offset + i;
+                        final long nm = nullMasks == null ? 0L : nullMasks[idx];
+                        final int id = addImpl(keys, idx * wordCount, nm, batchHashes[i], true, false, trackNulls);
+                        ids[idx] = id >= 0 ? id : -1 - id;
+                    }
+                } else {
+                    for (int i = 0; i < chunkSize; i++) {
+                        final int idx = offset + i;
+                        final long nm = nullMasks == null ? 0L : nullMasks[idx];
+                        if (nm != 0L && trackNulls == false) {
+                            // A non-zero null mask cannot match any existing key while seenNull is false.
+                            if (size >= MAX_SIZE) {
+                                throw new IllegalArgumentException("maximum hash size [" + MAX_SIZE + "] exceeded");
+                            }
+                            if (size >= nextGrowSize) {
+                                grow(size + 1);
+                                SINK_HANDLE.setOpaque(this, dummy);
+                                enableNullTracking(size + 1);
+                                final int inserted = bigCore.addImpl(keys, idx * wordCount, nm, batchHashes[i]);
+                                ids[idx] = inserted >= 0 ? inserted : -1 - inserted;
+                                return idx + 1;
+                            }
+                            enableNullTracking(size + 1);
+                            trackNulls = true;
+                        }
+                        final int id = addImpl(keys, idx * wordCount, nm, batchHashes[i], false, true, trackNulls);
+                        if (id == GROWN_SENTINEL) {
+                            SINK_HANDLE.setOpaque(this, dummy);
+                            final int inserted = bigCore.addImpl(keys, idx * wordCount, nm, batchHashes[i]);
+                            ids[idx] = inserted >= 0 ? inserted : -1 - inserted;
+                            return idx + 1;
+                        }
+                        ids[idx] = id >= 0 ? id : -1 - id;
+                    }
                 }
                 offset += chunkSize;
             }
             SINK_HANDLE.setOpaque(this, dummy);
+            return length;
         }
 
         /**

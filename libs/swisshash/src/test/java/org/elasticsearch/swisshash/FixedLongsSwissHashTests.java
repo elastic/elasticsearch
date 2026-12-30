@@ -285,10 +285,11 @@ public class FixedLongsSwissHashTests extends ESTestCase {
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
-    /** Wraps {@link LimitedBreaker} to deterministically fail a single allocation label. */
+    /** Wraps {@link LimitedBreaker} to deterministically fail a single allocation label or enforce a lowered limit. */
     private static final class FailingLabelBreaker extends LimitedBreaker {
         String failOnLabel;
         String trippedLabel;
+        long customLimit = Long.MAX_VALUE;
 
         FailingLabelBreaker(ByteSizeValue max) {
             super(CircuitBreaker.REQUEST, max);
@@ -299,6 +300,10 @@ public class FixedLongsSwissHashTests extends ESTestCase {
             if (label != null && label.equals(failOnLabel)) {
                 trippedLabel = label;
                 throw new CircuitBreakingException("injected failure for " + label, bytes, 0L, Durability.TRANSIENT);
+            }
+            if (getUsed() + bytes > customLimit) {
+                trippedLabel = label;
+                throw new CircuitBreakingException("custom limit exceeded for " + label, bytes, customLimit, Durability.TRANSIENT);
             }
             super.addEstimateBytesAndMaybeBreak(bytes, label);
         }
@@ -380,6 +385,143 @@ public class FixedLongsSwissHashTests extends ESTestCase {
                 assertThat(hash.find2(0L, 0L, 0L), equalTo(-1));
             }
             assertThat(breaker.getUsed(), equalTo(0L));
+        }
+    }
+
+    public void testBulkAddDefersGrowthOnExistingKeys() {
+        // Fill 1,700 distinct keys into the 2,048-slot BigCore (nextGrowSize = 1,792).
+        // A batch of 128 hits pushes size + length past 1,792, but must not grow or trip the breaker.
+        final int initialKeys = 1_700;
+        final int batch = 128;
+
+        // 1. bulkAdd2 non-null hits at exact near-threshold breaker limit.
+        final FailingLabelBreaker tight2 = new FailingLabelBreaker(ByteSizeValue.ofMb(16));
+        try (FixedLongsSwissHash hash = new FixedLongsSwissHash(PageCacheRecycler.NON_RECYCLING_INSTANCE, tight2, 2, false)) {
+            for (int i = 0; i < initialKeys; i++) {
+                assertThat(hash.add2(i, i * 11L, 0L), equalTo(i));
+            }
+            final long beforeBreaker = tight2.getUsed();
+            final int beforeCapacity = hash.status().capacity();
+            assertThat(beforeCapacity, equalTo(2048));
+            tight2.customLimit = beforeBreaker;
+
+            final long[] w0s = new long[batch];
+            final long[] w1s = new long[batch];
+            final int[] ids = new int[batch];
+            for (int i = 0; i < batch; i++) {
+                w0s[i] = i;
+                w1s[i] = i * 11L;
+            }
+            hash.bulkAdd2(w0s, w1s, ids, batch);
+            assertThat(hash.size(), equalTo((long) initialKeys));
+            assertThat(hash.status().capacity(), equalTo(beforeCapacity));
+            assertThat(tight2.getUsed(), equalTo(beforeBreaker));
+            for (int i = 0; i < batch; i++) {
+                assertThat(ids[i], equalTo(i));
+            }
+
+            // A mixed batch adding 64 new keys (1,700 + 64 = 1,764 <= 1,792) still fits without growing.
+            tight2.customLimit = Long.MAX_VALUE;
+            for (int i = 0; i < batch; i++) {
+                final boolean isNew = (i % 2 == 1);
+                w0s[i] = isNew ? 50_000L + i : i;
+                w1s[i] = isNew ? 99_000L + i : i * 11L;
+            }
+            hash.bulkAdd2(w0s, w1s, ids, batch);
+            assertThat(hash.status().capacity(), equalTo(2048));
+            assertThat(hash.size(), equalTo((long) (initialKeys + batch / 2)));
+            for (int i = 0; i < batch; i++) {
+                assertThat(hash.find2(w0s[i], w1s[i], 0L), equalTo(ids[i]));
+            }
+
+            // A batch of 128 new keys crosses 1,792 mid-batch and grows cleanly to 4,096.
+            for (int i = 0; i < batch; i++) {
+                w0s[i] = 150_000L + i;
+                w1s[i] = 199_000L + i;
+            }
+            hash.bulkAdd2(w0s, w1s, ids, batch);
+            assertThat(hash.status().capacity(), equalTo(4096));
+            assertThat(hash.size(), equalTo((long) (initialKeys + batch / 2 + batch)));
+            for (int i = 0; i < batch; i++) {
+                assertThat(hash.find2(w0s[i], w1s[i], 0L), equalTo(ids[i]));
+            }
+
+            // A batch of hits starting right on nextGrowSize (after filling to 3,584) also must not grow.
+            for (int i = (int) hash.size(); i < 3584; i++) {
+                hash.add2(200_000L + i, i, 0L);
+            }
+            final long atThreshold = tight2.getUsed();
+            tight2.customLimit = atThreshold;
+            for (int i = 0; i < batch; i++) {
+                w0s[i] = i;
+                w1s[i] = i * 11L;
+            }
+            hash.bulkAdd2(w0s, w1s, ids, batch);
+            assertThat(hash.status().capacity(), equalTo(4096));
+            assertThat(tight2.getUsed(), equalTo(atThreshold));
+            for (int i = 0; i < batch; i++) {
+                assertThat(ids[i], equalTo(i));
+            }
+        }
+        assertThat(tight2.getUsed(), equalTo(0L));
+
+        // 2. bulkAdd (general + nullable) hits must not grow, enable null tracking, or trip breaker.
+        for (boolean seedNulls : new boolean[] { false, true }) {
+            final FailingLabelBreaker tightN = new FailingLabelBreaker(ByteSizeValue.ofMb(16));
+            try (FixedLongsSwissHash hash = new FixedLongsSwissHash(PageCacheRecycler.NON_RECYCLING_INSTANCE, tightN, 3, false)) {
+                final long[] key = new long[3];
+                for (int i = 0; i < initialKeys; i++) {
+                    key[0] = i;
+                    key[1] = i * 7L;
+                    key[2] = i * 13L;
+                    final long nm = (seedNulls && i % 5 == 0) ? 1L : 0L;
+                    assertThat(hash.add(key, 0, nm), equalTo(i));
+                }
+                final long beforeBreaker = tightN.getUsed();
+                final int beforeCapacity = hash.status().capacity();
+                final int beforeNullPages = hash.allocatedNullPages();
+                assertThat(beforeCapacity, equalTo(2048));
+                tightN.customLimit = beforeBreaker;
+
+                final long[] keys = new long[batch * 3];
+                final long[] nullMasks = new long[batch];
+                final int[] ids = new int[batch];
+                for (int i = 0; i < batch; i++) {
+                    keys[i * 3] = i;
+                    keys[i * 3 + 1] = i * 7L;
+                    keys[i * 3 + 2] = i * 13L;
+                    nullMasks[i] = (seedNulls && i % 5 == 0) ? 1L : 0L;
+                }
+                hash.bulkAdd(keys, nullMasks, ids, batch);
+                assertThat(hash.size(), equalTo((long) initialKeys));
+                assertThat(hash.status().capacity(), equalTo(beforeCapacity));
+                assertThat(hash.allocatedNullPages(), equalTo(beforeNullPages));
+                assertThat(hash.seenNull(), is(seedNulls));
+                assertThat(tightN.getUsed(), equalTo(beforeBreaker));
+                for (int i = 0; i < batch; i++) {
+                    assertThat(ids[i], equalTo(i));
+                }
+
+                // Now add genuinely new keys (including a non-zero null mask) crossing 1,792.
+                tightN.customLimit = Long.MAX_VALUE;
+                for (int i = 0; i < batch; i++) {
+                    keys[i * 3] = 80_000L + i;
+                    keys[i * 3 + 1] = i * 5L;
+                    keys[i * 3 + 2] = i * 3L;
+                    nullMasks[i] = (i == batch - 1) ? 2L : 0L;
+                }
+                hash.bulkAdd(keys, nullMasks, ids, batch);
+                assertThat(hash.status().capacity(), equalTo(4096));
+                assertThat(hash.size(), equalTo((long) (initialKeys + batch)));
+                assertThat(hash.seenNull(), is(true));
+                for (int i = 0; i < batch; i++) {
+                    key[0] = keys[i * 3];
+                    key[1] = keys[i * 3 + 1];
+                    key[2] = keys[i * 3 + 2];
+                    assertThat(hash.find(key, 0, nullMasks[i]), equalTo(ids[i]));
+                }
+            }
+            assertThat(tightN.getUsed(), equalTo(0L));
         }
     }
 }

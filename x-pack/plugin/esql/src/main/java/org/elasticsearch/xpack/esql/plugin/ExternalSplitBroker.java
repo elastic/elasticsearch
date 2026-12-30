@@ -39,11 +39,13 @@ final class ExternalSplitBroker implements Releasable {
     private final boolean affinityEnabled;
     private final String[] candidateNodeIds;
     private final long[] candidateNodeHashes;
+    @Nullable
+    private final TopKBoundRelay topKBoundRelay;
     private final Set<ActionListener<NextExternalSplitsResponse>> waitingPulls = new LinkedHashSet<>();
     private volatile boolean closed;
 
     ExternalSplitBroker(ExternalSliceQueue queue, int workerCount, BooleanSupplier queryCancelled) {
-        this(queue, workerCount, queryCancelled, List.of(), false);
+        this(queue, workerCount, queryCancelled, List.of(), false, null);
     }
 
     ExternalSplitBroker(
@@ -53,10 +55,22 @@ final class ExternalSplitBroker implements Releasable {
         List<String> candidateNodeIds,
         boolean affinityEnabled
     ) {
+        this(queue, workerCount, queryCancelled, candidateNodeIds, affinityEnabled, null);
+    }
+
+    ExternalSplitBroker(
+        ExternalSliceQueue queue,
+        int workerCount,
+        BooleanSupplier queryCancelled,
+        List<String> candidateNodeIds,
+        boolean affinityEnabled,
+        @Nullable TopKBoundRelay topKBoundRelay
+    ) {
         this.queue = Objects.requireNonNull(queue);
         this.workerCount = Math.max(1, workerCount);
         this.queryCancelled = Objects.requireNonNull(queryCancelled);
         this.affinityEnabled = affinityEnabled;
+        this.topKBoundRelay = topKBoundRelay;
         String[] sortedIds = Objects.requireNonNull(candidateNodeIds).toArray(String[]::new);
         Arrays.sort(sortedIds);
         this.candidateNodeIds = sortedIds;
@@ -74,6 +88,11 @@ final class ExternalSplitBroker implements Releasable {
         return queue;
     }
 
+    @Nullable
+    TopKBoundRelay topKBoundRelay() {
+        return topKBoundRelay;
+    }
+
     /**
      * Computes a tapered batch size: requests up to {@code maxSplits}, shrinking to
      * {@code ceilDiv(remaining, workerCount)} as the tail drains so one worker does not hoard
@@ -87,7 +106,7 @@ final class ExternalSplitBroker implements Releasable {
     }
 
     void nextSplits(int maxSplits, @Nullable CancellableTask task, ActionListener<NextExternalSplitsResponse> outListener) {
-        nextSplits(maxSplits, null, task, outListener);
+        nextSplits(maxSplits, null, null, task, outListener);
     }
 
     void nextSplits(
@@ -96,6 +115,19 @@ final class ExternalSplitBroker implements Releasable {
         @Nullable CancellableTask task,
         ActionListener<NextExternalSplitsResponse> outListener
     ) {
+        nextSplits(maxSplits, pullerNodeId, null, task, outListener);
+    }
+
+    void nextSplits(
+        int maxSplits,
+        @Nullable String pullerNodeId,
+        @Nullable TopKRelayBound offeredBound,
+        @Nullable CancellableTask task,
+        ActionListener<NextExternalSplitsResponse> outListener
+    ) {
+        if (topKBoundRelay != null && offeredBound != null) {
+            topKBoundRelay.mergeAndGet(offeredBound);
+        }
         ActionListener<NextExternalSplitsResponse> listener = ActionListener.notifyOnce(outListener);
         tryServeOrWait(maxSplits, pullerNodeId, task, new AtomicBoolean(), listener);
     }
@@ -142,7 +174,8 @@ final class ExternalSplitBroker implements Releasable {
                             taken = queue.nextSplitsForBroker(batch);
                         }
                         if (taken.isEmpty() == false) {
-                            immediateResponse = new NextExternalSplitsResponse(taken, false, queue.takePageWarnings());
+                            TopKRelayBound relayed = topKBoundRelay != null ? topKBoundRelay.current() : null;
+                            immediateResponse = new NextExternalSplitsResponse(taken, false, queue.takePageWarnings(), relayed);
                             immediateFailure = null;
                             needRefill = false;
                         } else {

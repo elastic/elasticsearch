@@ -51,9 +51,18 @@ import java.util.List;
  * {@link #RECORD_BYTES}, or until the partitions hold {@link #GATHERED_BYTES} together and the largest goes, so a
  * record is at least {@code GATHERED_BYTES / PARTITIONS}, 16 KB, but for the last of each partition and those of pages
  * whose rows cannot be copied into another page. A record per page and partition would make a record of a few rows,
- * an index entry for each, and a replay page as small. The run's index takes 16 bytes per record and its arrays grow
- * by doubling, and it is counted on the breaker without being refused: at most 48 bytes per 16 KB written, about 3 MB
- * per GB a run holds, by which its index may take the breaker past its limit.
+ * an index entry for each, and a replay page as small. The run's index takes 16 bytes per record, and the writer
+ * counts it on the breaker without a check up to its allowance of 2^20 records, see
+ * {@code FramedRunWriter.Options#uncheckedIndexEntries}: at most 16 MiB of index per open run past the limit, and as
+ * much again for the copy at the seal; past the allowance the index is a checked charge, and a refusal fails the
+ * query with the breaker's exception. With records of 16 KB or more, a run reaches the allowance only past 16 GB.
+ * <p>
+ * The freeze covers the input: once frozen, routing allocates from the reserve, and a trip while pages come is not
+ * expected. The replay is not covered: it reads the run back and fills operators of its own, and a trip there fails
+ * the query with the breaker's exception, with everything released. A replay operator that holds the own-state
+ * minimum arms and takes headroom of its own, so where that minimum is set below what arming costs, a replay of a
+ * partition of a few MB may take its headroom from a node that the replay's next read then finds full; at the
+ * production minimum, {@code SpillSettings.MIN_SPILL_BYTES}, 16 MB, a replay under it does not arm.
  */
 public abstract class KeyedSpill implements Releasable {
     /** A partition's rows make a record once they hold this much. */
@@ -273,14 +282,23 @@ public abstract class KeyedSpill implements Releasable {
      * Whether the operator, armed, spills at this page: it holds the own-state minimum, and the query would cross its
      * budget with what the page may add. That is bounded by the operator's state doubling, its keys and its output,
      * the page's keys and at most a copy of the page, so twice the page; the page is sized only once the own size
-     * passed the minimum, in one pass over its blocks.
+     * passed the minimum, in one indexed loop over its blocks.
      */
     public final boolean shouldSpill(Page page) {
         long own = ownBytes();
         if (own < scope.minSpillBytes()) {
             return false;
         }
-        return scope.shouldSpill(own, own + 2 * page.ramBytesUsedByBlocks());
+        return scope.shouldSpill(own, own + 2 * blockBytes(page));
+    }
+
+    /** What the blocks of {@code page} hold: {@link Page#ramBytesUsedByBlocks} without the stream it builds per call. */
+    private static long blockBytes(Page page) {
+        long bytes = 0;
+        for (int b = 0; b < page.getBlockCount(); b++) {
+            bytes += page.getBlock(b).ramBytesUsed();
+        }
+        return bytes;
     }
 
     /**
@@ -388,7 +406,7 @@ public abstract class KeyedSpill implements Releasable {
                 rows = new Gathered();
                 gathered[partition] = rows;
             }
-            long bytes = part.ramBytesUsedByBlocks();
+            long bytes = blockBytes(part);
             rows.parts.add(part);
             rows.rows += part.getPositionCount();
             rows.bytes += bytes;

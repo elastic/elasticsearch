@@ -38,9 +38,10 @@ import java.util.concurrent.Executor;
  * chunk buffers. The caller stops appending while {@link #mayAppend} is false and waits on {@link #blocked}.
  * <p>
  * Every frame but the last holds at least {@link Options#frameBytes}, so a run holds at most one record per that many
- * bytes written, and one more. The run's index takes 16 bytes per record, its arrays grow by doubling, and it is
- * counted on the breaker without being refused: with the default 64 KB frames, at most 48 bytes per 64 KB written,
- * about 0.75 MB per GB a run holds, by which its index may take the breaker past its limit.
+ * bytes written, and one more. The run's index takes 16 bytes per record, and the framed writer counts it on the
+ * breaker without a check up to its allowance of 2^20 records, see {@code FramedRunWriter.Options#uncheckedIndexEntries}:
+ * at most 16 MiB of index per open run past the limit, and as much again for the copy at the seal. With the default
+ * 64 KB frames a run reaches the allowance only past 64 GB.
  * <p>
  * Rows that carry document references must keep their shards open until the merge decodes them: {@link #pin} takes
  * one reference per distinct shard, which the sealed {@link SortedRun} keeps until it is deleted.

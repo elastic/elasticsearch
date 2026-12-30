@@ -50,6 +50,8 @@ public class NodeWithoutPasswordIT extends ESIntegTestCase {
     public void testDataNodeAdmittedWithoutPasswordLeavesUntilItHasOne() throws Exception {
         internalCluster().setBootstrapMasterNodeIndex(0);
         String master = internalCluster().startMasterOnlyNode(STALE_JOIN_VALIDATION);
+        // the master only caches the state it validates joins against once it is elected
+        ensureStableCluster(1);
         String dataNode = internalCluster().startDataOnlyNode();
         ensureStableCluster(2);
 
@@ -59,6 +61,8 @@ public class NodeWithoutPasswordIT extends ESIntegTestCase {
     public void testMasterEligibleNodeAdmittedWithoutPasswordLeavesUntilItHasOne() throws Exception {
         internalCluster().setBootstrapMasterNodeIndex(2);
         List<String> masters = internalCluster().startMasterOnlyNodes(3, STALE_JOIN_VALIDATION);
+        // the master only caches the state it validates joins against once it is elected
+        ensureStableCluster(3);
         // joins during the election aren't validated, so this one fills the master's cache with a state from before the key
         // the test teardown serializes every node's cluster state for disk
         reload(internalCluster().startCoordinatingOnlyNode(Settings.EMPTY));

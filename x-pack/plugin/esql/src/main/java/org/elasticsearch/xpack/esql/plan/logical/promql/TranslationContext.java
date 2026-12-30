@@ -11,6 +11,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.time.DateUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
+import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.core.QlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -84,6 +85,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -471,6 +473,7 @@ public record TranslationContext(
             branchPlans.add(new Project(source, tagged, columns));
         }
 
+        rejectMixedLabelTypes(branchPlans, declared);
         // The attribute ids chosen here are preserved by name when the analyzer later recomputes the UnionAll output,
         // so the groupings below remain valid. The command coda projects the synthetic branch tag away.
         List<Attribute> unionOutput = VectorBinarySet.unionOutputByName(branchPlans);
@@ -530,6 +533,47 @@ public record TranslationContext(
         }
         List<Expression> ignored = dropsMetricName() ? List.of(Literal.keyword(source, LabelMatcher.NAME)) : List.of();
         return new TimeSeriesMetadataFilter(source, labels, ignored, true, roots);
+    }
+
+    /**
+     * Rejects a union where one branch holds a label column {@code declared} as text and another in another type, with the error
+     * the analyzer gives for the union of such columns. A branch can read a label out of its time series metadata, as text, where
+     * another reads the same label from a source column of another type, such as
+     * {@code (x + on(shard) sum by (shard) (y)) or sum by (shard) (x)} over a {@code long} {@code shard}. Converting the typed
+     * column only where the types differ would make a label's type depend on the query, so the union is rejected until labels
+     * have one form, see https://github.com/elastic/elasticsearch/issues/171763.
+     */
+    private void rejectMixedLabelTypes(List<LogicalPlan> branches, Set<String> declared) {
+        var types = new LinkedHashMap<String, LinkedHashSet<DataType>>();
+        for (LogicalPlan branch : branches) {
+            for (Attribute attribute : branch.output()) {
+                String name = attribute.name();
+                if (attribute.resolved()
+                    && attribute.dataType() != DataType.NULL
+                    && declared.contains(mapFinite(attribute))
+                    && name.equals(cmd.valueColumnName()) == false
+                    && name.equals(cmd.stepColumnName()) == false
+                    && MetadataAttribute.isTimeSeriesAttributeName(name) == false) {
+                    types.computeIfAbsent(name, k -> new LinkedHashSet<>()).add(attribute.dataType());
+                }
+            }
+        }
+        for (var entry : types.entrySet()) {
+            // Only text beside another type: the analyzer reconciles or rejects other differences as for any union.
+            Set<DataType> held = entry.getValue();
+            if (held.stream().anyMatch(DataType::isString) && held.stream().anyMatch(type -> DataType.isString(type) == false)) {
+                throw new VerificationException(
+                    List.of(
+                        Failure.fail(
+                            cmd,
+                            "Column [{}] has conflicting data types in subqueries: {}",
+                            entry.getKey(),
+                            held.stream().map(DataType::typeName).toList()
+                        )
+                    )
+                );
+            }
+        }
     }
 
     /**

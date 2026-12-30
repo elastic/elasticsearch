@@ -1585,6 +1585,40 @@ public class PromqlVerifierTests extends ESTestCase {
     }
 
     /**
+     * A match reads its labels out of the time series metadata, as text, so a union of it with a vector holding the same label as a
+     * {@code long} column is rejected like the one with {@code absent} above, instead of failing in the optimizer.
+     */
+    public void testOrWithMetadataMatchOverNonKeywordLabelRejected() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        TestAnalyzer analyzer = analyzer().addIndex("test", "promql-long-dimension-mappings.json", IndexMode.TIME_SERIES)
+            .stripErrorPrefix(true)
+            .minimumTransportVersion(TransportVersion.current());
+        String matched = "(load + on (shard) sum by (shard) (load))";
+        analyzer.error(
+            ABSENT_RANGE + matched + " or sum by (shard) (load)",
+            containsString("Column [shard] has conflicting data types in subqueries: [keyword, long]")
+        );
+        analyzer.error(
+            ABSENT_RANGE + "sum by (shard) (load) or " + matched,
+            containsString("Column [shard] has conflicting data types in subqueries: [long, keyword]")
+        );
+    }
+
+    /** Branches that hold a label in one type stay supported, whether they read it from a column or out of the metadata. */
+    public void testOrWithLabelOfOneTypeResolves() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        TestAnalyzer analyzer = analyzer().addIndex("test", "promql-long-dimension-mappings.json", IndexMode.TIME_SERIES)
+            .minimumTransportVersion(TransportVersion.current());
+        for (String query : List.of(
+            "sum by (shard) (load) or max by (shard) (load)",
+            "(load + on (shard) sum by (shard) (load)) or load",
+            "(load + on (host) sum by (host) (load)) or sum by (host) (load)"
+        )) {
+            assertTrue(query, analyzer.query(ABSENT_RANGE + query).resolved());
+        }
+    }
+
+    /**
      * Analyzes a PromQL query up to (and including) PromQL reference resolution and verification, but stops before the PromQL
      * plan is lowered to ESQL. This exposes the resolved-but-not-translated {@link PromqlCommand} so tests can assert how
      * references bound - which translation would otherwise erase (it re-links columns by name, masking mis-bindings).

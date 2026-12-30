@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/st_within.svg
-:alt: Embedded
+:alt: Syntax diagram for the ST_WITHIN function
 :class: text-center
 :::
+
+```esql
+ST_WITHIN(geomA, geomB)
+```
 
 
 :::{include} ../parameters/st_within.md

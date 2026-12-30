@@ -40,8 +40,7 @@ public enum RegexpFlag {
     /**
      * Enables complement expression of the form: {@code ~&lt;expression&gt;}
      * Lucene 11 removed the operator, so this is the bit Lucene 10 used for it, which keeps the flags
-     * sent between nodes of different versions the same. For now the wildcard field drops it,
-     * so {@code ~} is a literal there (see the TODO at that call site).
+     * sent between nodes of different versions the same.
      * As on Lucene 10, each {@code ~} operand is determinized with a fixed limit that
      * {@code max_determinized_states} does not change.
      * https://github.com/elastic/elasticsearch/issues/162974

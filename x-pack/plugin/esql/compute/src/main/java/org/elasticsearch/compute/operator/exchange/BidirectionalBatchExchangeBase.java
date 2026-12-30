@@ -15,6 +15,8 @@ import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.SuppressLoggerChecks;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.AbstractRunnable;
+import org.elasticsearch.compute.operator.CpuTracker;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.tasks.Task;
@@ -37,6 +39,14 @@ public abstract class BidirectionalBatchExchangeBase implements Releasable {
     protected final TransportService transportService;
     protected final Task task;
     protected final Settings settings;
+
+    /**
+     * Counts the CPU time this side of the exchange uses outside any driver: setup, the fetch loops, serving and reading pages,
+     * and the callbacks. Its total is part of the CPU time that the owner of the query bills, see the {@code cpuNanos} of
+     * {@link BatchExchangeStatusResponse}. A handler that runs inside a driver's measurement moves its time from the driver to this
+     * tracker, so nothing is counted twice.
+     */
+    protected final CpuTracker cpuTracker = new CpuTracker();
 
     /**
      * Logs an exchange failure at {@code nonCancellationLevel}, unless it is one of the expected, transient
@@ -132,6 +142,82 @@ public abstract class BidirectionalBatchExchangeBase implements Releasable {
     }
 
     /**
+     * Wraps a listener so that it first adds the CPU time that the calling thread's open measurement of {@link #cpuTracker} has used
+     * so far. Use it for the listeners that count down the completion of an exchange: the thread that completes the last one reads
+     * the total, and a measurement that another thread still has open, such as the callback that completed an earlier one, has not
+     * added its time yet, and {@link CpuTracker#checkpoint()} only covers the thread that calls it. The total stays a lower bound: what a
+     * callback uses after it released its reference is not in it, so release the reference as the last thing a callback does.
+     */
+    protected final ActionListener<Void> checkpointing(ActionListener<Void> listener) {
+        return new ActionListener<>() {
+            @Override
+            public void onResponse(Void unused) {
+                cpuTracker.checkpoint();
+                listener.onResponse(unused);
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                cpuTracker.checkpoint();
+                listener.onFailure(e);
+            }
+
+            @Override
+            public String toString() {
+                return "checkpointing[" + listener + "]";
+            }
+        };
+    }
+
+    /**
+     * An executor that runs every task in {@link #cpuTracker}. Tasks that are {@link AbstractRunnable}s stay so, because the thread
+     * pools call their failure and rejection hooks.
+     */
+    protected final Executor meteredExecutor() {
+        return command -> {
+            if (command instanceof AbstractRunnable abstractRunnable) {
+                executor.execute(new AbstractRunnable() {
+                    private volatile boolean started;
+
+                    @Override
+                    protected void doRun() {
+                        started = true;
+                        cpuTracker.meteredCpu(abstractRunnable::run);
+                    }
+
+                    /**
+                     * The pool calls this after a rejection too, and then the task has not run, so its own hook has not either.
+                     * When it ran, the task called its own hook already.
+                     */
+                    @Override
+                    public void onAfter() {
+                        if (started == false) {
+                            abstractRunnable.onAfter();
+                        }
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        abstractRunnable.onFailure(e);
+                    }
+
+                    @Override
+                    public void onRejection(Exception e) {
+                        abstractRunnable.onRejection(e);
+                    }
+
+                    @Override
+                    public boolean isForceExecution() {
+                        return abstractRunnable.isForceExecution();
+                    }
+                });
+            } else {
+                executor.execute(() -> cpuTracker.meteredCpu(command::run));
+            }
+        };
+    }
+
+    /**
      * Connects a remote sink to a source handler via transport.
      * This is a common pattern used by both server and client to establish
      * transport-based connections for bidirectional exchange.
@@ -150,7 +236,7 @@ public abstract class BidirectionalBatchExchangeBase implements Releasable {
     ) {
         try {
             Transport.Connection connection = transportService.getConnection(node);
-            RemoteSink remoteSink = exchangeService.newRemoteSink(task, exchangeId, transportService, connection);
+            RemoteSink remoteSink = exchangeService.newRemoteSink(task, exchangeId, transportService, connection, cpuTracker);
             int concurrentClients = ExchangeSourceHandler.getConcurrentClients(settings);
             sourceHandler.addRemoteSink(remoteSink, true, () -> {}, concurrentClients, listener);
         } catch (Exception e) {

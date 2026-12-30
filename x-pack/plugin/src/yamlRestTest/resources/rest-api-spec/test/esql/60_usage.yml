@@ -1048,3 +1048,44 @@ took:
   - match: { esql.source_commands.other.failed: $other_failed }
   - gt: { esql.source_commands.unknown.total: $unknown_total }
   - gt: { esql.source_commands.unknown.failed: $unknown_failed }
+
+---
+"EQL command usage":
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ eql_command ]
+      reason: "The EQL source command is counted under esql.features.eql"
+
+  - do:
+      indices.create:
+        index: eql_usage
+        body:
+          mappings:
+            properties:
+              "@timestamp":
+                type: date
+              event:
+                properties:
+                  category:
+                    type: keyword
+
+  - do:
+      index:
+        index: eql_usage
+        refresh: true
+        body: { "@timestamp": "2026-01-01T00:00:00Z", "event": { "category": "process" } }
+
+  - do: { xpack.usage: { } }
+  - set: { esql.features.eql: eql_counter }
+
+  - do:
+      esql.query:
+        body:
+          query: 'EQL eql_usage "process where true" WITH {"size": 10} | LIMIT 10'
+
+  - do: { xpack.usage: { } }
+  - gt: { esql.features.eql: $eql_counter }

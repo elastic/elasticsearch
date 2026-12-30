@@ -166,6 +166,13 @@ public final class EscfColumnBatchBuilder implements Releasable {
      * them. Can only be called once.
      */
     public EscfBatch build() {
+        return build(() -> {});
+    }
+
+    /**
+     * Like {@link #build()}, and the batch runs {@code afterClose} once it released the column buffers.
+     */
+    public EscfBatch build(Releasable afterClose) {
         if (built) {
             throw new IllegalStateException("batch already built");
         }
@@ -176,7 +183,7 @@ public final class EscfColumnBatchBuilder implements Releasable {
             data[c] = columns.get(c).finish(docCount);
         }
         // Each column owns its recycler-backed buffers; the batch releases them all on close.
-        return new EscfBatch(schema, docCount, data, Releasables.wrap(data));
+        return new EscfBatch(schema, docCount, data, Releasables.wrap(Releasables.wrap(data), afterClose));
     }
 
     /** Releases the column builders, unless the batch was built, which then owns their buffers. */

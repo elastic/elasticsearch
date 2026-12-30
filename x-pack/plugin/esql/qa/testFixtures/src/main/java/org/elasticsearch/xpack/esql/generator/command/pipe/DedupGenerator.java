@@ -59,6 +59,6 @@ public class DedupGenerator implements CommandGenerator {
             return VALIDATION_OK;
         }
 
-        return CommandGenerator.expectSameColumns(previousCommands, previousColumns, columns);
+        return CommandGenerator.expectSameColumns(previousCommands, commandDescription, previousColumns, columns);
     }
 }

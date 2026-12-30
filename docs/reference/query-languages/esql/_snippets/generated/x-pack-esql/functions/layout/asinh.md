@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/asinh.svg
-:alt: Embedded
+:alt: Syntax diagram for the ASINH function
 :class: text-center
 :::
+
+```esql
+ASINH(number)
+```
 
 
 :::{include} ../parameters/asinh.md

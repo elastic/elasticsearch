@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/greatest.svg
-:alt: Embedded
+:alt: Syntax diagram for the GREATEST function
 :class: text-center
 :::
+
+```esql
+GREATEST(first[, rest, ...])
+```
 
 
 :::{include} ../parameters/greatest.md

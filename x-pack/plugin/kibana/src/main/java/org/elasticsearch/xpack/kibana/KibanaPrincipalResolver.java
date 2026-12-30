@@ -27,9 +27,10 @@ import java.util.Map;
  * to be the one Kibana stores in {@code principal_type} and {@code principal_id}, so that an implicitly granted document level
  * security query that filters on those fields limits callers to their own documents.
  * <p>
- * Users of the Elastic Cloud SAML realm, and API keys they created, get the uid Kibana derives for them without a profile
- * document. They must resolve before they ever log in to Kibana, and without a search. Every other user resolves through the
- * profile lookup and has no principal until a profile is activated.
+ * Users of the Elastic Cloud SAML realm who authenticate with a Cloud-managed credential, and API keys created from that
+ * realm, get the uid Kibana derives for them without a profile document. They must resolve before they ever log in to Kibana,
+ * and without a search. Every other user resolves through the profile lookup and has no principal until a profile is
+ * activated.
  * <p>
  * The result is always a map with a boolean {@code known} entry, and never {@code null}.
  */
@@ -40,6 +41,10 @@ public class KibanaPrincipalResolver implements DlsPrincipalResolver {
     static final String CLOUD_SAML_REALM_NAME = "cloud-saml-kibana";
     static final String TYPE_USER = "user";
     static final String TYPE_SERVICE_ACCOUNT = "service_account";
+
+    // The subject metadata entry that names who manages the credential the caller authenticated with. Kibana derives the
+    // uid only for a Cloud-managed credential, and this entry is how that shows on an authentication.
+    static final String MANAGED_BY_KEY = "managed_by";
 
     static final String TYPE_KEY = "type";
     static final String ID_KEY = "id";
@@ -66,8 +71,7 @@ public class KibanaPrincipalResolver implements DlsPrincipalResolver {
             // Elasticsearch has no creator for a cloud API key, and a cross cluster access subject belongs to another cluster
             case CLOUD_API_KEY, CROSS_CLUSTER_ACCESS -> listener.onResponse(UNKNOWN);
             case USER -> {
-                final Authentication.RealmRef realm = subject.getRealm();
-                if (realm != null && CLOUD_SAML_REALM_NAME.equals(realm.getName()) && realm.getDomain() == null) {
+                if (hasDerivedProfileUid(subject)) {
                     listener.onResponse(known(TYPE_USER, deriveProfileUid(principal)));
                 } else {
                     lookUpProfileUid(authentication, listener);
@@ -86,6 +90,20 @@ public class KibanaPrincipalResolver implements DlsPrincipalResolver {
                 }
             }
         }
+    }
+
+    /**
+     * Whether Kibana derives the profile uid of this user: a user of the Elastic Cloud SAML realm, outside any realm domain,
+     * who authenticated with a Cloud-managed credential. Any other user of that realm has an activated profile, whose uid
+     * can differ from the derived one, so it is looked up.
+     */
+    static boolean hasDerivedProfileUid(Subject subject) {
+        final Authentication.RealmRef realm = subject.getRealm();
+        return realm != null
+            && CLOUD_SAML_REALM_NAME.equals(realm.getName())
+            && realm.getDomain() == null
+            && subject.getMetadata().get(MANAGED_BY_KEY) instanceof String managedBy
+            && Authentication.CredentialManagedBy.CLOUD.getDisplayName().equalsIgnoreCase(managedBy);
     }
 
     private void lookUpProfileUid(Authentication authentication, ActionListener<Map<String, Object>> listener) {

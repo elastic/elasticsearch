@@ -7,10 +7,12 @@
 
 package org.elasticsearch.xpack.kibana;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.core.security.authc.Authentication;
 import org.elasticsearch.xpack.core.security.authc.AuthenticationField;
+import org.elasticsearch.xpack.core.security.authc.AuthenticationResult;
 import org.elasticsearch.xpack.core.security.authc.AuthenticationTestHelper;
 import org.elasticsearch.xpack.core.security.authc.ProfileUidLookup;
 import org.elasticsearch.xpack.core.security.authc.RealmConfig;
@@ -107,12 +109,56 @@ public class KibanaPrincipalResolverTests extends ESTestCase {
         assertThat(lookups, empty());
     }
 
-    public void testCloudSamlUserWithoutDomainIsDerivedWithoutLookup() throws Exception {
+    public void testCloudManagedCloudSamlUserIsDerivedWithoutLookup() throws Exception {
         final String username = randomAlphanumericOfLength(12);
-        final Authentication authentication = Authentication.newRealmAuthentication(new User(username), cloudSamlRealm(null));
+        final Authentication authentication = cloudSamlUserAuthentication(username, Map.of("managed_by", "cloud"));
+        assertThat(authentication.getEffectiveSubject().getType(), is(Subject.Type.USER));
 
         assertThat(resolve(authentication), equalTo(known("user", independentlyDerivedUid(username))));
         assertThat(lookups, empty());
+    }
+
+    public void testCloudSamlUserWithoutCloudManagedCredentialGoesThroughTheLookup() {
+        // the same realm, but the credential is not managed by Cloud: the user has an activated profile, which is looked up
+        final Authentication authentication = randomBoolean()
+            ? Authentication.newRealmAuthentication(new User(randomAlphanumericOfLength(12)), cloudSamlRealm(null))
+            : cloudSamlUserAuthentication(randomAlphanumericOfLength(12), Map.of("managed_by", "elasticsearch"));
+
+        profileUid = randomProfileUid();
+        assertThat(resolve(authentication), equalTo(known("user", profileUid)));
+        assertThat(lookups, contains(authentication));
+
+        profileUid = null;
+        assertThat(resolve(authentication), equalTo(UNKNOWN));
+        assertThat(lookups, contains(authentication, authentication));
+    }
+
+    public void testProfileUidIsDerivedOnlyForCloudManagedCloudSamlUserOutsideADomain() {
+        final User user = new User(randomAlphanumericOfLength(12));
+        final Map<String, Object> cloudManaged = Map.of("managed_by", randomFrom("cloud", "CLOUD", "Cloud"));
+        final RealmDomain domain = new RealmDomain(
+            "cloud-domain",
+            Set.of(new RealmConfig.RealmIdentifier("saml", KibanaPrincipalResolver.CLOUD_SAML_REALM_NAME))
+        );
+
+        assertThat(KibanaPrincipalResolver.hasDerivedProfileUid(subject(user, cloudSamlRealm(null), cloudManaged)), is(true));
+        // each condition on its own is not enough
+        assertThat(KibanaPrincipalResolver.hasDerivedProfileUid(subject(user, cloudSamlRealm(domain), cloudManaged)), is(false));
+        assertThat(
+            KibanaPrincipalResolver.hasDerivedProfileUid(
+                subject(user, new Authentication.RealmRef("another-saml", "saml", "node"), cloudManaged)
+            ),
+            is(false)
+        );
+        assertThat(KibanaPrincipalResolver.hasDerivedProfileUid(subject(user, cloudSamlRealm(null), Map.of())), is(false));
+        assertThat(
+            KibanaPrincipalResolver.hasDerivedProfileUid(subject(user, cloudSamlRealm(null), Map.of("managed_by", "elasticsearch"))),
+            is(false)
+        );
+        assertThat(
+            KibanaPrincipalResolver.hasDerivedProfileUid(subject(user, cloudSamlRealm(null), Map.of("managed_by", true))),
+            is(false)
+        );
     }
 
     public void testApiKeyCreatedByCloudSamlUserIsDerivedWithoutLookup() throws Exception {
@@ -216,6 +262,23 @@ public class KibanaPrincipalResolverTests extends ESTestCase {
 
     private static Authentication.RealmRef cloudSamlRealm(RealmDomain domain) {
         return new Authentication.RealmRef(KibanaPrincipalResolver.CLOUD_SAML_REALM_NAME, "saml", "node", domain);
+    }
+
+    private static Subject subject(User user, Authentication.RealmRef realm, Map<String, Object> metadata) {
+        return new Subject(user, realm, TransportVersion.current(), metadata);
+    }
+
+    /**
+     * A user of the Elastic Cloud SAML realm, outside any realm domain, with the given authentication metadata.
+     */
+    private static Authentication cloudSamlUserAuthentication(String username, Map<String, Object> metadata) {
+        return Authentication.newCloudAuthentication(
+            Authentication.AuthenticationType.TOKEN,
+            Subject.Type.USER,
+            AuthenticationResult.success(new User(username), metadata),
+            "node",
+            new RealmConfig.RealmIdentifier("saml", KibanaPrincipalResolver.CLOUD_SAML_REALM_NAME)
+        );
     }
 
     private static Authentication apiKeyAuthentication(String username, String creatorRealmName, String creatorRealmType) {

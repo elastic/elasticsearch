@@ -14,10 +14,8 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinctExact;
-import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
-import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.StubRelation;
 
@@ -31,13 +29,14 @@ import java.util.List;
  *     STATS u = COUNT_DISTINCT_EXACT(x)
  *     →
  *     [Eval(key = x) if x is not an Attribute]
- *     | Filter(key IS NOT NULL)
  *     | Aggregate(groupings=[key], aggs=[key])
  *     | Aggregate(groupings=[], aggs=[u = COUNT(key)])
  * </pre>
  *
- * <p>Uses {@code COUNT(key)} (not {@code COUNT(*)}) and preserves {@code u}'s exact attribute ID,
- * name, {@code LONG} type, and {@code Nullability.FALSE}, returning {@code 0L} on empty or all-null input.
+ * <p>Relies on {@code STATS BY key} keeping at most one null group and {@code COUNT(key)} (not
+ * {@code COUNT(*)}) skipping that null group, avoiding a per-row {@code IS NOT NULL} filter over
+ * the full input. Preserves {@code u}'s exact attribute ID, name, {@code LONG} type, and
+ * {@code Nullability.FALSE}, returning {@code 0L} on empty or all-null input.
  *
  * <p><b>Guards / remaining shapes:</b>
  * <ul>
@@ -95,7 +94,6 @@ public final class RewriteUngroupedCountDistinctExact extends OptimizerRules.Opt
             keyAttr = keyAlias.toAttribute();
         }
 
-        innerChild = new Filter(source, innerChild, new IsNotNull(source, keyAttr));
         LogicalPlan dedupAgg = new Aggregate(source, innerChild, List.of(keyAttr), List.of(keyAttr));
 
         Count countExpr = new Count(source, keyAttr);

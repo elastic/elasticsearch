@@ -84,7 +84,7 @@ public class RewriteUngroupedCountDistinctExactTests extends AbstractLogicalPlan
     public void testRewrittenPlanMatchesHandWrittenTwoStagePlan() {
         assumeTrue("COUNT_DISTINCT_EXACT is snapshot-only", Build.current().isSnapshot());
         String cdeQuery = "FROM types | STATS u = COUNT_DISTINCT_EXACT(long)";
-        String twoQuery = "FROM types | WHERE long IS NOT NULL | STATS BY long | STATS u = COUNT(long)";
+        String twoQuery = "FROM types | STATS BY long | STATS u = COUNT(long)";
 
         LogicalPlan cdeSubst = new TestSubstitutionOnlyOptimizer().optimize(typesAnalyzer().query(cdeQuery));
         LogicalPlan twoSubst = new TestSubstitutionOnlyOptimizer().optimize(typesAnalyzer().query(twoQuery));
@@ -168,13 +168,16 @@ public class RewriteUngroupedCountDistinctExactTests extends AbstractLogicalPlan
         LogicalPlan optimized = new TestSubstitutionOnlyOptimizer().optimize(analyzed);
         assertRewrittenPlan("expression input", optimized, expectedOutput);
 
-        boolean hasEvalBelowFilter = optimized.anyMatch(
-            node -> node instanceof Filter f && f.condition() instanceof IsNotNull && f.child() instanceof Eval
+        boolean hasEvalBelowDedup = optimized.anyMatch(
+            node -> node instanceof Aggregate agg
+                && agg.groupings().size() == 1
+                && agg.aggregates().size() == 1
+                && agg.child() instanceof Eval
         );
-        assertTrue("Expected Eval(key = expr) below Filter(key IS NOT NULL):\n" + optimized, hasEvalBelowFilter);
+        assertTrue("Expected Eval(key = expr) directly below dedup Aggregate:\n" + optimized, hasEvalBelowDedup);
     }
 
-    public void testDirectRuleExtractsNonAttributeExpressionBelowFilter() {
+    public void testDirectRuleExtractsNonAttributeExpressionBelowDedupAggregate() {
         Source source = Source.EMPTY;
         FieldAttribute empNo = fieldAttr("emp_no", DataType.INTEGER);
         LocalRelation relation = new LocalRelation(source, List.of(empNo), EmptyLocalSupplier.EMPTY);
@@ -188,11 +191,12 @@ public class RewriteUngroupedCountDistinctExactTests extends AbstractLogicalPlan
         assertRewrittenPlan("direct rule non-attribute expr", rewritten, cdeAlias.toAttribute());
 
         assertTrue(
-            "Expected Eval(key = emp_no + 1) below Filter(key IS NOT NULL):\n" + rewritten,
+            "Expected Eval(key = emp_no + 1) directly below dedup Aggregate:\n" + rewritten,
             rewritten.anyMatch(
-                node -> node instanceof Filter f
-                    && f.condition() instanceof IsNotNull
-                    && f.child() instanceof Eval e
+                node -> node instanceof Aggregate inner
+                    && inner.groupings().size() == 1
+                    && inner.aggregates().size() == 1
+                    && inner.child() instanceof Eval e
                     && e.fields().size() == 1
                     && e.fields().get(0).child() instanceof Add
             )
@@ -425,8 +429,8 @@ public class RewriteUngroupedCountDistinctExactTests extends AbstractLogicalPlan
                     && a.child() instanceof Count
             )
         );
-        assertTrue(
-            label + ": expected IsNotNull filter:\n" + plan,
+        assertFalse(
+            label + ": expected no IsNotNull filter (COUNT(key) skips the null group):\n" + plan,
             plan.anyMatch(node -> node instanceof Filter f && f.condition() instanceof IsNotNull)
         );
     }

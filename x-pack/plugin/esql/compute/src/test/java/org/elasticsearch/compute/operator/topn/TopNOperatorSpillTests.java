@@ -572,6 +572,167 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
         }
     }
 
+    /**
+     * A query that may spill and stays clear of its budget: the operator makes neither a store nor a lane, asks the
+     * store for nothing, and its rows are those of an operator that never spills.
+     */
+    public void testNoValueRunFarFromTheBudget() throws Exception {
+        int rows = between(1_000, 3_000);
+        long[] keys = uniqueKeys(rows);
+        BytesRef[] values = randomValues(rows, 100, 500);
+        int topCount = between(100, 1_000);
+        int pageRows = between(10, 500);
+        List<Page> expected = runResident(keys, values, topCount, true, pageRows, null);
+        MemorySpillStore store = new MemorySpillStore(
+            MemorySpillStore.Completion.INLINE,
+            null,
+            Long.MAX_VALUE,
+            "test.spill",
+            new Random(randomLong())
+        );
+        List<Page> output = new ArrayList<>();
+        try {
+            DriverContext ctx = spillingDriverContext(ByteSizeValue.ofGb(1), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+            try (TopNOperator op = factory(topCount, true, pageRows, null).get(ctx)) {
+                for (Page page : input(ctx.blockFactory(), keys, values, inputPageRows(rows))) {
+                    assertTrue(op.needsInput());
+                    op.addInput(page);
+                }
+                assertThat(op.valueStore(), nullValue());
+                for (TopNRow row : op.inputQueue) {
+                    assertSame(TopNRow.class, row.getClass());
+                }
+                op.finish();
+                Page page;
+                while ((page = op.getOutput()) != null) {
+                    output.add(page);
+                }
+                assertTrue(op.isFinished());
+                assertThat(op.valueStore(), nullValue());
+                assertThat(((TopNOperatorStatus) op.status()).rowsSpilled(), equalTo(0L));
+            }
+            assertThat(store.operationsAccepted(), equalTo(0));
+            assertRows(expected, output);
+        } finally {
+            Releasables.close(output);
+            Releasables.close(expected);
+            closeSpillingScopes();
+            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+            store.shutdown(shutdown);
+            shutdown.get(30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * The rows are plain rows until the switch. At the switch those in the heap are replaced, each in its slot, by rows
+     * that point into a segment, and the rows admitted from then on are of that kind.
+     */
+    public void testTheSwitchReplacesTheRowsOfTheHeap() throws Exception {
+        int topCount = between(8, 64);
+        int rows = 3 * topCount;
+        long[] keys = uniqueKeys(rows);
+        BytesRef[] values = randomValues(rows, 100, 300);
+        List<Page> expected = runResident(keys, values, topCount, true, topCount, null);
+        MemorySpillStore store = new MemorySpillStore(
+            MemorySpillStore.Completion.INLINE,
+            null,
+            Long.MAX_VALUE,
+            "test.spill",
+            new Random(randomLong())
+        );
+        List<Page> output = new ArrayList<>();
+        try {
+            DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+            try (TopNOperator op = factory(topCount, true, topCount, null).get(ctx)) {
+                List<Page> input = input(ctx.blockFactory(), keys, values, topCount);
+                assertThat(input.size(), equalTo(3));
+                op.addInput(input.get(0));
+                assertThat("the policy is read before a page, and the heap was empty then", op.valueStore(), nullValue());
+                assertThat(op.inputQueue.size(), equalTo(topCount));
+                for (TopNRow row : op.inputQueue) {
+                    assertSame(TopNRow.class, row.getClass());
+                }
+
+                assertTrue(op.needsInput());
+                op.addInput(input.get(1));
+                assertThat(op.valueStore(), not(nullValue()));
+                assertThat(op.inputQueue.size(), equalTo(topCount));
+                for (TopNRow row : op.inputQueue) {
+                    assertTrue("the store completes inline, so no row waits for the lane", SpillableTopNRow.spilled(row));
+                    assertThat(row.values, nullValue());
+                }
+                assertThat(((TopNOperatorStatus) op.status()).rowsSpilled(), greaterThanOrEqualTo((long) topCount));
+
+                assertTrue(op.needsInput());
+                op.addInput(input.get(2));
+                op.finish();
+                while (op.isFinished() == false) {
+                    Page page = op.getOutput();
+                    assertNotNull("the store completes inline", page);
+                    output.add(page);
+                }
+            }
+            assertRows(expected, output);
+        } finally {
+            Releasables.close(output);
+            Releasables.close(expected);
+            closeSpillingScopes();
+            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+            store.shutdown(shutdown);
+            shutdown.get(30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * The backstop of a policy that is read between pages: with a run armed and the budget not crossed, a row far wider
+     * than the rows before it trips the node's breaker. The heap's values go to the lane there and then, the row fits
+     * after them, and the query does not fail.
+     */
+    public void testABreakerTripSwitchesAnArmedRun() throws Exception {
+        // 6 MB of values in rows of 4 KB, every one kept, then one row of 1 MB, which the ascending keys put last and in
+        // a page of its own
+        int narrowRows = 1_500;
+        long[] keys = new long[narrowRows + 1];
+        for (int i = 0; i < keys.length; i++) {
+            keys[i] = i;
+        }
+        BytesRef[] values = randomValues(narrowRows + 1, 4 * 1024, 4 * 1024);
+        values[narrowRows] = new BytesRef(randomByteArrayOfLength(1024 * 1024));
+        int topCount = narrowRows + 1;
+        List<Page> expected = runResident(keys, values, topCount, true, 50, null);
+        MemorySpillStore store = new MemorySpillStore(
+            MemorySpillStore.Completion.INLINE,
+            null,
+            Long.MAX_VALUE,
+            "test.spill",
+            new Random(randomLong())
+        );
+        try {
+            // the rows before the wide one and the run's writer come to 7.7 MB. The run is armed past 5.5 MB, half the
+            // budget, and the policy does not switch before 11 MB less a page, the wide row's included; the node holds
+            // 0.7 MB more than the rows before the wide one, which is room to move them and none for the wide one
+            BlockFactory node = blockFactory(ByteSizeValue.ofKb(8 * 1024 + 100));
+            DriverContext ctx = spillingDriverContext(node, ByteSizeValue.ofMb(11), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+            TopNOperator op = factory(topCount, true, 50, null).get(ctx);
+            // the input is built apart from the node breaker, which is to account the operator's own state alone
+            List<Page> input = input(blockFactory(), keys, values, 50);
+            List<Page> actual = new TestDriverRunner().builder(ctx).input(input).run(op);
+            try {
+                assertThat("the wide row tripped the breaker", node.breaker().getTrippedCount(), equalTo(1L));
+                assertThat("every row went to the lane", ((TopNOperatorStatus) op.status()).rowsSpilled(), equalTo(narrowRows + 1L));
+                assertRows(expected, actual);
+            } finally {
+                Releasables.close(actual);
+            }
+        } finally {
+            Releasables.close(expected);
+            closeSpillingScopes();
+            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+            store.shutdown(shutdown);
+            shutdown.get(30, TimeUnit.SECONDS);
+        }
+    }
+
     // ---- the runs
 
     /**

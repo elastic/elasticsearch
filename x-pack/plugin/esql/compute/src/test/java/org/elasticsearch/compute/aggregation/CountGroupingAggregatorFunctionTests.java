@@ -262,6 +262,60 @@ public class CountGroupingAggregatorFunctionTests extends PartitionedGroupingAgg
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
+    public void testSelectTopNLimitHalfSkipsQueueAllocation() {
+        final boolean[] forbidAllocations = new boolean[] { false };
+        final long maxBytes = ByteSizeValue.ofMb(10).getBytes();
+        LimitedBreaker breaker = new LimitedBreaker("test", ByteSizeValue.ofBytes(maxBytes)) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+                if (forbidAllocations[0] && bytes > 0) {
+                    throw new CircuitBreakingException("unexpected breaker allocation", bytes, getLimit(), Durability.TRANSIENT);
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        BlockFactory bf = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        DriverContext dc = new DriverContext(bf.bigArrays(), bf, null);
+        // Even positionCount=10: limit=5 == 10/2 triggers early return before PQ reservation in both directions.
+        try (var aggregator = new CountGroupingAggregatorFunction(List.of(1, 2), dc)) {
+            addIntermediateCounts(bf, aggregator, new long[] { 10, 9, 8, 7, 6, 5, 4, 3, 2, 1 }, 1L);
+            try (IntVector selected = bf.newIntRangeVector(0, 10)) {
+                long before = breaker.getUsed();
+                forbidAllocations[0] = true;
+                try {
+                    try (IntVector top5Desc = aggregator.selectTopN(selected, 5, false, true)) {
+                        assertThat(top5Desc, sameInstance(selected));
+                    }
+                    try (IntVector top5Asc = aggregator.selectTopN(selected, 5, true, true)) {
+                        assertThat(top5Asc, sameInstance(selected));
+                    }
+                    // Single-key control (hasTieBreaker=false) still reserves the PQ.
+                    expectThrows(CircuitBreakingException.class, () -> aggregator.selectTopN(selected, 5, false, false));
+                } finally {
+                    forbidAllocations[0] = false;
+                }
+                assertThat(breaker.getUsed(), equalTo(before));
+            }
+        }
+        // Odd positionCount=9: limit=4 == 9/2 triggers early return before PQ reservation.
+        try (var aggregator = new CountGroupingAggregatorFunction(List.of(1, 2), dc)) {
+            addIntermediateCounts(bf, aggregator, new long[] { 9, 8, 7, 6, 5, 4, 3, 2, 1 }, 1L);
+            try (IntVector selected = bf.newIntRangeVector(0, 9)) {
+                long before = breaker.getUsed();
+                forbidAllocations[0] = true;
+                try {
+                    try (IntVector top4Desc = aggregator.selectTopN(selected, 4, false, true)) {
+                        assertThat(top4Desc, sameInstance(selected));
+                    }
+                } finally {
+                    forbidAllocations[0] = false;
+                }
+                assertThat(breaker.getUsed(), equalTo(before));
+            }
+        }
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
     private static void addIntermediateCounts(
         BlockFactory blockFactory,
         CountGroupingAggregatorFunction aggregator,

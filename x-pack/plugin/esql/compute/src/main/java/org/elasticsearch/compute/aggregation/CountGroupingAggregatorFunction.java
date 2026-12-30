@@ -469,7 +469,8 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
             return driverContext.blockFactory().newIntArrayVector(new int[0], 0);
         }
         int positionCount = selected.getPositionCount();
-        if (positionCount <= limit) {
+        // With a tie-breaker, at least limit groups survive the boundary, so the tie-storm fallback below is guaranteed.
+        if (positionCount <= limit || (hasTieBreaker && limit >= positionCount / 2)) {
             selected.incRef();
             return selected;
         }

@@ -240,7 +240,7 @@ final class TopNValueStore implements Releasable {
         private Compaction compaction;
         /** What a compaction in flight rewrites, in the order its new offsets come back. */
         @Nullable
-        private List<TopNRow> compactingRows;
+        private List<SpillableTopNRow> compactingRows;
         @Nullable
         private Segment compactingInto;
         /** Guards the lane's in-flight count and the rows' append generations, which the codec's completions read. */
@@ -337,7 +337,7 @@ final class TopNValueStore implements Releasable {
          * action while appends are in flight, so that it never completes with a record still on the codec's thread.
          * Fails, with the row untouched, when the root view refuses the charge or the driver has finished.
          */
-        void append(TopNRow row, BreakingBytesRefBuilder source) {
+        void append(SpillableTopNRow row, BreakingBytesRefBuilder source) {
             assert writer != null : "lane is not ready";
             assert row.values == source : "the source is the row's builder";
             BytesRef bytes = source.bytesRefView();
@@ -579,14 +579,14 @@ final class TopNValueStore implements Releasable {
          * {@link #finishCompaction()} publishes the new ones on this thread, to the rows that still hold the pointers
          * the compaction read, since a row evicted meanwhile may have been reused.
          */
-        void compact(List<TopNRow> liveRows) {
+        void compact(List<SpillableTopNRow> liveRows) {
             assert compacting == null : "compaction in flight";
             assert creating == null : "writer being created";
             seal();
             Segment target = newSegment();
             own.add(target);
-            List<TopNRow> rows = new ArrayList<>(liveRows);
-            rows.sort(Comparator.comparingInt((TopNRow r) -> r.valueSegment).thenComparingLong(r -> r.valueOffset));
+            List<SpillableTopNRow> rows = new ArrayList<>(liveRows);
+            rows.sort(Comparator.comparingInt((SpillableTopNRow r) -> r.valueSegment).thenComparingLong(r -> r.valueOffset));
             long[] pointers = new long[2 * rows.size()];
             for (int i = 0; i < rows.size(); i++) {
                 pointers[2 * i] = rows.get(i).valueSegment;
@@ -621,7 +621,7 @@ final class TopNValueStore implements Releasable {
                 return null;
             }
             DriverSpillOperation<long[]> landed = compacting;
-            List<TopNRow> rows = compactingRows;
+            List<SpillableTopNRow> rows = compactingRows;
             long[] pointers = compactingPointers;
             Segment target = compactingInto;
             compacting = null;
@@ -639,7 +639,7 @@ final class TopNValueStore implements Releasable {
             }
             long[] offsets = landed.result();
             for (int i = 0; i < rows.size(); i++) {
-                TopNRow row = rows.get(i);
+                SpillableTopNRow row = rows.get(i);
                 if (row.valueSegment == pointers[2 * i] && row.valueOffset == pointers[2 * i + 1]) {
                     row.valueSegment = target.id;
                     row.valueOffset = offsets[i];
@@ -693,7 +693,7 @@ final class TopNValueStore implements Releasable {
      * resumes on the completing thread otherwise, one read in flight at a time.
      */
     private final class Compaction {
-        private final List<TopNRow> rows;
+        private final List<SpillableTopNRow> rows;
         private final Segment target;
         private final ActionListener<long[]> listener;
         private final long[] offsets;
@@ -709,7 +709,7 @@ final class TopNValueStore implements Releasable {
         private boolean reading;
         private boolean finishing;
 
-        Compaction(List<TopNRow> rows, Segment target, ActionListener<long[]> listener) {
+        Compaction(List<SpillableTopNRow> rows, Segment target, ActionListener<long[]> listener) {
             this.rows = rows;
             this.target = target;
             this.listener = listener;
@@ -786,7 +786,7 @@ final class TopNValueStore implements Releasable {
                 }, this::fail));
                 return;
             }
-            TopNRow row = rows.get(next);
+            SpillableTopNRow row = rows.get(next);
             Segment from = segmentOf(row.valueSegment);
             if (from == null) {
                 fail(new IllegalStateException("row points at an unknown value segment [" + row.valueSegment + "]"));
@@ -899,7 +899,7 @@ final class TopNValueStore implements Releasable {
         }
         Arrays.sort(
             order,
-            Comparator.comparingInt((Integer i) -> rows.get(i).valueSegment).thenComparingLong(i -> rows.get(i).valueOffset)
+            Comparator.comparingInt((Integer i) -> valueSegment(rows.get(i))).thenComparingLong(i -> valueOffset(rows.get(i)))
         );
         long start = System.nanoTime();
         return DriverSpillOperation.issue(
@@ -907,6 +907,15 @@ final class TopNValueStore implements Releasable {
             "top-n value gather",
             l -> new Gather(rows, from, order, ActionListener.runBefore(l, () -> spillNanos.addAndGet(System.nanoTime() - start))).advance()
         );
+    }
+
+    /** The segment of a row's values, or -1 for a row that holds them: a row that was never made spillable does. */
+    private static int valueSegment(TopNRow row) {
+        return row instanceof SpillableTopNRow spillable ? spillable.valueSegment : -1;
+    }
+
+    private static long valueOffset(TopNRow row) {
+        return row instanceof SpillableTopNRow spillable ? spillable.valueOffset : 0;
     }
 
     /**
@@ -944,7 +953,7 @@ final class TopNValueStore implements Releasable {
             if (done.get() || reading) {
                 return;
             }
-            while (at < order.length && rows.get(order[at]).spilled() == false) {
+            while (at < order.length && SpillableTopNRow.spilled(rows.get(order[at])) == false) {
                 values[order[at++] - from] = null;
             }
             if (at == order.length) {
@@ -954,7 +963,7 @@ final class TopNValueStore implements Releasable {
                 return;
             }
             int index = order[at++];
-            TopNRow row = rows.get(index);
+            SpillableTopNRow row = (SpillableTopNRow) rows.get(index);
             Segment segment = segmentOf(row.valueSegment);
             if (segment == null) {
                 fail(new IllegalStateException("row points at an unknown value segment [" + row.valueSegment + "]"));

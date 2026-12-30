@@ -39,6 +39,7 @@ import java.util.concurrent.TimeUnit;
 import static org.elasticsearch.compute.operator.topn.TopNEncoder.DEFAULT_UNSORTABLE;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
@@ -46,10 +47,14 @@ import static org.hamcrest.Matchers.nullValue;
 
 /**
  * The value run of {@link TopNOperator}: under a budget every page crosses, the values of the rows kept go to segments
- * as the rows are kept, the rows evicted leave dead bytes that a compaction reclaims, and the output is the resident
- * run's, page for page and row for row, the values read back in physical order and returned in the sort's.
+ * from the second page on, as the rows are kept, the rows evicted leave dead bytes that a compaction reclaims, and the
+ * output is the resident run's, page for page and row for row, the values read back in physical order and returned in
+ * the sort's.
  */
 public class TopNOperatorSpillTests extends ComputeTestCase {
+
+    /** The most rows {@link #runAndCompare} puts into an input page. */
+    private static final int MAX_INPUT_PAGE_ROWS = 1_000;
 
     private TestThreadPool threadPool;
 
@@ -107,7 +112,8 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
         }
         BytesRef[] values = randomValues(rows, 10, 100);
         TopNOperatorStatus status = runAndCompare(keys, values, between(100, 1_000), true, between(10, 500), null);
-        assertThat("every row entered the heap", status.rowsSpilled(), equalTo((long) rows));
+        // the policy is read between pages: the rows the first page pushed out again never saw the lane
+        assertThat("every row entered the heap", status.rowsSpilled(), greaterThanOrEqualTo((long) rows - MAX_INPUT_PAGE_ROWS));
     }
 
     /**
@@ -502,7 +508,7 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
             DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
             TopNOperator op = factory(topCount, asc, pageRows, parallel).get(ctx);
             List<Page> actual = new TestDriverRunner().builder(ctx)
-                .input(input(ctx.blockFactory(), keys, values, between(10, 1_000)))
+                .input(input(ctx.blockFactory(), keys, values, inputPageRows(keys.length)))
                 .run(op);
             try {
                 assertThat("the run spilled", store.operationsAccepted(), greaterThan(0));
@@ -565,6 +571,14 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
             null,
             parallel
         );
+    }
+
+    /**
+     * A page size that cuts {@code rows} into three pages or more: the spill policy is read between pages, so a run
+     * that is to spill needs a page after the one that fills its heap.
+     */
+    private static int inputPageRows(int rows) {
+        return between(Math.min(10, rows / 3), Math.min(MAX_INPUT_PAGE_ROWS, rows / 3));
     }
 
     private static List<Page> input(BlockFactory blockFactory, long[] keys, BytesRef[] values, int pageSize) {

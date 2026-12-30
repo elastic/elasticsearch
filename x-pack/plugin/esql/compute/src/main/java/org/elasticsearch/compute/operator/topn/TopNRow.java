@@ -22,10 +22,10 @@ import java.util.Arrays;
  * A single row in a top-N operation. Stores encoded sort keys and values.
  * Implements {@link Comparable} and {@link #equals} comparing the sort keys.
  */
-final class TopNRow implements Accountable, Comparable<TopNRow>, Releasable {
+sealed class TopNRow implements Accountable, Comparable<TopNRow>, Releasable permits SpillableTopNRow {
     private static final long SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(TopNRow.class);
 
-    private final CircuitBreaker breaker;
+    final CircuitBreaker breaker;
 
     /**
      * The sort keys, encoded into bytes so we can sort by calling {@link Arrays#compareUnsigned}.
@@ -36,26 +36,9 @@ final class TopNRow implements Accountable, Comparable<TopNRow>, Releasable {
      * Values to reconstruct the row. When we reconstruct the row we read
      * from both the {@link #keys} and the {@link #values}. So this only contains
      * what is required to reconstruct the row that isn't already stored in {@link #keys}.
-     * Null once the values went to a value segment, see {@link #valueSegment}: the lane takes the builder and nulls it.
+     * Never null in a row of this class; a {@link SpillableTopNRow} hands its builder to a value segment.
      */
-    @Nullable
     BreakingBytesRefBuilder values;
-
-    /**
-     * Where the values went when they no longer fit in memory: the segment of the operator's value store, or -1 while
-     * they are in {@link #values}; then the offset and the length of the values in that segment.
-     */
-    int valueSegment = -1;
-    long valueOffset;
-    int valueLength;
-
-    /**
-     * Counts the row's appends to a value segment, so that an append's completion can tell whether it is the latest: a
-     * row evicted while its append is still on the codec's thread is reused and may be appended again, to another
-     * segment, and the earlier completion must not land its offset on the later pointer. Never reset, not even by
-     * {@link #clear()}, so that no two appends of one row share a number.
-     */
-    int appendGeneration;
 
     /**
      * Reference counter for the shard this row belongs to, used for rows containing a
@@ -82,25 +65,21 @@ final class TopNRow implements Accountable, Comparable<TopNRow>, Releasable {
         }
     }
 
+    /**
+     * Takes over the builders, the shard reference and the breaker charge of {@code replaced}, which its owner drops
+     * without closing: how a row already in the heap becomes a {@link SpillableTopNRow}.
+     */
+    TopNRow(TopNRow replaced) {
+        this.breaker = replaced.breaker;
+        this.keys = replaced.keys;
+        this.values = replaced.values;
+        this.shardRefCounter = replaced.shardRefCounter;
+        this.contributed = replaced.contributed;
+    }
+
     @Override
     public long ramBytesUsed() {
-        return SHALLOW_SIZE + keys.ramBytesUsed() + (values == null ? 0 : values.ramBytesUsed());
-    }
-
-    /**
-     * Whether the values live in a value segment rather than in {@link #values}.
-     */
-    boolean spilled() {
-        return valueSegment >= 0;
-    }
-
-    /**
-     * Gives a row whose values were handed over a builder again, for the next row's values to be extracted into.
-     */
-    void ensureValues(int preAllocatedValueSize) {
-        if (values == null) {
-            values = new BreakingBytesRefBuilder(breaker, "topn", preAllocatedValueSize);
-        }
+        return SHALLOW_SIZE + keys.ramBytesUsed() + values.ramBytesUsed();
     }
 
     @Override
@@ -111,12 +90,7 @@ final class TopNRow implements Accountable, Comparable<TopNRow>, Releasable {
 
     void clear() {
         keys.clear();
-        if (values != null) {
-            values.clear();
-        }
-        valueSegment = -1;
-        valueOffset = 0;
-        valueLength = 0;
+        values.clear();
         clearRefCounters();
         contributed = false;
     }
@@ -163,9 +137,7 @@ final class TopNRow implements Accountable, Comparable<TopNRow>, Releasable {
         b.append(keys.bytesRefView());
         b.append(", values=");
 
-        if (values == null) {
-            b.append("segment ").append(valueSegment).append('@').append(valueOffset).append('+').append(valueLength);
-        } else if (values.length() < 100) {
+        if (values.length() < 100) {
             b.append(values.bytesRefView());
         } else {
             b.append('[');

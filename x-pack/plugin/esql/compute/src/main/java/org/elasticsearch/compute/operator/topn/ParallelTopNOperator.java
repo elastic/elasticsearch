@@ -321,6 +321,7 @@ public class ParallelTopNOperator implements Operator, Accountable {
                 if (worker.topN.inputQueue != null) {
                     worker.topN.flushPendingGlobalKeys();
                     worker.topN.inputQueue.popAllInto(mergeTarget.inputQueue);
+                    mergeTarget.mergedFrom(worker.topN);
                 }
             }
             mergeTarget.finish();

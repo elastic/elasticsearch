@@ -90,6 +90,23 @@ class TopNQueue extends PriorityQueue<TopNRow> implements Accountable, Releasabl
     }
 
     /**
+     * The row in slot {@code i} of the heap, from 1 to {@link #size()}: for a caller that walks the heap to replace
+     * rows as it goes, which the iterator does not let it.
+     */
+    TopNRow slot(int i) {
+        return (TopNRow) getHeapArray()[i];
+    }
+
+    /**
+     * Puts {@code row} into slot {@code i} of the heap in place of a row with the same keys, so the heap's order holds;
+     * the replaced row is the caller's to drop.
+     */
+    void replaceSlot(int i, TopNRow row) {
+        assert slot(i).compareTo(row) == 0 : "the replacement sorts differently";
+        getHeapArray()[i] = row;
+    }
+
+    /**
      * Drains all rows from this queue into the given list.
      */
     void popAllInto(List<TopNRow> target) {

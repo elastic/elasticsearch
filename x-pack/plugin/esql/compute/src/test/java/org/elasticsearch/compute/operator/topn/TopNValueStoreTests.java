@@ -42,7 +42,7 @@ public class TopNValueStoreTests extends ComputeTestCase {
             DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
             TopNValueStore values = new TopNValueStore(ctx, ctx.queryScope(), "test-values", between(1, 8) * 1024L);
             TopNValueStore.Lane lane = values.newLane();
-            List<TopNRow> rows = new ArrayList<>();
+            List<SpillableTopNRow> rows = new ArrayList<>();
             List<byte[]> expected = new ArrayList<>();
             try {
                 append(ctx, lane, rows, expected, between(100, 1_000));
@@ -70,15 +70,15 @@ public class TopNValueStoreTests extends ComputeTestCase {
             DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
             TopNValueStore values = new TopNValueStore(ctx, ctx.queryScope(), "test-values", between(1, 8) * 1024L);
             TopNValueStore.Lane lane = values.newLane();
-            List<TopNRow> rows = new ArrayList<>();
+            List<SpillableTopNRow> rows = new ArrayList<>();
             List<byte[]> expected = new ArrayList<>();
             try {
                 append(ctx, lane, rows, expected, between(100, 1_000));
                 int segmentsBefore = values.segments();
                 assertThat(segmentsBefore, greaterThan(1));
-                List<TopNRow> live = new ArrayList<>();
+                List<SpillableTopNRow> live = new ArrayList<>();
                 List<byte[]> liveExpected = new ArrayList<>();
-                List<TopNRow> evicted = new ArrayList<>();
+                List<SpillableTopNRow> evicted = new ArrayList<>();
                 for (int i = 0; i < rows.size(); i++) {
                     if (randomBoolean()) {
                         live.add(rows.get(i));
@@ -93,7 +93,7 @@ public class TopNValueStoreTests extends ComputeTestCase {
                 assertThat(values.compactions(), equalTo(1));
                 assertThat(values.compactionsFailed(), equalTo(0));
                 int target = values.segments() - 1;
-                for (TopNRow row : live) {
+                for (SpillableTopNRow row : live) {
                     assertThat("the row points at the new segment", row.valueSegment, equalTo(target));
                 }
                 lane.sealForGood();
@@ -124,9 +124,9 @@ public class TopNValueStoreTests extends ComputeTestCase {
             DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, codec::add);
             TopNValueStore values = new TopNValueStore(ctx, ctx.queryScope(), "test-values", 1024L);
             TopNValueStore.Lane lane = values.newLane();
-            TopNRow row = new TopNRow(ctx.breaker(), 0, 600);
-            TopNRow firstFiller = new TopNRow(ctx.breaker(), 0, 600);
-            TopNRow secondFiller = new TopNRow(ctx.breaker(), 0, 600);
+            SpillableTopNRow row = new SpillableTopNRow(ctx.breaker(), 0, 600);
+            SpillableTopNRow firstFiller = new SpillableTopNRow(ctx.breaker(), 0, 600);
+            SpillableTopNRow secondFiller = new SpillableTopNRow(ctx.breaker(), 0, 600);
             try {
                 lane.acquire();
                 assertTrue("the writer lands inline", lane.ready());
@@ -188,7 +188,7 @@ public class TopNValueStoreTests extends ComputeTestCase {
             DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, codec::add);
             TopNValueStore values = new TopNValueStore(ctx, ctx.queryScope(), "test-values");
             TopNValueStore.Lane lane = values.newLane();
-            TopNRow row = new TopNRow(ctx.breaker(), 0, 1024);
+            SpillableTopNRow row = new SpillableTopNRow(ctx.breaker(), 0, 1024);
             try {
                 lane.acquire();
                 assertTrue("the writer lands inline", lane.ready());
@@ -225,12 +225,12 @@ public class TopNValueStoreTests extends ComputeTestCase {
             DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, codec::add);
             TopNValueStore values = new TopNValueStore(ctx, ctx.queryScope(), "test-values");
             TopNValueStore.Lane lane = values.newLane();
-            List<TopNRow> rows = new ArrayList<>();
+            List<SpillableTopNRow> rows = new ArrayList<>();
             try {
                 lane.acquire();
                 assertTrue("the writer lands inline", lane.ready());
                 for (int i = 0; i < between(2, 10); i++) {
-                    TopNRow row = new TopNRow(ctx.breaker(), 0, 100);
+                    SpillableTopNRow row = new SpillableTopNRow(ctx.breaker(), 0, 100);
                     rows.add(row);
                     append(lane, row, randomByteArrayOfLength(100));
                 }
@@ -265,14 +265,14 @@ public class TopNValueStoreTests extends ComputeTestCase {
         }
     }
 
-    private static void append(TopNValueStore.Lane lane, TopNRow row, byte[] bytes) {
+    private static void append(TopNValueStore.Lane lane, SpillableTopNRow row, byte[] bytes) {
         row.values.append(bytes, 0, bytes.length);
         lane.append(row, row.values);
         assertThat(row.values, nullValue());
         assertThat(row.valueLength, equalTo(bytes.length));
     }
 
-    private static void append(DriverContext ctx, TopNValueStore.Lane lane, List<TopNRow> rows, List<byte[]> expected, int count) {
+    private static void append(DriverContext ctx, TopNValueStore.Lane lane, List<SpillableTopNRow> rows, List<byte[]> expected, int count) {
         lane.acquire();
         assertTrue("the writer lands inline", lane.ready());
         for (int i = 0; i < count; i++) {
@@ -281,7 +281,7 @@ public class TopNValueStoreTests extends ComputeTestCase {
                 assertTrue("the next writer lands inline", lane.ready());
             }
             byte[] bytes = randomByteArrayOfLength(between(1, 600));
-            TopNRow row = new TopNRow(ctx.breaker(), 0, bytes.length);
+            SpillableTopNRow row = new SpillableTopNRow(ctx.breaker(), 0, bytes.length);
             row.values.append(bytes, 0, bytes.length);
             lane.append(row, row.values);
             assertThat(row.values, nullValue());
@@ -295,7 +295,7 @@ public class TopNValueStoreTests extends ComputeTestCase {
     /**
      * Gathers the rows in a shuffled order, as a heap pops them, a page at a time, and checks each value.
      */
-    private static void assertGathers(TopNValueStore values, List<TopNRow> rows, List<byte[]> expected) {
+    private static void assertGathers(TopNValueStore values, List<? extends TopNRow> rows, List<byte[]> expected) {
         List<Integer> order = new ArrayList<>();
         for (int i = 0; i < rows.size(); i++) {
             order.add(i);

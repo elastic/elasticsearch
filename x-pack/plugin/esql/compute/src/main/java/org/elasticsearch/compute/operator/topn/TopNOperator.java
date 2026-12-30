@@ -705,19 +705,22 @@ public class TopNOperator implements Operator, Accountable {
     private static final int WORTHWHILE_SHARE = 3;
 
     /**
-     * The spill policy, read once per page and only by an operator whose query may spill. Without a value run it is one
-     * read of the query's account: a run is armed, its headroom asked for, once the query is half way to its budget and
-     * the heap is worth one. With a run it is the lane's housekeeping and, with the headroom in hand, the switch once
-     * the page would take the query across its budget. Returns whether the page's rows go to the run.
+     * The spill policy, read once per page and only by an operator whose query may spill. Without a value run it is the
+     * scope's question of whether an operator may arm: a run is armed, its headroom asked for, once the node or the
+     * query is under pressure and the heap is worth one. With a run it is the lane's housekeeping and, with the
+     * headroom in hand, the switch once the page would take the query across its budget. Returns whether the page's
+     * rows go to the run.
      */
     private boolean startPage(Page page) {
         if (run == null) {
-            if (inputQueue.size() == 0) {
+            QueryScope scope = valueStore.scope;
+            // asked without the heap's bytes first: they cost a sample, which a page of a query under no pressure
+            // does not pay
+            if (inputQueue.size() == 0 || scope.mayArm(Long.MAX_VALUE) == false) {
                 return false;
             }
-            QueryScope scope = valueStore.scope;
-            // the query's side of the policy first, one read: half the budget is in use
-            if (scope.halfWayToBudget() == false || heapWorthSpilling(scope.minSpillBytes()) == false) {
+            long heapBytes = worthwhileHeapBytes();
+            if (heapBytes == 0 || scope.mayArm(heapBytes) == false) {
                 return false;
             }
             run = new ValueRun(valueStore.get());
@@ -726,15 +729,20 @@ public class TopNOperator implements Operator, Accountable {
         return run.startPage(page);
     }
 
-    /**
-     * Whether a value run would pay, going by a sample of the heap's rows: the heap is not accounted for row by row,
-     * which every row would pay for. The heap has to hold {@code minBytes}, the own-state minimum below which an
-     * operator never spills, and the run has to free a third of it. A run frees a row's values builder and adds a
-     * pointer to the row, and the keys stay: with narrow values, such as the document reference a fetch plan sorts
-     * with, that leaves the heap about as large as it was, at the price of a write per row and a gather per page of
-     * output.
-     */
+    /** Whether a value run would pay over a heap that has to hold {@code minBytes}: see {@link #worthwhileHeapBytes}. */
     private boolean heapWorthSpilling(long minBytes) {
+        long heapBytes = worthwhileHeapBytes();
+        return heapBytes > 0 && heapBytes >= minBytes;
+    }
+
+    /**
+     * The heap's bytes if a value run would pay, zero if not, going by a sample of the heap's rows: the heap is not
+     * accounted for row by row, which every row would pay for. The run has to free a third of the heap. A run frees a
+     * row's values builder and adds a pointer to the row, and the keys stay: with narrow values, such as the document
+     * reference a fetch plan sorts with, that leaves the heap about as large as it was, at the price of a write per
+     * row and a gather per page of output.
+     */
+    private long worthwhileHeapBytes() {
         int size = inputQueue.size();
         int step = Math.max(1, size / POLICY_SAMPLE_ROWS);
         long rowBytes = 0;
@@ -748,7 +756,10 @@ public class TopNOperator implements Operator, Accountable {
             }
             sampled++;
         }
-        return sampled > 0 && freedBytes * WORTHWHILE_SHARE >= rowBytes && rowBytes / sampled * size >= minBytes;
+        if (sampled == 0 || freedBytes * WORTHWHILE_SHARE < rowBytes) {
+            return 0;
+        }
+        return rowBytes / sampled * size;
     }
 
     /**

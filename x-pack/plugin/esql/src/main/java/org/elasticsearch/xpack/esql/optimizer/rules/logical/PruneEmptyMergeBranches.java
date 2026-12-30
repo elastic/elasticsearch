@@ -7,10 +7,12 @@
 
 package org.elasticsearch.xpack.esql.optimizer.rules.logical;
 
+import org.elasticsearch.xpack.esql.analysis.rules.MergedNestedReads;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
+import org.elasticsearch.xpack.esql.rule.Rule;
 
 /**
  * Removes empty branches from a {@link MergePlan} ({@code FORK}, subquery {@code UnionAll},
@@ -24,14 +26,24 @@ import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
  *        ( WHERE ?include_completion | STATS s = values(title) | COMPLETION ...)
  * }
  */
-public class PruneEmptyMergeBranches extends OptimizerRules.OptimizerRule<MergePlan> {
+public class PruneEmptyMergeBranches extends Rule<LogicalPlan, LogicalPlan> {
     @Override
-    protected LogicalPlan rule(MergePlan mergePlan) {
+    public LogicalPlan apply(LogicalPlan plan) {
+        // A read that is not in the branches yet knows them by position. It either moves into them, and the next pass prunes them, or
+        // the query fails.
+        boolean keepsBranches = MergedNestedReads.awaitsAMerge(plan);
+        return plan.transformDown(MergePlan.class, merge -> prune(merge, keepsBranches));
+    }
+
+    private static LogicalPlan prune(MergePlan mergePlan, boolean keepsBranches) {
         // Special case first: every branch is empty → collapse to an empty LocalRelation.
         // pruneEmptyBranches's all-empty defensive no-op leaves the merge untouched, which is
         // why we have to detect this case ourselves before delegating.
         if (mergePlan.children().stream().allMatch(PruneEmptyMergeBranches::isEmptyLocalRelation)) {
             return new LocalRelation(mergePlan.source(), mergePlan.output(), EmptyLocalSupplier.EMPTY);
+        }
+        if (keepsBranches) {
+            return mergePlan;
         }
         // For MergePlan the base implementation calls replaceChildren. BranchPlan overrides
         // pruneEmptyBranches so the named-subqueries map stays in sync.

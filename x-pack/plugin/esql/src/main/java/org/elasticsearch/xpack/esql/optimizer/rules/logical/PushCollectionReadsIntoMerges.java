@@ -91,7 +91,7 @@ public final class PushCollectionReadsIntoMerges extends OptimizerRules.Optimize
         for (int i = 0; i < chain.merge().children().size(); i++) {
             LogicalPlan branch = chain.merge().children().get(i);
             AbstractNestedExpand own = read.branches().get(i).expansion(read.source(), branch, merged.in(branch));
-            branches.add(withChildren(read, carried, branch, own));
+            branches.add(withChildren(read, carried, branch, own == null ? null : besideTheColumnsOf(branch, own)));
         }
         MergePlan merge = chain.merge().replaceSubPlansAndOutput(branches, combine(chain.merge().output(), carried));
         List<NamedExpression> output = new ArrayList<>(read.output());
@@ -102,6 +102,17 @@ public final class PushCollectionReadsIntoMerges extends OptimizerRules.Optimize
             }
         }
         return new Project(read.source(), chain.over(merge, carried), output);
+    }
+
+    /**
+     * {@code own}, an expansion of the rows of {@code branch}, with its children under other names where one is named like a column of
+     * the branch. That column stays, as a plan above the merge may read it, and the expansion would replace it.
+     */
+    private static AbstractNestedExpand besideTheColumnsOf(LogicalPlan branch, AbstractNestedExpand own) {
+        Set<String> names = branch.outputSet().names();
+        return own.expanded().stream().noneMatch(child -> names.contains(child.name()))
+            ? own
+            : own.with(own.expanded().stream().map(PushCollectionReadsIntoMerges::renamed).toList(), own.paths());
     }
 
     private static Attribute renamed(Attribute child) {

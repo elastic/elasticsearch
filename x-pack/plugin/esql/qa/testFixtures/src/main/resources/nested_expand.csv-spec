@@ -1948,3 +1948,42 @@ id:keyword | y:keyword | items.sku:keyword
 1          | z         | b
 3          | z         | c
 ;
+
+expandAfterForkKeepsACopyOfAColumnNamedLikeAChild
+required_capability: nested_expand
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders
+| EVAL items.sku = CONCAT(id, "-")
+| FORK (WHERE id == "1") (WHERE id == "3")
+| EVAL saved = items.sku
+| NESTED_EXPAND items
+| KEEP id, saved, items.sku
+| SORT id, items.sku
+;
+
+id:keyword | saved:keyword | items.sku:keyword
+1          | 1-            | a
+1          | 1-            | b
+3          | 3-            | c
+;
+
+expandACopyOfACopyAfterFork
+required_capability: nested_expand
+required_capability: fork_v9
+required_capability: nested_reads_pushed_into_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "3")
+| EVAL a = items, b = a, a = id
+| NESTED_EXPAND b
+| KEEP id, a, b.sku
+| SORT id, b.sku
+;
+
+id:keyword | a:keyword | b.sku:keyword
+1          | 1         | a
+1          | 1         | b
+3          | 3         | c
+;

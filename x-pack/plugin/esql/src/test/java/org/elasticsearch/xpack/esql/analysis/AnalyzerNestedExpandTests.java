@@ -487,11 +487,38 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         }
         for (String query : List.of(
             "FROM ne_counter, (FROM ne) | NESTED_EXPAND items | KEEP items.qty",
-            "FROM ne, (FROM ne_counter) | NESTED_EXPAND items | KEEP items.qty"
+            "FROM ne, (FROM ne_counter) | NESTED_EXPAND items | KEEP items.qty",
+            "FROM ne_counter, (FROM ne_counter) | NESTED_EXPAND items | KEEP items.qty",
+            "FROM ne_counter, (FROM ne_orders) | NESTED_EXPAND items | KEEP items.qty",
+            "FROM ne_counter, (FROM ne_counter) | EVAL x = NESTED_ANY(items.qty + 1 > 1) | NESTED_EXPAND items | KEEP items.qty"
         )) {
             LogicalPlan plan = nestedAnalyzer().query(query);
             assertThat(query, types(plan.output()), contains(DataType.LONG));
         }
+    }
+
+    /** The branches of a {@code FORK} give a counter child as it is, as they give a counter column. */
+    public void testExpansionAfterAForkKeepsACounter() {
+        LogicalPlan plan = nestedAnalyzer().query(
+            "FROM ne_counter | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items | KEEP items.qty"
+        );
+        assertThat(types(plan.output()), contains(DataType.COUNTER_LONG));
+    }
+
+    /** Each expansion is looked up once: a lookup that starts over for each one below it doubles with each, and 30 never end. */
+    public void testManyExpansionsAfterAMerge() {
+        List<IndexFieldCapabilities> fields = new ArrayList<>(List.of(field("id", "keyword")));
+        StringBuilder query = new StringBuilder("FROM ne_wide | FORK (WHERE id == \"1\") (WHERE id == \"2\")");
+        for (int i = 0; i < 30; i++) {
+            fields.add(field("n" + i, "nested"));
+            fields.add(field("n" + i + ".v", "keyword"));
+            query.append(" | NESTED_EXPAND n").append(i);
+        }
+        LogicalPlan plan = nestedAnalyzer().addIndex(
+            "ne_wide",
+            resolution("ne_wide", index("ne_wide", IndexMode.STANDARD, fields.toArray(IndexFieldCapabilities[]::new)))
+        ).query(query.toString());
+        assertThat(names(plan.output()), hasItems("n0.v", "n29.v"));
     }
 
     /** A {@code FORK} rejects a child its branches give different types, as it rejects a column of different types. */

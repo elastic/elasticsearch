@@ -40,6 +40,8 @@ public class NestedReadsAfterMergeTests extends AbstractLogicalPlanOptimizerTest
     private static final String FILTER = "WHERE NESTED_ANY(items.qty > 1) | KEEP id";
     private static final String VALUE = "EVAL h = NESTED_ANY(items.qty > 1) | KEEP id, h";
     private static final String EXPAND = "NESTED_EXPAND items | KEEP id, items.sku";
+    /** Keeps a column named like a child, which the expansion then replaces. */
+    private static final String SAVED = "EVAL saved = items.sku | NESTED_EXPAND items | KEEP id, saved, items.sku";
 
     /** Each is run after a {@code FORK} and after a subquery. */
     private static final List<String> SUPPORTED_AFTER_BOTH = List.of(
@@ -54,6 +56,11 @@ public class NestedReadsAfterMergeTests extends AbstractLogicalPlanOptimizerTest
         "NESTED_EXPAND items | STATS s = SUM(items.qty) BY items.sku",
         "RENAME items AS i | WHERE NESTED_ANY(i.qty > 1) | KEEP id",
         "RENAME items AS i | NESTED_EXPAND i | KEEP id, i.sku",
+        "EVAL a = items, b = a | WHERE NESTED_ANY(b.qty > 1) | KEEP id",
+        "EVAL a = items, b = a | NESTED_EXPAND b | KEEP id, b.sku",
+        "EVAL a = items, b = a, h = NESTED_ANY(b.qty > 1) | KEEP id, h",
+        "EVAL a = items, b = a, a = id, h = NESTED_ANY(b.qty > 1) | KEEP id, h",
+        "EVAL a = items, b = a, a = id | NESTED_EXPAND b | KEEP id, b.sku",
         "LIMIT 10 | " + FILTER,
         "LIMIT 10 | " + VALUE,
         "SORT id | LIMIT 10 | " + FILTER,
@@ -90,6 +97,11 @@ public class NestedReadsAfterMergeTests extends AbstractLogicalPlanOptimizerTest
         "FROM ne, (FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | KEEP id, items) | " + EXPAND,
         "FROM ne, (FROM ne_orders) | " + FILTER,
         "FROM ne, (FROM ne_orders) | " + EXPAND,
+        "FROM ne, (FROM ne_orders) | WHERE NESTED_ANY(items.sku == \"a\") | LOOKUP JOIN ne_lookup_note ON id | " + FILTER,
+        "FROM ne | EVAL items.sku = CONCAT(id, \"-\") | FORK (WHERE id == \"1\") (WHERE id == \"2\") | " + SAVED,
+        "FROM ne | FORK (EVAL items.sku = CONCAT(id, \"-\")) (WHERE id == \"2\") | " + SAVED,
+        "FROM ne, (FROM ne | EVAL items.sku = CONCAT(id, \"-\")) | EVAL items.sku = COALESCE(items.sku, id) | " + SAVED,
+        "FROM ne, (FROM ne | EVAL items.sku = CONCAT(id, \"-\")) | " + SAVED,
         "FROM ne_text, (FROM ne) | WHERE NESTED_ANY(MATCH(items.note, \"a\")) | KEEP id",
         "FROM ne_dates_millis, (FROM ne_dates_nanos) | WHERE NESTED_ANY(items.ts > \"2020-01-01T00:00:00Z\") | KEEP id",
         "FROM ne_dates_millis, (FROM ne_dates_nanos) | NESTED_EXPAND items | KEEP id, items.ts",

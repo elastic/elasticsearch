@@ -116,7 +116,8 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             // An earlier pass may have resolved the copy already
             Attribute collection = field.child() instanceof UnresolvedAttribute source
                 ? collectionColumn(source.name(), childrenOutput, assigned)
-                : field.child() instanceof Attribute column && CollectionColumnBoundary.namesACollection(column) ? column
+                : field.child() instanceof Attribute column && CollectionColumnBoundary.namesACollection(column)
+                    ? MergedNestedReads.copied(fields, column)
                 : null;
             assigned.put(field.name(), collection);
         }
@@ -278,7 +279,10 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 List<Alias> fields = new ArrayList<>();
                 for (Alias field : eval.fields()) {
                     fields.add((Alias) field.transformUp(NestedAny.class, any -> bindAny(any, input, assigned, context)));
-                    assigned.put(field.name(), field.child() instanceof Attribute copied && isCollection(copied) ? copied : null);
+                    assigned.put(
+                        field.name(),
+                        field.child() instanceof Attribute copied && isCollection(copied) ? MergedNestedReads.copied(fields, copied) : null
+                    );
                 }
                 return fields.equals(eval.fields()) ? eval : new Eval(eval.source(), eval.child(), fields);
             }

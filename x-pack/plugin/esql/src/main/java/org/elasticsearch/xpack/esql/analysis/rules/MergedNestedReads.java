@@ -12,6 +12,7 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.AttributeMap;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
@@ -27,6 +28,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.MergedNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
@@ -81,11 +83,6 @@ public final class MergedNestedReads {
             }
             return null;
         }
-
-        /** Whether {@code other} is this column of this very merge. */
-        boolean isTheSameAs(@Nullable MergedColumn other) {
-            return other != null && other.merge == merge && other.column.id().equals(column.id());
-        }
     }
 
     /**
@@ -95,48 +92,60 @@ public final class MergedNestedReads {
      */
     @Nullable
     public static MergedColumn of(LogicalPlan input, Attribute column) {
-        NameId id = column.id();
+        // The columns of the plan the walk is at that hold the column, and the collection of each expansion above that plan
+        List<Attribute> followed = new ArrayList<>(List.of(column));
         LogicalPlan plan = input;
-        List<MergedNestedExpand> expansions = new ArrayList<>();
         while (plan instanceof MergePlan == false) {
             if (plan instanceof Aggregate || plan.children().isEmpty()) {
                 return null;
             }
-            if (plan instanceof MergedNestedExpand expansion) {
-                expansions.add(expansion);
+            LogicalPlan at = plan;
+            followed.replaceAll(attribute -> attribute == null ? null : copied(at, attribute));
+            if (followed.getFirst() == null) {
+                return null;
             }
-            NamedExpression definition = definition(plan, id);
-            if (definition instanceof Alias alias) {
-                if (alias.child() instanceof Attribute copied) {
-                    id = copied.id();
-                } else {
-                    return null;
-                }
+            if (plan instanceof MergedNestedExpand expansion) {
+                followed.add(expansion.column());
             }
             plan = plan instanceof Join join ? join.left() : plan.children().getFirst();
         }
+        NameId id = followed.getFirst().id();
+        if (followed.stream().skip(1).anyMatch(expanded -> expanded != null && expanded.id().equals(id))) {
+            return null;
+        }
         for (Attribute attribute : plan.output()) {
             if (attribute.id().equals(id)) {
-                MergedColumn merged = new MergedColumn((MergePlan) plan, attribute);
-                return expansions.stream().anyMatch(expansion -> merged.isTheSameAs(of(expansion.child(), expansion.column())))
-                    ? null
-                    : merged;
+                return new MergedColumn((MergePlan) plan, attribute);
             }
         }
         return null;
     }
 
+    /** The column of the input of {@code plan} that {@code column}, a column of {@code plan}, holds, or {@code null} for another value. */
     @Nullable
-    private static NamedExpression definition(LogicalPlan plan, NameId id) {
-        List<? extends NamedExpression> defined = plan instanceof Project project ? project.projections()
-            : plan instanceof Eval eval ? eval.fields()
-            : List.of();
-        for (NamedExpression expression : defined) {
-            if (expression.id().equals(id)) {
-                return expression;
+    private static Attribute copied(LogicalPlan plan, Attribute column) {
+        if (plan instanceof Eval eval) {
+            return copied(eval.fields(), column);
+        }
+        if (plan instanceof Project project) {
+            for (NamedExpression projection : project.projections()) {
+                if (projection instanceof Alias alias && alias.id().equals(column.id())) {
+                    return alias.child() instanceof Attribute source ? source : null;
+                }
             }
         }
-        return null;
+        return column;
+    }
+
+    /**
+     * The column of the input of an {@code EVAL} that {@code column} holds, through the copies the assignments {@code fields} of that
+     * {@code EVAL} make of each other, or {@code null} for another value.
+     */
+    @Nullable
+    public static Attribute copied(List<Alias> fields, Attribute column) {
+        AttributeMap.Builder<Expression> assigned = AttributeMap.builder();
+        fields.forEach(field -> assigned.put(field.toAttribute(), field.child()));
+        return assigned.build().resolve(column, column) instanceof Attribute source ? source : null;
     }
 
     /**
@@ -161,6 +170,11 @@ public final class MergedNestedReads {
      */
     public static boolean keepsDocuments(LogicalPlan plan) {
         return plan instanceof UnaryPlan unary && plan instanceof DocPreserving preserving && preserving.preservingInput() == unary.child();
+    }
+
+    /** Whether {@code plan} has a read that still waits above its merge, bound to each branch of it by position. */
+    public static boolean awaitsAMerge(LogicalPlan plan) {
+        return plan.anyMatch(p -> p instanceof MergedNestedExpand || AbstractNestedPredicate.usedBy(p, MergedNestedPredicate.class));
     }
 
     /**
@@ -564,24 +578,27 @@ public final class MergedNestedReads {
     @Nullable
     private static DataType mergedType(MergePlan merge, Expression at, String name, List<Attribute> children) {
         DataType first = children.getFirst().dataType();
+        if (merge instanceof Fork) {
+            for (Attribute child : children) {
+                if (child.dataType() != first) {
+                    throw new VerificationException(
+                        List.of(
+                            Failure.fail(
+                                at,
+                                "Column [{}] has conflicting data types in FORK branches: [{}] and [{}]",
+                                name,
+                                child.dataType(),
+                                first
+                            )
+                        )
+                    );
+                }
+            }
+            return first;
+        }
+        // Also where the types are the same, as a counter merges as its base type
         DataType type = first;
         for (Attribute child : children) {
-            if (child.dataType() == type) {
-                continue;
-            }
-            if (merge instanceof Fork) {
-                throw new VerificationException(
-                    List.of(
-                        Failure.fail(
-                            at,
-                            "Column [{}] has conflicting data types in FORK branches: [{}] and [{}]",
-                            name,
-                            child.dataType(),
-                            first
-                        )
-                    )
-                );
-            }
             type = MergeBranchAlignment.commonType(type, child.dataType());
         }
         return type;

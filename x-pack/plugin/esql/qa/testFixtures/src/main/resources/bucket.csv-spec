@@ -257,6 +257,21 @@ FROM sample_data
 //end::docsBucketLast24hr-result[]
 ;
 
+docsBucketTimePicker
+param: _tstart = "2023-10-23T00:00:00Z"
+param: _tend = "2023-10-24T00:00:00Z"
+//tag::docsBucketTimePicker[]
+FROM sample_data
+| STATS c = COUNT(*) BY bucket = BUCKET(@timestamp, 50, ?_tstart, ?_tend)
+//end::docsBucketTimePicker[]
+| SORT bucket
+;
+
+ c:long | bucket:date
+2       | 2023-10-23T12:00:00.000Z
+5       | 2023-10-23T13:30:00.000Z
+;
+
 docsGettingStartedBucketStatsBy
 // tag::gs-bucket-stats-by[]
 FROM sample_data

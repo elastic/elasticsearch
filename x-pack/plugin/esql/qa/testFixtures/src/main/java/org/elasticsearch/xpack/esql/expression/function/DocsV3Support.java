@@ -2023,8 +2023,18 @@ public abstract class DocsV3Support {
             builder.append("\nNote: ").append(cleanedNote).append("\n");
         }
 
-        if (info.examples().length > 0) {
-            Example example = info.examples()[0];
+        Example[] examples = info.examples();
+        for (int i = 0; i < examples.length; i++) {
+            Example example = examples[i];
+            if (i > 0) {
+                if (example.kibanaInline() == false) {
+                    continue;
+                }
+                if (example.description().isEmpty() == false) {
+                    String cleanedExampleDesc = removeAppliesToBlocks(replaceLinks(example.description().trim()));
+                    builder.append("\n").append(cleanedExampleDesc).append("\n");
+                }
+            }
             builder.append("\n```esql\n");
             builder.append(loadExample(example.file(), example.tag()));
             builder.append("\n```\n");

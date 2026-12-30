@@ -161,6 +161,14 @@ FROM sample_data
 | COUNT(*):long | bucket:date |
 | --- | --- |
 
+In Kibana, use the `?_tstart` and `?_tend` parameters as the range. Kibana sets them to the start
+and end of the time picker, so the bucket size follows the selected time range:
+
+```esql
+FROM sample_data
+| STATS c = COUNT(*) BY bucket = BUCKET(@timestamp, 50, ?_tstart, ?_tend)
+```
+
 Create monthly buckets for the year 1985, and calculate the average salary by hiring month
 
 ```esql

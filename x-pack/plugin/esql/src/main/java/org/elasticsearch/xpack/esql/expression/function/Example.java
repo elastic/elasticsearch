@@ -45,4 +45,10 @@ public @interface Example {
      * The explanation that will appear after the example.
      */
     String explanation() default "";
+
+    /**
+     * Whether to also show this example, with its description, in Kibana's inline docs. Those show the first example
+     * of a function to stay short, so set this only on a later example that Kibana users are unlikely to guess.
+     */
+    boolean kibanaInline() default false;
 }

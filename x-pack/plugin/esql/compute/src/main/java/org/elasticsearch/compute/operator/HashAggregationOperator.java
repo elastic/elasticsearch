@@ -642,10 +642,13 @@ public class HashAggregationOperator implements Operator {
         }
         // the appends bound is advisory: the driver consults it through needsInput before it hands a page over, and a
         // page handed over is routed or held whatever the count stands at, so the operator never refuses one over it
-        checkState(
-            output == null && pendingInputPage == null && finished == false && held == null,
-            "Operator cannot take input: " + inputState()
-        );
+        if (output != null || pendingInputPage != null || finished || held != null) {
+            // built only for a page refused: the test runs on every page. Without a scope that spills, nothing is held and
+            // the state is main's, and so is the message
+            throw new IllegalArgumentException(
+                spill == null ? "Operator is already finishing" : "Operator cannot take input: " + inputState()
+            );
+        }
         requireNonNull(page, "page is null");
         if (spill != null) {
             addInputSpilling(page);

@@ -26,7 +26,6 @@ import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
-import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
@@ -1048,16 +1047,20 @@ public class SearchTransportService {
                     }
                 };
             }
-            // The coordinator asked for a chunked fetch but this node does a classic one. Older coordinators build the shard
-            // result from lastChunkBytes only, so also serialize the hits there in the format that coordinator reads.
             // The whole response is serialized in one piece, for a classic fetch, which every scroll takes, and for the final response
             // of a chunked one. It stays in memory until it is written, so it is charged to the request breaker until then.
             ActionListener<FetchSearchResult> responseListener = new ChannelActionListener<>(channel, searchService.getCircuitBreaker());
+            // The coordinator asked for a chunked fetch but this node does a classic one. Older coordinators build the shard
+            // result from lastChunkBytes only, so also serialize the hits there in the format that coordinator reads.
             if (hasCoordinator && chunkWriter == null) {
                 final TransportVersion bwcVersion = channelVersion;
                 responseListener = responseListener.map(result -> {
                     // The result is borrowed: the search service releases it once this listener completes, even if this throws
-                    populateBwcLastChunkBytes(result, bwcVersion, searchService.getCircuitBreaker());
+                    populateBwcLastChunkBytes(
+                        result,
+                        bwcVersion,
+                        () -> transportService.newNetworkBytesStream(searchService.getCircuitBreaker())
+                    );
                     return result;
                 });
             }
@@ -1114,17 +1117,26 @@ public class SearchTransportService {
     /**
      * Serializes a classic fetch's hits into lastChunkBytes for coordinators that build the shard result from those bytes only
      * and ignore FetchSearchResult.hits. Coordinators that support {@code CHUNKED_FETCH_DOC_ID_ORDER} read a vInt position before
-     * each hit; older ones read the hits alone. Classic fetch returns hits in request order, so a hit's position is its index. The
-     * bytes are a second copy of the hits, so they are charged to the breaker until the result is released.
+     * each hit; older ones read the hits alone. Classic fetch returns hits in request order, so a hit's position is its index.
+     *
+     * <p>The bytes are a second copy of the hits, held until the result is released, whether the coordinator is on this node or on
+     * another one. They are written to a stream from {@code newStream}, which is expected to charge the request breaker as it grows, so
+     * that a trip stops the copy early, and the charge is released with the bytes. A trip leaves the result without them, and the stream
+     * releases what it had charged.
+     *
+     * @param newStream creates the breaker-charged stream the hits are written to
      */
-    static void populateBwcLastChunkBytes(FetchSearchResult result, TransportVersion transportVersion, CircuitBreaker breaker)
-        throws IOException {
+    static void populateBwcLastChunkBytes(
+        FetchSearchResult result,
+        TransportVersion transportVersion,
+        Supplier<RecyclerBytesStreamOutput> newStream
+    ) throws IOException {
         SearchHit[] hits = result.hits().getHits();
         if (hits.length == 0) {
             return;
         }
         final boolean withPositions = transportVersion.supports(CHUNKED_FETCH_DOC_ID_ORDER);
-        try (BytesStreamOutput out = new BytesStreamOutput()) {
+        try (RecyclerBytesStreamOutput out = newStream.get()) {
             out.setTransportVersion(transportVersion);
             for (int i = 0; i < hits.length; i++) {
                 if (withPositions) {
@@ -1133,7 +1145,7 @@ public class SearchTransportService {
                 hits[i].writeTo(out);
             }
             result.setLastChunkSequenceStart(0);
-            result.setLastChunkBytes(chargeHeldChunk(ReleasableBytesReference.wrap(out.bytes()), breaker), hits.length);
+            result.setLastChunkBytes(out.moveToBytesReference(), hits.length);
         }
     }
 

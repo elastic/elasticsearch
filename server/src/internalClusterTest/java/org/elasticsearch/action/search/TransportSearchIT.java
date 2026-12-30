@@ -666,7 +666,8 @@ public class TransportSearchIT extends ESIntegTestCase {
         createIndex("test", Settings.builder().put("index.number_of_shards", randomIntBetween(2, 3)).build());
         // Each hit is about 50 KB, so the serialized response of a shard with a hit is far larger than any other charge
         String text = "x".repeat(50_000);
-        for (int i = 0; i < 20; i++) {
+        // Two pages of two hits are scrolled below
+        for (int i = 0; i < 4; i++) {
             assertEquals(RestStatus.CREATED, prepareIndex("test").setSource("text", text).get().status());
         }
         indicesAdmin().prepareRefresh("test").get();

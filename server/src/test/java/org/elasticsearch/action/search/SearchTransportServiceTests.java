@@ -24,11 +24,13 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
+import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
@@ -61,6 +63,7 @@ import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.AbstractTransportRequest;
+import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.transport.RequestHandlerRegistry;
 import org.elasticsearch.transport.TestProxyConnections;
 import org.elasticsearch.transport.Transport;
@@ -86,6 +89,7 @@ import static org.elasticsearch.search.fetch.chunk.TransportFetchPhaseCoordinati
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.sameInstance;
@@ -243,8 +247,8 @@ public class SearchTransportServiceTests extends ESTestCase {
     /**
      * One handler serves both fetch actions. A scroll never takes the chunked branch, so the classic branch serializes the whole shard
      * result on the network path, and that serialized response sits in the transport write queue until it is written. It must be charged
-     * to the request breaker until then (#171535), as the query handlers charge theirs. So do the query rounds of a DFS search and of a
-     * scroll.
+     * to the request breaker until then (#171535), as the query handlers charge theirs. So must the other shard responses that are
+     * serialized the same way: the query rounds of a DFS search and of a scroll, the DFS phase itself, and the rank feature phase.
      */
     public void testShardFetchAndQueryResponsesAreChargedToRequestBreaker() throws Exception {
         ThreadPool threadPool = new TestThreadPool(getTestName());
@@ -361,7 +365,7 @@ public class SearchTransportServiceTests extends ESTestCase {
 
                     @Override
                     public void sendResponse(Exception exception) {
-                        throw new AssertionError("the fetch must not fail", exception);
+                        throw new AssertionError("[" + action + "] must not fail", exception);
                     }
                 };
                 @SuppressWarnings("unchecked") // the registry of this action takes this request type
@@ -404,14 +408,16 @@ public class SearchTransportServiceTests extends ESTestCase {
             contextId,
             new SearchShardTarget("node", new ShardId(new Index("idx", "uuid"), 0), null)
         );
+        // A breaker with no room trips on the first page the copy of the hits is written to
+        TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(0L);
         try {
             SearchHit[] hits = new SearchHit[] { new SearchHit(0, "doc-0") };
             result.shardResult(new SearchHits(hits, new TotalHits(hits.length, TotalHits.Relation.EQUAL_TO), Float.NaN), null);
             // Mocked because the handler only asks it for the breaker and the chunked flag, and to run the fetch, which here answers at
-            // once. A breaker with no room trips on the first charge.
+            // once
             SearchService searchService = mock(SearchService.class);
             when(searchService.fetchPhaseChunked()).thenReturn(false);
-            when(searchService.getCircuitBreaker()).thenReturn(new TrackingCircuitBreaker(0L));
+            when(searchService.getCircuitBreaker()).thenReturn(breaker);
             when(searchService.getFreeContextExecutor()).thenReturn(EsExecutors.DIRECT_EXECUTOR_SERVICE);
             doAnswer(invocation -> {
                 ActionListener<FetchSearchResult> listener = invocation.getArgument(3);
@@ -467,6 +473,7 @@ public class SearchTransportServiceTests extends ESTestCase {
                 );
 
             assertThat(failure.get(), instanceOf(CircuitBreakingException.class));
+            assertThat("the copy must not leave anything charged", breaker.getUsed(), equalTo(0L));
             // Released once, by the search service; a second release by the handler would fail the ref count
             assertFalse("the shard result must be released", result.hasReferences());
         } finally {
@@ -713,6 +720,42 @@ public class SearchTransportServiceTests extends ESTestCase {
         assertBwcLastChunkBytes(TransportVersionUtils.randomVersionNotSupporting(CHUNKED_FETCH_DOC_ID_ORDER), false);
     }
 
+    /**
+     * The copy is charged page by page as it is written, so a breaker with room for one page trips in the middle of a hit that needs
+     * more. What was charged until then is released, and the result is left without a partial copy.
+     */
+    public void testPopulateBwcLastChunkBytesTrippingMidwayReleasesWhatItCharged() {
+        FetchSearchResult result = new FetchSearchResult(
+            new ShardSearchContextId("test", 1L),
+            new SearchShardTarget("node", new ShardId(new Index("idx", "uuid"), 0), null)
+        );
+        TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(PageCacheRecycler.BYTE_PAGE_SIZE);
+        try {
+            SearchHit hit = new SearchHit(0, "doc-0").sourceRef(new BytesArray(new byte[3 * PageCacheRecycler.BYTE_PAGE_SIZE]));
+            SearchHit[] hits = new SearchHit[] { hit };
+            result.shardResult(new SearchHits(hits, new TotalHits(hits.length, TotalHits.Relation.EQUAL_TO), Float.NaN), null);
+
+            expectThrows(
+                CircuitBreakingException.class,
+                () -> SearchTransportService.populateBwcLastChunkBytes(
+                    result,
+                    TransportVersion.current(),
+                    () -> new RecyclerBytesStreamOutput(BytesRefRecycler.NON_RECYCLING_INSTANCE, breaker)
+                )
+            );
+
+            assertThat(
+                "the first page was charged before the second tripped",
+                breaker.peak(),
+                equalTo((long) PageCacheRecycler.BYTE_PAGE_SIZE)
+            );
+            assertThat("what was charged must be released", breaker.getUsed(), equalTo(0L));
+            assertNull("a partial copy must not be kept", result.getLastChunkBytes());
+        } finally {
+            result.decRef();
+        }
+    }
+
     private static void assertBwcLastChunkBytes(TransportVersion coordinatorVersion, boolean withPositions) throws IOException {
         FetchSearchResult result = new FetchSearchResult(
             new ShardSearchContextId("test", 1L),
@@ -723,10 +766,14 @@ public class SearchTransportServiceTests extends ESTestCase {
             SearchHit[] hits = new SearchHit[] { new SearchHit(0, "doc-0"), new SearchHit(1, "doc-1"), new SearchHit(2, "doc-2") };
             result.shardResult(new SearchHits(hits, new TotalHits(hits.length, TotalHits.Relation.EQUAL_TO), Float.NaN), null);
 
-            SearchTransportService.populateBwcLastChunkBytes(result, coordinatorVersion, breaker);
+            SearchTransportService.populateBwcLastChunkBytes(
+                result,
+                coordinatorVersion,
+                () -> new RecyclerBytesStreamOutput(BytesRefRecycler.NON_RECYCLING_INSTANCE, breaker)
+            );
 
-            // The second copy of the hits is charged until the result is released
-            assertThat(breaker.getUsed(), equalTo((long) result.getLastChunkBytes().length()));
+            // The second copy of the hits is charged, by the pages it is written to, until the result is released
+            assertThat(breaker.getUsed(), greaterThanOrEqualTo((long) result.getLastChunkBytes().length()));
             assertThat(result.getLastChunkHitCount(), equalTo(hits.length));
             try (StreamInput in = result.getLastChunkBytes().streamInput()) {
                 in.setTransportVersion(coordinatorVersion);

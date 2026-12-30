@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.inference.services.openai.completion;
 
+import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.inference.ChunkingSettings;
 import org.elasticsearch.inference.ModelConfigurations;
@@ -16,7 +18,9 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.inference.common.oauth2.OAuth2ClusterSettings;
 import org.elasticsearch.xpack.inference.common.oauth2.TokenCache;
 import org.elasticsearch.xpack.inference.services.ConfigurationParseContext;
+import org.elasticsearch.xpack.inference.services.openai.OpenAiApiType;
 import org.elasticsearch.xpack.inference.services.openai.OpenAiModelCreator;
+import org.elasticsearch.xpack.inference.services.openai.OpenAiServiceFields;
 
 import java.util.Map;
 
@@ -41,7 +45,7 @@ public class OpenAiChatCompletionModelCreator extends OpenAiModelCreator<OpenAiC
         @Nullable Map<String, Object> secretSettings,
         ConfigurationParseContext context
     ) {
-        return new OpenAiChatCompletionModel(
+        var model = new OpenAiChatCompletionModel(
             inferenceId,
             taskType,
             service,
@@ -53,6 +57,20 @@ public class OpenAiChatCompletionModelCreator extends OpenAiModelCreator<OpenAiC
             oauth2ClusterSettings,
             context
         );
+        if (context == ConfigurationParseContext.REQUEST
+            && taskType != TaskType.CHAT_COMPLETION
+            && model.getServiceSettings().apiType() == OpenAiApiType.RESPONSES) {
+            // Only the unified chat_completion path translates requests to the Responses API.
+            throw new ValidationException().addValidationError(
+                Strings.format(
+                    "[%s] [%s] is only supported for the [%s] task type",
+                    OpenAiServiceFields.API_TYPE,
+                    OpenAiApiType.RESPONSES,
+                    TaskType.CHAT_COMPLETION
+                )
+            );
+        }
+        return model;
     }
 
     @Override

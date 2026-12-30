@@ -13,26 +13,36 @@ import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.inference.common.oauth2.OAuth2SettingsTests;
 import org.elasticsearch.xpack.inference.services.ConfigurationParseContext;
+import org.elasticsearch.xpack.inference.services.openai.OpenAiApiType;
 import org.elasticsearch.xpack.inference.services.openai.OpenAiOAuth2Settings;
 import org.elasticsearch.xpack.inference.services.openai.OpenAiOAuth2SettingsTests;
+import org.elasticsearch.xpack.inference.services.openai.OpenAiServiceFields;
 import org.elasticsearch.xpack.inference.services.openai.OpenAiServiceSettingsTests;
 import org.elasticsearch.xpack.inference.services.settings.RateLimitSettings;
 import org.elasticsearch.xpack.inference.services.settings.RateLimitSettingsTests;
 
 import java.io.IOException;
 import java.net.URI;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.inference.common.JsonUtils.toJson;
 import static org.elasticsearch.xpack.inference.services.ServiceFields.MODEL_ID;
 import static org.elasticsearch.xpack.inference.services.ServiceUtils.createUri;
 import static org.elasticsearch.xpack.inference.services.openai.OpenAiOAuth2Settings.OPENAI_OAUTH2_SETTINGS;
+import static org.elasticsearch.xpack.inference.services.openai.completion.OpenAiChatCompletionServiceSettings.OPENAI_RESPONSES_API_TYPE;
+import static org.elasticsearch.xpack.inference.services.openai.completion.OpenAiChatCompletionServiceSettings.RESPONSES_API_TYPE_UPGRADE_ERROR_MESSAGE;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.nullValue;
 
 public class OpenAiChatCompletionServiceSettingsTests extends OpenAiServiceSettingsTests<OpenAiChatCompletionServiceSettings> {
 
@@ -266,7 +276,8 @@ public class OpenAiChatCompletionServiceSettingsTests extends OpenAiServiceSetti
             randomAlphaOfLengthOrNull(15),
             randomFrom(randomIntBetween(128, 4096), null),
             RateLimitSettingsTests.createRandom(),
-            oAuth2Settings
+            oAuth2Settings,
+            randomFrom(OpenAiApiType.CHAT, OpenAiApiType.RESPONSES, null)
         );
     }
 
@@ -279,9 +290,31 @@ public class OpenAiChatCompletionServiceSettingsTests extends OpenAiServiceSetti
         return OpenAiChatCompletionServiceSettings::new;
     }
 
+    // The tests that check serialization to older nodes fails for one feature turn off the other, which fails differently.
+    private boolean allowResponsesApiType = true;
+    private boolean allowOAuth2 = true;
+
     @Override
     protected OpenAiChatCompletionServiceSettings createTestInstance() {
-        return createRandom();
+        var settings = createRandom(allowOAuth2 ? randomFrom(OpenAiOAuth2SettingsTests.createRandom(), null) : null);
+        if (allowResponsesApiType == false && settings.configuredApiType() == OpenAiApiType.RESPONSES) {
+            return new OpenAiChatCompletionServiceSettings(
+                settings.modelId(),
+                settings.uri(),
+                settings.organizationId(),
+                settings.maxInputTokens(),
+                settings.rateLimitSettings(),
+                settings.oAuth2Settings(),
+                randomFrom(OpenAiApiType.CHAT, null)
+            );
+        }
+        return settings;
+    }
+
+    @Override
+    public void testOpenAiOAuth2Settings_AreNotBackwardsCompatible() throws IOException {
+        allowResponsesApiType = false;
+        super.testOpenAiOAuth2Settings_AreNotBackwardsCompatible();
     }
 
     @Override
@@ -292,7 +325,8 @@ public class OpenAiChatCompletionServiceSettingsTests extends OpenAiServiceSetti
         var maxInputTokens = instance.maxInputTokens();
         var rateLimitSettings = instance.rateLimitSettings();
         var oAuth2Settings = instance.oAuth2Settings();
-        switch (randomIntBetween(0, 5)) {
+        var apiType = instance.configuredApiType();
+        switch (randomIntBetween(0, 6)) {
             case 0 -> modelId = randomValueOtherThan(modelId, () -> randomAlphaOfLength(8));
             case 1 -> uri = randomValueOtherThan(uri, () -> createUri("https://" + randomAlphaOfLength(10) + ".example"));
             case 2 -> organizationId = randomValueOtherThan(organizationId, () -> randomAlphaOfLengthOrNull(15));
@@ -302,10 +336,99 @@ public class OpenAiChatCompletionServiceSettingsTests extends OpenAiServiceSetti
                 oAuth2Settings,
                 () -> randomFrom(OpenAiOAuth2SettingsTests.createRandom(), null)
             );
+            case 6 -> apiType = randomValueOtherThan(apiType, () -> randomFrom(OpenAiApiType.CHAT, OpenAiApiType.RESPONSES, null));
             default -> throw new AssertionError("Illegal randomisation branch");
         }
 
-        return new OpenAiChatCompletionServiceSettings(modelId, uri, organizationId, maxInputTokens, rateLimitSettings, oAuth2Settings);
+        return new OpenAiChatCompletionServiceSettings(
+            modelId,
+            uri,
+            organizationId,
+            maxInputTokens,
+            rateLimitSettings,
+            oAuth2Settings,
+            apiType
+        );
+    }
+
+    @Override
+    protected Collection<TransportVersion> bwcVersions() {
+        // Serializing api_type responses to an older node fails on purpose, see testResponsesApiType_IsNotBackwardsCompatible.
+        return super.bwcVersions().stream().filter(version -> version.supports(OPENAI_RESPONSES_API_TYPE)).toList();
+    }
+
+    public void testResponsesApiType_IsNotBackwardsCompatible() throws IOException {
+        allowOAuth2 = false;
+        testSerializationIsNotBackwardsCompatible(
+            OPENAI_RESPONSES_API_TYPE,
+            i -> i.configuredApiType() == OpenAiApiType.RESPONSES,
+            RESPONSES_API_TYPE_UPGRADE_ERROR_MESSAGE
+        );
+    }
+
+    public void testChatApiType_IsDroppedForOlderNodes() throws IOException {
+        var settings = new OpenAiChatCompletionServiceSettings(
+            TEST_MODEL_ID,
+            TEST_URI,
+            null,
+            null,
+            null,
+            null,
+            randomFrom(OpenAiApiType.CHAT, null)
+        );
+        var olderVersion = TransportVersionUtils.getPreviousVersion(OPENAI_RESPONSES_API_TYPE);
+        var copy = copyWriteable(settings, getNamedWriteableRegistry(), instanceReader(), olderVersion);
+        assertThat(copy.configuredApiType(), nullValue());
+        assertThat(copy.apiType(), is(OpenAiApiType.CHAT));
+    }
+
+    public void testFromMap_ApiTypeResponses() {
+        var map = buildRequiredFieldsServiceSettingsMap(TEST_MODEL_ID);
+        map.put(OpenAiServiceFields.API_TYPE, "responses");
+        var settings = OpenAiChatCompletionServiceSettings.fromMap(map, ConfigurationParseContext.REQUEST);
+        assertThat(settings.apiType(), is(OpenAiApiType.RESPONSES));
+        assertThat(settings.configuredApiType(), is(OpenAiApiType.RESPONSES));
+    }
+
+    public void testFromMap_ApiTypeOmitted_DefaultsToChatWithoutStoringIt() {
+        var settings = OpenAiChatCompletionServiceSettings.fromMap(
+            buildRequiredFieldsServiceSettingsMap(TEST_MODEL_ID),
+            ConfigurationParseContext.REQUEST
+        );
+        assertThat(settings.apiType(), is(OpenAiApiType.CHAT));
+        assertThat(settings.configuredApiType(), nullValue());
+    }
+
+    public void testFromMap_InvalidApiType_ThrowsValidationException() {
+        var map = buildRequiredFieldsServiceSettingsMap(TEST_MODEL_ID);
+        map.put(OpenAiServiceFields.API_TYPE, "messages");
+        var exception = expectThrows(
+            ValidationException.class,
+            () -> OpenAiChatCompletionServiceSettings.fromMap(map, ConfigurationParseContext.REQUEST)
+        );
+        assertThat(exception.getMessage(), containsString("[api_type]"));
+    }
+
+    public void testToXContent_WritesApiTypeOnlyWhenSet() throws IOException {
+        var withApiType = new OpenAiChatCompletionServiceSettings(
+            TEST_MODEL_ID,
+            (URI) null,
+            null,
+            null,
+            null,
+            null,
+            OpenAiApiType.RESPONSES
+        );
+        assertThat(Strings.toString(withApiType), containsString("\"api_type\":\"responses\""));
+
+        var withoutApiType = new OpenAiChatCompletionServiceSettings(TEST_MODEL_ID, (URI) null, null, null, null, null, null);
+        assertThat(Strings.toString(withoutApiType), not(containsString("api_type")));
+    }
+
+    public void testUpdateServiceSettings_KeepsApiType() {
+        var settings = new OpenAiChatCompletionServiceSettings(TEST_MODEL_ID, (URI) null, null, null, null, null, OpenAiApiType.RESPONSES);
+        var updated = settings.updateServiceSettings(new HashMap<>(Map.of(OpenAiServiceFields.API_TYPE, "chat")));
+        assertThat(updated.configuredApiType(), is(OpenAiApiType.RESPONSES));
     }
 
     @Override
@@ -313,16 +436,19 @@ public class OpenAiChatCompletionServiceSettingsTests extends OpenAiServiceSetti
         OpenAiChatCompletionServiceSettings instance,
         TransportVersion version
     ) {
-        if (version.supports(OPENAI_OAUTH2_SETTINGS)) {
+        if (version.supports(OPENAI_RESPONSES_API_TYPE)) {
             return instance;
         }
 
+        // Older nodes do not know api_type, and only an instance without responses can be sent to them.
         return new OpenAiChatCompletionServiceSettings(
             instance.modelId(),
             instance.uri(),
             instance.organizationId(),
             instance.maxInputTokens(),
-            instance.rateLimitSettings()
+            instance.rateLimitSettings(),
+            version.supports(OPENAI_OAUTH2_SETTINGS) ? instance.oAuth2Settings() : null,
+            null
         );
     }
 

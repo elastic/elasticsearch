@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.inference.services.openai;
 
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.cluster.project.ProjectResolver;
@@ -32,6 +33,7 @@ import org.elasticsearch.inference.configuration.NonStreamingChatFeature;
 import org.elasticsearch.inference.configuration.SettingsConfigurationFieldType;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.core.inference.action.InferenceAction;
 import org.elasticsearch.xpack.core.inference.chunking.EmbeddingRequestChunker;
@@ -52,11 +54,13 @@ import org.elasticsearch.xpack.inference.services.ServiceUtils;
 import org.elasticsearch.xpack.inference.services.openai.action.OpenAiActionCreator;
 import org.elasticsearch.xpack.inference.services.openai.completion.OpenAiChatCompletionModel;
 import org.elasticsearch.xpack.inference.services.openai.completion.OpenAiChatCompletionModelCreator;
+import org.elasticsearch.xpack.inference.services.openai.completion.OpenAiChatCompletionServiceSettings;
 import org.elasticsearch.xpack.inference.services.openai.embeddings.OpenAiEmbeddingsModel;
 import org.elasticsearch.xpack.inference.services.openai.embeddings.OpenAiEmbeddingsModelCreator;
 import org.elasticsearch.xpack.inference.services.openai.embeddings.OpenAiEmbeddingsServiceSettings;
 import org.elasticsearch.xpack.inference.services.openai.request.OpenAiUnifiedChatCompletionRequest;
 import org.elasticsearch.xpack.inference.services.openai.response.OpenAiUnifiedChatCompletionResponseEntity;
+import org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesResponseHandler;
 import org.elasticsearch.xpack.inference.services.openai.secrets.OpenAiOAuth2SecretsSettings;
 import org.elasticsearch.xpack.inference.services.openai.secrets.OpenAiSecretSettings;
 import org.elasticsearch.xpack.inference.services.settings.RateLimitSettings;
@@ -74,6 +78,7 @@ import static org.elasticsearch.xpack.inference.services.ServiceFields.MODEL_ID;
 import static org.elasticsearch.xpack.inference.services.ServiceFields.URL;
 import static org.elasticsearch.xpack.inference.services.ServiceUtils.createInvalidModelException;
 import static org.elasticsearch.xpack.inference.services.ServiceUtils.createUnsupportedTaskTypeStatusException;
+import static org.elasticsearch.xpack.inference.services.openai.OpenAiServiceFields.API_TYPE;
 import static org.elasticsearch.xpack.inference.services.openai.OpenAiServiceFields.EMBEDDING_MAX_BATCH_SIZE;
 import static org.elasticsearch.xpack.inference.services.openai.OpenAiServiceFields.HEADERS;
 import static org.elasticsearch.xpack.inference.services.openai.OpenAiServiceFields.ORGANIZATION;
@@ -101,6 +106,13 @@ public class OpenAiService extends SenderService<OpenAiModel> {
         OpenAiUnifiedChatCompletionResponseEntity::fromResponse
     );
 
+    /**
+     * The {@code format} label of reasoning details produced through the Responses API. Encrypted reasoning only works with
+     * the issuer that produced it, so only details with this label are replayed. It matches the label the Elastic
+     * Inference Service uses for the same route, so conversations can move between the two.
+     */
+    public static final String RESPONSES_REASONING_FORMAT = "openai-responses-reasoning-v1";
+
     private static Map<TaskType, ModelCreator<? extends OpenAiModel>> initModelCreators(
         TokenCache tokenCache,
         ThreadPool threadPool,
@@ -120,6 +132,7 @@ public class OpenAiService extends SenderService<OpenAiModel> {
         );
     }
 
+    private final ClusterService clusterService;
     private final TokenCache tokenCache;
     private final ProjectResolver projectResolver;
     private final OAuth2ClusterSettings oauth2ClusterSettings;
@@ -167,6 +180,7 @@ public class OpenAiService extends SenderService<OpenAiModel> {
             clusterService,
             initModelCreators(tokenCache, serviceComponents.threadPool(), oauth2ClusterSettings)
         );
+        this.clusterService = clusterService;
         this.tokenCache = Objects.requireNonNull(tokenCache);
         this.projectResolver = Objects.requireNonNull(projectResolver);
         this.oauth2ClusterSettings = Objects.requireNonNull(oauth2ClusterSettings);
@@ -175,6 +189,42 @@ public class OpenAiService extends SenderService<OpenAiModel> {
     @Override
     public String name() {
         return NAME;
+    }
+
+    /**
+     * Rejects creating an endpoint with {@code api_type: responses} until every node in the cluster supports it. The transport
+     * version check in the service settings only covers settings sent between nodes. During a rolling upgrade an older node that loads
+     * the persisted endpoint from the inference index ignores the unknown {@code api_type} field and would send the request to Chat
+     * Completions instead.
+     */
+    @Override
+    public void parseRequestConfig(
+        String inferenceEntityId,
+        TaskType taskType,
+        Map<String, Object> config,
+        ActionListener<Model> parsedModelListener
+    ) {
+        super.parseRequestConfig(inferenceEntityId, taskType, config, parsedModelListener.delegateFailureAndWrap((listener, model) -> {
+            var usesResponses = model.getServiceSettings() instanceof OpenAiChatCompletionServiceSettings settings
+                && settings.apiType() == OpenAiApiType.RESPONSES;
+            if (usesResponses
+                && clusterService.state()
+                    .getMinTransportVersion()
+                    .supports(OpenAiChatCompletionServiceSettings.OPENAI_RESPONSES_API_TYPE) == false) {
+                listener.onFailure(
+                    new ElasticsearchStatusException(
+                        "Not all nodes in the cluster support the [{}] value [{}] for the [{}] service. "
+                            + "Wait for the cluster to finish upgrading and try again.",
+                        RestStatus.BAD_REQUEST,
+                        API_TYPE,
+                        OpenAiApiType.RESPONSES,
+                        NAME
+                    )
+                );
+                return;
+            }
+            listener.onResponse(model);
+        }));
     }
 
     @Override
@@ -247,7 +297,7 @@ public class OpenAiService extends SenderService<OpenAiModel> {
         var manager = new GenericRequestManager<>(
             getServiceComponents().threadPool(),
             overriddenModel,
-            UNIFIED_CHAT_COMPLETION_HANDLER,
+            unifiedChatCompletionHandler(overriddenModel, inputs),
             (unifiedChatInput) -> new OpenAiUnifiedChatCompletionRequest(unifiedChatInput, overriddenModel),
             UnifiedChatInput.class
         );
@@ -256,6 +306,17 @@ public class OpenAiService extends SenderService<OpenAiModel> {
         var action = new SenderExecutableAction(getSender(), manager, errorMessage);
 
         action.execute(inputs, timeout, listener);
+    }
+
+    private static ResponseHandler unifiedChatCompletionHandler(OpenAiChatCompletionModel model, UnifiedChatInput inputs) {
+        return switch (model.getServiceSettings().apiType()) {
+            case CHAT -> UNIFIED_CHAT_COMPLETION_HANDLER;
+            case RESPONSES -> {
+                var reasoning = inputs.getRequest().reasoning();
+                var exclude = reasoning != null && Boolean.TRUE.equals(reasoning.exclude());
+                yield new OpenAiResponsesResponseHandler("openai responses", RESPONSES_REASONING_FORMAT, exclude);
+            }
+        };
     }
 
     @Override
@@ -505,6 +566,20 @@ public class OpenAiService extends SenderService<OpenAiModel> {
                         .setSensitive(false)
                         .setUpdatable(false)
                         .setType(SettingsConfigurationFieldType.INTEGER)
+                        .build()
+                );
+
+                configurationMap.put(
+                    API_TYPE,
+                    new SettingsConfiguration.Builder(EnumSet.of(TaskType.CHAT_COMPLETION)).setDescription(
+                        "The OpenAI API to send chat completion requests to: chat (Chat Completions, the default) or responses "
+                            + "(the Responses API, needed for tool calling with reasoning on GPT-5.6 and later)."
+                    )
+                        .setLabel("API Type")
+                        .setRequired(false)
+                        .setSensitive(false)
+                        .setUpdatable(false)
+                        .setType(SettingsConfigurationFieldType.STRING)
                         .build()
                 );
 

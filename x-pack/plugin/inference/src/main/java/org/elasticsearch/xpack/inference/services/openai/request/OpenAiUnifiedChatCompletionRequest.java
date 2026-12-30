@@ -13,11 +13,14 @@ import org.apache.hc.core5.http.ContentType;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.inference.TaskType;
+import org.elasticsearch.xcontent.ToXContentObject;
 import org.elasticsearch.xpack.inference.external.http.sender.UnifiedChatInput;
 import org.elasticsearch.xpack.inference.external.request.HttpRequest;
 import org.elasticsearch.xpack.inference.external.request.OutboundRequest;
 import org.elasticsearch.xpack.inference.external.request.OutboundUnifiedCompletionRequest;
+import org.elasticsearch.xpack.inference.services.openai.OpenAiService;
 import org.elasticsearch.xpack.inference.services.openai.completion.OpenAiChatCompletionModel;
+import org.elasticsearch.xpack.inference.services.openai.responses.OpenAiResponsesRequestEntity;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -39,10 +42,7 @@ public class OpenAiUnifiedChatCompletionRequest implements OutboundUnifiedComple
     public void createHttpRequest(ActionListener<HttpRequest> listener) {
         SimpleHttpRequest httpPost = SimpleRequestBuilder.post(model.uri()).build();
 
-        httpPost.setBody(
-            Strings.toString(new OpenAiUnifiedChatCompletionRequestEntity(unifiedChatInput, model)).getBytes(StandardCharsets.UTF_8),
-            ContentType.APPLICATION_JSON
-        );
+        httpPost.setBody(Strings.toString(requestEntity()).getBytes(StandardCharsets.UTF_8), ContentType.APPLICATION_JSON);
 
         var org = model.rateLimitServiceSettings().organizationId();
         if (org != null) {
@@ -57,6 +57,19 @@ public class OpenAiUnifiedChatCompletionRequest implements OutboundUnifiedComple
 
         model.secretsApplier()
             .applyTo(httpPost, listener.delegateFailureAndWrap((l, req) -> l.onResponse(new HttpRequest(req, getInferenceEntityId()))));
+    }
+
+    private ToXContentObject requestEntity() {
+        var serviceSettings = model.getServiceSettings();
+        return switch (serviceSettings.apiType()) {
+            case CHAT -> new OpenAiUnifiedChatCompletionRequestEntity(unifiedChatInput, model);
+            case RESPONSES -> new OpenAiResponsesRequestEntity(
+                unifiedChatInput,
+                serviceSettings.modelId(),
+                model.getTaskSettings().user(),
+                OpenAiService.RESPONSES_REASONING_FORMAT
+            );
+        };
     }
 
     @Override

@@ -152,6 +152,12 @@ public class AutomatonQueriesTests extends ESTestCase {
         assertCollapsedAndLanguagePreserved("\\+\\*\\?", "\\+\\*\\?");
     }
 
+    public void testCollapseConsecutiveQuantifiersAfterSurrogatePair() {
+        String emoji = "\uD83D\uDE00";
+        assertCollapsedAndLanguagePreserved(emoji + "+++", emoji + "+");
+        assertCollapsedAndLanguagePreserved("\\" + emoji + "+++", "\\" + emoji + "+");
+    }
+
     public void testCollapseConsecutiveQuantifiersHandlesCharClasses() {
         assertCollapsedAndLanguagePreserved("[+*?]+", "[+*?]+");
         assertCollapsedAndLanguagePreserved("[+++]+", "[+++]+");

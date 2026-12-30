@@ -365,7 +365,7 @@ public class AutomatonQueries {
     private static int endOfToken(String pattern, int start) {
         char c = pattern.charAt(start);
         if (c == '\\') {
-            return start + 2;
+            return nextCodePoint(pattern, start + 1);
         }
         if (c == '"') {
             // a backslash is a literal in a quoted string
@@ -375,7 +375,7 @@ public class AutomatonQueries {
         if (c == '[') {
             return endOfCharClass(pattern, start);
         }
-        return start + 1;
+        return nextCodePoint(pattern, start);
     }
 
     /** Ends the class where {@code RegExp} does: a {@code ]} that is its first character or the end of a range is a literal. */

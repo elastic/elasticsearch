@@ -514,3 +514,8 @@ tests:
   - :x-pack:plugin:ilm:javaRestTest
   method: testResumingSearchableSnapshotFromPartialToFull
   issue: https://github.com/elastic/elasticsearch/issues/171853
+- class: org.elasticsearch.xpack.esql.action.IntoExternalSourceIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testWorkerLostAfterTheWriteWasSentFailsInto
+  issue: https://github.com/elastic/elasticsearch/issues/171921

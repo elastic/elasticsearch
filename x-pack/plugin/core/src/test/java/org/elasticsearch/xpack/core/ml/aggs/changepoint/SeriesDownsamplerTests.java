@@ -5,10 +5,10 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.ml.aggs.changepoint;
+package org.elasticsearch.xpack.core.ml.aggs.changepoint;
 
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.ml.aggs.MlAggsHelper;
+import org.elasticsearch.xpack.core.ml.aggs.MlAggsHelper;
 
 /** Tests for {@link SeriesDownsampler}: the runtime safeguard that collapses an over-long series. */
 public class SeriesDownsamplerTests extends ESTestCase {

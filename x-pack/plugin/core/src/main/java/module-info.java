@@ -23,6 +23,7 @@ module org.elasticsearch.xcore {
     requires org.apache.httpcomponents.core5.httpcore5;
     requires org.slf4j;
     requires com.ibm.icu;
+    requires transitive commons.math3;
     requires org.elasticsearch.exponentialhistogram;
     requires org.elasticsearch.logging;
 
@@ -89,6 +90,8 @@ module org.elasticsearch.xcore {
     exports org.elasticsearch.xpack.core.inference;
     exports org.elasticsearch.xpack.core.logstash;
     exports org.elasticsearch.xpack.core.ml.action;
+    exports org.elasticsearch.xpack.core.ml.aggs.changepoint;
+    exports org.elasticsearch.xpack.core.ml.aggs;
     exports org.elasticsearch.xpack.core.ml.annotations;
     exports org.elasticsearch.xpack.core.ml.autoscaling;
     exports org.elasticsearch.xpack.core.ml.calendars;

@@ -11,7 +11,9 @@ import org.apache.commons.math3.distribution.NormalDistribution;
 import org.apache.commons.math3.random.RandomGeneratorFactory;
 import org.elasticsearch.common.Randomness;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.ml.aggs.MlAggsHelper;
+import org.elasticsearch.xpack.core.ml.aggs.MlAggsHelper;
+import org.elasticsearch.xpack.core.ml.aggs.changepoint.ChangeType;
+import org.elasticsearch.xpack.core.ml.aggs.changepoint.EventDetector;
 
 import java.util.Collections;
 import java.util.List;

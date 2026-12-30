@@ -96,7 +96,6 @@ dependencies {
   api "org.apache.lucene:lucene-spatial3d:${versions.lucene}"
   api "org.antlr:antlr4-runtime:${versions.antlr4}"
   api project(":libs:h3")
-  implementation "org.apache.commons:commons-math3:${versions.commons_math3}"
   implementation 'com.carrotsearch:hppc:0.8.1'
   implementation('com.google.re2j:re2j:1.9') {
     // annotation-only runtime dependency of RE2/J, not needed on the plugin classpath

@@ -5,7 +5,7 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.ml.aggs.changepoint;
+package org.elasticsearch.xpack.core.ml.aggs.changepoint;
 
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.logging.LogManager;

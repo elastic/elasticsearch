@@ -29,6 +29,7 @@ import org.elasticsearch.search.aggregations.bucket.histogram.DateHistogramInter
 import org.elasticsearch.search.aggregations.bucket.histogram.InternalDateHistogram;
 import org.elasticsearch.search.aggregations.bucket.histogram.LongBounds;
 import org.elasticsearch.search.aggregations.pipeline.BucketHelpers;
+import org.elasticsearch.xpack.core.ml.aggs.changepoint.ChangeType;
 import org.elasticsearch.xpack.ml.MachineLearningTests;
 
 import java.io.IOException;

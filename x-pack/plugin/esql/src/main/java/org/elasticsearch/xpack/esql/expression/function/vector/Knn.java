@@ -97,7 +97,8 @@ public class Knn extends SingleFieldFullTextFunction implements OptionalArgument
             "runtime_similarity_function",
             "single_dimension_query_vector",
             "k_option_without_limit", // an explicit k option satisfies the k requirement without a LIMIT after KNN.
-            "inline_dense_vector_conversion_fix"
+            "inline_dense_vector_conversion_fix",
+            "runtime_score_similarity_threshold" // a runtime knn scores zero for a row below its similarity threshold.
         )
         .name("knn");
 
@@ -479,6 +480,7 @@ public class Knn extends SingleFieldFullTextFunction implements OptionalArgument
             toScorer.toEvaluator().apply(field()),
             queryVector,
             similarityMetric(),
+            similarityThresholdOption(),
             boost,
             context -> new float[queryVector.length]
         );
@@ -779,7 +781,9 @@ public class Knn extends SingleFieldFullTextFunction implements OptionalArgument
 
     /**
      * Evaluator factory for runtime KNN scoring (double result): normalizes the vector similarity value to the unit interval
-     * and applies boost.
+     * and applies boost. A row scores zero when the
+     * {@link #runtimeFilter(int, FloatBlock, float[], VectorSimilarityMetric, Float, float[]) filter evaluator} does not match it,
+     * that is when it is not at least as similar as the similarity threshold, by the same comparison.
      * We intentionally do not check for unit length here, because
      * {@link #runtimeFilterForDotProduct(int, FloatBlock, float[], Float, float[]) filter evaluator}
      * should have already done that for DOT_PRODUCT.
@@ -790,6 +794,7 @@ public class Knn extends SingleFieldFullTextFunction implements OptionalArgument
         FloatBlock fieldBlock,
         @Fixed float[] queryVector,
         @Fixed VectorSimilarityMetric similarityMetric,
+        @Fixed @Nullable Float similarityThreshold,
         @Fixed float boost,
         @Fixed(includeInToString = false, scope = Fixed.Scope.THREAD_LOCAL) float[] scratchVector
     ) {
@@ -805,6 +810,11 @@ public class Knn extends SingleFieldFullTextFunction implements OptionalArgument
         for (int i = 0; i < dimensions; i++) {
             scratchVector[i] = fieldBlock.getFloat(first + i);
         }
-        return similarityMetric.normalizeToRelevanceScore(similarityMetric.calculateSimilarity(scratchVector, queryVector)) * boost;
+        double relevance = similarityMetric.normalizeToRelevanceScore(similarityMetric.calculateSimilarity(scratchVector, queryVector));
+        // The negation of the comparison of the filter and not "<", because a NaN is not at least as large as anything, nor below it
+        if (similarityThreshold != null && (relevance >= similarityMetric.normalizeToRelevanceScore(similarityThreshold)) == false) {
+            return 0.0;
+        }
+        return relevance * boost;
     }
 }

@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 171457
+summary: Fix `_score` filter with `MATCH` after `LOOKUP JOIN` and `INLINE STATS`
+type: bug

@@ -16,6 +16,8 @@ Bitmap values must be non-negative: `0` to `2^31 - 1` for `integer` fields, and 
 
 To create a bitmap from the distinct field values matching a search, use the [`roaring_bitmap` aggregation](/reference/aggregations/search-aggregations-metrics-roaring-bitmap-aggregation.md).
 
+Instead of sending the bitmap with every search, you can store it in a document and have the query read it from there with a [lookup](#bitmap-terms-lookup).
+
 A common use case is filtering by an externally maintained set of identifiers, such as the product or document IDs a given user is entitled to see.
 
 ::::{tip}
@@ -80,7 +82,10 @@ For the best performance, map the field with [`index_terms: true`](/reference/el
 :   (Required, string) Field you wish to search. Must be an `integer` or `long` field with [`index`](/reference/elasticsearch/mapping-reference/mapping-index.md) enabled.
 
 `value`
-:   (Required, string) Base64-encoded serialized roaring bitmap holding the values to match. The expected bitmap width depends on the type of `field`. See [Bitmap format](#bitmap-terms-format).
+:   (Optional, string) Base64-encoded serialized roaring bitmap holding the values to match. The expected bitmap width depends on the type of `field`. See [Bitmap format](#bitmap-terms-format). Exactly one of `value` and `lookup` is required.
+
+`lookup` {applies_to}`stack: ga 9.7` {applies_to}`serverless: ga`
+:   (Optional, object) Reads the bitmap from a field of an existing document instead of from `value`. See [Bitmap lookup](#bitmap-terms-lookup). Exactly one of `value` and `lookup` is required.
 
 `boost`
 :   (Optional, float) Floating point number used to decrease or increase the [relevance scores](/reference/query-languages/query-dsl/query-filter-context.md#relevance-scores) of a query. Defaults to `1.0`. Matching documents all receive the same constant score.
@@ -146,6 +151,123 @@ ByteBuffer buffer = ByteBuffer.allocate(bitmap.serializedSizeInBytes()).order(By
 bitmap.serialize(buffer);
 String value = Base64.getEncoder().encodeToString(buffer.array());
 ```
+
+
+## Bitmap lookup [bitmap-terms-lookup]
+
+```{applies_to}
+stack: ga 9.7
+serverless: ga
+```
+
+A lookup reads the bitmap from a document in another index. Store a bitmap once, then refer to it from any number of searches, instead of fetching it to the client and sending it back with every request.
+
+The coordinating node fetches the document before the search runs. Every shard then receives the bitmap as if it had been sent in `value`, so a lookup behaves exactly like an inline bitmap. If several `bitmap_terms` queries in one search use the same lookup, the document is fetched only once.
+
+If the document does not exist, or its `_source` has no value for the lookup field, the query matches no documents.
+
+### Lookup parameters [bitmap-terms-lookup-params]
+
+`index`
+:   (Required, string) Name of the index that holds the bitmap.
+
+`id`
+:   (Required, string) [ID](/reference/elasticsearch/mapping-reference/mapping-id-field.md) of the document that holds the bitmap.
+
+`path`
+:   (Required, string) Name of the field that holds the bitmap. It must be mapped as a [`binary`](/reference/elasticsearch/mapping-reference/binary.md) field, and hold a single base64-encoded bitmap in the same format as `value`.
+
+`routing`
+:   (Optional, string) Custom [routing value](/reference/elasticsearch/mapping-reference/mapping-routing-field.md) of the document that holds the bitmap. If a custom routing value was provided when the document was indexed, this parameter is required.
+
+### Lookup example [bitmap-terms-lookup-example]
+
+1. Create an index to store bitmaps in, with a `binary` field.
+
+    ```console
+    PUT product-sets
+    {
+      "settings": {
+        "number_of_shards": 1,
+        "auto_expand_replicas": "0-all"
+      },
+      "mappings": {
+        "dynamic": "strict",
+        "properties": {
+          "members": {
+            "type": "binary"
+          }
+        }
+      }
+    }
+    ```
+    % TEST[continued]
+
+2. Store a bitmap holding the values `1`, `3`, and `5`. The `value` returned by the [`roaring_bitmap` aggregation](/reference/aggregations/search-aggregations-metrics-roaring-bitmap-aggregation.md) can be stored as is.
+
+    ```console
+    PUT product-sets/_doc/odd-products?refresh=true
+    {
+      "members": "AQAAAAAAAAAAAAAAOjAAAAEAAAAAAAIAEAAAAAEAAwAFAA=="
+    }
+    ```
+    % TEST[continued]
+
+3. Search with a lookup of that bitmap. The query returns the three matching documents.
+
+    ```console
+    GET my-index-000001/_search
+    {
+      "query": {
+        "bitmap_terms": {
+          "field": "product_id",
+          "lookup": {
+            "index": "product-sets",
+            "id": "odd-products",
+            "path": "members"
+          }
+        }
+      }
+    }
+    ```
+    % TEST[continued]
+
+### Lookup index recommendations [bitmap-terms-lookup-index]
+
+* Map the lookup field as `binary`. {{es}} rejects a lookup on any other field type: other types analyze or limit long strings, which a bitmap of any size quickly exceeds. A `binary` field is not indexed, so storing a large bitmap is cheap.
+* Use [`dynamic: strict`](/reference/elasticsearch/mapping-reference/dynamic.md) or `dynamic: false`, so that a bitmap stored under a misspelled field name is not mapped as `text`.
+* Store one bitmap per document.
+* If the lookup index is small, give it a single primary shard and set `auto_expand_replicas` to `0-all`. Every node then holds a copy, and the coordinating node reads the bitmap locally.
+* Keep the bitmap in `_source`. The lookup reads the bitmap from `_source`, so don't disable `_source` or exclude the lookup field from it. Setting `store: true` on the field isn't enough: without the bitmap in `_source`, the query matches no documents.
+* The lookup index can use [synthetic `_source`](/reference/elasticsearch/mapping-reference/mapping-source-field.md#synthetic-source).
+
+### Combining stored bitmaps [bitmap-terms-lookup-split]
+
+A lookup reads one bitmap from one document, and a document must fit in a single indexing request. To search with a set stored as several bitmaps, in separate documents, combine one `bitmap_terms` query per document in a [`bool` query](/reference/query-languages/query-dsl/query-dsl-bool-query.md): use `should` to match documents in any of the bitmaps, or `must_not` to exclude documents in any of them. The [size limit](#bitmap-terms-lookup-limit) applies to all of the bitmaps of the search together.
+
+```console
+GET my-index-000001/_search
+{
+  "query": {
+    "bool": {
+      "should": [
+        { "bitmap_terms": { "field": "product_id", "lookup": { "index": "product-sets", "id": "odd-products", "path": "members" } } },
+        { "bitmap_terms": { "field": "product_id", "lookup": { "index": "product-sets", "id": "more-products", "path": "members" } } }
+      ]
+    }
+  }
+}
+```
+% TEST[continued]
+
+### Size limit [bitmap-terms-lookup-limit]
+
+The coordinating node sends each `bitmap_terms` query to the shards with its own copy of the bitmap. The bitmaps that the lookups of one search resolve to are therefore limited, in total, to [`http.max_content_length`](/reference/elasticsearch/configuration-reference/networking-settings.md#http-settings), 100MB by default: through lookups, a search can carry no more bitmap data than it could have sent inline. Every query counts the full size of its bitmap, even when several queries use the same lookup. A search over the limit is rejected with an error.
+
+### Lookup restrictions [bitmap-terms-lookup-restrictions]
+
+* You cannot use {{ccs}} to run a lookup on a remote index.
+* A lookup is not allowed in the query of a role with [document-level security](docs-content://deploy-manage/users-roles/cluster-or-deployment-auth/controlling-access-at-document-field-level.md). A `bitmap_terms` query with an inline `value` is allowed there.
 
 
 ## Advantages over the `terms` query [bitmap-terms-advantages]

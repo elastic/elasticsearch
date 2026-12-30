@@ -21,7 +21,6 @@ import org.elasticsearch.common.logging.activity.QueryLogger;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
-import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.core.Predicates;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.ActionLoggingFields;
@@ -47,6 +46,7 @@ import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.Result;
 import org.elasticsearch.xpack.esql.session.Versioned;
+import org.elasticsearch.xpack.esql.streaming.PageStreamPublisher;
 import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
@@ -185,8 +185,8 @@ public class EsqlQueryLogTests extends ESTestCase {
         assertThat(msg.get(ELASTICSEARCH_QUERYLOG_SETTINGS_PREFIX + ".unmapped_fields"), is("NULLIFY"));
     }
 
-    /** A snapshot-only setting doesn't exist on a release build, so even its default is not logged there. */
-    public void testSnapshotOnlySettingsAreOnlyLoggedOnSnapshotBuilds() {
+    /** The setting is not snapshot-only anymore, so its default is logged on release builds too. */
+    public void testParamAnyValueIsLoggedOnEveryBuild() {
         String field = ELASTICSEARCH_QUERYLOG_SETTINGS_PREFIX + "." + QuerySettings.PARAM_ANY_VALUE.name();
 
         Map<String, Object> onSnapshot = new HashMap<>();
@@ -195,13 +195,13 @@ public class EsqlQueryLogTests extends ESTestCase {
 
         Map<String, Object> onRelease = new HashMap<>();
         EsqlQueryLog.Message.addSettingsFields(onRelease, RESOLVED_SETTINGS, Map.of(), false);
-        assertThat(onRelease, not(hasKey(field)));
+        assertThat(onRelease.get(field), is(QuerySettings.PARAM_ANY_VALUE_DEFAULT));
         // the settings that exist on every build are still logged
         assertThat(onRelease.get(ELASTICSEARCH_QUERYLOG_SETTINGS_PREFIX + ".time_zone"), is("Europe/Paris"));
     }
 
-    /** The activity log follows the same rule as the legacy one: no snapshot-only setting, not even its default, on a release build. */
-    public void testActivityLogSnapshotOnlySettingsAreOnlyLoggedOnSnapshotBuilds() {
+    /** The setting is not snapshot-only anymore, so the activity log writes its default on release builds too. */
+    public void testActivityLogParamAnyValueIsLoggedOnEveryBuild() {
         String field = EsqlLogProducer.SETTINGS_PREFIX + QuerySettings.PARAM_ANY_VALUE.name();
 
         ESLogMessage onSnapshot = new ESLogMessage();
@@ -210,7 +210,7 @@ public class EsqlQueryLogTests extends ESTestCase {
 
         ESLogMessage onRelease = new ESLogMessage();
         EsqlLogProducer.addSettingsFields(onRelease, RESOLVED_SETTINGS, false);
-        assertThat(onRelease.getData(), not(hasKey(field)));
+        assertThat(onRelease.get(field), is(QuerySettings.PARAM_ANY_VALUE_DEFAULT));
         // the settings that exist on every build are still logged
         assertThat(onRelease.get(EsqlLogProducer.SETTINGS_PREFIX + "time_zone"), is("Europe/Paris"));
     }

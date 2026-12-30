@@ -14,6 +14,7 @@ import org.apache.parquet.format.ColumnIndex;
 import org.apache.parquet.format.OffsetIndex;
 import org.apache.parquet.format.PageLocation;
 import org.apache.parquet.format.converter.ParquetMetadataConverter;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
@@ -68,6 +69,26 @@ public class ColumnIndexRowRangesComputerTests extends ESTestCase {
         assertTrue("Page [800,900) should be included", result.overlaps(800, 900));
         assertTrue("Page [900,1000) should be included", result.overlaps(900, 1000));
         assertFalse("Page [0,100) should be excluded (max=99, not > 700)", result.overlaps(0, 100));
+    }
+
+    public void testGtIntOnDottedLeafUnderStruct() {
+        // attributes -> "http.status": keyed by exact ColumnPath, not by its dotted string.
+        PreloadedRowGroupMetadata flat = buildIntMetadata("id", PAGE_COUNT, PAGE_SIZE);
+        String key = PreloadedRowGroupMetadata.key(0, ColumnPath.get("attributes", "http.status"));
+        PreloadedRowGroupMetadata metadata = new PreloadedRowGroupMetadata(
+            Map.of(key, flat.getColumnIndex(0, "id")),
+            Map.of(key, flat.getOffsetIndex(0, "id")),
+            new MessageType(
+                "test",
+                Types.requiredGroup().required(PrimitiveType.PrimitiveTypeName.INT32).named("http.status").named("attributes")
+            )
+        );
+        FilterPredicate pred = FilterApi.gt(ParquetFilterColumns.intColumn("attributes", "http.status"), 700);
+
+        RowRanges result = ColumnIndexRowRangesComputer.compute(pred, metadata, 0, ROW_GROUP_ROW_COUNT);
+
+        assertTrue(result.overlaps(900, 1000));
+        assertFalse(result.overlaps(0, 100));
     }
 
     public void testGtEqIntIncludesMatchingPages() {
@@ -856,5 +877,33 @@ public class ColumnIndexRowRangesComputerTests extends ESTestCase {
 
     private static ByteBuffer doubleToBuffer(double value) {
         return ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putDouble(value).flip();
+    }
+
+    public void testPageRangeColumnsFiltersUnusedPredicates() {
+        var ipCol = FilterApi.binaryColumn("src_ip");
+        var idCol = FilterApi.longColumn("id");
+        var tsCol = FilterApi.longColumn("ts");
+        var dCol = FilterApi.doubleColumn("d");
+        FilterPredicate udp = FilterApi.userDefined(ipCol, IpIntervalSetPredicate.points(new byte[16]));
+
+        assertEquals(Set.of(), ColumnIndexRowRangesComputer.pageRangeColumns(null));
+        assertEquals(Set.of(), ColumnIndexRowRangesComputer.pageRangeColumns(udp));
+        assertEquals(Set.of(), ColumnIndexRowRangesComputer.pageRangeColumns(FilterApi.not(udp)));
+        assertEquals(Set.of(), ColumnIndexRowRangesComputer.pageRangeColumns(FilterApi.not(FilterApi.eq(idCol, 5L))));
+        assertEquals(Set.of(), ColumnIndexRowRangesComputer.pageRangeColumns(FilterApi.notIn(idCol, Set.of(1L, 2L))));
+        assertEquals(Set.of(), ColumnIndexRowRangesComputer.pageRangeColumns(FilterApi.eq(idCol, null)));
+        assertEquals(Set.of(), ColumnIndexRowRangesComputer.pageRangeColumns(FilterApi.notEq(dCol, 1.0d)));
+        assertEquals(Set.of("id"), ColumnIndexRowRangesComputer.pageRangeColumns(FilterApi.and(udp, FilterApi.eq(idCol, 5L))));
+        assertEquals(Set.of(), ColumnIndexRowRangesComputer.pageRangeColumns(FilterApi.or(udp, FilterApi.eq(idCol, 5L))));
+        assertEquals(
+            Set.of("id", "ts"),
+            ColumnIndexRowRangesComputer.pageRangeColumns(FilterApi.or(FilterApi.eq(idCol, 5L), FilterApi.gt(tsCol, 10L)))
+        );
+        assertEquals(
+            Set.of("ts"),
+            ColumnIndexRowRangesComputer.pageRangeColumns(
+                FilterApi.and(FilterApi.or(udp, FilterApi.eq(idCol, 5L)), FilterApi.gt(tsCol, 10L))
+            )
+        );
     }
 }

@@ -920,7 +920,9 @@ functioning master.
 
 [LucenePersistedState]:https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/gateway/GatewayMetaState.java#L533
 
-[AsyncPersistedState]:https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/gateway/GatewayMetaState.java#L391
+[DataOnlyPersistedState]:https://github.com/elastic/elasticsearch/blob/v9.7.0/server/src/main/java/org/elasticsearch/gateway/GatewayMetaState.java#L510
+
+[CoordinatingOnlyPersistedState]:https://github.com/elastic/elasticsearch/blob/v9.7.0/server/src/main/java/org/elasticsearch/gateway/GatewayMetaState.java#L437
 
 [PersistedState]:https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/cluster/coordination/CoordinationState.java#L540
 
@@ -968,10 +970,11 @@ the [CoordinationState] calls at three key points during the publication protoco
 - [markLastAcceptedStateAsCommitted](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/cluster/coordination/CoordinationState.java#L517):
   when the node processes an [ApplyCommitRequest] from the master.
 
-On master-eligible nodes, the `PersistedState` implementation is [LucenePersistedState], which writes synchronously on
-the cluster coordination thread. On non-master-eligible nodes, the [AsyncPersistedState] wrapper is used instead. It
-applies updates to an in-memory state immediately and queues the disk write to a background thread. This avoids blocking
-the coordination thread on disk I/O for nodes that do not participate in master elections.
+On master-eligible nodes, the `PersistedState` implementation is [LucenePersistedState], which writes synchronously on the cluster
+coordination thread. On data-only nodes, the [DataOnlyPersistedState] wrapper is used instead. It applies updates to an in-memory state
+immediately and queues/coalesces writes of committed states to a background thread. This avoids blocking the coordination thread on disk I/O
+for nodes that do not participate in master elections. On coordinating-only nodes, the [CoordinatingOnlyPersistedState] implementation is
+used, which writes a small amount of metadata about the first committed state if required but otherwise keeps the state in memory only.
 
 On startup, the
 node [reads](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/gateway/PersistedClusterStateService.java#L432)
@@ -2141,7 +2144,7 @@ which segments to merge and when. Elasticsearch configures this through [MergePo
 Lucene's [TieredMergePolicy](https://lucene.apache.org/core/10_4_0/core/org/apache/lucene/index/TieredMergePolicy.html)
 as the default base policy, and
 [LogByteSizeMergePolicy](https://lucene.apache.org/core/10_4_0/core/org/apache/lucene/index/LogByteSizeMergePolicy.html)
-for time-series indices. Then the `InternalEngine`
+for data streams and the `time_series`, `logsdb` and `logsdb_columnar` index modes. Then the `InternalEngine`
 [wraps](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/index/engine/InternalEngine.java#L2808)
 this base policy with several layers:
 

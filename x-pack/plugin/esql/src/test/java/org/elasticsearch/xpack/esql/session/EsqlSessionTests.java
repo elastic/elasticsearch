@@ -26,6 +26,7 @@ import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.BlockFactoryProvider;
 import org.elasticsearch.compute.data.BlockUtils;
@@ -41,6 +42,7 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.indices.TestIndexNameExpressionResolver;
 import org.elasticsearch.iplocation.api.IpLocationService;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
@@ -53,7 +55,6 @@ import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.useragent.api.UserAgentParserRegistry;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
@@ -93,6 +94,8 @@ import org.elasticsearch.xpack.esql.datasources.cache.StatisticsKey;
 import org.elasticsearch.xpack.esql.datasources.cache.TestDatasetIdentities;
 import org.elasticsearch.xpack.esql.datasources.glob.FolderRangePredicate;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
+import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
+import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.dsltranslate.ViewRequestFilterRewriter;
@@ -104,6 +107,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equ
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.index.EsIndex;
+import org.elasticsearch.xpack.esql.index.GrantedNames;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.index.MappingException;
@@ -142,6 +146,7 @@ import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.planner.mapper.Mapper;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.plugin.TransportActionServices;
 import org.elasticsearch.xpack.esql.telemetry.Metrics;
 import org.elasticsearch.xpack.esql.telemetry.PlanTelemetry;
@@ -167,6 +172,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getFieldAttribute;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.rewriteDatasetsUnsecured;
 import static org.elasticsearch.xpack.esql.core.tree.Source.EMPTY;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -178,6 +184,7 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
+import static org.hamcrest.Matchers.startsWith;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 
@@ -1099,8 +1106,6 @@ public class EsqlSessionTests extends ESTestCase {
     }
 
     public void testComputeLookupJoinIndexScopeEqlSource() {
-        assumeTrue("Requires EQL in subqueries", EsqlCapabilities.Cap.EQL_IN_SUBQUERY.isEnabled());
-
         String local = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
         for (String eqlPattern : List.of("events", "remote:events")) {
             String eql = "EQL " + eqlPattern + " \"process where true\"";
@@ -1149,8 +1154,6 @@ public class EsqlSessionTests extends ESTestCase {
     }
 
     public void testComputeEnrichScopeEqlSource() {
-        assumeTrue("Requires EQL in subqueries", EsqlCapabilities.Cap.EQL_IN_SUBQUERY.isEnabled());
-
         String local = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
         for (String eqlPattern : List.of("events", "remote:events")) {
             String eql = "EQL " + eqlPattern + " \"process where true\"";
@@ -1193,6 +1196,149 @@ public class EsqlSessionTests extends ESTestCase {
                 equalTo(Set.of("remote"))
             );
         }
+    }
+
+    /**
+     * A dataset is read on the local cluster only, so a LOOKUP JOIN over one resolves its lookup index on the local cluster.
+     * The scope is checked after {@link EsqlCCSUtils#onlyRunning}, as the lookup index resolution uses it: an index read
+     * anywhere in the query, such as in an IN subquery, registers its cluster, and from then on {@code onlyRunning} no longer
+     * falls back to the local cluster for an empty scope.
+     */
+    public void testComputeLookupJoinIndexScopeDatasetSource() {
+        String local = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
+        {
+            // the IN subquery reads a local index, which registers the local cluster
+            var plan = parseWithDataset("""
+                FROM employees_ds
+                | LOOKUP JOIN teams_lookup ON emp_no
+                | WHERE emp_no IN (FROM employees_idx | KEEP emp_no)
+                | KEEP emp_no, team""");
+            var resolution = createIndexResolution("employees_idx");
+            assertThat(lookupIndexScope(plan, "teams_lookup", resolution), equalTo(Set.of(local)));
+        }
+        {
+            // the IN subquery reads a remote index, which registers the remote cluster but does not feed the join
+            var plan = parseWithDataset("""
+                FROM employees_ds
+                | WHERE emp_no IN (FROM remote:employees_idx | KEEP emp_no)
+                | LOOKUP JOIN teams_lookup ON emp_no""");
+            var resolution = createIndexResolution("remote:employees_idx");
+            assertThat(lookupIndexScope(plan, "teams_lookup", resolution), equalTo(Set.of(local)));
+        }
+        {
+            // the query reads no index and registers no cluster, so onlyRunning falls back to the local cluster
+            var plan = parseWithDataset("FROM employees_ds | LOOKUP JOIN teams_lookup ON emp_no");
+            var resolution = createIndexResolution();
+            assertThat(lookupIndexScope(plan, "teams_lookup", resolution), equalTo(Set.of(local)));
+        }
+        {
+            // the dataset is only read by the IN subquery, so it does not feed the join
+            var plan = parseWithDataset("""
+                FROM remote:employees_idx
+                | WHERE emp_no IN (FROM employees_ds | KEEP emp_no)
+                | LOOKUP JOIN teams_lookup ON emp_no""");
+            var resolution = createIndexResolution("remote:employees_idx");
+            assertThat(lookupIndexScope(plan, "teams_lookup", resolution), equalTo(Set.of("remote")));
+        }
+        {
+            // a union of a remote index and a dataset feeds the join from both clusters
+            var plan = parseWithDataset("FROM remote:employees_idx, (FROM employees_ds) | LOOKUP JOIN teams_lookup ON emp_no");
+            var resolution = createIndexResolution("remote:employees_idx");
+            assertThat(lookupIndexScope(plan, "teams_lookup", resolution), equalTo(Set.of(local, "remote")));
+        }
+    }
+
+    /**
+     * A dataset is read on the local cluster only, so an ENRICH over one is scoped to the local cluster. The ENRICH counterpart
+     * of {@link #testComputeLookupJoinIndexScopeDatasetSource}, checked through {@link EsqlSession#computeEnrichScopes}, which
+     * applies {@link EsqlCCSUtils#onlyRunning}. An {@code ENRICH _remote:} policy is resolved on this scope alone: when an IN
+     * subquery read a local index, the empty scope failed the query with "remote clusters are unavailable" instead of the error
+     * that rejects a remote ENRICH after a dataset.
+     */
+    public void testComputeEnrichScopeDatasetSource() {
+        String local = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
+        {
+            // the IN subquery reads a local index, which registers the local cluster
+            var plan = parseWithDataset("""
+                FROM employees_ds
+                | ENRICH _remote:policy ON emp_no
+                | WHERE emp_no IN (FROM employees_idx | KEEP emp_no)""");
+            var resolution = createIndexResolution("employees_idx");
+            assertThat(enrichScope(plan, resolution), equalTo(Set.of(local)));
+        }
+        {
+            // the IN subquery reads a remote index, which registers the remote cluster but does not feed the enrich; the policy
+            // is then not looked up locally, see AnalyzerExternalTests#testRemoteEnrichWithUnresolvedPolicyAfterDatasetIsRejected
+            var plan = parseWithDataset("""
+                FROM employees_ds
+                | ENRICH _remote:policy ON emp_no
+                | WHERE emp_no IN (FROM remote:employees_idx | KEEP emp_no)""");
+            var resolution = createIndexResolution("remote:employees_idx");
+            assertThat(enrichScope(plan, resolution), equalTo(Set.of(local)));
+        }
+        {
+            // the query reads no index and registers no cluster, so onlyRunning falls back to the local cluster
+            var plan = parseWithDataset("FROM employees_ds | ENRICH _remote:policy ON emp_no");
+            var resolution = createIndexResolution();
+            assertThat(enrichScope(plan, resolution), equalTo(Set.of(local)));
+        }
+        {
+            // a union of a remote index and a dataset feeds the enrich from both clusters
+            var plan = parseWithDataset("FROM remote:employees_idx, (FROM employees_ds) | ENRICH _remote:policy ON emp_no");
+            var resolution = createIndexResolution("remote:employees_idx");
+            assertThat(enrichScope(plan, resolution), equalTo(Set.of(local, "remote")));
+        }
+    }
+
+    /**
+     * The lookup index scope as {@code EsqlSession#preAnalyzeLookupIndex} computes it: the clusters that feed the join,
+     * filtered through {@link EsqlCCSUtils#onlyRunning} with the clusters the index resolution registered.
+     */
+    private static Set<String> lookupIndexScope(LogicalPlan plan, String lookupIndex, Map<IndexPattern, IndexResolution> resolution) {
+        EsqlExecutionInfo executionInfo = executionInfoWithClusters(resolution);
+        return EsqlCCSUtils.onlyRunning(executionInfo, EsqlSession.computeLookupJoinIndexScope(plan, lookupIndex, resolution));
+    }
+
+    /**
+     * The scope of the single ENRICH named {@code policy} in {@code plan}, as {@link EsqlSession#computeEnrichScopes} computes it
+     * with the clusters the index resolution registered.
+     */
+    private static Set<String> enrichScope(LogicalPlan plan, Map<IndexPattern, IndexResolution> resolution) {
+        Enrich enrich = enrichNamed(plan, "policy");
+        EsqlExecutionInfo executionInfo = executionInfoWithClusters(resolution);
+        return EsqlSession.computeEnrichScopes(List.of(enrich), resolution, executionInfo).get(enrich.source());
+    }
+
+    /**
+     * An {@link EsqlExecutionInfo} with the clusters of {@code resolution} registered, as the main index resolution does.
+     */
+    private static EsqlExecutionInfo executionInfoWithClusters(Map<IndexPattern, IndexResolution> resolution) {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        for (IndexResolution indexResolution : resolution.values()) {
+            EsqlCCSUtils.initCrossClusterState(indexResolution, executionInfo);
+        }
+        return executionInfo;
+    }
+
+    /**
+     * Parses {@code query} into the plan pre-analysis sees: IN subqueries resolved into joins, as the view resolution does,
+     * and {@code FROM employees_ds} rewritten into an {@link UnresolvedExternalRelation}, as the dataset resolution does.
+     */
+    private static LogicalPlan parseWithDataset(String query) {
+        DataSource dataSource = new DataSource("s3_main", "test", null, Map.of());
+        Dataset dataset = new Dataset("employees_ds", new DataSourceReference("s3_main"), "s3://bucket/employees.parquet", null, Map.of());
+        ProjectMetadata project = ProjectMetadata.builder(ProjectId.DEFAULT)
+            .putCustom(DataSourceMetadata.TYPE, new DataSourceMetadata(Map.of("s3_main", dataSource)))
+            .datasets(Map.of("employees_ds", dataset))
+            .build();
+        LogicalPlan plan = rewriteDatasetsUnsecured(
+            InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query)),
+            project,
+            TestIndexNameExpressionResolver.newInstance(),
+            false
+        );
+        assertTrue("employees_ds must be rewritten to an external relation", plan.anyMatch(UnresolvedExternalRelation.class::isInstance));
+        return plan;
     }
 
     /**
@@ -1462,6 +1608,48 @@ public class EsqlSessionTests extends ESTestCase {
             Set.of(new ExternalSourceSpec(path, asCsv)),
             captured.specsRequiringStats()
         );
+        assertEquals(
+            "only the aggregating spec owes an unbounded listing",
+            Set.of(new ExternalSourceSpec(path, asCsv)),
+            captured.specsRequiringUnboundedListing()
+        );
+    }
+
+    public void testUnservableUngroupedAggregateRequestsUnboundedListingWithoutEagerStats() {
+        String path = "s3://bucket/logs/*/*.parquet";
+        LogicalPlan plan = new Aggregate(
+            EMPTY,
+            new UnresolvedExternalRelation(EMPTY, Literal.keyword(EMPTY, path), Map.of()),
+            List.of(),
+            List.of(new Alias(EMPTY, "s", new UnresolvedFunction(EMPTY, "SUM", List.of(new UnresolvedAttribute(EMPTY, "value")))))
+        );
+
+        CapturedExternalResolve captured = captureExternalResolve(plan, path);
+        assertTrue("SUM must defer eager stats", captured.specsRequiringStats().isEmpty());
+        assertEquals(
+            "SUM must keep unbounded listing warming",
+            Set.of(new ExternalSourceSpec(path, Map.of())),
+            captured.specsRequiringUnboundedListing()
+        );
+    }
+
+    public void testPreAnalyzeExternalSourcesForwardsExternalPagedReducers() {
+        String path = "s3://bucket/logs/*/*.csv";
+        LogicalPlan plan = new Aggregate(
+            EMPTY,
+            new UnresolvedExternalRelation(EMPTY, Literal.keyword(EMPTY, path), Map.of()),
+            List.of(),
+            List.of()
+        );
+
+        assertTrue("default configuration enables external_paged_reducers", captureExternalResolve(plan, path).externalPagedReducers());
+
+        QueryPragmas eagerPragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), false).build());
+        Configuration eagerCfg = EsqlTestUtils.configuration(eagerPragmas, "", TEST_PARSER.createStatement("FROM test"));
+        assertFalse(
+            "preAnalyzeExternalSources must forward pragmas().externalPagedReducers()=false",
+            captureExternalResolve(plan, path, null, eagerCfg).externalPagedReducers()
+        );
     }
 
     /**
@@ -1538,13 +1726,15 @@ public class EsqlSessionTests extends ESTestCase {
     private record CapturedExternalResolve(
         List<ExternalSourceSpec> specs,
         Set<ExternalSourceSpec> specsRequiringStats,
+        Set<ExternalSourceSpec> specsRequiringUnboundedListing,
         Set<ExternalSourceSpec> specsReadingNoRows,
         Map<ExternalSourceSpec, List<PartitionFilterHintExtractor.PartitionFilterHint>> filterHints,
-        Map<ExternalSourceSpec, FolderRangePredicate> folderRanges
+        Map<ExternalSourceSpec, FolderRangePredicate> folderRanges,
+        boolean externalPagedReducers
     ) {}
 
     private static CapturedExternalResolve captureExternalResolve(LogicalPlan plan, String path) {
-        return captureExternalResolve(plan, path, null);
+        return captureExternalResolve(plan, path, null, TEST_CFG);
     }
 
     private static CapturedExternalResolve captureExternalResolve(
@@ -1552,14 +1742,25 @@ public class EsqlSessionTests extends ESTestCase {
         String path,
         @Nullable QueryDslTimestampBoundsExtractor.TimestampBounds listingBounds
     ) {
+        return captureExternalResolve(plan, path, listingBounds, TEST_CFG);
+    }
+
+    private static CapturedExternalResolve captureExternalResolve(
+        LogicalPlan plan,
+        String path,
+        @Nullable QueryDslTimestampBoundsExtractor.TimestampBounds listingBounds,
+        Configuration configuration
+    ) {
         AtomicReference<List<ExternalSourceSpec>> capturedSpecs = new AtomicReference<>();
         AtomicReference<Set<ExternalSourceSpec>> capturedStats = new AtomicReference<>();
+        AtomicReference<Set<ExternalSourceSpec>> capturedUnboundedListing = new AtomicReference<>();
         AtomicReference<Set<ExternalSourceSpec>> capturedNoRows = new AtomicReference<>();
         AtomicReference<Map<ExternalSourceSpec, List<PartitionFilterHintExtractor.PartitionFilterHint>>> capturedHints =
             new AtomicReference<>();
         AtomicReference<Map<ExternalSourceSpec, FolderRangePredicate>> capturedFolderRanges = new AtomicReference<>();
+        AtomicBoolean capturedPagedReducers = new AtomicBoolean();
         AtomicBoolean resolveCalled = new AtomicBoolean();
-        // The one resolve the resolver has, so a fake overriding it cannot be bypassed by a narrower overload.
+        // Override the canonical 9-arg resolve entry point so session resolution cannot bypass this fake.
         ExternalSourceResolver capturingResolver = new ExternalSourceResolver(EsExecutors.DIRECT_EXECUTOR_SERVICE, null) {
             @Override
             public void resolve(
@@ -1567,16 +1768,20 @@ public class EsqlSessionTests extends ESTestCase {
                 Map<ExternalSourceSpec, List<PartitionFilterHintExtractor.PartitionFilterHint>> filterHints,
                 Map<String, DatasetMapping> declaredMappings,
                 Set<ExternalSourceSpec> specsRequiringStats,
+                Set<ExternalSourceSpec> specsRequiringUnboundedListing,
                 Set<ExternalSourceSpec> specsReadingNoRows,
                 Map<ExternalSourceSpec, FolderRangePredicate> folderRanges,
+                boolean externalPagedReducers,
                 ActionListener<ExternalSourceResolution> listener
             ) {
                 resolveCalled.set(true);
                 capturedSpecs.set(specs);
                 capturedStats.set(specsRequiringStats);
+                capturedUnboundedListing.set(specsRequiringUnboundedListing);
                 capturedNoRows.set(specsReadingNoRows);
                 capturedHints.set(filterHints);
                 capturedFolderRanges.set(folderRanges);
+                capturedPagedReducers.set(externalPagedReducers);
                 listener.onResponse(ExternalSourceResolution.EMPTY);
             }
         };
@@ -1586,6 +1791,7 @@ public class EsqlSessionTests extends ESTestCase {
             List.of(),
             List.of(),
             Set.of(),
+            false,
             false,
             false,
             false,
@@ -1604,7 +1810,7 @@ public class EsqlSessionTests extends ESTestCase {
             preAnalysis,
             result,
             future,
-            TEST_CFG,
+            configuration,
             new EsqlFunctionRegistry(),
             listingBounds
         );
@@ -1621,10 +1827,31 @@ public class EsqlSessionTests extends ESTestCase {
         return new CapturedExternalResolve(
             capturedSpecs.get(),
             capturedStats.get(),
+            capturedUnboundedListing.get(),
             capturedNoRows.get(),
             capturedHints.get(),
-            capturedFolderRanges.get()
+            capturedFolderRanges.get(),
+            capturedPagedReducers.get()
         );
+    }
+
+    /**
+     * A later analysis replaces the names of the patterns it resolved again, and keeps those of the others.
+     */
+    public void testALaterAnalysisKeepsTheGrantedNamesOfOtherPatterns() {
+        GrantedNames before = new GrantedNames(Map.of("", List.of()), false);
+        GrantedNames after = new GrantedNames(Map.of("", List.of()), true);
+        Map<String, GrantedNames> first = EsqlSession.withGrantedNames(
+            Map.of(),
+            List.of(resolvedIndex("again").withGrantedNames(before), resolvedIndex("once").withGrantedNames(before)),
+            List.of()
+        );
+        Map<String, GrantedNames> second = EsqlSession.withGrantedNames(
+            first,
+            List.of(resolvedIndex("again").withGrantedNames(after), IndexResolution.invalid("the filter left no index")),
+            List.of()
+        );
+        assertThat(second, equalTo(Map.of("again", after, "once", before)));
     }
 
     private static IndexResolution resolvedIndex(String indexName) {
@@ -1730,7 +1957,6 @@ public class EsqlSessionTests extends ESTestCase {
     }
 
     public void testEqlPatternConflictsWithATimeSeriesSourceOnItsPatternEvenUnderARequestFilterOrATimeRange() {
-        assumeTrue("Requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         LogicalPlan plan = TEST_PARSER.parseQuery(
             randomFrom("FROM (TS p), (EQL p \"any where true\")", "FROM (EQL p \"any where true\"), (TS p)")
         );
@@ -1978,6 +2204,38 @@ public class EsqlSessionTests extends ESTestCase {
 
         assertThat(executionInfo.datasets(), containsInAnyOrder("sales", "returns", "clicks"));
         assertThat(executionInfo.dataSources(), containsInAnyOrder("s3_main", "gcs_web"));
+    }
+
+    public void testOversizedCopiedResultIdentifiesTheJoin() {
+        var factory = TestBlockFactory.getNonBreakingInstance();
+        var origin = new Source(2, 2, "INNER JOIN (FROM other | KEEP id) ON id");
+        var limit = new SubPlanResultLimit(ByteSizeValue.ofKb(1), origin);
+        try (
+            Page first = new Page(factory.newConstantIntBlockWith(1, 1000));
+            Page second = new Page(factory.newConstantIntBlockWith(2, 1000))
+        ) {
+            assertTrue(first.ramBytesUsedByBlocks() + second.ramBytesUsedByBlocks() < limit.maxSize().getBytes());
+            var result = new Result(
+                List.of(getFieldAttribute("id", DataType.INTEGER)),
+                List.of(first, second),
+                null,
+                TEST_CFG,
+                DriverCompletionInfo.EMPTY,
+                null,
+                null
+            );
+            var e = expectThrows(
+                IllegalArgumentException.class,
+                () -> EsqlSession.resultToPlan(new Source(2, 27, "KEEP id"), result, factory, limit, true)
+            );
+            assertThat(
+                e.getMessage(),
+                startsWith(
+                    "line 2:3: The intermediate results for [INNER JOIN (FROM other | KEEP id) ON id] do not fit in memory. They require ["
+                )
+            );
+            assertThat(e.getMessage(), containsString("[esql.intermediate_local_relation_max_size] limits them to [1kb]"));
+        }
     }
 
     /**
@@ -2271,6 +2529,7 @@ public class EsqlSessionTests extends ESTestCase {
                     new BlockFactoryProvider(PlannerUtils.NON_BREAKING_BLOCK_FACTORY),
                     new PlannerSettings.Holder(clusterService),
                     CrossProjectModeDecider.NOOP,
+                    null,
                     null
                 );
                 EsqlSession session = new EsqlSession(
@@ -2294,7 +2553,8 @@ public class EsqlSessionTests extends ESTestCase {
                     (indicesOptions, indexExpressions, returnLocalAll) -> Map.of(),
                     ProjectMetadata.builder(ProjectId.DEFAULT).build(),
                     PlannerSettings.DEFAULTS,
-                    services
+                    services,
+                    null
                 ) {
                     @Override
                     PlanningCpuTracker planningCpu() {

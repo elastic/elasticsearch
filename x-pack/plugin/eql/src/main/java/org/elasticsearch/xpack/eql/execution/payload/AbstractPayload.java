@@ -8,6 +8,8 @@
 package org.elasticsearch.xpack.eql.execution.payload;
 
 import org.elasticsearch.action.search.ShardSearchFailure;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.xpack.eql.action.EqlClusterShards;
 import org.elasticsearch.xpack.eql.session.Payload;
@@ -20,6 +22,7 @@ public abstract class AbstractPayload implements Payload {
     private final TimeValue timeTook;
     private final List<ShardSearchFailure> shardFailures;
     private final List<EqlClusterShards> clusterShards;
+    private Releasable fetchCharge;
 
     protected AbstractPayload(
         boolean timedOut,
@@ -51,5 +54,18 @@ public abstract class AbstractPayload implements Payload {
     @Override
     public List<EqlClusterShards> clusterShards() {
         return clusterShards;
+    }
+
+    public void adoptFetchCharge(@Nullable Releasable charge) {
+        assert fetchCharge == null : "a fetch charge was already adopted";
+        fetchCharge = charge;
+    }
+
+    @Override
+    @Nullable
+    public Releasable takeFetchCharge() {
+        Releasable charge = fetchCharge;
+        fetchCharge = null;
+        return charge;
     }
 }

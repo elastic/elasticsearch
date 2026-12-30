@@ -92,6 +92,7 @@ public final class VectorBinaryComparison extends VectorBinaryOperator {
         return boolMode;
     }
 
+    @Override
     public boolean filterMode() {
         return boolMode == false;
     }

@@ -28,8 +28,6 @@ import java.util.List;
 import java.util.Objects;
 import java.util.function.Supplier;
 
-import static org.hamcrest.Matchers.equalTo;
-
 public class HistogramMergeOverTimeTests extends AbstractAggregationTestCase {
 
     public HistogramMergeOverTimeTests(@Name("TestCase") Supplier<TestCaseSupplier.TestCase> testCaseSupplier) {
@@ -178,12 +176,20 @@ public class HistogramMergeOverTimeTests extends AbstractAggregationTestCase {
 
         ExponentialHistogram firstValue = isDeltaHeuristic ? ExponentialHistogram.empty() : oldestValue;
 
-        ExponentialHistogramMerger lastPlusResets = ExponentialHistogramMerger.create(breaker);
-        lastPlusResets.add(newestValue);
-        lastPlusResets.add(resets.get());
+        // The aggregator uses the newest value as-is if there are no resets. Merging it would be lossy (bucket limit compaction
+        // can raise the zero threshold), so we must not merge in that case to get identical results.
+        ExponentialHistogram lastPlusResets;
+        if (resets.get().isEmpty()) {
+            lastPlusResets = newestValue;
+        } else {
+            ExponentialHistogramMerger merged = ExponentialHistogramMerger.create(breaker);
+            merged.add(newestValue);
+            merged.add(resets.get());
+            lastPlusResets = merged.get();
+        }
 
         ExponentialHistogramMerger result = ExponentialHistogramMerger.create(breaker);
-        boolean areCumulative = result.setToDifference(lastPlusResets.get(), firstValue);
+        boolean areCumulative = result.setToDifference(lastPlusResets, firstValue);
         if (areCumulative == false) {
             expectedWarnings.add("Line 1:1: evaluation of [source] failed, treating result as null. Only first 20 failures recorded.");
             expectedWarnings.add(
@@ -191,6 +197,8 @@ public class HistogramMergeOverTimeTests extends AbstractAggregationTestCase {
                     + "Expected cumulative histograms but they were not, results might be inaccurate"
             );
         }
-        return equalTo(result.get());
+        // The aggregator reads its inputs through the compressed histogram codec, which can re-encode the zero bucket index at a
+        // different scale for the same zero threshold, so compare leniently on the zero bucket representation.
+        return HistogramMergeTests.equalToWithLenientZeroBucket(result.get());
     }
 }

@@ -28,6 +28,15 @@ import static org.hamcrest.Matchers.not;
 
 public class TestConfigurationTests extends ESTestCase {
 
+    /** Prevent reuse of GPU graphs built with the previous ef_construction default. */
+    public void testGpuHnswIndexPathIncludesEfConstruction() throws Exception {
+        var builder = new TestConfiguration.Builder().setIndexType("gpu_hnsw").setDocVectors(List.of("docs")).setDimensions(128);
+        var dirConfig = KnnIndexTester.getDirectoryTypeConfig("default");
+        assertThat(KnnIndexTester.formatIndexPath(builder.build(), dirConfig), containsString("-gpu_hnsw-100.index"));
+        var previousConfig = builder.setHnswEfConstruction(200).build();
+        assertThat(KnnIndexTester.formatIndexPath(previousConfig, dirConfig), containsString("-gpu_hnsw-200.index"));
+    }
+
     public void testSlicedIvfIndexPathIncludesLayoutVersion() throws Exception {
         String json = """
             {
@@ -75,8 +84,10 @@ public class TestConfigurationTests extends ESTestCase {
             TestConfiguration config = TestConfiguration.fromXContent(parser);
             assertTrue(KnnIndexTester.usesDimsDerivedAsh(config));
             AshConfigResolver resolver = KnnIndexTester.ashConfigResolver(config);
-            assertEquals(IvfSegmentConfig.AshConfig.forDims(3072, null, 4), resolver.resolve(3072));
-            assertThat(KnnIndexTester.formatIndexPath(config, KnnIndexTester.getDirectoryTypeConfig(defaultDir)), containsString("-dims"));
+            assertEquals(IvfSegmentConfig.AshConfig.forDims(3072, null), resolver.resolve(3072));
+            String indexPath = KnnIndexTester.formatIndexPath(config, KnnIndexTester.getDirectoryTypeConfig(defaultDir));
+            assertThat(indexPath, containsString("-dims"));
+            assertThat(indexPath, containsString("-codes-v2"));
         }
 
         try (XContentParser parser = createParser(XContentType.JSON.xContent(), Strings.format(base, ", \"quantize_bits\": 2"))) {

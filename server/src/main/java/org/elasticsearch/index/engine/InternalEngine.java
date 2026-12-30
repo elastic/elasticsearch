@@ -57,6 +57,8 @@ import org.elasticsearch.cluster.service.ClusterApplierService;
 import org.elasticsearch.common.ReferenceDocs;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.UUIDs;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.lucene.LoggerInfoStream;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.lucene.index.ElasticsearchDirectoryReader;
@@ -114,10 +116,12 @@ import org.elasticsearch.index.translog.TranslogConfig;
 import org.elasticsearch.index.translog.TranslogCorruptedException;
 import org.elasticsearch.index.translog.TranslogDeletionPolicy;
 import org.elasticsearch.index.translog.TranslogStats;
+import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.search.fetch.StoredFieldsSpec;
 import org.elasticsearch.search.suggest.completion.CompletionStats;
 import org.elasticsearch.sourcebatch.MappedColumns;
+import org.elasticsearch.sourcebatch.Slicer;
 import org.elasticsearch.threadpool.ThreadPool;
 
 import java.io.Closeable;
@@ -1488,6 +1492,9 @@ public class InternalEngine extends Engine {
             final boolean isRecovery = indexBatch.origin().isRecovery();
             final int batchSize = indexBatch.docCount();
             final IndexResult[] allResults = new IndexResult[batchSize];
+            // Every sub-batch cuts its operations and its Lucene columns off these, in order.
+            final IndexOperationBatch.BatchSlicer operationSlicer = indexBatch.slicer();
+            final Slicer<MappedColumns> columnSlicer = engineBatch.columns().slicer();
 
             int idx = 0;
             while (idx < batchSize) {
@@ -1511,7 +1518,9 @@ public class InternalEngine extends Engine {
                     }
 
                     assert assertNoDuplicateUidsInSubBatch(indexBatch, idx, subBatchCount);
-                    processSubBatch(idx, subBatchCount, engineBatch, allResults);
+                    final IndexOperationBatch subBatch = operationSlicer.slice(subBatchCount, relativeTimeInNanosSupplier.getAsLong());
+                    final MappedColumns subBatchColumns = columnSlicer.slice(subBatchCount);
+                    processSubBatch(idx, subBatch, subBatchColumns, allResults);
                 } catch (RuntimeException | IOException e) {
                     if (engineSurvived(e) == false) {
                         throw e;
@@ -1599,11 +1608,14 @@ public class InternalEngine extends Engine {
     }
 
     /**
-     * Returns true if any doc in this sub-batch requires Lucene update or stale-op semantics, which
+     * Returns true if any doc in this sub-batch requires Lucene update or stale-op semantics, or has nested children, which
      * the columnar {@code addBatch} path cannot express. The entire sub-batch must then fall back to
      * the row path.
      */
-    private static boolean requiresRowPath(IndexingStrategy[] plans, int subBatchSize) {
+    private static boolean requiresRowPath(MappedColumns colSlice, IndexingStrategy[] plans, int subBatchSize) {
+        if (colSlice.hasChildren()) {
+            return true;
+        }
         for (int i = 0; i < subBatchSize; i++) {
             final IndexingStrategy plan = plans[i];
             if (plan.useLuceneUpdateDocument || plan.addStaleOpToLucene) {
@@ -1624,12 +1636,13 @@ public class InternalEngine extends Engine {
     // n.b. the discerning eye will notice that this very much echoes the implementation of EscfColumn.windowValidity
     @Nullable
     private static FixedBitSet buildColumnBatchFilter(
+        MappedColumns colSlice,
         IndexingStrategy[] plans,
         IndexResult[] allResults,
         int subBatchIdx,
         int subBatchSize
     ) {
-        assert requiresRowPath(plans, subBatchSize) == false;
+        assert requiresRowPath(colSlice, plans, subBatchSize) == false;
         FixedBitSet filter = null; // assume we don't have to allocate by default
         for (int i = 0; i < subBatchSize; i++) {
             if (allResults[subBatchIdx + i] == null && plans[i].indexIntoLucene) {
@@ -1700,12 +1713,13 @@ public class InternalEngine extends Engine {
         long[] assignedSeqNos,
         IndexResult[] allResults
     ) throws IOException {
-        final MappedColumns.RowCursor cursor = colSlice.rowCursor();
+        // A document with nested children is a block of Lucene documents, children first; Lucene indexes a block together.
+        final MappedColumns.BlockCursor blocks = colSlice.blockCursor();
 
         for (int i = 0; i < subBatchSize; i++) {
             // advance() must be called unconditionally to keep all column cursors correctly positioned,
             // even for documents that will not be written to Lucene.
-            cursor.advance();
+            final List<LuceneDocument> block = blocks.advance();
 
             final int originalIdx = subBatchIdx + i;
             if (allResults[originalIdx] != null) {
@@ -1718,7 +1732,7 @@ public class InternalEngine extends Engine {
             final Index op = subBatch.toIndexOp(i);
 
             if (plan.indexIntoLucene || plan.addStaleOpToLucene) {
-                allResults[originalIdx] = writeLuceneDocuments(op, plan, List.of(new LuceneDocument(cursor.fields())));
+                allResults[originalIdx] = writeLuceneDocuments(op, plan, block);
             } else {
                 allResults[originalIdx] = new IndexResult(
                     plan.versionForIndexing,
@@ -1731,13 +1745,9 @@ public class InternalEngine extends Engine {
         }
     }
 
-    private void processSubBatch(int subBatchIdx, int subBatchSize, EngineBatch engineBatch, IndexResult[] allResults) throws IOException {
-        final IndexOperationBatch indexBatch = engineBatch.batch();
-        final IndexOperationBatch subBatch = indexBatch.slice(
-            subBatchIdx,
-            subBatchIdx + subBatchSize,
-            relativeTimeInNanosSupplier.getAsLong()
-        );
+    private void processSubBatch(int subBatchIdx, IndexOperationBatch subBatch, MappedColumns colSlice, IndexResult[] allResults)
+        throws IOException {
+        final int subBatchSize = subBatch.docCount();
         final boolean fromTranslog = subBatch.origin().isFromTranslog();
         final Operation.Origin origin = subBatch.origin();
         final long primaryTerm = subBatch.primaryTerm();
@@ -1762,7 +1772,7 @@ public class InternalEngine extends Engine {
 
             if (origin == Operation.Origin.PRIMARY) {
                 // Primary: resolve all version IDs in a single Lucene reader acquisition, then plan.
-                final IndexingStrategy[] batchPlans = planPrimarySubBatch(subBatch, subBatchSize);
+                final IndexingStrategy[] batchPlans = planPrimarySubBatch(subBatch, colSlice, subBatchSize);
                 for (int i = 0; i < subBatchSize; i++) {
                     plans[i] = batchPlans[i];
                     reservedDocs += plans[i].reservedDocs;
@@ -1823,7 +1833,6 @@ public class InternalEngine extends Engine {
             }
 
             // Lucene
-            final MappedColumns colSlice = engineBatch.columns().slice(subBatchIdx, subBatchIdx + subBatchSize);
             colSlice.fillPrimaryTerm(primaryTerm);
             for (int i = 0; i < subBatchSize; i++) {
                 if (allResults[subBatchIdx + i] == null) {
@@ -1831,11 +1840,11 @@ public class InternalEngine extends Engine {
                     colSlice.setVersion(i, plans[i].versionForIndexing);
                 }
             }
-            if (requiresRowPath(plans, subBatchSize)) {
-                // Sub-batch contains a doc needing update or stale-op semantics; fall back to per-doc row path.
+            if (requiresRowPath(colSlice, plans, subBatchSize)) {
+                // Sub-batch contains a doc needing update or stale-op semantics, or with nested children; fall back to per-doc row path.
                 indexColumnRowSubBatch(colSlice, subBatch, plans, subBatchIdx, subBatchSize, assignedSeqNos, allResults);
             } else {
-                final FixedBitSet filter = buildColumnBatchFilter(plans, allResults, subBatchIdx, subBatchSize);
+                final FixedBitSet filter = buildColumnBatchFilter(colSlice, plans, allResults, subBatchIdx, subBatchSize);
                 if (filter != null && filter.cardinality() == 0) {
                     // Every doc is excluded (all have preflight errors or indexIntoLucene == false).
                     // No Lucene write is needed; set any remaining results directly.
@@ -1951,7 +1960,7 @@ public class InternalEngine extends Engine {
      * versionMap lookups are performed per operation, but any operations that miss the versionMap are resolved in a
      * single {@link #performActionWithDirectoryReader} call, amortizing reader acquisition overhead across the batch.
      */
-    private IndexingStrategy[] planPrimarySubBatch(IndexOperationBatch subBatch, int count) {
+    private IndexingStrategy[] planPrimarySubBatch(IndexOperationBatch subBatch, MappedColumns colSlice, int count) {
         final VersionValue[] resolvedVersions = new VersionValue[count];
         final boolean[] optimizeAppendOnly = new boolean[count];
         final boolean[] needsLucene = new boolean[count];
@@ -2050,7 +2059,8 @@ public class InternalEngine extends Engine {
                 subBatch.toIndexOp(i),
                 resolvedVersions[i],
                 optimizeAppendOnly[i],
-                1,
+                // the document and its nested children, which count against the limit of documents of the shard
+                1 + colSlice.childCount(i),
                 enforceSafeAccessCalled
             );
         }
@@ -4231,6 +4241,11 @@ public class InternalEngine extends Engine {
         }
     }
 
+    private CircuitBreaker requestBreaker() {
+        final CircuitBreakerService service = engineConfig.getCircuitBreakerService();
+        return service == null ? NoopCircuitBreaker.INSTANCE : service.getBreaker(CircuitBreaker.REQUEST);
+    }
+
     @Override
     public Translog.Snapshot newChangesSnapshot(
         String source,
@@ -4239,7 +4254,8 @@ public class InternalEngine extends Engine {
         boolean requiredFullRange,
         boolean singleConsumer,
         boolean accessStats,
-        long maxChunkSize
+        long maxChunkSize,
+        long maxPreloadedSourceBytes
     ) throws IOException {
         if (enableRecoverySource == false) {
             throw new IllegalStateException(
@@ -4273,7 +4289,9 @@ public class InternalEngine extends Engine {
                     toSeqNo,
                     requiredFullRange,
                     singleConsumer,
-                    accessStats
+                    accessStats,
+                    maxPreloadedSourceBytes,
+                    requestBreaker()
                 );
             }
             searcher = null;

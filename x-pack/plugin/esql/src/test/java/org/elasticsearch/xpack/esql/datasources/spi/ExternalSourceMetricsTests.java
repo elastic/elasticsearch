@@ -970,6 +970,82 @@ public class ExternalSourceMetricsTests extends ESTestCase {
         assertThat(measurements(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.QUERY_UNSUCCESSFUL_CPU_TOTAL), hasSize(0));
     }
 
+    public void testRecordWarmingMetrics() {
+        metrics.recordWarmingEntry(DataSourceUsageAccumulator.WARMING_ENTRY_LISTING, 3L);
+        metrics.recordWarmingEntry(DataSourceUsageAccumulator.WARMING_ENTRY_FOOTER_BYTES, 4L);
+        metrics.recordWarmingRun(1024L, 5L, 12L);
+        metrics.recordWarmingAborted(DataSourceUsageAccumulator.WARMING_ABORT_BUDGET);
+
+        List<Measurement> entries = measurements(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.WARMING_ENTRIES_TOTAL);
+        assertThat(entries, hasSize(2));
+        assertThat(entries.get(0).attributes().get(ExternalSourceMetrics.WARMING_ENTRY_ATTRIBUTE), equalTo("listing"));
+        assertThat(entries.get(0).getLong(), equalTo(3L));
+        assertThat(entries.get(1).attributes().get(ExternalSourceMetrics.WARMING_ENTRY_ATTRIBUTE), equalTo("footer_bytes"));
+        assertThat(entries.get(1).getLong(), equalTo(4L));
+
+        assertThat(single(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.WARMING_BYTES_READ_TOTAL).getLong(), equalTo(1024L));
+        assertThat(single(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.WARMING_REQUESTS_TOTAL).getLong(), equalTo(5L));
+        assertThat(single(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.WARMING_DURATION_MS_TOTAL).getLong(), equalTo(12L));
+
+        Measurement aborted = single(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.WARMING_ABORTED_TOTAL);
+        assertThat(aborted.getLong(), equalTo(1L));
+        assertThat(aborted.attributes().get(ExternalSourceMetrics.WARMING_REASON_ATTRIBUTE), equalTo("budget"));
+    }
+
+    public void testDiskCacheMetersRecordDataAndMetadataAndFoldUnknownBypassReason() {
+        metrics.recordDiskCacheHit(true, 1024L);
+        metrics.recordDiskCacheHit(false, 256L);
+        metrics.recordDiskCacheMiss(true);
+        metrics.recordDiskCacheMiss(false);
+        metrics.recordDiskCacheBytesFromSource(true, 2048L);
+        metrics.recordDiskCacheBytesFromSource(false, 0L); // zero bytes omitted
+        metrics.recordDiskCacheBypass(ExternalSourceMetrics.CACHE_BYPASS_OVERSIZED, 4096L);
+        metrics.recordDiskCacheBypass(ExternalSourceMetrics.CACHE_BYPASS_SYNC, 0L);
+        metrics.recordDiskCacheBypass(ExternalSourceMetrics.CACHE_BYPASS_STREAM, 0L);
+        metrics.recordDiskCacheBypass("unexpected_reason", 0L);
+        metrics.recordDiskCacheNotAdmitted(true);
+        metrics.recordDiskCacheWrite(true, 512L);
+        metrics.recordDiskCacheWrite(false, 128L);
+        metrics.recordDiskCacheDrop(true);
+        metrics.recordDiskCacheEviction(false);
+
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_HITS_TOTAL, "data"), equalTo(1L));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_HITS_TOTAL, "metadata"), equalTo(1L));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_CACHE_TOTAL, "data"), equalTo(1024L));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_CACHE_TOTAL, "metadata"), equalTo(256L));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_MISSES_TOTAL, "data"), equalTo(1L));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_MISSES_TOTAL, "metadata"), equalTo(1L));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_SOURCE_TOTAL, "data"), equalTo(2048L));
+        assertThat(measurements(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.DISK_CACHE_BYTES_FROM_SOURCE_TOTAL), hasSize(1));
+        assertThat(diskBypassValue(ExternalSourceMetrics.DISK_CACHE_BYPASS_TOTAL, "oversized"), equalTo(1L));
+        assertThat(diskBypassValue(ExternalSourceMetrics.DISK_CACHE_BYPASS_TOTAL, "sync"), equalTo(1L));
+        assertThat(diskBypassValue(ExternalSourceMetrics.DISK_CACHE_BYPASS_TOTAL, "stream"), equalTo(1L));
+        assertThat(diskBypassValue(ExternalSourceMetrics.DISK_CACHE_BYPASS_TOTAL, "other"), equalTo(1L));
+        assertThat(diskBypassValue(ExternalSourceMetrics.DISK_CACHE_BYPASS_BYTES_TOTAL, "oversized"), equalTo(4096L));
+        assertThat(measurements(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.DISK_CACHE_BYPASS_BYTES_TOTAL), hasSize(1));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_NOT_ADMITTED_TOTAL, "data"), equalTo(1L));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_WRITES_TOTAL, "data"), equalTo(1L));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_WRITES_TOTAL, "metadata"), equalTo(1L));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_BYTES_WRITTEN_TOTAL, "data"), equalTo(512L));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_BYTES_WRITTEN_TOTAL, "metadata"), equalTo(128L));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_DROPPED_TOTAL, "data"), equalTo(1L));
+        assertThat(diskKindValue(ExternalSourceMetrics.DISK_CACHE_EVICTIONS_TOTAL, "metadata"), equalTo(1L));
+    }
+
+    private long diskKindValue(String name, String kind) {
+        return measurements(InstrumentType.LONG_COUNTER, name).stream()
+            .filter(m -> kind.equals(m.attributes().get(ExternalSourceMetrics.CACHE_KIND_ATTRIBUTE)))
+            .mapToLong(Measurement::getLong)
+            .sum();
+    }
+
+    private long diskBypassValue(String name, String reason) {
+        return measurements(InstrumentType.LONG_COUNTER, name).stream()
+            .filter(m -> reason.equals(m.attributes().get(ExternalSourceMetrics.CACHE_BYPASS_REASON_ATTRIBUTE)))
+            .mapToLong(Measurement::getLong)
+            .sum();
+    }
+
     private static long unsuccessfulCpu(List<Measurement> measurements, String outcome, String component) {
         List<Measurement> found = measurements.stream()
             .filter(m -> outcome.equals(m.attributes().get(ExternalSourceMetrics.OUTCOME_ATTRIBUTE)))

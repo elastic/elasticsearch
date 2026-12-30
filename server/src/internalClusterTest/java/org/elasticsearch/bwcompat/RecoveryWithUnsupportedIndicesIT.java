@@ -10,10 +10,8 @@ package org.elasticsearch.bwcompat;
 
 import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.tests.util.TestUtil;
-import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.env.Environment;
-import org.elasticsearch.gateway.CorruptStateException;
 import org.elasticsearch.test.ESIntegTestCase;
 
 import java.io.IOException;
@@ -77,11 +75,8 @@ public class RecoveryWithUnsupportedIndicesIT extends ESIntegTestCase {
         logger.info("Checking static index {}", indexName);
         Settings nodeSettings = prepareBackwardsDataDir(indexDir, getDataPath("/indices/bwc").resolve(indexName + ".zip"));
         assertThat(
-            ExceptionsHelper.unwrap(
-                expectThrows(Exception.class, () -> internalCluster().startNode(nodeSettings)),
-                CorruptStateException.class
-            ).getMessage(),
-            containsString("Format version is not supported")
+            expectThrows(IllegalStateException.class, () -> internalCluster().startNode(nodeSettings)).getMessage(),
+            containsString("found a legacy [nodes] directory")
         );
     }
 }

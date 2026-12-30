@@ -11,6 +11,7 @@ package org.elasticsearch.indices.recovery;
 
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
 
@@ -25,6 +26,16 @@ public class RecoverySettingsDynamicUpdateTests extends ESTestCase {
             Settings.builder().put(RecoverySettings.INDICES_RECOVERY_MAX_BYTES_PER_SEC_SETTING.getKey(), 0).build()
         );
         assertEquals(null, recoverySettings.rateLimiter());
+    }
+
+    public void testMaxPreloadedSourceSize() {
+        assertEquals(ByteSizeValue.ofMb(2), recoverySettings.getMaxPreloadedSourceSize());
+        String key = RecoverySettings.INDICES_RECOVERY_MAX_PRELOADED_SOURCE_SIZE_SETTING.getKey();
+        clusterSettings.applySettings(Settings.builder().put(key, "512kb").build());
+        assertEquals(ByteSizeValue.ofKb(512), recoverySettings.getMaxPreloadedSourceSize());
+        clusterSettings.applySettings(Settings.builder().put(key, "0b").build());
+        assertEquals(ByteSizeValue.ZERO, recoverySettings.getMaxPreloadedSourceSize());
+        expectThrows(IllegalArgumentException.class, () -> clusterSettings.validate(Settings.builder().put(key, "-1b").build(), true));
     }
 
     public void testRetryDelayStateSync() {

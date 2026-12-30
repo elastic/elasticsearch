@@ -1,7 +1,7 @@
 {
   "indices.create_from": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-create-from",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-indices-create-from",
       "description": "Create an index from a source index"
     },
     "stability": "stable",

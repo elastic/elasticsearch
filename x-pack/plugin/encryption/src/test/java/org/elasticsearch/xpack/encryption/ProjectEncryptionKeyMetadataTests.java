@@ -351,7 +351,13 @@ public class ProjectEncryptionKeyMetadataTests extends ChunkedToXContentDiffable
     }
 
     public void testGatewaySerializationFailsLoudlyWhenWrapFails() {
+        AtomicReference<Exception> reported = new AtomicReference<>();
         PekEncryption failing = new PekEncryption() {
+            @Override
+            public void onWrapForGatewayFailed(Exception e) {
+                reported.set(e);
+            }
+
             @Override
             public String activePasswordId() {
                 throw new IllegalStateException("no active password configured");
@@ -378,7 +384,8 @@ public class ProjectEncryptionKeyMetadataTests extends ChunkedToXContentDiffable
         );
 
         // Wrap failure must propagate — writing empty keys would destroy a recoverable on-disk blob.
-        expectThrows(IllegalStateException.class, () -> chunkedToXContent(metadata, gatewayParams));
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> chunkedToXContent(metadata, gatewayParams));
+        assertSame(e, reported.get());
     }
 
     public void testDegradedInstancePreservesWrappedBytesForRecovery() throws IOException {
@@ -411,6 +418,11 @@ public class ProjectEncryptionKeyMetadataTests extends ChunkedToXContentDiffable
             @Override
             public byte[] unwrap(byte[] wrapped, String passwordId) {
                 throw new IllegalStateException("wrong password");
+            }
+
+            @Override
+            public void onWrapForGatewayFailed(Exception e) {
+                throw new AssertionError("a degraded instance re-emits its blob without wrapping", e);
             }
         };
 

@@ -38,10 +38,12 @@ import org.elasticsearch.geometry.utils.WellKnownText;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.engine.EngineTestCase;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.script.GeoPointFieldScript;
 import org.elasticsearch.script.ScriptFactory;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
@@ -64,6 +66,7 @@ import static org.elasticsearch.test.ListMatcher.matchesList;
 import static org.elasticsearch.test.MapMatcher.assertMap;
 import static org.hamcrest.Matchers.both;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.hasToString;
@@ -259,6 +262,26 @@ public class GeoPointFieldMapperTests extends MapperTestCase {
         DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
         ParsedDocument doc = mapper.parse(source(b -> b.field("field", "POINT (2 3)")));
         assertThat(doc.rootDoc().getField("field"), notNullValue());
+    }
+
+    /** {@link GeoPointEscfSchema} writes points without this mapper, so its field names must be the ones this mapper parses. */
+    public void testParseEscfSchemaFieldNames() throws Exception {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        ParsedDocument doc = mapper.parse(
+            source(
+                b -> b.startObject("field").field(GeoPointEscfSchema.LAT_FIELD, 1.2).field(GeoPointEscfSchema.LON_FIELD, 1.3).endObject()
+            )
+        );
+        assertThat(doc.rootDoc().getField("field"), notNullValue());
+    }
+
+    /** What {@link GeoPointEscfSchema#write} writes is a point for this mapper, wherever it was written to. */
+    public void testParseWhatTheEscfSchemaWrites() throws Exception {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        for (SourceToParse source : sourcesOfWrittenObject("field", sink -> GeoPointEscfSchema.write(sink, 1.2, 1.3))) {
+            ParsedDocument doc = mapper.parse(source);
+            assertThat(doc.rootDoc().getField("field"), notNullValue());
+        }
     }
 
     public void testLatLonValuesStored() throws Exception {
@@ -797,6 +820,38 @@ public class GeoPointFieldMapperTests extends MapperTestCase {
     @Override
     protected boolean supportsDocValuesSkippers() {
         return false;
+    }
+
+    // The points below, as doc values quantize them.
+    private static final String QUANTIZED_A = "{\"lat\":9.999999990686774,\"lon\":19.99999998137355}";
+    private static final String QUANTIZED_B = "{\"lat\":-40.00000000465661,\"lon\":-60.00000002793968}";
+
+    public void testColumnarKeepsArrayOrder() throws IOException {
+        DocumentMapper mapper = columnarDocumentMapper(IndexVersions.COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER);
+        assertThat(mapper.mappers().getMapper("field").getOffsetFieldName(), equalTo("field.offsets"));
+        assertThat(
+            syntheticSource(mapper, b -> b.array("field", "POINT (20 10)", "POINT (-60 -40)", "POINT (20 10)")),
+            equalTo("{\"field\":[" + QUANTIZED_A + "," + QUANTIZED_B + "," + QUANTIZED_A + "]}")
+        );
+    }
+
+    /** An index created before {@link IndexVersions#COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER} keeps returning the points sorted. */
+    public void testColumnarBeforeArrayOrderSortsValues() throws IOException {
+        DocumentMapper mapper = columnarDocumentMapper(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER)
+        );
+        assertNull(mapper.mappers().getMapper("field").getOffsetFieldName());
+        ParsedDocument doc = mapper.parse(source(b -> b.array("field", "POINT (20 10)", "POINT (-60 -40)", "POINT (20 10)")));
+        assertThat(doc.rootDoc().getFields("field.offsets"), empty());
+        assertThat(
+            syntheticSource(mapper, b -> b.array("field", "POINT (20 10)", "POINT (-60 -40)", "POINT (20 10)")),
+            equalTo("{\"field\":[" + QUANTIZED_B + "," + QUANTIZED_A + "," + QUANTIZED_A + "]}")
+        );
+    }
+
+    private DocumentMapper columnarDocumentMapper(IndexVersion version) throws IOException {
+        Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+        return createMapperService(version, settings, fieldMapping(b -> b.field("type", "geo_point"))).documentMapper();
     }
 
     public void testDoSupportsColumnarParseReturnsFalseWhenMultiFieldsPresent() throws IOException {

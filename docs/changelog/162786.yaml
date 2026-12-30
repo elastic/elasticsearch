@@ -1,0 +1,30 @@
+area: Ingest Node
+breaking:
+  area: Ingest
+  details: >-
+    Starting with Elasticsearch 9.5.9, 9.6.1, and 9.7.0, the Redact processor
+    enforces the Grok watchdog timeout. Earlier versions did not enforce the
+    timeout, despite the documented behavior. The watchdog interrupts each
+    individual search for a pattern match that exceeds
+    `ingest.grok.watchdog.max_execution_time`, which defaults to `1s`. The
+    limit applies to each search, rather than the total time spent redacting a
+    field or processing a document.
+  impact: >-
+    Slow Redact patterns that completed in earlier versions can fail with
+    `Grok pattern matching timed out`. Unless the pipeline handles the failure,
+    indexing the affected document fails. Before upgrading, test pipelines that
+    use Redact with representative documents, including large inputs and text
+    that does not match the patterns, and optimize slow patterns. If you need
+    time to optimize a slow pattern, self-managed and ECK deployments can
+    temporarily increase `ingest.grok.watchdog.max_execution_time`. On Elastic
+    Cloud Hosted and Elastic Cloud Enterprise, contact Elastic Support or your
+    platform administrator. On Elastic Cloud Serverless, Elastic manages the
+    timeout.
+  notable: false
+  title: Configure Grok watchdog for redact processor
+issues:
+ - 162787
+pr: 162786
+summary: "Enforce the Grok watchdog timeout for the Redact processor. Slow patterns\
+  \ that completed in earlier versions can time out. See the [upgrade guidance](/release-notes/breaking-changes/redact-watchdog.md)."
+type: "bug"

@@ -117,6 +117,17 @@ public class OperatorFactoryRegistry {
         return sourceType != null && sourceFactories.get(sourceType) instanceof FileSourceFactory;
     }
 
+    /**
+     * Wires coordinator-side paged refill onto {@code queue} when {@code sourceType} is backed by
+     * {@link FileSourceFactory}. No-op for other factories or queues without a continuation.
+     */
+    public void wirePagedRefill(String sourceType, ExternalSliceQueue queue) {
+        ExternalSourceFactory sf = sourceType != null ? sourceFactories.get(sourceType) : null;
+        if (sf instanceof FileSourceFactory files) {
+            files.wirePagedRefill(queue, fileReadExecutor != null ? fileReadExecutor : executor);
+        }
+    }
+
     public Map<String, ExternalSourceFactory> sourceFactories() {
         return sourceFactories;
     }

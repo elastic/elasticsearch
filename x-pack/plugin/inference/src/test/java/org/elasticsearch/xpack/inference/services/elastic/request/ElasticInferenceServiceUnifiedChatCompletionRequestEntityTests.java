@@ -61,7 +61,6 @@ public class ElasticInferenceServiceUnifiedChatCompletionRequestEntityTests exte
                     }
                 ],
                 "model": "test-endpoint",
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true
@@ -109,7 +108,6 @@ public class ElasticInferenceServiceUnifiedChatCompletionRequestEntityTests exte
                     }
                 ],
                 "model": "model",
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true
@@ -160,7 +158,6 @@ public class ElasticInferenceServiceUnifiedChatCompletionRequestEntityTests exte
                         "time_range": "24h"
                     }
                 },
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true
@@ -189,7 +186,6 @@ public class ElasticInferenceServiceUnifiedChatCompletionRequestEntityTests exte
                     }
                 ],
                 "model": "my-model-id",
-                "n": 1,
                 "stream": false
             }
             """;
@@ -219,7 +215,6 @@ public class ElasticInferenceServiceUnifiedChatCompletionRequestEntityTests exte
                     }
                 ],
                 "model": "my-model-id",
-                "n": 1,
                 "stream": false
             }
             """;
@@ -244,15 +239,14 @@ public class ElasticInferenceServiceUnifiedChatCompletionRequestEntityTests exte
                     }
                 ],
                 "model": "my-model-id",
-                "n": 1,
                 "stream": false
             }
             """;
         assertJsonEquals(jsonString, expectedJson);
     }
 
-    public void testSerialization_AlwaysSetsNToOne_NonStreaming() throws IOException {
-        // Verify n is always 1 regardless of number of inputs
+    public void testSerialization_DoesNotIncludeN_NonStreaming() throws IOException {
+        // Verify n is omitted regardless of number of inputs
         var unifiedChatInput = new UnifiedChatInput(List.of("input1", "input2", "input3"), ROLE, false);
         var model = ElasticInferenceServiceCompletionModelTests.createModel("http://eis-gateway.com", "my-model-id", TaskType.COMPLETION);
         var entity = new ElasticInferenceServiceUnifiedChatCompletionRequestEntity(unifiedChatInput, model.getServiceSettings().modelId());
@@ -278,7 +272,6 @@ public class ElasticInferenceServiceUnifiedChatCompletionRequestEntityTests exte
                     }
                 ],
                 "model": "my-model-id",
-                "n": 1,
                 "stream": false
             }
             """;
@@ -312,7 +305,6 @@ public class ElasticInferenceServiceUnifiedChatCompletionRequestEntityTests exte
                     }
                 ],
                 "model": "test-model",
-                "n": 1,
                 "stream": false
             }
             """;

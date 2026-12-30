@@ -12,6 +12,7 @@ import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.lucene.util.Constants;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
@@ -37,6 +38,7 @@ import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.EvalOperator;
 import org.elasticsearch.compute.operator.IsBlockedResult;
+import org.elasticsearch.compute.operator.ThreadCpuTimer;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancellationService;
@@ -49,6 +51,8 @@ import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.AbstractSimpleTransportTestCase;
 import org.elasticsearch.transport.RemoteTransportException;
+import org.elasticsearch.transport.TransportChannel;
+import org.elasticsearch.transport.TransportResponse;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -69,8 +73,11 @@ import java.util.stream.Collectors;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.junit.Assert.assertNotEquals;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 
 @TestLogging(
@@ -106,6 +113,20 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
      * Standard timeout for test operations (30 seconds).
      */
     private static final long TEST_TIMEOUT_SECONDS = 30;
+
+    /** CPU time that every test server reports for its setup, independent of the real clock. */
+    private static final long SETUP_CPU_NANOS = 1_000_000_000L;
+
+    /**
+     * Thread CPU time that the evaluator of every test server burns once. It is much more than what the handlers of the exchange use in
+     * a test, so the CPU time of the server drivers can be told from theirs.
+     */
+    private static final long DRIVER_BURN_NANOS = 200_000_000L;
+
+    private final AtomicInteger burnedEvaluators = new AtomicInteger();
+
+    /** Whether the servers of {@link #setupClient} burn {@link #DRIVER_BURN_NANOS}: only the test that checks the CPU time asks for it. */
+    private boolean burnDriverCpu;
 
     /**
      * Timeout for giant batch processing test
@@ -202,6 +223,7 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
         // Track which server nodes workers are created on
         List<String> createdWorkerNodeIds = new ArrayList<>();
 
+        burnDriverCpu = true;
         BidirectionalBatchExchangeClient client = setupClient(
             infra,
             threadPool,
@@ -262,6 +284,24 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
             waitForClientCompletion(client, batchExchangeStatusFuture, TEST_TIMEOUT_SECONDS);
             logger.debug("[TEST] waitForClientCompletion() returned");
 
+            // The CPU time that each server reports for its setup reaches the client with the rest of the server's, whatever the clock
+            assertThat(
+                "setup CPU time of every server",
+                client.cpuNanos(),
+                greaterThanOrEqualTo(SETUP_CPU_NANOS * createdWorkerNodeIds.size())
+            );
+            // The server drivers burned thread CPU time, and the client has it by now, on top of the setup time. That is much more than the
+            // handlers use, so the total cannot reach this without the CPU time of the drivers.
+            // Windows has bad CPU counters, and some JVMs cannot measure thread CPU time: nothing is counted there
+            if (Constants.WINDOWS == false && ThreadCpuTimer.currentNanos() >= 0) {
+                assertThat("every server driver ran", burnedEvaluators.get(), equalTo(createdWorkerNodeIds.size()));
+                assertThat(
+                    "thread CPU time of the server drivers, apart from the setup",
+                    client.cpuNanos(),
+                    greaterThanOrEqualTo(SETUP_CPU_NANOS * createdWorkerNodeIds.size() + DRIVER_BURN_NANOS * burnedEvaluators.get())
+                );
+            }
+
             // Verify results and release pages
             verifyResultsAndReleasePages(
                 batchesSent,
@@ -302,6 +342,47 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
             logger.debug("[TEST] Calling cleanupServices()");
             cleanupServices(infra, threadPool);
             logger.debug("[TEST] cleanupServices() completed");
+        }
+    }
+
+    /**
+     * A server that was closed before the client asked it to start answers with a failure. The CPU time it used to set up and to
+     * serve is billed, so the failure carries it.
+     */
+    public void testClosedServerAnswersWithItsCpuTime() throws Exception {
+        ThreadPool threadPool = threadPool();
+        TestInfrastructure infra = setupTestInfrastructure(threadPool, blockFactory());
+        try {
+            String sessionId = "test-session-" + UUID.randomUUID().toString().substring(0, 8);
+            String serverToClientId = sessionId + "/serverToClient";
+            BidirectionalBatchExchangeServer server = new BidirectionalBatchExchangeServer(
+                sessionId,
+                sessionId + "/clientToServer",
+                serverToClientId,
+                infra.serverExchangeServices().get(0),
+                threadPool.executor(ThreadPool.Names.SEARCH),
+                10,
+                infra.serverTransportServices().get(0),
+                mock(Task.class),
+                infra.clientTransportService().getLocalNode(),
+                CLIENT_SETTINGS
+            );
+            server.addSetupCpuNanos(SETUP_CPU_NANOS);
+            server.close();
+
+            AtomicReference<TransportResponse> sent = new AtomicReference<>();
+            TransportChannel channel = mock(TransportChannel.class);
+            doAnswer(invocation -> {
+                sent.set(invocation.getArgument(0));
+                return null;
+            }).when(channel).sendResponse(any(TransportResponse.class));
+            server.handleBatchExchangeStatusRequest(new BatchExchangeStatusRequest(serverToClientId), channel, mock(Task.class));
+
+            BatchExchangeStatusResponse response = (BatchExchangeStatusResponse) sent.get();
+            assertFalse(response.isSuccess());
+            assertThat(response.cpuNanos(), greaterThanOrEqualTo(SETUP_CPU_NANOS));
+        } finally {
+            cleanupServices(infra, threadPool);
         }
     }
 
@@ -417,6 +498,56 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
             new CircuitBreakingException("transient", CircuitBreaker.Durability.TRANSIENT)
         )) {
             assertCircuitBreakingFailureLoggedAtDebug(failure);
+        }
+    }
+
+    /**
+     * A setup callback that throws instead of failing its listener, such as when the lookup index is deleted between choosing
+     * the server node and resolving its shard, must not leave the completion refs of the worker unreleased: the operator
+     * waits for all workers to complete before it lets its driver finish, so a leaked ref would hang the query.
+     */
+    public void testSynchronousSetupFailureReleasesTheWorkerRefs() throws Exception {
+        ThreadPool threadPool = threadPool();
+        BlockFactory blockFactory = blockFactory();
+        TestInfrastructure infra = setupTestInfrastructure(threadPool, blockFactory);
+        try {
+            String sessionId = "test-session-sync-throw-" + UUID.randomUUID().toString().substring(0, 8);
+            BidirectionalBatchExchangeClient.ServerSetupCallback throwingCallback = (
+                node,
+                clientToServerId,
+                serverToClientId,
+                listener) -> {
+                throw new IllegalStateException("index deleted");
+            };
+            BidirectionalBatchExchangeClient client = new BidirectionalBatchExchangeClient(
+                sessionId,
+                infra.clientExchangeService(),
+                threadPool.executor(ThreadPool.Names.SEARCH),
+                10,
+                infra.clientTransportService(),
+                mock(Task.class),
+                new PlainActionFuture<Void>(),
+                CLIENT_SETTINGS,
+                throwingCallback,
+                null,
+                1,
+                () -> infra.serverTransportServices().get(0).getLocalNode()
+            );
+            IntBlock.Builder builder = blockFactory.newIntBlockBuilder(1);
+            builder.appendInt(42);
+            Page page = new Page(builder.build());
+            try {
+                expectThrows(IllegalStateException.class, () -> client.sendPage(page.withBatchMetadata(new BatchMetadata(0, 0, true))));
+            } finally {
+                page.releaseBlocks();
+            }
+            client.finish();
+            PlainActionFuture<Void> allWorkersCompleted = new PlainActionFuture<>();
+            client.whenAllWorkersCompleted(allWorkersCompleted);
+            safeGet(allWorkersCompleted);
+            client.close();
+        } finally {
+            cleanupServices(infra, threadPool);
         }
     }
 
@@ -722,7 +853,7 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
                 logger.debug("[TEST] ServerSetupCallback creating server for node={}, worker index={}", node.getId(), idx);
 
                 DriverContext driverContext = driverContext();
-                EvalOperator addOneOperator = createAddOneOperator(driverContext);
+                EvalOperator addOneOperator = createAddOneOperator(driverContext, burnDriverCpu);
 
                 BidirectionalBatchExchangeServer server = new BidirectionalBatchExchangeServer(
                     sessionId,
@@ -744,6 +875,7 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
                     () -> {},
                     ActionListener.noop()
                 );
+                server.addSetupCpuNanos(SETUP_CPU_NANOS);
                 logger.debug("[TEST] Server created and started for node={}", node.getId());
                 createdWorkerNodeIds.add(node.getId());
                 listener.onResponse("test-plan");
@@ -1625,9 +1757,26 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
      * Helper method to create an EvalOperator that adds 1 to int values.
      */
     private EvalOperator createAddOneOperator(DriverContext driverContext) {
+        return createAddOneOperator(driverContext, false);
+    }
+
+    /**
+     * @param burnCpu burn {@link #DRIVER_BURN_NANOS} of thread CPU time in the first page, and count it in {@link #burnedEvaluators}
+     */
+    private EvalOperator createAddOneOperator(DriverContext driverContext, boolean burnCpu) {
+        AtomicBoolean burned = new AtomicBoolean();
         return new EvalOperator(driverContext, new ExpressionEvaluator() {
             @Override
             public Block eval(Page page) {
+                if (burnCpu && ThreadCpuTimer.currentNanos() >= 0 && burned.compareAndSet(false, true)) {
+                    long start = ThreadCpuTimer.currentNanos();
+                    // Stops if the JVM can no longer measure thread CPU time, which is -1
+                    long now;
+                    while ((now = ThreadCpuTimer.currentNanos()) >= 0 && now - start < DRIVER_BURN_NANOS) {
+                        Thread.onSpinWait();
+                    }
+                    burnedEvaluators.incrementAndGet();
+                }
                 if (page.getBlockCount() == 0) {
                     return driverContext.blockFactory().newConstantNullBlock(page.getPositionCount());
                 }

@@ -1,0 +1,6 @@
+area: Reindex
+issues:
+ - 170618
+pr: 170638
+summary: Validate the `_slice` that a reindex script assigns
+type: bug

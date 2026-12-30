@@ -23,7 +23,6 @@ import org.elasticsearch.action.RemoteClusterActionType;
 import org.elasticsearch.action.ResolvedIndexExpression;
 import org.elasticsearch.action.ResolvedIndexExpressions;
 import org.elasticsearch.action.ResolvedIndices;
-import org.elasticsearch.action.ShardOperationFailedException;
 import org.elasticsearch.action.admin.cluster.shards.ClusterSearchShardsRequest;
 import org.elasticsearch.action.admin.cluster.shards.ClusterSearchShardsResponse;
 import org.elasticsearch.action.admin.cluster.shards.TransportClusterSearchShardsAction;
@@ -63,8 +62,10 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.common.logging.activity.ActivityLogWriterProvider;
+import org.elasticsearch.common.logging.activity.QueryCaptureContext;
 import org.elasticsearch.common.logging.activity.QueryInterceptor;
 import org.elasticsearch.common.logging.activity.QueryLogger;
+import org.elasticsearch.common.logging.activity.QueryMetrics;
 import org.elasticsearch.common.logging.activity.QuerySinkRegistry;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.settings.Setting;
@@ -83,6 +84,7 @@ import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.SliceIndexing;
+import org.elasticsearch.index.query.LookupReservation;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.query.Rewriteable;
@@ -110,6 +112,7 @@ import org.elasticsearch.search.internal.SearchContext;
 import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.profile.SearchProfileResults;
 import org.elasticsearch.search.profile.SearchProfileShardResult;
+import org.elasticsearch.search.scheduling.CoordinatorQueryLoad;
 import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.search.scheduling.SearchMemoryMetrics;
 import org.elasticsearch.tasks.Task;
@@ -120,6 +123,7 @@ import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.transport.RemoteClusterService;
 import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.transport.Transport;
+import org.elasticsearch.transport.TransportException;
 import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.usage.UsageService;
@@ -143,8 +147,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.action.search.AbstractSearchAsyncAction.ALL_SHARDS_FAILED_DUE_TO_INTERNAL_CANCEL;
@@ -204,6 +210,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
     private final TimeValue forceConnectTimeoutSecs;
     private final CrossProjectModeDecider crossProjectModeDecider;
     private final QueryInterceptor<SearchCaptureContext> queryInterceptor;
+    private final Predicate<String> systemNamePredicate;
 
     @Inject
     public TransportSearchAction(
@@ -221,6 +228,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         NamedWriteableRegistry namedWriteableRegistry,
         ExecutorSelector executorSelector,
         SearchResponseMetrics searchResponseMetrics,
+        QueryMetrics queryMetrics,
         Client client,
         UsageService usageService,
         QuerySinkRegistry querySinkRegistry,
@@ -272,14 +280,17 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         this.usageService = usageService;
         this.forceConnectTimeoutSecs = settings.getAsTime("search.ccs.force_connect_timeout", null);
         this.crossProjectModeDecider = crossProjectModeDecider;
+        this.systemNamePredicate = indexNameExpressionResolver.getSystemNamePredicate();
         var queryLogger = new QueryLogger<>(
             clusterService.getClusterSettings(),
             new SearchLogProducer(),
             logWriterProvider,
             fieldProvider,
-            indexNameExpressionResolver.getSystemNamePredicate()
+            systemNamePredicate
         );
-        this.queryInterceptor = querySinkRegistry.createInterceptor(queryLogger);
+        this.queryInterceptor = querySinkRegistry.createInterceptor(
+            List.of(queryLogger, new SearchMetricsSink(searchResponseMetrics, queryMetrics, systemNamePredicate))
+        );
     }
 
     private Map<String, OriginalIndices> buildPerIndexOriginalIndices(
@@ -423,26 +434,37 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
 
     @Override
     protected void doExecute(Task task, SearchRequest searchRequest, ActionListener<SearchResponse> listener) {
-        SearchCaptureContextBuilder searchCaptureContextBuilder = new SearchCaptureContextBuilder(
-            task,
-            namedWriteableRegistry,
-            searchRequest
-        );
+        var captureContextBuilder = new SearchCaptureContextBuilder(task, namedWriteableRegistry, searchRequest);
         QueryScheduler.QueryPart coordination = searchService.coordinate(task);
         // Close before the caller listener. A multi-search starts its next item from that listener.
+        var coordinatedListener = ActionListener.releaseBefore(
+            coordination,
+            ActionListener.runBefore(listener, ((SearchTask) task)::completeCoordinatorLoad)
+        );
         queryInterceptor.wrapAndRun(
-            ActionListener.releaseBefore(coordination, listener),
-            searchCaptureContextBuilder,
-            l -> ActionListener.run(
-                l.<SearchResponse>map(response -> withPeakMemory(response, coordination)),
-                inner -> executeRequest(
-                    (SearchTask) task,
-                    searchRequest,
-                    inner,
-                    responseListener -> new AsyncSearchActionProvider(responseListener, coordination),
-                    true,
-                    coordination.breaker()
-                )
+            coordinatedListener,
+            captureContextBuilder,
+            l -> executeCoordinated((SearchTask) task, searchRequest, l, coordination, captureContextBuilder::setRewrittenSource)
+        );
+    }
+
+    private void executeCoordinated(
+        SearchTask task,
+        SearchRequest searchRequest,
+        ActionListener<SearchResponse> listener,
+        QueryScheduler.QueryPart coordination,
+        Consumer<SearchSourceBuilder> onRewritten
+    ) {
+        ActionListener.run(
+            listener.<SearchResponse>map(response -> withPeakMemory(response, coordination)),
+            inner -> executeRequest(
+                task,
+                searchRequest,
+                inner,
+                responseListener -> new AsyncSearchActionProvider(responseListener, coordination),
+                true,
+                coordination.breaker(),
+                onRewritten
             )
         );
     }
@@ -462,7 +484,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         Function<ActionListener<SearchResponse>, SearchPhaseProvider> searchPhaseProvider
     ) {
         // Open point in time does not coordinate, so there is no query breaker. It does not minimize roundtrips.
-        executeRequest(task, original, originalListener, searchPhaseProvider, false, circuitBreaker);
+        executeRequest(task, original, originalListener, searchPhaseProvider, false, circuitBreaker, source -> {});
     }
 
     private void executeRequest(
@@ -471,7 +493,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         ActionListener<SearchResponse> originalListener,
         Function<ActionListener<SearchResponse>, SearchPhaseProvider> searchPhaseProvider,
         boolean collectSearchTelemetry,
-        CircuitBreaker coordinationBreaker
+        CircuitBreaker coordinationBreaker,
+        Consumer<SearchSourceBuilder> onRewritten
     ) {
         boolean resolvesCrossProject = crossProjectModeDecider.resolvesCrossProject(original);
         final long relativeStartNanos = System.nanoTime();
@@ -552,7 +575,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                             closePIT(client, original.source().pointInTimeBuilder(), () -> delegate.onFailure(e));
                         }
                     };
-                    executeRequest(task, original, pitListener, searchPhaseProvider, true, coordinationBreaker);
+                    executeRequest(task, original, pitListener, searchPhaseProvider, true, coordinationBreaker, onRewritten);
                 })
             );
             return;
@@ -586,8 +609,12 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         rewriteContext.setParentTask(new TaskId(clusterService.localNode().getId(), task.getId()));
         rewriteContext.setCancellationCheck(task::ensureNotCancelled);
 
+        // The values that the lookups of the query resolve are part of the rewritten request, so they stay charged until the search
+        // responds.
+        final ActionListener<SearchResponse> responseListener = rewriteContext.holdLookupsUntilCompleted(originalListener);
+
         // Searches run during the rewrite, such as those of compound retrievers, record their phase failures on the rewrite context.
-        final ActionListener<SearchResponse> listenerWithRewriteFailures = originalListener.delegateFailureAndWrap((l, response) -> {
+        final ActionListener<SearchResponse> listenerWithRewriteFailures = responseListener.delegateFailureAndWrap((l, response) -> {
             final var rewriteFailures = rewriteContext.phaseFailures();
             if (rewriteFailures.isEmpty()) {
                 l.onResponse(response);
@@ -596,23 +623,33 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             }
         });
         ActionListener<SearchRequest> rewriteListener = listenerWithRewriteFailures.delegateFailureAndWrap((delegate, rewritten) -> {
+            // Each request that carries the rewritten query to another node holds a copy of the values that its lookups resolved, and
+            // the copy is gone once the request is sent. So the search charges its requests while it sends them, and the reservation
+            // keeps only the values themselves charged until the search responds. A search that expands the collapsed hits of such a
+            // search carries the same values, and its request is marked so that it charges them in the same way, see
+            // SearchRequest#setChargeQueryRequestsWhileSent.
+            final LookupReservation lookups = rewriteContext.lookupReservation();
+            if ((lookups != null && lookups.chargeCopiesWhenSent()) || original.chargeQueryRequestsWhileSent()) {
+                task.setChargeQueryRequestsWhileSent();
+            }
+            // Semantic query builders now hold inference results, before shard rewrites turn them into native vector queries.
+            onRewritten.accept(rewritten.source());
             if (ccsCheckCompatibility) {
                 checkCCSVersionCompatibility(rewritten);
             }
 
             final ActionListener<SearchResponse> searchResponseActionListener;
             if (collectSearchTelemetry) {
-                Map<String, Object> searchRequestAttributes = SearchRequestAttributesExtractor.extractAttributes(
-                    original,
-                    Arrays.stream(resolvedIndices.getConcreteLocalIndices()).map(Index::getName).toArray(String[]::new)
+                // recorded by SearchMetricsSink when the search completes
+                task.setMetricAttributes(
+                    SearchRequestAttributesExtractor.extractAttributes(
+                        original,
+                        Arrays.stream(resolvedIndices.getConcreteLocalIndices()).map(Index::getName).toArray(String[]::new)
+                    ),
+                    timeProvider.absoluteStartMillis()
                 );
                 if (collectCCSTelemetry == false || resolvedIndices.getRemoteClusterIndices().isEmpty()) {
-                    searchResponseActionListener = new SearchTelemetryListener(
-                        delegate,
-                        searchResponseMetrics,
-                        searchRequestAttributes,
-                        timeProvider.absoluteStartMillis()
-                    );
+                    searchResponseActionListener = delegate;
                 } else {
                     CCSUsage.Builder usageBuilder = new CCSUsage.Builder();
                     usageBuilder.setRemotesCount(resolvedIndices.getRemoteClusterIndices().size());
@@ -637,14 +674,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                     if (shouldMinimizeRoundtrips(rewritten)) {
                         usageBuilder.setFeature(CCSUsageTelemetry.MRT_FEATURE);
                     }
-                    searchResponseActionListener = new SearchTelemetryListener(
-                        delegate,
-                        searchResponseMetrics,
-                        searchRequestAttributes,
-                        timeProvider.absoluteStartMillis(),
-                        usageService,
-                        usageBuilder
-                    );
+                    searchResponseActionListener = new CCSTelemetryListener(delegate, usageService, usageBuilder);
                 }
             } else {
                 searchResponseActionListener = delegate;
@@ -768,7 +798,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                                     ),
                                     transportService,
                                     forceConnectTimeoutSecs,
-                                    responseBreaker
+                                    responseBreaker,
+                                    searchTransportService.queryRequestOptions(task)
                                 );
                             }
                         })
@@ -859,7 +890,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                         forceConnectTimeoutSecs,
                         resolvesCrossProject,
                         rewritten.getResolvedIndexExpressions(),
-                        rewritten.getProjectRouting()
+                        rewritten.getProjectRouting(),
+                        searchTransportService.queryRequestOptions(task)
                     );
                 }
             }
@@ -1031,7 +1063,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         BiConsumer<SearchRequest, ActionListener<SearchResponse>> localSearchConsumer,
         TransportService transportService,
         TimeValue forceConnectTimeoutSecs,
-        CircuitBreaker circuitBreaker
+        CircuitBreaker circuitBreaker,
+        TransportRequestOptions remoteRequestOptions
     ) {
         final var remoteClientResponseExecutor = threadPool.executor(ThreadPool.Names.SEARCH_COORDINATION);
         if (resolvedIndices.getLocalIndices() == null && resolvedIndices.getRemoteClusterIndices().size() == 1) {
@@ -1117,7 +1150,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                         connection,
                         TransportSearchAction.TYPE.name(),
                         ccsSearchRequest,
-                        TransportRequestOptions.EMPTY,
+                        remoteRequestOptions,
                         new RemoteResponseHandler(responseListener, remoteClientResponseExecutor, circuitBreaker)
                     )
                 )
@@ -1195,7 +1228,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                             connection,
                             TransportSearchAction.REMOTE_TYPE.name(),
                             ccsSearchRequest,
-                            TransportRequestOptions.EMPTY,
+                            remoteRequestOptions,
                             new RemoteResponseHandler(responseListener, remoteClientResponseExecutor, circuitBreaker)
                         )
                     )
@@ -1259,6 +1292,26 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
     static final class RemoteResponseHandler extends ReservingResponseHandler<SearchResponse> {
         RemoteResponseHandler(ActionListener<? super SearchResponse> listener, Executor executor, CircuitBreaker circuitBreaker) {
             super(listener, SearchResponse::new, executor, circuitBreaker, SearchResponseMerger.BREAKER_LABEL);
+        }
+    }
+
+    /**
+     * Reads a remote cluster's search shards response. A trip on this node while the request is written reaches the listener as the
+     * {@link CircuitBreakingException} itself rather than wrapped in a transport exception, as with {@link RemoteResponseHandler}, so that
+     * it fails the search even if the cluster can be skipped, see {@link #isTripOnThisNode}.
+     */
+    static final class SearchShardsResponseHandler extends ActionListenerResponseHandler<SearchShardsResponse> {
+        SearchShardsResponseHandler(ActionListener<? super SearchShardsResponse> listener, Executor executor) {
+            super(listener, SearchShardsResponse::new, executor);
+        }
+
+        @Override
+        public void handleException(TransportException e) {
+            if (ShardResponseReservation.sendTrip(e) instanceof CircuitBreakingException breakerTrip) {
+                listener.onFailure(breakerTrip);
+            } else {
+                super.handleException(e);
+            }
         }
     }
 
@@ -1598,7 +1651,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         TimeValue forceConnectTimeoutSecs,
         boolean resolvesCrossProject,
         ResolvedIndexExpressions originResolvedIdxExpressions,
-        String projectRouting
+        String projectRouting,
+        TransportRequestOptions remoteRequestOptions
     ) {
         RemoteClusterService remoteClusterService = transportService.getRemoteClusterService();
         final CountDown responsesCountDown = new CountDown(remoteIndicesByCluster.size());
@@ -1690,8 +1744,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                         connection,
                         TransportSearchShardsAction.TYPE.name(),
                         searchShardsRequest,
-                        TransportRequestOptions.EMPTY,
-                        new ActionListenerResponseHandler<>(responseListener, SearchShardsResponse::new, responseExecutor)
+                        remoteRequestOptions,
+                        new SearchShardsResponseHandler(responseListener, responseExecutor)
                     );
                 } else {
                     // does not do a can-match
@@ -2185,10 +2239,11 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             iteratorsForSearchPhase = shardIterators;
         }
 
-        final Map<String, Object> searchRequestAttributes = SearchRequestAttributesExtractor.extractAttributes(
-            searchRequest,
-            concreteLocalIndices
-        );
+        // system searches are not recorded, as in SearchMetricsSink
+        final Map<String, Object> searchRequestAttributes = QueryCaptureContext.isSystemSearch(
+            SearchCaptureContext.indexNames(searchRequest, namedWriteableRegistry),
+            systemNamePredicate
+        ) ? null : SearchRequestAttributesExtractor.extractAttributes(searchRequest, concreteLocalIndices);
         searchPhaseProvider.runNewSearchPhase(
             task,
             searchRequest,
@@ -2352,6 +2407,12 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             SearchResponse.Clusters clusters,
             Map<String, Object> searchRequestAttributes
         ) {
+            // system searches have no attributes and are not measured. The shards that can_match skips are not read
+            if (searchRequestAttributes != null) {
+                List<ShardId> localShards = coordinatorShards(shardIterators, searchRequest.getLocalClusterAlias());
+                task.coordinatorLoadIfUnset(() -> new CoordinatorQueryLoad(searchService.coordinatorSearchLoad()))
+                    .setShards(localShards, (int) shardIterators.stream().filter(it -> it.skip() == false).count() - localShards.size());
+            }
             if (preFilter) {
                 // only for aggs we need to contact shards even if there are no matches
                 boolean requireAtLeastOneMatch = searchRequest.source() != null && searchRequest.source().aggregations() != null;
@@ -2403,10 +2464,15 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 && task.getProgressListener() == SearchProgressListener.NOOP) {
                 task.setProgressListener(new CCSSingleCoordinatorSearchProgressListener());
             }
+            // the time the query waits for its coordination tasks goes to its indices
+            final CoordinatorQueryLoad coordinatorLoad = task.coordinatorLoad();
+            final Executor coordinatorExecutor = coordinatorLoad == null
+                ? executor
+                : searchService.coordinatorExecutor(task, executor, coordinatorLoad);
             // the results charge the query's breaker. A multi-search keeps the results it buffers charged after the search
             // completes, on the node's breaker, so they charge that breaker from the start.
             final SearchPhaseResults<SearchPhaseResult> queryResultConsumer = searchPhaseController.newSearchPhaseResults(
-                executor,
+                coordinatorExecutor,
                 searchRequest.bufferSubSearchResponseForMultiSearch() ? circuitBreaker : coordination.breaker(),
                 task::isCancelled,
                 task.getProgressListener(),
@@ -2414,6 +2480,9 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 shardIterators.size(),
                 exc -> searchTransportService.cancelSearchTask(task, "failed to merge result [" + exc.getMessage() + "]")
             );
+            if (queryResultConsumer instanceof QueryPhaseResultConsumer consumer && coordinatorLoad != null) {
+                consumer.coordinatorLoad(coordinatorLoad);
+            }
             boolean success = false;
             try {
                 final AbstractSearchAsyncAction<?> searchPhase;
@@ -2426,7 +2495,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                         connectionLookup,
                         aliasFilter,
                         concreteIndexBoosts,
-                        executor,
+                        coordinatorExecutor,
                         queryResultConsumer,
                         circuitBreaker,
                         searchRequest,
@@ -2452,7 +2521,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                         connectionLookup,
                         aliasFilter,
                         concreteIndexBoosts,
-                        executor,
+                        coordinatorExecutor,
                         queryResultConsumer,
                         circuitBreaker,
                         searchRequest,
@@ -2870,6 +2939,21 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
     }
 
     /**
+     * The shards of this cluster that a search reads. A shard belongs to this cluster when it has no cluster alias, or the alias this
+     * cluster has in the search that sent it a sub-request.
+     */
+    static List<ShardId> coordinatorShards(List<SearchShardIterator> shardIterators, @Nullable String localClusterAlias) {
+        List<ShardId> shards = new ArrayList<>(shardIterators.size());
+        for (SearchShardIterator shardIterator : shardIterators) {
+            String clusterAlias = shardIterator.getClusterAlias();
+            if (shardIterator.skip() == false && (clusterAlias == null || clusterAlias.equals(localClusterAlias))) {
+                shards.add(shardIterator.shardId());
+            }
+        }
+        return shards;
+    }
+
+    /**
      * Indices without slices hold no document of any slice, so a request that names slices does not search them.
      */
     static String[] ignoreIndicesWithoutSlices(ProjectState projectState, SearchRequest searchRequest, String[] concreteIndices) {
@@ -2905,78 +2989,24 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         return indexRoutingTable == null || indexRoutingTable.readyForSearch() == false;
     }
 
-    private static class SearchTelemetryListener extends DelegatingActionListener<SearchResponse, SearchResponse> {
+    /**
+     * Records the cross-cluster search usage of a search.
+     */
+    private static class CCSTelemetryListener extends DelegatingActionListener<SearchResponse, SearchResponse> {
         private final CCSUsage.Builder usageBuilder;
-        private final SearchResponseMetrics searchResponseMetrics;
-        private final long nowInMillis;
         private final UsageService usageService;
-        private final boolean collectCCSTelemetry;
-        private final Map<String, Object> searchRequestAttributes;
 
-        SearchTelemetryListener(
-            ActionListener<SearchResponse> listener,
-            SearchResponseMetrics searchResponseMetrics,
-            Map<String, Object> searchRequestAttributes,
-            long nowInMillis,
-            UsageService usageService,
-            CCSUsage.Builder usageBuilder
-        ) {
+        CCSTelemetryListener(ActionListener<SearchResponse> listener, UsageService usageService, CCSUsage.Builder usageBuilder) {
             super(listener);
-            this.searchResponseMetrics = searchResponseMetrics;
-            this.searchRequestAttributes = searchRequestAttributes;
-            this.nowInMillis = nowInMillis;
-            this.collectCCSTelemetry = true;
             this.usageService = usageService;
             this.usageBuilder = usageBuilder;
-        }
-
-        SearchTelemetryListener(
-            ActionListener<SearchResponse> listener,
-            SearchResponseMetrics searchResponseMetrics,
-            Map<String, Object> searchRequestAttributes,
-            long nowInMillis
-        ) {
-            super(listener);
-            this.searchResponseMetrics = searchResponseMetrics;
-            this.searchRequestAttributes = searchRequestAttributes;
-            this.nowInMillis = nowInMillis;
-            this.collectCCSTelemetry = false;
-            this.usageService = null;
-            this.usageBuilder = null;
         }
 
         @Override
         public void onResponse(SearchResponse searchResponse) {
             try {
-                searchResponseMetrics.recordTookTime(
-                    searchResponse.getTookInMillis(),
-                    searchResponse.getTimeRangeFilterFromMillis(),
-                    nowInMillis,
-                    searchRequestAttributes
-                );
-                SearchResponseMetrics.ResponseCountTotalStatus responseCountTotalStatus =
-                    SearchResponseMetrics.ResponseCountTotalStatus.SUCCESS;
-                if (searchResponse.getShardFailures().isEmpty() == false) {
-                    // Deduplicate failures by exception message and index
-                    List<ShardOperationFailedException> groupedFailures = ExceptionsHelper.groupBy(searchResponse.getShardFailures());
-                    for (ShardOperationFailedException f : groupedFailures) {
-                        boolean causeHas500Status = false;
-                        if (f.getCause() != null) {
-                            causeHas500Status = ExceptionsHelper.status(f.getCause()).getStatus() >= 500;
-                        }
-                        if ((f.status().getStatus() >= 500 || causeHas500Status)
-                            && ExceptionsHelper.isNodeOrShardUnavailableTypeException(f.getCause()) == false) {
-                            logger.warn("TransportSearchAction shard failure (partial results response)", f);
-                            responseCountTotalStatus = SearchResponseMetrics.ResponseCountTotalStatus.PARTIAL_FAILURE;
-                        }
-                    }
-                }
-                searchResponseMetrics.incrementResponseCount(responseCountTotalStatus, searchRequestAttributes);
-
-                if (collectCCSTelemetry) {
-                    extractCCSTelemetry(searchResponse);
-                    recordTelemetry();
-                }
+                extractCCSTelemetry(searchResponse);
+                recordTelemetry();
             } catch (Exception e) {
                 onFailure(e);
                 return;
@@ -2987,11 +3017,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
 
         @Override
         public void onFailure(Exception e) {
-            searchResponseMetrics.incrementResponseCount(SearchResponseMetrics.ResponseCountTotalStatus.FAILURE, searchRequestAttributes);
-            if (collectCCSTelemetry) {
-                usageBuilder.setFailure(e);
-                recordTelemetry();
-            }
+            usageBuilder.setFailure(e);
+            recordTelemetry();
             super.onFailure(e);
         }
 

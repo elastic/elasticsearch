@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.action;
 
-import org.elasticsearch.Build;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.test.ESIntegTestCase;
@@ -29,7 +28,7 @@ import static org.hamcrest.Matchers.equalTo;
 public class NestedAnyExpensiveQueriesIT extends AbstractEsqlIntegTestCase {
     @Before
     public void createOrders() {
-        assumeTrue("NESTED_ANY is snapshot-only", Build.current().isSnapshot());
+        assumeTrue("NESTED_ANY needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         assertAcked(prepareCreate("orders").setMapping("""
             {"properties": {"id": {"type": "keyword"}, "items": {"type": "nested", "properties": {"price": {"type": "long"}}}}}
             """));

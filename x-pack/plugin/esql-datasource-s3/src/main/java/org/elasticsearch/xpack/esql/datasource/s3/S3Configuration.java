@@ -148,6 +148,11 @@ public class S3Configuration extends FileDataSourceConfiguration {
         return DATA_SOURCE_FIELDS.keySet();
     }
 
+    /** Names of every query-time storage configuration setting consumed by {@link #fromQueryConfig(Map)}. */
+    public static Set<String> queryFieldNames() {
+        return QUERY_FIELDS.keySet();
+    }
+
     /** For callers building from a plain map, such as {@code fromFields}: returns {@code null} for null or empty input. */
     public static S3Configuration fromMap(Map<String, Object> raw) {
         return raw == null || raw.isEmpty() ? null : new S3Configuration(raw);

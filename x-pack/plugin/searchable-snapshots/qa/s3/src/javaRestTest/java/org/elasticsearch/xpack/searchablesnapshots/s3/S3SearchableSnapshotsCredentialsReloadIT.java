@@ -223,7 +223,10 @@ public class S3SearchableSnapshotsCredentialsReloadIT extends ESRestTestCase {
         }
 
         void createFrozenSearchableSnapshotIndex() throws IOException {
-            // Create an index, large enough that its data is not all captured in the file headers
+            // Create an index whose stored fields are too large to be read from the .snapshot-blob-cache index alone. That index keeps
+            // the first 1KB of each file, and clearing the searchable snapshots cache does not empty it. The random filler field stops
+            // the stored fields from compressing to almost nothing. Without the filler, a slow bulk that periodic refreshes split into
+            // several small segments can be searched without any request to the blob store, so the rotated credentials go unused.
             final String indexName = randomValueOtherThan(mountedIndexName, ESTestCase::randomIdentifier);
             createIndex(indexName, indexSettings(1, 0).build());
             try (var bodyStream = new ByteArrayOutputStream()) {
@@ -233,7 +236,7 @@ public class S3SearchableSnapshotsCredentialsReloadIT extends ESRestTestCase {
                     }
                     bodyStream.write(0x0a);
                     try (XContentBuilder bodyLineBuilder = new XContentBuilder(XContentType.JSON.xContent(), bodyStream)) {
-                        bodyLineBuilder.startObject().field("foo", "bar").endObject();
+                        bodyLineBuilder.startObject().field("foo", "bar").field("filler", randomAlphaOfLength(64)).endObject();
                     }
                     bodyStream.write(0x0a);
                 }

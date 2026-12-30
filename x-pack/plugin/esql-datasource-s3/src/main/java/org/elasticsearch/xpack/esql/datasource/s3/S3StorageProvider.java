@@ -18,6 +18,9 @@ import software.amazon.awssdk.auth.credentials.InstanceProfileCredentialsProvide
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.awscore.retry.AwsRetryStrategy;
 import software.amazon.awssdk.core.checksums.ResponseChecksumValidation;
+import software.amazon.awssdk.core.exception.AbortedException;
+import software.amazon.awssdk.core.interceptor.Context;
+import software.amazon.awssdk.core.interceptor.ExecutionAttributes;
 import software.amazon.awssdk.core.interceptor.ExecutionInterceptor;
 import software.amazon.awssdk.http.nio.netty.NettyNioAsyncHttpClient;
 import software.amazon.awssdk.identity.spi.AwsCredentialsIdentity;
@@ -39,14 +42,18 @@ import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.S3Object;
 import software.amazon.awssdk.services.sts.StsAsyncClient;
 import software.amazon.awssdk.services.sts.StsAsyncClientBuilder;
+import software.amazon.awssdk.services.sts.StsClient;
+import software.amazon.awssdk.services.sts.StsClientBuilder;
 import software.amazon.awssdk.utils.SdkAutoCloseable;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.workload.identity.aws.AsyncWebIdentityCredentialsProvider;
 import org.elasticsearch.workloadidentity.spi.WorkloadIdentityIssuerClient;
 import org.elasticsearch.workloadidentity.spi.WorkloadIdentityRegistry;
@@ -54,17 +61,21 @@ import org.elasticsearch.xpack.esql.datasource.nettycommons.PooledRecvByteBufAll
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.StorageIterator;
+import org.elasticsearch.xpack.esql.datasources.StorageRequestGate;
+import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalCredentialsExpiredException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalException.Condition;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException;
+import org.elasticsearch.xpack.esql.datasources.spi.InvalidListingContinuationException;
+import org.elasticsearch.xpack.esql.datasources.spi.KeyRangeUnsupportedException;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
-import org.elasticsearch.xpack.esql.datasources.spi.TestConnectionNotSupportedException;
+import org.elasticsearch.xpack.esql.datasources.spi.Utf8KeyOrder;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -77,6 +88,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.NoSuchElementException;
+import java.util.regex.Pattern;
 
 /**
  * StorageProvider implementation for S3 using AWS SDK v2.
@@ -107,6 +119,7 @@ public class S3StorageProvider implements StorageProvider {
     private static final Logger LOGGER = LogManager.getLogger(S3StorageProvider.class);
     private static final String DEFAULT_ROLE_SESSION_NAME = "elasticsearch-esql-datasource";
     private static final String DEFAULT_JWT_AUDIENCE = "sts.amazonaws.com";
+    private static final Pattern CONTINUATION_TOKEN_MESSAGE = Pattern.compile("(?i)continuation[ -]?token");
 
     private static final Duration CONNECTION_ACQUISITION_TIMEOUT = Duration.ofSeconds(60);
     /**
@@ -522,6 +535,7 @@ public class S3StorageProvider implements StorageProvider {
             // defaults to Legacy / 4 attempts, or whatever AWS_RETRY_MODE/AWS_MAX_ATTEMPTS happen to be). This is
             // the per-backend, connection-aware retry layer beneath our provider-agnostic RetryPolicy.
             c.retryStrategy(retryStrategy);
+            c.addExecutionInterceptor(WarmingExecutionInterceptor.INSTANCE);
             interceptors.forEach(c::addExecutionInterceptor);
         });
 
@@ -833,6 +847,117 @@ public class S3StorageProvider implements StorageProvider {
         return listObjectsPage(dir, namePrefix, token, true);
     }
 
+    @Override
+    public boolean supportsKeyRangeListing() {
+        return true;
+    }
+
+    /**
+     * Lists one page strictly after {@code startAfter} and at most {@code endInclusive} in UTF-8
+     * byte order. Sends {@code startAfter} on every page (harmless on AWS when
+     * {@code continuationToken} is set, and required by some S3-compatible stores). {@code recursive}
+     * is ignored because S3 is a flat namespace, identical to {@link #listObjects} and
+     * {@link #listObjectsPage}.
+     */
+    @Override
+    public ListingPage listObjectsRangePage(
+        StoragePath dir,
+        String namePrefix,
+        boolean recursive,
+        String startAfter,
+        @Nullable String endInclusive,
+        int maxKeys,
+        @Nullable String token
+    ) throws IOException {
+        return listObjectsRangePage(dir, namePrefix, startAfter, endInclusive, maxKeys, token, true);
+    }
+
+    private ListingPage listObjectsRangePage(
+        StoragePath dir,
+        String namePrefix,
+        String startAfter,
+        @Nullable String endInclusive,
+        int maxKeys,
+        @Nullable String token,
+        boolean allowHeal
+    ) throws IOException {
+        validateS3Scheme(dir);
+        if (endInclusive != null && Utf8KeyOrder.compare(endInclusive, startAfter) <= 0) {
+            return new ListingPage(List.of(), null);
+        }
+        String bucket = dir.host();
+        String keyPrefix = listingKeyPrefix(dir, namePrefix);
+        String pathPrefix = bucketPathPrefix(dir.scheme(), bucket);
+        ListObjectsV2Request.Builder requestBuilder = ListObjectsV2Request.builder()
+            .bucket(bucket)
+            .prefix(keyPrefix)
+            .startAfter(startAfter);
+        if (maxKeys > 0) {
+            requestBuilder.maxKeys(maxKeys);
+        }
+        if (token != null) {
+            requestBuilder.continuationToken(token);
+        }
+        try {
+            throwIfListCancelled();
+            S3Client syncClient = clientsFor(bucket).sync();
+            ListObjectsV2Response response;
+            try (StorageRequestGate.PhysicalRequest ignoredGate = StorageRequestGate.enterPhysicalRequest()) {
+                ExternalPlanningIo.addMetadataGet(0);
+                response = syncClient.listObjectsV2(requestBuilder.build());
+            }
+            throwIfListCancelled();
+            if (truncatedWithoutToken(response)) {
+                throw new IOException("Failed to list objects in the configured path: " + TRUNCATED_WITHOUT_TOKEN_MESSAGE);
+            }
+            List<StorageEntry> entries = new ArrayList<>(response.contents().size());
+            boolean pastEnd = false;
+            for (S3Object s3Object : response.contents()) {
+                String rawKey = s3Object.key();
+                int cmpStart = Utf8KeyOrder.compare(rawKey, startAfter);
+                if (cmpStart <= 0) {
+                    if (token == null) {
+                        throw new KeyRangeUnsupportedException(
+                            "Object store ignored startAfter [" + startAfter + "] and returned key [" + rawKey + "]"
+                        );
+                    }
+                    continue;
+                }
+                if (endInclusive != null && Utf8KeyOrder.compare(rawKey, endInclusive) > 0) {
+                    pastEnd = true;
+                    break;
+                }
+                entries.add(toStorageEntry(s3Object, pathPrefix));
+            }
+            return new ListingPage(entries, pastEnd ? null : continuationTokenOf(response));
+        } catch (TaskCancelledException e) {
+            throw e;
+        } catch (Exception e) {
+            if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) instanceof TaskCancelledException cancelled) {
+                throw cancelled;
+            }
+            throwIfListCancelled();
+            if (e instanceof IOException io) {
+                throw io;
+            }
+            if (allowHeal && healWrongRegion(bucket, e)) {
+                return listObjectsRangePage(dir, namePrefix, startAfter, endInclusive, maxKeys, token, false);
+            }
+            if (token == null && isKeyRangeRejection(e)) {
+                throw new KeyRangeUnsupportedException("Object store rejected key-range listing: " + S3FailureDetail.of(e), e);
+            }
+            throw wrapListingFailure(dir, e, token != null);
+        }
+    }
+
+    private static boolean isKeyRangeRejection(Exception e) {
+        if (e instanceof S3Exception s3e && s3e.awsErrorDetails() != null) {
+            String code = s3e.awsErrorDetails().errorCode();
+            return "InvalidArgument".equals(code) || "NotImplemented".equals(code);
+        }
+        return false;
+    }
+
     private ListingPage listObjectsPage(StoragePath dir, String namePrefix, @Nullable String token, boolean allowHeal) throws IOException {
         validateS3Scheme(dir);
         String bucket = dir.host();
@@ -843,8 +968,14 @@ public class S3StorageProvider implements StorageProvider {
             requestBuilder.continuationToken(token);
         }
         try {
-            ListObjectsV2Response response = clientsFor(bucket).sync().listObjectsV2(requestBuilder.build());
-            ExternalPlanningIo.addMetadataGet(0);
+            throwIfListCancelled();
+            S3Client syncClient = clientsFor(bucket).sync();
+            ListObjectsV2Response response;
+            try (StorageRequestGate.PhysicalRequest ignoredGate = StorageRequestGate.enterPhysicalRequest()) {
+                ExternalPlanningIo.addMetadataGet(0);
+                response = syncClient.listObjectsV2(requestBuilder.build());
+            }
+            throwIfListCancelled();
             if (truncatedWithoutToken(response)) {
                 throw new IOException("Failed to list objects in the configured path: " + TRUNCATED_WITHOUT_TOKEN_MESSAGE);
             }
@@ -853,14 +984,26 @@ public class S3StorageProvider implements StorageProvider {
                 entries.add(toStorageEntry(s3Object, pathPrefix));
             }
             return new ListingPage(entries, continuationTokenOf(response));
-        } catch (IOException e) {
+        } catch (TaskCancelledException e) {
             throw e;
         } catch (Exception e) {
+            if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) instanceof TaskCancelledException cancelled) {
+                throw cancelled;
+            }
+            throwIfListCancelled();
+            if (e instanceof IOException io) {
+                throw io;
+            }
             if (allowHeal && healWrongRegion(bucket, e)) {
-                ExternalPlanningIo.addMetadataGet(0);
                 return listObjectsPage(dir, namePrefix, token, false);
             }
-            throw wrapListingFailure(dir, e);
+            throw wrapListingFailure(dir, e, token != null);
+        }
+    }
+
+    private static void throwIfListCancelled() {
+        if (StorageRetryCancellation.isCancelled()) {
+            throw new TaskCancelledException(StorageRetryCancellation.CANCELLED_MESSAGE);
         }
     }
 
@@ -872,14 +1015,19 @@ public class S3StorageProvider implements StorageProvider {
         return keyPrefix + namePrefix;
     }
 
-    private RuntimeException wrapListingFailure(StoragePath dir, Exception e) throws IOException {
-        ExternalPlanningIo.addMetadataGet(0);
+    private RuntimeException wrapListingFailure(StoragePath dir, Exception e, boolean hasContinuationToken) throws IOException {
         if (e instanceof ExternalException runtime) {
             return runtime;
         }
         ExternalCredentialsExpiredException expired = S3FailureDetail.expired(e, "listing objects in the configured path");
         if (expired != null) {
             return expired;
+        }
+        if (hasContinuationToken && isContinuationTokenRejection(e)) {
+            throw new InvalidListingContinuationException(
+                "Continuation token rejected listing objects in the configured path: " + S3FailureDetail.of(e),
+                e
+            );
         }
         ExternalUnavailableException unavailable = mapResolveFailure(dir, e);
         if (unavailable != null) {
@@ -891,6 +1039,15 @@ public class S3StorageProvider implements StorageProvider {
                 + "or use exact file paths instead of glob patterns."
             : "Failed to list objects in the configured path";
         throw new IOException(msg + ": " + S3FailureDetail.of(e) + regionHint(), e);
+    }
+
+    private static boolean isContinuationTokenRejection(Exception e) {
+        if (e instanceof S3Exception s3e && s3e.statusCode() == 400 && s3e.awsErrorDetails() != null) {
+            String code = s3e.awsErrorDetails().errorCode();
+            String msg = s3e.awsErrorDetails().errorMessage();
+            return "InvalidArgument".equals(code) && msg != null && CONTINUATION_TOKEN_MESSAGE.matcher(msg).find();
+        }
+        return false;
     }
 
     @Override
@@ -920,7 +1077,10 @@ public class S3StorageProvider implements StorageProvider {
                 if (continuationToken != null) {
                     requestBuilder.continuationToken(continuationToken);
                 }
-                ListObjectsV2Response response = listingClient.listObjectsV2(requestBuilder.build());
+                ListObjectsV2Response response;
+                try (StorageRequestGate.PhysicalRequest ignoredGate = StorageRequestGate.enterPhysicalRequest()) {
+                    response = listingClient.listObjectsV2(requestBuilder.build());
+                }
                 ExternalPlanningIo.addMetadataGet(0);
                 for (S3Object s3Object : response.contents()) {
                     if (s3Object.key().endsWith(StoragePath.PATH_SEPARATOR)) {
@@ -943,9 +1103,14 @@ public class S3StorageProvider implements StorageProvider {
                 }
                 continuationToken = continuationTokenOf(response);
             } while (continuationToken != null);
+        } catch (TaskCancelledException e) {
+            throw e;
         } catch (TruncatedWithoutTokenException e) {
             throw new IOException("Failed to list children in the configured path: " + TRUNCATED_WITHOUT_TOKEN_MESSAGE);
         } catch (Exception e) {
+            if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) instanceof TaskCancelledException cancelled) {
+                throw cancelled;
+            }
             ExternalPlanningIo.addMetadataGet(0);
             if (allowHeal && healWrongRegion(bucket, e)) {
                 return listChildren(prefix, limit, false);
@@ -982,6 +1147,12 @@ public class S3StorageProvider implements StorageProvider {
 
     @Override
     public boolean listsInKeyOrder() {
+        // Safe because Express directory buckets (--x-s3/--xa-s3) are rejected up front in S3ResourceCheck.
+        return true;
+    }
+
+    @Override
+    public boolean supportsDurableContinuation() {
         return true;
     }
 
@@ -993,6 +1164,9 @@ public class S3StorageProvider implements StorageProvider {
         try {
             return existsWithClient(clientsFor(bucket).sync(), bucket, key, path);
         } catch (Exception e) {
+            if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) instanceof TaskCancelledException cancelled) {
+                throw cancelled;
+            }
             if (healWrongRegion(bucket, e)) {
                 return existsWithClient(clientsFor(bucket).sync(), bucket, key, path);
             }
@@ -1012,11 +1186,18 @@ public class S3StorageProvider implements StorageProvider {
     private boolean existsWithClient(S3Client client, String bucket, String key, StoragePath path) throws IOException {
         try {
             HeadObjectRequest request = HeadObjectRequest.builder().bucket(bucket).key(key).build();
-            client.headObject(request);
+            try (StorageRequestGate.PhysicalRequest ignoredGate = StorageRequestGate.enterPhysicalRequest()) {
+                client.headObject(request);
+            }
             return true;
+        } catch (TaskCancelledException e) {
+            throw e;
         } catch (NoSuchKeyException e) {
             return false;
         } catch (Exception e) {
+            if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) instanceof TaskCancelledException cancelled) {
+                throw cancelled;
+            }
             ExternalCredentialsExpiredException expired = S3FailureDetail.expired(e, "checking object existence");
             if (expired != null) {
                 throw expired;
@@ -1038,12 +1219,20 @@ public class S3StorageProvider implements StorageProvider {
     private boolean existsViaRangeGet(S3Client client, String bucket, String key, StoragePath path) throws IOException {
         try {
             GetObjectRequest request = GetObjectRequest.builder().bucket(bucket).key(key).range("bytes=0-0").build();
-            try (var response = client.getObject(request)) {
+            try (
+                StorageRequestGate.PhysicalRequest ignoredGate = StorageRequestGate.enterPhysicalRequest();
+                var response = client.getObject(request)
+            ) {
                 return true;
             }
+        } catch (TaskCancelledException e) {
+            throw e;
         } catch (NoSuchKeyException e) {
             return false;
         } catch (Exception e) {
+            if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) instanceof TaskCancelledException cancelled) {
+                throw cancelled;
+            }
             ExternalCredentialsExpiredException expired = S3FailureDetail.expired(e, "checking object existence");
             if (expired != null) {
                 throw expired;
@@ -1137,53 +1326,102 @@ public class S3StorageProvider implements StorageProvider {
     }
 
     /**
-     * Tests connectivity by attempting {@code ListBuckets}.
-     * <p>
-     * A {@code 403 AccessDenied} response means the credentials are valid but bucket-scoped — they
-     * signed and delivered the request, so authentication works; the IAM policy just does not grant
-     * {@code s3:ListAllMyBuckets}. Under the false-negative avoidance principle, this returns
-     * {@link TestConnectionNotSupportedException} (untestable) rather than success or failure:
-     * the same as GCS and Azure when facing bucket/container-scoped credentials. The user is
-     * directed to create a dataset to verify access at the bucket level.
+     * Tests that the credentials are accepted by AWS by calling the Security Token Service
+     * {@code GetCallerIdentity} operation. Unlike {@code ListBuckets} it needs no IAM permission, so bucket-scoped
+     * credentials are verified like any others, and it needs neither a bucket nor its region. The region is
+     * {@code sts_region}, then {@code region}, then the region named in an AWS S3 {@code endpoint}, then {@code us-east-1};
+     * {@code sts_endpoint} is honored.
      *
-     * <p>An {@code AuthorizationHeaderMalformed} error (HTTP 400) means the request was signed for
-     * the wrong region. Queries recover via {@link BucketRegionResolver}, but {@code ListBuckets}
-     * has no bucket to discover the region from, so this probe cannot perform the same recovery.
-     * Because the data source works fine for queries, this is also reported as {@code untestable}
-     * rather than {@code failure}.
+     * <p>Two configurations have nothing to verify and return normally: anonymous access (no credentials), and a custom
+     * non-AWS {@code endpoint} without an {@code sts_endpoint} (an S3-compatible store such as MinIO, which does not implement
+     * the Security Token Service; see {@link #shouldSkipConnectionTest(S3Configuration)}). The probe needs a network path to
+     * the Security Token Service, which is separate from the one to S3. A failed call propagates the AWS SDK's exception,
+     * whose message is shown to the caller.
      *
-     * <p>Invalid credentials ({@code InvalidClientTokenId}, {@code SignatureDoesNotMatch}) are re-thrown as failures.
-     * Called from the factory's {@code testConnection} on a GENERIC thread — blocking I/O is expected.
+     * <p>Called from the factory's {@code testConnection} on a GENERIC thread — blocking I/O is expected.
      */
     public void testConnection() {
-        if (config != null && config.isAnonymous()) {
-            throw new TestConnectionNotSupportedException(
-                "S3 anonymous access cannot be verified at the data source level",
-                "Anonymous access targets public buckets; create a dataset to validate read access."
-            );
+        if (shouldSkipConnectionTest()) {
+            return;
         }
+        try (StsClient sts = buildStsClient(config, credentials, maxConnections)) {
+            testConnection(sts);
+        }
+    }
+
+    /** Runs the probe against the given client; split from {@link #testConnection()} so tests can supply a stub client. */
+    void testConnection(StsClient sts) {
+        sts.getCallerIdentity();
+    }
+
+    private boolean shouldSkipConnectionTest() {
+        return shouldSkipConnectionTest(config);
+    }
+
+    /**
+     * Whether there is nothing the probe could verify: anonymous access, or an S3-compatible store. The latter is a custom
+     * {@code endpoint} that is not an AWS S3 endpoint (see {@code S3EndpointCheck#isAwsS3Host}), with no {@code sts_endpoint}
+     * (such stores do not implement the Security Token Service). An explicit AWS endpoint, such as a regional or VPC one, is
+     * probed like the default endpoint.
+     */
+    static boolean shouldSkipConnectionTest(@Nullable S3Configuration config) {
+        if (config == null) {
+            return false;
+        }
+        if (config.isAnonymous()) {
+            return true;
+        }
+        return Strings.hasText(config.endpoint())
+            && Strings.hasText(config.stsEndpoint()) == false
+            && isAwsEndpoint(config.endpoint()) == false;
+    }
+
+    private static boolean isAwsEndpoint(String endpoint) {
+        return S3EndpointCheck.isAwsS3Host(hostOf(endpoint));
+    }
+
+    /** The AWS region named in an AWS S3 endpoint, such as {@code cn-north-1}, or {@code null} when there is none. */
+    @Nullable
+    static String regionFromAwsEndpoint(@Nullable String endpoint) {
+        return endpoint == null ? null : S3EndpointCheck.awsS3Region(hostOf(endpoint));
+    }
+
+    @Nullable
+    private static String hostOf(String endpoint) {
         try {
-            s3Client.listBuckets();
-        } catch (S3Exception e) {
-            if (e.statusCode() == 403 && e.awsErrorDetails() != null && "AccessDenied".equals(e.awsErrorDetails().errorCode())) {
-                // Credentials are valid but bucket-scoped; cannot verify at the data-source level.
-                throw new TestConnectionNotSupportedException(
-                    "S3 returned 403 AccessDenied on ListBuckets; credentials may be bucket-scoped",
-                    "Bucket-scoped credentials cannot be verified at the data source level; create a dataset to validate access."
-                );
-            }
-            if (isAuthorizationHeaderMalformed(e)) {
-                // Custom endpoint with no region: ListBuckets fails with AuthorizationHeaderMalformed
-                // because the request was signed for the wrong region. Region is a dataset-level setting,
-                // not a data-source-level one, so the probe cannot discover it here. Queries recover via
-                // HeadBucket region-discovery, but that retry needs a bucket name from the dataset URI.
-                throw new TestConnectionNotSupportedException(
-                    "S3 returned AuthorizationHeaderMalformed on ListBuckets; region cannot be determined at the data source level",
-                    "Create a dataset with the region configured to validate access."
-                );
-            }
-            throw e;
+            return URI.create(endpoint).getHost();
+        } catch (IllegalArgumentException e) {
+            return null;
         }
+    }
+
+    static StsClient buildStsClient(
+        S3Configuration config,
+        IdentityProvider<? extends AwsCredentialsIdentity> credentials,
+        int maxConnections
+    ) {
+        // Disable profile file loading to prevent the AWS SDK from reading ~/.aws/config, which the
+        // entitlement system would block (matching buildStsAsyncClient and configureCommon).
+        ProfileFile emptyProfileFile = ProfileFile.aggregator().build();
+        StsClientBuilder builder = StsClient.builder()
+            .credentialsProvider(credentials)
+            .httpClientBuilder(apacheHttpClientBuilder(maxConnections))
+            .overrideConfiguration(c -> {
+                c.defaultProfileFile(emptyProfileFile);
+                c.defaultProfileFileSupplier(() -> emptyProfileFile);
+                c.retryStrategy(AwsRetryStrategy.standardRetryStrategy());
+            });
+        // sts_region, then region, then the region named in an AWS S3 endpoint (so a China or GovCloud endpoint reaches the
+        // STS of its own partition), then us-east-1.
+        String region = Strings.hasText(config.stsRegion()) ? config.stsRegion() : config.region();
+        if (Strings.hasText(region) == false) {
+            region = regionFromAwsEndpoint(config.endpoint());
+        }
+        builder.region(Strings.hasText(region) ? Region.of(region) : Region.US_EAST_1);
+        if (Strings.hasText(config.stsEndpoint())) {
+            builder.endpointOverride(URI.create(config.stsEndpoint()));
+        }
+        return builder.build();
     }
 
     public S3Client s3Client() {
@@ -1216,6 +1454,11 @@ public class S3StorageProvider implements StorageProvider {
             this.provider = provider;
             this.dir = dir;
             this.namePrefix = namePrefix;
+        }
+
+        @Override
+        public boolean hasPendingLazyRequest() {
+            return (currentBatch == null || currentBatch.hasNext() == false) && (firstPageFetched == false || continuationToken != null);
         }
 
         @Override
@@ -1270,6 +1513,26 @@ public class S3StorageProvider implements StorageProvider {
     private static String continuationTokenOf(ListObjectsV2Response response) {
         String token = response.nextContinuationToken();
         return token == null || token.isEmpty() ? null : token;
+    }
+
+    private static final class WarmingExecutionInterceptor implements ExecutionInterceptor {
+        private static final WarmingExecutionInterceptor INSTANCE = new WarmingExecutionInterceptor();
+
+        @Override
+        public void beforeTransmission(Context.BeforeTransmission context, ExecutionAttributes executionAttributes) {
+            try {
+                StorageRequestGate.checkBeforeHttpTransmission();
+            } catch (TaskCancelledException tce) {
+                throw AbortedException.builder().message(tce.getMessage()).cause(tce).build();
+            }
+        }
+
+        @Override
+        public void afterTransmission(Context.AfterTransmission context, ExecutionAttributes executionAttributes) {
+            if (context.httpResponse() != null) {
+                StorageRequestGate.onHttpStatus(context.httpResponse().statusCode());
+            }
+        }
     }
 
 }

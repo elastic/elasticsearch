@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170811
+summary: Push numeric IP filters in Parquet
+type: enhancement

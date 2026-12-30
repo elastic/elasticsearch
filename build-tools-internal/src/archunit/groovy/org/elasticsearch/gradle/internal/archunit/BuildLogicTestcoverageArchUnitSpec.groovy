@@ -114,7 +114,6 @@ class BuildLogicTestCoverageArchUnitSpec extends AbstractArchUnitSpec {
         "org.elasticsearch.gradle.internal.test.ClusterFeaturesMetadataPlugin",
         "org.elasticsearch.gradle.internal.test.DistroTestPlugin",
         "org.elasticsearch.gradle.internal.test.InternalClusterTestPlugin",
-        "org.elasticsearch.gradle.internal.test.LegacyRestTestBasePlugin",
         "org.elasticsearch.gradle.internal.test.StandaloneTestPlugin",
         "org.elasticsearch.gradle.internal.test.TestWithDependenciesPlugin",
         "org.elasticsearch.gradle.internal.test.rest.InternalJavaRestTestPlugin",

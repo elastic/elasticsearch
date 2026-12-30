@@ -197,6 +197,23 @@ public class ReindexScriptTests extends AbstractAsyncBulkByPaginatedSearchAction
     }
 
     /**
+     * A script is held to the same {@code _slice} rules as {@code dest._slice} and bulk items: an invalid slice fails the script rather
+     * than being indexed, whichever alias the value is read through afterwards.
+     */
+    public void testSetInvalidSliceIsRejected() throws Exception {
+        ReindexRequest request = request();
+        for (String invalid : new String[] { "bad name!", "", "a".repeat(129) }) {
+            IndexRequest index = new IndexRequest("index").id("1").source(Map.of("foo", "bar"));
+            PaginatedHitSource.Hit doc = new PaginatedHitSource.BasicHit("test", "id", 0);
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> applyScriptToRequest((Map<String, Object> ctx) -> ctx.put(SliceIndexing.FIELD_NAME, invalid), request, index, doc)
+            );
+            assertThat(e.getMessage(), containsString("invalid [_slice] value"));
+        }
+    }
+
+    /**
      * A script that only edits the source must not disturb the slice that copying the hit's routing left on the request.
      */
     public void testScriptThatLeavesRoutingAloneKeepsSliceProvenance() throws Exception {
@@ -369,7 +386,7 @@ public class ReindexScriptTests extends AbstractAsyncBulkByPaginatedSearchAction
     }
 
     public void testSetSlice() throws Exception {
-        String slice = randomRealisticUnicodeOfLengthBetween(5, 20);
+        String slice = randomAlphaOfLengthBetween(5, 20);
         IndexRequest index = applyScript((Map<String, Object> ctx) -> ctx.put(SliceIndexing.FIELD_NAME, slice));
         assertEquals(slice, index.routing());
         assertTrue(index.isRoutingFromSlice());

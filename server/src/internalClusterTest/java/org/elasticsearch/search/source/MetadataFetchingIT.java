@@ -214,4 +214,26 @@ public class MetadataFetchingIT extends ESIntegTestCase {
             assertThat(response.getHits().getAt(0).getMetadataFields().get("_slice"), nullValue());
         });
     }
+
+    /**
+     * {@code _slice_key} and {@code _slice_hash} are hidden from field resolution on a slice-enabled index, so fetching them
+     * through {@code fields} behaves like fetching an unmapped field: no error and no values.
+     */
+    public void testFetchInternalSliceFieldsReturnsNothing() {
+        assertAcked(prepareCreate("test").setSettings(Settings.builder().put("index.slice.enabled", true)));
+        ensureGreen();
+
+        var indexRequest = new IndexRequest("test").id("1").routing("s1").setRoutingFromSlice(true).source("field", "value");
+        client().index(indexRequest).actionGet();
+        refresh();
+
+        for (String internalField : new String[] { "_slice_key", "_slice_hash" }) {
+            var searchRequestBuilder = prepareSearch("test").addFetchField(internalField);
+            searchRequestBuilder.request().searchSlice("s1");
+            assertResponse(searchRequestBuilder, response -> {
+                assertEquals(1, response.getHits().getHits().length);
+                assertThat(response.getHits().getAt(0).field(internalField), nullValue());
+            });
+        }
+    }
 }

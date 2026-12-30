@@ -1052,35 +1052,44 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
         ExceptionsHelper.rethrowAndSuppress(exceptions);
     }
 
+    /**
+     * @param writtenSourceLength the size that the source writer returned for a document that succeeded and is kept, otherwise zero
+     */
     private record IngestPipelinesExecutionResult(
         boolean success,
         boolean shouldKeep,
         Exception exception,
         String failedIndex,
-        IndexDocFailureStoreStatus failureStoreStatus
+        IndexDocFailureStoreStatus failureStoreStatus,
+        long writtenSourceLength
     ) {
 
-        private static final IngestPipelinesExecutionResult SUCCESSFUL_RESULT = new IngestPipelinesExecutionResult(
-            true,
-            true,
-            null,
-            null,
-            IndexDocFailureStoreStatus.NOT_APPLICABLE_OR_UNKNOWN
-        );
         private static final IngestPipelinesExecutionResult DISCARD_RESULT = new IngestPipelinesExecutionResult(
             true,
             false,
             null,
             null,
-            IndexDocFailureStoreStatus.NOT_APPLICABLE_OR_UNKNOWN
+            IndexDocFailureStoreStatus.NOT_APPLICABLE_OR_UNKNOWN,
+            0
         );
 
+        private static IngestPipelinesExecutionResult successful(long writtenSourceLength) {
+            return new IngestPipelinesExecutionResult(
+                true,
+                true,
+                null,
+                null,
+                IndexDocFailureStoreStatus.NOT_APPLICABLE_OR_UNKNOWN,
+                writtenSourceLength
+            );
+        }
+
         private static IngestPipelinesExecutionResult failAndStoreFor(String index, Exception e) {
-            return new IngestPipelinesExecutionResult(false, true, e, index, IndexDocFailureStoreStatus.USED);
+            return new IngestPipelinesExecutionResult(false, true, e, index, IndexDocFailureStoreStatus.USED, 0);
         }
 
         private static IngestPipelinesExecutionResult failWithoutStoringIn(String index, Exception e) {
-            return new IngestPipelinesExecutionResult(false, true, e, index, IndexDocFailureStoreStatus.NOT_ENABLED);
+            return new IngestPipelinesExecutionResult(false, true, e, index, IndexDocFailureStoreStatus.NOT_ENABLED, 0);
         }
     }
 
@@ -1133,7 +1142,7 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
      * As {@link #executeBulkRequest(ProjectId, int, Iterable, IntConsumer, Function, TriConsumer, TriConsumer, IngestMemoryAccountant,
      * ActionListener)}, with a say in the form that the source of a document takes once its pipelines have finished.
      *
-     * @param sourceWriter Puts the source that the pipelines left of a document back on its request.
+     * @param sourceWriter Takes the source that the pipelines left of a document, by default to put it back on its request.
      */
     public void executeBulkRequest(
         final ProjectId projectId,
@@ -1212,7 +1221,11 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
                                             onDropped.accept(slot);
                                         } else {
                                             assert firstPipeline != null;
-                                            firstPipeline.getMetrics().postIngestBytes(indexRequest.ramBytesUsed());
+                                            // The size that the source writer returned rather than the size of the source of
+                                            // the request, which a writer that keeps the source in a form of its own leaves as
+                                            // it was before the pipelines ran.
+                                            final long requestBytes = indexRequest.ramBytesUsed() - indexRequest.indexSource().byteLength();
+                                            firstPipeline.getMetrics().postIngestBytes(requestBytes + result.writtenSourceLength);
                                         }
                                     } else {
                                         totalMetrics.ingestFailed();
@@ -1583,8 +1596,9 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
                     final BytesReference originalSource = indexRequest.indexSource().bytes();
                     final XContentType originalContentType = indexRequest.getContentType();
                     final long originalSourceLength = indexRequest.indexSource().byteLength();
+                    final long writtenSourceLength;
                     try {
-                        updateIndexRequestSource(indexRequest, ingestDocument, sourceWriter);
+                        writtenSourceLength = updateIndexRequestSource(indexRequest, ingestDocument, sourceWriter);
                     } catch (Exception ex) {
                         // e.g. the document holds a value that cannot be serialized. Fail the document here rather than throw: an async
                         // processor that called back on this thread (like a pipeline processor) would treat the exception as its own
@@ -1599,19 +1613,21 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
                      * The original source is already accounted for in the admitted size and retained until the bulk completes. Not
                      * charging for the original size twice (the full expanded copy) is a compromise to not risk rejecting too aggressively.
                      */
-                    final long growth = indexRequest.indexSource().byteLength() - originalSourceLength;
+                    assert writtenSourceLength >= 0 : "a source writer returned the size [" + writtenSourceLength + "]";
+                    final long growth = writtenSourceLength - originalSourceLength;
                     if (growth > 0) {
                         try {
                             memoryAccountant.add(growth);
                         } catch (EsRejectedExecutionException rejection) {
-                            // revert the updated source to the original one to stop referencing the rejected expanded source
+                            // revert the updated source to the original one to stop referencing the rejected expanded source, if the
+                            // writer put it on the request
                             indexRequest.source(originalSource, originalContentType);
                             exceptionHandler.accept(rejection);
                             return; // document failed!
                         }
                     }
                     cacheRawTimestamp(indexRequest, ingestDocument);
-                    listener.onResponse(IngestPipelinesExecutionResult.SUCCESSFUL_RESULT); // document succeeded!
+                    listener.onResponse(IngestPipelinesExecutionResult.successful(writtenSourceLength)); // document succeeded!
                 }
             });
         } catch (Exception e) {
@@ -1753,8 +1769,10 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
 
     /**
      * Updates an index request based on the source of an ingest document, in the form that the writer gives it.
+     *
+     * @return the size in bytes of the source as the writer wrote it
      */
-    private static void updateIndexRequestSource(
+    private static long updateIndexRequestSource(
         final IndexRequest request,
         final IngestDocument document,
         final IngestedSourceWriter sourceWriter
@@ -1768,7 +1786,7 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
             // writer serializes
             CollectionUtils.ensureNoSelfReferences(document.getSource(), "source document");
         }
-        sourceWriter.write(request, document.getSource());
+        return sourceWriter.write(request, document.getSource());
     }
 
     /**

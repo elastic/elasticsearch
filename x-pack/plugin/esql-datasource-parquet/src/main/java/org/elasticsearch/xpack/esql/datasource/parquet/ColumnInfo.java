@@ -69,6 +69,24 @@ record ColumnInfo(
         this(descriptor, parquetType, esqlType, maxDefLevel, maxRepLevel, logicalType, null);
     }
 
+    /** The leaf {@code descriptor} read as {@code esqlType}. */
+    static ColumnInfo of(ColumnDescriptor descriptor, DataType esqlType, @Nullable DateFormatter dateFormatter) {
+        PrimitiveType primitive = descriptor.getPrimitiveType();
+        return new ColumnInfo(
+            descriptor,
+            primitive.getPrimitiveTypeName(),
+            esqlType,
+            descriptor.getMaxDefinitionLevel(),
+            descriptor.getMaxRepetitionLevel(),
+            primitive.getLogicalTypeAnnotation(),
+            dateFormatter,
+            // The file's own ESQL rendering of the leaf primitive (the element type for LIST
+            // columns) — the physical half of a declared-type coercion, or the declared type
+            // itself when fused directly into the decode loop (such as raw FLBA IP columns).
+            ParquetColumnDecoding.effectiveFileEsqlType(primitive, esqlType)
+        );
+    }
+
     /**
      * A view of this column that decodes at the file's own type ({@code esqlType == fileEsqlType}):
      * the physical half of the coerce-after-decode split — decode paths read this view natively,
@@ -89,7 +107,9 @@ record ColumnInfo(
      * followed by {@code castBlock} for every other pair.
      */
     ColumnInfo targetTyped(DataType target, @Nullable DateFormatter formatter) {
-        DataType fileType = fileEsqlType == null ? esqlType : fileEsqlType;
+        DataType fileType = descriptor != null
+            ? ParquetColumnDecoding.effectiveFileEsqlType(descriptor.getPrimitiveType(), target)
+            : (fileEsqlType == null ? esqlType : fileEsqlType);
         return new ColumnInfo(descriptor, parquetType, target, maxDefLevel, maxRepLevel, logicalType, formatter, fileType);
     }
 

@@ -16,8 +16,10 @@ import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.monitor.jvm.JvmInfo;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapFootprint;
+import org.elasticsearch.xpack.esql.datasources.spi.QueryAdmission;
 
 import java.util.List;
 import java.util.function.Function;
@@ -481,6 +483,33 @@ public final class ExternalSourceSettings {
      * trip on page 2. Prefetch LIST+filter of the next page is checked against this page alone
      * because those files are not resident until planned. {@link #MAX_LISTED_OBJECTS} stays
      * cumulative for every listing.
+     * <p>
+     * Coordinator listing memory bounds across shapes:
+     * <ul>
+     * <li><b>Phase 1 bounded prefix</b> (unfiltered {@code first_file_wins} or declared schema, no
+     * stats, default file order): {@code N = min(partition_sample_size, maxDiscoveredFiles)} kept
+     * files, charged {@link ExternalSourceResolver#listingPlanningCharge}
+     * ({@code max(N * 700, planningBytes()) + N * 320}; {@code ~1.02 MB (~0.97 MiB)} at default
+     * flat {@code N = 1,000}); filtered flat listings can also retain one-way reservations for
+     * rejected partition-value or folder-range entries while finding {@code N} kept files.</li>
+     * <li><b>Phase 2 single-prefix paged</b> ({@link ExternalSliceQueue}): {@code <= 3} pages (at
+     * most 2 planned plus 1 unplanned prefetch) on live single-prefix FIFO queues when
+     * {@code lowWater <= splitsPerPage} (such as {@code LIMIT} with {@code lowWater = 0} or
+     * standard 1,000-file pages), whereas warm-cache single-prefix scans
+     * ({@code openWarmPageOne} / {@code CachedListingPager}) also retain the cached listing
+     * snapshot reservation until close; when {@code lowWater > splitsPerPage}, or when
+     * ranked/best-first polling retains partially-drained pages across refills, additional planned
+     * pages can overlap until pending splits exceed {@code lowWater} or retained pages drain.</li>
+     * <li><b>Phase 2 fan-out paged</b> ({@link FileSplitProvider.SlotListingCoordinator}):
+     * {@code C = 16} when blob-store permits are disabled ({@code <= 0}), otherwise
+     * {@code min(16, blobStoreConcurrency) <= 16}, holding {@code <= C + 3} pages (at most 2
+     * planned plus {@code C + 1} unplanned) plus {@code slots * 700} for FIFO queues when
+     * {@code lowWater <= splitsPerPage}.</li>
+     * <li><b>Unpaged eager &amp; listing cache</b>: capped at {@link #MAX_DISCOVERED_FILES} (~15%
+     * heap default; flat-layout measured live-heap / query-held ratio {@code 0.48x-0.60x}), while
+     * listing-cache admission enforces a per-entry ceiling of roughly {@code slice / 4} on compact
+     * {@code estimatedBytes()}.</li>
+     * </ul>
      */
     public static final Setting<Integer> MAX_DISCOVERED_FILES = Setting.intSetting(
         "esql.external.max_discovered_files",
@@ -834,6 +863,68 @@ public final class ExternalSourceSettings {
         Setting.Property.Dynamic
     );
 
+    /**
+     * When true, external source compute requests on data nodes wait in
+     * {@link org.elasticsearch.search.scheduling.QueryScheduler#admitAsync} for the estimated
+     * reader memory before starting execution when {@code search.max_in_flight_query_memory} is
+     * configured. Dynamic so it can be toggled without restart.
+     */
+    public static final Setting<Boolean> ADMISSION_DATA_NODE_ENABLED = Setting.boolSetting(
+        "esql.external.admission.data_node.enabled",
+        false,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
+     * How long an external source compute request on a data node waits in
+     * {@link org.elasticsearch.search.scheduling.QueryScheduler#admitAsync} for memory admission
+     * before failing with 429. Dynamic so it can be tuned without restart.
+     */
+    public static final Setting<TimeValue> ADMISSION_DATA_NODE_TIMEOUT = Setting.timeSetting(
+        "esql.external.admission.data_node.timeout",
+        TimeValue.timeValueMillis(QueryAdmission.DEFAULT_ACQUIRE_TIMEOUT_MS),
+        TimeValue.ZERO,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
+     * Enables coordinator-independent bounded-load Rendezvous Hashing (HRW) soft-affinity routing
+     * for {@code adaptive} external split distribution and the paged-broker first page, plus
+     * affinity-bucketed coalescing. Defaults to {@code true} when the ES|QL disk cache is
+     * configured for split range reads ({@link ExternalSourceCacheSettings#DISK_CACHE_ENABLED} is
+     * {@code true}, {@link ExternalSourceCacheSettings#DISK_CACHE_MAX_SIZE} is positive, and
+     * {@link ExternalSourceCacheSettings#DISK_CACHE_RANGE_READS_ENABLED} is {@code true}), and
+     * {@code false} otherwise so footer-only mode does not change routing or coalescing. The
+     * default is derived from the coordinator's own node settings (even when the coordinator hosts
+     * no local cache itself), so a coordinator without disk range-read caching configured keeps
+     * affinity off even if data nodes have it enabled. Heterogeneous clusters should set
+     * {@code esql.external.distribution.affinity.enabled} explicitly cluster-wide. Dynamic so
+     * clusters can explicitly override or A/B toggle without restart.
+     */
+    public static final Setting<Boolean> DISTRIBUTION_AFFINITY_ENABLED = Setting.boolSetting(
+        "esql.external.distribution.affinity.enabled",
+        settings -> Boolean.toString(
+            ExternalSourceCacheSettings.DISK_CACHE_ENABLED.get(settings)
+                && ExternalSourceCacheSettings.DISK_CACHE_MAX_SIZE.get(settings).getBytes() > 0
+                && ExternalSourceCacheSettings.DISK_CACHE_RANGE_READS_ENABLED.get(settings)
+        ),
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
+     * Enables parallel key-range splitting for large flat object-store listings on the async rail.
+     * Dynamic so a cluster can toggle it without restart.
+     */
+    public static final Setting<Boolean> KEY_RANGE_SPLIT_ENABLED = Setting.boolSetting(
+        "esql.external.listing.key_range_split.enabled",
+        false,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
     public static List<Setting<?>> settings() {
         return List.of(
             MAX_CONCURRENT_REQUESTS,
@@ -846,10 +937,14 @@ public final class ExternalSourceSettings {
             MAX_LISTED_OBJECTS,
             MAX_DIRECTORY_LISTINGS,
             MAX_GLOB_EXPANSION,
+            KEY_RANGE_SPLIT_ENABLED,
             MAX_DECOMPRESSION_RATIO,
             MAX_DECOMPRESSION_RATIO_ZSTD,
             SCHEMA_MAX_FIELDS,
             ADMISSION_RESCUE_ENABLED,
+            ADMISSION_DATA_NODE_ENABLED,
+            ADMISSION_DATA_NODE_TIMEOUT,
+            DISTRIBUTION_AFFINITY_ENABLED,
             WORKLOAD_IDENTITY_ENABLED,
             WORKLOAD_IDENTITY_ENABLED_OLD,
             MANAGED_IDENTITY_ENABLED,

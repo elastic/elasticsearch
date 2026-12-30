@@ -27,6 +27,7 @@ import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.logging.activity.ActivityLogWriterProvider;
 import org.elasticsearch.common.logging.activity.QueryInterceptor;
 import org.elasticsearch.common.logging.activity.QueryLogger;
+import org.elasticsearch.common.logging.activity.QueryMetrics;
 import org.elasticsearch.common.logging.activity.QuerySinkRegistry;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
@@ -71,6 +72,7 @@ import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.esql.action.EsqlQueryTask;
 import org.elasticsearch.xpack.esql.action.EsqlResponseListener;
+import org.elasticsearch.xpack.esql.action.QueryCost;
 import org.elasticsearch.xpack.esql.action.QueryCpuCap;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerSettings;
 import org.elasticsearch.xpack.esql.core.async.AsyncTaskManagementService;
@@ -92,6 +94,7 @@ import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.querylog.EsqlCaptureContext;
 import org.elasticsearch.xpack.esql.querylog.EsqlCaptureContextBuilder;
 import org.elasticsearch.xpack.esql.querylog.EsqlLogProducer;
+import org.elasticsearch.xpack.esql.querylog.EsqlQueryMetricsSink;
 import org.elasticsearch.xpack.esql.session.EsqlSession.PlanRunner;
 import org.elasticsearch.xpack.esql.session.Result;
 import org.elasticsearch.xpack.esql.session.Versioned;
@@ -162,6 +165,7 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         UserAgentParserRegistry userAgentParserRegistry,
         IpLocationService ipLocationService,
         QuerySinkRegistry querySinkRegistry,
+        QueryMetrics queryMetrics,
         ActionLoggingFieldsProvider fieldProvider,
         ActivityLogWriterProvider logWriterProvider,
         CrossProjectModeDecider crossProjectModeDecider,
@@ -251,7 +255,8 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
             blockFactoryProvider,
             new PlannerSettings.Holder(clusterService),
             crossProjectModeDecider,
-            new BatchIndexingEnabled(clusterService.getClusterSettings())
+            new BatchIndexingEnabled(clusterService.getClusterSettings()),
+            registry
         );
 
         var dataSourceModule = planExecutor.dataSourceModule();
@@ -290,7 +295,16 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
             fieldProvider,
             indexNameExpressionResolver.getSystemNamePredicate()
         );
-        this.queryInterceptor = querySinkRegistry.createInterceptor(queryLogger);
+        this.queryInterceptor = querySinkRegistry.createInterceptor(
+            List.of(
+                queryLogger,
+                new EsqlQueryMetricsSink(
+                    planExecutor.planTelemetryManager(),
+                    queryMetrics,
+                    indexNameExpressionResolver.getSystemNamePredicate()
+                )
+            )
+        );
 
         defaultAllowPartialResults = EsqlPlugin.QUERY_ALLOW_PARTIAL_RESULTS.get(clusterService.getSettings());
         clusterService.getClusterSettings()
@@ -449,7 +463,7 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         AtomicBoolean metricsCollected = new AtomicBoolean();
         // the completion info of the final compute, once it completed
         AtomicReference<DriverCompletionInfo> finalWork = new AtomicReference<>();
-        PlanRunner planRunner = (role, plan, configuration, foldCtx, planTimeProfile, maxResultSize, resultListener) -> computeService
+        PlanRunner planRunner = (role, plan, configuration, foldCtx, planTimeProfile, resultLimit, resultListener) -> computeService
             .execute(
                 sessionId,
                 (CancellableTask) task,
@@ -459,7 +473,7 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
                 foldCtx,
                 executionInfo,
                 planTimeProfile,
-                maxResultSize,
+                resultLimit,
                 resultListener
             );
         planExecutor.esql(
@@ -569,10 +583,12 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         }
         var qp = executionInfo.queryProfile();
         // Read once and shared by the APM/phone-home and billing paths so the two cannot report different CPU values.
-        long executionCpu = ci.cpuNanos();
-        long readCpu = ci.readCpuNanos();
-        long planningCpu = qp.planningCpuNanos();
-        long splitDiscoveryCpu = qp.splitDiscoveryCpuNanos();
+        // QueryCost is also what the response profile shows as the cost, so that the two cannot differ.
+        QueryCost cost = QueryCost.of(qp, ci);
+        long executionCpu = cost.executionCpuNanos();
+        long readCpu = cost.readCpuNanos();
+        long planningCpu = cost.planningCpuNanos();
+        long splitDiscoveryCpu = cost.splitDiscoveryCpuNanos();
         // APM and phone-home CPU recording — independent of the billing listener so that a failure
         // here never silently suppresses the billing call below. The CPU of the queries that did not succeed is recorded apart from
         // the one of those that succeeded, which is what is billed, so that the latter keeps matching the billing signal.

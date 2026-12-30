@@ -62,7 +62,6 @@ class GradleApiUsageArchUnitSpec extends AbstractArchUnitSpec {
         "org.elasticsearch.gradle.internal.release.ReleaseToolsPlugin",
         "org.elasticsearch.gradle.internal.test.DistroTestPlugin",
         "org.elasticsearch.gradle.internal.test.ErrorReportingTestListener",
-        "org.elasticsearch.gradle.internal.test.LegacyRestTestBasePlugin",
         "org.elasticsearch.gradle.internal.test.rest.CopyRestApiTask",
         "org.elasticsearch.gradle.internal.test.rest.CopyRestTestsTask",
         "org.elasticsearch.gradle.internal.test.rest.RestTestBasePlugin",

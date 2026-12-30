@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.datasources.cache.ListingCacheKey;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
@@ -85,6 +86,26 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         for (ExternalSplit split : resolved.splits()) {
             assertTrue(split instanceof FileSplit);
         }
+    }
+
+    /**
+     * Proves the final forwarding hop: {@link FileList.CanonicalListingProvenance} carried on
+     * {@link ExternalSourceExec} reaches {@link SplitProvider#discoverSplits} unchanged through
+     * {@link SplitDiscoveryPhase}. The full bounded resolver-to-provider chain with canonical alias
+     * absent is covered by
+     * {@code ExternalSourceResolverTests#testBoundedResolvedListingProvenanceReachesSplitDiscoveryWithAliasAbsent}.
+     */
+    public void testCanonicalListingProvenanceReachesSplitProviderUnchanged() {
+        ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "logs/*.csv", "id-1", "secret-1", Map.of(), "disc-1");
+        FileList.CanonicalListingProvenance provenance = new FileList.CanonicalListingProvenance(key, 5L);
+        FileList tagged = FileList.withCanonicalListingProvenance(createFileList(3), provenance);
+        ExternalSourceExec exec = createExternalSourceExec(tagged, "parquet");
+        RecordingSplitProvider recorder = new RecordingSplitProvider();
+
+        SplitDiscoveryPhase.resolveExternalSplits(exec, Map.of("parquet", testFactory(recorder)));
+
+        assertNotNull(recorder.lastContext);
+        assertEquals(provenance, recorder.lastContext.fileList().canonicalListingProvenance());
     }
 
     /**
@@ -1317,6 +1338,74 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
 
     private static List<String> schemaNames(SplitDiscoveryContext context) {
         return context.querySchema().attributes().stream().map(DatasetField::name).toList();
+    }
+
+    public void testSingleSplitProviderLeavesHasExternalScanFalse() {
+        ExternalSourceExec exec = createExternalSourceExec(createFileList(1), "test");
+        Map<String, ExternalSourceFactory> singleFactories = Map.of("test", testFactory(SplitProvider.SINGLE));
+
+        SplitDiscoveryPhase.Result syncSingle = SplitDiscoveryPhase.resolveExternalSplitsWithStats(
+            exec,
+            singleFactories,
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            List.of()
+        );
+        assertFalse(syncSingle.hasExternalScan());
+        assertFalse(syncSingle.usedPagedListing());
+
+        SplitDiscoveryPhase.Result syncMissingFactory = SplitDiscoveryPhase.resolveExternalSplitsWithStats(
+            exec,
+            Map.of(),
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            List.of()
+        );
+        assertFalse(syncMissingFactory.hasExternalScan());
+        assertFalse(syncMissingFactory.usedPagedListing());
+
+        PlainActionFuture<SplitDiscoveryPhase.Result> asyncSingleFuture = new PlainActionFuture<>();
+        SplitDiscoveryPhase.resolveExternalSplitsWithStatsAsync(
+            exec,
+            singleFactories,
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            List.of(),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            asyncSingleFuture
+        );
+        SplitDiscoveryPhase.Result asyncSingle = asyncSingleFuture.actionGet(30, TimeUnit.SECONDS);
+        assertFalse(asyncSingle.hasExternalScan());
+        assertFalse(asyncSingle.usedPagedListing());
+
+        // Real SplitProvider returning EMPTY (0 files listed) still reports hasExternalScan=true (eager mode).
+        Map<String, ExternalSourceFactory> realEmptyFactories = Map.of(
+            "test",
+            testFactory(new FixedSplitProvider(SplitDiscoveryResult.EMPTY))
+        );
+        SplitDiscoveryPhase.Result syncRealEmpty = SplitDiscoveryPhase.resolveExternalSplitsWithStats(
+            exec,
+            realEmptyFactories,
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            List.of()
+        );
+        assertTrue(syncRealEmpty.hasExternalScan());
+        assertFalse(syncRealEmpty.usedPagedListing());
+
+        PlainActionFuture<SplitDiscoveryPhase.Result> asyncRealEmptyFuture = new PlainActionFuture<>();
+        SplitDiscoveryPhase.resolveExternalSplitsWithStatsAsync(
+            exec,
+            realEmptyFactories,
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            List.of(),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            asyncRealEmptyFuture
+        );
+        SplitDiscoveryPhase.Result asyncRealEmpty = asyncRealEmptyFuture.actionGet(30, TimeUnit.SECONDS);
+        assertTrue(asyncRealEmpty.hasExternalScan());
+        assertFalse(asyncRealEmpty.usedPagedListing());
     }
 
     private static void discoverAsync(PhysicalPlan plan, Map<String, ExternalSourceFactory> factories) {

@@ -90,11 +90,15 @@ final class BatchRouterSet implements Releasable {
      * Returns the router set for this bulk, or {@code null} when batch indexing does not apply. When the bulk
      * carries pre-built batches, the set owns them, taken from the request; if this throws, they are released.
      *
-     * @throws IllegalStateException    if pre-built batches are present but batch indexing is not supported on this node
+     * @param batchIndexingSupported for a bulk without pre-built batches, whether items may be converted into a batch. For a bulk
+     *                               with them, whether the cluster can receive batches at all: the caller leaves the
+     *                               {@code indices.batch_indexing} setting out of it, as the batches have been built already
+     * @throws IllegalStateException    if pre-built batches are present but the cluster cannot receive them
      * @throws IllegalArgumentException if any item is not an {@link IndexRequest} carrying a source-row reference, if
      *                                  any batch is not an {@link EscfBatch}, if one batch is supplied under several
      *                                  keys, if an item holds a row of a batch that was not supplied, if two items
-     *                                  hold the same row of a batch, or if a row of a batch is held by no item
+     *                                  hold the same row of a batch, or if a row of a batch is held by no item, beyond
+     *                                  one row for each item that had already failed and is {@code null} in the bulk
      */
     @Nullable
     static BatchRouterSet create(BulkRequest bulkRequest, boolean batchIndexingSupported, Recycler<BytesRef> recycler) {
@@ -123,14 +127,17 @@ final class BatchRouterSet implements Releasable {
         }
         if (batchIndexingSupported == false) {
             throw new IllegalStateException(
-                "pre-built source batch submitted but batch indexing is not supported"
-                    + " (setting disabled, feature flag off, or mixed-version cluster)"
+                "pre-built source batches cannot be indexed because at least one node in the cluster is too old to receive them"
             );
         }
         Map<String, SourceBatch> provided = bulkRequest.takePreBuiltBatches();
         boolean success = false;
         try {
             for (DocWriteRequest<?> request : bulkRequest.requests()) {
+                if (request == null) {
+                    // an item that already failed, when the index it needed could not be created or rolled over
+                    continue;
+                }
                 if (request instanceof IndexRequest indexRequest) {
                     if (indexRequest.indexSource().hasSourceRow() == false) {
                         throw new IllegalArgumentException(
@@ -227,7 +234,12 @@ final class BatchRouterSet implements Releasable {
     private static void validateItemRows(List<DocWriteRequest<?>> requests, BatchRouterSet set) {
         Map<BatchModeRouter, BitSet> rowsTaken = new HashMap<>();
         Set<BatchModeRouter> routersWithRowOutOfRange = null;
+        int itemsThatAlreadyFailed = 0;
         for (DocWriteRequest<?> request : requests) {
+            if (request == null) {
+                itemsThatAlreadyFailed++;
+                continue;
+            }
             final var indexSource = ((IndexRequest) request).indexSource();
             final var router = set.routersByBatch.get(indexSource.sourceBatch());
             if (router == null) {
@@ -251,7 +263,7 @@ final class BatchRouterSet implements Releasable {
                 routersWithRowOutOfRange.add(router);
             }
         }
-        checkEveryRowIsHeld(rowsTaken, routersWithRowOutOfRange, set);
+        checkEveryRowIsHeld(rowsTaken, routersWithRowOutOfRange, itemsThatAlreadyFailed, set);
     }
 
     /**
@@ -259,13 +271,21 @@ final class BatchRouterSet implements Releasable {
      * A batch in {@code routersWithRowOutOfRange}, which an item holds an out of range row of, is left out: a row of that item
      * is not a row without an item, but a mistake that is reported when the item is routed.
      *
-     * @throws IllegalArgumentException if a row of a batch is held by no item
+     * <p>An item that failed before the bulk got here, because the index it needed could not be created or rolled over, has
+     * been taken out of the bulk, and the row it held is one without an item on purpose. Which row that was is no longer
+     * known, nor which batch it was a row of, so {@code itemsThatAlreadyFailed} of the rows of all the batches together may be
+     * without an item. That is weaker than the check of a bulk that lost no item: a row that the producer left without an item
+     * goes unnoticed when an item of the bulk has failed and its own row is not counted, as that of a batch that is left out.
+     *
+     * @throws IllegalArgumentException if a row of a batch is held by no item, beyond one for each item that already failed
      */
     private static void checkEveryRowIsHeld(
         Map<BatchModeRouter, BitSet> rowsTaken,
         @Nullable Set<BatchModeRouter> routersWithRowOutOfRange,
+        int itemsThatAlreadyFailed,
         BatchRouterSet set
     ) {
+        int rowsWithoutAnItem = 0;
         for (BatchModeRouter router : set.routersByBatch.values()) {
             if (routersWithRowOutOfRange != null && routersWithRowOutOfRange.contains(router)) {
                 continue;
@@ -273,7 +293,8 @@ final class BatchRouterSet implements Releasable {
             BitSet taken = rowsTaken.get(router);
             int held = taken == null ? 0 : taken.cardinality();
             int rows = router.source().docCount();
-            if (held != rows) {
+            rowsWithoutAnItem += rows - held;
+            if (itemsThatAlreadyFailed == 0 && held != rows) {
                 throw new IllegalArgumentException(
                     "the pre-built batch for ["
                         + router.indexAbstractionName
@@ -285,6 +306,16 @@ final class BatchRouterSet implements Releasable {
                         + (taken == null ? 0 : taken.nextClearBit(0))
                 );
             }
+        }
+        if (rowsWithoutAnItem > itemsThatAlreadyFailed) {
+            // which of the rows are those of the items that failed is not known, so no batch or row can be named
+            throw new IllegalArgumentException(
+                "the pre-built batches of the bulk have "
+                    + rowsWithoutAnItem
+                    + " rows that no item holds, but only "
+                    + itemsThatAlreadyFailed
+                    + " of its items failed before it was routed; every other row of a pre-built batch needs an item"
+            );
         }
     }
 

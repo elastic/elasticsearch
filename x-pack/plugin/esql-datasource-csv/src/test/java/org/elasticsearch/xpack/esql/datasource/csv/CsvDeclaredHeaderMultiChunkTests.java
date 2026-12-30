@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasource.csv;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
@@ -25,17 +26,25 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.ParallelParsingCoordinator;
 import org.elasticsearch.xpack.esql.datasources.StreamingParallelParsingCoordinator;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.RecordSplitter;
+import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.SegmentableFormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
 import org.junit.Before;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -46,6 +55,8 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.containsString;
@@ -433,6 +444,128 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
         );
     }
 
+    /**
+     * Reads a CSV payload larger than the streaming chunk size with a quoted multiline field exceeding one chunk
+     * through {@link StreamingParallelParsingCoordinator} ({@code growUntilRecordBoundary}) and checks exact row
+     * parity against a serial {@link CsvFormatReader#read} pass.
+     */
+    public void testCoordinatorGrowPathWithMultilineFieldLongerThanChunk() throws Exception {
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("note", DataType.KEYWORD, false));
+        CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(
+            Map.of("header_row", true, "multiline_fields", true)
+        ).withDeclaredProvenanceBinding(true).withSchema(schema);
+        long chunkSize = reader.minimumSegmentSize();
+
+        StringBuilder csv = new StringBuilder("id,note\n");
+        long id = 0;
+        for (int i = 0; i < 40; i++) {
+            csv.append(id++).append(",\"pre-").append(i).append("\nline2\"\n");
+        }
+        // Single quoted multiline field longer than one streaming chunk (> chunkSize), forcing growUntilRecordBoundary.
+        csv.append(id++).append(",\"");
+        StringBuilder bigField = new StringBuilder();
+        while (bigField.length() < chunkSize + 32 * 1024) {
+            bigField.append("chunk-spanning-\"\"line\"\"-").append(bigField.length()).append('\n');
+        }
+        csv.append(bigField).append("\"\n");
+        for (int i = 0; i < 4000; i++) {
+            csv.append(id++).append(",\"post-").append(i).append("\nline2\"\n");
+        }
+        byte[] csvBytes = csv.toString().getBytes(StandardCharsets.UTF_8);
+
+        List<String> serialRows = new ArrayList<>();
+        try (
+            CloseableIterator<Page> serialPages = reader.read(
+                new BytesObject(csvBytes),
+                FormatReadContext.builder()
+                    .firstSplit(true)
+                    .lastSplit(true)
+                    .recordAligned(true)
+                    .batchSize(1000)
+                    .readSchema(schema)
+                    .projectedColumns(List.of("id", "note"))
+                    .build()
+            )
+        ) {
+            collectRows(serialPages, serialRows);
+        }
+
+        // Cap each read at 8 KiB ending at the last '\n' in that slice so growUntilNewline stops inside the
+        // still-open multiline field at an embedded newline before the closing quote.
+        InputStream shortGrowStream = new InputStream() {
+            private int pos;
+
+            @Override
+            public int read() {
+                return pos < csvBytes.length ? csvBytes[pos++] & 0xff : -1;
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) {
+                if (pos >= csvBytes.length) {
+                    return -1;
+                }
+                int max = Math.min(len, Math.min(8192, csvBytes.length - pos));
+                int n = max;
+                for (int i = max - 1; i >= 0; i--) {
+                    if (csvBytes[pos + i] == '\n') {
+                        n = i + 1;
+                        break;
+                    }
+                }
+                System.arraycopy(csvBytes, pos, b, off, n);
+                pos += n;
+                return n;
+            }
+        };
+
+        List<String> parallelRows = new ArrayList<>();
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        try (
+            CloseableIterator<Page> parallelPages = StreamingParallelParsingCoordinator.parallelRead(
+                reader,
+                shortGrowStream,
+                null,
+                List.of("id", "note"),
+                1000,
+                4,
+                executor,
+                ErrorPolicy.STRICT,
+                schema,
+                0L,
+                SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+                null,
+                -1L,
+                StripeColumnScope.PROJECTED,
+                FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
+                StreamingParallelParsingCoordinator.WarningSinks.NONE
+            )
+        ) {
+            collectRows(parallelPages, parallelRows);
+        } finally {
+            executor.shutdownNow();
+        }
+
+        assertEquals(id, serialRows.size());
+        assertEquals(serialRows, parallelRows);
+    }
+
+    private static void collectRows(CloseableIterator<Page> pages, List<String> out) {
+        BytesRef scratch = new BytesRef();
+        while (pages.hasNext()) {
+            Page page = pages.next();
+            try {
+                LongBlock ids = (LongBlock) page.getBlock(0);
+                BytesRefBlock notes = (BytesRefBlock) page.getBlock(1);
+                for (int i = 0; i < page.getPositionCount(); i++) {
+                    out.add(ids.getLong(i) + ":" + notes.getBytesRef(notes.getFirstValueIndex(i), scratch).utf8ToString());
+                }
+            } finally {
+                page.releaseBlocks();
+            }
+        }
+    }
+
     private static int appendRows(StringBuilder csv, int from, long untilLength) {
         int row = from;
         while (csv.length() < untilLength) {
@@ -543,6 +676,335 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
         @Override
         public StoragePath path() {
             return StoragePath.of("memory://multi-segment.csv");
+        }
+    }
+
+    /**
+     * Headerless CSV with a planner-bound {@code readSchema} (including a projected {@code KEEP} subset)
+     * must not call {@code metadata()} on any compressed file while preserving exact row and column parity.
+     */
+    public void testHeaderlessPlannerBoundReadSkipsMetadataAcrossFiles() throws Exception {
+        long chunkSize = new CsvFormatReader(blockFactory).minimumSegmentSize();
+        StringBuilder csv = new StringBuilder();
+        int rows = 0;
+        while (csv.length() < chunkSize + 4096) {
+            csv.append(rows).append(",tag").append(rows).append(',').append(rows * 10L).append('\n');
+            rows++;
+        }
+        byte[] gz = gzip(csv.toString().getBytes(StandardCharsets.UTF_8));
+        List<DatasetField> bound = List.of(
+            datasetColumn("col0", DataType.LONG, false),
+            datasetColumn("col1", DataType.KEYWORD, false),
+            datasetColumn("col2", DataType.LONG, false)
+        );
+        AtomicInteger metadataCalls = new AtomicInteger();
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        try {
+            for (boolean declared : new boolean[] { true, false }) {
+                for (int file = 0; file < 2; file++) {
+                    CsvFormatReader raw = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", false))
+                        .withDeclaredProvenanceBinding(declared);
+                    CountingSegmentableReader spy = new CountingSegmentableReader(raw, metadataCalls);
+                    long seenRows = 0;
+                    long sumCol3 = 0;
+                    try (
+                        GZIPInputStream in = new GZIPInputStream(new ByteArrayInputStream(gz));
+                        CloseableIterator<Page> pages = StreamingParallelParsingCoordinator.parallelRead(
+                            spy,
+                            in,
+                            null,
+                            List.of("col0", "col2"),
+                            1000,
+                            4,
+                            executor,
+                            ErrorPolicy.STRICT,
+                            bound,
+                            0L,
+                            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+                            null,
+                            -1L,
+                            StripeColumnScope.PROJECTED,
+                            FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
+                            StreamingParallelParsingCoordinator.WarningSinks.NONE
+                        )
+                    ) {
+                        while (pages.hasNext()) {
+                            Page page = pages.next();
+                            try {
+                                LongBlock col1 = (LongBlock) page.getBlock(0);
+                                LongBlock col3 = (LongBlock) page.getBlock(1);
+                                for (int i = 0; i < page.getPositionCount(); i++) {
+                                    assertFalse(col1.isNull(i));
+                                    assertFalse(col3.isNull(i));
+                                    assertEquals(col1.getLong(i) * 10L, col3.getLong(i));
+                                    sumCol3 += col3.getLong(i);
+                                }
+                                seenRows += page.getPositionCount();
+                            } finally {
+                                page.releaseBlocks();
+                            }
+                        }
+                    }
+                    assertEquals(rows, seenRows);
+                    assertEquals(10L * rows * (rows - 1) / 2, sumCol3);
+                }
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+        assertEquals("planner-bound headerless CSV must never call metadata()", 0, metadataCalls.get());
+    }
+
+    /**
+     * Headered CSV with a planner-bound {@code readSchema} and reordered columns across files must skip
+     * {@code metadata()} while still capturing each file's header names for chunks 1..N.
+     */
+    public void testHeaderedReorderedPlannerBoundReadSkipsMetadata() throws Exception {
+        long chunkSize = new CsvFormatReader(blockFactory).minimumSegmentSize();
+        List<DatasetField> bound = List.of(datasetColumn("a", DataType.LONG, false), datasetColumn("b", DataType.LONG, false));
+        String[] headers = new String[] { "a,b\n", "b,a\n" };
+        AtomicInteger metadataCalls = new AtomicInteger();
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        try {
+            for (boolean declared : new boolean[] { true, false }) {
+                for (int f = 0; f < headers.length; f++) {
+                    StringBuilder csv = new StringBuilder(headers[f]);
+                    int rows = 0;
+                    while (csv.length() < chunkSize + 4096) {
+                        long a = rows;
+                        long b = rows * 100L;
+                        if (f == 0) {
+                            csv.append(a).append(',').append(b).append('\n');
+                        } else {
+                            csv.append(b).append(',').append(a).append('\n');
+                        }
+                        rows++;
+                    }
+                    byte[] gz = gzip(csv.toString().getBytes(StandardCharsets.UTF_8));
+                    CsvFormatReader raw = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true))
+                        .withDeclaredProvenanceBinding(declared);
+                    CountingSegmentableReader spy = new CountingSegmentableReader(raw, metadataCalls);
+                    long seenRows = 0;
+                    try (
+                        GZIPInputStream in = new GZIPInputStream(new ByteArrayInputStream(gz));
+                        CloseableIterator<Page> pages = StreamingParallelParsingCoordinator.parallelRead(
+                            spy,
+                            in,
+                            null,
+                            List.of("a", "b"),
+                            1000,
+                            4,
+                            executor,
+                            ErrorPolicy.STRICT,
+                            bound,
+                            0L,
+                            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+                            null,
+                            -1L,
+                            StripeColumnScope.PROJECTED,
+                            FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
+                            StreamingParallelParsingCoordinator.WarningSinks.NONE
+                        )
+                    ) {
+                        while (pages.hasNext()) {
+                            Page page = pages.next();
+                            try {
+                                LongBlock colA = (LongBlock) page.getBlock(0);
+                                LongBlock colB = (LongBlock) page.getBlock(1);
+                                for (int i = 0; i < page.getPositionCount(); i++) {
+                                    assertEquals(colA.getLong(i) * 100L, colB.getLong(i));
+                                }
+                                seenRows += page.getPositionCount();
+                            } finally {
+                                page.releaseBlocks();
+                            }
+                        }
+                    }
+                    assertEquals(rows, seenRows);
+                }
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+        assertEquals("planner-bound headered CSV must never call metadata()", 0, metadataCalls.get());
+    }
+
+    /**
+     * Headered CSV containing only blank and comment lines (non-empty chunk 0 so {@code prepareFromFirstChunk}
+     * runs) with a pinned {@code readSchema} reads 0 rows without throwing and skips {@code metadata()}.
+     */
+    public void testEmptyHeaderedPlannerBoundReadReturnsZeroRows() throws Exception {
+        byte[] gz = gzip("\n\n# comment\n# another\n".getBytes(StandardCharsets.UTF_8));
+        List<DatasetField> bound = List.of(datasetColumn("a", DataType.LONG, false));
+        AtomicInteger metadataCalls = new AtomicInteger();
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        try (
+            GZIPInputStream in = new GZIPInputStream(new ByteArrayInputStream(gz));
+            CloseableIterator<Page> pages = StreamingParallelParsingCoordinator.parallelRead(
+                new CountingSegmentableReader(
+                    (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true, "comment", "#"))
+                        .withDeclaredProvenanceBinding(true),
+                    metadataCalls
+                ),
+                in,
+                null,
+                List.of("a"),
+                1000,
+                4,
+                executor,
+                ErrorPolicy.STRICT,
+                bound,
+                0L,
+                SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+                null,
+                -1L,
+                StripeColumnScope.PROJECTED,
+                FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
+                StreamingParallelParsingCoordinator.WarningSinks.NONE
+            )
+        ) {
+            long rows = 0;
+            while (pages.hasNext()) {
+                Page page = pages.next();
+                rows += page.getPositionCount();
+                page.releaseBlocks();
+            }
+            assertEquals(0L, rows);
+        } finally {
+            executor.shutdownNow();
+        }
+        assertEquals(0, metadataCalls.get());
+    }
+
+    /** Binary payload with pinned {@code readSchema} and {@code skip_row} is still rejected on chunk 0. */
+    public void testBinaryPayloadRejectedWithPlannerBoundReadAndSkipRow() throws Exception {
+        byte[] binary = new byte[] { 'P', 'A', 'R', '1', 0, 1, 2, 3, 0, 4, 5, 6, (byte) 0xFF, (byte) 0xFE };
+        List<DatasetField> bound = List.of(datasetColumn("col1", DataType.KEYWORD, false));
+        AtomicInteger metadataCalls = new AtomicInteger();
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        try (
+            CloseableIterator<Page> pages = StreamingParallelParsingCoordinator.parallelRead(
+                new CountingSegmentableReader(
+                    (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", false, "error_mode", "skip_row"))
+                        .withDeclaredProvenanceBinding(true),
+                    metadataCalls
+                ),
+                new ByteArrayInputStream(binary),
+                null,
+                List.of("col1"),
+                1000,
+                4,
+                executor,
+                ErrorPolicy.LENIENT,
+                bound,
+                0L,
+                SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+                null,
+                -1L,
+                StripeColumnScope.PROJECTED,
+                FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
+                StreamingParallelParsingCoordinator.WarningSinks.NONE
+            )
+        ) {
+            ExternalClientException ex = expectThrows(ExternalClientException.class, () -> {
+                while (pages.hasNext()) {
+                    pages.next().releaseBlocks();
+                }
+            });
+            assertThat(ex.getMessage(), containsString("not a CSV"));
+        } finally {
+            executor.shutdownNow();
+        }
+        assertEquals(0, metadataCalls.get());
+    }
+
+    private static byte[] gzip(byte[] raw) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (GZIPOutputStream gz = new GZIPOutputStream(out)) {
+            gz.write(raw);
+        }
+        return out.toByteArray();
+    }
+
+    private static final class CountingSegmentableReader implements SegmentableFormatReader {
+        private final SegmentableFormatReader delegate;
+        private final AtomicInteger metadataCalls;
+
+        CountingSegmentableReader(SegmentableFormatReader delegate, AtomicInteger metadataCalls) {
+            this.delegate = delegate;
+            this.metadataCalls = metadataCalls;
+        }
+
+        @Override
+        public SourceMetadata metadata(StorageObject object) throws IOException {
+            metadataCalls.incrementAndGet();
+            return delegate.metadata(object);
+        }
+
+        @Override
+        public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) throws IOException {
+            return delegate.read(object, context);
+        }
+
+        @Override
+        public boolean readsHeaderLine() {
+            return delegate.readsHeaderLine();
+        }
+
+        @Override
+        public List<String> fileHeaderColumns(StorageObject object) throws IOException {
+            return delegate.fileHeaderColumns(object);
+        }
+
+        @Override
+        public RowPositionStrategy rowPositionStrategy() {
+            return delegate.rowPositionStrategy();
+        }
+
+        @Override
+        public FormatReader withSchema(List<DatasetField> schema) {
+            return new CountingSegmentableReader((SegmentableFormatReader) delegate.withSchema(schema), metadataCalls);
+        }
+
+        @Override
+        public RecordSplitter recordSplitter(int maxRecordBytes) {
+            return delegate.recordSplitter(maxRecordBytes);
+        }
+
+        @Override
+        public long minimumSegmentSize() {
+            return delegate.minimumSegmentSize();
+        }
+
+        @Override
+        public String formatName() {
+            return delegate.formatName();
+        }
+
+        @Override
+        public List<String> fileExtensions() {
+            return delegate.fileExtensions();
+        }
+
+        @Override
+        public FormatReader withConfig(Map<String, Object> config) {
+            return new CountingSegmentableReader((SegmentableFormatReader) delegate.withConfig(config), metadataCalls);
+        }
+
+        @Override
+        public Configured<FormatReader> withConfigTrackingConsumedKeys(Map<String, Object> config) {
+            Configured<FormatReader> configured = delegate.withConfigTrackingConsumedKeys(config);
+            return new Configured<>(
+                new CountingSegmentableReader((SegmentableFormatReader) configured.value(), metadataCalls),
+                configured.consumedKeys(),
+                configured.identity(),
+                configured.secretIdentity()
+            );
+        }
+
+        @Override
+        public void close() throws IOException {
+            delegate.close();
         }
     }
 }

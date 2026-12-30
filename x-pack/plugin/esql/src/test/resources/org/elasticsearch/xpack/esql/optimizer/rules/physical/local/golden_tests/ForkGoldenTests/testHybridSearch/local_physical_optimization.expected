@@ -19,15 +19,15 @@ TopNExec[[Order[_score{r}#0,DESC,FIRST]],10000[INTEGER],null]
     }
   }
 }, tags=[]]]]
-        \_ProjectExec[[author{f}#67, author.keyword{f}#68, book_no{f}#69, collection{f}#70, description{f}#71, publisher{f}#72, ratings{f}#73, title{f}#74, year{f}#75, _id{m}#62, _index{m}#63, _score{m}#64, _fork{r}#76]]
-          \_EvalExec[[fork2[KEYWORD] AS _fork#76]]
-            \_TopNExec[[Order[_score{m}#64,ASC,LAST], Order[_id{m}#62,DESC,FIRST]],3[INTEGER],null]
-              \_ExchangeExec[[author{f}#67, author.keyword{f}#68, book_no{f}#69, collection{f}#70, description{f}#71, publisher{f}#72, ratings{f}#73, title{f}#74, year{f}#75, _id{m}#62, _index{m}#63, _score{m}#64],false]
-                \_ProjectExec[[author{f}#67, author.keyword{f}#68, book_no{f}#69, collection{f}#70, description{f}#71, publisher{f}#72, ratings{f}#73, title{f}#74, year{f}#75, _id{m}#62, _index{m}#63, _score{m}#64]]
-                  \_FieldExtractExec[[author{f}#67, author.keyword{f}#68, book_no{f}#69, collection{f}#70, description{f}#71, publisher{f}#72, ratings{f}#73, title{f}#74, year{f}#75, _index{m}#63]<[],[],[]>,_doc{f}#77]
-                    \_TopNExec[[Order[_score{m}#64,ASC,LAST], Order[_id{m}#62,DESC,FIRST]],3[INTEGER],5360]
-                      \_FieldExtractExec[[_id{m}#62]<[],[],[]>,_doc{f}#77]
-                        \_EsQueryExec[books], indexMode[standard], [_doc{f}#77, _score{m}#64], limit[], sort[] estimatedRowSize[54] queryBuilderAndTags [[QueryBuilderAndTags[query={
+        \_ProjectExec[[author{f}#67, author.keyword{f}#68, book_no{f}#69, collection{f}#70, description{f}#71, publisher{f}#72, ratings{f}#73, title{f}#74, year{f}#75, _id{m}#76, _index{m}#77, _score{m}#78, _fork{r}#79]]
+          \_EvalExec[[fork2[KEYWORD] AS _fork#79]]
+            \_TopNExec[[Order[_score{m}#78,ASC,LAST], Order[_id{m}#76,DESC,FIRST]],3[INTEGER],null]
+              \_ExchangeExec[[author{f}#67, author.keyword{f}#68, book_no{f}#69, collection{f}#70, description{f}#71, publisher{f}#72, ratings{f}#73, title{f}#74, year{f}#75, _id{m}#76, _index{m}#77, _score{m}#78],false]
+                \_ProjectExec[[author{f}#67, author.keyword{f}#68, book_no{f}#69, collection{f}#70, description{f}#71, publisher{f}#72, ratings{f}#73, title{f}#74, year{f}#75, _id{m}#76, _index{m}#77, _score{m}#78]]
+                  \_FieldExtractExec[[author{f}#67, author.keyword{f}#68, book_no{f}#69, collection{f}#70, description{f}#71, publisher{f}#72, ratings{f}#73, title{f}#74, year{f}#75, _index{m}#77]<[],[],[]>,_doc{f}#80]
+                    \_TopNExec[[Order[_score{m}#78,ASC,LAST], Order[_id{m}#76,DESC,FIRST]],3[INTEGER],5360]
+                      \_FieldExtractExec[[_id{m}#76]<[],[],[]>,_doc{f}#80]
+                        \_EsQueryExec[books], indexMode[standard], [_doc{f}#80, _score{m}#78], limit[], sort[] estimatedRowSize[54] queryBuilderAndTags [[QueryBuilderAndTags[query={
   "match" : {
     "author" : {
       "query" : "Tolkien",

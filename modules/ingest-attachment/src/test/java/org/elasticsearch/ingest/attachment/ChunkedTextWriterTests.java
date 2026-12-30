@@ -9,10 +9,15 @@
 
 package org.elasticsearch.ingest.attachment;
 
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
 import java.io.StringWriter;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.Matchers.equalTo;
 
@@ -91,6 +96,50 @@ public class ChunkedTextWriterTests extends ESTestCase {
 
     public void testInvalidChunkSize() {
         expectThrows(IllegalArgumentException.class, () -> new ChunkedTextWriter(between(-10, 0)));
+    }
+
+    public void testChunkBytes() {
+        int chunkSize = between(2, 64);
+        List<Long> charged = new ArrayList<>();
+        ChunkedTextWriter writer = new ChunkedTextWriter(chunkSize, charged::add);
+        String latin1 = "a".repeat(chunkSize);
+        String utf16 = "€".repeat(chunkSize);
+        writer.write(latin1, 0, latin1.length());
+        writer.write(utf16, 0, utf16.length());
+        assertThat(charged, equalTo(List.of((long) chunkSize, 2L * chunkSize)));
+        assertThat(writer.chunkBytes(), equalTo(3L * chunkSize));
+        // a single non-Latin-1 chunk makes the joined text two bytes per char
+        assertThat(writer.trimmedStringBytes(), equalTo(4L * chunkSize));
+        assertThat(writer.toTrimmedString(), equalTo(latin1 + utf16));
+    }
+
+    public void testTrimmedStringBytesOfLatin1Text() {
+        ChunkedTextWriter writer = new ChunkedTextWriter(randomChunkSize());
+        String text = randomAlphaOfLengthBetween(1, 200);
+        writer.write(text, 0, text.length());
+        assertThat(writer.trimmedStringBytes(), equalTo((long) text.length()));
+        assertThat(writer.chunkBytes(), equalTo((long) text.length()));
+    }
+
+    /** Tika sometimes swallows exceptions from the content handler, so a trip must fail every later write too. */
+    public void testTripIsSticky() {
+        int chunkSize = between(1, 16);
+        int chunksBeforeTrip = between(0, 5);
+        CircuitBreakingException trip = new CircuitBreakingException("tripped", CircuitBreaker.Durability.TRANSIENT);
+        AtomicInteger charges = new AtomicInteger();
+        ChunkedTextWriter writer = new ChunkedTextWriter(chunkSize, bytes -> {
+            if (charges.incrementAndGet() > chunksBeforeTrip) {
+                throw trip;
+            }
+        });
+        String text = randomAlphaOfLength(chunkSize * (chunksBeforeTrip + 1));
+        assertSame(trip, expectThrows(CircuitBreakingException.class, () -> writer.write(text, 0, text.length())));
+
+        assertSame(trip, expectThrows(CircuitBreakingException.class, writer::ensureNotTripped));
+        assertSame(trip, expectThrows(CircuitBreakingException.class, () -> writer.write('x')));
+        assertSame(trip, expectThrows(CircuitBreakingException.class, () -> writer.write(new char[] { 'x' }, 0, 1)));
+        assertSame(trip, expectThrows(CircuitBreakingException.class, writer::toTrimmedString));
+        assertThat(charges.get(), equalTo(chunksBeforeTrip + 1));
     }
 
     private static int randomChunkSize() {

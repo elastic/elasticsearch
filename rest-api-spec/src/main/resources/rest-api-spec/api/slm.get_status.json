@@ -1,7 +1,7 @@
 {
   "slm.get_status": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-slm-get-status",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-slm-get-status",
       "description": "Get the snapshot lifecycle management status"
     },
     "stability": "stable",

@@ -15,20 +15,20 @@ public class TokenSSLBootsrapCheckTests extends AbstractBootstrapCheckTestCase {
     public void testTokenSSLBootstrapCheck() {
         Settings settings = Settings.EMPTY;
 
-        assertTrue(new TokenSSLBootstrapCheck().check(createTestContext(settings, null)).isSuccess());
+        assertTrue(new TokenSSLBootstrapCheck().check(createTestContext(settings)).isSuccess());
 
         settings = Settings.builder().put(XPackSettings.HTTP_SSL_ENABLED.getKey(), true).build();
-        assertTrue(new TokenSSLBootstrapCheck().check(createTestContext(settings, null)).isSuccess());
+        assertTrue(new TokenSSLBootstrapCheck().check(createTestContext(settings)).isSuccess());
 
         // XPackSettings.HTTP_SSL_ENABLED default false
         settings = Settings.builder().put(XPackSettings.TOKEN_SERVICE_ENABLED_SETTING.getKey(), true).build();
-        assertTrue(new TokenSSLBootstrapCheck().check(createTestContext(settings, null)).isFailure());
+        assertTrue(new TokenSSLBootstrapCheck().check(createTestContext(settings)).isFailure());
 
         settings = Settings.builder()
             .put(XPackSettings.HTTP_SSL_ENABLED.getKey(), true)
             .put(XPackSettings.TOKEN_SERVICE_ENABLED_SETTING.getKey(), true)
             .build();
-        assertTrue(new TokenSSLBootstrapCheck().check(createTestContext(settings, null)).isSuccess());
+        assertTrue(new TokenSSLBootstrapCheck().check(createTestContext(settings)).isSuccess());
     }
 
 }

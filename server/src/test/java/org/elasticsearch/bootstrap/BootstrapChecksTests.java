@@ -11,7 +11,6 @@ package org.elasticsearch.bootstrap;
 
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.cluster.coordination.ClusterBootstrapService;
-import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.common.ReferenceDocs;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.transport.BoundTransportAddress;
@@ -332,8 +331,7 @@ public class BootstrapChecksTests extends AbstractBootstrapCheckTestCase {
                 }
             };
             BootstrapContext bootstrapContext = createTestContext(
-                Settings.builder().put("bootstrap.memory_lock", testCase.mlockallSet).build(),
-                null
+                Settings.builder().put("bootstrap.memory_lock", testCase.mlockallSet).build()
             );
             if (testCase.shouldFail) {
                 final NodeValidationException e = expectThrows(
@@ -706,8 +704,7 @@ public class BootstrapChecksTests extends AbstractBootstrapCheckTestCase {
         final List<BootstrapCheck> checks = Collections.singletonList(check);
 
         final BootstrapContext zen2Context = createTestContext(
-            Settings.builder().put(DiscoveryModule.DISCOVERY_TYPE_SETTING.getKey(), MULTI_NODE_DISCOVERY_TYPE).build(),
-            Metadata.EMPTY_METADATA
+            Settings.builder().put(DiscoveryModule.DISCOVERY_TYPE_SETTING.getKey(), MULTI_NODE_DISCOVERY_TYPE).build()
         );
 
         // not always enforced
@@ -718,8 +715,7 @@ public class BootstrapChecksTests extends AbstractBootstrapCheckTestCase {
             createTestContext(
                 Settings.builder()
                     .put(DiscoveryModule.DISCOVERY_TYPE_SETTING.getKey(), randomFrom(SINGLE_NODE_DISCOVERY_TYPE, randomAlphaOfLength(5)))
-                    .build(),
-                Metadata.EMPTY_METADATA
+                    .build()
             ),
             true,
             checks
@@ -742,8 +738,7 @@ public class BootstrapChecksTests extends AbstractBootstrapCheckTestCase {
 
         CheckedConsumer<Settings.Builder, NodeValidationException> ensureChecksPass = b -> {
             final BootstrapContext context = createTestContext(
-                b.put(DiscoveryModule.DISCOVERY_TYPE_SETTING.getKey(), MULTI_NODE_DISCOVERY_TYPE).build(),
-                Metadata.EMPTY_METADATA
+                b.put(DiscoveryModule.DISCOVERY_TYPE_SETTING.getKey(), MULTI_NODE_DISCOVERY_TYPE).build()
             );
             BootstrapChecks.check(context, true, checks);
         };

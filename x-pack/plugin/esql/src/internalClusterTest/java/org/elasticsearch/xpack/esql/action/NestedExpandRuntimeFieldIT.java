@@ -56,7 +56,7 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
         {"id": "a", "items": [{"qty": 1, "calc": 3}, {"qty": 2, "calc": 4}]}""";
 
     private static void requireNestedExpand() {
-        assumeTrue("NESTED_EXPAND is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
     }
 
     private void createIndex(String index, String mapping, boolean synthetic) {

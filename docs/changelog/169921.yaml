@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 169499
+pr: 169921
+summary: Reject runtime search after FUSE
+type: bug

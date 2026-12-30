@@ -7,15 +7,20 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.cluster.metadata.View;
+import org.elasticsearch.common.logging.activity.QueryMetrics;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.RangeQueryBuilder;
+import org.elasticsearch.indices.SystemIndexDescriptor;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
+import org.elasticsearch.plugins.SystemIndexPlugin;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.TestTelemetryPlugin;
 import org.elasticsearch.xpack.esql.telemetry.PlanTelemetryManager;
@@ -24,6 +29,7 @@ import org.elasticsearch.xpack.esql.view.PutViewAction;
 import org.junit.Before;
 
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
@@ -41,13 +47,43 @@ import static org.hamcrest.Matchers.hasSize;
 /**
  * Each ES|QL query is counted once on the coordinator, labelled with its source command, the bucketed age of the lower bound of the
  * {@code @timestamp} range it asks for and its outcome, whichever node coordinates it and however it is run. Only successful queries
- * also record their duration.
+ * also record their duration. Queries that only read system indices are not counted.
  */
 public class QueryDurationMetricIT extends AbstractEsqlIntegTestCase {
 
+    /** Registers a system index so that its queries can be told apart from user queries. */
+    public static class TestSystemIndexPlugin extends Plugin implements SystemIndexPlugin {
+
+        private static final String SYSTEM_INDEX_NAME = ".metric-system-index";
+
+        @Override
+        public Collection<SystemIndexDescriptor> getSystemIndexDescriptors(Settings settings) {
+            return List.of(
+                SystemIndexDescriptor.builder()
+                    .setIndexPattern(SYSTEM_INDEX_NAME + "*")
+                    .setDescription("test system index for query metrics")
+                    .setType(SystemIndexDescriptor.Type.INTERNAL_UNMANAGED)
+                    .build()
+            );
+        }
+
+        @Override
+        public String getFeatureName() {
+            return "query-metric-it-system-index";
+        }
+
+        @Override
+        public String getFeatureDescription() {
+            return "test system index for query metrics";
+        }
+    }
+
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
-        return CollectionUtils.appendToCopy(super.nodePlugins(), TestTelemetryPlugin.class);
+        return CollectionUtils.appendToCopy(
+            CollectionUtils.appendToCopy(super.nodePlugins(), TestTelemetryPlugin.class),
+            TestSystemIndexPlugin.class
+        );
     }
 
     @Before
@@ -115,6 +151,41 @@ public class QueryDurationMetricIT extends AbstractEsqlIntegTestCase {
         assertRecorded("UNKNOWN", null, "failed");
     }
 
+    public void testFailureBeforeExecution() {
+        // Rejected in the transport action, before the plan executor is reached.
+        var request = syncEsqlQueryRequest("FROM logs | LIMIT 1").includeExecutionMetadata(true).includeCCSMetadata(true);
+        expectThrows(Exception.class, () -> client().execute(EsqlQueryAction.INSTANCE, request).actionGet());
+        assertRecorded("UNKNOWN", null, "failed");
+    }
+
+    public void testSystemIndexQueriesAreNotCounted() {
+        String system = TestSystemIndexPlugin.SYSTEM_INDEX_NAME;
+        prepareIndex(system).setSource("message", "hello").setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
+
+        run(syncEsqlQueryRequest("FROM " + system + " | LIMIT 1")).close();
+        assertNothingRecorded();
+
+        // A query that also reads a user index is a user query.
+        run(syncEsqlQueryRequest("FROM " + system + ",logs | LIMIT 1")).close();
+        assertRecorded("FROM", null, "success");
+    }
+
+    public void testCostByKibanaContext() {
+        var request = syncEsqlQueryRequest("FROM logs | LIMIT 1");
+        client().filterWithHeader(Map.of(Task.X_OPAQUE_ID_HTTP_HEADER, "r1;kibana:application:discover:"))
+            .execute(EsqlQueryAction.INSTANCE, request)
+            .actionGet()
+            .close();
+
+        List<Measurement> load = measurements(p -> p.getLongCounterMeasurement(QueryMetrics.QUERY_LOAD_TIME));
+        assertThat(load, hasSize(1));
+        assertThat(
+            load.getFirst().attributes(),
+            equalTo(Map.of(QueryMetrics.LANGUAGE_ATTRIBUTE, "esql", QueryMetrics.KIBANA_CONTEXT_ATTRIBUTE, "discover"))
+        );
+        telemetryPlugins().forEach(TestTelemetryPlugin::resetMeter);
+    }
+
     public void testStreaming() throws Exception {
         var filter = new RangeQueryBuilder("@timestamp").gte("now-2d").lte("now");
         var subscriber = new StreamQueryTestUtils.CountingStreamSubscriber();
@@ -135,6 +206,17 @@ public class QueryDurationMetricIT extends AbstractEsqlIntegTestCase {
         assertThat(counts, hasSize(1));
         assertThat(counts.getFirst().attributes(), equalTo(Maps.copyMapWithAddedEntry(attributes, OUTCOME, outcome)));
 
+        // The same query is also counted with the queries of every language.
+        List<Measurement> all = measurements(p -> p.getLongCounterMeasurement(QueryMetrics.QUERY_TOTAL));
+        assertThat(all, hasSize(1));
+        Map<String, Object> allAttributes = new HashMap<>(
+            Map.of(QueryMetrics.LANGUAGE_ATTRIBUTE, "esql", QueryMetrics.OUTCOME_ATTRIBUTE, outcome)
+        );
+        if (timeRangeFilterFrom != null) {
+            allAttributes.put(QueryMetrics.TIME_RANGE_ATTRIBUTE, timeRangeFilterFrom);
+        }
+        assertThat(all.getFirst().attributes(), equalTo(allAttributes));
+
         List<Measurement> durations = measurements(p -> p.getLongHistogramMeasurement(PlanTelemetryManager.QUERY_DURATION_HISTOGRAM));
         if (outcome.equals("success")) {
             assertThat(durations, hasSize(1));
@@ -143,6 +225,11 @@ public class QueryDurationMetricIT extends AbstractEsqlIntegTestCase {
             assertThat(durations, empty());
         }
         telemetryPlugins().forEach(TestTelemetryPlugin::resetMeter);
+    }
+
+    private void assertNothingRecorded() {
+        assertThat(measurements(p -> p.getLongCounterMeasurement(PlanTelemetryManager.QUERY_TOTAL)), empty());
+        assertThat(measurements(p -> p.getLongHistogramMeasurement(PlanTelemetryManager.QUERY_DURATION_HISTOGRAM)), empty());
     }
 
     private List<Measurement> measurements(Function<TestTelemetryPlugin, List<Measurement>> instrument) {

@@ -2409,11 +2409,11 @@ public class FromDatasetIT extends AbstractExternalDataSourceIT {
 
     public void testStrictColumnarUncoercibleTypeRejected() throws Exception {
         // The no-silent-null guarantee holds: a declared type with NO read-time conversion from the physical type
-        // (a number has no ip form — even bulk ingest rejects it) is rejected at resolution, not silently nulled.
+        // (a number has no boolean form — even bulk ingest rejects it) is rejected at resolution, not silently nulled.
         assertAcked(client().execute(PutDataSourceAction.INSTANCE, putDataSourceRequest("local_ds", Map.of())));
         Path parquet = writeParquetRenameFixture();
         Map<String, DatasetFieldMapping> properties = new LinkedHashMap<>();
-        properties.put("id", new DatasetFieldMapping("ip", "emp_no")); // physical int64 -> ip: no coercion
+        properties.put("id", new DatasetFieldMapping("boolean", "emp_no")); // physical int64 -> boolean: no coercion
         DatasetMapping mapping = new DatasetMapping(new DatasetMapping.Mappings(DatasetMapping.Dynamic.FALSE, properties));
         assertAcked(
             client().execute(
@@ -2436,6 +2436,36 @@ public class FromDatasetIT extends AbstractExternalDataSourceIT {
         );
         assertThat(e.getMessage(), containsString("no read-time conversion exists for this pair"));
         assertThat(e.getMessage(), containsString("id"));
+    }
+
+    public void testStrictColumnarParquetLongToIpCoerces() throws Exception {
+        assertAcked(client().execute(PutDataSourceAction.INSTANCE, putDataSourceRequest("local_ds", Map.of())));
+        Path parquet = writeParquetRenameFixture();
+        Map<String, DatasetFieldMapping> properties = new LinkedHashMap<>();
+        properties.put("id", new DatasetFieldMapping("ip", "emp_no")); // physical int64 [1..3] -> IPv4-mapped ip
+        DatasetMapping mapping = new DatasetMapping(new DatasetMapping.Mappings(DatasetMapping.Dynamic.FALSE, properties));
+        assertAcked(
+            client().execute(
+                PutDatasetAction.INSTANCE,
+                new PutDatasetAction.Request(
+                    TIMEOUT,
+                    TIMEOUT,
+                    "coerced_long_to_ip",
+                    "local_ds",
+                    parquet.toUri().toString(),
+                    null,
+                    new HashMap<>(Map.of("format", "parquet")),
+                    mapping
+                )
+            )
+        );
+        try (var response = run(syncEsqlQueryRequest("FROM coerced_long_to_ip | SORT id | KEEP id | LIMIT 10"), TIMEOUT)) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(rows, hasSize(3));
+            assertThat(rows.get(0).get(0), equalTo("0.0.0.1"));
+            assertThat(rows.get(1).get(0), equalTo("0.0.0.2"));
+            assertThat(rows.get(2).get(0), equalTo("0.0.0.3"));
+        }
     }
 
     public void testStrictColumnarLongToDoubleCoerces() throws Exception {
@@ -3078,12 +3108,12 @@ public class FromDatasetIT extends AbstractExternalDataSourceIT {
 
     public void testDeclaredTypeConflictingWithPhysicalParquetTypeRejected() throws Exception {
         // Parquet columns carry their own type. A declared type with a defined read-time coercion (e.g. long->datetime,
-        // long->keyword) is coerced; one with NO coercion (long->ip here — the ip mapper only ingests string tokens) is
+        // long->keyword) is coerced; one with NO coercion (long->boolean here — the boolean mapper only ingests true/false tokens) is
         // rejected at resolution with an actionable message rather than dying deep in the engine or reading as silent null.
         Path parquet = writeParquetRenameFixture();
         assertAcked(client().execute(PutDataSourceAction.INSTANCE, putDataSourceRequest("local_ds", Map.of())));
         Map<String, DatasetFieldMapping> properties = new LinkedHashMap<>();
-        properties.put("emp_no", new DatasetFieldMapping("ip", null)); // physical int64!
+        properties.put("emp_no", new DatasetFieldMapping("boolean", null)); // physical int64! -> boolean: no coercion
         properties.put("first_name", new DatasetFieldMapping("keyword", null));
         DatasetMapping mapping = new DatasetMapping(new DatasetMapping.Mappings(DatasetMapping.Dynamic.TRUE, properties));
         assertAcked(

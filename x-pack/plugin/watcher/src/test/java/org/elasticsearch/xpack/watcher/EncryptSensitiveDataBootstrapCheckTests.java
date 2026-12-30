@@ -22,7 +22,7 @@ public class EncryptSensitiveDataBootstrapCheckTests extends AbstractBootstrapCh
 
     public void testNoKeyInKeystore() {
         Settings settings = Settings.builder().put(Watcher.ENCRYPT_SENSITIVE_DATA_SETTING.getKey(), true).build();
-        assertTrue(CHECK.check(createTestContext(settings, null)).isFailure());
+        assertTrue(CHECK.check(createTestContext(settings)).isFailure());
     }
 
     public void testKeyInKeystore() {
@@ -32,7 +32,7 @@ public class EncryptSensitiveDataBootstrapCheckTests extends AbstractBootstrapCh
             .put(Watcher.ENCRYPT_SENSITIVE_DATA_SETTING.getKey(), true)
             .setSecureSettings(secureSettings)
             .build();
-        assertFalse(CHECK.check(createTestContext(settings, null)).isFailure());
+        assertFalse(CHECK.check(createTestContext(settings)).isFailure());
     }
 
 }

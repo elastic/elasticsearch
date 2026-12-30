@@ -23,6 +23,7 @@ module org.elasticsearch.xcore {
     requires org.apache.httpcomponents.core5.httpcore5;
     requires org.slf4j;
     requires com.ibm.icu;
+    requires transitive commons.math3;
     requires org.elasticsearch.exponentialhistogram;
     requires org.elasticsearch.logging;
 

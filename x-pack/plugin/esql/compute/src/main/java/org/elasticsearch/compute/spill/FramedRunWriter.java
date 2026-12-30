@@ -43,9 +43,20 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * once the record's bytes are in the stream, which is when the caller may drop its own reference to the source.
  * <p>
  * The chunk buffers are charged to {@code breaker} when the writer is created, which is the headroom a spilling operator
- * acquires lazily: a writer that exists never allocates under pressure. The index is bounded by the maxima and charged
- * as it grows. A failure, a cancellation or an oversized record poisons the writer: every later append and the finish
- * fail, the backend writer is aborted and the buffers and the index charge go back.
+ * acquires lazily: a writer that exists never allocates under pressure. That charge is the one this writer makes with a
+ * check, since the creation is the last point where a refusal costs nothing.
+ * <p>
+ * The index of an open run is counted but never refused: its growth while records are appended and its encoded copy at
+ * the finish are charged without a check. A record that is indexed has already moved more bytes out of its owner than
+ * its entry takes, and the run is what frees them, so a refusal there would fail the very spill that relieves the
+ * breaker, typically right after the trip that started it. What the breaker may be taken over its limit by is bounded:
+ * 16 bytes per record held, up to 32 right after the arrays double, plus 16 per record and per partition for the copy
+ * at the finish, all of it returned at the seal or when the writer fails. The maxima cap the records of one run, and so
+ * its index; they do not make it small. An owner whose records are not much larger than their entries has to coalesce
+ * them or roll its runs.
+ * <p>
+ * A failure, a cancellation or an oversized record poisons the writer: every later append and the finish fail, the
+ * backend writer is aborted and the buffers and the index charge go back.
  */
 public final class FramedRunWriter {
 
@@ -382,7 +393,8 @@ public final class FramedRunWriter {
                 if (released.get()) {
                     throw failedEarlier(failure == null ? new IllegalStateException("released") : failure);
                 }
-                breaker.addEstimateBytesAndMaybeBreak(add, "spill run index");
+                // counted, not refused: the record this entry is for has left its owner, see the class comment
+                breaker.addWithoutBreaking(add);
                 indexCharged += add;
             }
             offsets = Arrays.copyOf(offsets, grown);
@@ -406,8 +418,9 @@ public final class FramedRunWriter {
                 (long) partitionCount * FramedRunLayout.DIRECTORY_ENTRY_BYTES + (long) records * FramedRunLayout.INDEX_ENTRY_BYTES
                     + FramedRunLayout.INDEX_CRC_BYTES
             );
-            // the encoded index is one array; charged before it exists, returned once it has been appended
-            breaker.addEstimateBytesAndMaybeBreak(indexBytes, "spill run index encoding");
+            // the encoded index is one array; charged before it exists, returned once it has been appended. Without a
+            // check, like the index's growth: a run whose records are all in the stream is not refused its seal
+            breaker.addWithoutBreaking(indexBytes);
             try {
                 out.appendRaw(encodeIndex(partitionCount, indexBytes));
             } finally {

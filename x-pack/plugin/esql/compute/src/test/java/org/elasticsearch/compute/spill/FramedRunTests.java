@@ -12,6 +12,7 @@ import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
@@ -705,6 +706,57 @@ public class FramedRunTests extends ComputeTestCase {
                 assertArrayEquals(bytes, readRecord(cursor));
             }
             assertThat(readRecord(cursor), nullValue());
+        }
+        assertThat(breaker.getUsed(), equalTo(0L));
+        await(scope::close);
+    }
+
+    /**
+     * The index of an open run is counted, never refused: a writer whose breaker stands at its limit, as it does right
+     * after the trip that made its owner spill, still indexes every record, through the doublings of its index, and seals
+     * the run. What it takes over the limit is its index and the copy of it the seal encodes, and all of it goes back.
+     */
+    public void testAWriterWhoseBreakerIsAtItsLimitStillIndexesAndSeals() {
+        // with room for the reader's window and index once the owner's state is gone: the read back charges with a check
+        long limit = ByteSizeValue.ofKb(between(128, 512)).getBytes();
+        breaker = blockFactory(ByteSizeValue.ofBytes(limit)).breaker();
+        SpillScope scope = store.newScope("q", breaker);
+        FramedRunWriter writer = newWriter(scope, FramedRunMaxima.DEFAULT);
+        long buffers = breaker.getUsed();
+        assertThat("the buffers are charged at the creation, with a check", buffers, greaterThan(0L));
+        long ownerState = limit - buffers;
+        breaker.addEstimateBytesAndMaybeBreak(ownerState, "the owner's state");
+        expectThrows(CircuitBreakingException.class, () -> breaker.addEstimateBytesAndMaybeBreak(1, "one byte more"));
+
+        // at most 64 records stay inside the index's first slots and meet the limit only at the seal's copy
+        int count = randomBoolean() ? between(1, 64) : between(65, 1000);
+        int partitions = between(1, 3);
+        List<byte[]> expected = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            byte[] bytes = randomRecord(chunkSize);
+            append(writer, i % partitions, bytes);
+            expected.add(bytes);
+        }
+        // until it has delivered an append's completion the store accounts the chunk, which the exact figure excludes
+        awaitStoreIdle();
+        long indexGrowth = writer.indexBytesRetained() - 64L * FramedRunLayout.INDEX_ENTRY_BYTES;
+        assertThat("past its first slots the index doubled", indexGrowth, count <= 64 ? equalTo(0L) : greaterThan(0L));
+        assertThat("the index is counted on top of the limit", breaker.getUsed(), equalTo(limit + indexGrowth));
+
+        FramedRun run = await(writer::finish);
+        assertThat(run.records(), equalTo((long) count));
+        assertThat(writer.indexBytesRetained(), equalTo(0L));
+        assertThat("the index, its copy and the buffers went back", breaker.getUsed(), equalTo(ownerState));
+        breaker.addWithoutBreaking(-ownerState);
+        try (FramedRunReader reader = open(run, FramedRunMaxima.DEFAULT)) {
+            for (int p = 0; p < reader.partitions(); p++) {
+                try (FramedRunReader.RecordCursor cursor = reader.cursor(p)) {
+                    for (int i = p; i < count; i += partitions) {
+                        assertArrayEquals(expected.get(i), readRecord(cursor));
+                    }
+                    assertThat(readRecord(cursor), nullValue());
+                }
+            }
         }
         assertThat(breaker.getUsed(), equalTo(0L));
         await(scope::close);

@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/values.svg
-:alt: Embedded
+:alt: Syntax diagram for the VALUES function
 :class: text-center
 :::
+
+```esql
+VALUES(field)
+```
 
 
 :::{include} ../parameters/values.md

@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/st_ymin.svg
-:alt: Embedded
+:alt: Syntax diagram for the ST_YMIN function
 :class: text-center
 :::
+
+```esql
+ST_YMIN(point)
+```
 
 
 :::{include} ../parameters/st_ymin.md

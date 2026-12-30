@@ -29,6 +29,7 @@ import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Strings;
@@ -47,7 +48,6 @@ import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
-import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService;
 
 import java.util.HashMap;
@@ -58,8 +58,8 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
@@ -126,7 +126,7 @@ public class SplitSourceService {
     private final TimeValue deleteUnownedDelay;
     private volatile double maxConcurrentHandoffPercentage;
 
-    // Tracks source shard state machine that performs cleanup logic and moves source shard to DONE once all target shards are complete.
+    // State machine of each source shard that has a split in progress
     private final ConcurrentHashMap<IndexShard, SourceShardStateMachine> activeSourceShards = new ConcurrentHashMap<>();
 
     // ES-12460 for testing purposes, until pre-handoff logic (flush etc) is built out
@@ -146,7 +146,7 @@ public class SplitSourceService {
         if (stateMachine == null) {
             return false;
         }
-        return stateMachine.currentState instanceof SourceShardStateMachine.State.FirstFlush;
+        return stateMachine.isPreparingForHandoff();
     }
 
     public SplitSourceService(
@@ -333,16 +333,14 @@ public class SplitSourceService {
             throw new AlreadyClosedException("Split source shard " + sourceShardId + " is closed");
         }
 
-        final var request = new SplitRequestState(targetPrimaryTerm, task);
+        final var request = new SplitRequestState(targetPrimaryTerm, task, targetShardId, listener);
         var currentSplit = stateMachine.startRequest(request);
         if (currentSplit != null) {
             // The source shard is currently handling a split request. This can occur if the target shard failed and is recovering or was
             // relocated. The new target shard instance will repeatedly fail recovery until the current split request completes.
             if (targetPrimaryTerm >= currentSplit.targetPrimaryTerm) {
-                if (currentSplit.setUncancellable()) {
-                    // Cancel current split request as it is likely stale.
-                    taskManager.cancelTaskAndDescendants(currentSplit.task, "stale split request", false, ActionListener.noop());
-                }
+                // Cancel current split request as it is likely stale.
+                stateMachine.cancelRequest(currentSplit, "stale split request");
             }
             String message = String.format(
                 Locale.ROOT,
@@ -356,54 +354,6 @@ public class SplitSourceService {
             // We don't want to introduce a new exception type just for this case and `NoShardAvailableActionException` is fairly generic.
             throw new NoShardAvailableActionException(sourceShardId, message);
         }
-
-        final var abortSplit = new AtomicReference<Runnable>();
-        SubscribableListener.<PrimaryTermAndGeneration>newForked(l -> {
-            abortSplit.set(commitService.markSplitting(sourceShardId, targetShardId));
-            // Prevent copying later commits uploaded by a relocated shard
-            final var latestUploadedBcc = commitService.getLatestUploadedBcc(sourceShardId);
-            // A started shard should have recovered or uploaded a commit
-            if (latestUploadedBcc == null) {
-                l.onFailure(new IllegalStateException("no uploaded commit for source shard " + sourceShardId));
-                return;
-            }
-            l.onResponse(latestUploadedBcc.primaryTermAndGeneration());
-        }).<Releasable>andThen(clusterService.threadPool().generic(), null, (l, latestCommitToCopy) -> {
-            objectStoreService.copyShard(task, sourceShardId, targetShardId, latestCommitToCopy);
-            task.ensureNotCancelled();
-            prepareForHandoff(l, sourceShard, targetShardId, stateMachine, request);
-        })
-            .addListener(
-                listener.<Releasable>safeMap(
-                    permits -> new HandoffPreparation(
-                        sourceShardId,
-                        historyUuid(sourceShard.indexSettings().getIndexMetadata()),
-                        permits,
-                        stateMachine::handoffSucceeded
-                    )
-                ).delegateResponse((l, e) -> {
-                    final var abort = abortSplit.get();
-                    if (abort != null) {
-                        abort.run();
-                    }
-                    stateMachine.failRequest(request);
-
-                    // If this split was cancelled during preparation and before acquiring permits
-                    // (before `currentSplit.setUncancellable()`) it can be retried by the target shard,
-                    // and we return a retryable exception.
-                    if (e instanceof TaskCancelledException) {
-                        String message = String.format(
-                            Locale.ROOT,
-                            "Split [%s -> %s]. Split was cancelled on the source shard.",
-                            sourceShardId,
-                            targetShardId
-                        );
-                        l.onFailure(new NoShardAvailableActionException(sourceShardId, message));
-                    } else {
-                        l.onFailure(e);
-                    }
-                })
-            );
     }
 
     /**
@@ -420,88 +370,6 @@ public class SplitSourceService {
     public void setPreHandoffHook(Runnable preHandoffHook) {
         assert this.preHandoffHook == null;
         this.preHandoffHook = preHandoffHook;
-    }
-
-    /**
-     * Prepare to complete handoff to target shard
-     * Blocks indexing and flushes the source to synchronize the target with the latest changes,
-     * and turns off commit copying after the flush. Indexing will resume after the provided listener
-     * has completed.
-     * @param handoffListener A listener to be called when preparation has completed, to attempt the handoff itself.
-     *     It is responsible for releasing the provided releasable when it completes the handoff attempt.
-     * @param sourceShard the source shard of the split that is ready for handoff.
-     * @param targetShardId the shardId of the target of the split operation that is ready for handoff.
-     * @param stateMachine the state machine of the source shard.
-     * @param currentSplit the START_SPLIT request that is being processed, registered with `stateMachine`.
-     */
-    private void prepareForHandoff(
-        ActionListener<Releasable> handoffListener,
-        IndexShard sourceShard,
-        ShardId targetShardId,
-        SourceShardStateMachine stateMachine,
-        SplitRequestState currentSplit
-    ) {
-        // testing hook, to be removed
-        if (preHandoffHook != null) {
-            preHandoffHook.run();
-        }
-
-        // It is possible that `cancelSplits` cancels the state machine concurrently.
-        if (stateMachine.cancelled.get()) {
-            throw new AlreadyClosedException("Split source shard " + sourceShard.shardId() + " is closed");
-        }
-
-        logger.debug("preparing for handoff to {}", targetShardId);
-        SubscribableListener<Releasable> withPermits = SubscribableListener.<Void>newForked(
-            beginHandoff -> awaitHandoffSlot(currentSplit.task, beginHandoff, targetShardId)
-        )
-            .<Void>andThen(afterMutable -> sourceShard.ensureMutable(afterMutable, false, EsExecutors.DIRECT_EXECUTOR_SERVICE)).<
-                Engine.FlushResult>andThen(afterFirstFlush -> sourceShard.withEngine(engine -> {
-                    logger.debug("handoff: flushing {} for {} before acquiring permits", sourceShard.shardId(), targetShardId);
-                    // Similar to relocation, flush before blocking operations because we expect this to reduce the amount of work done by
-                    // the flush that happens while operations are blocked. NB the flush has force=false so may do nothing.
-                    // Start cancelling completing merges at this point so that they don't delay flush during handoff.
-                    stateMachine.advance(new SourceShardStateMachine.State.FirstFlush());
-                    engine.flush(/* force */ false, /* waitIfOngoing */ true, afterFirstFlush);
-                    return null;
-                }))
-            .<Releasable>andThen(acquiredPermits -> {
-                // Mark task as uncancellable before acquiring permits. Cancellation is for relocation, and once we've
-                // reached this point it is better to proceed to the end, in particular because it would complicate
-                // HandoffConvergenceObserver's logic. In principal we could remain cancellable all the way until
-                // we're about to actually send the handoff message but once we're acquiring permits we expect to
-                // be fairly quick anyway and prefer not to waste the work.
-                if (currentSplit.setUncancellable()) {
-                    stateMachine.split().withPermits(acquiredPermits);
-                } else {
-                    throw new TaskCancelledException("Split request was cancelled");
-                }
-            })
-            .andThen((afterSecondFlush, permits) -> {
-                // withEngine and flush can throw, and we don't want to leak permits if it does
-                try {
-                    sourceShard.withEngine(engine -> {
-                        logger.debug("handoff: flushing {} for {} after acquiring permits", sourceShard.shardId(), targetShardId);
-                        // Don't stop copying commits until anything outstanding has been flushed.
-                        engine.flush(/* force */ false, /* waitIfOngoing */ true, ActionListener.wrap(fr -> {
-                            // No commits need to be copied after the flush, but it is possible that some might be if the engine generates
-                            // commits spontaneously even though indexing permits are held. These are harmless to copy.
-                            logger.debug("handoff: stopping commit copy from {} to {}", sourceShard.shardId(), targetShardId);
-                            stopCopyingNewCommits(targetShardId);
-                            stateMachine.advance(new SourceShardStateMachine.State.ReadyForHandoff());
-                            afterSecondFlush.onResponse(permits);
-                        }, e -> {
-                            permits.close();
-                            afterSecondFlush.onFailure(e);
-                        }));
-                        return null;
-                    });
-                } catch (Exception e) {
-                    permits.close();
-                    afterSecondFlush.onFailure(e);
-                }
-            });
-        withPermits.addListener(handoffListener);
     }
 
     /**
@@ -553,7 +421,7 @@ public class SplitSourceService {
             long preHandoffCount = activeSourceShards.entrySet()
                 .stream()
                 .filter(entry -> entry.getKey().shardId().getIndex().equals(targetShardId.getIndex()))
-                .filter(entry -> entry.getValue().currentState instanceof SourceShardStateMachine.State.FirstFlush)
+                .filter(entry -> entry.getValue().isPreparingForHandoff())
                 .count();
             // A target in HANDOFF that is recovering again (e.g. after a failure) must not hold a slot since it may be queued behind a
             // recovery waiting for a slot. Only count targets that are active or initializing for the first time after HANDOFF, which keep
@@ -959,15 +827,33 @@ public class SplitSourceService {
     private class SplitRequestState {
         final long targetPrimaryTerm;
         final CancellableTask task;
+        final ShardId targetShardId;
+        // Completed by the state machine once the request is ready for handoff or has failed.
+        final ActionListener<HandoffPreparation> listener;
+        // Ends the split on the commit state that was marked splitting, see `StatelessCommitService#markSplitting`.
+        @Nullable
+        volatile Runnable abort;
         // Once we have begun acquiring permits, we should not cancel when the shard closes because it is difficult to reason about
         // whether we will need to wait for handoff before releasing them, e.g., if we've submitted a handoff request but then
         // relocation begins.
         // On permit acquisition or on task cancellation we set this to false if it is true, otherwise fail the operation.
         final AtomicBoolean cancellable = new AtomicBoolean(true);
 
-        SplitRequestState(long targetPrimaryTerm, CancellableTask task) {
+        SplitRequestState(
+            long targetPrimaryTerm,
+            CancellableTask task,
+            ShardId targetShardId,
+            ActionListener<HandoffPreparation> listener
+        ) {
             this.targetPrimaryTerm = targetPrimaryTerm;
             this.task = task;
+            this.targetShardId = targetShardId;
+            this.listener = listener;
+        }
+
+        @Override
+        public String toString() {
+            return "SplitRequestState{targetShardId=" + targetShardId + ", targetPrimaryTerm=" + targetPrimaryTerm + "}";
         }
 
         /**
@@ -1028,10 +914,6 @@ public class SplitSourceService {
         // Read without lock.
         private volatile State currentState;
 
-        // Set while state is `CopyingCommits` or `FirstFlush`, guarded by `this`.
-        @Nullable
-        private SplitRequestState activeRequest;
-
         private SourceShardStateMachine(IndexShard indexShard, State initialState) {
             this.indexShard = indexShard;
 
@@ -1051,8 +933,9 @@ public class SplitSourceService {
             if (cancelled.get()) {
                 throw new AlreadyClosedException("Split source shard " + indexShard.shardId() + " is closed");
             }
-            if (activeRequest != null) {
-                return activeRequest;
+            final var inFlight = currentRequest();
+            if (inFlight != null) {
+                return inFlight;
             }
             if (isPastHandoff()) {
                 // The handoff already succeeded, this is retryable for the target
@@ -1066,63 +949,63 @@ public class SplitSourceService {
                     )
                 );
             }
-            assert currentState instanceof State.Idle || currentState instanceof State.ReadyForHandoff : currentState;
-            activeRequest = request;
-            advance(new State.CopyingCommits());
+            advance(new State.CopyingCommits(request));
             return null;
-        }
-
-        // Finishes a split request that failed before finishing preparing for handoff.
-        synchronized void failRequest(SplitRequestState request) {
-            if (cancelled.get() || activeRequest != request) {
-                return;
-            }
-            activeRequest = null;
-            var currentSplit = getSplit(clusterService.state(), indexShard.shardId().getIndex());
-            advance(currentSplit == null ? new State.Idle() : initialState(currentSplit, indexShard.shardId().getId()));
         }
 
         // Target reached HANDOFF
         synchronized void handoffSucceeded() {
-            // Don't abandon an active split request.
-            if (cancelled.get() == false && activeRequest == null && isPastHandoff() == false) {
+            // Don't abandon a request that is being processed.
+            if (cancelled.get() == false && (currentState instanceof State.Idle || currentState instanceof State.ReadyForHandoff)) {
                 advance(new State.MonitoringTargetShards());
             }
         }
 
         boolean isPastHandoff() {
-            return newStateToValidCurrentStates.get(State.Idle.class).contains(currentState.getClass()) == false;
+            return currentState instanceof State.PreHandoff == false;
+        }
+
+        boolean isPreparingForHandoff() {
+            final var state = currentState;
+            return state instanceof State.FirstFlush || state instanceof State.AcquiringPermits || state instanceof State.SecondFlush;
+        }
+
+        @Nullable
+        private SplitRequestState currentRequest() {
+            return currentState instanceof State.ProcessingRequest processing ? processing.request() : null;
         }
 
         void cancel() {
             final SplitRequestState request;
             synchronized (this) {
                 cancelled.set(true);
-                request = activeRequest;
+                request = currentRequest();
             }
 
             // Cancel an ongoing split request if one is running.
-            if (request != null && request.setUncancellable()) {
-                logger.info("cancelling split from {} because the shard is closed", indexShard.shardId());
-                taskManager.cancelTaskAndDescendants(request.task, "source shard closed", false, ActionListener.noop());
+            if (request != null) {
+                cancelRequest(request, "source shard closed");
+            }
+        }
+
+        // Source machine will handle task failure and transition to `RequestFailed`.
+        void cancelRequest(SplitRequestState request, String reason) {
+            if (request.setUncancellable()) {
+                logger.info("cancelling split from {}: {}", indexShard.shardId(), reason);
+                taskManager.cancelTaskAndDescendants(request.task, reason, false, ActionListener.noop());
             }
         }
 
         // It is important to share the instance of `Split` between all target shards - that's how it is designed.
         public Split split() {
-            // This should only be used while preparing for handoff.
-            assert currentState instanceof State.FirstFlush;
+            // This should only be used while acquiring permits for handoff.
+            assert currentState instanceof State.AcquiringPermits;
 
             return split;
         }
 
-        synchronized void advance(State newState) {
+        private synchronized void advance(State newState) {
             validateStateTransition(newState);
-            if (newState instanceof State.ReadyForHandoff) {
-                activeRequest = null;
-            }
-            assert (activeRequest != null) == (newState instanceof State.CopyingCommits || newState instanceof State.FirstFlush)
-                : "active request " + activeRequest + " does not match state " + newState;
             this.currentState = newState;
 
             logStateTransition(newState);
@@ -1133,16 +1016,177 @@ public class SplitSourceService {
             clusterService.threadPool().generic().submit(() -> advanceInternal(newState));
         }
 
+        // Advance to next state upon completing listener or `RequestFailed` upon failure.
+        private <T> void runStep(SplitRequestState request, Function<T, State> next, CheckedConsumer<ActionListener<T>, Exception> step) {
+            ActionListener.run(
+                ActionListener.wrap(result -> advance(next.apply(result)), e -> advance(new State.RequestFailed(request, e))),
+                step::accept
+            );
+        }
+
+        private void copyCommits(SplitRequestState request) {
+            this.<Void>runStep(request, v -> new State.AwaitingHandoffSlot(request), l -> {
+                final var sourceShardId = indexShard.shardId();
+                request.abort = commitService.markSplitting(sourceShardId, request.targetShardId);
+                // Prevent copying later commits uploaded by a relocated shard
+                final var latestUploadedBcc = commitService.getLatestUploadedBcc(sourceShardId);
+                // A started shard should have recovered or uploaded a commit
+                if (latestUploadedBcc == null) {
+                    throw new IllegalStateException("no uploaded commit for source shard " + sourceShardId);
+                }
+                objectStoreService.copyShard(
+                    request.task,
+                    sourceShardId,
+                    request.targetShardId,
+                    latestUploadedBcc.primaryTermAndGeneration()
+                );
+                request.task.ensureNotCancelled();
+                l.onResponse(null);
+            });
+        }
+
+        private void waitForHandoffSlot(SplitRequestState request) {
+            this.<Void>runStep(request, v -> new State.FirstFlush(request), l -> {
+                // testing hook, to be removed
+                if (preHandoffHook != null) {
+                    preHandoffHook.run();
+                }
+
+                // It is possible that `cancelSplits` cancels the state machine concurrently.
+                if (cancelled.get()) {
+                    throw new AlreadyClosedException("Split source shard " + indexShard.shardId() + " is closed");
+                }
+
+                logger.debug("preparing for handoff to {}", request.targetShardId);
+                awaitHandoffSlot(
+                    request.task,
+                    l.delegateFailure(
+                        (delegate, ignored) -> indexShard.ensureMutable(delegate, false, EsExecutors.DIRECT_EXECUTOR_SERVICE)
+                    ),
+                    request.targetShardId
+                );
+            });
+        }
+
+        private void firstFlush(SplitRequestState request) {
+            this.<Engine.FlushResult>runStep(request, flushed -> new State.AcquiringPermits(request), l -> indexShard.withEngine(engine -> {
+                logger.debug("handoff: flushing {} for {} before acquiring permits", indexShard.shardId(), request.targetShardId);
+                // Similar to relocation, flush before blocking operations because we expect this to reduce the amount of work done by
+                // the flush that happens while operations are blocked. NB the flush has force=false so may do nothing.
+                // Start cancelling completing merges at this point so that they don't delay flush during handoff.
+                engine.flush(/* force */ false, /* waitIfOngoing */ true, l);
+                return null;
+            }));
+        }
+
+        private void acquirePermits(SplitRequestState request) {
+            this.<Releasable>runStep(request, permits -> new State.SecondFlush(request, permits), l -> {
+                // Mark task as uncancellable before acquiring permits. Cancellation is for relocation, and once we've
+                // reached this point it is better to proceed to the end, in particular because it would complicate
+                // HandoffConvergenceObserver's logic. In principal we could remain cancellable all the way until
+                // we're about to actually send the handoff message but once we're acquiring permits we expect to
+                // be fairly quick anyway and prefer not to waste the work.
+                if (request.setUncancellable() == false) {
+                    throw new TaskCancelledException("Split request was cancelled");
+                }
+                split().withPermits(l);
+            });
+        }
+
+        private void secondFlush(SplitRequestState request, Releasable permits) {
+            // withEngine and flush can throw, and we don't want to leak permits if it does
+            try {
+                indexShard.withEngine(engine -> {
+                    logger.debug("handoff: flushing {} for {} after acquiring permits", indexShard.shardId(), request.targetShardId);
+                    // Don't stop copying commits until anything outstanding has been flushed.
+                    engine.flush(/* force */ false, /* waitIfOngoing */ true, ActionListener.wrap(flushed -> {
+                        // No commits need to be copied after the flush, but it is possible that some might be if the engine generates
+                        // commits spontaneously even though indexing permits are held. These are harmless to copy.
+                        logger.debug("handoff: stopping commit copy from {} to {}", indexShard.shardId(), request.targetShardId);
+                        stopCopyingNewCommits(request.targetShardId);
+                        advance(new State.ReadyForHandoff(request, permits));
+                    }, e -> {
+                        permits.close();
+                        advance(new State.RequestFailed(request, e));
+                    }));
+                    return null;
+                });
+            } catch (Exception e) {
+                permits.close();
+                advance(new State.RequestFailed(request, e));
+            }
+        }
+
+        /// Hands the permits over to the listener of the request, which performs the handoff and releases them.
+        private void readyForHandoff(SplitRequestState request, Releasable permits) {
+            final HandoffPreparation handoffPreparation;
+            try {
+                handoffPreparation = new HandoffPreparation(
+                    indexShard.shardId(),
+                    historyUuid(indexShard.indexSettings().getIndexMetadata()),
+                    permits,
+                    this::handoffSucceeded
+                );
+            } catch (Exception e) {
+                permits.close();
+                request.listener.onFailure(e);
+                return;
+            }
+            request.listener.onResponse(handoffPreparation);
+        }
+
+        private void requestFailed(SplitRequestState request, Exception e) {
+            try {
+                final var abort = request.abort;
+                if (abort != null) {
+                    abort.run();
+                }
+                if (cancelled.get() == false) {
+                    var currentSplit = getSplit(clusterService.state(), indexShard.shardId().getIndex());
+                    advance(currentSplit == null ? new State.Idle() : initialState(currentSplit, indexShard.shardId().getId()));
+                }
+            } finally {
+                // If this split was cancelled during preparation and before acquiring permits
+                // (before `setUncancellable()`) it can be retried by the target shard, and we return a retryable exception.
+                if (e instanceof TaskCancelledException) {
+                    String message = String.format(
+                        Locale.ROOT,
+                        "Split [%s -> %s]. Split was cancelled on the source shard.",
+                        indexShard.shardId(),
+                        request.targetShardId
+                    );
+                    request.listener.onFailure(new NoShardAvailableActionException(indexShard.shardId(), message));
+                } else {
+                    request.listener.onFailure(e);
+                }
+            }
+        }
+
         private void advanceInternal(State newState) {
             switch (newState) {
                 case State.Idle ignored -> {
+                    // Waits for a START_SPLIT request, see `startRequest`.
                 }
-                // The states leading up to handoff are driven by the `SubscribableListener` chain in `prepareForHandoff`.
-                case State.CopyingCommits ignored -> {
+                case State.CopyingCommits copyingCommits -> {
+                    copyCommits(copyingCommits.request());
                 }
-                case State.FirstFlush ignored -> {
+                case State.AwaitingHandoffSlot awaitingHandoffSlot -> {
+                    waitForHandoffSlot(awaitingHandoffSlot.request());
                 }
-                case State.ReadyForHandoff ignored -> {
+                case State.FirstFlush firstFlush -> {
+                    firstFlush(firstFlush.request());
+                }
+                case State.AcquiringPermits acquiringPermits -> {
+                    acquirePermits(acquiringPermits.request());
+                }
+                case State.SecondFlush secondFlush -> {
+                    secondFlush(secondFlush.request(), secondFlush.permits());
+                }
+                case State.ReadyForHandoff readyForHandoff -> {
+                    readyForHandoff(readyForHandoff.request(), readyForHandoff.permits());
+                }
+                case State.RequestFailed requestFailed -> {
+                    requestFailed(requestFailed.request(), requestFailed.exception());
                 }
                 case State.MonitoringTargetShards ignored -> {
                     monitorTargetShardsState();
@@ -1227,22 +1271,32 @@ public class SplitSourceService {
 
         private static final Map<Class<? extends State>, Set<Class<? extends State>>> newStateToValidCurrentStates = new HashMap<>() {
             {
-                put(
-                    State.Idle.class,
-                    Set.of(State.Idle.class, State.CopyingCommits.class, State.FirstFlush.class, State.ReadyForHandoff.class)
-                );
+                put(State.Idle.class, Set.of(State.Idle.class, State.RequestFailed.class));
                 // Can go `ReadyForHandoff` -> `CopyingCommits` due to retries, see `startRequest`.
                 put(State.CopyingCommits.class, Set.of(State.Idle.class, State.ReadyForHandoff.class));
-                put(State.FirstFlush.class, Set.of(State.CopyingCommits.class));
-                put(State.ReadyForHandoff.class, Set.of(State.FirstFlush.class));
+                put(State.AwaitingHandoffSlot.class, Set.of(State.CopyingCommits.class));
+                put(State.FirstFlush.class, Set.of(State.AwaitingHandoffSlot.class));
+                put(State.AcquiringPermits.class, Set.of(State.FirstFlush.class));
+                put(State.SecondFlush.class, Set.of(State.AcquiringPermits.class));
+                put(State.ReadyForHandoff.class, Set.of(State.SecondFlush.class));
+                put(
+                    State.RequestFailed.class,
+                    Set.of(
+                        State.CopyingCommits.class,
+                        State.AwaitingHandoffSlot.class,
+                        State.FirstFlush.class,
+                        State.AcquiringPermits.class,
+                        State.SecondFlush.class
+                    )
+                );
                 // Can go Failed -> MonitoringTargetShards due to retries.
+                // A request that fails can find that a handoff succeeded in the meantime, see `requestFailed`.
                 put(
                     State.MonitoringTargetShards.class,
                     Set.of(
                         State.Idle.class,
-                        State.CopyingCommits.class,
-                        State.FirstFlush.class,
                         State.ReadyForHandoff.class,
+                        State.RequestFailed.class,
                         State.MonitoringTargetShards.class,
                         State.Failed.class
                     )
@@ -1255,15 +1309,41 @@ public class SplitSourceService {
             }
         };
 
-        sealed interface State permits State.Idle, State.CopyingCommits, State.FirstFlush, State.ReadyForHandoff,
-            State.MonitoringTargetShards, State.TargetShardsDone, State.ReadyForCleanup, State.CleanupComplete, State.Done, State.Failed {
-            record Idle() implements State {}
+        sealed interface State permits State.PreHandoff, State.MonitoringTargetShards, State.TargetShardsDone, State.ReadyForCleanup,
+            State.CleanupComplete, State.Done, State.Failed {
 
-            record CopyingCommits() implements State {}
+            sealed interface PreHandoff extends State permits Idle, ProcessingRequest, ReadyForHandoff {}
 
-            record FirstFlush() implements State {}
+            sealed interface ProcessingRequest extends PreHandoff permits CopyingCommits, AwaitingHandoffSlot, FirstFlush, AcquiringPermits,
+                SecondFlush, RequestFailed {
+                SplitRequestState request();
+            }
 
-            record ReadyForHandoff() implements State {}
+            record Idle() implements PreHandoff {}
+
+            record CopyingCommits(SplitRequestState request) implements ProcessingRequest {}
+
+            record AwaitingHandoffSlot(SplitRequestState request) implements ProcessingRequest {}
+
+            record FirstFlush(SplitRequestState request) implements ProcessingRequest {}
+
+            record AcquiringPermits(SplitRequestState request) implements ProcessingRequest {}
+
+            record SecondFlush(SplitRequestState request, Releasable permits) implements ProcessingRequest {
+                @Override
+                public String toString() {
+                    return "SecondFlush[request=" + request + "]";
+                }
+            }
+
+            record RequestFailed(SplitRequestState request, Exception exception) implements ProcessingRequest {}
+
+            record ReadyForHandoff(SplitRequestState request, Releasable permits) implements PreHandoff {
+                @Override
+                public String toString() {
+                    return "ReadyForHandoff[request=" + request + "]";
+                }
+            }
 
             record MonitoringTargetShards() implements State {}
 

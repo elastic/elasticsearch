@@ -633,8 +633,15 @@ public abstract class TransportReplicationAction<
                 }
 
                 assert primaryShardReference.indexShard.isPrimaryMode();
+                // set before releasing the primary permit so the shard cannot relocate before the work-pending flag is visible
+                setPostPrimaryPermitWorkPending(replicationTask, true);
                 primaryShardReference.close(); // release shard operation lock before responding to caller
-                result.runAfterPrimaryPermitReleased(listener.delegateFailure((l, ignored) -> l.onResponse(response)));
+                result.runAfterPrimaryPermitReleased(
+                    ActionListener.runAfter(
+                        listener.delegateFailure((l, ignored) -> l.onResponse(response)),
+                        () -> setPostPrimaryPermitWorkPending(replicationTask, false)
+                    )
+                );
             }, e -> {
                 Releasables.closeWhileHandlingException(primaryShardReference);
                 listener.onFailure(e);
@@ -1678,6 +1685,12 @@ public abstract class TransportReplicationAction<
     static void setPhase(ReplicationTask task, String phase) {
         if (task != null) {
             task.setPhase(phase);
+        }
+    }
+
+    private static void setPostPrimaryPermitWorkPending(ReplicationTask task, boolean pending) {
+        if (task != null) {
+            task.setPostPrimaryPermitWorkPending(pending);
         }
     }
 }

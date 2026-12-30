@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/categorize.svg
-:alt: Embedded
+:alt: Syntax diagram for the CATEGORIZE function
 :class: text-center
 :::
+
+```esql
+CATEGORIZE(field[, options])
+```
 
 
 :::{include} ../parameters/categorize.md

@@ -36,6 +36,12 @@ import org.elasticsearch.indices.breaker.CircuitBreakerMetrics;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.telemetry.InstrumentType;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.RecordingMeterRegistry;
+import org.elasticsearch.telemetry.metric.LongCounter;
+import org.elasticsearch.telemetry.metric.LongHistogram;
+import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.junit.annotations.TestLogging;
@@ -87,6 +93,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalException.Condition;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalObjectChangedException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
@@ -173,6 +180,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
@@ -5986,18 +5994,133 @@ public class ExternalSourceResolverTests extends ESTestCase {
         long refusingCacheBytes = (3 * entryBytes - 1) * 5;
         long admittingCacheBytes = (3 * entryBytes) * 5;
 
+        long[] refusing = gatherStatsWithCacheBytes(refusingCacheBytes);
         assertEquals(
             "one byte under the boundary admission refuses from the anchor, so nothing is retained and the gather stops at 1",
-            1,
-            gatherReadsWithCacheBytes(refusingCacheBytes)
+            1L,
+            refusing[0]
         );
+        // The node metrics carry the same verdict: one refusal, and a gather that resolved only the anchor's slot.
+        assertEquals("the gather resolved only the anchor", 1L, refusing[3]);
+        assertEquals("the refusal reaches the node registry", 1L, refusing[4]);
+        long[] admitting = gatherStatsWithCacheBytes(admittingCacheBytes);
         // Three, not four: both resolves here are cacheable, so the anchor is served from the schema cache
         // inside the stats loop and only the two non-anchor files are read. Four is the non-cacheable shape.
-        assertEquals(
-            "exactly at the boundary admission admits, so the fan-out completes and warms the rail",
-            3,
-            gatherReadsWithCacheBytes(admittingCacheBytes)
-        );
+        assertEquals("exactly at the boundary admission admits, so the fan-out completes and warms the rail", 3L, admitting[0]);
+        assertEquals("an admitted gather resolves every listed file", 3L, admitting[3]);
+        assertEquals("and records no refusal", 0L, admitting[4]);
+    }
+
+    /**
+     * A refused gather that then fails records the refusal once and no resolved-file sample. Admission refuses at
+     * the first miss, before {@code c}'s read fails: under {@code union_by_name} every file is needed, so the
+     * resolve fails with the read's error; under {@code first_file_wins}, row counts keep the fold live and the
+     * failed statistics gather only leaves the aggregate incomplete.
+     */
+    public void testRefusedGatherThatFailsRecordsOnlyTheRefusal() throws Exception {
+        long entryBytes = ndEntryBytes();
+        Map<String, Long> rowCounts = Map.of(ND_FILES.get(0), 1L, ND_FILES.get(1), 1L, ND_FILES.get(2), 1L);
+        for (FormatReader.SchemaResolution mode : List.of(
+            FormatReader.SchemaResolution.UNION_BY_NAME,
+            FormatReader.SchemaResolution.FIRST_FILE_WINS
+        )) {
+            try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(ndCacheSettings(entryBytes * 5))) {
+                RecordingMeterRegistry meterRegistry = new RecordingMeterRegistry();
+                PlainActionFuture<ExternalSourceResolution> future = resolveNd(
+                    ndResolver(cacheService, ND_FILES.get(2), rowCounts, new AtomicInteger(), meterRegistry),
+                    mode
+                );
+                if (mode == FormatReader.SchemaResolution.UNION_BY_NAME) {
+                    // The read's own failure, as the client sees it: its type, without the message, which may name the location.
+                    Exception e = expectThrows(IllegalArgumentException.class, () -> future.actionGet(SAFE_AWAIT_TIMEOUT));
+                    assertThat(e.getMessage(), containsString("(IllegalArgumentException)"));
+                } else {
+                    assertNotNull(soleResolvedSource(safeGet(future), ND_GLOB));
+                    assertEquals(1L, cacheService.usageStats().get("stats_aggregate.incomplete"));
+                }
+                assertEquals(mode.toString(), 1L, ndFanOutRefusals(meterRegistry));
+                assertThat(mode.toString(), ndFilesResolved(meterRegistry), empty());
+            }
+        }
+    }
+
+    /** A warm gather resolves every file from the schema cache: the files resolved are not storage requests. */
+    public void testWarmGatherResolvesEveryFileWithoutReads() throws Exception {
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(ndCacheSettings(1024L * 1024L))) {
+            RecordingMeterRegistry meterRegistry = new RecordingMeterRegistry();
+            AtomicInteger reads = new AtomicInteger();
+            ExternalSourceResolver resolver = ndResolver(cacheService, null, Map.of(), reads, meterRegistry);
+            for (int pass = 0; pass < 2; pass++) {
+                assertNotNull(soleResolvedSource(safeGet(resolveNd(resolver)), ND_GLOB));
+            }
+            assertEquals("only the cold pass reads", 3, reads.get());
+            assertEquals(List.of(3L, 3L), ndFilesResolved(meterRegistry).stream().map(Measurement::getLong).toList());
+        }
+    }
+
+    /** Telemetry that throws on every record cannot fail a gather, refused or not, nor keep it from completing its work. */
+    public void testThrowingTelemetryDoesNotFailTheGather() throws Exception {
+        long entryBytes = ndEntryBytes();
+        for (boolean refused : new boolean[] { true, false }) {
+            long cacheBytes = refused ? (3 * entryBytes - 1) * 5 : 1024L * 1024L;
+            try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(ndCacheSettings(cacheBytes))) {
+                ExternalSourceResolver resolver = ndResolver(cacheService, null, Map.of(), new AtomicInteger(), throwingMeterRegistry());
+                assertNotNull(soleResolvedSource(safeGet(resolveNd(resolver)), ND_GLOB));
+                Map<String, Object> stats = cacheService.usageStats();
+                assertEquals(refused ? 1L : 0L, stats.get("schema_fan_out.refused"));
+                assertEquals("the anchor alone, or every file", refused ? 1L : 3L, ((Number) stats.get("schema_cache.count")).longValue());
+            }
+        }
+    }
+
+    /** A registry whose every instrument throws on record. */
+    private static RecordingMeterRegistry throwingMeterRegistry() {
+        return new RecordingMeterRegistry() {
+            @Override
+            protected LongCounter buildLongCounter(String name, String description, String unit) {
+                return new LongCounter() {
+                    @Override
+                    public void increment() {
+                        throw new IllegalStateException("boom");
+                    }
+
+                    @Override
+                    public void incrementBy(long inc) {
+                        throw new IllegalStateException("boom");
+                    }
+
+                    @Override
+                    public void incrementBy(long inc, Map<String, Object> attributes) {
+                        throw new IllegalStateException("boom");
+                    }
+
+                    @Override
+                    public String getName() {
+                        return name;
+                    }
+                };
+            }
+
+            @Override
+            protected LongHistogram buildLongHistogram(String name, String description, String unit) {
+                return new LongHistogram() {
+                    @Override
+                    public void record(long value) {
+                        throw new IllegalStateException("boom");
+                    }
+
+                    @Override
+                    public void record(long value, Map<String, Object> attributes) {
+                        throw new IllegalStateException("boom");
+                    }
+
+                    @Override
+                    public String getName() {
+                        return name;
+                    }
+                };
+            }
+        };
     }
 
     /**
@@ -6565,49 +6688,86 @@ public class ExternalSourceResolverTests extends ESTestCase {
         return new ExternalSourceResolver(metadataReadExecutor, module, Settings.EMPTY, cacheService, null, concurrency, null);
     }
 
-    /** Three ndjson files, no row counts (dead fold), strict policy, at the given total cache size. */
-    private int gatherReadsWithCacheBytes(long cacheBytes) throws Exception {
-        return (int) gatherStatsWithCacheBytes(cacheBytes)[0];
-    }
-
     /**
-     * {@code {reads, schema_cache.count, schema_cache.weight_bytes}} after one resolve of the three-file
-     * fixture at the given cache size. The weight is what lets a caller derive the real boundary instead of
+     * {@code {reads, schema_cache.count, schema_cache.weight_bytes, metadata_files_resolved, schema_fan_out.refused}}
+     * after one resolve of the three-file fixture (three ndjson files, no row counts, so a dead fold) at the given
+     * cache size; the last two are read from the node meter registry. The weight is what lets a caller derive the real boundary instead of
      * guessing at it; see {@link #testTheStopFiresOnlyOnceTheSchemaBudgetIsExceeded}.
      */
     private long[] gatherStatsWithCacheBytes(long cacheBytes) throws Exception {
-        Settings settings = Settings.builder()
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(ndCacheSettings(cacheBytes))) {
+            AtomicInteger reads = new AtomicInteger();
+            RecordingMeterRegistry meterRegistry = new RecordingMeterRegistry();
+            assertNotNull(
+                soleResolvedSource(resolveNd(ndResolver(cacheService, null, Map.of(), reads, meterRegistry)).actionGet(), ND_GLOB)
+            );
+            Map<String, Object> stats = cacheService.usageStats();
+            List<Measurement> resolved = ndFilesResolved(meterRegistry);
+            assertThat("one gather, one sample", resolved, hasSize(1));
+            return new long[] {
+                reads.get(),
+                ((Number) stats.get("schema_cache.count")).longValue(),
+                ((Number) stats.get("schema_cache.weight_bytes")).longValue(),
+                resolved.get(0).getLong(),
+                ndFanOutRefusals(meterRegistry) };
+        }
+    }
+
+    /** The schema-cache weight of one file of the fixture, read back from an admitted gather. */
+    private long ndEntryBytes() throws Exception {
+        long[] probe = gatherStatsWithCacheBytes(1024L * 1024L);
+        return probe[2] / probe[1];
+    }
+
+    private static final String ND_GLOB = "s3://bucket/nd/*.ndjson";
+    private static final List<String> ND_FILES = List.of("s3://bucket/nd/a.ndjson", "s3://bucket/nd/b.ndjson", "s3://bucket/nd/c.ndjson");
+
+    private static Settings ndCacheSettings(long cacheBytes) {
+        return Settings.builder()
             .put("esql.external.cache.size", cacheBytes + "b")
             .put("esql.external.cache.enabled", true)
             .put("esql.external.cache.listing.ttl", "30s")
             .build();
-        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(settings)) {
-            String glob = "s3://bucket/nd/*.ndjson";
-            String a = "s3://bucket/nd/a.ndjson", b = "s3://bucket/nd/b.ndjson", c = "s3://bucket/nd/c.ndjson";
-            List<DatasetField> schema = List.of(attr("x", DataType.LONG));
-            Map<String, List<DatasetField>> schemas = Map.of(a, schema, b, schema, c, schema);
-            List<StorageEntry> listing = List.of(entry(a, 100), entry(b, 200), entry(c, 300));
-            StubStorageProvider provider = new StubStorageProvider(Map.of("s3://bucket/nd/", listing), schemas);
-            AtomicInteger reads = new AtomicInteger();
-            ExternalSourceResolver resolver = ndjsonPromiseResolver(provider, schemas, Map.of(), cacheService, reads);
+    }
 
-            PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
-            resolvePaths(
-                resolver,
-                List.of(glob),
-                Map.of(glob, new HashMap<>(configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS))),
-                null,
-                null,
-                Set.of(glob),
-                future
-            );
-            assertNotNull(soleResolvedSource(future.actionGet(), glob));
-            Map<String, Object> stats = cacheService.usageStats();
-            return new long[] {
-                reads.get(),
-                ((Number) stats.get("schema_cache.count")).longValue(),
-                ((Number) stats.get("schema_cache.weight_bytes")).longValue() };
-        }
+    /** A resolver over {@link #ND_FILES}, ndjson files of one long column, {@code unreadable} (if any) failing its metadata read. */
+    private ExternalSourceResolver ndResolver(
+        ExternalSourceCacheService cacheService,
+        @Nullable String unreadable,
+        Map<String, Long> rowCounts,
+        AtomicInteger reads,
+        MeterRegistry meterRegistry
+    ) {
+        List<DatasetField> schema = List.of(attr("x", DataType.LONG));
+        Map<String, List<DatasetField>> schemas = Map.of(ND_FILES.get(0), schema, ND_FILES.get(1), schema, ND_FILES.get(2), schema);
+        List<StorageEntry> listing = List.of(entry(ND_FILES.get(0), 100), entry(ND_FILES.get(1), 200), entry(ND_FILES.get(2), 300));
+        StubStorageProvider provider = new StubStorageProvider(Map.of("s3://bucket/nd/", listing), schemas);
+        Map<String, List<DatasetField>> readable = new HashMap<>(schemas);
+        readable.remove(unreadable);
+        return ndjsonPromiseResolver(provider, readable, rowCounts, cacheService, reads, meterRegistry);
+    }
+
+    private PlainActionFuture<ExternalSourceResolution> resolveNd(ExternalSourceResolver resolver) {
+        return resolveNd(resolver, FormatReader.SchemaResolution.FIRST_FILE_WINS);
+    }
+
+    private PlainActionFuture<ExternalSourceResolution> resolveNd(ExternalSourceResolver resolver, FormatReader.SchemaResolution mode) {
+        PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+        resolvePaths(resolver, List.of(ND_GLOB), Map.of(ND_GLOB, new HashMap<>(configFor(mode))), null, null, Set.of(ND_GLOB), future);
+        return future;
+    }
+
+    private static List<Measurement> ndFilesResolved(RecordingMeterRegistry meterRegistry) {
+        return meterRegistry.getRecorder()
+            .getMeasurements(InstrumentType.LONG_HISTOGRAM, ExternalSourceMetrics.DISCOVERY_METADATA_FILES_RESOLVED);
+    }
+
+    private static long ndFanOutRefusals(RecordingMeterRegistry meterRegistry) {
+        return meterRegistry.getRecorder()
+            .getMeasurements(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.DISCOVERY_SCHEMA_FAN_OUT_REFUSED_TOTAL)
+            .stream()
+            .mapToLong(Measurement::getLong)
+            .sum();
     }
 
     /**
@@ -6899,6 +7059,17 @@ public class ExternalSourceResolverTests extends ESTestCase {
         ExternalSourceCacheService cacheService,
         AtomicInteger metadataReadCounter
     ) {
+        return ndjsonPromiseResolver(storageProvider, schemasByPath, rowCountsByPath, cacheService, metadataReadCounter, null);
+    }
+
+    private ExternalSourceResolver ndjsonPromiseResolver(
+        StorageProvider storageProvider,
+        Map<String, List<DatasetField>> schemasByPath,
+        Map<String, Long> rowCountsByPath,
+        ExternalSourceCacheService cacheService,
+        AtomicInteger metadataReadCounter,
+        @Nullable MeterRegistry meterRegistry
+    ) {
         StubFormatReaderWithStats reader = new StubFormatReaderWithStats(schemasByPath, rowCountsByPath, metadataReadCounter) {
             @Override
             public String formatName() {
@@ -6971,7 +7142,11 @@ public class ExternalSourceResolverTests extends ESTestCase {
             blockFactory,
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
             new DataSourceCredentials(ENCRYPTION_SERVICE),
-            () -> false
+            () -> false,
+            null,
+            null,
+            null,
+            meterRegistry
         );
         return new ExternalSourceResolver(EsExecutors.DIRECT_EXECUTOR_SERVICE, module, Settings.EMPTY, cacheService);
     }

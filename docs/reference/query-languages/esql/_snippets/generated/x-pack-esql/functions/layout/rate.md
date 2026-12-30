@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/rate.svg
-:alt: Embedded
+:alt: Syntax diagram for the RATE function
 :class: text-center
 :::
+
+```esql
+RATE(field[, window])
+```
 
 
 :::{include} ../parameters/rate.md

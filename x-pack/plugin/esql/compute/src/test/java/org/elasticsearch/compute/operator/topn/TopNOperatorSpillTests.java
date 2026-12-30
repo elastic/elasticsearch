@@ -36,6 +36,7 @@ import org.hamcrest.Matcher;
 import org.junit.After;
 import org.junit.Before;
 
+import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -802,6 +803,111 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
             }
         } finally {
             Releasables.close(expected);
+            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+            store.shutdown(shutdown);
+            shutdown.get(30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * The store refuses the run's headroom, the writer of its first segment: the run never switches, every value stays
+     * in memory and the query answers as one that never spills, the refusal being no failure of a query that fits.
+     */
+    public void testAHeadroomRefusedByTheStoreStillAnswersResident() throws Exception {
+        int rows = between(300, 900);
+        long[] keys = uniqueKeys(rows);
+        BytesRef[] values = randomValues(rows, 200, 400);
+        List<Page> expected = runResident(keys, values, rows, true, 100, null);
+        MemorySpillStore store = new MemorySpillStore(
+            MemorySpillStore.Completion.INLINE,
+            null,
+            Long.MAX_VALUE,
+            "test.spill",
+            new Random(randomLong())
+        );
+        store.setFailureInjection(op -> op.equals("createWriter") ? new IOException("no room for a writer") : null);
+        try {
+            DriverContext ctx = spillingDriverContext(ByteSizeValue.ofBytes(1), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+            TopNOperator op = factory(rows, true, 100, null).get(ctx);
+            List<Page> actual = new TestDriverRunner().builder(ctx).input(input(ctx.blockFactory(), keys, values, 100)).run(op);
+            try {
+                assertNotNull("a run was armed", op.valueStore());
+                assertThat("the writer was asked for", store.operationsAccepted(), greaterThan(0));
+                assertThat("nothing went to the store", ((TopNOperatorStatus) op.status()).rowsSpilled(), equalTo(0L));
+                assertRows(expected, actual);
+            } finally {
+                Releasables.close(actual);
+            }
+        } finally {
+            Releasables.close(expected);
+            closeSpillingScopes();
+            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+            store.shutdown(shutdown);
+            shutdown.get(30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * The breaker refuses the run's headroom: the node has no room for the writer's buffers when the run is armed. The
+     * rows that follow fit, nothing is spilled, and the query answers.
+     */
+    public void testAHeadroomRefusedByTheBreakerStillAnswersResident() throws Exception {
+        int rows = 1_500;
+        long[] keys = uniqueKeys(rows);
+        BytesRef[] values = randomValues(rows, 4 * 1024, 4 * 1024);
+        long nodeLimit = ByteSizeValue.ofKb(6_000).getBytes();
+        MemorySpillStore store = new MemorySpillStore(
+            MemorySpillStore.Completion.INLINE,
+            null,
+            Long.MAX_VALUE,
+            "test.spill",
+            new Random(randomLong())
+        );
+        List<Page> expected = new ArrayList<>();
+        List<Page> actual = new ArrayList<>();
+        // the input is built apart from the node breaker, which is to account the operator's own state alone
+        List<Page> input = input(blockFactory(), keys, values, 10);
+        try {
+            // the run is armed past 5.5 MB, half the budget, where the writer's 512 KB of buffers no longer fit under the
+            // node's 6,000 KB
+            BlockFactory node = blockFactory(ByteSizeValue.ofBytes(nodeLimit));
+            DriverContext ctx = spillingDriverContext(node, ByteSizeValue.ofMb(11), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+            int fed = 0;
+            try (TopNOperator op = factory(rows, true, 10, null).get(ctx)) {
+                for (int p = 0; p < input.size(); p++) {
+                    // the feed stops well short of the limit: no row of the query trips the breaker
+                    if (node.breaker().getUsed() > nodeLimit - ByteSizeValue.ofKb(150).getBytes()) {
+                        break;
+                    }
+                    assertTrue(op.needsInput());
+                    Page page = input.get(p);
+                    input.set(p, null);
+                    fed += page.getPositionCount();
+                    op.addInput(page);
+                }
+                assertNotNull("a run was armed", op.valueStore());
+                assertThat("only the headroom tripped the breaker", node.breaker().getTrippedCount(), equalTo(1L));
+                assertThat("nothing went to the store", ((TopNOperatorStatus) op.status()).rowsSpilled(), equalTo(0L));
+                op.finish();
+                Page page;
+                while ((page = op.getOutput()) != null) {
+                    // copied out of the node's breaker, which has no room for the output next to the heap
+                    actual.addAll(BlockTestUtils.deepCopyOf(List.of(page), TestBlockFactory.getNonBreakingInstance()));
+                    page.releaseBlocks();
+                }
+                assertTrue(op.isFinished());
+            }
+            expected.addAll(runResident(Arrays.copyOf(keys, fed), Arrays.copyOf(values, fed), rows, true, 10, null));
+            assertRows(expected, actual);
+        } finally {
+            Releasables.close(expected);
+            Releasables.close(actual);
+            for (Page page : input) {
+                if (page != null) {
+                    page.releaseBlocks();
+                }
+            }
+            closeSpillingScopes();
             PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
             store.shutdown(shutdown);
             shutdown.get(30, TimeUnit.SECONDS);

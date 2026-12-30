@@ -1239,7 +1239,11 @@ public class TopNOperator implements Operator, Accountable {
                 if (lane.compacting() || lane.settled() == false) {
                     return false;
                 }
-                checkLaneFailure();
+                if (spilling) {
+                    // not for a run that never switched: its lane's failure is a headroom refused, and every value
+                    // is in memory, as for an operator that never spills
+                    checkLaneFailure();
+                }
                 long start = System.nanoTime();
                 output = buildResult();
                 emitNanos += System.nanoTime() - start;
@@ -1358,7 +1362,10 @@ public class TopNOperator implements Operator, Accountable {
         if (run.lane.compacting() || run.lane.settled() == false) {
             return false;
         }
-        run.checkLaneFailure();
+        if (run.spilling) {
+            // as in outputReady: a worker that never switched has nothing in its lane to have lost
+            run.checkLaneFailure();
+        }
         return true;
     }
 

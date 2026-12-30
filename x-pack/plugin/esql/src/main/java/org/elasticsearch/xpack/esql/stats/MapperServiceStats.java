@@ -34,8 +34,10 @@ import java.util.Map;
  * The answer can still be too optimistic: a runtime field added later under the same name makes that shard say no. The cost is extra
  * reads, not wrong rows.
  * <p>
- * This class implements only {@link #supportsLoaderConfig} and {@link #targetShards}. Every other method throws, so callers may ask
- * only for what {@code PushExpressionsToFieldLoad} reads.
+ * This class answers {@link #supportsLoaderConfig} and {@link #targetShards}. Every other question that {@link SearchStats} leaves
+ * abstract throws {@link UnsupportedSearchStats}. The questions that {@link SearchStats} answers by default keep that default.
+ * It is a fixed value that was not read from the mappings, so it says nothing about them; a caller that needs one of those answers has
+ * to get it from the shards.
  */
 public final class MapperServiceStats extends SearchStats.UnsupportedSearchStats {
     private final Map<Index, MapperService> mappers;

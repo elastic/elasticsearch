@@ -429,9 +429,9 @@ public class SearchContextStats implements SearchStats {
      * (here) and the planning of the node-level reduction ({@link MapperServiceStats}), which must agree: the reduction only
      * defers a field that every shard of the node can push the function for.
      *
-     * @param fieldType resolves the type of {@code field} in one index, or {@code null} if the index does not map it. It is a supplier
-     *                  because a field below a nested path cannot push, and that answer must not resolve the type first: resolving a
-     *                  field the index does not map throws when the index does not allow unmapped fields. It is called at most once.
+     * The fieldType attribute resolves the type of {@code field} in one index, or {@code null} if the index does not map it.
+     * It is a supplier because a field below a nested path cannot push, and that answer must not resolve the type first.
+     * Resolving a field the index does not map throws when the index does not allow unmapped fields. It is called at most once.
      */
     static boolean supportsLoaderConfig(
         NestedLookup nestedLookup,

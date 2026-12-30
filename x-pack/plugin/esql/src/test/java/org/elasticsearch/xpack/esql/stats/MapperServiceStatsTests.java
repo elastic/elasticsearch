@@ -222,8 +222,8 @@ public class MapperServiceStatsTests extends MapperServiceTestCase {
     }
 
     /**
-     * The class answers only what {@code PushExpressionsToFieldLoad} asks. Everything else throws, so a new caller cannot take a
-     * guess for an answer from the mappings.
+     * The class answers {@code supportsLoaderConfig} and {@code targetShards}. A question that {@code SearchStats} leaves abstract
+     * throws {@link SearchStats.UnsupportedSearchStats}. It tests methods that are not modelled.
      */
     public void testWhatIsNotModelledThrows() throws IOException {
         MapperServiceStats stats = stats(MAPPING_B);

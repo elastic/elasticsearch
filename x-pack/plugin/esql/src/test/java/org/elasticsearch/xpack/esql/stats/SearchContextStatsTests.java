@@ -278,7 +278,7 @@ public class SearchContextStatsTests extends MapperServiceTestCase {
     }
 
     /**
-     * A field below a nested path cannot push a function, and saying so must not resolve the field's type first: when the index does not
+     * A field below a nested path cannot push a function, and must not resolve the field's type first: when the index does not
      * allow unmapped fields, resolving a field it does not map throws. A search can ask about a field that only another index maps,
      * and the answer for this index is no, as it was before the rule was shared.
      * <p>

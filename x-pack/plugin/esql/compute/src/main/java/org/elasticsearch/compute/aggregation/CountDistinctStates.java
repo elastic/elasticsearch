@@ -527,7 +527,7 @@ final class CountDistinctStates {
             final BlockFactory blockFactory = driverContext.blockFactory();
             final int positions = selected.getPositionCount();
             try (
-                IntBlock.Builder values = blockFactory.newIntBlockBuilder(intermediateValueCount(selected));
+                IntBlock.Builder values = blockFactory.newIntBlockBuilder(estimateIntermediateValueCount(selected));
                 BytesRefVector.Builder registersBuilder = blockFactory.newBytesRefVectorBuilder(positions)
             ) {
                 final BytesRef empty = new BytesRef();
@@ -578,8 +578,10 @@ final class CountDistinctStates {
             }
         }
 
-        /** The number of values that {@link #toIntermediate} appends: the hashes of each group, or one for a group without hashes. */
-        private int intermediateValueCount(IntVector selected) {
+        /**
+         * Estimate the value count for the intermediate state to avoid resizing
+         */
+        private int estimateIntermediateValueCount(IntVector selected) {
             long count = 0;
             for (int i = 0; i < selected.getPositionCount(); i++) {
                 final int groupId = selected.getInt(i);

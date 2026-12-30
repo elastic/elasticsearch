@@ -12,7 +12,6 @@ import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
-import org.elasticsearch.common.bytes.PagedBytesBuilder;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -23,10 +22,8 @@ import org.elasticsearch.compute.aggregation.blockhash.RowKeyHash;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.Page;
-import org.elasticsearch.compute.spill.QueryScope;
 import org.elasticsearch.compute.spill.SpillStatus;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -143,9 +140,8 @@ public class GroupedLimitOperator implements Operator, Accountable {
         boolean success = false;
         try {
             this.counts = bigArrays.newIntArray(16, false);
-            QueryScope scope = driverContext == null ? null : driverContext.queryScope();
             // the replay's host is this operator; it reads nothing of it before the constructor is done
-            this.spill = SpillReplay.applies(scope) ? new Spill(driverContext, scope, elementTypes, depth, seed) : null;
+            this.spill = KeyedSpill.applies(driverContext) ? new Spill(driverContext, elementTypes, depth, seed) : null;
             success = true;
         } finally {
             if (success == false) {
@@ -230,35 +226,35 @@ public class GroupedLimitOperator implements Operator, Accountable {
     public void finish() {
         finished = true;
         if (spill != null) {
-            spill.replay.maybeStartFinishing(true, spill.pending != null);
+            spill.maybeStartFinishing(true);
         }
     }
 
     @Override
     public boolean isFinished() {
-        if (spill == null || spill.replay.frozen() == false) {
+        if (spill == null || spill.frozen() == false) {
             return lastOutput == null && finished;
         }
-        return finished && lastOutput == null && spill.pending == null && spill.replay.replayDone();
+        return finished && lastOutput == null && spill.holdsPage() == false && spill.replayDone();
     }
 
     @Override
     public boolean canProduceMoreDataWithoutExtraInput() {
-        return lastOutput != null || (spill != null && spill.replay.frozen() && (spill.pending != null || finished));
+        return lastOutput != null || (spill != null && spill.frozen() && (spill.holdsPage() || finished));
     }
 
     @Override
     public IsBlockedResult isBlocked() {
         // nothing to wait for before the freeze: no append, no held page and no replay exist yet
-        if (spill == null || lastOutput != null || spill.replay.frozen() == false) {
+        if (spill == null || lastOutput != null || spill.frozen() == false) {
             return NOT_BLOCKED;
         }
-        return spill.replay.blocked(spill.pending != null);
+        return spill.blocked();
     }
 
     @Override
     public Page getOutput() {
-        if (spill != null && spill.replay.frozen()) {
+        if (spill != null && spill.frozen()) {
             return spill.getOutput();
         }
         return takeLastOutput();
@@ -290,14 +286,14 @@ public class GroupedLimitOperator implements Operator, Accountable {
 
     private int groupCount() {
         // once frozen the keys may hold more than the groups: those of the page that tripped the breaker
-        return spill != null && spill.replay.frozen() ? spill.frozenGroupCount : keys.numKeys();
+        return spill != null && spill.frozen() ? spill.frozenGroupCount : keys.numKeys();
     }
 
     /**
      * This operator's spill counters with those of its replay operators, gone and current.
      */
     SpillStatus spillStatus() {
-        return spill == null ? SpillStatus.NONE : spill.replay.spillStatus();
+        return spill == null ? SpillStatus.NONE : spill.spillStatus();
     }
 
     @Override
@@ -312,8 +308,8 @@ public class GroupedLimitOperator implements Operator, Accountable {
             rowsReceived,
             rowsEmitted,
             ramBytesUsed(),
-            spill.replay.rowsSpilled(),
-            spill.replay.partitionsReplayed(),
+            spill.rowsSpilled(),
+            spill.partitionsReplayed(),
             spillStatus()
         );
     }
@@ -335,36 +331,19 @@ public class GroupedLimitOperator implements Operator, Accountable {
     }
 
     /**
-     * The spilling side of the operator: the freeze, the routing of the rows of new keys, and the replay's host. Every
-     * field is touched by the driver thread only.
+     * The spilling side of the operator: when to freeze, which groups it holds, and its replay operators; the routing and
+     * the replay are {@link KeyedSpill}'s. Every field is touched by the driver thread only.
      */
-    private final class Spill implements SpillReplay.Host, Releasable {
-        private final DriverContext driverContext;
-        private final QueryScope scope;
+    private final class Spill extends KeyedSpill {
         private final List<ElementType> elementTypes;
-        /** The overflow and the replay. */
-        private final SpillReplay replay;
-        /** Encodes the key of a row routed to a partition; created at the freeze, since only routing needs it. */
-        @Nullable
-        private GroupKeyEncoder encoder;
-        /** A page admitted after the freeze while the writer was still being created; routed when it exists. */
-        @Nullable
-        private Page pending;
         private int frozenGroupCount;
+        /** The rows of the page being routed that stream, between {@link #beginRoute} and {@link #endRoute}. */
+        private int[] routeAccepted;
+        private int routeAcceptedCount;
 
-        Spill(DriverContext driverContext, QueryScope scope, List<ElementType> elementTypes, int depth, int seed) {
-            this.driverContext = driverContext;
-            this.scope = scope;
+        Spill(DriverContext driverContext, List<ElementType> elementTypes, int depth, int seed) {
+            super(driverContext, groupChannels, elementTypes, "grouped-limit", depth, seed);
             this.elementTypes = elementTypes;
-            this.replay = new SpillReplay(driverContext, scope, this, "grouped-limit", depth, seed);
-        }
-
-        boolean needsInput() {
-            if (pending != null) {
-                return false;
-            }
-            // appends exist only after the freeze, so the monitor is taken only then
-            return replay.frozen() == false || replay.appendsBlocked().listener().isDone();
         }
 
         void addInput(Page page) {
@@ -372,25 +351,23 @@ public class GroupedLimitOperator implements Operator, Accountable {
             boolean handedOver = false;
             try {
                 assert lastOutput == null : "has pending output page";
-                assert pending == null : "has a page held";
+                assert holdsPage() == false : "has a page held";
                 if (limitPerGroup == 0) {
                     handedOver = true;
                     admit(page);
                     return;
                 }
-                if (replay.frozen()) {
+                if (frozen()) {
                     // only an append fails spilling, and appends start at the freeze
-                    replay.checkSpillFailure();
+                    checkSpillFailure();
                     rowsReceived += page.getPositionCount();
                     handedOver = true;
                     routeOrHold(page);
                     return;
                 }
-                replay.maybeAcquireHeadroom();
-                replay.resolveHeadroom();
-                if (replay.mayFreeze()) {
+                if (acquireHeadroom()) {
                     long own = keys.ramBytesUsed() + counts.ramBytesUsed();
-                    if (scope.shouldSpill(own, estimateFor(own, page))) {
+                    if (shouldSpill(own, estimateFor(own, page))) {
                         freeze("the query would cross its budget");
                         rowsReceived += page.getPositionCount();
                         handedOver = true;
@@ -423,7 +400,7 @@ public class GroupedLimitOperator implements Operator, Accountable {
                     groupIds = keys.add(page);
                     growCounts();
                 } catch (CircuitBreakingException e) {
-                    if (replay.mayFreeze() == false) {
+                    if (mayFreeze() == false) {
                         throw e;
                     }
                     freeze("the breaker tripped while adding the keys of a page");
@@ -483,83 +460,40 @@ public class GroupedLimitOperator implements Operator, Accountable {
          */
         private void freeze(String reason) {
             frozenGroupCount = Math.toIntExact(countedGroups);
-            BlockFactory blockFactory = driverContext.blockFactory();
-            PagedBytesBuilder row = new PagedBytesBuilder(
-                blockFactory.bigArrays().recycler(),
-                blockFactory.breaker(),
-                "group-key-encoder",
-                64
-            );
-            encoder = new GroupKeyEncoder(groupChannels, elementTypes, row);
-            replay.freeze(reason, frozenGroupCount);
+            freeze(reason, frozenGroupCount);
         }
 
-        private void routeOrHold(Page page) {
-            boolean ready;
-            try {
-                ready = replay.writerReady();
-            } catch (RuntimeException e) {
-                page.releaseBlocks();
-                throw e;
-            }
-            if (ready) {
-                route(page);
-            } else {
-                pending = page;
-            }
+        @Override
+        protected int[] lookup(Page page) {
+            return keys.lookup(page);
         }
 
-        /**
-         * The frozen loop: a row of a key seen before keeps its count and streams, a row of any other key goes to its
-         * partition's run.
-         */
-        private void route(Page page) {
-            try {
-                int positionCount = page.getPositionCount();
-                int[] groupIds = keys.lookup(page);
-                int acceptedCount = 0;
-                int[] accepted = new int[positionCount];
-                int[][] byPartition = new int[SpillReplay.PARTITIONS][];
-                int[] partitionCounts = new int[SpillReplay.PARTITIONS];
-                for (int pos = 0; pos < positionCount; pos++) {
-                    int groupId = groupIds[pos];
-                    if (groupId >= 0 && groupId < frozenGroupCount) {
-                        if (accept(groupId)) {
-                            accepted[acceptedCount++] = pos;
-                        }
-                        continue;
-                    }
-                    int partition = replay.partitionOf(encoder.encode(page, pos));
-                    int[] positions = byPartition[partition];
-                    if (positions == null) {
-                        positions = new int[8];
-                        byPartition[partition] = positions;
-                    } else if (partitionCounts[partition] == positions.length) {
-                        positions = Arrays.copyOf(positions, positions.length * 2);
-                        byPartition[partition] = positions;
-                    }
-                    positions[partitionCounts[partition]++] = pos;
+        @Override
+        protected void beginRoute(Page page) {
+            routeAccepted = new int[page.getPositionCount()];
+            routeAcceptedCount = 0;
+        }
+
+        /** A row of a key counted before keeps its count and streams, up to the limit; past it, it's dropped. */
+        @Override
+        protected boolean keep(Page page, int position, int groupId) {
+            if (groupId >= 0 && groupId < frozenGroupCount) {
+                if (accept(groupId)) {
+                    routeAccepted[routeAcceptedCount++] = position;
                 }
-                if (acceptedCount == positionCount) {
-                    lastOutput = page.shallowCopy();
-                    return;
-                }
-                if (acceptedCount > 0) {
-                    lastOutput = page.filter(false, accepted, 0, acceptedCount);
-                }
-                for (int partition = 0; partition < SpillReplay.PARTITIONS; partition++) {
-                    if (partitionCounts[partition] == 0) {
-                        continue;
-                    }
-                    Page part = page.filter(false, byPartition[partition], 0, partitionCounts[partition]);
-                    try {
-                        replay.append(partition, part);
-                    } finally {
-                        part.releaseBlocks();
-                    }
-                }
-            } finally {
-                page.releaseBlocks();
+                return true;
+            }
+            return false;
+        }
+
+        @Override
+        protected void endRoute(Page page) {
+            int[] accepted = routeAccepted;
+            routeAccepted = null;
+            if (routeAcceptedCount == page.getPositionCount()) {
+                lastOutput = page.shallowCopy();
+            } else if (routeAcceptedCount > 0) {
+                lastOutput = page.filter(false, accepted, 0, routeAcceptedCount);
             }
         }
 
@@ -568,18 +502,15 @@ public class GroupedLimitOperator implements Operator, Accountable {
          * input ended, the replay.
          */
         Page getOutput() {
-            replay.checkSpillFailure();
+            checkSpillFailure();
             if (lastOutput != null) {
                 return takeLastOutput();
             }
-            if (pending != null) {
-                if (replay.writerReady() == false) {
+            if (holdsPage()) {
+                if (routeHeldPage() == false) {
                     return null;
                 }
-                Page page = pending;
-                pending = null;
-                route(page);
-                replay.maybeStartFinishing(finished, false);
+                maybeStartFinishing(finished);
                 if (lastOutput != null) {
                     return takeLastOutput();
                 }
@@ -587,7 +518,7 @@ public class GroupedLimitOperator implements Operator, Accountable {
             if (finished == false) {
                 return null;
             }
-            Page out = replay.advanceReplay();
+            Page out = replayOutput();
             if (out != null) {
                 pagesProcessed++;
                 rowsEmitted += out.getPositionCount();
@@ -595,17 +526,13 @@ public class GroupedLimitOperator implements Operator, Accountable {
             return out;
         }
 
-        long ramBytesUsed() {
-            return (encoder == null ? 0 : encoder.ramBytesUsed()) + replay.replayBytes();
-        }
-
         @Override
-        public long ownBytes() {
+        protected long ownBytes() {
             return GroupedLimitOperator.this.ramBytesUsed();
         }
 
         @Override
-        public Operator newReplay(int depth, int seed) {
+        protected Operator newReplay(int depth, int seed) {
             return new GroupedLimitOperator(
                 limitPerGroup,
                 groupChannels,
@@ -618,23 +545,15 @@ public class GroupedLimitOperator implements Operator, Accountable {
         }
 
         @Override
-        public void releaseFrozenState() {
-            Releasables.close(keys, counts, encoder);
+        protected void releaseFrozenState() {
+            Releasables.close(keys, counts);
             keys = null;
             counts = null;
-            encoder = null;
         }
 
         @Override
-        public SpillStatus spillStatusOf(Operator replayOperator) {
+        protected SpillStatus spillStatusOf(Operator replayOperator) {
             return ((GroupedLimitOperator) replayOperator).spillStatus();
-        }
-
-        @Override
-        public void close() {
-            Releasables.closeExpectNoException(pending == null ? () -> {} : pending::releaseBlocks, replay, encoder);
-            pending = null;
-            encoder = null;
         }
     }
 

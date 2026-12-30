@@ -19,6 +19,7 @@ import org.elasticsearch.watcher.ResourceWatcherService;
 import org.elasticsearch.xpack.core.security.audit.AuditLogCustomizer;
 import org.elasticsearch.xpack.core.security.authc.AuthenticationFailureHandler;
 import org.elasticsearch.xpack.core.security.authc.CustomAuthenticator;
+import org.elasticsearch.xpack.core.security.authc.ProfileUidLookup;
 import org.elasticsearch.xpack.core.security.authc.Realm;
 import org.elasticsearch.xpack.core.security.authc.service.NodeLocalServiceAccountTokenStore;
 import org.elasticsearch.xpack.core.security.authc.service.ServiceAccountTokenStore;
@@ -72,6 +73,11 @@ public interface SecurityExtension {
 
         /** Provides the ability to access the APM tracer and meter registry **/
         TelemetryProvider telemetryProvider();
+
+        /** Looks up the uid of the activated user profile behind an authentication */
+        default ProfileUidLookup profileUidLookup() {
+            return ProfileUidLookup.NONE;
+        }
     }
 
     /**

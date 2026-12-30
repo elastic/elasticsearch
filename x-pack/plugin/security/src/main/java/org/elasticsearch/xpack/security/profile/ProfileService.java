@@ -35,9 +35,13 @@ import org.elasticsearch.action.update.UpdateRequestBuilder;
 import org.elasticsearch.action.update.UpdateResponse;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.OriginSettingClient;
+import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.common.BackoffPolicy;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.cache.Cache;
+import org.elasticsearch.common.cache.CacheBuilder;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
@@ -45,6 +49,7 @@ import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.unit.Fuzziness;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
@@ -70,10 +75,14 @@ import org.elasticsearch.xpack.core.security.action.profile.SuggestProfilesRespo
 import org.elasticsearch.xpack.core.security.action.profile.UpdateProfileDataRequest;
 import org.elasticsearch.xpack.core.security.action.service.ServiceAccountAuthor;
 import org.elasticsearch.xpack.core.security.authc.Authentication;
+import org.elasticsearch.xpack.core.security.authc.AuthenticationField;
 import org.elasticsearch.xpack.core.security.authc.DomainConfig;
+import org.elasticsearch.xpack.core.security.authc.ProfileUidLookup;
 import org.elasticsearch.xpack.core.security.authc.RealmConfig;
 import org.elasticsearch.xpack.core.security.authc.RealmDomain;
 import org.elasticsearch.xpack.core.security.authc.Subject;
+import org.elasticsearch.xpack.core.security.authc.service.ServiceAccountSettings;
+import org.elasticsearch.xpack.core.security.user.AnonymousUser;
 import org.elasticsearch.xpack.core.security.user.InternalUser;
 import org.elasticsearch.xpack.core.security.user.User;
 import org.elasticsearch.xpack.security.authc.Realms;
@@ -110,7 +119,7 @@ import static org.elasticsearch.xpack.security.support.SecurityIndexManager.Avai
 import static org.elasticsearch.xpack.security.support.SecurityIndexManager.Availability.SEARCH_SHARDS;
 import static org.elasticsearch.xpack.security.support.SecuritySystemIndices.SECURITY_PROFILE_ALIAS;
 
-public class ProfileService {
+public class ProfileService implements ProfileUidLookup {
 
     public static final Setting<ByteSizeValue> MAX_SIZE_SETTING = Setting.byteSizeSetting(
         "xpack.security.profile.max_size",
@@ -121,6 +130,9 @@ public class ProfileService {
     );
 
     private static final Logger logger = LogManager.getLogger(ProfileService.class);
+    private static final long PROFILE_UID_CACHE_MAX_WEIGHT = 100_000;
+    private static final TimeValue PROFILE_UID_CACHE_TTL = TimeValue.timeValueMinutes(5);
+    private static final TimeValue PROFILE_UID_MISS_CACHE_TTL = TimeValue.timeValueSeconds(15);
     private static final String DOC_ID_PREFIX = "profile_";
     private static final BackoffPolicy DEFAULT_BACKOFF = BackoffPolicy.exponentialBackoff();
     private static final int DIFFERENTIATOR_UPPER_LIMIT = 9;
@@ -133,8 +145,26 @@ public class ProfileService {
     private final Function<String, DomainConfig> domainConfigLookup;
     private final Function<RealmConfig.RealmIdentifier, Authentication.RealmRef> realmRefLookup;
     private final ByteSizeValue maxProfileSize;
+    private final ProjectResolver projectResolver;
+    // Uids found by lookup(Authentication, ActionListener), and the subjects it found no profile for. A miss expires quickly so
+    // that a profile activated after it is seen soon.
+    private final Cache<ProfileUidCacheKey, String> profileUidCache = CacheBuilder.<ProfileUidCacheKey, String>builder()
+        .setMaximumWeight(PROFILE_UID_CACHE_MAX_WEIGHT)
+        .setExpireAfterWrite(PROFILE_UID_CACHE_TTL)
+        .build();
+    private final Cache<ProfileUidCacheKey, Boolean> profileUidMissCache = CacheBuilder.<ProfileUidCacheKey, Boolean>builder()
+        .setMaximumWeight(PROFILE_UID_CACHE_MAX_WEIGHT)
+        .setExpireAfterWrite(PROFILE_UID_MISS_CACHE_TTL)
+        .build();
 
-    public ProfileService(Settings settings, Clock clock, Client client, SecurityIndexManager profileIndex, Realms realms) {
+    public ProfileService(
+        Settings settings,
+        Clock clock,
+        Client client,
+        SecurityIndexManager profileIndex,
+        Realms realms,
+        ProjectResolver projectResolver
+    ) {
         this.settings = settings;
         this.clock = clock;
         this.client = client;
@@ -142,7 +172,117 @@ public class ProfileService {
         this.domainConfigLookup = realms::getDomainConfig;
         this.realmRefLookup = realms::getRealmRef;
         this.maxProfileSize = MAX_SIZE_SETTING.get(settings);
+        this.projectResolver = projectResolver;
     }
+
+    /**
+     * Completes with the uid of the activated profile of the user behind the authentication, or {@code null} when there is
+     * none. An API key resolves to the profile of the user that created it. Run-as, internal and anonymous users, service
+     * accounts and API keys they created, and every other kind of subject have no profile. Never fails: a failed search is
+     * answered with {@code null}.
+     * <p>
+     * Results are cached per project, realm and username, so that a caller on a hot path does not search the profile index
+     * for every request.
+     */
+    @Override
+    public void lookup(Authentication authentication, ActionListener<String> listener) {
+        final Subject subject;
+        final ProfileUidCacheKey cacheKey;
+        try {
+            subject = getProfileSubject(authentication);
+            if (subject == null) {
+                listener.onResponse(null);
+                return;
+            }
+            cacheKey = new ProfileUidCacheKey(
+                projectResolver.getProjectId(),
+                subject.getRealm().getType(),
+                subject.getRealm().getName(),
+                subject.getUser().principal()
+            );
+            final String cachedUid = profileUidCache.get(cacheKey);
+            if (cachedUid != null) {
+                listener.onResponse(cachedUid);
+                return;
+            }
+            if (profileUidMissCache.get(cacheKey) != null) {
+                listener.onResponse(null);
+                return;
+            }
+        } catch (Exception e) {
+            logger.debug(() -> format("failed to look up the profile uid for authentication [%s]", authentication), e);
+            listener.onResponse(null);
+            return;
+        }
+        final ActionListener<VersionedDocument> searchListener = ActionListener.wrap(versionedDocument -> {
+            if (versionedDocument == null) {
+                profileUidMissCache.put(cacheKey, Boolean.TRUE);
+                listener.onResponse(null);
+            } else {
+                final String uid = versionedDocument.doc().uid();
+                profileUidCache.put(cacheKey, uid);
+                listener.onResponse(uid);
+            }
+        }, e -> {
+            logger.debug(() -> format("failed to search the profile for authentication [%s]", authentication), e);
+            listener.onResponse(null);
+        });
+        ActionListener.run(searchListener, l -> searchVersionedDocumentForSubject(subject, l));
+    }
+
+    /**
+     * @return the subject whose profile stands for the authentication, or {@code null} when it has none
+     */
+    @Nullable
+    private Subject getProfileSubject(Authentication authentication) {
+        if (authentication.isRunAs()) {
+            return null;
+        }
+        final Subject subject = authentication.getEffectiveSubject();
+        return switch (subject.getType()) {
+            case USER -> isInternalOrAnonymous(subject) ? null : subject;
+            case API_KEY -> getApiKeyOwnerSubject(subject);
+            case CLOUD_API_KEY, CLOUD_SERVICE_ACCOUNT, SERVICE_ACCOUNT, CROSS_CLUSTER_ACCESS -> null;
+        };
+    }
+
+    private static boolean isInternalOrAnonymous(Subject subject) {
+        final User user = subject.getUser();
+        if (user instanceof InternalUser || user instanceof AnonymousUser) {
+            return true;
+        }
+        // an anonymous user that was authenticated on another node is a plain user here and is recognised by its realm
+        final Authentication.RealmRef realm = subject.getRealm();
+        return realm != null
+            && AuthenticationField.ANONYMOUS_REALM_TYPE.equals(realm.getType())
+            && AuthenticationField.ANONYMOUS_REALM_NAME.equals(realm.getName());
+    }
+
+    /**
+     * @return the user that created the API key, in the realm it was created from as that realm is configured on this node
+     * now, or {@code null} when the creator is a service account, is not recorded or its realm is not configured here
+     */
+    @Nullable
+    private Subject getApiKeyOwnerSubject(Subject apiKeySubject) {
+        final String realmName = (String) apiKeySubject.getMetadata().get(AuthenticationField.API_KEY_CREATOR_REALM_NAME);
+        final String realmType = (String) apiKeySubject.getMetadata().get(AuthenticationField.API_KEY_CREATOR_REALM_TYPE);
+        if (realmName == null || realmType == null || ServiceAccountSettings.REALM_TYPE.equals(realmType)) {
+            return null;
+        }
+        final Authentication.RealmRef realmRef = realmRefLookup.apply(new RealmConfig.RealmIdentifier(realmType, realmName));
+        if (realmRef == null) {
+            logger.debug(
+                "api key of user [{}] was created from realm [{}/{}], which is not currently configured on the local node",
+                apiKeySubject.getUser().principal(),
+                realmType,
+                realmName
+            );
+            return null;
+        }
+        return new Subject(new User(apiKeySubject.getUser().principal(), Strings.EMPTY_ARRAY), realmRef);
+    }
+
+    private record ProfileUidCacheKey(ProjectId projectId, String realmType, String realmName, String principal) {}
 
     public void getProfiles(List<String> uids, Set<String> dataKeys, ActionListener<ResultsAndErrors<Profile>> listener) {
         getVersionedDocuments(uids, listener.map(resultsAndErrors -> {

@@ -40,6 +40,7 @@ import org.elasticsearch.action.update.UpdateRequest;
 import org.elasticsearch.action.update.UpdateRequestBuilder;
 import org.elasticsearch.action.update.UpdateResponse;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
@@ -94,6 +95,7 @@ import org.elasticsearch.xpack.core.security.authc.DomainConfig;
 import org.elasticsearch.xpack.core.security.authc.RealmConfig;
 import org.elasticsearch.xpack.core.security.authc.RealmDomain;
 import org.elasticsearch.xpack.core.security.authc.Subject;
+import org.elasticsearch.xpack.core.security.authc.service.ServiceAccountSettings;
 import org.elasticsearch.xpack.core.security.authz.RoleDescriptor;
 import org.elasticsearch.xpack.core.security.user.User;
 import org.elasticsearch.xpack.security.authc.Realms;
@@ -122,6 +124,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -224,7 +228,14 @@ public class ProfileServiceTests extends ESTestCase {
         Realms realms = mock(Realms.class);
         when(realms.getDomainConfig(anyString())).then(args -> new DomainConfig(args.getArgument(0), Set.of(), false, null));
         when(realms.getRealmRef(any(RealmConfig.RealmIdentifier.class))).then(args -> realmRefLookup.apply(args.getArgument(0)));
-        this.profileService = new ProfileService(Settings.EMPTY, Clock.systemUTC(), client, profileIndex, realms);
+        this.profileService = new ProfileService(
+            Settings.EMPTY,
+            Clock.systemUTC(),
+            client,
+            profileIndex,
+            realms,
+            TestProjectResolvers.DEFAULT_PROJECT_ONLY
+        );
     }
 
     @After
@@ -491,7 +502,14 @@ public class ProfileServiceTests extends ESTestCase {
         final Subject subject = new Subject(AuthenticationTestHelper.randomUser(), AuthenticationTestHelper.randomRealmRef(true));
         Realms realms = mock(Realms.class);
         when(realms.getDomainConfig(anyString())).then(args -> new DomainConfig(args.getArgument(0), Set.of(), true, "suffix"));
-        final ProfileService service = new ProfileService(Settings.EMPTY, Clock.systemUTC(), client, profileIndex, realms);
+        final ProfileService service = new ProfileService(
+            Settings.EMPTY,
+            Clock.systemUTC(),
+            client,
+            profileIndex,
+            realms,
+            TestProjectResolvers.DEFAULT_PROJECT_ONLY
+        );
         final PlainActionFuture<Profile> future = new PlainActionFuture<>();
         service.maybeIncrementDifferentiatorAndCreateNewProfile(
             subject,
@@ -642,7 +660,9 @@ public class ProfileServiceTests extends ESTestCase {
                 return new DomainConfig(domainName, Set.of(), true, "suffix");
             }
         });
-        final ProfileService service = spy(new ProfileService(Settings.EMPTY, Clock.systemUTC(), client, profileIndex, realms));
+        final ProfileService service = spy(
+            new ProfileService(Settings.EMPTY, Clock.systemUTC(), client, profileIndex, realms, TestProjectResolvers.DEFAULT_PROJECT_ONLY)
+        );
 
         doAnswer(invocation -> {
             @SuppressWarnings("unchecked")
@@ -1640,6 +1660,195 @@ public class ProfileServiceTests extends ESTestCase {
             null,
             null
         );
+    }
+
+    public void testLookupReturnsUidOfActivatedProfileAndCachesIt() {
+        final Authentication authentication = randomRealmUserAuthentication();
+        final ProfileDocument profileDocument = ProfileDocument.fromSubject(authentication.getEffectiveSubject());
+        final AtomicInteger searches = new AtomicInteger();
+        final AtomicReference<Subject> searchedSubject = new AtomicReference<>();
+        final ProfileService service = profileServiceWithProfileSearch(subject -> {
+            searches.incrementAndGet();
+            searchedSubject.set(subject);
+            return profileDocument;
+        });
+
+        assertThat(lookup(service, authentication), equalTo(profileDocument.uid()));
+        assertThat(searchedSubject.get(), sameInstance(authentication.getEffectiveSubject()));
+        // the second call is answered from the cache
+        assertThat(lookup(service, authentication), equalTo(profileDocument.uid()));
+        assertThat(searches.get(), equalTo(1));
+    }
+
+    public void testLookupReturnsNullWithoutProfileAndCachesTheMiss() {
+        final Authentication authentication = randomRealmUserAuthentication();
+        final AtomicInteger searches = new AtomicInteger();
+        final ProfileService service = profileServiceWithProfileSearch(subject -> {
+            searches.incrementAndGet();
+            return null;
+        });
+
+        assertThat(lookup(service, authentication), nullValue());
+        // the second call is within the time a miss is remembered for
+        assertThat(lookup(service, authentication), nullValue());
+        assertThat(searches.get(), equalTo(1));
+    }
+
+    public void testLookupResolvesApiKeyToProfileOfItsOwner() {
+        final String realmName = "realmName_" + randomAlphaOfLength(8);
+        final String realmType = "realmType_" + randomAlphaOfLength(8);
+        final String username = "username_" + randomAlphaOfLength(8);
+        final Authentication.RealmRef ownerRealm = new Authentication.RealmRef(realmName, realmType, "nodeName_" + randomAlphaOfLength(8));
+        realmRefLookup = realmIdentifier -> {
+            assertThat(realmIdentifier.getName(), is(realmName));
+            assertThat(realmIdentifier.getType(), is(realmType));
+            return ownerRealm;
+        };
+        final Authentication authentication = apiKeyAuthentication(username, realmName, realmType);
+        final Subject ownerSubject = new Subject(new User(username), ownerRealm);
+        final ProfileDocument ownerProfile = ProfileDocument.fromSubject(ownerSubject);
+        final AtomicInteger searches = new AtomicInteger();
+        final AtomicReference<Subject> searchedSubject = new AtomicReference<>();
+        final ProfileService service = profileServiceWithProfileSearch(subject -> {
+            searches.incrementAndGet();
+            searchedSubject.set(subject);
+            return ownerProfile;
+        });
+
+        assertThat(lookup(service, authentication), equalTo(ownerProfile.uid()));
+        assertThat(searches.get(), equalTo(1));
+        assertThat(searchedSubject.get().getType(), is(Subject.Type.USER));
+        assertThat(searchedSubject.get().getUser().principal(), equalTo(username));
+        assertThat(searchedSubject.get().getRealm(), equalTo(ownerRealm));
+    }
+
+    public void testLookupReturnsNullForApiKeyWhoseOwnerRealmIsNotConfigured() {
+        // realmRefLookup of the test fixture knows no realm
+        final Authentication authentication = apiKeyAuthentication(randomAlphaOfLength(8), randomAlphaOfLength(6), randomAlphaOfLength(6));
+        final AtomicInteger searches = new AtomicInteger();
+        final ProfileService service = profileServiceWithProfileSearch(subject -> {
+            searches.incrementAndGet();
+            return ProfileDocument.fromSubject(subject);
+        });
+
+        assertThat(lookup(service, authentication), nullValue());
+        assertThat(searches.get(), equalTo(0));
+    }
+
+    public void testLookupReturnsNullForApiKeyCreatedByServiceAccount() {
+        realmRefLookup = realmIdentifier -> new Authentication.RealmRef(realmIdentifier.getName(), realmIdentifier.getType(), "node");
+        final Authentication authentication = apiKeyAuthentication(
+            "elastic/kibana",
+            ServiceAccountSettings.REALM_NAME,
+            ServiceAccountSettings.REALM_TYPE
+        );
+        final AtomicInteger searches = new AtomicInteger();
+        final ProfileService service = profileServiceWithProfileSearch(subject -> {
+            searches.incrementAndGet();
+            return ProfileDocument.fromSubject(subject);
+        });
+
+        assertThat(lookup(service, authentication), nullValue());
+        assertThat(searches.get(), equalTo(0));
+    }
+
+    public void testLookupReturnsNullForSubjectsWithoutProfile() {
+        final AtomicInteger searches = new AtomicInteger();
+        final ProfileService service = profileServiceWithProfileSearch(subject -> {
+            searches.incrementAndGet();
+            return ProfileDocument.fromSubject(subject);
+        });
+        final Map<String, Authentication> authentications = Map.of(
+            "run-as",
+            AuthenticationTestHelper.builder().realm().runAs().build(),
+            "service account",
+            AuthenticationTestHelper.builder().serviceAccount().build(),
+            "internal user",
+            AuthenticationTestHelper.builder().internal().build(),
+            "anonymous user",
+            AuthenticationTestHelper.builder().anonymous().build(false),
+            "cloud api key",
+            AuthenticationTestHelper.randomCloudApiKeyAuthentication(),
+            "cross cluster access",
+            AuthenticationTestHelper.builder().crossClusterAccess().build()
+        );
+
+        authentications.forEach((description, authentication) -> assertThat(description, lookup(service, authentication), nullValue()));
+        assertThat(searches.get(), equalTo(0));
+    }
+
+    public void testLookupReturnsNullWhenSearchFailsAndDoesNotCacheIt() {
+        final Authentication authentication = randomRealmUserAuthentication();
+        final ProfileDocument profileDocument = ProfileDocument.fromSubject(authentication.getEffectiveSubject());
+        final AtomicInteger searches = new AtomicInteger();
+        final ProfileService service = profileServiceWithProfileSearch(subject -> {
+            if (searches.incrementAndGet() == 1) {
+                throw new ElasticsearchException("simulated profile search failure");
+            }
+            return profileDocument;
+        });
+
+        assertThat(lookup(service, authentication), nullValue());
+        // the failure was not remembered, so the next call searches again and finds the profile
+        assertThat(lookup(service, authentication), equalTo(profileDocument.uid()));
+        assertThat(searches.get(), equalTo(2));
+    }
+
+    private static String lookup(ProfileService service, Authentication authentication) {
+        final PlainActionFuture<String> future = new PlainActionFuture<>();
+        service.lookup(authentication, future);
+        return future.actionGet();
+    }
+
+    private static Authentication randomRealmUserAuthentication() {
+        return Authentication.newRealmAuthentication(
+            new User("username_" + randomAlphaOfLength(8)),
+            AuthenticationTestHelper.randomRealmRef(randomBoolean(), false)
+        );
+    }
+
+    private static Authentication apiKeyAuthentication(String username, String creatorRealmName, String creatorRealmType) {
+        return AuthenticationTestHelper.builder()
+            .apiKey()
+            .user(new User(username))
+            .metadata(
+                Map.of(
+                    AuthenticationField.API_KEY_CREATOR_REALM_NAME,
+                    creatorRealmName,
+                    AuthenticationField.API_KEY_CREATOR_REALM_TYPE,
+                    creatorRealmType
+                )
+            )
+            .build(false);
+    }
+
+    /**
+     * A profile service whose search for the profile document of a subject is answered by the given function instead of by the
+     * profile index: a document, {@code null} for no profile, or an exception for a failed search. The search is stubbed on a
+     * spy because the lookup under test is about which subject is searched for and how often, not about the search itself,
+     * which has its own tests above.
+     */
+    private ProfileService profileServiceWithProfileSearch(Function<Subject, ProfileDocument> search) {
+        final Realms realms = mock(Realms.class);
+        when(realms.getRealmRef(any(RealmConfig.RealmIdentifier.class))).then(args -> realmRefLookup.apply(args.getArgument(0)));
+        final ProfileService service = spy(
+            new ProfileService(Settings.EMPTY, Clock.systemUTC(), client, profileIndex, realms, TestProjectResolvers.DEFAULT_PROJECT_ONLY)
+        );
+        doAnswer(invocation -> {
+            final Subject subject = invocation.getArgument(0);
+            @SuppressWarnings("unchecked")
+            final var listener = (ActionListener<ProfileService.VersionedDocument>) invocation.getArguments()[1];
+            final ProfileDocument profileDocument;
+            try {
+                profileDocument = search.apply(subject);
+            } catch (Exception e) {
+                listener.onFailure(e);
+                return null;
+            }
+            listener.onResponse(profileDocument == null ? null : new ProfileService.VersionedDocument(profileDocument, 1, 0));
+            return null;
+        }).when(service).searchVersionedDocumentForSubject(any(), anyActionListener());
+        return service;
     }
 
     private static class TestEmptySearchResponse extends SearchResponse {

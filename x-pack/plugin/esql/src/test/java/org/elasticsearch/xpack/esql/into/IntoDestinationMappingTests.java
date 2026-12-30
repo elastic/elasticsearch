@@ -18,6 +18,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.into.IntoDestinationMapping.DynamicScope;
 
 import java.util.List;
+import java.util.Map;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.nullValue;
@@ -199,6 +200,72 @@ public class IntoDestinationMappingTests extends ESTestCase {
              "properties": {"h": {"type": "histogram"}}}""");
 
         assertThat(mapping.objectValuedFieldsOf(List.of("r", "r.x", "h.x")), equalTo(new String[] { null, null, "h" }));
+    }
+
+    /**
+     * With {@code subobjects: false} a name below an object-valued field that is not mapped can be a field of its own as much as a
+     * key, so only the keys that the type knows are keys, and the other names are written as they are.
+     */
+    public void testWithoutSubobjectsOnlyTheKeysOfTheTypeAreKeys() {
+        IntoDestinationMapping mapping = mapping("""
+            {"subobjects": false, "properties": {"h": {"type": "histogram"}, "f": {"type": "flattened"}}}""");
+
+        assertThat(
+            mapping.objectValuedFieldsOf(List.of("h.values", "h.counts", "h.note", "f.a")),
+            equalTo(new String[] { "h", "h", null, null })
+        );
+    }
+
+    public void testEveryObjectValuedTypeTakesItsKeysWithoutSubobjects() {
+        Map<String, String> aKeyOf = Map.ofEntries(
+            Map.entry("histogram", "values"),
+            Map.entry("exponential_histogram", "scale"),
+            Map.entry("tdigest", "centroids"),
+            Map.entry("aggregate_metric_double", "min"),
+            Map.entry("geo_point", "lat"),
+            Map.entry("date_range", "gte"),
+            Map.entry("double_range", "lt"),
+            Map.entry("float_range", "gt"),
+            Map.entry("integer_range", "lte"),
+            Map.entry("long_range", "gte"),
+            Map.entry("ip_range", "lte")
+        );
+        for (Map.Entry<String, String> type : aKeyOf.entrySet()) {
+            IntoDestinationMapping mapping = mapping(
+                "{\"subobjects\": false, \"properties\": {\"f\": {\"type\": \"" + type.getKey() + "\"}}}"
+            );
+            assertThat(
+                type.getKey(),
+                mapping.objectValuedFieldsOf(List.of("f." + type.getValue(), "f.other")),
+                equalTo(new String[] { "f", null })
+            );
+        }
+    }
+
+    /** A key of an object within the object of the field is known by its first name, as {@code positive.indices} is. */
+    public void testKeyWithADottedPathIsKnownByItsFirstNameWithoutSubobjects() {
+        IntoDestinationMapping mapping = mapping("""
+            {"subobjects": false, "properties": {"e": {"type": "exponential_histogram"}}}""");
+
+        assertThat(
+            mapping.objectValuedFieldsOf(List.of("e.positive.indices", "e.zero.count", "e.other.indices")),
+            equalTo(new String[] { "e", "e", null })
+        );
+    }
+
+    /** The {@code subobjects} that counts is the one of the nearest object around the field, and {@code auto} does not allow them. */
+    public void testSubobjectsOfTheObjectAroundTheFieldDecides() {
+        IntoDestinationMapping mapping = mapping("""
+            {"properties": {
+              "m": {"subobjects": false, "properties": {"h": {"type": "histogram"}}},
+              "a": {"subobjects": "auto", "properties": {"h": {"type": "histogram"}}},
+              "o": {"properties": {"h": {"type": "histogram"}}}
+            }}""");
+
+        assertThat(
+            mapping.objectValuedFieldsOf(List.of("m.h.values", "m.h.note", "a.h.counts", "a.h.note", "o.h.values", "o.h.note")),
+            equalTo(new String[] { "m.h", null, "a.h", null, "o.h", "o.h" })
+        );
     }
 
     private static IntoDestinationMapping mapping(String json) {

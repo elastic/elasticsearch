@@ -427,6 +427,33 @@ public class IntoTypesIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    /**
+     * With {@code subobjects: false} a name below an object-valued field that is not one of its keys is a field of its own, which a
+     * dynamic destination adds and another one ignores, while the keys of the field are still written as its object.
+     */
+    public void testColumnThatIsNotAKeyOfAnObjectValuedFieldIsAFieldOfItsOwn() {
+        for (String dynamic : List.of("true", "false")) {
+            String destination = "dotted-note-destination-" + dynamic;
+            assertAcked(indicesAdmin().prepareCreate(destination).setMapping(Strings.format("""
+                {"subobjects": false, "dynamic": "%s", "properties": {"h": {"type": "histogram"}}}""", dynamic)));
+            try (EsqlQueryResponse written = run("""
+                ROW `h.values` = [1.0, 2.0], `h.counts` = [3, 4], `h.note` = "x"
+                | INTO\s""" + destination)) {
+                // total, created, updated, version_conflicts, failures, failure_details
+                assertThat(dynamic, getValuesList(written), equalTo(List.of(Arrays.asList(1L, 1L, 0L, 0L, 0L, null))));
+            }
+            refresh(destination);
+            try (EsqlQueryResponse readBack = run("FROM " + destination + " | KEEP h")) {
+                assertThat(dynamic, getValuesList(readBack).getFirst().getFirst(), notNullValue());
+            }
+            if (dynamic.equals("true")) {
+                try (EsqlQueryResponse readBack = run("FROM " + destination + " | KEEP `h.note`")) {
+                    assertThat(getValuesList(readBack), equalTo(List.of(List.of("x"))));
+                }
+            }
+        }
+    }
+
     /** A field of an object-valued type and one of its keys, both read from the source, are two columns that are written as they are. */
     public void testObjectValuedColumnAndOneOfItsKeysAreBothWritten() {
         String destination = "dotted-flattened-destination";

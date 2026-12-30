@@ -39,24 +39,29 @@ public final class IntoDestinationMapping {
     private static final String TYPE = "type";
     private static final String DYNAMIC = "dynamic";
     private static final Set<String> OBJECT_TYPES = Set.of("object", "nested", "passthrough");
+    private static final String SUBOBJECTS = "subobjects";
+    private static final Set<String> RANGE_KEYS = Set.of("gt", "gte", "lt", "lte");
     /**
      * The types of the fields whose mappers take an object as their value ({@code FieldMapper#supportsParsingObject}) and that a query
-     * can build from a column for each key of it, such as the {@code values} and the {@code counts} of a histogram. A column below a
-     * field of another type is written by its name, as it is for any other column.
+     * can build from a column for each key of it, such as the {@code values} and the {@code counts} of a histogram. Each has the names
+     * that its mapper reads as the first name of a key. A column below a field of another type is written by its name, as it is for
+     * any other column.
+     *
+     * <p>A flattened field reads any key, so none is known for it.
      */
-    private static final Set<String> OBJECT_VALUED_TYPES = Set.of(
-        "histogram",
-        "exponential_histogram",
-        "tdigest",
-        "aggregate_metric_double",
-        "geo_point",
-        "flattened",
-        "date_range",
-        "double_range",
-        "float_range",
-        "integer_range",
-        "long_range",
-        "ip_range"
+    private static final Map<String, Set<String>> OBJECT_VALUED_TYPES = Map.ofEntries(
+        Map.entry("histogram", Set.of("values", "counts")),
+        Map.entry("exponential_histogram", Set.of("scale", "sum", "min", "max", "zero", "positive", "negative")),
+        Map.entry("tdigest", Set.of("centroids", "counts", "sum", "min", "max")),
+        Map.entry("aggregate_metric_double", Set.of("min", "max", "sum", "value_count")),
+        Map.entry("geo_point", Set.of("lat", "lon", "geohash")),
+        Map.entry("flattened", Set.of()),
+        Map.entry("date_range", RANGE_KEYS),
+        Map.entry("double_range", RANGE_KEYS),
+        Map.entry("float_range", RANGE_KEYS),
+        Map.entry("integer_range", RANGE_KEYS),
+        Map.entry("long_range", RANGE_KEYS),
+        Map.entry("ip_range", RANGE_KEYS)
     );
 
     /**
@@ -128,6 +133,10 @@ public final class IntoDestinationMapping {
      * an object-valued type. It is not when the destination maps the column by its own name, as {@code subobjects: false} lets it,
      * nor when the field is one of the columns itself, as that column writes its keys.
      *
+     * <p>With {@code subobjects} set to {@code false} or {@code auto}, a name that is not mapped is a field of its own as much as a
+     * key, so only a name that starts with a key that the type knows is one: the {@code values} and the {@code counts} of a histogram,
+     * and not a {@code note} that the destination may add as a field. Otherwise a name below the field can only be a key of it.
+     *
      * <p>A destination parses each dotted name of a document on its own, so the columns that are keys of one field must be written as
      * one object. Every other column is written by its name, as it always was.
      */
@@ -150,13 +159,35 @@ public final class IntoDestinationMapping {
                 return null;
             }
             if (field(parent) instanceof Map<?, ?> mapped) {
-                boolean objectValued = OBJECT_VALUED_TYPES.contains(String.valueOf(mapped.get(TYPE)));
-                return objectValued && columns.contains(parent) == false && isPathOfNames(column.substring(parent.length() + 1))
-                    ? parent
-                    : null;
+                Set<String> keys = OBJECT_VALUED_TYPES.get(String.valueOf(mapped.get(TYPE)));
+                String key = column.substring(parent.length() + 1);
+                boolean isKey = keys != null
+                    && columns.contains(parent) == false
+                    && isPathOfNames(key)
+                    && (keys.contains(firstNameOf(key)) || subobjectsEnabledAround(parent));
+                return isKey ? parent : null;
             }
         }
         return null;
+    }
+
+    private static String firstNameOf(String path) {
+        int dot = path.indexOf('.');
+        return dot < 0 ? path : path.substring(0, dot);
+    }
+
+    /**
+     * Whether the object that holds the field {@code path} allows objects below its fields, which is the {@code subobjects} of the
+     * nearest object around the field that sets one, and which is the case unless that is {@code false} or {@code auto}.
+     */
+    private boolean subobjectsEnabledAround(String path) {
+        for (String parent = parentOf(path); parent != null; parent = parentOf(parent)) {
+            Map<?, ?> settings = settingsOf(parent);
+            if (settings != null && settings.get(SUBOBJECTS) != null) {
+                return "true".equals(settings.get(SUBOBJECTS).toString());
+            }
+        }
+        return true;
     }
 
     /** Whether {@code path} has something other than whitespace before, after and between its dots. */

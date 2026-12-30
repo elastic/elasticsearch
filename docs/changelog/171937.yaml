@@ -1,0 +1,6 @@
+area: Search
+issues:
+ - 171427
+pr: 171937
+summary: Charge remote cluster hits while they are read
+type: enhancement

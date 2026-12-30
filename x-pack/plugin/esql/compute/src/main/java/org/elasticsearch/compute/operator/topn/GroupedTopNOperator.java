@@ -1105,7 +1105,7 @@ public class GroupedTopNOperator implements Operator, Accountable {
                         held = null;
                         return true;
                     }
-                    String name = "grouped-topn-sorted";
+                    String name = runName() + "-sorted";
                     creating = DriverSpillOperation.issue(
                         driverContext,
                         "sorted run writer",

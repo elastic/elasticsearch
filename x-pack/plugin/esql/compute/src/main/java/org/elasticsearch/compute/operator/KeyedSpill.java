@@ -177,6 +177,11 @@ public abstract class KeyedSpill implements Releasable {
         return replay.frozen();
     }
 
+    /** The name of the operator's runs: its kind, with the depth and the seed, which tell the levels of replay apart. */
+    protected final String runName() {
+        return replay.runName();
+    }
+
     /**
      * Whether the operator may take a page: not while the appends are queued.
      */

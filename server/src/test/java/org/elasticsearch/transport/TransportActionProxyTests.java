@@ -12,8 +12,12 @@ import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.Version;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionListenerResponseHandler;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.VersionInformation;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.TrackingCircuitBreaker;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
@@ -43,10 +47,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.notNullValue;
@@ -260,6 +267,115 @@ public class TransportActionProxyTests extends ESTestCase {
             assertThat(responses.get(0), instanceOf(BytesTransportResponse.class));
             serviceB.clearAllRules();
         }
+    }
+
+    /**
+     * Registers a proxy on B that relays {@code internal:test} to C and charges what it relays to {@code breaker}. D, B and C share a
+     * transport version, so B buffers C's response as raw bytes and sends it without copying it into the breaker-charged output stream.
+     *
+     * @param usedWhenSent receives the breaker's usage at the moment B sends the relayed response
+     */
+    private void registerBreakerChargingProxy(CircuitBreaker breaker, AtomicLong usedWhenSent) throws Exception {
+        serviceC.registerRequestHandler(
+            "internal:test",
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            SimpleTestRequest::new,
+            (request, channel, task) -> {
+                final SimpleTestResponse response = new SimpleTestResponse("TS_C");
+                channel.sendResponse(response);
+                response.decRef();
+            }
+        );
+        // The proxy reads the request type from the action's own handler, which B has but never runs here
+        serviceB.registerRequestHandler(
+            "internal:test",
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            SimpleTestRequest::new,
+            (request, channel, task) -> fail("the proxy must forward the request to C")
+        );
+        TransportActionProxy.registerProxyAction(
+            serviceB,
+            "internal:test",
+            true,
+            SimpleTestResponse::new,
+            new NamedWriteableRegistry(Collections.emptyList()),
+            breaker
+        );
+        serviceB.addRequestHandlingBehavior(
+            TransportActionProxy.getProxyAction("internal:test"),
+            (handler, request, channel, task) -> handler.messageReceived(request, new TransportChannel() {
+                @Override
+                public String getProfileName() {
+                    return channel.getProfileName();
+                }
+
+                @Override
+                public void sendResponse(TransportResponse response) {
+                    sendResponse(response, null);
+                }
+
+                @Override
+                public void sendResponse(TransportResponse response, CircuitBreaker circuitBreaker) {
+                    assertThat(response, instanceOf(BytesTransportResponse.class));
+                    usedWhenSent.set(breaker.getUsed());
+                    channel.sendResponse(response, circuitBreaker);
+                }
+
+                @Override
+                public void sendResponse(Exception exception) {
+                    channel.sendResponse(exception);
+                }
+
+                @Override
+                public TransportVersion getVersion() {
+                    return channel.getVersion();
+                }
+            }, task)
+        );
+        AbstractSimpleTransportTestCase.connectToNode(serviceD, nodeB);
+        AbstractSimpleTransportTestCase.connectToNode(serviceB, nodeC);
+    }
+
+    private void sendThroughProxy(ActionListener<SimpleTestResponse> listener) {
+        serviceD.sendRequest(
+            nodeB,
+            TransportActionProxy.getProxyAction("internal:test"),
+            TransportActionProxy.wrapRequest(nodeC, new SimpleTestRequest("TS_D", true)),
+            new ActionListenerResponseHandler<>(listener, SimpleTestResponse::new, TransportResponseHandler.TRANSPORT_WORKER)
+        );
+    }
+
+    /**
+     * The proxy holds the response it relays as raw bytes until they are written, as the node that produced it does, so it charges them to
+     * the breaker it was registered with until then. The payload is what has to be charged: the transport sends it without copying it, so
+     * charging on send would count only a header.
+     */
+    public void testRelayedResponseIsChargedUntilItIsWritten() throws Exception {
+        TrackingCircuitBreaker breaker = new TrackingCircuitBreaker();
+        AtomicLong usedWhenSent = new AtomicLong(-1);
+        registerBreakerChargingProxy(breaker, usedWhenSent);
+
+        // The transport releases the response once the listener returns, so it is only read here
+        SimpleTestResponse response = safeAwait(this::sendThroughProxy);
+        assertEquals("TS_C", response.targetNode);
+
+        assertThat("the buffered response must be charged while it is held", usedWhenSent.get(), greaterThan(0L));
+        assertBusy(() -> assertEquals("the charge must be released once the response is written", 0L, breaker.getUsed()));
+    }
+
+    /**
+     * When charging the buffered response trips the breaker, the caller gets the failure and nothing stays charged.
+     */
+    public void testRelayedResponseTrippingTheBreakerFailsTheCaller() throws Exception {
+        TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(0L);
+        AtomicLong usedWhenSent = new AtomicLong(-1);
+        registerBreakerChargingProxy(breaker, usedWhenSent);
+
+        Exception failure = safeAwaitFailure(SimpleTestResponse.class, this::sendThroughProxy);
+
+        assertThat(ExceptionsHelper.unwrapCause(failure).toString(), containsString("CircuitBreakingException"));
+        assertEquals("a response that tripped must not be sent", -1L, usedWhenSent.get());
+        assertEquals("a response that tripped must leave nothing charged", 0L, breaker.getUsed());
     }
 
     public void testSendLocalRequest() throws Exception {

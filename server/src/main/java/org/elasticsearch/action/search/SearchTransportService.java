@@ -824,7 +824,15 @@ public class SearchTransportService {
                 new ChannelActionListener<>(channel, searchService.getCircuitBreaker())
             )
         );
-        TransportActionProxy.registerProxyAction(transportService, DFS_ACTION_NAME, true, DfsSearchResult::new, namedWriteableRegistry);
+        // The proxies relay the responses of the shard actions below, so they charge them to the request breaker as the handlers do
+        TransportActionProxy.registerProxyAction(
+            transportService,
+            DFS_ACTION_NAME,
+            true,
+            DfsSearchResult::new,
+            namedWriteableRegistry,
+            searchService.getCircuitBreaker()
+        );
 
         transportService.registerRequestHandler(
             QUERY_ACTION_NAME,
@@ -841,7 +849,8 @@ public class SearchTransportService {
             QUERY_ACTION_NAME,
             true,
             (request) -> ((ShardSearchRequest) request).numberOfShards() == 1 ? QueryFetchSearchResult::new : QuerySearchResult::new,
-            namedWriteableRegistry
+            namedWriteableRegistry,
+            searchService.getCircuitBreaker()
         );
 
         transportService.registerRequestHandler(
@@ -860,7 +869,8 @@ public class SearchTransportService {
             QUERY_ID_ACTION_NAME,
             true,
             QuerySearchResult::new,
-            namedWriteableRegistry
+            namedWriteableRegistry,
+            searchService.getCircuitBreaker()
         );
 
         transportService.registerRequestHandler(
@@ -879,7 +889,8 @@ public class SearchTransportService {
             QUERY_SCROLL_ACTION_NAME,
             true,
             ScrollQuerySearchResult::new,
-            namedWriteableRegistry
+            namedWriteableRegistry,
+            searchService.getCircuitBreaker()
         );
 
         transportService.registerRequestHandler(
@@ -897,7 +908,8 @@ public class SearchTransportService {
             QUERY_FETCH_SCROLL_ACTION_NAME,
             true,
             ScrollQueryFetchSearchResult::new,
-            namedWriteableRegistry
+            namedWriteableRegistry,
+            searchService.getCircuitBreaker()
         );
 
         final TransportRequestHandler<RankFeatureShardRequest> rankShardFeatureRequest = (request, channel, task) -> searchService
@@ -917,7 +929,8 @@ public class SearchTransportService {
             RANK_FEATURE_SHARD_ACTION_NAME,
             true,
             RankFeatureResult::new,
-            namedWriteableRegistry
+            namedWriteableRegistry,
+            searchService.getCircuitBreaker()
         );
 
         /**
@@ -1062,7 +1075,8 @@ public class SearchTransportService {
             FETCH_ID_SCROLL_ACTION_NAME,
             true,
             FetchSearchResult::new,
-            namedWriteableRegistry
+            namedWriteableRegistry,
+            searchService.getCircuitBreaker()
         );
 
         transportService.registerRequestHandler(
@@ -1078,7 +1092,8 @@ public class SearchTransportService {
             FETCH_ID_ACTION_NAME,
             true,
             FetchSearchResult::new,
-            namedWriteableRegistry
+            namedWriteableRegistry,
+            searchService.getCircuitBreaker()
         );
 
         transportService.registerRequestHandler(

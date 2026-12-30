@@ -9,12 +9,16 @@
 package org.elasticsearch.transport;
 
 import org.elasticsearch.cluster.node.DiscoveryNode;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
@@ -40,17 +44,21 @@ public final class TransportActionProxy {
         private final String action;
         private final Function<TransportRequest, Writeable.Reader<? extends TransportResponse>> responseFunction;
         private final NamedWriteableRegistry namedWriteableRegistry;
+        @Nullable
+        private final CircuitBreaker responseBreaker;
 
         ProxyRequestHandler(
             TransportService service,
             String action,
             Function<TransportRequest, Writeable.Reader<? extends TransportResponse>> responseFunction,
-            NamedWriteableRegistry namedWriteableRegistry
+            NamedWriteableRegistry namedWriteableRegistry,
+            @Nullable CircuitBreaker responseBreaker
         ) {
             this.service = service;
             this.action = action;
             this.responseFunction = responseFunction;
             this.namedWriteableRegistry = namedWriteableRegistry;
+            this.responseBreaker = responseBreaker;
         }
 
         @Override
@@ -80,7 +88,7 @@ public final class TransportActionProxy {
                         ) {
                             TransportResponse convertedResponse = responseFunction.apply(wrappedRequest).read(in);
                             try {
-                                channel.sendResponse(convertedResponse);
+                                channel.sendResponse(convertedResponse, responseBreaker);
                             } finally {
                                 convertedResponse.decRef();
                             }
@@ -88,7 +96,7 @@ public final class TransportActionProxy {
                             throw new UncheckedIOException(e);
                         }
                     } else {
-                        channel.sendResponse(response);
+                        channel.sendResponse(response, responseBreaker);
                     }
                 }
 
@@ -100,12 +108,34 @@ public final class TransportActionProxy {
                 @Override
                 public TransportResponse read(StreamInput in) throws IOException {
                     if (in.getTransportVersion().equals(channel.getVersion()) && in.supportReadAllToReleasableBytesReference()) {
-                        return new BytesTransportResponse(in.readAllToReleasableBytesReference(), in.getTransportVersion());
+                        return new BytesTransportResponse(
+                            chargeBufferedResponse(in.readAllToReleasableBytesReference()),
+                            in.getTransportVersion()
+                        );
                     } else {
                         return responseFunction.apply(wrappedRequest).read(in);
                     }
                 }
             });
+        }
+
+        /**
+         * Charges a response buffered as raw bytes to the response breaker until the bytes are released, which is once the relayed
+         * response has been written. A {@link BytesTransportResponse} is sent without being copied into the breaker-charged output stream,
+         * so charging it on send would count only its header. A trip fails the relay and releases the bytes.
+         */
+        private ReleasableBytesReference chargeBufferedResponse(ReleasableBytesReference bytes) {
+            if (responseBreaker == null) {
+                return bytes;
+            }
+            final long size = bytes.length();
+            try {
+                responseBreaker.addEstimateBytesAndMaybeBreak(size, "transport_proxy_response");
+            } catch (Exception e) {
+                bytes.decRef();
+                throw e;
+            }
+            return new ReleasableBytesReference(bytes, () -> Releasables.close(bytes, () -> responseBreaker.addWithoutBreaking(-size)));
         }
 
         private static boolean assertConsistentTaskType(Task proxyTask, TransportRequest wrapped) {
@@ -175,6 +205,24 @@ public final class TransportActionProxy {
         NamedWriteableRegistry namedWriteableRegistry
 
     ) {
+        registerProxyActionWithDynamicResponseType(service, action, cancellable, responseFunction, namedWriteableRegistry, null);
+    }
+
+    /**
+     * As {@link #registerProxyActionWithDynamicResponseType(TransportService, String, boolean, Function, NamedWriteableRegistry)}, and
+     * the relayed response is charged to {@code responseBreaker}. The proxy holds a full copy of a response that can be large, as the
+     * node that produced it does, so it must account for it too. A response relayed as raw bytes, which is the case when the proxy and
+     * the caller share a transport version, is charged until it is written. A response that has to be deserialized is charged only
+     * while it is serialized for sending, and one that is not sent over a connection is not charged.
+     */
+    public static void registerProxyActionWithDynamicResponseType(
+        TransportService service,
+        String action,
+        boolean cancellable,
+        Function<TransportRequest, Writeable.Reader<? extends TransportResponse>> responseFunction,
+        NamedWriteableRegistry namedWriteableRegistry,
+        @Nullable CircuitBreaker responseBreaker
+    ) {
         RequestHandlerRegistry<? extends TransportRequest> requestHandler = service.getRequestHandler(action);
         service.registerRequestHandler(
             getProxyAction(action),
@@ -184,7 +232,7 @@ public final class TransportActionProxy {
             in -> cancellable
                 ? new CancellableProxyRequest<>(in, requestHandler::newRequest)
                 : new ProxyRequest<>(in, requestHandler::newRequest),
-            new ProxyRequestHandler<>(service, action, responseFunction, namedWriteableRegistry)
+            new ProxyRequestHandler<>(service, action, responseFunction, namedWriteableRegistry, responseBreaker)
         );
     }
 
@@ -199,7 +247,29 @@ public final class TransportActionProxy {
         Writeable.Reader<? extends TransportResponse> reader,
         NamedWriteableRegistry namedWriteableRegistry
     ) {
-        registerProxyActionWithDynamicResponseType(service, action, cancellable, request -> reader, namedWriteableRegistry);
+        registerProxyAction(service, action, cancellable, reader, namedWriteableRegistry, null);
+    }
+
+    /**
+     * As {@link #registerProxyAction(TransportService, String, boolean, Writeable.Reader, NamedWriteableRegistry)}, and the relayed
+     * response is charged to {@code responseBreaker}, as described there.
+     */
+    public static void registerProxyAction(
+        TransportService service,
+        String action,
+        boolean cancellable,
+        Writeable.Reader<? extends TransportResponse> reader,
+        NamedWriteableRegistry namedWriteableRegistry,
+        @Nullable CircuitBreaker responseBreaker
+    ) {
+        registerProxyActionWithDynamicResponseType(
+            service,
+            action,
+            cancellable,
+            request -> reader,
+            namedWriteableRegistry,
+            responseBreaker
+        );
     }
 
     private static final String PROXY_ACTION_PREFIX = "internal:transport/proxy/";

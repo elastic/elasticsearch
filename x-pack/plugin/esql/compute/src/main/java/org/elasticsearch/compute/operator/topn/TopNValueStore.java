@@ -145,8 +145,10 @@ final class TopNValueStore implements Releasable {
         private void sealed(FramedRun sealed) {
             boolean gone;
             synchronized (this) {
-                run = sealed;
                 gone = retired;
+                if (gone == false) {
+                    run = sealed;
+                }
             }
             runs.incrementAndGet();
             if (gone) {
@@ -163,7 +165,8 @@ final class TopNValueStore implements Releasable {
         private void cursor(ActionListener<FramedRunReader.RecordCursor> listener) {
             FramedRun sealed = run;
             if (sealed == null) {
-                listener.onFailure(new IllegalStateException("value segment [" + name + "] is not sealed"));
+                String why = retired ? "was retired" : "is not sealed";
+                listener.onFailure(new IllegalStateException("value segment [" + name + "] " + why));
                 return;
             }
             synchronized (this) {
@@ -867,6 +870,9 @@ final class TopNValueStore implements Releasable {
             }
             segment.retired = true;
             run = segment.run;
+            // the store keeps every segment it made, as a row names its segment by position: a retired one must not
+            // keep the backend's object reachable
+            segment.run = null;
         }
         segment.closeReader();
         if (run != null) {
@@ -1000,6 +1006,11 @@ final class TopNValueStore implements Releasable {
 
     synchronized int segments() {
         return segments.size();
+    }
+
+    /** Whether the segment holds a sealed run: not before its seal and never again once it is retired. */
+    synchronized boolean holdsRun(int segment) {
+        return segments.get(segment).run != null;
     }
 
     /**

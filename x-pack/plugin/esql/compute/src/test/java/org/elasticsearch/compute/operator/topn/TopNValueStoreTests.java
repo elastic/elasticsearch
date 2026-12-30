@@ -98,6 +98,10 @@ public class TopNValueStoreTests extends ComputeTestCase {
                 }
                 lane.sealForGood();
                 assertTrue(lane.settled());
+                for (int segment = 0; segment < target; segment++) {
+                    assertFalse("a retired segment lets go of its run", values.holdsRun(segment));
+                }
+                assertTrue(values.holdsRun(target));
                 assertGathers(values, live, liveExpected);
                 Releasables.close(evicted);
                 rows.clear();

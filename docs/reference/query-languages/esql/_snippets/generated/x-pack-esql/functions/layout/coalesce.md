@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/coalesce.svg
-:alt: Embedded
+:alt: Syntax diagram for the COALESCE function
 :class: text-center
 :::
+
+```esql
+COALESCE(first[, rest, ...])
+```
 
 
 :::{include} ../parameters/coalesce.md

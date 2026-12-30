@@ -6,9 +6,13 @@
 ## Syntax
 
 :::{image} /reference/query-languages/esql/images/generated/x-pack-esql/functions/field_extract.svg
-:alt: Embedded
+:alt: Syntax diagram for the FIELD_EXTRACT function
 :class: text-center
 :::
+
+```esql
+FIELD_EXTRACT(field, path)
+```
 
 
 :::{include} ../parameters/field_extract.md

@@ -718,6 +718,41 @@ public class XContentHelper {
     }
 
     /**
+     * Detects the format of a stored {@code _source}, the same way as {@link #xContentType(BytesReference)}, but when that
+     * finds nothing, also accepts the two shapes the sniff misses: JSON that starts with a comment, and YAML stored without
+     * its optional leading {@code ---} marker. Each is accepted only if parsing the bytes as that format yields a top-level
+     * object. JSON is tried first, because a YAML parser reads some JSON that starts with a comment as a mapping with a
+     * different meaning.
+     * <p>
+     * A stored {@code _source} is always an object, so this extra check is safe there. It is not a general-purpose
+     * content-type guess: arbitrary text can parse as a YAML scalar or sequence too, which this method rejects by requiring
+     * an object at the root. Only use this to read a stored {@code _source}, never to sniff the format of other content.
+     */
+    public static XContentType xContentTypeOfSource(BytesReference bytes) {
+        XContentType type = xContentType(bytes);
+        if (type != null) {
+            return type;
+        }
+        if (startsWithObject(XContentType.JSON, bytes)) {
+            return XContentType.JSON;
+        }
+        if (startsWithObject(XContentType.YAML, bytes)) {
+            return XContentType.YAML;
+        }
+        return null;
+    }
+
+    private static boolean startsWithObject(XContentType type, BytesReference bytes) {
+        try (XContentParser parser = type.xContent().createParser(XContentParserConfiguration.EMPTY, bytes.streamInput())) {
+            return parser.nextToken() == XContentParser.Token.START_OBJECT;
+        } catch (IOException | XContentParseException e) {
+            // Not parseable as this format. The parsers report malformed input (for example invalid UTF-8) by throwing
+            // XContentParseException, an IllegalArgumentException, not IOException.
+            return false;
+        }
+    }
+
+    /**
      * Returns the contents of an object as an unparsed BytesReference
      *
      * This is useful for things like mappings where we're copying bytes around but don't

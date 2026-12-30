@@ -31,8 +31,14 @@ public final class SubqueryGenerator {
 
     /**
      * @param sourceSchema the output of the subquery's FROM, before its other commands drop or rename any column
+     * @param commands the commands of the subquery, for the outer query to check what it may generate after them
      */
-    public record SubqueryResult(String queryText, List<Column> outputSchema, List<Column> sourceSchema) {}
+    public record SubqueryResult(
+        String queryText,
+        List<Column> outputSchema,
+        List<Column> sourceSchema,
+        List<CommandGenerator.CommandDescription> commands
+    ) {}
 
     /**
      * Returns the subquery body and its output schema so the caller can append a projection before enclosing it in parentheses.
@@ -55,7 +61,7 @@ public final class SubqueryGenerator {
             logger.warn(() -> "Subquery generation failed for inner query [" + last.query() + "]", last.exception());
             throw ExceptionsHelper.convertToRuntime(last.exception());
         }
-        return new SubqueryResult(last.query(), inner.currentSchema(), inner.sourceSchema);
+        return new SubqueryResult(last.query(), inner.currentSchema(), inner.sourceSchema, List.copyOf(inner.previousCommands()));
     }
 
     /**

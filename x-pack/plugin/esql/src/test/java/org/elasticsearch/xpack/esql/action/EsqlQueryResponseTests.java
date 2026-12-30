@@ -764,25 +764,87 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
         try (EsqlQueryResponse resp = randomResponse(true, null)) {
             int columnCount = resp.pages().get(0).getBlockCount();
             int bodySize = resp.pages().stream().mapToInt(p -> p.getPositionCount() * p.getBlockCount()).sum() + columnCount * 2;
-            assertChunkCount(resp, r -> 6 + clusterDetailsSize(resp.getExecutionInfo().clusterInfo.size()) + bodySize);
+            bodySize += valuesThatMayTakeLong(resp);
+            int expectedBodySize = bodySize;
+            assertChunkCount(resp, r -> 6 + clusterDetailsSize(resp.getExecutionInfo().clusterInfo.size()) + expectedBodySize);
         }
 
         try (EsqlQueryResponse resp = randomResponseAsync(true, null, true)) {
             int columnCount = resp.pages().get(0).getBlockCount();
             int bodySize = resp.pages().stream().mapToInt(p -> p.getPositionCount() * p.getBlockCount()).sum() + columnCount * 2;
-            assertChunkCount(resp, r -> 7 + clusterDetailsSize(resp.getExecutionInfo().clusterInfo.size()) + bodySize); // is_running
+            bodySize += valuesThatMayTakeLong(resp);
+            int expectedBodySize = bodySize;
+            assertChunkCount(resp, r -> 7 + clusterDetailsSize(resp.getExecutionInfo().clusterInfo.size()) + expectedBodySize); // is_running
         }
     }
 
     public void testChunkResponseSizeRows() {
         try (EsqlQueryResponse resp = randomResponse(false, null)) {
-            int bodySize = resp.pages().stream().mapToInt(Page::getPositionCount).sum();
+            int bodySize = rowChunks(resp);
             assertChunkCount(resp, r -> 6 + clusterDetailsSize(resp.getExecutionInfo().clusterInfo.size()) + bodySize);
         }
         try (EsqlQueryResponse resp = randomResponseAsync(false, null, true)) {
-            int bodySize = resp.pages().stream().mapToInt(Page::getPositionCount).sum();
+            int bodySize = rowChunks(resp);
             assertChunkCount(resp, r -> 7 + clusterDetailsSize(resp.getExecutionInfo().clusterInfo.size()) + bodySize);
         }
+    }
+
+    private static boolean mayTakeLongToWrite(ColumnInfoImpl column) {
+        return column.type() == DataType.SOURCE || column.type() == DataType.FLATTENED;
+    }
+
+    /**
+     * A {@code _source} or flattened value is written in fragments, see {@code BoundedXContentCopy}: the values in this test are a few
+     * events long, so each is one fragment for the value and the empty fragment that ends it, where it used to be one for the cell. A
+     * null cell is still one.
+     * <p>
+     * This is the number of fragments that columnar output has beyond one per cell.
+     */
+    private static int valuesThatMayTakeLong(EsqlQueryResponse resp) {
+        int extra = 0;
+        for (Page page : resp.pages()) {
+            for (int c = 0; c < resp.columns().size(); c++) {
+                if (mayTakeLongToWrite(resp.columns().get(c)) == false) {
+                    continue;
+                }
+                Block block = page.getBlock(c);
+                for (int position = 0; position < page.getPositionCount(); position++) {
+                    if (block.isNull(position) == false) {
+                        extra++;
+                    }
+                }
+            }
+        }
+        return extra;
+    }
+
+    /**
+     * The fragments of the rows. A row without a value that may take long to write is one fragment. A row with such values is the
+     * columns before the first, the fragments of each value, the columns between them that there are, and the columns after the last,
+     * which also close the row, see {@code ResponseXContentUtils#rowFragments}.
+     */
+    private static int rowChunks(EsqlQueryResponse resp) {
+        int chunks = 0;
+        for (Page page : resp.pages()) {
+            for (int position = 0; position < page.getPositionCount(); position++) {
+                int rowChunks = 0;
+                boolean opened = false;
+                int runStart = 0;
+                for (int c = 0; c < resp.columns().size(); c++) {
+                    if (mayTakeLongToWrite(resp.columns().get(c))) {
+                        if (opened == false || runStart < c) {
+                            rowChunks++;
+                            opened = true;
+                        }
+                        Block block = page.getBlock(c);
+                        rowChunks += block.isNull(position) ? 1 : 2;
+                        runStart = c + 1;
+                    }
+                }
+                chunks += opened ? rowChunks + 1 : 1;
+            }
+        }
+        return chunks;
     }
 
     /**

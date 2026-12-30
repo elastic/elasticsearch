@@ -39,6 +39,17 @@ public interface XContentGenerator extends Closeable, Flushable {
         return false;
     }
 
+    /**
+     * Whether {@link #writeRawValue(InputStream, XContentType)} and {@link #writeRawField(String, InputStream, XContentType)} copy the
+     * bytes of a value of the given type as they are. When it is {@code false} they parse the value and write it again token by token,
+     * which takes time in proportion to its size, so a caller that has to bound the work of one call can tell the two apart.
+     * <p>
+     * It is {@code false} when the generator cannot tell, so a caller that treats {@code false} as "may be expensive" stays correct.
+     */
+    default boolean mayWriteRawData(XContentType contentType) {
+        return false;
+    }
+
     void usePrintLineFeedAtEnd();
 
     void writeStartObject() throws IOException;

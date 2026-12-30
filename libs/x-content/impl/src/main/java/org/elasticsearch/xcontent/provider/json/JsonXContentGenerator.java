@@ -534,7 +534,8 @@ public class JsonXContentGenerator implements XContentGenerator {
         }
     }
 
-    private boolean mayWriteRawData(XContentType contentType) {
+    @Override
+    public boolean mayWriteRawData(XContentType contentType) {
         // When the current generator is filtered (ie filter != null)
         // or the content is in a different format than the current generator,
         // we need to copy the whole structure so that it will be correctly

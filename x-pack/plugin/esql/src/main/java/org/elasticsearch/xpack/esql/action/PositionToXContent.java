@@ -9,7 +9,9 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.compress.NotXContentException;
+import org.elasticsearch.common.xcontent.BoundedXContentCopy;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.compute.data.AggregateMetricDoubleBlock;
 import org.elasticsearch.compute.data.Block;
@@ -35,6 +37,8 @@ import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.time.ZoneId;
+import java.util.Iterator;
+import java.util.function.Function;
 
 import static org.elasticsearch.xpack.esql.core.util.NumericUtils.unsignedLongAsNumber;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.DEFAULT_DATE_NANOS_FORMATTER;
@@ -81,6 +85,82 @@ public abstract class PositionToXContent {
 
     protected abstract XContentBuilder valueToXContent(XContentBuilder builder, ToXContent.Params params, int valueIndex)
         throws IOException;
+
+    /**
+     * How many parser events one fragment of a serialised value copies. A value that has to be parsed and written again, such as a
+     * {@code _source} in a pretty printed, filtered or non-JSON response or a {@code FLATTENED} value, is written this many events at a
+     * time so that no single fragment holds the network thread for long.
+     */
+    static final int MAX_EVENTS_PER_FRAGMENT = 2048;
+
+    /**
+     * Whether {@link #positionToFragments} can return more than one fragment. A caller that has no such column in a row keeps writing
+     * the row as one fragment, which is cheaper.
+     */
+    boolean splits() {
+        return false;
+    }
+
+    /**
+     * The value at a position as fragments to write in order, none of which does an unbounded amount of work. Written together they
+     * give exactly what {@link #positionToXContent} writes, and for most types that is a single fragment.
+     */
+    Iterator<ToXContent> positionToFragments(int position) {
+        return Iterators.single((builder, params) -> positionToXContent(builder, params, position));
+    }
+
+    /**
+     * A position that holds serialised xcontent, which is parsed and written again unless the response can copy its bytes as they are,
+     * see {@link BoundedXContentCopy#copySerialized}.
+     */
+    private abstract static class Serialized extends PositionToXContent {
+        private final BytesRef scratch;
+        private final boolean allowRaw;
+        private final boolean source;
+
+        /**
+         * @param allowRaw whether the bytes may be copied as they are when the builder can
+         * @param source   whether the bytes are a stored {@code _source}, which is read as {@link BoundedXContentCopy#copySource} does
+         */
+        Serialized(Block block, BytesRef scratch, boolean allowRaw, boolean source) {
+            super(block);
+            this.scratch = scratch;
+            this.allowRaw = allowRaw;
+            this.source = source;
+        }
+
+        @Override
+        boolean splits() {
+            return true;
+        }
+
+        @Override
+        Iterator<ToXContent> positionToFragments(int position) {
+            if (block.isNull(position)) {
+                return super.positionToFragments(position);
+            }
+            int count = block.getValueCount(position);
+            int start = block.getFirstValueIndex(position);
+            if (count == 1) {
+                return valueFragments(start);
+            }
+            // Where the filter drops this part the generator drops the brackets as well, so nothing needs to ask here.
+            return Iterators.concat(
+                Iterators.single((builder, params) -> builder.startArray()),
+                Iterators.flatMap(Iterators.forRange(start, start + count, this::valueFragments), Function.identity()),
+                Iterators.single((builder, params) -> builder.endArray())
+            );
+        }
+
+        private Iterator<ToXContent> valueFragments(int valueIndex) {
+            BytesRef value = ((BytesRefBlock) block).getBytesRef(valueIndex, scratch);
+            // The bytes are those of the block, which outlives the response, and not the scratch that the next value overwrites.
+            BytesArray bytes = new BytesArray(value);
+            return source
+                ? BoundedXContentCopy.copySource(bytes, MAX_EVENTS_PER_FRAGMENT)
+                : BoundedXContentCopy.copySerialized(bytes, MAX_EVENTS_PER_FRAGMENT, allowRaw);
+        }
+    }
 
     /**
      * Re-emits an already serialised value token by token, converting between content types on the way if needed.
@@ -260,7 +340,7 @@ public abstract class PositionToXContent {
                     return builder.value((String) null);
                 }
             };
-            case SOURCE -> new PositionToXContent(block) {
+            case SOURCE -> new Serialized(block, scratch, true, true) {
                 @Override
                 protected XContentBuilder valueToXContent(XContentBuilder builder, ToXContent.Params params, int valueIndex)
                     throws IOException {
@@ -300,7 +380,8 @@ public abstract class PositionToXContent {
                     return builder.rawValue(bytes.streamInput(), sourceType);
                 }
             };
-            case FLATTENED -> new PositionToXContent(block) {
+            // A flattened value is always written again, so its output does not depend on how it was stored.
+            case FLATTENED -> new Serialized(block, scratch, false, false) {
                 @Override
                 protected XContentBuilder valueToXContent(XContentBuilder builder, ToXContent.Params params, int valueIndex)
                     throws IOException {

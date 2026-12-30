@@ -7,9 +7,12 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.search.ShardSearchFailure;
+import org.elasticsearch.common.bytes.ReleasableBytesReference;
+import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
@@ -128,6 +131,52 @@ public final class EsqlResponseListener extends RestRefCountedChunkedToXContentL
         channel.sendResponse(buildResponse(esqlQueryResponse));
     }
 
+    /**
+     * The most bytes asked of one chunk when values are written again token by token. Such a chunk holds the network thread for as long
+     * as it takes to write it, and the usual hint is large enough for that to delay other requests on the same connection thread.
+     */
+    private static final int SLOW_PATH_CHUNK_BYTES = 64 * 1024;
+
+    /**
+     * Whether the response is pretty printed, filtered or not JSON. A serialised value such as a {@code _source} can only be copied as it
+     * is into a compact, unfiltered JSON response; in any other it is parsed and written again, which costs far more per byte.
+     */
+    private boolean takesSlowPath() {
+        return restRequest.paramAsBoolean("pretty", false) || restRequest.hasParam("filter_path") || mediaType != XContentType.JSON;
+    }
+
+    /**
+     * Wraps a body part so that each of its chunks is asked for at most {@code maxBytes}, however large a hint the transport gives.
+     */
+    static ChunkedRestResponseBodyPart capChunks(ChunkedRestResponseBodyPart part, int maxBytes) {
+        return new ChunkedRestResponseBodyPart() {
+            @Override
+            public boolean isPartComplete() {
+                return part.isPartComplete();
+            }
+
+            @Override
+            public boolean isLastPart() {
+                return part.isLastPart();
+            }
+
+            @Override
+            public void getNextPart(ActionListener<ChunkedRestResponseBodyPart> listener) {
+                part.getNextPart(listener.map(next -> capChunks(next, maxBytes)));
+            }
+
+            @Override
+            public ReleasableBytesReference encodeChunk(int sizeHint, Recycler<BytesRef> recycler) throws IOException {
+                return part.encodeChunk(Math.min(sizeHint, maxBytes), recycler);
+            }
+
+            @Override
+            public String getResponseContentTypeString() {
+                return part.getResponseContentTypeString();
+            }
+        };
+    }
+
     private RestResponse buildResponse(EsqlQueryResponse esqlResponse) throws IOException {
         boolean success = false;
         final Releasable releasable = releasableFromResponse(esqlResponse);
@@ -147,11 +196,11 @@ public final class EsqlResponseListener extends RestRefCountedChunkedToXContentL
                     : new ArrowResponse(columns, esqlResponse.pages());
                 restResponse = RestResponse.chunked(RestStatus.OK, arrowResponse, Releasables.wrap(arrowResponse, releasable));
             } else {
-                restResponse = RestResponse.chunked(
-                    RestStatus.OK,
-                    ChunkedRestResponseBodyPart.fromXContent(esqlResponse, channel.request(), channel),
-                    releasable
-                );
+                ChunkedRestResponseBodyPart part = ChunkedRestResponseBodyPart.fromXContent(esqlResponse, channel.request(), channel);
+                if (takesSlowPath()) {
+                    part = capChunks(part, SLOW_PATH_CHUNK_BYTES);
+                }
+                restResponse = RestResponse.chunked(RestStatus.OK, part, releasable);
             }
             restResponse.addHeader(HEADER_NAME_TOOK_NANOS, Long.toString(getTook(esqlResponse, TimeUnit.NANOSECONDS)));
             success = true;

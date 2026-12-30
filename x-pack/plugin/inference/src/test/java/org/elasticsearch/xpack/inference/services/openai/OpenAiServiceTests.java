@@ -1015,6 +1015,15 @@ public class OpenAiServiceTests extends InferenceServiceTestCase {
                                     "type": "str",
                                     "supported_task_types": ["text_embedding", "completion", "chat_completion", "embedding"]
                                 },
+                                "max_tokens": {
+                                    "description": "The default maximum number of tokens to generate. It is sent to the model as max_completion_tokens and can be overridden in the request.",
+                                    "label": "Max Tokens",
+                                    "required": false,
+                                    "sensitive": false,
+                                    "updatable": true,
+                                    "type": "int",
+                                    "supported_task_types": ["completion", "chat_completion"]
+                                },
                                 "headers": {
                                     "description": "Custom headers to include in the requests to OpenAI.",
                                     "label": "Custom Headers",

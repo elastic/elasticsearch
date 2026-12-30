@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.inference.action;
 
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.TestPlainActionFuture;
@@ -66,6 +67,7 @@ import static org.hamcrest.Matchers.is;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
@@ -302,10 +304,21 @@ public class TransportUpdateInferenceModelActionSecretRotationTests extends ESTe
                 TEST_REQUEST_TIMEOUT,
                 TEST_REQUEST_TIMEOUT
             ),
-            ClusterState.EMPTY_STATE,
+            clusterStateOfCurrentVersion(),
             future
         );
         return future;
+    }
+
+    /**
+     * {@link ClusterState#EMPTY_STATE} reports the oldest compatible transport version as the cluster minimum, which is not a state a
+     * real cluster is in. Endpoint updates are rejected if the task settings can't be written to the minimum version, so use the
+     * current one.
+     */
+    private static ClusterState clusterStateOfCurrentVersion() {
+        var state = spy(ClusterState.EMPTY_STATE);
+        doReturn(TransportVersion.current()).when(state).getMinTransportVersion();
+        return state;
     }
 
     /**

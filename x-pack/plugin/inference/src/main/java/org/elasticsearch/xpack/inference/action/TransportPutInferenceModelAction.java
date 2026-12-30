@@ -301,6 +301,7 @@ public class TransportPutInferenceModelAction extends TransportMasterNodeAction<
         );
 
         ActionListener<Model> modelValidatingListener = existingUsesListener.delegateFailureAndWrap((delegate, model) -> {
+            TaskSettingsClusterSupport.ensureAllNodesSupportTaskSettings(model, state);
             if (skipValidationAndStart) {
                 delegate.onResponse(new ModelValidationResult(model, false));
             } else {

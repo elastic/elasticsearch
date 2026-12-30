@@ -80,8 +80,13 @@ public class OpenAiUnifiedChatCompletionRequestEntity implements ToXContentObjec
         if (unifiedRequest.topP() != null) {
             builder.field(TOP_P_FIELD, unifiedRequest.topP());
         }
-        if (unifiedRequest.maxCompletionTokens() != null) {
-            builder.field(MAX_COMPLETION_TOKENS_FIELD, unifiedRequest.maxCompletionTokens());
+        // A value in the request takes precedence over the default configured on the endpoint
+        Long maxCompletionTokens = unifiedRequest.maxCompletionTokens();
+        if (maxCompletionTokens == null && model.getTaskSettings().maxTokens() != null) {
+            maxCompletionTokens = model.getTaskSettings().maxTokens().longValue();
+        }
+        if (maxCompletionTokens != null) {
+            builder.field(MAX_COMPLETION_TOKENS_FIELD, maxCompletionTokens);
         }
         builder.field(MODEL_FIELD, model.getServiceSettings().modelId());
 

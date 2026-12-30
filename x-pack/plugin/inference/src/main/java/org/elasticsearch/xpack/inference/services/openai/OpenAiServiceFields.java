@@ -13,6 +13,7 @@ public class OpenAiServiceFields {
     public static final String HEADERS = "headers";
     public static final String ORGANIZATION = "organization_id";
     public static final String TOKEN_URL = "token_url";
+    public static final String MAX_TOKENS = "max_tokens";
 
     /**
      * Taken from https://platform.openai.com/docs/api-reference/embeddings/create

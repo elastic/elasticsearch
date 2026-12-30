@@ -10,8 +10,13 @@ package org.elasticsearch.compute.spill;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.settings.ClusterSettings;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.LongArray;
+import org.elasticsearch.common.util.MockBigArrays;
+import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.LocalCircuitBreaker;
@@ -20,6 +25,11 @@ import org.elasticsearch.compute.spill.spi.SpillStore;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.compute.test.spill.MemorySpillStore;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.indices.breaker.CircuitBreakerMetrics;
+import org.elasticsearch.indices.breaker.CircuitBreakerService;
+import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
+import org.elasticsearch.search.scheduling.QueryScheduler;
+import org.elasticsearch.tasks.TaskId;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -29,6 +39,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
@@ -174,6 +185,142 @@ public class QueryScopeTests extends ComputeTestCase {
         assertTrue(scope.halfWayToBudget());
         scope.breaker().addWithoutBreaking(-budget / 2);
         lease.close();
+    }
+
+    /**
+     * A query on a node as a compute builds it: a part of a scheduler over the node's request breaker and the query's
+     * factory over the part's breaker. What the query holds is read where the node counts it, and what the node holds
+     * through the query's breaker, which reports the request breaker's count and limit as its own.
+     */
+    private record PartQuery(QueryScheduler scheduler, TaskId id, QueryScheduler.QueryPart part, BlockFactory factory)
+        implements
+            QueryScope.Memory {
+
+        static PartQuery open(BlockFactory node) {
+            QueryScheduler scheduler = new QueryScheduler(System::nanoTime, node.breaker());
+            TaskId id = new TaskId("coordinator", 1);
+            QueryScheduler.QueryPart part = scheduler.part(id, 1);
+            return new PartQuery(scheduler, id, part, node.newQueryFactory(part.breaker(), part.bigArrays(node.bigArrays())));
+        }
+
+        @Override
+        public long usedBytes() {
+            return scheduler.memoryBytes(id);
+        }
+
+        @Override
+        public long peakBytes() {
+            return part.peakMemoryBytes();
+        }
+
+        QueryScope scope(long budget, @Nullable SpillStore store) {
+            return QueryScope.create("q", factory, this, budget, MIN, store, EsExecutors.DIRECT_EXECUTOR_SERVICE, s -> {});
+        }
+    }
+
+    /**
+     * A node whose request breaker is a real one, with a limit it reports, which the breaker of a test's block factory
+     * does not.
+     */
+    private static BlockFactory nodeWithARequestLimit(long limit) {
+        Settings settings = Settings.builder()
+            .put(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), ByteSizeValue.ofBytes(limit))
+            .put(HierarchyCircuitBreakerService.USE_REAL_MEMORY_USAGE_SETTING.getKey(), false)
+            .build();
+        CircuitBreakerService service = new HierarchyCircuitBreakerService(
+            CircuitBreakerMetrics.NOOP,
+            settings,
+            List.of(),
+            new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
+        );
+        BigArrays bigArrays = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, service).withCircuitBreaking();
+        return BlockFactory.builder(bigArrays).breaker(service.getBreaker(CircuitBreaker.REQUEST)).build();
+    }
+
+    private static MemorySpillStore inlineStore() {
+        return new MemorySpillStore(MemorySpillStore.Completion.INLINE, null, Long.MAX_VALUE, "test.limit", new Random(1));
+    }
+
+    /**
+     * An operator may prepare to spill only with spilling on, when it is big enough and memory is under pressure, the
+     * query's or the node's: each of the three flips the answer. The query is a part of a scheduler over a real request
+     * breaker, as a compute's is, so the node's side is read the way it is read on a node.
+     */
+    public void testMayArmNeedsABigOperatorAndPressure() {
+        long limit = ByteSizeValue.ofMb(1).getBytes();
+        // a quarter of the node's limit, so that the query is half way to it long before the node is half way to its own
+        long budget = limit / 4;
+        BlockFactory node = nodeWithARequestLimit(limit);
+        CircuitBreaker request = node.breaker();
+        assertThat(request.getLimit(), equalTo(limit));
+        PartQuery query = PartQuery.open(node);
+        QueryScope scope = query.scope(budget, inlineStore());
+        QueryScope off = query.scope(budget, null);
+        QueryScope.Lease lease = scope.tryAcquire();
+        QueryScope.Lease offLease = off.tryAcquire();
+
+        assertFalse("big enough, and nothing presses", scope.mayArm(MIN));
+        assertFalse("however big", scope.mayArm(Long.MAX_VALUE));
+
+        // the query half way to its budget, the node far from half its limit
+        scope.breaker().addEstimateBytesAndMaybeBreak(budget / 2 - 1, "test");
+        assertFalse("one byte short of half the budget", scope.mayArm(MIN));
+        scope.breaker().addEstimateBytesAndMaybeBreak(1, "test");
+        assertThat(scope.usedBytes(), equalTo(budget / 2));
+        assertThat(request.getUsed(), lessThan(limit / 2));
+        assertTrue("the query is half way to its budget", scope.mayArm(MIN));
+        assertFalse("too small to be the one that spills", scope.mayArm(MIN - 1));
+        assertFalse("never without a store", off.mayArm(MIN));
+        scope.breaker().addWithoutBreaking(-budget / 2);
+        assertFalse("the query let go of it", scope.mayArm(MIN));
+
+        // the node half way to its limit on what others hold, the query holding nothing
+        request.addEstimateBytesAndMaybeBreak(limit / 2 - 1, "another query");
+        assertFalse("one byte short of half the limit", scope.mayArm(MIN));
+        request.addEstimateBytesAndMaybeBreak(1, "another query");
+        assertThat(scope.usedBytes(), equalTo(0L));
+        assertThat(scope.breaker().getUsed(), equalTo(limit / 2));
+        assertTrue("the node is half way to its limit", scope.mayArm(MIN));
+        assertFalse("too small to be the one that spills", scope.mayArm(MIN - 1));
+        assertFalse("never without a store", off.mayArm(MIN));
+        request.addWithoutBreaking(-limit / 2);
+        assertFalse("the others let go of it", scope.mayArm(MIN));
+
+        lease.close();
+        offLease.close();
+        query.part().close();
+        assertThat(request.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * A breaker that reports no limit takes no part: whatever it holds, the node is not half way to anything, and only
+     * the query's budget can make an operator prepare. The breaker of a test's block factory is such a one, and so is
+     * a request breaker set to no limit.
+     */
+    public void testMayArmIgnoresANodeWithoutALimit() {
+        long budget = ByteSizeValue.ofMb(64).getBytes();
+        BlockFactory node = blockFactory();
+        CircuitBreaker request = node.breaker();
+        assertThat("no limit to be half way to", request.getLimit(), lessThan(0L));
+        PartQuery query = PartQuery.open(node);
+        QueryScope scope = query.scope(budget, inlineStore());
+        QueryScope.Lease lease = scope.tryAcquire();
+
+        assertFalse("nothing held", scope.mayArm(MIN));
+        long others = ByteSizeValue.ofMb(16).getBytes();
+        request.addEstimateBytesAndMaybeBreak(others, "another query");
+        assertThat(scope.breaker().getUsed(), equalTo(others));
+        assertFalse("what the node holds is past any negative limit, and does not count", scope.mayArm(MIN));
+        assertFalse(scope.mayArm(Long.MAX_VALUE));
+
+        scope.breaker().addEstimateBytesAndMaybeBreak(budget / 2, "test");
+        assertTrue("the query's budget still answers", scope.mayArm(MIN));
+        scope.breaker().addWithoutBreaking(-budget / 2);
+        request.addWithoutBreaking(-others);
+
+        lease.close();
+        query.part().close();
+        assertThat(request.getUsed(), equalTo(0L));
     }
 
     public void testDriverAllocationChargesTheQueryAndTheRequest() {

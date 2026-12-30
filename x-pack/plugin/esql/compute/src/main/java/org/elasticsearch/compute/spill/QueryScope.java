@@ -208,8 +208,8 @@ public final class QueryScope {
 
     /**
      * The bytes the query holds on this node now, reservations included. Not free where the node counts it under a
-     * lock: for a decision use {@link #wouldCrossBudget} or {@link #halfWayToBudget}, which read it only once the
-     * query's peak says the answer may be yes.
+     * lock: for a decision use {@link #wouldCrossBudget} or {@link #mayArm}, which read it only once the query's peak
+     * says the answer may be yes.
      */
     public long usedBytes() {
         return memory.usedBytes();
@@ -225,15 +225,56 @@ public final class QueryScope {
     }
 
     /**
-     * True while the query holds half its budget or more: the point at which an operator that is still small prepares
-     * to spill. One read of the peak for a query that never got there.
+     * True while the query holds half its budget or more: the query's side of the pressure {@link #mayArm} asks about.
+     * An operator asks that, not this. One read of the peak for a query that never got there.
      */
     public boolean halfWayToBudget() {
         return memory.peakBytes() * 2 >= budgetBytes && memory.usedBytes() * 2 >= budgetBytes;
     }
 
     /**
-     * The own-state minimum of {@link #shouldSpill}: what an operator holds before it acquires its spill headroom.
+     * True while the node's request breaker holds half its limit or more. The query's breaker is a child of that
+     * breaker and reports its count and its limit as its own, so this is two reads and takes no lock. A breaker that
+     * reports no limit, zero or less, is never half way: there is no line to be half way to, and any count would
+     * pass a comparison with a negative one.
+     */
+    private boolean nodeHalfWay() {
+        CircuitBreaker breaker = blockFactory.breaker();
+        long limit = breaker.getLimit();
+        if (limit <= 0) {
+            return false;
+        }
+        return breaker.getUsed() >= limit - limit / 2;
+    }
+
+    /**
+     * Whether an operator that holds {@code ownStateBytes} may prepare to spill, the one place that decides it. Both
+     * must hold: the operator is big enough to be the one that spills, at the own-state minimum or past it, and memory
+     * is under pressure, the query half way to its budget or the node's request breaker half way to its limit. To
+     * prepare costs what a query that never spills must not pay, a backend scope, a writer and its buffers, so a small
+     * operator does not prepare whatever the query holds, and a big one does not while there is room for it.
+     * <p>
+     * What follows from the answer: an operator that has not prepared has no headroom, makes no reserve and cannot
+     * turn a tripped breaker into a spill, so a trip fails the query as it does without spilling. Only one that has
+     * prepared holds headroom, reserves before it grows and spills where it would have failed. A trip that comes with
+     * neither mark reached, the node's real memory check or a jump past the limit between two questions, is therefore
+     * not rescued.
+     * <p>
+     * The cheapest question comes first and the count of the query, which may cost a lock, last: an operator under
+     * the minimum pays a comparison, and one past it two reads of the node's breaker and one of the query's peak for
+     * as long as the answer is no.
+     * <p>
+     * For a test: the breaker of a test's block factory reports no limit, so the node's side never answers yes there.
+     * A test that wants an operator to prepare gives the scope a budget the query is past half of when the operator
+     * asks, and an own-state minimum the operator has reached; the node's side needs a real request breaker.
+     */
+    public boolean mayArm(long ownStateBytes) {
+        return store != null && ownStateBytes >= minSpillBytes && (nodeHalfWay() || halfWayToBudget());
+    }
+
+    /**
+     * The own-state minimum of {@link #shouldSpill} and {@link #mayArm}: what an operator holds before it may prepare
+     * to spill, and before a crossing is its to spill.
      */
     public long minSpillBytes() {
         return minSpillBytes;

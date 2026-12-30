@@ -45,7 +45,8 @@ import static org.elasticsearch.compute.operator.Operator.NOT_BLOCKED;
 
 /**
  * The spill side of an operator that freezes its key set: the headroom, a run writer with its buffers acquired once
- * the operator's state reaches the query's own-state minimum; the overflow, one run partition per hash of the key for
+ * the operator's state reaches the query's own-state minimum and memory is under pressure, as
+ * {@link QueryScope#mayArm} decides; the overflow, one run partition per hash of the key for
  * the rows of keys first seen after the freeze; and, once the input ends and the frozen state is released, the replay
  * of every partition through a fresh operator of the host's kind, which may freeze again one level deeper, up to
  * {@link #MAX_DEPTH}. The host keeps its frozen state and decides, row by row, which rows it keeps and which it
@@ -201,13 +202,15 @@ final class SpillReplay implements Releasable {
     // ---- the headroom and the freeze
 
     /**
-     * Issues the run writer's creation once the host holds the own-state minimum or the query is half way to its budget.
+     * Issues the run writer's creation once the scope says the host may prepare to spill: it holds the own-state
+     * minimum and memory is under pressure, see {@link QueryScope#mayArm}. Until then the host has no headroom, and a
+     * trip fails the query as it does without spilling.
      */
     void maybeAcquireHeadroom() {
         if (headroom != null || spillCapable == false) {
             return;
         }
-        if (host.ownBytes() < scope.minSpillBytes() && scope.halfWayToBudget() == false) {
+        if (scope.mayArm(host.ownBytes()) == false) {
             return;
         }
         String name = runName();

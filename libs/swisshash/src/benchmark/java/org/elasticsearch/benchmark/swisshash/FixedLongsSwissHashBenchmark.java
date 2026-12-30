@@ -13,8 +13,9 @@ import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.benchmark.internal.BenchmarkLogging;
 import org.elasticsearch.common.breaker.CircuitBreaker;
-import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.util.PartitionedHashTable;
 import org.elasticsearch.swisshash.BytesRefSwissHash;
@@ -67,23 +68,38 @@ public class FixedLongsSwissHashBenchmark {
         public void release(CircuitBreaker breaker) {}
     };
 
-    @Param({ "q36_4int_hit_heavy", "q36_4int_unique", "3int_1long", "2long_1int", "2long_double_raw" })
+    @Param(
+        {
+            "q36_4int_hit_heavy",
+            "q36_4int_unique",
+            "3int_1long",
+            "2long_1int",
+            "2long_double_raw",
+            "nullable_3word",
+            "long_long",
+            "int_int",
+            "mv_page" }
+    )
     String shape;
 
     int rows;
     int wordCount;
     int packedKeyLen; // includes 1-byte null prefix as PackedValuesBlockHash does today
+    boolean hasNulls;
+    boolean mvScalar;
     long[][] cols;
+    long[] nulls;
     long[] w0Batch;
     long[] w1Batch;
     long[] generalBatch;
+    long[] nullBatch;
     byte[] byteBatch;
     long[] hashes;
     int[] ids;
 
     BigArrays bigArrays;
     PageCacheRecycler recycler;
-    NoopCircuitBreaker breaker;
+    LimitedBreaker breaker;
 
     BytesRefSwissHash prebuiltBytes;
     FixedLongsSwissHash prebuiltFixed;
@@ -92,7 +108,10 @@ public class FixedLongsSwissHashBenchmark {
     public void setup() {
         bigArrays = BigArrays.NON_RECYCLING_INSTANCE;
         recycler = PageCacheRecycler.NON_RECYCLING_INSTANCE;
-        breaker = NoopCircuitBreaker.INSTANCE;
+        breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofGb(4));
+        hasNulls = false;
+        mvScalar = false;
+        nulls = null;
 
         final Random r = new Random(42L);
         switch (shape) {
@@ -156,12 +175,83 @@ public class FixedLongsSwissHashBenchmark {
                     cols[2][i] = Double.doubleToRawLongBits(k * 0.125d);
                 }
             }
+            case "nullable_3word" -> {
+                rows = 1_000_000;
+                wordCount = 3;
+                packedKeyLen = 1 + 20;
+                hasNulls = true;
+                cols = new long[3][rows];
+                nulls = new long[rows];
+                for (int i = 0; i < rows; i++) {
+                    final int k = r.nextInt(400_000);
+                    long nm = 0L;
+                    if (r.nextInt(10) == 0) {
+                        nm |= 1L;
+                    } else {
+                        cols[0][i] = k * 13L;
+                    }
+                    if (r.nextInt(10) == 0) {
+                        nm |= 2L;
+                    } else {
+                        cols[1][i] = Double.doubleToRawLongBits(k * 0.25d);
+                    }
+                    if (r.nextInt(10) == 0) {
+                        nm |= 4L;
+                    } else {
+                        cols[2][i] = Integer.toUnsignedLong(k);
+                    }
+                    nulls[i] = nm;
+                }
+            }
+            case "long_long" -> {
+                rows = 1_000_000;
+                wordCount = 2;
+                packedKeyLen = 1 + 16;
+                cols = new long[2][rows];
+                for (int i = 0; i < rows; i++) {
+                    final int k = r.nextInt(400_000);
+                    cols[0][i] = k * 13L;
+                    cols[1][i] = k * 29L;
+                }
+            }
+            case "int_int" -> {
+                rows = 1_000_000;
+                wordCount = 1;
+                packedKeyLen = 1 + 8;
+                cols = new long[1][rows];
+                for (int i = 0; i < rows; i++) {
+                    final int k = r.nextInt(400_000);
+                    cols[0][i] = Integer.toUnsignedLong(k) | (Integer.toUnsignedLong(k * 3) << 32);
+                }
+            }
+            case "mv_page" -> {
+                // Models FixedLongsAddWork scalar per-value add on a 2-word key stream expanded from MV rows.
+                rows = 1_000_000;
+                wordCount = 2;
+                packedKeyLen = 1 + 12;
+                hasNulls = true;
+                mvScalar = true;
+                cols = new long[2][rows];
+                nulls = new long[rows];
+                for (int i = 0; i < rows; i++) {
+                    final int k = r.nextInt(400_000);
+                    long nm = 0L;
+                    if (i % 17 == 0) {
+                        nm |= 1L;
+                    } else {
+                        cols[0][i] = k * 7L;
+                    }
+                    cols[1][i] = Integer.toUnsignedLong(k + (i % 3));
+                    nulls[i] = nm;
+                }
+            }
             default -> throw new IllegalArgumentException("Unknown shape: " + shape);
         }
 
         w0Batch = new long[BATCH];
         w1Batch = new long[BATCH];
         generalBatch = new long[BATCH * wordCount];
+        nullBatch = new long[BATCH];
         byteBatch = new byte[BATCH * packedKeyLen];
         hashes = new long[BATCH];
         ids = new int[BATCH];
@@ -177,7 +267,7 @@ public class FixedLongsSwissHashBenchmark {
                 final long w1 = Integer.toUnsignedLong(ip - 2) | (Integer.toUnsignedLong(ip - 3) << 32);
                 k[0] = w0;
                 k[1] = w1;
-                writePackedBytes(br.bytes, 0, k);
+                writePackedBytes(br.bytes, 0, k, 0L);
                 prebuiltBytes.add(br);
                 prebuiltFixed.add2(w0, w1, 0L);
             }
@@ -186,9 +276,10 @@ public class FixedLongsSwissHashBenchmark {
                 for (int w = 0; w < wordCount; w++) {
                     k[w] = cols[w][i];
                 }
-                writePackedBytes(br.bytes, 0, k);
+                final long nm = hasNulls ? nulls[i] : 0L;
+                writePackedBytes(br.bytes, 0, k, nm);
                 prebuiltBytes.add(br);
-                prebuiltFixed.add(k, 0, 0L);
+                prebuiltFixed.add(k, 0, nm);
             }
         }
     }
@@ -197,10 +288,13 @@ public class FixedLongsSwissHashBenchmark {
     public void tearDown() {
         prebuiltBytes.close();
         prebuiltFixed.close();
+        if (breaker.getUsed() != 0L) {
+            throw new IllegalStateException("breaker leak: " + breaker.getUsed());
+        }
     }
 
-    private void writePackedBytes(byte[] dst, int off, long[] words) {
-        dst[off] = 0;
+    private void writePackedBytes(byte[] dst, int off, long[] words, long nullMask) {
+        dst[off] = (byte) nullMask;
         for (int w = 0; w < wordCount; w++) {
             final int pos = off + 1 + w * Long.BYTES;
             if (pos + Long.BYTES <= off + packedKeyLen) {
@@ -239,11 +333,24 @@ public class FixedLongsSwissHashBenchmark {
             return acc + dummy;
         }
         try (BytesRefSwissHash hash = SwissHashFactory.getInstance().newBytesRefSwissHash(recycler, breaker, bigArrays)) {
+            if (mvScalar) {
+                for (int i = 0; i < rows; i++) {
+                    byteBatch[0] = (byte) nulls[i];
+                    LONG_HANDLE.set(byteBatch, 1, cols[0][i]);
+                    final long v1 = cols[1][i];
+                    for (int b = 0; b < Integer.BYTES; b++) {
+                        byteBatch[9 + b] = (byte) (v1 >>> (b * 8));
+                    }
+                    key.offset = 0;
+                    acc += hash.add(key);
+                }
+                return acc + hash.size();
+            }
             for (int off = 0; off < rows; off += BATCH) {
                 final int n = Math.min(BATCH, rows - off);
                 for (int i = 0; i < n; i++) {
                     final int bOff = i * packedKeyLen;
-                    byteBatch[bOff] = 0;
+                    byteBatch[bOff] = hasNulls ? (byte) nulls[off + i] : 0;
                     for (int w = 0; w < wordCount; w++) {
                         final int pos = bOff + 1 + w * Long.BYTES;
                         if (pos + Long.BYTES <= bOff + packedKeyLen) {
@@ -293,7 +400,15 @@ public class FixedLongsSwissHashBenchmark {
             return acc;
         }
         try (FixedLongsSwissHash hash = SwissHashFactory.getInstance().newFixedLongsSwissHash(recycler, breaker, wordCount, false)) {
-            if (wordCount == 2) {
+            if (mvScalar) {
+                final long[] k = new long[wordCount];
+                for (int i = 0; i < rows; i++) {
+                    for (int w = 0; w < wordCount; w++) {
+                        k[w] = cols[w][i];
+                    }
+                    acc += hash.add(k, 0, nulls[i]);
+                }
+            } else if (wordCount == 2 && hasNulls == false) {
                 for (int off = 0; off < rows; off += BATCH) {
                     final int n = Math.min(BATCH, rows - off);
                     System.arraycopy(cols[0], off, w0Batch, 0, n);
@@ -312,7 +427,12 @@ public class FixedLongsSwissHashBenchmark {
                             generalBatch[base + w] = cols[w][off + i];
                         }
                     }
-                    hash.bulkAdd(generalBatch, null, ids, n);
+                    if (hasNulls) {
+                        System.arraycopy(nulls, off, nullBatch, 0, n);
+                        hash.bulkAdd(generalBatch, nullBatch, ids, n);
+                    } else {
+                        hash.bulkAdd(generalBatch, null, ids, n);
+                    }
                     for (int i = 0; i < n; i++) {
                         acc += ids[i];
                     }

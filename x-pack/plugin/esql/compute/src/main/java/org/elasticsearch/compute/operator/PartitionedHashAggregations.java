@@ -1010,6 +1010,11 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
             return writeDone;
         }
 
+        /**
+         * Writes one generation to a run of its own. The run holds a record per non-empty partition, 256 at most, so its
+         * index, which the writer counts without a check, takes the breaker at most 3kb past its limit while it grows
+         * and 8kb more for its copy at the finish: 11kb a run, 45kb for the {@link #MAX_WRITES_IN_FLIGHT} written at once.
+         */
         private void start(PendingWrite pending) {
             String name = "aggregation-" + runNames.getAndIncrement();
             var options = new FramedRunWriter.Options(FramedRunLayout.KIND_SLICE, pending.chunkBytes(), 2, FramedRunMaxima.DEFAULT);

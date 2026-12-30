@@ -2671,9 +2671,10 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
     /**
      * Whether the failure is a transient search-thread-pool rejection (queue full) rather than
      * a rejection caused by executor shutdown.
-     * Visible for testing.
+     * Public so that the scroll coordinator can apply the rule the shards do: a transient rejection leaves the scroll cursor in place, so
+     * the scroll stays usable. Also used by tests.
      */
-    static boolean isTransientRejection(Exception exc) {
+    public static boolean isTransientRejection(Throwable exc) {
         Throwable rejected = ExceptionsHelper.unwrap(exc, EsRejectedExecutionException.class);
         return rejected instanceof EsRejectedExecutionException esre && esre.isExecutorShutdown() == false;
     }

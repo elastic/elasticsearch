@@ -20,6 +20,7 @@ import org.elasticsearch.common.util.concurrent.CountDown;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.store.DirectoryMetrics;
 import org.elasticsearch.search.SearchPhaseResult;
+import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.internal.InternalScrollSearchRequest;
 import org.elasticsearch.search.internal.SearchContext;
@@ -235,7 +236,7 @@ abstract class SearchScrollAsyncAction<T extends SearchPhaseResult> {
         SearchPhaseController.ReducedQueryPhase queryPhase,
         final AtomicArray<? extends SearchPhaseResult> fetchResults
     ) {
-        return new SearchPhase("fetch") {
+        return new SearchPhase(FetchSearchPhase.NAME) {
             @Override
             protected void run() {
                 sendResponse(queryPhase, fetchResults);
@@ -277,7 +278,7 @@ abstract class SearchScrollAsyncAction<T extends SearchPhaseResult> {
                 ActionListener.respondAndRelease(listener, searchResponse);
             }
         } catch (Exception e) {
-            listener.onFailure(new ReduceSearchPhaseException("fetch", "inner finish failed", e, buildShardFailures()));
+            listener.onFailure(new ReduceSearchPhaseException(FetchSearchPhase.NAME, "inner finish failed", e, buildShardFailures()));
         }
     }
 
@@ -309,7 +310,25 @@ abstract class SearchScrollAsyncAction<T extends SearchPhaseResult> {
                         new SearchContextMissingNodesException(SearchContextMissingNodesException.ContextType.SCROLL, missingNodeIds)
                     );
                 } else {
-                    listener.onFailure(new SearchPhaseExecutionException(phaseName, "all shards failed", failure, failures));
+                    final Exception allShardsFailed = new SearchPhaseExecutionException(phaseName, "all shards failed", failure, failures);
+                    // A shard moves its scroll cursor past a page when it starts fetching it. When no shard returned the page, a retry
+                    // with the same scroll id would continue after it and skip it without any error, so free the contexts and let the
+                    // retry fail instead. A rejection by the search thread pool happens before the cursor moves, so the shards keep
+                    // their contexts for it, and so do we.
+                    if (FetchSearchPhase.NAME.equals(phaseName) && allTransientRejections(failures) == false) {
+                        // The failure is reported once the contexts are freed, so that a retry cannot overtake the free
+                        final ActionListener<ClearScrollResponse> reportFailure = ActionListener.notifyOnce(
+                            ActionListener.running(() -> listener.onFailure(allShardsFailed))
+                        );
+                        try {
+                            freeScrollContexts(reportFailure);
+                        } catch (Exception e) {
+                            allShardsFailed.addSuppressed(e);
+                            reportFailure.onFailure(e);
+                        }
+                    } else {
+                        listener.onFailure(allShardsFailed);
+                    }
                 }
             } else {
                 SearchPhase phase = nextPhaseSupplier.get();
@@ -321,6 +340,14 @@ abstract class SearchScrollAsyncAction<T extends SearchPhaseResult> {
                 }
             }
         }
+    }
+
+    private static boolean allTransientRejections(List<ShardSearchFailure> failures) {
+        return failures.stream().allMatch(f -> f.getCause() != null && SearchService.isTransientRejection(f.getCause()));
+    }
+
+    private void freeScrollContexts(ActionListener<ClearScrollResponse> onFreed) {
+        new ClearScrollController(Arrays.asList(scrollId.getContext()), onFreed, nodes, logger, searchTransportService).run();
     }
 
     protected Transport.Connection getConnection(String clusterAlias, DiscoveryNode node) {

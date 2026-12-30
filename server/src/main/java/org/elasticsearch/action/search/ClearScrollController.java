@@ -59,6 +59,24 @@ public final class ClearScrollController implements Runnable {
         }
     }
 
+    /**
+     * Frees the given contexts, for a scroll that the caller has already parsed, so that it needs no scroll id string. The listener gets a
+     * {@link ClearScrollResponse} even if some contexts could not be freed; those failures are logged and make it unsuccessful.
+     */
+    ClearScrollController(
+        List<SearchContextIdForNode> contexts,
+        ActionListener<ClearScrollResponse> listener,
+        DiscoveryNodes nodes,
+        Logger logger,
+        SearchTransportService searchTransportService
+    ) {
+        this.nodes = nodes;
+        this.logger = logger;
+        this.searchTransportService = searchTransportService;
+        this.listener = listener;
+        this.runner = () -> cleanScrollIds(contexts);
+    }
+
     @Override
     public void run() {
         runner.run();

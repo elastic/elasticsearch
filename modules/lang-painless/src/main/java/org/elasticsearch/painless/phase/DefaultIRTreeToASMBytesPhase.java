@@ -1417,9 +1417,6 @@ public class DefaultIRTreeToASMBytesPhase implements IRTreeVisitor<WriteScope> {
 
         Class<?> comparisonType = irComparisonNode.getDecorationValue(IRDComparisonType.class);
 
-        // Work around a HotSpot C2 bug on x86_64 that computes the wrong result for "x = a - b; if (a < b) x += a" once the code is
-        // JIT compiled. C2 only applies the faulty rewrite when the comparison is a signed int less-than, so ordered int comparisons
-        // are done as long comparisons (i2l, lcmp). The result is the same because every int is exactly representable as a long.
         boolean widenToLong = comparisonType == int.class && (lt || lte || gt || gte);
 
         visit(irLeftNode, writeScope);

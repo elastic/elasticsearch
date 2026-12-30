@@ -84,7 +84,7 @@ public final class ScalarConversionFunction extends PromqlFunctionCall {
         if (child.value().foldable()) {
             return true;
         }
-        Attribute step = context.cmd().stepAttribute();
+        Attribute step = context.evaluationStep();
         return child.kind().afterInitialAggregation == false
             && child.value().references().stream().allMatch(ref -> ref.semanticEquals(step));
     }

@@ -200,8 +200,9 @@ public abstract class AbstractTimeSeriesMetadataFunction extends EsqlScalarFunct
      * Evaluates a metadata function. A keyword {@code _timeseries} is the JSON object of a series' dimensions as the
      * synthetic source writes it: objects nest as the mapping does and keys are sorted in every object. A key is named by its
      * field path, see {@link #find}. Every function streams over the container: a read stops at its key, and a rewrite copies
-     * the fields it keeps in their order, writing a set key at its sorted position, so it writes metadata in the
-     * same form: two series with the same labels and values get equal bytes, whichever functions produced them.
+     * the fields it keeps in their order, each value as its text, writing a set key at its sorted position, so it writes
+     * metadata in the same form: two series with the same labels and values get equal bytes, whichever functions produced
+     * them.
      * A walk carries the label name prefix of the object it is in, see {@link #labelPrefix}, so it names a field without
      * cutting its path apart.
      * <p>
@@ -388,6 +389,30 @@ public abstract class AbstractTimeSeriesMetadataFunction extends EsqlScalarFunct
         static void end(XContentParser parser) throws IOException {
             if (parser.nextToken() != null) {
                 throw new IllegalArgumentException("Unexpected content after the metadata");
+            }
+        }
+
+        /**
+         * Copies the value {@code parser} is on, each value as its text: a Prometheus label value is a string, so an integer or
+         * boolean dimension read from the source compares equal to the same label written from a column.
+         */
+        static void copyAsText(XContentParser parser, XContentBuilder builder) throws IOException {
+            if (parser.currentToken() != XContentParser.Token.START_ARRAY) {
+                textValue(parser, builder);
+                return;
+            }
+            builder.startArray();
+            while (parser.nextToken() != XContentParser.Token.END_ARRAY) {
+                textValue(parser, builder);
+            }
+            builder.endArray();
+        }
+
+        private static void textValue(XContentParser parser, XContentBuilder builder) throws IOException {
+            if (parser.currentToken().isValue()) {
+                builder.value(parser.text());
+            } else {
+                builder.copyCurrentStructure(parser);
             }
         }
 

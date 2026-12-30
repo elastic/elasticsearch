@@ -84,6 +84,24 @@ result:double | step:datetime
 0.0           | 2024-05-10T00:30:00.000Z
 ;
 
+// Different offsets on the two sides join independent pipelines (one shared fold frame cannot carry two timestamps).
+// At 00:25: numerator is the no-offset window ending 00:25, and the denominator equals the no-offset window ending 00:20.
+binary_heterogeneous_offset
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: fix_tstep_bucket_rounding
+required_capability: promql_offset_modifier
+required_capability: promql_binary_independent_join
+PROMQL index=k8s step=5m start="2024-05-10T00:25:00.000Z" end="2024-05-10T00:25:00.000Z" result=(
+  sum(avg_over_time(network.cost[5m])) / sum(avg_over_time(network.cost[5m] offset 5m))
+)
+| EVAL result = ROUND(result, 12)
+| KEEP result, step;
+
+result:double    | step:date
+0.992983159583   | 2024-05-10T00:25:00.000Z
+;
+
 auto_step_buckets
 required_capability: promql_command_v0
 required_capability: promql_buckets_parameter
@@ -1565,6 +1583,29 @@ result:double | step:datetime            | cluster:keyword
 31.125        | 2024-05-10T00:20:00.000Z | prod
 27.5          | 2024-05-10T00:20:00.000Z | qa
 30.5          | 2024-05-10T00:20:00.000Z | staging
+;
+
+// A branch of a union defines its own step, which the scalar of an expression of the step in it reads: a branch without
+// series keeps the time at every step, 00:00 included. Rows from Prometheus.
+scalar_of_time_in_a_union_branch
+required_capability: promql_command_v0
+required_capability: promql_set_operator_union
+required_capability: fix_promql_time_bucket_v2
+required_capability: fix_tstep_bucket_rounding
+required_capability: promql_scalar
+required_capability: fix_promql_scalar_of_step_expression
+required_capability: promql_binary_independent_join
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(
+  vector(scalar(vector(time()))) or network.eth0.tx{cluster="qa", pod="one"}
+)
+| SORT step, _timeseries;
+
+result:double | step:datetime            | _timeseries:keyword
+1.7152992E9   | 2024-05-10T00:00:00.000Z | null
+506.0         | 2024-05-10T00:10:00.000Z | "{""cluster"":""qa"",""pod"":""one""}"
+1.7152998E9   | 2024-05-10T00:10:00.000Z | null
+1248.0        | 2024-05-10T00:20:00.000Z | "{""cluster"":""qa"",""pod"":""one""}"
+1.7153004E9   | 2024-05-10T00:20:00.000Z | null
 ;
 
 scalar_sum_global
@@ -3671,11 +3712,13 @@ result:double | step:datetime            | _timeseries:keyword
 ;
 
 // on (...) keeps only the matching labels, so the result has cluster and pod but not v.
-count_values_on_raw_vector-Ignore
+count_values_on_raw_vector
 required_capability: promql_command_v0
 required_capability: fix_promql_time_bucket_v2
 required_capability: promql_count_values
 required_capability: promql_vector_matching_v0
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
 PROMQL index=k8s step=1h result=(count_values by (cluster, pod) ("v", network.bytes_in{cluster="qa"}) * on (cluster, pod) network.bytes_in{cluster="qa"})
 | SORT pod;
 
@@ -3686,11 +3729,13 @@ result:double | step:datetime            | cluster:keyword | pod:keyword
 ;
 
 // Each count, always 1 here, is multiplied by the qa value of its pod: one 206, two 913, three 972.
-count_values_group_left_raw_vector-Ignore
+count_values_group_left_raw_vector
 required_capability: promql_command_v0
 required_capability: fix_promql_time_bucket_v2
 required_capability: promql_count_values
 required_capability: promql_vector_matching_v0
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
 PROMQL index=k8s step=1h result=(count_values by (pod) ("v", network.bytes_in) * on (pod) group_left network.bytes_in{cluster="qa"})
 | SORT pod, v;
 

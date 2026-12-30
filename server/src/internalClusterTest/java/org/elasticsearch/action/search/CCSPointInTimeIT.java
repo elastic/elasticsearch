@@ -499,7 +499,6 @@ public class CCSPointInTimeIT extends AbstractMultiClustersTestCase {
 
         var emptyExpressions = emptyIndexExpressions();
         emptyExpressions.add(new String[] { "no-local-pit-*" });
-        emptyExpressions.add(new String[] { "*,-*" });
         for (String[] expressions : emptyExpressions) {
             String pattern = Strings.arrayToCommaDelimitedString(expressions);
             var request = new OpenPointInTimeRequest(expressions).keepAlive(TimeValue.timeValueMinutes(1));

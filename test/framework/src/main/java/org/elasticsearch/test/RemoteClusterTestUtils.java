@@ -27,7 +27,7 @@ public final class RemoteClusterTestUtils {
      * . [missing*:*, -missing*:*]
      * . [missing*:logs-1, -missing*:*]
      * . [missing*:logs*, -missing*:*]
-     * If knownCLusters is not empty:
+     * If {@code knownClusters} is not empty:
      * . [REMOTE:*, -REMOTE:*]
      * . [REMOTE:logs-1, -REMOTE:*]
      * . [REMOTE:logs*, -REMOTE:*]

@@ -73,6 +73,7 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -319,7 +320,7 @@ public class CancelStreamTaskServiceTests extends AbstractWireSerializingTestCas
     /** The simulated clock controls only the deadline. Task cancellation still runs against the real task manager. */
     private CancelStreamTaskService serviceWithScheduler(ThreadPool scheduler) {
         var resolver = TestProjectResolvers.DEFAULT_PROJECT_ONLY;
-        return new CancelStreamTaskService(taskManager, storeClient(resolver), resolver, scheduler);
+        return new CancelStreamTaskService(taskManager, storeClient(resolver), resolver, scheduler, System::currentTimeMillis);
     }
 
     private static Authentication authentication(String user) {
@@ -625,6 +626,37 @@ public class CancelStreamTaskServiceTests extends AbstractWireSerializingTestCas
         PlainActionFuture<AcknowledgedResponse> retry = new PlainActionFuture<>();
         service.cancelStream(task.streamId(), security, retry);
         expectThrows(ResourceNotFoundException.class, retry::actionGet);
+    }
+
+    /** As for a reader, a stream is expired when its expiration is before the time of the call, not at it. */
+    public void testStoredStreamExpiresAfterItsExpirationNotAtIt() {
+        StreamId id = unknownStreamId();
+        Instant expiration = Instant.ofEpochMilli(randomLongBetween(1, Long.MAX_VALUE - 1));
+        storedStream = runningStream(id).withExpiration(expiration).failed(1, 2, 3, new IOException("query failed"));
+        AtomicLong now = new AtomicLong();
+        var resolver = TestProjectResolvers.DEFAULT_PROJECT_ONLY;
+        var timedService = new CancelStreamTaskService(taskManager, storeClient(resolver), resolver, threadPool, now::get);
+        for (long notExpiredAt : List.of(0L, expiration.toEpochMilli() - 1, expiration.toEpochMilli())) {
+            now.set(notExpiredAt);
+            PlainActionFuture<AcknowledgedResponse> response = new PlainActionFuture<>();
+            timedService.cancelStream(id, security, response);
+            assertThat("at [" + notExpiredAt + "]", response.actionGet(), is(AcknowledgedResponse.TRUE));
+        }
+        for (long expiredAt : List.of(expiration.toEpochMilli() + 1, Long.MAX_VALUE)) {
+            now.set(expiredAt);
+            PlainActionFuture<AcknowledgedResponse> response = new PlainActionFuture<>();
+            timedService.cancelStream(id, security, response);
+            expectThrows(ResourceNotFoundException.class, response::actionGet);
+        }
+    }
+
+    /** The writer may still be storing the final status after the task ends. */
+    public void testRunningStreamWithoutTaskSuggestsRetry() throws IOException {
+        StreamId id = unknownStreamId();
+        storedStream = runningStream(id, ownerHeaders());
+        var e = expectThrows(ElasticsearchStatusException.class, cancelAs("owner", id)::actionGet);
+        assertThat(e.status(), is(RestStatus.CONFLICT));
+        assertThat(e.getMessage(), equalTo("stream [" + id.encoded() + "] has no final status yet, try again"));
     }
 
     // ---- helpers ----

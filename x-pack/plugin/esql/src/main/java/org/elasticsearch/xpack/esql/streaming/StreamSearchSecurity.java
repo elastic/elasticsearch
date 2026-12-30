@@ -57,8 +57,8 @@ public class StreamSearchSecurity {
     }
 
     /**
-     * The {@code cancel_task} cluster privilege overrides ownership for cancellation and deletion, never for GET.
-     * An unauthenticated request or a failed lookup counts as "no privilege".
+     * The {@code cancel_task} cluster privilege overrides ownership for cancellation and deletion, never for GET. An unauthenticated
+     * request or a failed lookup counts as "no privilege".
      */
     public void currentUserHasCancelTaskPrivilege(Consumer<Boolean> consumer) {
         asyncSecurity.currentUserHasCancelTaskPrivilege(consumer);
@@ -81,8 +81,8 @@ public class StreamSearchSecurity {
     }
 
     /**
-     * Ownership check shared by cancellation and deletion. Unlike {@link #getStreamAndCheckAuthentication}, it only decides who
-     * may ask. The caller must still check expiry before acknowledging a stored result without a live task.
+     * Ownership check shared by cancellation and deletion. Unlike {@link #getStreamAndCheckAuthentication}, it only decides who may ask.
+     * The caller must still check expiry before acknowledging a stored result without a live task.
      */
     public StreamMetadata getStreamForDeleteAndCheckAuthentication(String id, @Nullable StreamMetadata metadata) throws IOException {
         return checkOwner(id, metadata);

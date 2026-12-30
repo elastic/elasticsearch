@@ -68,8 +68,8 @@ test each against its immediate base. Added lines include tests; `~` marks estim
 
 | Branch | Added LOC | Scope |
 | --- | ---: | --- |
-| `stream-cancel-1-core` | 822 | Share authorization and writer waits with DELETE. Add cancellation, transport action, request and unit tests. No registration yet. |
-| `stream-cancel-2-rest` | ~830 | Register transport and REST only with security disabled. Test the real endpoint, routing and retained results. Verify secured clusters expose neither the action nor the route. |
+| `stream-cancel-1-core` | 695 | Implement cancellation and share authorization and writer waits with DELETE. Test the service and a real writer. No request, action or endpoint. |
+| `stream-cancel-2-rest` | ~1,045 | Add the request, transport action and REST handler. Register them only with security disabled. Test serialization, routing and retained results. Verify secured clusters expose neither the action nor the route. |
 | `stream-cancel-3-rbac` | ~175 | Add `RBACEngine` support, operator classification and secured tests. Remove the temporary security guard. |
 
 Keep RBAC last for a focused security review. Until then, the guard prevents
@@ -86,8 +86,9 @@ The final Java diff should match the overview, with no temporary guard.
 | Expiry and timeouts (I2, I4, I6) | Expire a live stream before or during cancellation. Confirm GET and renewal fail. Delay task and writer separately and together; expect one `408` and no late verification. Retry after disconnect. |
 | Routing and availability (I1, I7) | Check local and forwarded requests, restart and departure, missing action, failed child cancellation, wire round-trip, invalid requests, operator classification and the feature flag on and off. |
 
-**Verification on `stream-cancellation`:** 200 focused tests passed, including
-operator classification. Two forwarding and route discovery tests also passed with
-stored streaming disabled. Spotless passed.
+**Verification on `stream-cancellation`:** 195 ES|QL tests and two RBAC tests
+passed. Forwarding and route discovery also passed with stored streaming
+disabled. ES|QL Spotless passed. Operator classification passed in the earlier
+overview run and was not rerun for the core sync.
 The cancel-client disconnect test ran; the original POST disconnect test remains
 muted. A real mixed-version cluster and a pause during page encoding remain untested.

@@ -76,6 +76,7 @@ public class NestedReadsAfterMergeTests extends AbstractLogicalPlanOptimizerTest
         "SORT id",
         "MV_EXPAND id",
         "DISSECT id \"%{a}\"",
+        "DISSECT id \"%{items.sku}-%{a}\"",
         "GROK id \"%{WORD:a}\"",
         "NESTED_EXPAND events"
     );

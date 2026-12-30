@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.MergedNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
+import org.elasticsearch.xpack.esql.plan.GeneratingPlan;
 import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
@@ -311,8 +312,8 @@ public final class PushCollectionReadsIntoMerges extends OptimizerRules.Optimize
             for (UnaryPlan plan : plans) {
                 if (plan instanceof Project project) {
                     defined.addAll(project.projections());
-                } else if (plan instanceof Eval eval) {
-                    defined.addAll(eval.fields());
+                } else if (plan instanceof GeneratingPlan<?> generating) {
+                    defined.addAll(generating.generatedAttributes());
                 }
             }
             return defined.stream().anyMatch(column -> names.contains(column.name()));

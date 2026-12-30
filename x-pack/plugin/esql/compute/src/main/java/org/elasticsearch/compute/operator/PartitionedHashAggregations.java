@@ -49,6 +49,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 /**
  * Helper class for {@link ParallelHashAggregationOperator} to hold partitioned aggregation states: the generations
@@ -128,14 +129,15 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      *
      * @param scope the query's scope, which decides when a generation spills and owns the store
      * @param driverContext the operator's driver context, whose asynchronous actions the writes and restores are
-     * @param decoder an operator of the same shape that never sees input: its block hash and aggregators decode slices
+     * @param decoder builds an operator of the same shape that never sees input: its block hash and aggregators decode
+     *                slices. Asked for once, at the first admission that finds the query armed, on the admitting thread
      * @param workers how many workers split, which sizes the raised split threshold
      */
     PartitionedHashAggregations(
         CircuitBreaker globalBreaker,
         QueryScope scope,
         DriverContext driverContext,
-        HashAggregationOperator decoder,
+        Supplier<HashAggregationOperator> decoder,
         int workers,
         Events events
     ) {
@@ -410,8 +412,10 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
      * the block and either kept or, under the admission rule, written to a slice run. The caller closes the block.
      */
     void addPartitionedBlock(PartitionedAggregationBlock block) {
+        // asked before the block is taken apart: the question may build the codec, and a trip there leaves the block whole
+        boolean write = spill != null && spill.shouldSpill(block.ramBytesUsed());
         var generation = new PartitionedKeyAndAggs(block.takeKeys(), new MultiAggsPartitionedState(block.takeAggs()));
-        if (spill != null && spill.shouldSpill(block.ramBytesUsed())) {
+        if (write) {
             // released through the global breaker, the thread-safe account the block was charged against
             spill.write(generation, globalBreaker, true);
             return;
@@ -706,9 +710,11 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
     private final class Spill {
         final QueryScope scope;
         final DriverContext driverContext;
-        final HashAggregationOperator decoder;
-        final PartitionedBlockHash codecHash;
-        final List<GroupingAggregatorFunction> decoders;
+        private final Supplier<HashAggregationOperator> decoder;
+        /** What writes and reads a partition; null until the query is armed, so a query far from its budget builds none. */
+        @Nullable
+        private volatile Codec codec;
+        private boolean closed;
         final Events events;
         final long splitThreshold;
         final AtomicLong residentBytes = new AtomicLong();
@@ -727,12 +733,10 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         private final AtomicInteger spillRuns = new AtomicInteger();
         private final AtomicLong spillNanos = new AtomicLong();
 
-        Spill(QueryScope scope, DriverContext driverContext, HashAggregationOperator decoder, int workers, Events events) {
+        Spill(QueryScope scope, DriverContext driverContext, Supplier<HashAggregationOperator> decoder, int workers, Events events) {
             this.scope = scope;
             this.driverContext = driverContext;
             this.decoder = decoder;
-            this.codecHash = (PartitionedBlockHash) decoder.blockHash;
-            this.decoders = decoder.aggregators.stream().map(GroupingAggregator::aggregatorFunction).toList();
             this.events = events;
             this.splitThreshold = spillSplitThreshold(scope.budgetBytes(), workers);
         }
@@ -745,11 +749,34 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
             if (spilling) {
                 return true;
             }
-            if (scope.shouldSpill(residentBytes.get() + estimate, estimate)) {
-                spilling = true;
-                return true;
+            long own = residentBytes.get() + estimate;
+            boolean spill = scope.shouldSpill(own, estimate);
+            // not armed, or closed before it was: the generation stays resident
+            if (codec == null && ((spill || scope.mayArm(own)) == false || arm() == false)) {
+                return false;
             }
-            return false;
+            if (spill) {
+                spilling = true;
+            }
+            return spill;
+        }
+
+        /**
+         * Builds the codec, once: the decoder is an operator, with a hash and aggregators of its own, which a query
+         * that never arms does without. A trip here fails the query, as any trip of a query not yet armed does. False
+         * once the registry has closed: the decoder is an asynchronous action of a driver that may have finished by
+         * then, and what a worker still splits stays resident until its reference goes.
+         */
+        private synchronized boolean arm() {
+            if (codec == null && closed == false) {
+                HashAggregationOperator op = decoder.get();
+                codec = new Codec(
+                    op,
+                    (PartitionedBlockHash) op.blockHash,
+                    op.aggregators.stream().map(GroupingAggregator::aggregatorFunction).toList()
+                );
+            }
+            return codec != null;
         }
 
         synchronized int pendingReceivedWrites() {
@@ -935,7 +962,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
                             partition,
                             count,
                             allValues,
-                            out -> codecHash.writePartitionKeys(generation.keys, partition, out),
+                            out -> codec.hash.writePartitionKeys(generation.keys, partition, out),
                             stateWriters,
                             () -> {
                                 releasePartition(generation, breaker, partition);
@@ -979,7 +1006,9 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
                 FramedRunMaxima.DEFAULT,
                 CHUNK_BYTES,
                 ActionListener.wrap(
-                    reader -> listener.onResponse(new Spilled(run, new SliceRunReader(reader, codecHash, decoders, scope.rootView()))),
+                    reader -> listener.onResponse(
+                        new Spilled(run, new SliceRunReader(reader, codec.hash, codec.functions, scope.rootView()))
+                    ),
                     e -> {
                         scope.rootView().addWithoutBreaking(-metadataBytes);
                         deleteQuietly(run.run());
@@ -1033,6 +1062,10 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         }
 
         void abortWrites() {
+            synchronized (this) {
+                // the driver finishes its context after this: nothing arms from here on
+                closed = true;
+            }
             dropQueued();
             List<FramedRunWriter> writers;
             synchronized (writersInFlight) {
@@ -1048,9 +1081,14 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         }
 
         void close() {
-            decoder.close();
+            Codec built = codec;
+            if (built != null) {
+                built.decoder.close();
+            }
         }
     }
+
+    private record Codec(HashAggregationOperator decoder, PartitionedBlockHash hash, List<GroupingAggregatorFunction> functions) {}
 
     /**
      * Charges and releases through its parent and counts what passes, so that a generation's size is known from the

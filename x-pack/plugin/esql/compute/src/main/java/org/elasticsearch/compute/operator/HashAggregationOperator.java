@@ -598,6 +598,10 @@ public class HashAggregationOperator implements Operator {
                 workerBlockFactory,
                 mainDriverContext.localBreakerSettings()
             );
+            // before the operator is built: one whose constructor fails closes itself, which removes the action, and a
+            // finished driver refuses here with nothing built. The decoder of a spilling registry is built by a worker,
+            // when other workers still hold actions the count must not lose
+            mainDriverContext.addAsyncAction();
             HashAggregationOperator operator = new HashAggregationOperator(
                 aggregatorMode,
                 aggregatorFactories,
@@ -621,7 +625,6 @@ public class HashAggregationOperator implements Operator {
             };
             // a worker's context has no query scope: it splits at the threshold this operator chose for the query
             operator.partitioningMemoryThreshold = partitioningMemoryThreshold;
-            mainDriverContext.addAsyncAction();
             success = true;
             return operator;
         } finally {

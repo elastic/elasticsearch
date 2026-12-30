@@ -209,16 +209,8 @@ public final class ParallelHashAggregationOperator implements Operator {
     ) {
         var globalBreaker = mainDriverContext.blockFactory().parent().breaker();
         QueryScope scope = mainDriverContext.queryScope();
-        HashAggregationOperator decoder = operator.spawnWorker();
-        try {
-            var registry = new PartitionedHashAggregations(globalBreaker, scope, mainDriverContext, decoder, numWorkers, new Events());
-            decoder = null;
-            return registry;
-        } finally {
-            if (decoder != null) {
-                decoder.close();
-            }
-        }
+        // the origin is closed by then, and builds the decoder from its configuration alone, as it builds a worker
+        return new PartitionedHashAggregations(globalBreaker, scope, mainDriverContext, operator::spawnWorker, numWorkers, new Events());
     }
 
     /**

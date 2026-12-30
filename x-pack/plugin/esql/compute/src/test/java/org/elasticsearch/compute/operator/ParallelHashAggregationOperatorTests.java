@@ -907,6 +907,63 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
     }
 
     /**
+     * The registry decodes slices with an operator of its own, a hash and its aggregators. A promotion builds none:
+     * the registry does at the first split that finds the query armed, and a query far from its budget never has one.
+     */
+    public void testDecoderBuiltWhenArmed() {
+        int workers = between(1, 4);
+        assertThat("far from the budget", hashesBuilt(ByteSizeValue.ofGb(1), workers), equalTo(1 + workers));
+        assertThat("past the budget", hashesBuilt(ByteSizeValue.ofBytes(1), workers), equalTo(2 + workers));
+    }
+
+    /**
+     * The hashes an aggregation of {@code workers} builds over a thousand groups: the origin's, one for each worker and
+     * the decoder's, if the registry built one.
+     */
+    private int hashesBuilt(ByteSizeValue budget, int workers) {
+        MemorySpillStore store = newStore(MemorySpillStore.Completion.INLINE);
+        DriverContext driverContext = spillingDriverContext(budget, 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        var config = new HashAggregationOperator.ParallelConfig(EsExecutors.DIRECT_EXECUTOR_SERVICE, workers, 1, between(1, 64));
+        var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.LONG), new BlockHash.GroupSpec(1, ElementType.INT));
+        AtomicInteger built = new AtomicInteger();
+        HashAggregationOperator hash = new HashAggregationOperator(
+            AggregatorMode.SINGLE,
+            aggregatorFactories(AggregatorMode.SINGLE, 1),
+            dc -> {
+                built.incrementAndGet();
+                return BlockHash.build(groupSpecs, dc.blockFactory(), 128, false);
+            },
+            1024,
+            0.5,
+            1024,
+            null,
+            driverContext,
+            config,
+            false
+        );
+        ParallelHashAggregationOperator op = new ParallelHashAggregationOperator(config, hash);
+        hash.close();
+        List<Row> rows = new ArrayList<>();
+        for (int i = 0; i < 1024; i++) {
+            rows.add(new Row(new Key((long) i, i), new int[] { i }));
+        }
+        try {
+            assertThat("a promotion builds a hash for each worker and no decoder", built.get(), equalTo(1 + workers));
+            for (Page page : inputPages(driverContext.blockFactory(), rows, 1)) {
+                op.addInput(page);
+            }
+            op.finish();
+        } finally {
+            op.close();
+        }
+        driverContext.finish();
+        PlainActionFuture<Void> asyncActionsDone = new PlainActionFuture<>();
+        driverContext.waitForAsyncActions(asyncActionsDone);
+        safeGet(asyncActionsDone);
+        return built.get();
+    }
+
+    /**
      * A split that spills hands its generation to the write before it clears the worker's batch: the replacement
      * aggregators the clear builds may trip the breaker, and a generation nobody owns by then would keep its charge on
      * the request breaker for good.
@@ -923,7 +980,8 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         GroupingAggregator.Factory factory = new GroupingAggregator.Factory() {
             @Override
             public GroupingAggregator apply(DriverContext context) {
-                if (failReplacement.get()) {
+                // the operator's context alone: the registry builds its decoder, in a context of its own, at the same split
+                if (failReplacement.get() && context == driverContext) {
                     throw new CircuitBreakingException("replacement aggregator", CircuitBreaker.Durability.TRANSIENT);
                 }
                 return sum.apply(context);
@@ -952,7 +1010,7 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             driverContext.blockFactory().parent().breaker(),
             driverContext.queryScope(),
             driverContext,
-            op.spawnWorker(),
+            op::spawnWorker,
             1,
             new PartitionedHashAggregations.Events() {
                 @Override

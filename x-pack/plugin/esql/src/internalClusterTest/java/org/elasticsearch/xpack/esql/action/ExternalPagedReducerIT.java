@@ -614,13 +614,27 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         }
         assertThat(expected, equalTo(List.of(List.of(2L, 2L))));
 
-        // EAGER_STATS lists fully on Hive so dataset-wide aggregates fold and match eager results (2, 2).
+        // EAGER_STATS lists fully on Hive while keeping the sample-inferred partition schema (p: INTEGER),
+        // so p=us reads null and STATS matches WHERE TRUE | STATS under paged reducers (1, 2).
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        List<List<Object>> inferredWhereTrue;
+        try (
+            EsqlQueryResponse response = query(
+                coordinator,
+                "FROM " + inferredDs + " | WHERE TRUE | STATS c = COUNT(p), n = COUNT(*)",
+                pagedReducers()
+            )
+        ) {
+            inferredWhereTrue = getValuesList(response);
+        }
+        assertThat(inferredWhereTrue, equalTo(List.of(List.of(1L, 2L))));
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(PAGE_SIZE);
         try (
             EsqlQueryResponse response = query(coordinator, "FROM " + inferredDs + " | STATS c = COUNT(p), n = COUNT(*)", pagedReducers())
         ) {
-            assertThat(getValuesList(response), equalTo(expected));
+            assertThat(getValuesList(response), equalTo(inferredWhereTrue));
         }
         assertThat(
             "inferred partition column lists fully in Phase 1 using the cached listing",
@@ -652,8 +666,8 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         );
         awaitRequestBreakerZero(coordinator);
 
-        // Mismatched partition keys (p=1 vs q=us) with declared partition_types=p:keyword list fully for EAGER_STATS
-        // so both eager and paged drop p and read physical column p (2, 2).
+        // Mismatched partition keys (p=1 vs q=us) with declared partition_types=p:keyword: eager drops p and
+        // reads physical column p (2, 2); paged EAGER_STATS keeps p from the sample and matches WHERE TRUE (1, 2).
         Path mismatchRoot = createTempDir();
         Path mp = mismatchRoot.resolve("p=1");
         Path mq = mismatchRoot.resolve("q=us");
@@ -674,14 +688,78 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
             mismatchExpected = getValuesList(response);
         }
         assertThat(mismatchExpected, equalTo(List.of(List.of(2L, 2L))));
+        List<List<Object>> mismatchWhereTrue;
+        try (
+            EsqlQueryResponse response = query(
+                coordinator,
+                "FROM " + mismatchDs + " | WHERE TRUE | STATS c = COUNT(p), n = COUNT(*)",
+                pagedReducers()
+            )
+        ) {
+            mismatchWhereTrue = getValuesList(response);
+        }
+        assertThat(mismatchWhereTrue, equalTo(List.of(List.of(1L, 2L))));
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(PAGE_SIZE);
         try (
             EsqlQueryResponse response = query(coordinator, "FROM " + mismatchDs + " | STATS c = COUNT(p), n = COUNT(*)", pagedReducers())
         ) {
-            assertThat(getValuesList(response), equalTo(mismatchExpected));
+            assertThat(getValuesList(response), equalTo(mismatchWhereTrue));
         }
         assertThat("mismatched partition keys list fully in Phase 1 for EAGER_STATS", CountingStorageProvider.listingPages(), equalTo(0L));
+        awaitRequestBreakerZero(coordinator);
+
+        // Exact bpintea repro: inferred mismatched keys (p=1 vs q=us, no physical p) with partition_sample_size=1.
+        // STATS COUNT(p) must resolve p from the sample and match WHERE TRUE | STATS COUNT(p) both cold and warm.
+        Path keyMismatchRoot = createTempDir();
+        Path kp = keyMismatchRoot.resolve("p=1");
+        Path kq = keyMismatchRoot.resolve("q=us");
+        Files.createDirectories(kp);
+        Files.createDirectories(kq);
+        Files.writeString(kp.resolve("a.csv"), "id,v\n1,a\n", StandardCharsets.UTF_8);
+        Files.writeString(kq.resolve("b.csv"), "id,v\n2,b\n", StandardCharsets.UTF_8);
+        String keyMismatchGlob = CountingStorageProvider.location(keyMismatchRoot) + "/*/*.csv";
+        String keyMismatchDs = registerDataset(
+            "key_mismatch_part_stats",
+            keyMismatchGlob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+        // Cold EAGER_STATS (no prior cache entry for this dataset)
+        List<List<Object>> coldKeyMismatch;
+        try (
+            EsqlQueryResponse response = query(
+                coordinator,
+                "FROM " + keyMismatchDs + " | STATS c = COUNT(p), n = COUNT(*)",
+                pagedReducers()
+            )
+        ) {
+            coldKeyMismatch = getValuesList(response);
+        }
+        List<List<Object>> keyMismatchWhereTrue;
+        try (
+            EsqlQueryResponse response = query(
+                coordinator,
+                "FROM " + keyMismatchDs + " | WHERE TRUE | STATS c = COUNT(p), n = COUNT(*)",
+                pagedReducers()
+            )
+        ) {
+            keyMismatchWhereTrue = getValuesList(response);
+        }
+        assertThat(keyMismatchWhereTrue, equalTo(List.of(List.of(1L, 2L))));
+        assertThat(coldKeyMismatch, equalTo(keyMismatchWhereTrue));
+        // Warm EAGER_STATS (cached unbounded listing present)
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        try (
+            EsqlQueryResponse response = query(
+                coordinator,
+                "FROM " + keyMismatchDs + " | STATS c = COUNT(p), n = COUNT(*)",
+                pagedReducers()
+            )
+        ) {
+            assertThat(getValuesList(response), equalTo(keyMismatchWhereTrue));
+        }
+        assertThat("key-mismatch EAGER_STATS lists fully in Phase 1", CountingStorageProvider.listingPages(), equalTo(0L));
         awaitRequestBreakerZero(coordinator);
     }
 

@@ -1768,6 +1768,7 @@ public class ExternalSourceResolver {
         final Map<String, Object> fileConfig;
         final boolean strict;
         final ListingExtents extents;
+        final int hiveStatsSampleSize;
         final Configured<StorageProvider> resolvedProvider;
         try {
             storagePath = StoragePath.of(path);
@@ -1776,6 +1777,13 @@ public class ExternalSourceResolver {
             fileConfig = datasetFormat != null ? withImpliedFormat(config, datasetFormat) : config;
             strict = isDeclaredSchema(declaredMapping) && datasetFormat != null;
             extents = listingExtentsFor(path, demand, strict ? null : schemaResolution, fileConfig, datasetFormat, externalPagedReducers);
+            hiveStatsSampleSize = hiveStatsSampleSize(
+                demand,
+                strict ? null : schemaResolution,
+                fileConfig,
+                datasetFormat,
+                externalPagedReducers
+            );
             resolvedProvider = resolveProvider(storagePath, config);
         } catch (Exception e) {
             listener.onFailure(e);
@@ -1824,6 +1832,7 @@ public class ExternalSourceResolver {
                     demand,
                     datasetFormat,
                     extents,
+                    hiveStatsSampleSize,
                     ActionListener.runBefore(listener, () -> StorageProviderCache.closeLease(provider))
                 );
                 return;
@@ -1856,6 +1865,7 @@ public class ExternalSourceResolver {
                 declaredMapping,
                 demand,
                 extents,
+                hiveStatsSampleSize,
                 ActionListener.wrap(listing -> {
                     // Listing is done; release the lease before the (potentially async) anchor footer read.
                     StorageProviderCache.closeLease(provider);
@@ -2581,6 +2591,7 @@ public class ExternalSourceResolver {
         @Nullable DatasetMapping declaredMapping,
         ResolutionDemand demand,
         ListingExtents extents,
+        int hiveStatsSampleSize,
         ActionListener<FileList> listener
     ) {
         long discoveryStartNanos = System.nanoTime();
@@ -2610,6 +2621,7 @@ public class ExternalSourceResolver {
             config,
             cacheable,
             extents,
+            hiveStatsSampleSize,
             demand,
             recordingListener
         );
@@ -2633,8 +2645,11 @@ public class ExternalSourceResolver {
      *       cached, backs off to {@link ListingExtents#UNBOUNDED} so warm dataset-aggregate cache hits
      *       stay intact. If not, and the truncated sample detects any path-derived partition columns that
      *       are not proven fixed by {@link #templatePartitionSchemaFixedWithoutFullListing}, drops the
-     *       bound and re-lists eagerly with {@link ListingExtents#UNBOUNDED} so partition detection sees
-     *       every path; the discarded sample's planning memory is refunded first.</li>
+     *       bound and re-lists eagerly with {@link ListingExtents#UNBOUNDED} so counts and stats see
+     *       every path; the discarded sample's planning memory is refunded first. On Hive
+     *       {@code EAGER_STATS}, the full listing keeps the sample-inferred partition schema so the
+     *       metadata fast path exposes the same columns and types as {@code FULL_LISTING} /
+     *       {@code WHERE TRUE | STATS}.</li>
      * </ul>
      */
     private void listMultiFileAsync(
@@ -2648,6 +2663,7 @@ public class ExternalSourceResolver {
         Map<String, Object> config,
         boolean cacheable,
         ListingExtents extents,
+        int hiveStatsSampleSize,
         ResolutionDemand demand,
         ActionListener<FileList> listener
     ) {
@@ -2671,7 +2687,10 @@ public class ExternalSourceResolver {
             }
         };
         if ((demand.requiresUnboundedListing() && extents.boundsFileSet()) == false) {
-            attempt.run(extents, planningMemory(), listener);
+            ActionListener<FileList> runListener = hiveStatsSampleSize > 0
+                ? listener.map(fullListing -> overlayHiveSampleMetadata(fullListing, hiveStatsSampleSize, config, planningReservation))
+                : listener;
+            attempt.run(extents, planningMemory(), runListener);
             return;
         }
         if (cacheable && hivePartitionSchemaSampleable(config) && demand.requiresStats() == false) {
@@ -2702,6 +2721,7 @@ public class ExternalSourceResolver {
             attempt.run(extents, planningMemory(), listener);
             return;
         }
+        boolean keepHiveSampleSchema = demand.requiresStats() && hivePartitionSchemaSampleable(config);
         if (cacheable
             && listingService.hasCachedUnboundedListing(
                 path,
@@ -2713,7 +2733,10 @@ public class ExternalSourceResolver {
                 config,
                 folderRange
             )) {
-            attempt.run(ListingExtents.UNBOUNDED, planningMemory(), listener);
+            ActionListener<FileList> fullListener = keepHiveSampleSchema
+                ? listener.map(fullListing -> overlayHiveSampleMetadata(fullListing, extents.maxFiles(), config, planningReservation))
+                : listener;
+            attempt.run(ListingExtents.UNBOUNDED, planningMemory(), fullListener);
             return;
         }
         ExternalPlanningReservation.Run sampleRun = planningReservation != null ? planningReservation.openRun() : null;
@@ -2722,8 +2745,12 @@ public class ExternalSourceResolver {
                 && (hivePartitionSchemaSampleable(config) == false || demand.requiresStats())
                 && (hasPartitionColumns(listing) || templatePartitionSchemaFixedWithoutFullListing(path, config))
                 && templatePartitionSchemaFixedWithoutFullListing(path, config, listing.partitionMetadata()) == false) {
+                PartitionMetadata sampleMeta = keepHiveSampleSchema ? listing.partitionMetadata() : null;
                 Releasables.close(sampleRun);
-                attempt.run(ListingExtents.UNBOUNDED, planningMemory(), listener);
+                ActionListener<FileList> fullListener = sampleMeta != null
+                    ? listener.map(fullListing -> withHiveSamplePartitionMetadata(fullListing, sampleMeta, config))
+                    : listener;
+                attempt.run(ListingExtents.UNBOUNDED, planningMemory(), fullListener);
                 return;
             }
             if (sampleRun != null) {
@@ -2737,29 +2764,173 @@ public class ExternalSourceResolver {
         ActionListener.run(sampleListener, l -> attempt.run(extents, sampleRun != null ? sampleRun : planningMemory(), l));
     }
 
-    private static boolean hiveSampleMatchesCachedSchema(
-        FileList cached,
+    private static PartitionMetadata detectHiveSampleMetadata(
+        FileList fullListing,
         int sampleSize,
         Map<String, Object> config,
         @Nullable ExternalPlanningReservation reservation
     ) {
         try (ExternalPlanningReservation.Run validationRun = reservation != null ? reservation.openRun() : null) {
             if (validationRun != null) {
-                int colCount = sampleSize > 0 ? HivePartitionDetector.extractPartitions(cached.path(0)).size() : 0;
+                int colCount = sampleSize > 0 ? HivePartitionDetector.extractPartitions(fullListing.path(0)).size() : 0;
                 long sampleBytes = (long) sampleSize * FileList.LISTING_BYTES_PER_ENTRY;
                 long detectorBytes = (long) sampleSize * colCount * 16L;
                 validationRun.reserve(Math.addExact(sampleBytes, detectorBytes));
             }
             List<StorageEntry> sampleEntries = new ArrayList<>(sampleSize);
             for (int i = 0; i < sampleSize; i++) {
-                sampleEntries.add(new StorageEntry(cached.path(i), cached.size(i), Instant.EPOCH));
+                sampleEntries.add(new StorageEntry(fullListing.path(i), fullListing.size(i), Instant.EPOCH));
             }
             PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
-            PartitionMetadata sampleMeta = HivePartitionDetector.of(partitionConfig.declaredTypes()).detect(sampleEntries, ignored -> {});
-            Map<String, DataType> cachedCols = cached.partitionMetadata() == null
-                ? Map.of()
-                : cached.partitionMetadata().partitionColumns();
-            return sampleMeta.partitionColumns().equals(cachedCols);
+            return HivePartitionDetector.of(partitionConfig.declaredTypes()).detect(sampleEntries, ignored -> {});
+        }
+    }
+
+    private static boolean hiveSampleMatchesCachedSchema(
+        FileList cached,
+        int sampleSize,
+        Map<String, Object> config,
+        @Nullable ExternalPlanningReservation reservation
+    ) {
+        PartitionMetadata sampleMeta = detectHiveSampleMetadata(cached, sampleSize, config, reservation);
+        Map<String, DataType> cachedCols = cached.partitionMetadata() == null ? Map.of() : cached.partitionMetadata().partitionColumns();
+        return sampleMeta.partitionColumns().equals(cachedCols);
+    }
+
+    private static FileList overlayHiveSampleMetadata(
+        FileList fullListing,
+        int sampleSize,
+        Map<String, Object> config,
+        @Nullable ExternalPlanningReservation reservation
+    ) {
+        if (fullListing.isTruncated() || fullListing.fileCount() <= sampleSize) {
+            return fullListing;
+        }
+        PartitionMetadata sampleMeta = detectHiveSampleMetadata(fullListing, sampleSize, config, reservation);
+        return withHiveSamplePartitionMetadata(fullListing, sampleMeta, config);
+    }
+
+    private static FileList withHiveSamplePartitionMetadata(
+        FileList fullListing,
+        PartitionMetadata sampleMeta,
+        Map<String, Object> config
+    ) {
+        Map<String, DataType> fullCols = fullListing.partitionMetadata() == null
+            ? Map.of()
+            : fullListing.partitionMetadata().partitionColumns();
+        if (sampleMeta.partitionColumns().equals(fullCols)) {
+            return fullListing;
+        }
+        PartitionMetadata overlaid = sampleMeta.isEmpty() ? null : sampleMeta.valuedOver(fullListing, PartitionConfig.fromConfig(config));
+        FileList wrapped = new PartitionMetadataOverlayFileList(fullListing, overlaid);
+        FileList.CanonicalListingProvenance provenance = fullListing.canonicalListingProvenance();
+        return provenance != null ? FileList.withCanonicalListingProvenance(wrapped, provenance) : wrapped;
+    }
+
+    /**
+     * Forwarding wrapper applying sample-inferred Hive {@link PartitionMetadata} to a full listing
+     * without mutating the cached entry.
+     */
+    private static final class PartitionMetadataOverlayFileList implements FileList {
+        private final FileList delegate;
+        @Nullable
+        private final PartitionMetadata partitionMetadata;
+
+        private PartitionMetadataOverlayFileList(FileList delegate, @Nullable PartitionMetadata partitionMetadata) {
+            this.delegate = delegate;
+            this.partitionMetadata = partitionMetadata;
+        }
+
+        @Override
+        public int fileCount() {
+            return delegate.fileCount();
+        }
+
+        @Override
+        public StoragePath path(int i) {
+            return delegate.path(i);
+        }
+
+        @Override
+        public long size(int i) {
+            return delegate.size(i);
+        }
+
+        @Override
+        public long totalSizeInBytes() {
+            return delegate.totalSizeInBytes();
+        }
+
+        @Override
+        public long lastModifiedMillis(int i) {
+            return delegate.lastModifiedMillis(i);
+        }
+
+        @Override
+        @Nullable
+        public String version(int i) {
+            return delegate.version(i);
+        }
+
+        @Override
+        @Nullable
+        public String originalPattern() {
+            return delegate.originalPattern();
+        }
+
+        @Override
+        @Nullable
+        public PartitionMetadata partitionMetadata() {
+            return partitionMetadata;
+        }
+
+        @Override
+        public boolean isResolved() {
+            return delegate.isResolved();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return delegate.isEmpty();
+        }
+
+        @Override
+        public long estimatedBytes() {
+            return delegate.estimatedBytes();
+        }
+
+        @Override
+        public boolean isTruncated() {
+            return delegate.isTruncated();
+        }
+
+        @Override
+        public boolean isInferenceAnchor() {
+            return delegate.isInferenceAnchor();
+        }
+
+        @Override
+        public long planningBytes() {
+            if (partitionMetadata == null || partitionMetadata.isEmpty()) {
+                return delegate.estimatedBytes();
+            }
+            return delegate.estimatedBytes() + partitionMetadata.planningBytes();
+        }
+
+        @Override
+        @Nullable
+        public FileSetFingerprint fileSetFingerprint() {
+            return delegate.fileSetFingerprint();
+        }
+
+        @Override
+        public List<String> listingWarnings() {
+            return delegate.listingWarnings();
+        }
+
+        @Override
+        public long listingWarningBytes() {
+            return delegate.listingWarningBytes();
         }
     }
 
@@ -2914,9 +3085,9 @@ public class ExternalSourceResolver {
         // A dataset-wide aggregate folds every file, so this query needs the whole dataset listed - unless
         // external_paged_reducers is enabled and the format reader supports Phase 2 paging (both text/line
         // formats and footer-stats formats such as Parquet/ORC), in which case Phase 2 pages the full
-        // listing instead of holding it from Phase 1. Hive-only FULL_LISTING queries keep the sample bound
-        // like row queries; Hive EAGER_STATS queries bypass the bound so warm dataset aggregates and
-        // parallel footer gathers stay intact. For template-capable strategies (and Hive EAGER_STATS),
+        // listing instead of holding it from Phase 1. Hive-only FULL_LISTING queries stay sample-bounded;
+        // Hive EAGER_STATS lists fully for counts/stats (skipping the throwaway sample when partition_types
+        // is declared) while overlaying the sample-inferred partition schema. For template-capable strategies,
         // skip the throwaway sample when partition_types or TEMPLATE partitioning is explicitly configured
         // unless every template column is declared and the glob guarantees fixed directory depth, since
         // Phase 1 would re-list UNBOUNDED anyway once partitions are seen.
@@ -2941,6 +3112,24 @@ public class ExternalSourceResolver {
         }
         int sampleSize = PartitionConfig.sampleSize(config);
         return new ListingExtents(sampleSize);
+    }
+
+    private int hiveStatsSampleSize(
+        ResolutionDemand demand,
+        @Nullable FormatReader.SchemaResolution schemaResolution,
+        Map<String, Object> config,
+        @Nullable String formatName,
+        boolean externalPagedReducers
+    ) {
+        if (demand.requiresStats() == false
+            || hivePartitionSchemaSampleable(config) == false
+            || forceUnboundedListing
+            || schemaAnswerableFromAPrefix(schemaResolution) == false
+            || canPageEagerStatsInPhase2(formatName, externalPagedReducers) == false
+            || FileOrderConfig.forListing(config).equals(FileOrderConfig.DEFAULT) == false) {
+            return 0;
+        }
+        return PartitionConfig.sampleSize(config);
     }
 
     private boolean canPageEagerStatsInPhase2(@Nullable String formatName, boolean externalPagedReducers) {
@@ -6194,6 +6383,7 @@ public class ExternalSourceResolver {
         ResolutionDemand demand,
         String sourceType,
         ListingExtents extents,
+        int hiveStatsSampleSize,
         ActionListener<ExternalSourceResolution.ResolvedSource> listener
     ) {
         // Strict multi-file still does the same glob listing as the inferred path — record it as discovery too, so
@@ -6233,6 +6423,7 @@ public class ExternalSourceResolver {
             config,
             cacheable,
             extents,
+            hiveStatsSampleSize,
             demand,
             listingListener
         );

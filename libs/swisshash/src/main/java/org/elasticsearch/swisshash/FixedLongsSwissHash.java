@@ -308,6 +308,9 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
      * Adds a batch of 2-word non-null keys ({@code wordCount == 2}) with prefetching when {@link #shouldPrefetch()} is true.
      * Writes group ordinals (non-negative ids) into {@code ids[0..length-1]}. Defers table growth and page allocation
      * until a genuinely new key is inserted so batches of existing keys never grow or trip the breaker.
+     * <p>
+     * If a {@link org.elasticsearch.common.breaker.CircuitBreakingException} or {@link IllegalArgumentException} is thrown
+     * mid-batch, partial insertion is possible: {@code ids[0..k)} and their corresponding keys may already be inserted.
      */
     public void bulkAdd2(long[] w0s, long[] w1s, int[] ids, int length) {
         assert wordCount == 2 : wordCount;
@@ -346,6 +349,9 @@ public final class FixedLongsSwissHash extends SwissHash implements Accountable,
      * Adds a batch of {@code wordCount}-word keys (row-interleaved in {@code keys} starting at {@code 0})
      * with prefetching when {@link #shouldPrefetch()} is true. Writes non-negative group ids into {@code ids[0..length-1]}.
      * Defers table growth, null-tracking enablement, and page allocation until a genuinely new key is inserted.
+     * <p>
+     * If a {@link org.elasticsearch.common.breaker.CircuitBreakingException} or {@link IllegalArgumentException} is thrown
+     * mid-batch, partial insertion is possible: {@code ids[0..k)} and their corresponding keys may already be inserted.
      */
     public void bulkAdd(long[] keys, long[] nullMasks, int[] ids, int length) {
         if (length <= 0) {

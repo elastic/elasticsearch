@@ -618,4 +618,100 @@ public class FixedLongsSwissHashTests extends ESTestCase {
             assertThat(breakerN.getUsed(), equalTo(0L));
         }
     }
+
+    public void testBulkAddBreakerTripMidBatchKeepsConsistentState() {
+        final int nextGrow = (int) (2048 * FixedLongsSwissHash.BigCore.FILL_FACTOR); // 1,792
+        final int preFill = nextGrow - 12; // 1,780
+        final int batch = 32;
+
+        // 1. bulkAdd2 crossing nextGrowSize trips on FixedLongsSwissHash#controlData after 12 inserts.
+        final FailingLabelBreaker breaker2 = new FailingLabelBreaker(ByteSizeValue.ofMb(16));
+        try (FixedLongsSwissHash hash = new FixedLongsSwissHash(PageCacheRecycler.NON_RECYCLING_INSTANCE, breaker2, 2, false)) {
+            for (int i = 0; i < preFill; i++) {
+                assertThat(hash.add2(i, i * 11L, 0L), equalTo(i));
+            }
+            assertThat(hash.status().capacity(), equalTo(2048));
+
+            final long[] w0s = new long[batch];
+            final long[] w1s = new long[batch];
+            final int[] ids = new int[batch];
+            for (int i = 0; i < batch; i++) {
+                w0s[i] = 10_000L + i;
+                w1s[i] = 20_000L + i;
+            }
+
+            breaker2.failOnLabel = "FixedLongsSwissHash#controlData";
+            expectThrows(CircuitBreakingException.class, () -> hash.bulkAdd2(w0s, w1s, ids, batch));
+            assertThat(hash.status().capacity(), equalTo(2048));
+            assertThat(hash.size(), equalTo((long) nextGrow));
+            for (int i = 0; i < 12; i++) {
+                assertThat(hash.find2(w0s[i], w1s[i], 0L), equalTo(preFill + i));
+                assertThat(ids[i], equalTo(preFill + i));
+            }
+            for (int i = 12; i < batch; i++) {
+                assertThat(hash.find2(w0s[i], w1s[i], 0L), equalTo(-1));
+            }
+
+            // Clearing the breaker fault and retrying finishes the batch cleanly.
+            breaker2.failOnLabel = null;
+            hash.bulkAdd2(w0s, w1s, ids, batch);
+            assertThat(hash.status().capacity(), equalTo(4096));
+            assertThat(hash.size(), equalTo((long) (preFill + batch)));
+            for (int i = 0; i < batch; i++) {
+                assertThat(hash.find2(w0s[i], w1s[i], 0L), equalTo(preFill + i));
+                assertThat(ids[i], equalTo(preFill + i));
+            }
+        }
+        assertThat(breaker2.getUsed(), equalTo(0L));
+
+        // 2. bulkAdd null-enable branch at size == nextGrowSize with first nm != 0 trips before enabling nulls.
+        final FailingLabelBreaker breakerN = new FailingLabelBreaker(ByteSizeValue.ofMb(16));
+        try (FixedLongsSwissHash hash = new FixedLongsSwissHash(PageCacheRecycler.NON_RECYCLING_INSTANCE, breakerN, 3, false)) {
+            final long[] key = new long[3];
+            for (int i = 0; i < nextGrow; i++) {
+                key[0] = i;
+                key[1] = i * 7L;
+                key[2] = i * 13L;
+                assertThat(hash.add(key, 0, 0L), equalTo(i));
+            }
+            assertThat(hash.status().capacity(), equalTo(2048));
+            assertThat(hash.seenNull(), is(false));
+
+            final long[] keys = new long[batch * 3];
+            final long[] nullMasks = new long[batch];
+            final int[] ids = new int[batch];
+            // Index 0 is an existing non-null hit; index 1 is the first non-zero null mask (triggers grow + enableNullTracking).
+            keys[0] = 0L;
+            keys[1] = 0L;
+            keys[2] = 0L;
+            nullMasks[0] = 0L;
+            for (int i = 1; i < batch; i++) {
+                keys[i * 3] = 50_000L + i;
+                keys[i * 3 + 1] = i * 5L;
+                keys[i * 3 + 2] = i * 3L;
+                nullMasks[i] = (i == 1) ? 2L : 0L;
+            }
+
+            breakerN.failOnLabel = "FixedLongsSwissHash#controlData";
+            expectThrows(CircuitBreakingException.class, () -> hash.bulkAdd(keys, nullMasks, ids, batch));
+            assertThat(hash.status().capacity(), equalTo(2048));
+            assertThat(hash.size(), equalTo((long) nextGrow));
+            assertThat(hash.seenNull(), is(false));
+            assertThat(ids[0], equalTo(0));
+            for (int i = 1; i < batch; i++) {
+                assertThat(hash.find(keys, i * 3, nullMasks[i]), equalTo(-1));
+            }
+
+            breakerN.failOnLabel = null;
+            hash.bulkAdd(keys, nullMasks, ids, batch);
+            assertThat(hash.status().capacity(), equalTo(4096));
+            assertThat(hash.size(), equalTo((long) (nextGrow + batch - 1)));
+            assertThat(hash.seenNull(), is(true));
+            assertThat(ids[0], equalTo(0));
+            for (int i = 1; i < batch; i++) {
+                assertThat(hash.find(keys, i * 3, nullMasks[i]), equalTo(ids[i]));
+            }
+        }
+        assertThat(breakerN.getUsed(), equalTo(0L));
+    }
 }

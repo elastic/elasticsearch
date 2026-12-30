@@ -78,6 +78,7 @@ import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.search.lookup.SourceFilter;
 import org.elasticsearch.search.profile.Profilers;
 import org.elasticsearch.search.query.QuerySearchResult;
+import org.elasticsearch.search.query.ShardTopDocsProvider;
 import org.elasticsearch.search.rank.context.QueryPhaseRankShardContext;
 import org.elasticsearch.search.rank.feature.RankFeatureResult;
 import org.elasticsearch.search.rescore.RescoreContext;
@@ -756,6 +757,12 @@ final class DefaultSearchContext extends SearchContext {
     @Override
     public ContextIndexSearcher searcher() {
         return this.searcher;
+    }
+
+    @Override
+    @Nullable
+    public ShardTopDocsProvider shardTopDocsProvider() {
+        return indexService.getShardTopDocsProvider();
     }
 
     @Override

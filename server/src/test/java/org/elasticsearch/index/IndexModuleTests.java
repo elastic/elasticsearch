@@ -99,6 +99,7 @@ import org.elasticsearch.indices.recovery.RecoveryState;
 import org.elasticsearch.plugins.IndexStorePlugin;
 import org.elasticsearch.script.ScriptService;
 import org.elasticsearch.search.internal.ReaderContext;
+import org.elasticsearch.search.query.ShardTopDocsProvider;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.IndexSettingsModule;
@@ -470,6 +471,18 @@ public class IndexModuleTests extends ESTestCase {
         closeIndexService(indexService);
     }
 
+    public void testShardTopDocsProvider() throws IOException {
+        IndexSettings indexSettings = IndexSettingsModule.newIndexSettings(index, settings);
+        IndexModule module = createIndexModule(indexSettings, emptyAnalysisRegistry, indexNameExpressionResolver);
+        ShardTopDocsProvider provider = (searcher, query, numHits, trackTotalHitsUpTo) -> null;
+        expectThrows(NullPointerException.class, () -> module.setShardTopDocsProvider(null));
+        module.setShardTopDocsProvider(provider);
+        expectThrows(AlreadySetException.class, () -> module.setShardTopDocsProvider(provider));
+        IndexService indexService = newIndexService(module);
+        assertSame(provider, indexService.getShardTopDocsProvider());
+        closeIndexService(indexService);
+    }
+
     public void testAddSimilarity() throws IOException {
         Settings settings = Settings.builder()
             .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
@@ -502,6 +515,7 @@ public class IndexModuleTests extends ESTestCase {
         module.freeze();
         String msg = "Can't modify IndexModule once the index service has been created";
         assertEquals(msg, expectThrows(IllegalStateException.class, () -> module.addSearchOperationListener(null)).getMessage());
+        assertEquals(msg, expectThrows(IllegalStateException.class, () -> module.setShardTopDocsProvider(null)).getMessage());
         assertEquals(msg, expectThrows(IllegalStateException.class, () -> module.addIndexEventListener(null)).getMessage());
         assertEquals(msg, expectThrows(IllegalStateException.class, () -> module.addIndexOperationListener(null)).getMessage());
         assertEquals(msg, expectThrows(IllegalStateException.class, () -> module.addSimilarity(null, null)).getMessage());

@@ -62,7 +62,9 @@ import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.action.search.SearchShardTask;
+import org.elasticsearch.action.search.SearchType;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexSettings;
@@ -272,6 +274,161 @@ public class QueryPhaseTests extends IndexShardTestCase {
         w.close();
         reader = DirectoryReader.open(dir);
         return numDocs;
+    }
+
+    private TestSearchContext providerContext(ContextIndexSearcher searcher, ShardTopDocsProvider provider) {
+        TestSearchContext context = new TestSearchContext(createSearchExecutionContext(), indexShard, searcher) {
+            @Override
+            public SearchType searchType() {
+                return SearchType.QUERY_THEN_FETCH;
+            }
+
+            @Override
+            public ShardTopDocsProvider shardTopDocsProvider() {
+                return provider;
+            }
+        };
+        context.parsedQuery(new ParsedQuery(Queries.ALL_DOCS_INSTANCE));
+        context.setSize(1);
+        return context;
+    }
+
+    public void testShardTopDocsSkipCollection() throws IOException {
+        int count = indexDocs();
+        ContextIndexSearcher searcher = noCollectionContextSearcher(reader);
+        ScoreDoc[] docs = { new ScoreDoc(0, 1f), new ScoreDoc(1, 1f) };
+        TopDocs hits = new TopDocs(new TotalHits(count, Relation.EQUAL_TO), docs);
+        try (TestSearchContext context = providerContext(searcher, (s, query, numHits, threshold) -> {
+            assertSame(searcher, s);
+            assertSame(Queries.ALL_DOCS_INSTANCE, query);
+            assertEquals(2, numHits);
+            assertEquals(SearchContext.TRACK_TOTAL_HITS_DISABLED, threshold);
+            return hits;
+        })) {
+            context.from(1);
+            context.trackTotalHitsUpTo(SearchContext.TRACK_TOTAL_HITS_DISABLED);
+            QueryPhase.addCollectorsAndSearch(context, null);
+            QuerySearchResult result = context.queryResult();
+            assertEquals(1, result.from());
+            assertEquals(1, result.size());
+            assertSame(docs, result.topDocs().topDocs.scoreDocs);
+            assertEquals(Lucene.TOTAL_HITS_GREATER_OR_EQUAL_TO_ZERO, result.topDocs().topDocs.totalHits);
+            assertEquals(1f, result.topDocs().maxScore, 0f);
+        }
+    }
+
+    public void testShardTopDocsEmptyResultIsNotADecline() throws IOException {
+        int count = indexDocs();
+        try (TestSearchContext context = providerContext(noCollectionContextSearcher(reader), (s, q, n, t) -> Lucene.EMPTY_TOP_DOCS)) {
+            QueryPhase.addCollectorsAndSearch(context, null);
+            assertEquals(0, context.queryResult().topDocs().topDocs.scoreDocs.length);
+            assertTrue(Float.isNaN(context.queryResult().topDocs().maxScore));
+        }
+        try (TestSearchContext context = providerContext(newContextSearcher(reader), (s, q, n, t) -> null)) {
+            QueryPhase.addCollectorsAndSearch(context, null);
+            assertEquals(count, context.queryResult().topDocs().topDocs.totalHits.value());
+        }
+    }
+
+    public void testShardTopDocsFailureIsNotRetried() throws IOException {
+        indexDocs();
+        IOException failure = new IOException("failed to collect hits");
+        try (TestSearchContext context = providerContext(noCollectionContextSearcher(reader), (s, q, n, t) -> { throw failure; })) {
+            var exception = expectThrows(QueryPhaseExecutionException.class, () -> QueryPhase.addCollectorsAndSearch(context, null));
+            assertSame(failure, exception.getCause());
+        }
+    }
+
+    public void testShardTopDocsTimeout() throws IOException {
+        indexDocs();
+        try (TestSearchContext context = providerContext(noCollectionContextSearcher(reader), (s, q, n, t) -> {
+            s.throwTimeExceededException();
+            return null;
+        })) {
+            QueryPhase.addCollectorsAndSearch(context, null);
+            assertTrue(context.queryResult().searchTimedOut());
+            assertEquals(0, context.queryResult().topDocs().topDocs.scoreDocs.length);
+        }
+    }
+
+    public void testShardTopDocsCancellationBeforeReturningHits() throws IOException {
+        indexDocs();
+        SearchShardTask task = new SearchShardTask(randomLong(), "transport", "", "", TaskId.EMPTY_TASK_ID, Collections.emptyMap());
+        try (TestSearchContext context = providerContext(noCollectionContextSearcher(reader), (s, q, n, t) -> {
+            TaskCancelHelper.cancel(task, "cancelled during search");
+            return Lucene.EMPTY_TOP_DOCS;
+        })) {
+            context.setTask(task);
+            context.searcher().addQueryCancellation(task::ensureNotCancelled);
+            var exception = expectThrows(QueryPhaseExecutionException.class, () -> QueryPhase.addCollectorsAndSearch(context, null));
+            assertThat(exception.getCause(), instanceOf(TaskCancelledException.class));
+        }
+    }
+
+    public void testShardTopDocsWithLowerBound() throws IOException {
+        indexDocs();
+        TotalHits total = new TotalHits(3, Relation.GREATER_THAN_OR_EQUAL_TO);
+        TopDocs hits = new TopDocs(total, new ScoreDoc[] { new ScoreDoc(5, 3f), new ScoreDoc(2, 1f) });
+        try (TestSearchContext context = providerContext(noCollectionContextSearcher(reader), (s, q, n, t) -> hits)) {
+            context.trackTotalHitsUpTo(3);
+            context.setSize(2);
+            QueryPhase.addCollectorsAndSearch(context, null);
+            assertSame(hits, context.queryResult().topDocs().topDocs);
+            assertEquals(3f, context.queryResult().topDocs().maxScore, 0f);
+        }
+    }
+
+    public void testInvalidShardTopDocs() throws IOException {
+        indexDocs();
+        TotalHits total = new TotalHits(2, Relation.EQUAL_TO);
+        ScoreDoc first = new ScoreDoc(0, 1f);
+        for (TopDocs invalid : List.of(
+            new TopDocs(total, new ScoreDoc[] { first }),
+            new TopDocs(total, new ScoreDoc[] { first, null }),
+            new TopDocs(total, new ScoreDoc[] { first, new ScoreDoc(reader.maxDoc(), 1f) }),
+            new TopDocs(total, new ScoreDoc[] { first, new ScoreDoc(1, Float.NaN) }),
+            new TopDocs(total, new ScoreDoc[] { first, new ScoreDoc(1, -1f) }),
+            new TopDocs(total, new ScoreDoc[] { first, new ScoreDoc(1, 1f, 0) }),
+            new TopDocs(total, new ScoreDoc[] { first, new ScoreDoc(1, 2f) }),
+            new TopDocs(total, new ScoreDoc[] { new ScoreDoc(1, 1f), first }),
+            new TopDocs(total, new ScoreDoc[] { first, first }),
+            new TopDocs(total, new ScoreDoc[] { first, new ScoreDoc(0, 0.5f) }),
+            new TopDocs(new TotalHits(2, Relation.GREATER_THAN_OR_EQUAL_TO), new ScoreDoc[] { first, new ScoreDoc(1, 1f) })
+        )) {
+            try (TestSearchContext context = providerContext(noCollectionContextSearcher(reader), (s, q, n, t) -> invalid)) {
+                context.setSize(2);
+                var exception = expectThrows(QueryPhaseExecutionException.class, () -> QueryPhase.addCollectorsAndSearch(context, null));
+                assertThat(exception.getCause(), instanceOf(IllegalArgumentException.class));
+            }
+        }
+    }
+
+    public void testShardTopDocsRespectLiveDocs() throws IOException {
+        try (IndexWriter writer = new IndexWriter(dir, newIndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE))) {
+            Document deleted = new Document();
+            deleted.add(new StringField("delete", "yes", Store.NO));
+            writer.addDocuments(List.of(deleted, new Document()));
+            writer.commit();
+            writer.deleteDocuments(new Term("delete", "yes"));
+        }
+        reader = DirectoryReader.open(dir);
+        assertEquals(2, reader.maxDoc());
+        assertEquals(1, reader.numDocs());
+        for (int id : List.of(0, 1)) {
+            TopDocs hits = new TopDocs(new TotalHits(1, Relation.EQUAL_TO), new ScoreDoc[] { new ScoreDoc(id, 1f) });
+            try (TestSearchContext context = providerContext(noCollectionContextSearcher(reader), (s, q, n, t) -> hits)) {
+                if (id == 0) {
+                    var exception = expectThrows(
+                        QueryPhaseExecutionException.class,
+                        () -> QueryPhase.addCollectorsAndSearch(context, null)
+                    );
+                    assertThat(exception.getCause(), instanceOf(IllegalArgumentException.class));
+                } else {
+                    QueryPhase.addCollectorsAndSearch(context, null);
+                    assertSame(hits, context.queryResult().topDocs().topDocs);
+                }
+            }
+        }
     }
 
     public void testPostFilterDisablesHitCountShortcut() throws Exception {

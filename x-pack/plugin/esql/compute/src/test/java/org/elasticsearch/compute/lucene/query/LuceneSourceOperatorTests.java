@@ -53,6 +53,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.IndexedByShardIdFromList;
 import org.elasticsearch.compute.lucene.IndexedByShardIdFromSingleton;
 import org.elasticsearch.compute.lucene.ShardContext;
+import org.elasticsearch.compute.lucene.UnfinishedSlices;
 import org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperatorTests;
 import org.elasticsearch.compute.operator.Driver;
 import org.elasticsearch.compute.operator.DriverContext;
@@ -1027,7 +1028,7 @@ public class LuceneSourceOperatorTests extends SourceOperatorTestCase {
         private final int index;
         private final ContextIndexSearcher searcher;
         private final ShardSearchStats shardSearchStats;
-        private final AtomicInteger unfinishedSlices = new AtomicInteger();
+        private final UnfinishedSlices unfinishedSlices = new UnfinishedSlices();
         private final AtomicLong rowsEmitted = new AtomicLong();
 
         private static final int MIN_DOCS_PER_SLICE = 50_000;
@@ -1073,14 +1074,26 @@ public class LuceneSourceOperatorTests extends SourceOperatorTestCase {
 
         @Override
         public void addUnfinishedSlices(int delta) {
-            unfinishedSlices.addAndGet(delta);
+            unfinishedSlices.add(delta, 0);
+        }
+
+        @Override
+        public void addUnfinishedSlices(int delta, long windows) {
+            unfinishedSlices.add(delta, windows);
         }
 
         /**
          * The slices of this shard still to read or being read.
          */
         public int unfinishedSlices() {
-            return unfinishedSlices.get();
+            return unfinishedSlices.count();
+        }
+
+        /**
+         * The windows of this shard with a slice still to read or being read.
+         */
+        public long windowsWithUnfinishedSlices() {
+            return unfinishedSlices.windows().getAsLong();
         }
 
         @Override

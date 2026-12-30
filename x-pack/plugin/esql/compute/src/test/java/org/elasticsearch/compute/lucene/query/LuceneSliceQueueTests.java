@@ -22,6 +22,7 @@ import org.apache.lucene.index.LeafMetaData;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.MultiReader;
+import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.index.PointValues;
 import org.apache.lucene.index.SortedDocValues;
@@ -61,6 +62,7 @@ import org.elasticsearch.index.codec.tsdb.PrefixedPartitionsWriter;
 import org.elasticsearch.index.codec.tsdb.es95.ES95TSDBDocValuesFormatFactory;
 import org.elasticsearch.index.fielddata.AbstractSortedDocValues;
 import org.elasticsearch.index.mapper.TimeSeriesIdFieldMapper;
+import org.elasticsearch.index.search.stats.SearchLoadWindows;
 import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -76,6 +78,7 @@ import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.elasticsearch.compute.lucene.query.LuceneSourceOperatorTests.simpleReader;
 import static org.hamcrest.Matchers.contains;
@@ -311,6 +314,61 @@ public class LuceneSliceQueueTests extends ESTestCase {
         assertThat(first.unfinishedSlices(), equalTo(1));
         abandoned.finished(abandoned.nextSlice(null));
         assertThat(first.unfinishedSlices(), equalTo(0));
+    }
+
+    /**
+     * Each slice counts the windows it reads until it is read, the same windows when it is read as when it was queued, even if
+     * its segments changed window in between.
+     */
+    public void testUnfinishedSlicesPerWindow() throws IOException {
+        try (Directory dir = newDirectory()) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE))) {
+                for (int segment = 0; segment < 2; segment++) {
+                    writer.addDocument(new Document());
+                    writer.commit();
+                }
+            }
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                var shard = new LuceneSourceOperatorTests.MockShardContext(reader, 0);
+                // one window per segment, until the windows shift
+                AtomicInteger shift = new AtomicInteger();
+                shard.stats().setLoadWindows(new SearchLoadWindows() {
+                    @Override
+                    public int count() {
+                        return 3;
+                    }
+
+                    @Override
+                    public int windowOf(LeafReaderContext leaf) {
+                        return leaf.ord + shift.get();
+                    }
+                });
+                shard.stats().observeReader(reader, true);
+                List<LuceneSlice> sliceList = new ArrayList<>();
+                for (LeafReaderContext leaf : reader.leaves()) {
+                    sliceList.add(
+                        new LuceneSlice(
+                            sliceList.size(),
+                            false,
+                            shard,
+                            List.of(new PartialLeafReaderContext(leaf, 0, leaf.reader().maxDoc())),
+                            null,
+                            null,
+                            LuceneSlice.NEVER_BLOCKED
+                        )
+                    );
+                }
+                LuceneSliceQueue queue = new LuceneSliceQueue(i -> shard, sliceList, Map.of());
+                assertThat(shard.windowsWithUnfinishedSlices(), equalTo(0b11L));
+
+                shift.set(1);
+                queue.finished(sliceList.get(0));
+                assertThat(shard.windowsWithUnfinishedSlices(), equalTo(0b10L));
+                queue.finished(sliceList.get(1));
+                assertThat(shard.windowsWithUnfinishedSlices(), equalTo(0L));
+                assertThat(shard.unfinishedSlices(), equalTo(0));
+            }
+        }
     }
 
     /**

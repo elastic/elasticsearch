@@ -28,6 +28,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.codec.tsdb.PartitionedDocValues;
 import org.elasticsearch.index.mapper.TimeSeriesIdFieldMapper;
+import org.elasticsearch.index.search.stats.ShardSearchStats;
 import org.elasticsearch.search.internal.ContextIndexSearcher;
 import org.elasticsearch.search.scheduling.QueryLoad;
 
@@ -135,6 +136,11 @@ public final class LuceneSliceQueue {
     private final Map<String, PartitioningStrategy> partitioningStrategies;
 
     private final AtomicReferenceArray<LuceneSlice> slices;
+    /**
+     * The windows each slice reads, by {@link LuceneSlice#slicePosition()}, noted once so a slice counts the same windows when it
+     * starts and when it finishes, see {@link ShardContext#addUnfinishedSlices(int, long)}.
+     */
+    private final long[] sliceWindows;
     /** Operators reading this queue and not closed yet. */
     private final AtomicInteger readers = new AtomicInteger();
     /** Whether the last reader closed and the slices left were marked as read. Only checked by assertions. */
@@ -172,10 +178,12 @@ public final class LuceneSliceQueue {
         this.shardContexts = shardContexts;
         this.totalSlices = sliceList.size();
         this.slices = new AtomicReferenceArray<>(sliceList.size());
+        this.sliceWindows = new long[sliceList.size()];
         for (int i = 0; i < sliceList.size(); i++) {
             LuceneSlice slice = sliceList.get(i);
             slices.set(i, slice);
-            slice.shardContext().addUnfinishedSlices(1);
+            sliceWindows[slice.slicePosition()] = windowsOf(slice);
+            slice.shardContext().addUnfinishedSlices(1, sliceWindows[slice.slicePosition()]);
         }
         this.partitioningStrategies = partitioningStrategies;
         this.queryHeads = ConcurrentCollections.newQueue();
@@ -244,7 +252,25 @@ public final class LuceneSliceQueue {
      * Marks a slice as read. {@link #nextSlice} does it for the slice it is passed, so this is for the last one.
      */
     public void finished(LuceneSlice slice) {
-        slice.shardContext().addUnfinishedSlices(-1);
+        slice.shardContext().addUnfinishedSlices(-1, sliceWindows[slice.slicePosition()]);
+    }
+
+    /**
+     * The windows the segments of {@code slice} are in, or 0 if its shard has no windows.
+     */
+    private static long windowsOf(LuceneSlice slice) {
+        ShardSearchStats stats = slice.shardContext().stats();
+        if (stats == null) {
+            return 0;
+        }
+        long windows = 0;
+        for (PartialLeafReaderContext leaf : slice.leaves()) {
+            int window = stats.windowOf(leaf.leafReaderContext());
+            if (window >= 0) {
+                windows |= 1L << window;
+            }
+        }
+        return windows;
     }
 
     /**

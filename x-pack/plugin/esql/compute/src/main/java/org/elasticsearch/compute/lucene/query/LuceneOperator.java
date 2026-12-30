@@ -38,6 +38,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.search.stats.ShardSearchStats;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.search.internal.LeafExecutionScope;
@@ -121,6 +122,11 @@ public abstract class LuceneOperator extends SourceOperator {
      */
     final long[] shardProcessNanos;
     final long[] shardRowsEmitted;
+    /**
+     * Time spent per window of each shard with windows since the last {@link #shardLoadDelta(long)} call,
+     * indexed by {@link ShardContext#index()} then window, {@code null} for the others.
+     */
+    final long[][] shardWindowNanos;
 
     /**
      * Start time for the current shard timing interval (System.nanoTime()).
@@ -132,6 +138,10 @@ public abstract class LuceneOperator extends SourceOperator {
      * Shard index currently being timed, or -1 if not timing.
      */
     private int shardClockShardIndex = -1;
+    /**
+     * Window of the shard currently being timed, or -1 if it has no windows.
+     */
+    private int shardClockWindow = -1;
 
     private IsBlockedResult blocked = Operator.NOT_BLOCKED;
 
@@ -159,6 +169,7 @@ public abstract class LuceneOperator extends SourceOperator {
 
         this.shardProcessNanos = new long[sliceQueue.maxShardIndex() + 1];
         this.shardRowsEmitted = new long[shardProcessNanos.length];
+        this.shardWindowNanos = new long[shardProcessNanos.length][];
         this.scorerPool = new ScorerPool(reuseScorers);
     }
 
@@ -335,6 +346,7 @@ public abstract class LuceneOperator extends SourceOperator {
                         currentScorer = new LuceneScorer(currentSlice.shardContext(), weight, currentSlice.tags(), leaf);
                         sliceBlocked = currentSlice.leafBlockedOnCaching(currentScorer.leafReaderContext());
                         if (sliceBlocked == null || sliceBlocked.isDone()) {
+                            maybeStartShardClock(currentScorer);
                             currentScorer.reinitialize();
                         }
                     }
@@ -349,6 +361,7 @@ public abstract class LuceneOperator extends SourceOperator {
                 return null;
             }
             if (Thread.currentThread() != currentScorer.executingThread) {
+                maybeStartShardClock(currentScorer);
                 currentScorer.reinitialize();
                 if (currentScorer.isDone()) {
                     continue; // bulk scorer can become null after reinitialize
@@ -377,31 +390,46 @@ public abstract class LuceneOperator extends SourceOperator {
         stopShardClock(now);
         var ret = IntStream.range(0, shardRowsEmitted.length)
             .filter(index -> shardProcessNanos[index] > 0 || shardRowsEmitted[index] > 0)
-            .mapToObj(index -> new ShardLoad(sliceQueue.shardContext(index), shardProcessNanos[index], shardRowsEmitted[index]))
+            .mapToObj(
+                index -> new ShardLoad(
+                    sliceQueue.shardContext(index),
+                    shardProcessNanos[index],
+                    shardRowsEmitted[index],
+                    shardWindowNanos[index] == null ? null : shardWindowNanos[index].clone()
+                )
+            )
             .toList();
 
         Arrays.fill(shardRowsEmitted, 0);
         Arrays.fill(shardProcessNanos, 0);
+        for (long[] windowNanos : shardWindowNanos) {
+            if (windowNanos != null) {
+                Arrays.fill(windowNanos, 0);
+            }
+        }
         return ret;
     }
 
     private void maybeStartShardClock(LuceneScorer scorer) {
         final int newShardIndex = scorer.shardContext().index();
+        final int newWindow = scorer.window();
         if (shardClockStartNanos == -1L) {
             // first timing interval since last loop
             shardClockShardIndex = newShardIndex;
+            shardClockWindow = newWindow;
             shardClockStartNanos = System.nanoTime();
             return;
         }
 
-        if (newShardIndex != shardClockShardIndex) {
-            // shard changed: record previous shard time and start timing the new shard
+        if (newShardIndex != shardClockShardIndex || newWindow != shardClockWindow) {
+            // shard or window changed: record the time so far and start timing the new one
             long now = System.nanoTime();
-            recordShardTimeUntil(shardClockShardIndex, shardClockStartNanos, now);
+            recordShardTimeUntil(shardClockShardIndex, shardClockWindow, shardClockStartNanos, now);
             shardClockShardIndex = newShardIndex;
+            shardClockWindow = newWindow;
             shardClockStartNanos = now;
         }
-        // else: same shard, keep clock running
+        // else: same shard and window, keep clock running
     }
 
     /**
@@ -410,16 +438,23 @@ public abstract class LuceneOperator extends SourceOperator {
      */
     private void stopShardClock(long now) {
         if (shardClockStartNanos != -1L) {
-            recordShardTimeUntil(shardClockShardIndex, shardClockStartNanos, now);
+            recordShardTimeUntil(shardClockShardIndex, shardClockWindow, shardClockStartNanos, now);
             shardClockStartNanos = -1;
         }
     }
 
-    private void recordShardTimeUntil(int shardIndex, long shardStartNanos, long nowNanos) {
+    private void recordShardTimeUntil(int shardIndex, int window, long shardStartNanos, long nowNanos) {
         assert shardStartNanos >= 0L && shardIndex >= 0;
         long delta = nowNanos - shardStartNanos;
         if (delta > 0L) {
             shardProcessNanos[shardIndex] += delta;
+            if (window >= 0) {
+                long[] windowNanos = shardWindowNanos[shardIndex];
+                if (windowNanos == null) {
+                    windowNanos = shardWindowNanos[shardIndex] = new long[sliceQueue.shardContext(shardIndex).stats().windowCount()];
+                }
+                windowNanos[window] += delta;
+            }
         }
     }
 
@@ -509,6 +544,10 @@ public abstract class LuceneOperator extends SourceOperator {
         private final LeafExecutionScope executionScope = new LeafExecutionScope();
 
         private BulkScorer bulkScorer;
+        /**
+         * The window of the segment, or -1 if its shard has no windows, see {@link ShardSearchStats#windowOf}.
+         */
+        private final int window;
         private int position;
         private int maxPosition;
         private Thread executingThread;
@@ -519,6 +558,12 @@ public abstract class LuceneOperator extends SourceOperator {
             this.tags = tags;
             this.leafReaderContext = leafReaderContext;
             this.bulkScorer = NOT_INITIALIZED_BULK_SCORER;
+            ShardSearchStats stats = shardContext.stats();
+            this.window = stats == null ? -1 : stats.windowOf(leafReaderContext);
+        }
+
+        int window() {
+            return window;
         }
 
         private void reinitialize() {

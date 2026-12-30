@@ -36,6 +36,7 @@ import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
+import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.store.StoreStats;
 import org.elasticsearch.monitor.jvm.JvmStats;
@@ -326,7 +327,21 @@ public class InternalClusterInfoServiceRefreshTests extends ESTestCase {
                 new ShardId(randomIdentifier(), randomUUID(), randomIntBetween(0, 10)),
                 new SearchCopyDemand(9.0, 4.0)
             );
-            final SearchLoadMetrics searchLoadMetrics = new SearchLoadMetrics(demands, capacities, shardDemands);
+            final Map<Index, SearchCopyDemand> coordinatorDemands = Map.of(
+                new Index(randomIdentifier(), randomUUID()),
+                new SearchCopyDemand(3.0, 5.0)
+            );
+            final Map<ClusterInfo.NodeAndShard, Map<String, SearchCopyDemand>> windowDemands = Map.of(
+                demands.keySet().iterator().next(),
+                Map.of("recent", new SearchCopyDemand(1.0, 2.0))
+            );
+            final SearchLoadMetrics searchLoadMetrics = new SearchLoadMetrics(
+                demands,
+                capacities,
+                shardDemands,
+                coordinatorDemands,
+                windowDemands
+            );
             final AtomicBoolean failSearchLoadMetrics = new AtomicBoolean();
             final SearchLoadMetricsCollector searchLoadMetricsCollector = mock(SearchLoadMetricsCollector.class);
             doAnswer(invocation -> {
@@ -347,6 +362,8 @@ public class InternalClusterInfoServiceRefreshTests extends ESTestCase {
             assertThat(clusterInfo.getSearchCopyDemands(), equalTo(demands));
             assertThat(clusterInfo.getNodeSearchCapacities(), equalTo(capacities));
             assertThat(clusterInfo.getPerShardDemands(), equalTo(shardDemands));
+            assertThat(clusterInfo.getCoordinatorDemands(), equalTo(coordinatorDemands));
+            assertThat(clusterInfo.getSearchCopyWindowDemands(), equalTo(windowDemands));
 
             // Failure clears the maps.
             Mockito.clearInvocations(searchLoadMetricsCollector);
@@ -356,6 +373,8 @@ public class InternalClusterInfoServiceRefreshTests extends ESTestCase {
             assertThat(clusterInfo.getSearchCopyDemands(), equalTo(Map.of()));
             assertThat(clusterInfo.getNodeSearchCapacities(), equalTo(Map.of()));
             assertThat(clusterInfo.getPerShardDemands(), equalTo(Map.of()));
+            assertThat(clusterInfo.getCoordinatorDemands(), equalTo(Map.of()));
+            assertThat(clusterInfo.getSearchCopyWindowDemands(), equalTo(Map.of()));
         }
     }
 

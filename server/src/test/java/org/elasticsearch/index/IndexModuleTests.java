@@ -13,6 +13,7 @@ import org.apache.lucene.analysis.standard.StandardTokenizer;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.FieldInvertState;
 import org.apache.lucene.index.IndexCommit;
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.CollectionStatistics;
 import org.apache.lucene.search.QueryCachingPolicy;
 import org.apache.lucene.search.TermStatistics;
@@ -72,6 +73,7 @@ import org.elasticsearch.index.mapper.MapperMetrics;
 import org.elasticsearch.index.mapper.MapperRegistry;
 import org.elasticsearch.index.mapper.ParsedDocument;
 import org.elasticsearch.index.mapper.Uid;
+import org.elasticsearch.index.search.stats.SearchLoadWindows;
 import org.elasticsearch.index.search.stats.SearchStatsSettings;
 import org.elasticsearch.index.seqno.RetentionLeaseSyncer;
 import org.elasticsearch.index.shard.IndexEventListener;
@@ -509,6 +511,30 @@ public class IndexModuleTests extends ESTestCase {
         assertEquals(msg, expectThrows(IllegalStateException.class, () -> module.forceQueryCacheProvider(null)).getMessage());
         assertEquals(msg, expectThrows(IllegalStateException.class, () -> module.setDirectoryWrapper(null)).getMessage());
         assertEquals(msg, expectThrows(IllegalStateException.class, () -> module.setIndexCommitListener(null)).getMessage());
+    }
+
+    public void testSearchLoadWindowsCount() {
+        final IndexSettings indexSettings = IndexSettingsModule.newIndexSettings(index, settings);
+        IndexModule module = createIndexModule(indexSettings, emptyAnalysisRegistry, indexNameExpressionResolver);
+        for (int count : new int[] { 0, -1, SearchLoadWindows.MAX_COUNT + 1 }) {
+            var e = expectThrows(IllegalArgumentException.class, () -> module.setSearchLoadWindows(windows(count)));
+            assertThat(e.getMessage(), containsString("must be between 1 and [" + SearchLoadWindows.MAX_COUNT + "]"));
+        }
+        module.setSearchLoadWindows(windows(randomIntBetween(1, SearchLoadWindows.MAX_COUNT)));
+    }
+
+    private static SearchLoadWindows windows(int count) {
+        return new SearchLoadWindows() {
+            @Override
+            public int count() {
+                return count;
+            }
+
+            @Override
+            public int windowOf(LeafReaderContext leaf) {
+                return 0;
+            }
+        };
     }
 
     public void testSetupUnknownSimilarity() {

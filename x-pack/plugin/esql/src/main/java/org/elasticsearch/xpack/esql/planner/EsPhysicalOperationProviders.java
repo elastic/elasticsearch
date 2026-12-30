@@ -23,6 +23,7 @@ import org.elasticsearch.compute.aggregation.GroupingAggregator;
 import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
+import org.elasticsearch.compute.lucene.UnfinishedSlices;
 import org.elasticsearch.compute.lucene.query.LuceneCountOperator;
 import org.elasticsearch.compute.lucene.query.LuceneOperator;
 import org.elasticsearch.compute.lucene.query.LuceneSliceQueue;
@@ -126,7 +127,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
@@ -144,7 +144,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
      * {@link RefCounted}.
      */
     public abstract static class ShardContext implements org.elasticsearch.compute.lucene.ShardContext, Releasable {
-        private final AtomicInteger unfinishedSlices = new AtomicInteger();
+        private final UnfinishedSlices unfinishedSlices = new UnfinishedSlices();
         private final AbstractRefCounted refCounted = new AbstractRefCounted() {
             @Override
             protected void closeInternal() {
@@ -174,15 +174,27 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
 
         @Override
         public void addUnfinishedSlices(int delta) {
-            unfinishedSlices.addAndGet(delta);
+            unfinishedSlices.add(delta, 0);
+        }
+
+        @Override
+        public void addUnfinishedSlices(int delta, long windows) {
+            unfinishedSlices.add(delta, windows);
         }
 
         /**
          * Whether a slice of this shard is not read yet. The supplier does not keep this context reachable.
          */
         public BooleanSupplier hasUnfinishedSlices() {
-            AtomicInteger unfinished = unfinishedSlices;
-            return () -> unfinished.get() > 0;
+            return unfinishedSlices.any();
+        }
+
+        /**
+         * The windows of this shard with a slice not read yet, see {@link ShardSearchStats#accumulateSearchWaiting(long, long, long)}.
+         * The supplier holds only the counts, not this context.
+         */
+        public LongSupplier windowsWithUnfinishedSlices() {
+            return unfinishedSlices.windows();
         }
 
         /**

@@ -35,15 +35,18 @@ import org.apache.lucene.search.similarities.Similarity;
 import org.apache.lucene.util.Bits;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.lucene.search.BitsIterator;
+import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
 import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.index.search.stats.ShardSearchStats;
 import org.elasticsearch.search.dfs.AggregatedDfs;
 import org.elasticsearch.search.profile.Timer;
 import org.elasticsearch.search.profile.query.ProfileWeight;
 import org.elasticsearch.search.profile.query.QueryProfileBreakdown;
 import org.elasticsearch.search.profile.query.QueryProfiler;
 import org.elasticsearch.search.profile.query.QueryTimingType;
+import org.elasticsearch.search.scheduling.QueryLoad;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -81,6 +84,9 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
     private final boolean ownsExecutionAccounting;
 
     private final MutableQueryTimeout cancellable;
+    @Nullable
+    private ShardSearchStats shardSearchStats;
+    private boolean windowed;
 
     private final boolean hasExecutor;
     private final int maximumNumberOfSlices;
@@ -582,7 +588,7 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
     public void search(LeafReaderContextPartition[] leaves, Weight weight, Collector collector) throws IOException {
         boolean success = false;
         try {
-            super.search(leaves, weight, collector);
+            searchTimedByWindow(leaves, weight, collector);
             success = true;
         } catch (@SuppressWarnings("unused") TimeExceededException e) {
             timeExceeded = true;
@@ -634,10 +640,86 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
         private TimeExceededException() {}
     }
 
+    /**
+     * Sets the stats of the shard, which the time spent on the segments of each window is charged to, if the shard has windows.
+     */
+    public void setShardSearchStats(ShardSearchStats shardSearchStats) {
+        this.shardSearchStats = shardSearchStats;
+        this.windowed = shardSearchStats != null && shardSearchStats.windowCount() > 0;
+    }
+
+    /**
+     * The run of consecutive segments in one window that the thread of a slice is reading, which is charged to the window when
+     * the run ends.
+     */
+    private static final class WindowRun {
+        private final ContextIndexSearcher searcher;
+        private int window = -1;
+        private long start;
+
+        WindowRun(ContextIndexSearcher searcher) {
+            this.searcher = searcher;
+        }
+
+        void enter(int window) {
+            if (window != this.window) {
+                end();
+                this.window = window;
+                start = TaskLoadAttribution.startPart();
+            }
+        }
+
+        void end() {
+            if (window >= 0) {
+                // the window's time is charged to the pool's task, which charges the rest of the task as usual
+                TaskLoadAttribution.Target target = searcher.shardSearchStats.windowTarget(window);
+                QueryLoad.Charging running = QueryLoad.Charging.running();
+                long now = System.nanoTime();
+                TaskLoadAttribution.charge(running == null ? target : running.load().charging(target), now - start, now);
+                window = -1;
+            }
+        }
+    }
+
+    private static final ThreadLocal<WindowRun> windowRun = new ThreadLocal<>();
+
+    private void searchTimedByWindow(LeafReaderContextPartition[] leaves, Weight weight, Collector collector) throws IOException {
+        if (windowed == false || TaskLoadAttribution.chargedByPool() == false) {
+            super.search(leaves, weight, collector);
+            return;
+        }
+        WindowRun outer = windowRun.get();
+        WindowRun run = new WindowRun(this);
+        windowRun.set(run);
+        try {
+            super.search(leaves, weight, collector);
+        } finally {
+            try {
+                run.end();
+            } finally {
+                if (outer == null) {
+                    windowRun.remove();
+                } else {
+                    windowRun.set(outer);
+                }
+            }
+        }
+    }
+
     @Override
     protected void searchLeaf(LeafReaderContext ctx, int minDocId, int maxDocId, Weight weight, Collector collector) throws IOException {
         cancellable.checkCancelled();
+        if (windowed) {
+            WindowRun run = windowRun.get();
+            if (run != null && run.searcher == this) {
+                run.enter(shardSearchStats.windowOf(ctx));
+            }
+        }
+        searchLeafInternal(ctx, minDocId, maxDocId, weight, collector);
+    }
 
+    private void searchLeafInternal(LeafReaderContext ctx, int minDocId, int maxDocId, Weight weight, Collector collector)
+        throws IOException {
         try (Releasable ignored = executionAccounting.enterLeaf(ctx)) {
             final LeafCollector leafCollector;
             try {

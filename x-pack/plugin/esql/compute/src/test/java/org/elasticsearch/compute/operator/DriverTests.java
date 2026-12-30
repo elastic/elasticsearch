@@ -8,7 +8,14 @@
 package org.elasticsearch.compute.operator;
 
 import org.apache.logging.log4j.Level;
+import org.apache.lucene.document.Document;
+import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexReader;
+import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.NoMergePolicy;
+import org.apache.lucene.store.Directory;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
@@ -48,6 +55,8 @@ import org.elasticsearch.compute.test.TestResultPageSinkOperator;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.search.stats.SearchLoadWindows;
+import org.elasticsearch.index.search.stats.SearchStats;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.tasks.TaskCancelledException;
@@ -82,6 +91,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
 import static org.hamcrest.Matchers.both;
+import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.either;
 import static org.hamcrest.Matchers.equalTo;
@@ -249,6 +259,54 @@ public class DriverTests extends ESTestCase {
         assertThat(empty.rowsEmitted(), equalTo(0L));
         assertThat(first.stats().totalSearchLoadNanos(), equalTo(300L));
         assertThat(second.stats().totalSearchLoadNanos(), equalTo(100L));
+    }
+
+    /**
+     * A source that reads a shard with windows splits its share of the time between the windows by the time it spent on each,
+     * while a shard without windows takes its share as usual.
+     */
+    public void testSourceSplitsTheShareOfAShardAcrossWindowsByWindowTime() throws IOException {
+        try (Directory dir = newDirectory()) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE))) {
+                for (int segment = 0; segment < 2; segment++) {
+                    writer.addDocument(new Document());
+                    writer.commit();
+                }
+            }
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                var acrossWindows = new LuceneSourceOperatorTests.MockShardContext((IndexReader) null, 0);
+                // segment 0 in window 0, segment 1 in window 2
+                acrossWindows.stats().setLoadWindows(new SearchLoadWindows() {
+                    @Override
+                    public int count() {
+                        return 3;
+                    }
+
+                    @Override
+                    public int windowOf(LeafReaderContext leaf) {
+                        return leaf.ord * 2;
+                    }
+                });
+                acrossWindows.stats().observeReader(reader, true);
+                var plain = new LuceneSourceOperatorTests.MockShardContext((IndexReader) null, 1);
+                boolean alone = randomBoolean();
+                SourceOperator source = new CannedSourceOperator(List.<Page>of().iterator()) {
+                    @Override
+                    protected List<ShardLoad> shardLoadDelta(long now) {
+                        ShardLoad windowed = new ShardLoad(acrossWindows, 0, 3, new long[] { 300, 0, 100 });
+                        return alone ? List.of(windowed) : List.of(windowed, new ShardLoad(plain, 0, 1));
+                    }
+                };
+                assertTrue(source.reportSearchLoad(400, System.nanoTime(), new QueryLoad()));
+
+                assertThat(acrossWindows.stats().totalSearchLoadNanos(), equalTo(alone ? 400L : 300L));
+                List<SearchStats.WindowStats> windows = acrossWindows.stats().stats().getTotal().getWindows();
+                assertThat(windows.get(0).recentSearchLoad(), closeTo(3 * windows.get(2).recentSearchLoad(), 1e-12));
+                assertThat(windows.get(1).recentSearchLoad(), equalTo(0.0));
+                assertThat(plain.stats().totalSearchLoadNanos(), equalTo(alone ? 0L : 100L));
+                assertThat(plain.stats().stats().getTotal().getWindows(), equalTo(List.of()));
+            }
+        }
     }
 
     /**

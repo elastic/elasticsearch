@@ -13,6 +13,7 @@ import org.elasticsearch.compute.querydsl.query.QueryWarnings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.index.search.stats.ShardSearchStats;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.search.internal.SearchContext;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders.DefaultShardContext;
@@ -22,6 +23,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 
 /**
  * Search and shard context used as entries in {@link org.elasticsearch.compute.lucene.IndexedByShardId}. These are shared by both the data
@@ -91,6 +93,14 @@ class ComputeSearchContext implements Releasable {
     BooleanSupplier hasUnfinishedSlices() {
         ShardContext context = shardContext.get();
         return context == null ? () -> false : context.hasUnfinishedSlices();
+    }
+
+    /**
+     * The windows of the shard with a slice not read yet by this compute.
+     */
+    LongSupplier windowsWithUnfinishedSlices() {
+        ShardContext context = shardContext.get();
+        return context == null ? () -> ShardSearchStats.ALL_WINDOWS : context.windowsWithUnfinishedSlices();
     }
 
     /**

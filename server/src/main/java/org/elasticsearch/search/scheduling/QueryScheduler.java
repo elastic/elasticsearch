@@ -71,20 +71,36 @@ public final class QueryScheduler {
         /**
          * @param waitedInNanos the time the shard's work waited, in nanoseconds
          * @param nowInNanos    the time the waiting was measured up to, from the scheduler's clock
+         * @param windowsWithWork the windows of the shard the tasks still have work in, see
+         *                        {@link ShardSearchStats#accumulateSearchWaiting(long, long, long)}
          */
-        void accumulateSearchWaiting(long waitedInNanos, long nowInNanos);
+        void accumulateSearchWaiting(long waitedInNanos, long nowInNanos, long windowsWithWork);
     }
 
     /**
      * A shard the tasks of an executor work on, and whether they still have work for it. Only shards with work accumulate
      * waiting, and a shard without work does not get work again.
+     *
+     * @param windowsWithWork the windows of the shard the tasks still have work in, see
+     *                        {@link ShardSearchStats#accumulateSearchWaiting(long, long, long)}
      */
-    public record SearchedShard(IndexShard shard, BooleanSupplier hasWork) {}
+    public record SearchedShard(IndexShard shard, BooleanSupplier hasWork, LongSupplier windowsWithWork) {
+        /**
+         * A shard whose tasks don't know which of its windows they read.
+         */
+        public SearchedShard(IndexShard shard, BooleanSupplier hasWork) {
+            this(shard, hasWork, () -> ShardSearchStats.ALL_WINDOWS);
+        }
+    }
 
     /**
      * A shard as the scheduler tracks it. {@code id} identifies it across the executors of a query.
      */
-    record Shard(Object id, SearchWaitingAccumulator searchWaiting, BooleanSupplier hasWork) {}
+    record Shard(Object id, SearchWaitingAccumulator searchWaiting, BooleanSupplier hasWork, LongSupplier windowsWithWork) {
+        Shard(Object id, SearchWaitingAccumulator searchWaiting, BooleanSupplier hasWork) {
+            this(id, searchWaiting, hasWork, () -> ShardSearchStats.ALL_WINDOWS);
+        }
+    }
 
     /**
      * Schedules admission timeouts for {@link #admitAsync}. Decouples the scheduler from {@code ThreadPool}.
@@ -224,10 +240,16 @@ public final class QueryScheduler {
     public QueryExecutor executor(TaskId queryId, Executor delegate, List<SearchedShard> shards, @Nullable QueryLoad load) {
         List<Shard> searched = new ArrayList<>(shards.size());
         for (SearchedShard shard : shards) {
-            ShardSearchStats stats = shard.shard().shardSearchStats();
-            searched.add(new Shard(stats, stats::accumulateSearchWaiting, shard.hasWork()));
+            searched.add(shard(shard.shard().shardSearchStats(), shard.hasWork(), shard.windowsWithWork()));
         }
         return newExecutor(queryId, delegate, searched, load);
+    }
+
+    /**
+     * The scheduler's view of the shard {@code stats} belong to: its waiting goes to the windows its tasks still have work in.
+     */
+    static Shard shard(ShardSearchStats stats, BooleanSupplier hasWork, LongSupplier windowsWithWork) {
+        return new Shard(stats, stats::accumulateSearchWaiting, hasWork, windowsWithWork);
     }
 
     /**
@@ -248,7 +270,12 @@ public final class QueryScheduler {
      * @param load where the query's waiting handed to this executor goes, or {@code null} if it takes none
      */
     public QueryExecutor executor(TaskId queryId, Executor delegate, CoordinatorQueryLoad coordinator, @Nullable QueryLoad load) {
-        return newExecutor(queryId, delegate, List.of(new Shard(coordinator, coordinator::chargeWaiting, () -> true)), load);
+        return newExecutor(
+            queryId,
+            delegate,
+            List.of(new Shard(coordinator, (waited, now, windows) -> coordinator.chargeWaiting(waited, now), () -> true)),
+            load
+        );
     }
 
     QueryExecutor newExecutor(TaskId queryId, Executor delegate, List<Shard> shards) {
@@ -1462,7 +1489,7 @@ public final class QueryScheduler {
             if (queued.hasWork() == false) {
                 queued.chargedWaitedNanos = executor.chargedWaitedNanos;
             }
-            queued.hasWork.add(shard.hasWork());
+            queued.shards.add(shard);
             executor.queuedShards[i] = queued;
             return queued;
         }
@@ -1503,8 +1530,8 @@ public final class QueryScheduler {
                 return;
             }
             executor.queuedShards[i] = null;
-            queued.hasWork.remove(executor.shards.get(i).hasWork());
-            if (queued.hasWork.isEmpty()) {
+            queued.shards.remove(executor.shards.get(i));
+            if (queued.shards.isEmpty()) {
                 queuedShards.remove(executor.shards.get(i).id());
             }
         }
@@ -1523,6 +1550,7 @@ public final class QueryScheduler {
                     continue;
                 }
                 long chargedWaitedNanos;
+                long windowsWithWork;
                 if (executor.shared) {
                     QueuedShard queued = executor.queuedShards[i];
                     if (queued == null) {
@@ -1531,11 +1559,13 @@ public final class QueryScheduler {
                     }
                     chargedWaitedNanos = queued.chargedWaitedNanos;
                     queued.chargedWaitedNanos = waitedNanos;
+                    windowsWithWork = queued.windowsWithWork();
                 } else {
                     chargedWaitedNanos = executor.chargedWaitedNanos;
+                    windowsWithWork = shard.windowsWithWork().getAsLong();
                 }
                 if (waitedNanos > chargedWaitedNanos) {
-                    shard.searchWaiting().accumulateSearchWaiting(waitedNanos - chargedWaitedNanos, waitedUpToNanos);
+                    shard.searchWaiting().accumulateSearchWaiting(waitedNanos - chargedWaitedNanos, waitedUpToNanos, windowsWithWork);
                 }
             }
             executor.chargedWaitedNanos = waitedNanos;
@@ -1548,19 +1578,32 @@ public final class QueryScheduler {
     private static final class QueuedShard {
         /** The waiting of the query the shard was charged up to. */
         long chargedWaitedNanos;
-        /** {@link Shard#hasWork} of each shared executor with tasks queued for the shard. */
-        final List<BooleanSupplier> hasWork = new ArrayList<>(1);
+        /** The shard as each shared executor with tasks queued for it sees it. */
+        final List<Shard> shards = new ArrayList<>(1);
 
         /**
          * Whether one of the shared executors still has work for the shard.
          */
         boolean hasWork() {
-            for (BooleanSupplier supplier : hasWork) {
-                if (supplier.getAsBoolean()) {
+            for (Shard shard : shards) {
+                if (shard.hasWork().getAsBoolean()) {
                     return true;
                 }
             }
             return false;
+        }
+
+        /**
+         * The windows of the shard the shared executors that still have work for it have work in.
+         */
+        long windowsWithWork() {
+            long windows = 0;
+            for (Shard shard : shards) {
+                if (shard.hasWork().getAsBoolean()) {
+                    windows |= shard.windowsWithWork().getAsLong();
+                }
+            }
+            return windows;
         }
     }
 

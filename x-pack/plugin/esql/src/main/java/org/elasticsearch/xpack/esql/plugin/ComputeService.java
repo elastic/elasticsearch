@@ -3834,7 +3834,7 @@ public class ComputeService {
         for (ComputeSearchContext context : searchContexts.iterable()) {
             IndexShard shard = context.indexShard();
             if (shard != null) {
-                shards.add(new QueryScheduler.SearchedShard(shard, context.hasUnfinishedSlices()));
+                shards.add(new QueryScheduler.SearchedShard(shard, context.hasUnfinishedSlices(), context.windowsWithUnfinishedSlices()));
             }
         }
         return shards;

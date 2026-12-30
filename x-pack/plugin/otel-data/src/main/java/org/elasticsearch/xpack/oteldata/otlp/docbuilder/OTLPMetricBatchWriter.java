@@ -12,6 +12,7 @@ import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.escf.EscfArrayColumns;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.xpack.oteldata.otlp.datapoint.DataPointGroupingContext;
 import org.elasticsearch.xpack.oteldata.otlp.datapoint.TargetIndex;
@@ -38,11 +39,18 @@ public final class OTLPMetricBatchWriter implements Releasable {
 
     private final Recycler<BytesRef> recycler;
     private final MappingHints defaultMappingHints;
+    private final EscfArrayColumns arrayColumns;
     private final Map<TargetIndex, OTLPMetricBatchBuilder> builders = new HashMap<>();
     private final List<MetricRow> rows = new ArrayList<>();
 
     /** Creates a writer whose builders use {@code recycler} to back column byte buffers for high-throughput paths. */
     public OTLPMetricBatchWriter(Recycler<BytesRef> recycler, MappingHints defaultMappingHints) {
+        this(recycler, defaultMappingHints, EscfArrayColumns.LEGACY);
+    }
+
+    /** Use the same set of supported array children for every target of this request. */
+    public OTLPMetricBatchWriter(Recycler<BytesRef> recycler, MappingHints defaultMappingHints, EscfArrayColumns arrayColumns) {
+        this.arrayColumns = arrayColumns;
         this.recycler = recycler;
         this.defaultMappingHints = defaultMappingHints;
     }
@@ -170,7 +178,7 @@ public final class OTLPMetricBatchWriter implements Releasable {
     private OTLPMetricBatchBuilder builderFor(TargetIndex targetIndex) {
         OTLPMetricBatchBuilder builder = builders.get(targetIndex);
         if (builder == null) {
-            builder = new OTLPMetricBatchBuilder(recycler, defaultMappingHints);
+            builder = new OTLPMetricBatchBuilder(recycler, defaultMappingHints, arrayColumns);
             builders.put(targetIndex, builder);
         }
         return builder;

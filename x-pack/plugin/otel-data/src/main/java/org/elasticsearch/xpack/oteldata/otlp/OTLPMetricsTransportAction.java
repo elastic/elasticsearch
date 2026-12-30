@@ -35,6 +35,7 @@ import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.escf.EscfArrayColumns;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexSettings;
@@ -153,7 +154,8 @@ public class OTLPMetricsTransportAction extends AbstractOTLPTransportAction {
             return context;
         }
 
-        ProjectMetadata projectMetadata = clusterService.state().projectState(ProjectId.DEFAULT).metadata();
+        var state = clusterService.state();
+        ProjectMetadata projectMetadata = state.projectState(ProjectId.DEFAULT).metadata();
 
         // The ESCF path builds one pre-built batch per target data stream (keyed by index-abstraction name).
         // Within a single data stream, BatchModeRouter handles routing to multiple backing indices automatically
@@ -174,7 +176,8 @@ public class OTLPMetricsTransportAction extends AbstractOTLPTransportAction {
             // ineligible, tryAddEscfBatches discards everything it built and returns false; we then fall
             // through to the doc-mode loop below for the whole request, exactly as if canUseBatchIndexing
             // had returned false in the first place.
-            if (tryAddEscfBatches(bulkRequestBuilder, resourceGroups, expandedContentTracker)) {
+            EscfArrayColumns arrayColumns = EscfArrayColumns.supportedBy(state.getMinTransportVersion());
+            if (tryAddEscfBatches(bulkRequestBuilder, resourceGroups, expandedContentTracker, arrayColumns)) {
                 logger.trace("built ESCF batches of [{}] data points", totalItems);
                 return context;
             }
@@ -293,12 +296,13 @@ public class OTLPMetricsTransportAction extends AbstractOTLPTransportAction {
     private boolean tryAddEscfBatches(
         BulkRequestBuilder bulkRequestBuilder,
         Collection<DataPointGroupingContext.ResourceGroup> resourceGroups,
-        ExpandedContentTracker expandedContentTracker
+        ExpandedContentTracker expandedContentTracker,
+        EscfArrayColumns arrayColumns
     ) throws IOException {
         // IndexRequests are only created and added to bulkRequestBuilder (and the batches only registered) once
         // every group has been written successfully, so a mid-batch failure leaves bulkRequestBuilder untouched
         // and safe to replay via doc-mode.
-        try (OTLPMetricBatchWriter batchWriter = new OTLPMetricBatchWriter(bytesRefRecycler, defaultMappingHints)) {
+        try (OTLPMetricBatchWriter batchWriter = new OTLPMetricBatchWriter(bytesRefRecycler, defaultMappingHints, arrayColumns)) {
             for (DataPointGroupingContext.ResourceGroup resourceGroup : resourceGroups) {
                 if (batchWriter.writeMetricRows(resourceGroup) == false) {
                     return false;

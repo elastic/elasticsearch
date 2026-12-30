@@ -342,13 +342,11 @@ final class PageToEscfBatch {
                 column.addBoolean(block.getBoolean(start));
                 continue;
             }
-            byte[] types = new byte[values];
-            boolean mixed = false;
+            column.beginArray(column.nextAppendRow());
             for (int v = 0; v < values; v++) {
-                types[v] = block.getBoolean(start + v) ? SourceValueType.TRUE : SourceValueType.FALSE;
-                mixed |= types[v] != types[0];
+                column.appendBoolean(block.getBoolean(start + v));
             }
-            addPacked(column, SourceBatchEncodeHelper.packAccumulatedElements(types, new long[values], new Object[values], values, mixed));
+            column.endArray();
         }
     }
 

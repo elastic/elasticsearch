@@ -1079,7 +1079,8 @@ class NodeConstruction {
             indexingLimits,
             threadPool.generic(),
             bigArrays.bytesRefRecycler(),
-            threadPool.info(ThreadPool.Names.WRITE).getMax()
+            threadPool.info(ThreadPool.Names.WRITE).getMax(),
+            () -> clusterService.state().getMinTransportVersion()
         );
 
         final var linkedProjectConfigService = pluginsService.loadSingletonServiceProvider(

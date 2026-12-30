@@ -786,8 +786,8 @@ public class BooleanFieldMapper extends FieldMapper {
             );
         }
         // Outside strict columnar the row path may keep array source as-is, either as offsets (even for a one-element array) or in
-        // _ignored_source when this field has no offsets, and the batch path writes neither. Boolean arrays arrive as UNION, so the
-        // generic ARRAY-only check in mapColumnBatch misses them.
+        // _ignored_source when this field has no offsets, and the batch path writes neither. Older batches and mixed
+        // columns can still carry inline arrays in a UNION, which the generic ARRAY-only check misses.
         if (indexSettings.getMode().isStrictColumnar() == false
             && FallbackPostMapper.mayKeepArraySource(
                 syntheticSourceMode() == SyntheticSourceMode.FALLBACK,
@@ -853,6 +853,9 @@ public class BooleanFieldMapper extends FieldMapper {
     }
 
     private EscfColumnData booleansToLongs(EscfColumn source, Recycler<BytesRef> recycler, BatchMalformedValues malformed) {
+        if (source.kind() == EscfColumnKind.ARRAY && source.leafValueKind() == EscfColumnKind.BOOL) {
+            return EscfColumnTransforms.booleanArrayToLongs(source, recycler);
+        }
         try (EscfColumnBuilder builder = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.MERGE, recycler)) {
             builder.lockScalar(EscfColumnKind.LONG);
             if (source.kind() == EscfColumnKind.BOOL) {

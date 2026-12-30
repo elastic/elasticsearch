@@ -606,6 +606,7 @@ public class EscfColumnCursorTests extends ESTestCase {
             columns.add(build(sparse, b -> b.addString(utf8(randomAlphaOfLengthBetween(0, 5)))));
             columns.add(build(sparse, b -> b.addBinary(new BytesRef(randomByteArrayOfLength(between(0, 8))))));
             columns.add(build(sparse, b -> b.addLongArray(new long[] { randomLong(), randomLong() }, between(0, 2))));
+            columns.add(build(sparse, EscfColumnCursorTests::addBooleanArray));
             columns.add(build(sparse, EscfColumnCursorTests::addFloatArray));
             columns.add(floatColumn(sparse));
             columns.add(unionColumn(sparse));
@@ -627,6 +628,15 @@ public class EscfColumnCursorTests extends ESTestCase {
         final EscfColumn column = EscfColumn.from(b.finish(BUILT_ROWS));
         assertEquals(EscfColumnKind.name(column.kind()), sparse, column.validity != null);
         return column;
+    }
+
+    /** Vary the row lengths so a BOOL child can start mid-byte or share an offset with an empty row. */
+    private static void addBooleanArray(EscfColumnBuilder b) {
+        final byte[] elements = new byte[between(0, 9)];
+        for (int i = 0; i < elements.length; i++) {
+            elements[i] = randomBoolean() ? SourceValueType.TRUE : SourceValueType.FALSE;
+        }
+        b.addArray(SourceValueType.UNION_ARRAY, elements);
     }
 
     /** Adds an array of up to three random floats, which the builder keeps in a FLOAT child. */

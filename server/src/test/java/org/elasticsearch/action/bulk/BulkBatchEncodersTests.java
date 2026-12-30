@@ -16,6 +16,7 @@ import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.routing.IndexRouting;
 import org.elasticsearch.common.io.stream.MockBytesRefRecycler;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.escf.EscfArrayColumns;
 import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
@@ -74,7 +75,7 @@ public class BulkBatchEncodersTests extends ESTestCase {
         String malformed = "{\"v\":" + vector + ",\"s\":\"bad\\qescape\"}";
         try (
             MockBytesRefRecycler recycler = new MockBytesRefRecycler();
-            BulkBatchEncoders encoders = new BulkBatchEncoders(recycler, true)
+            BulkBatchEncoders encoders = new BulkBatchEncoders(recycler, new EscfArrayColumns(true, false))
         ) {
             assertEquals(Set.of("v"), BulkBatchEncoders.floatElementPaths(index));
             assertEquals(0, encoders.tryEncodeAndRoute(request(valid), index.getIndex(), routing, project));

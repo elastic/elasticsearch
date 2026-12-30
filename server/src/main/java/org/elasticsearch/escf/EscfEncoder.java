@@ -163,10 +163,15 @@ public final class EscfEncoder implements SourceBatchEncoder {
      *                          that replays their translogs) supports that child kind.
      */
     public EscfEncoder(Recycler<BytesRef> recycler, boolean allowSimd, Set<String> floatElementPaths, boolean floatArrayColumns) {
-        this.backend = new EscfBatchBuilder(recycler);
+        this(recycler, allowSimd, floatElementPaths, new EscfArrayColumns(floatArrayColumns, false));
+    }
+
+    /** Creates an encoder that uses the array child kinds supported by all readers. */
+    public EscfEncoder(Recycler<BytesRef> recycler, boolean allowSimd, Set<String> floatElementPaths, EscfArrayColumns arrayColumns) {
+        this.backend = new EscfBatchBuilder(recycler, arrayColumns.booleans());
         this.docParser = allowSimd && isSimdEnabled() ? SimdJsonParserPool.getDefault().forCurrentThread() : null;
         this.floatElementPaths = Set.copyOf(floatElementPaths);
-        this.floatArrayColumns = floatArrayColumns;
+        this.floatArrayColumns = arrayColumns.floats();
     }
 
     /** The root path of {@link #flattenObject} when array paths are tracked, or {@code null} when no path needs them. */

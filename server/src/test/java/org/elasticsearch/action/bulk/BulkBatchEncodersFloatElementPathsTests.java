@@ -14,6 +14,7 @@ import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.escf.EscfArrayColumns;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.Mapper;
@@ -121,11 +122,11 @@ public class BulkBatchEncodersFloatElementPathsTests extends ESTestCase {
 
     /** The encoders keep float vector elements in 4-byte children only once every node in the cluster reads them. */
     public void testFloatArrayColumnsNeedEveryNode() {
-        TransportVersion supported = BulkBatchEncoders.ESCF_FLOAT_ARRAY_COLUMN;
+        TransportVersion supported = EscfArrayColumns.ESCF_FLOAT_ARRAY_COLUMN;
         TransportVersion older = TransportVersionUtils.getPreviousVersion(supported);
-        assertTrue(BulkBatchEncoders.supportsFloatArrayColumns(stateWithNodes(TransportVersion.current(), supported)));
-        assertFalse(BulkBatchEncoders.supportsFloatArrayColumns(stateWithNodes(TransportVersion.current(), older)));
-        assertFalse(BulkBatchEncoders.supportsFloatArrayColumns(stateWithNodes(older)));
+        assertTrue(EscfArrayColumns.supportedBy(stateWithNodes(TransportVersion.current(), supported).getMinTransportVersion()).floats());
+        assertFalse(EscfArrayColumns.supportedBy(stateWithNodes(TransportVersion.current(), older).getMinTransportVersion()).floats());
+        assertFalse(EscfArrayColumns.supportedBy(stateWithNodes(older).getMinTransportVersion()).floats());
     }
 
     private static ClusterState stateWithNodes(TransportVersion... versions) {

@@ -66,6 +66,7 @@ public final class EscfFillingBatchBuilder implements Releasable {
 
     private final SourceSchema schema = new SourceSchema();
     private final Recycler<BytesRef> recycler;
+    private final boolean booleanArrayColumns;
     private final List<EscfColumnBuilder> builders = new ArrayList<>(INITIAL_LEAF_CAPACITY);
 
     /** Rows written to the column builders so far, committed and aborted ones alike. */
@@ -76,7 +77,13 @@ public final class EscfFillingBatchBuilder implements Releasable {
 
     /** Creates a builder using {@code recycler} to back column byte buffers. */
     public EscfFillingBatchBuilder(Recycler<BytesRef> recycler) {
+        this(recycler, EscfArrayColumns.LEGACY);
+    }
+
+    /** Repeated values must use the same child kinds as the other columns sent to the shards. */
+    public EscfFillingBatchBuilder(Recycler<BytesRef> recycler, EscfArrayColumns arrayColumns) {
         this.recycler = recycler;
+        this.booleanArrayColumns = arrayColumns.booleans();
     }
 
     // -------------------------------------------------------------------------
@@ -232,9 +239,7 @@ public final class EscfFillingBatchBuilder implements Releasable {
      * decoded into a columnar child; anything heterogeneous or nested stays inline on a union column.
      */
     public void arrayField(int colIdx, SourceBatchEncodeHelper.PackedArray array) {
-        // Packed rather than streamed through EscfColumnBuilder#beginArray/appendX/endArray: the streaming API
-        // cannot append a boolean or a null element.
-        // TODO: we should probably extend EscfColumnBuilder.beginArray() / endArray() to properly work with bools and nulls
+        // Keep the packed input for arrays with nulls, which the streaming API cannot append.
         catchUp(colIdx, rowCount).addArray(array.arrayType(), array.packed());
     }
 
@@ -341,7 +346,7 @@ public final class EscfFillingBatchBuilder implements Releasable {
      */
     private EscfColumnBuilder catchUp(int colIdx, int targetRow) {
         while (builders.size() <= colIdx) {
-            builders.add(new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.SPLIT, recycler));
+            builders.add(new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.SPLIT, recycler, booleanArrayColumns));
         }
         EscfColumnBuilder builder = builders.get(colIdx);
         assert builder.isArrayOpen() == false : "array of [" + schema.getFullPath(colIdx) + "] is still open";

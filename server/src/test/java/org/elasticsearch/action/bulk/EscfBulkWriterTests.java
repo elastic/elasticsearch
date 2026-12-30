@@ -10,6 +10,7 @@
 package org.elasticsearch.action.bulk;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
@@ -31,8 +32,10 @@ import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.escf.EscfArrayColumns;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfBatchBuilder;
+import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfRowBuffer;
 import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.index.shard.ShardId;
@@ -40,6 +43,7 @@ import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.test.client.NoOpClient;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -283,6 +287,56 @@ public class EscfBulkWriterTests extends ESTestCase {
         expectThrows(IllegalArgumentException.class, () -> new EscfBulkWriter.Policy(0, ONE_MB));
         expectThrows(IllegalArgumentException.class, () -> new EscfBulkWriter.Policy(1, 0));
         expectThrows(IllegalArgumentException.class, () -> new EscfBulkWriter.Policy(1, MAX_TARGET + 1));
+    }
+
+    public void testBooleanArraySupportIsCheckedForEachBatch() {
+        TransportVersion supported = EscfArrayColumns.ESCF_BOOLEAN_ARRAY_COLUMN;
+        AtomicReference<TransportVersion> minVersion = new AtomicReference<>(TransportVersionUtils.getPreviousVersion(supported));
+        EscfBulkService service = new EscfBulkService(service(ONE_MB).indexingPressure(), Runnable::run, recycler, 3, minVersion::get);
+        EscfBulkWriter writer = writer(service, service.defaultPolicy());
+        try (EscfBulkWriter.Producer producer = writer.newProducer()) {
+            for (byte expected : new byte[] { EscfColumnKind.UNION, EscfColumnKind.BOOL }) {
+                for (boolean byRow : new boolean[] { true, false }) {
+                    producer.add(booleanArrayRow(byRow), true);
+                    assertEquals(3, writer.allowedBulksInFlight());
+                    try (EscfBatch batch = (EscfBatch) client.bulks.getFirst().takePreBuiltBatches().get(INDEX)) {
+                        assertEquals(expected, batch.column(0).leafValueKind());
+                    }
+                    answer();
+                }
+                minVersion.set(supported);
+            }
+        }
+        assertEquals(0, service.writerBytes());
+        assertEquals(0, service.demandingWriters());
+    }
+
+    private static EscfBulkWriter.Rows booleanArrayRow(boolean byRow) {
+        return new EscfBulkWriter.Rows() {
+            @Override
+            public int count() {
+                return 1;
+            }
+
+            @Override
+            public void append(EscfBulkWriter.Batch batch) {
+                byte[] values = { SourceValueType.FALSE, SourceValueType.TRUE };
+                if (byRow) {
+                    EscfRowBuffer row = batch.byRow().beginRow();
+                    row.arrayField("b", SourceValueType.UNION_ARRAY, values);
+                    row.finishRow();
+                    batch.byRow().commit(0);
+                } else {
+                    batch.byColumn().column("b").addArray(SourceValueType.UNION_ARRAY, values);
+                    batch.byColumn().commitRows(1);
+                }
+            }
+
+            @Override
+            public IndexRequest request(int row) {
+                return new IndexRequest(INDEX).id("id").opType(DocWriteRequest.OpType.CREATE);
+            }
+        };
     }
 
     public void testBatchIsWrittenByRowOrByColumn() {

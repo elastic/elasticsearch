@@ -10,16 +10,19 @@
 package org.elasticsearch.action.bulk;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
+import org.elasticsearch.escf.EscfArrayColumns;
 import org.elasticsearch.index.IndexingPressure;
 
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 /**
  * Creates the {@link EscfBulkWriter}s of a node. The writers count the rows they hold in the node's coordinating
@@ -31,6 +34,7 @@ public final class EscfBulkService {
     private final Executor executor;
     private final Recycler<BytesRef> recycler;
     private final EscfBulkWriter.Policy defaultPolicy;
+    private final Supplier<TransportVersion> minTransportVersion;
     // the writers that have bulks to send or in flight, which share the bulks in flight of their policies
     private final Set<EscfBulkWriter> demandingWriters = ConcurrentHashMap.newKeySet();
     // the bytes that all the writers hold
@@ -47,10 +51,24 @@ public final class EscfBulkService {
      * @param maxBulksInFlight the most bulks a default writer keeps in flight, usually the size of the write thread pool
      */
     public EscfBulkService(IndexingPressure indexingPressure, Executor executor, Recycler<BytesRef> recycler, int maxBulksInFlight) {
+        this(indexingPressure, executor, recycler, maxBulksInFlight, () -> BulkShardRequest.BULK_SHARD_ESCF_BATCH);
+    }
+
+    /**
+     * @param minTransportVersion checked when each batch starts so writers can use new array types after a rolling upgrade
+     */
+    public EscfBulkService(
+        IndexingPressure indexingPressure,
+        Executor executor,
+        Recycler<BytesRef> recycler,
+        int maxBulksInFlight,
+        Supplier<TransportVersion> minTransportVersion
+    ) {
         this.indexingPressure = indexingPressure;
         this.executor = executor;
         this.recycler = recycler;
         this.defaultPolicy = EscfBulkWriter.Policy.fromIndexingPressure(indexingPressure, maxBulksInFlight);
+        this.minTransportVersion = minTransportVersion;
     }
 
     /** This node's {@link EscfBulkWriter.Policy#fromIndexingPressure} policy. */
@@ -76,6 +94,10 @@ public final class EscfBulkService {
         Runnable onCapacity
     ) {
         return new EscfBulkWriter(this, client, breaker, recycler, index, policy, onResponse, onCapacity);
+    }
+
+    boolean supportsBooleanArrayColumns() {
+        return EscfArrayColumns.supportedBy(minTransportVersion.get()).booleans();
     }
 
     int demandingWriters() {

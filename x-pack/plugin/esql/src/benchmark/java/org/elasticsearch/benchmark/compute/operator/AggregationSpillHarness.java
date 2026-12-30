@@ -11,6 +11,7 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
@@ -42,8 +43,10 @@ import org.elasticsearch.compute.test.spill.MemorySpillStore;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.indices.breaker.AllCircuitBreakerStats;
 import org.elasticsearch.indices.breaker.CircuitBreakerMetrics;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
+import org.elasticsearch.indices.breaker.CircuitBreakerStats;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 
 import java.util.ArrayList;
@@ -55,6 +58,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 
 /**
  * What the aggregation spill benchmarks share: the FINAL input, the node's breakers, the regimes and a driver that runs
@@ -64,15 +68,22 @@ import java.util.concurrent.atomic.AtomicLong;
 final class AggregationSpillHarness implements Releasable {
     /** A driver context without a query scope: the operator when spilling is off. */
     static final String CONTEXT = "context";
-    /** A query scope whose budget is never crossed, with production's own-state minimum of 16 MB. */
+    /** A query scope whose budget is never approached, with production's own-state minimum of 16 MB: it never arms. */
     static final String SCOPE_MIN_16MB = "scope_min16mb";
-    /** A query scope whose budget is never crossed, with no own-state minimum: headroom is held from the first page. */
+    /** A query scope whose budget is never approached, with no own-state minimum: every page asks, and it never arms. */
     static final String SCOPE_MIN_0 = "scope_min0";
+    /**
+     * A query scope whose budget is never crossed, with no own-state minimum, on a node whose request breaker is half
+     * full: the operator is armed from its first page, holds headroom and reserves before each page, and never spills.
+     */
+    static final String SCOPE_ARMED = "scope_armed";
     /** A query scope with the budget of a 1 GB heap's query (half of a 5% request breaker), which the query crosses. */
     static final String SCOPE_SMALL = "scope_small";
 
     /** One long key. */
     static final String LONG = "long";
+    /** Two long keys, unique per row, with {@code COUNT} alone: the grouping of a de-duplication. */
+    static final String LONG_X2 = "long_x2";
     /** Four keyword keys of 120 bytes each, unique per row: the shape a small heap could not aggregate before spilling. */
     static final String KEYWORD_X4 = "keyword_x4";
 
@@ -94,6 +105,9 @@ final class AggregationSpillHarness implements Releasable {
     private final String mode;
     private final BigArrays bigArrays;
     private final BlockFactory nodeFactory;
+    private final PeakBreaker request;
+    /** What {@link #SCOPE_ARMED} charges the request breaker with, as the other queries of a busy node would. */
+    private final long pressure;
     private final LocalCircuitBreaker.SizeSettings sizes = new LocalCircuitBreaker.SizeSettings(
         BlockFactory.LOCAL_BREAKER_OVER_RESERVED_DEFAULT_SIZE.getBytes(),
         BlockFactory.LOCAL_BREAKER_OVER_RESERVED_DEFAULT_MAX_SIZE.getBytes()
@@ -118,8 +132,26 @@ final class AggregationSpillHarness implements Releasable {
             List.of(),
             clusterSettings
         );
-        bigArrays = new BigArrays(new PageCacheRecycler(Settings.EMPTY), breakerService, CircuitBreaker.REQUEST).withCircuitBreaking();
-        nodeFactory = BlockFactory.builder(bigArrays).breaker(breakerService.getBreaker(CircuitBreaker.REQUEST)).build();
+        request = new PeakBreaker(breakerService.getBreaker(CircuitBreaker.REQUEST));
+        CircuitBreakerService peaks = new CircuitBreakerService() {
+            @Override
+            public CircuitBreaker getBreaker(String name) {
+                return name.equals(CircuitBreaker.REQUEST) ? request : breakerService.getBreaker(name);
+            }
+
+            @Override
+            public AllCircuitBreakerStats stats() {
+                return breakerService.stats();
+            }
+
+            @Override
+            public CircuitBreakerStats stats(String name) {
+                return breakerService.stats(name);
+            }
+        };
+        bigArrays = new BigArrays(new PageCacheRecycler(Settings.EMPTY), peaks, CircuitBreaker.REQUEST).withCircuitBreaking();
+        nodeFactory = BlockFactory.builder(bigArrays).breaker(request).build();
+        pressure = mode.equals(SCOPE_ARMED) ? request.getLimit() - request.getLimit() / 2 : 0;
         driverExecutor = Executors.newSingleThreadExecutor(daemon("driver"));
         workerExecutor = workers > 0 ? Executors.newFixedThreadPool(workers, daemon("worker")) : null;
         switch (mode) {
@@ -128,13 +160,13 @@ final class AggregationSpillHarness implements Releasable {
                 scope = null;
                 lease = null;
             }
-            case SCOPE_MIN_16MB, SCOPE_MIN_0, SCOPE_SMALL -> {
+            case SCOPE_MIN_16MB, SCOPE_MIN_0, SCOPE_ARMED, SCOPE_SMALL -> {
                 store = new MemorySpillStore(MemorySpillStore.Completion.INLINE, null, Long.MAX_VALUE, "benchmark", new Random(SEED));
                 // whole reads: the store's short reads are a test of the readers' framing, not a cost to measure
                 store.setShortReads(false);
                 long budget = mode.equals(SCOPE_SMALL) ? smallBudget : NEVER_CROSSED;
                 long minSpillBytes = switch (mode) {
-                    case SCOPE_MIN_0 -> 0;
+                    case SCOPE_MIN_0, SCOPE_ARMED -> 0;
                     case SCOPE_SMALL -> smallMinSpillBytes;
                     case SCOPE_MIN_16MB -> PRODUCTION_MIN_SPILL_BYTES;
                     default -> throw new AssertionError("unreachable [" + mode + "]");
@@ -149,6 +181,7 @@ final class AggregationSpillHarness implements Releasable {
                     s -> {}
                 );
                 lease = scope.tryAcquire();
+                request.addWithoutBreaking(pressure);
             }
             default -> throw new IllegalArgumentException("unknown mode [" + mode + "]");
         }
@@ -178,8 +211,8 @@ final class AggregationSpillHarness implements Releasable {
     }
 
     /**
-     * The FINAL operator's factory over {@code keys}: {@code COUNT(*)} and {@code SUM} of a double, which both carry a
-     * partition codec and freeze.
+     * The FINAL operator's factory over {@code keys}: {@code COUNT(*)} and, but for {@link #LONG_X2}, {@code SUM} of a
+     * double, which both carry a partition codec and freeze.
      */
     static HashAggregationOperator.Factory finalAggregation(String keys, HashAggregationOperator.ParallelConfig parallelConfig) {
         int keyColumns = keyColumns(keys);
@@ -187,13 +220,17 @@ final class AggregationSpillHarness implements Releasable {
         for (int c = 0; c < keyColumns; c++) {
             groups.add(new BlockHash.GroupSpec(c, keyType(keys)));
         }
-        List<GroupingAggregator.Factory> aggregators = List.of(
-            CountAggregatorFunction.supplier().groupingAggregatorFactory(AggregatorMode.FINAL, List.of(keyColumns, keyColumns + 1)),
-            new SumDoubleAggregatorFunctionSupplier().groupingAggregatorFactory(
-                AggregatorMode.FINAL,
-                List.of(keyColumns + 2, keyColumns + 3, keyColumns + 4)
-            )
-        );
+        GroupingAggregator.Factory count = CountAggregatorFunction.supplier()
+            .groupingAggregatorFactory(AggregatorMode.FINAL, List.of(keyColumns, keyColumns + 1));
+        List<GroupingAggregator.Factory> aggregators = keys.equals(LONG_X2)
+            ? List.of(count)
+            : List.of(
+                count,
+                new SumDoubleAggregatorFunctionSupplier().groupingAggregatorFactory(
+                    AggregatorMode.FINAL,
+                    List.of(keyColumns + 2, keyColumns + 3, keyColumns + 4)
+                )
+            );
         return new HashAggregationOperator.Builder().groups(groups)
             .mode(AggregatorMode.FINAL)
             .aggregators(aggregators)
@@ -220,6 +257,7 @@ final class AggregationSpillHarness implements Releasable {
         AtomicLong groups = new AtomicLong();
         AtomicLong counts = new AtomicLong();
         long spilled = 0;
+        request.resetPeak();
         try {
             PageConsumerOperator sink = new PageConsumerOperator(page -> {
                 try {
@@ -269,10 +307,27 @@ final class AggregationSpillHarness implements Releasable {
         return new long[] { groups.get(), counts.get(), spilled };
     }
 
+    /**
+     * The most the request breaker held during the last {@link #run} beyond what the node held before it: the
+     * operator's state, with what the regime holds on top of it.
+     */
+    long peakBytes() {
+        return request.peak() - pressure;
+    }
+
+    /**
+     * How many times the last {@link #run} went to the request breaker, to charge or to release: each is a round trip
+     * to an account every query of the node shares.
+     */
+    long breakerCalls() {
+        return request.calls();
+    }
+
     @Override
     public void close() {
         try {
             if (scope != null) {
+                request.addWithoutBreaking(-pressure);
                 long used = scope.usedBytes();
                 if (used != 0) {
                     throw new IllegalStateException("the query's account holds [" + used + "] bytes after the invocations: a leak");
@@ -296,6 +351,7 @@ final class AggregationSpillHarness implements Releasable {
     static int keyColumns(String keys) {
         return switch (keys) {
             case LONG -> 1;
+            case LONG_X2 -> 2;
             case KEYWORD_X4 -> 4;
             default -> throw new IllegalArgumentException("unknown keys [" + keys + "]");
         };
@@ -303,7 +359,7 @@ final class AggregationSpillHarness implements Releasable {
 
     private static ElementType keyType(String keys) {
         return switch (keys) {
-            case LONG -> ElementType.LONG;
+            case LONG, LONG_X2 -> ElementType.LONG;
             case KEYWORD_X4 -> ElementType.BYTES_REF;
             default -> throw new IllegalArgumentException("unknown keys [" + keys + "]");
         };
@@ -331,12 +387,14 @@ final class AggregationSpillHarness implements Releasable {
                     rows[r] = partial % 2 == 0 ? i : groups - 1 - i;
                 }
                 switch (keys) {
-                    case LONG -> {
-                        long[] values = new long[count];
-                        for (int r = 0; r < count; r++) {
-                            values[r] = rows[r] * MIX;
+                    case LONG, LONG_X2 -> {
+                        for (int c = 0; c < keyColumns; c++) {
+                            long[] values = new long[count];
+                            for (int r = 0; r < count; r++) {
+                                values[r] = (rows[r] * MIX) ^ c;
+                            }
+                            blocks[c] = factory.newLongArrayVector(values, count).asBlock();
                         }
-                        blocks[0] = factory.newLongArrayVector(values, count).asBlock();
                     }
                     case KEYWORD_X4 -> {
                         byte[] scratch = new byte[KEYWORD_BYTES];
@@ -384,6 +442,90 @@ final class AggregationSpillHarness implements Releasable {
             scratch[i] = '-';
         }
         return new BytesRef(scratch);
+    }
+
+    /**
+     * The node's request breaker, remembering the most it held and counting its calls since {@link #resetPeak}.
+     */
+    private static final class PeakBreaker implements CircuitBreaker {
+        private final CircuitBreaker delegate;
+        private final AtomicLong peak = new AtomicLong();
+        private final LongAdder calls = new LongAdder();
+
+        PeakBreaker(CircuitBreaker delegate) {
+            this.delegate = delegate;
+        }
+
+        long peak() {
+            return peak.get();
+        }
+
+        long calls() {
+            return calls.sum();
+        }
+
+        void resetPeak() {
+            peak.set(delegate.getUsed());
+            calls.reset();
+        }
+
+        @Override
+        public void circuitBreak(String fieldName, long bytesNeeded) {
+            delegate.circuitBreak(fieldName, bytesNeeded);
+        }
+
+        @Override
+        public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+            calls.increment();
+            delegate.addEstimateBytesAndMaybeBreak(bytes, label);
+            if (bytes > 0) {
+                peak.accumulateAndGet(delegate.getUsed(), Math::max);
+            }
+        }
+
+        @Override
+        public void addWithoutBreaking(long bytes) {
+            calls.increment();
+            delegate.addWithoutBreaking(bytes);
+            if (bytes > 0) {
+                peak.accumulateAndGet(delegate.getUsed(), Math::max);
+            }
+        }
+
+        @Override
+        public long getUsed() {
+            return delegate.getUsed();
+        }
+
+        @Override
+        public long getLimit() {
+            return delegate.getLimit();
+        }
+
+        @Override
+        public double getOverhead() {
+            return delegate.getOverhead();
+        }
+
+        @Override
+        public long getTrippedCount() {
+            return delegate.getTrippedCount();
+        }
+
+        @Override
+        public String getName() {
+            return delegate.getName();
+        }
+
+        @Override
+        public Durability getDurability() {
+            return delegate.getDurability();
+        }
+
+        @Override
+        public void setLimitAndOverhead(long limit, double overhead) {
+            delegate.setLimitAndOverhead(limit, overhead);
+        }
     }
 
     /**

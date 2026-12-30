@@ -12,6 +12,7 @@ import org.elasticsearch.benchmark.internal.BenchmarkLogging;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.HashAggregationOperator;
 import org.elasticsearch.core.Releasables;
+import org.openjdk.jmh.annotations.AuxCounters;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -109,6 +110,17 @@ public class ParallelHashAggregationBenchmark {
     @Param({ CONTEXT, SCOPE_MIN_16MB, SCOPE_SMALL })
     public String mode;
 
+    /**
+     * What the regime holds and what it asks: the request breaker's peak over an invocation, and the calls it took.
+     * Both are the last invocation's, and JMH sums them over the iterations.
+     */
+    @State(Scope.Thread)
+    @AuxCounters(AuxCounters.Type.EVENTS)
+    public static class Held {
+        public long peakBytes;
+        public long breakerCalls;
+    }
+
     private AggregationSpillHarness harness;
     private HashAggregationOperator.Factory factory;
     private List<Page> pages;
@@ -138,9 +150,11 @@ public class ParallelHashAggregationBenchmark {
     }
 
     @Benchmark
-    public long run() {
+    public long run(Held held) {
         long[] result = harness.run(factory, pages, AggregationSpillHarness.keyColumns(keys), false);
         AggregationSpillHarness.checkResult(result, groups, "[" + keys + "] in [" + mode + "]");
+        held.peakBytes = harness.peakBytes();
+        held.breakerCalls = harness.breakerCalls();
         return result[0];
     }
 }

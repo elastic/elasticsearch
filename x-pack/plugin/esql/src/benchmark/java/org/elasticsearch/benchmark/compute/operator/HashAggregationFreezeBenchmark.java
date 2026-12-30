@@ -12,6 +12,7 @@ import org.elasticsearch.benchmark.internal.BenchmarkLogging;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.HashAggregationOperator;
 import org.elasticsearch.core.Releasables;
+import org.openjdk.jmh.annotations.AuxCounters;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -32,19 +33,23 @@ import java.util.concurrent.TimeUnit;
 import static org.elasticsearch.benchmark.compute.operator.AggregationSpillHarness.CONTEXT;
 import static org.elasticsearch.benchmark.compute.operator.AggregationSpillHarness.KEYWORD_X4;
 import static org.elasticsearch.benchmark.compute.operator.AggregationSpillHarness.LONG;
+import static org.elasticsearch.benchmark.compute.operator.AggregationSpillHarness.LONG_X2;
+import static org.elasticsearch.benchmark.compute.operator.AggregationSpillHarness.SCOPE_ARMED;
 import static org.elasticsearch.benchmark.compute.operator.AggregationSpillHarness.SCOPE_MIN_0;
 import static org.elasticsearch.benchmark.compute.operator.AggregationSpillHarness.SCOPE_MIN_16MB;
 
 /**
  * The FINAL reduction of {@code STATS COUNT(*), SUM(d) BY keys} without a parallel configuration, the operator that
  * spills by freezing its groups, in the regimes spilling adds while it is not triggered: {@code context}, without a query
- * scope, the reduction when spilling is off; {@code scope_min16mb}, under a scope whose budget it never crosses, with
- * production's own-state minimum, so the operator holds headroom, and reserves before each page, only once its groups
- * take 16 MB; {@code scope_min0}, the same with no minimum, so it reserves before every page from the first, as an
- * operator does while its query sits in the upper half of its budget. Nothing spills in any of them.
+ * scope, the reduction when spilling is off; {@code scope_min16mb}, under a scope whose budget it never comes near, with
+ * production's own-state minimum, so the operator asks before each page whether it may arm and is told no, by a
+ * comparison until its groups take 16 MB and by the node's breaker after; {@code scope_min0}, the same with no
+ * minimum, so every page asks the node's breaker; {@code scope_armed}, on a node whose request breaker is half full,
+ * so the operator is armed from the first page: it holds a run writer and what a page may add, reserved across pages.
+ * Nothing spills in any of them.
  * <p>
- *     {@code scope_min16mb} must cost what {@code context} costs while its groups are under 16 MB (100k groups);
- *     {@code scope_min0} measures the round trip per page that remains. Wider matrices go through {@code -p}:
+ *     The scopes that do not arm must cost what {@code context} costs and hold what it holds; {@code scope_armed} may
+ *     hold the headroom on top, which {@code peakBytes} shows. Wider matrices go through {@code -p}:
  *     {@code groups=10000000} for long keys.
  * </p>
  */
@@ -97,14 +102,25 @@ public class HashAggregationFreezeBenchmark {
         }
     }
 
-    @Param({ LONG, KEYWORD_X4 })
+    @Param({ LONG, LONG_X2, KEYWORD_X4 })
     public String keys;
 
     @Param({ "100000", "1000000" })
     public int groups;
 
-    @Param({ CONTEXT, SCOPE_MIN_16MB, SCOPE_MIN_0 })
+    @Param({ CONTEXT, SCOPE_MIN_16MB, SCOPE_MIN_0, SCOPE_ARMED })
     public String mode;
+
+    /**
+     * What the regime holds and what it asks: the request breaker's peak over an invocation, and the calls it took.
+     * Both are the last invocation's, and JMH sums them over the iterations.
+     */
+    @State(Scope.Thread)
+    @AuxCounters(AuxCounters.Type.EVENTS)
+    public static class Held {
+        public long peakBytes;
+        public long breakerCalls;
+    }
 
     private AggregationSpillHarness harness;
     private HashAggregationOperator.Factory factory;
@@ -127,9 +143,11 @@ public class HashAggregationFreezeBenchmark {
     }
 
     @Benchmark
-    public long run() {
+    public long run(Held held) {
         long[] result = harness.run(factory, pages, AggregationSpillHarness.keyColumns(keys), false);
         AggregationSpillHarness.checkResult(result, groups, "[" + keys + "] in [" + mode + "]");
+        held.peakBytes = harness.peakBytes();
+        held.breakerCalls = harness.breakerCalls();
         return result[0];
     }
 }

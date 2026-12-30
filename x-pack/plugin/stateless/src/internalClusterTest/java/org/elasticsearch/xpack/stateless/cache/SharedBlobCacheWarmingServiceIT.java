@@ -1760,10 +1760,7 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
     }
 
     private static long assertSearchRecoveryPrefetchedMetric(TestTelemetryPlugin telemetry, String name, long maxBytes) {
-        final List<Measurement> measurements = telemetry.getLongCounterMeasurement(name);
-        assertFalse("Metric [" + name + "] is not recorded", measurements.isEmpty());
-        assertThat(measurements.size(), equalTo(1));
-        final Measurement measurement = measurements.getFirst();
+        final Measurement measurement = getSingleLongCounterMeasurement(name, telemetry);
         assertThat(measurement.attributes().get("es_is_primary"), equalTo(false));
         final long value = measurement.getLong();
         assertThat(value, greaterThanOrEqualTo(0L));

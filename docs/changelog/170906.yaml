@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 162927
+pr: 170906
+summary: "Fix: `_score` ANDed with a search inside OR sees the search's score"
+type: bug

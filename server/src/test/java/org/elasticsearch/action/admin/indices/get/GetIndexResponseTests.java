@@ -102,9 +102,7 @@ public class GetIndexResponseTests extends ESTestCase {
             Map.of(),
             Map.of("first", "logs")
         );
-        try (
-            final var builder = XContentBuilder.builder(XContentType.JSON, Set.of("*.data_stream", "second.mappings.properties"), Set.of())
-        ) {
+        try (var builder = XContentBuilder.builder(XContentType.JSON, Set.of("*.data_stream", "second.mappings.properties"), Set.of())) {
             ChunkedToXContentObject.wrapAsToXContentObject(response).toXContent(builder, ToXContent.EMPTY_PARAMS);
             assertEquals(
                 """

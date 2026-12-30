@@ -21,7 +21,6 @@ import org.elasticsearch.xpack.core.ml.job.config.DataDescription;
 import org.elasticsearch.xpack.core.ml.job.config.Detector;
 import org.elasticsearch.xpack.core.ml.job.config.Job;
 import org.elasticsearch.xpack.core.ml.job.messages.Messages;
-import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlBucketEventCounter;
 
 import java.util.Collections;
 import java.util.Date;
@@ -162,7 +161,7 @@ public class DelayedDataDetectorFactoryTests extends ESTestCase {
         );
 
         assertThat(detector, instanceOf(DatafeedDelayedDataDetector.class));
-        assertThat(((DatafeedDelayedDataDetector) detector).getBucketEventCounter(), instanceOf(EsqlBucketEventCounter.class));
+        assertThat(((DatafeedDelayedDataDetector) detector).getBucketEventCounter(), instanceOf(PrefilteredBucketEventCounter.class));
         assertThat(detector.getWindow(), equalTo(TimeValue.timeValueMinutes(10).millis()));
     }
 
@@ -177,7 +176,7 @@ public class DelayedDataDetectorFactoryTests extends ESTestCase {
             xContentRegistry()
         );
 
-        assertThat(((DatafeedDelayedDataDetector) detector).getBucketEventCounter(), instanceOf(EsqlBucketEventCounter.class));
+        assertThat(((DatafeedDelayedDataDetector) detector).getBucketEventCounter(), instanceOf(PrefilteredBucketEventCounter.class));
     }
 
     public void testBuilderGivenEsqlDatafeedAndDelayedDataCheckDisabledShouldReturnNullDetector() {
@@ -207,7 +206,7 @@ public class DelayedDataDetectorFactoryTests extends ESTestCase {
             xContentRegistry()
         );
 
-        assertThat(((DatafeedDelayedDataDetector) detector).getBucketEventCounter(), instanceOf(EsqlBucketEventCounter.class));
+        assertThat(((DatafeedDelayedDataDetector) detector).getBucketEventCounter(), instanceOf(PrefilteredBucketEventCounter.class));
     }
 
     private DatafeedConfig createEsqlDatafeed(DelayedDataCheckConfig delayedDataCheckConfig) {

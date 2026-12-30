@@ -1,0 +1,5 @@
+area: Machine Learning
+issues: []
+pr: 171421
+summary: "Delayed data check runs every 30 minutes, also after realtime runs without data, and reads only buckets of a certain age for bucket spans of 1h and more"
+type: enhancement

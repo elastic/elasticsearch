@@ -11,10 +11,13 @@ import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.BucketEventCounter;
+import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataCheckSchedule.ReadRange;
 import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlBucketEventCounter;
 import org.junit.After;
 import org.junit.Before;
 
+import java.util.List;
 import java.util.Map;
 
 import static org.hamcrest.Matchers.equalTo;
@@ -71,6 +74,30 @@ public class EsqlBucketEventCounterIT extends MlNativeAutodetectIntegTestCase {
         );
 
         assertThat(counts, equalTo(Map.of()));
+    }
+
+    public void testRawCountShouldCountSourceDocumentsOfTheDescribedSources() {
+        // The user query filters and renames, but the raw count reads all documents of the source index.
+        BucketEventCounter.BucketEventCounts counts = counter("FROM " + INDEX + " | WHERE " + COUNT_FIELD + " > 3").countRawSourceEvents(
+            firstBucketMs,
+            firstBucketMs + 3 * BUCKET_SPAN_MS
+        );
+
+        assertThat(
+            counts,
+            equalTo(new BucketEventCounter.BucketEventCounts(Map.of(firstBucketMs, 2L, firstBucketMs + 2 * BUCKET_SPAN_MS, 1L), true))
+        );
+    }
+
+    public void testSeveralRangesShouldBeCountedInOneRead() {
+        BucketEventCounter.BucketEventCounts counts = counter("FROM " + INDEX).countBucketEvents(
+            List.of(
+                new ReadRange(firstBucketMs, firstBucketMs + BUCKET_SPAN_MS),
+                new ReadRange(firstBucketMs + 5 * BUCKET_SPAN_MS, firstBucketMs + 6 * BUCKET_SPAN_MS)
+            )
+        );
+
+        assertThat(counts.counts(), equalTo(Map.of(firstBucketMs, 7L, firstBucketMs + 5 * BUCKET_SPAN_MS, 100L)));
     }
 
     private static IndexRequest document(long timestamp, long count) {

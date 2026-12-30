@@ -11,6 +11,7 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.collect.Iterators;
+import org.elasticsearch.common.compress.NotXContentException;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.compute.data.AggregateMetricDoubleBlock;
 import org.elasticsearch.compute.data.Block;
@@ -32,6 +33,7 @@ import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -199,11 +201,20 @@ public final class ResponseValueUtils {
             );
             case SOURCE -> (block, offset, scratch) -> {
                 BytesRef val = ((BytesRefBlock) block).getBytesRef(offset, scratch);
+                BytesArray bytes = new BytesArray(val);
                 try {
-                    try (XContentParser parser = XContentHelper.createParser(XContentParserConfiguration.EMPTY, new BytesArray(val))) {
+                    XContentType sourceType = XContentHelper.xContentTypeOfSource(bytes);
+                    try (
+                        XContentParser parser = sourceType != null
+                            ? XContentHelper.createParserNotCompressed(XContentParserConfiguration.EMPTY, bytes, sourceType)
+                            : XContentHelper.createParser(XContentParserConfiguration.EMPTY, bytes)
+                    ) {
                         parser.nextToken();
                         return parser.mapOrdered();
                     }
+                } catch (NotXContentException e) {
+                    // Not recognisable as xcontent even after attempting decompression, e.g. corrupt bytes.
+                    return null;
                 } catch (IOException e) {
                     throw new UncheckedIOException(e);
                 }

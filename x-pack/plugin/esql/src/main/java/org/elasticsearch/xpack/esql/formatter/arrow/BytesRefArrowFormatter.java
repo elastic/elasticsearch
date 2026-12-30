@@ -16,6 +16,7 @@ import org.elasticsearch.common.bytes.PagedBytesCursor;
 import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.xpack.esql.action.ResponseValueUtils;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -340,7 +341,12 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
                             if (bytes.length == 0) {
                                 builder.appendNull();
                             } else {
-                                builder.appendBytesRef(convertValue(block, bytes, scratch));
+                                BytesRef converted = convertValue(block, bytes, scratch);
+                                if (converted == null) {
+                                    builder.appendNull();
+                                } else {
+                                    builder.appendBytesRef(converted);
+                                }
                             }
                         } else {
                             convertAndAppend(builder, block, start, scratch);
@@ -372,11 +378,15 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
                 if (bytes.length == 0) {
                     continue;
                 }
+                BytesRef converted = convertValue(block, bytes, scratch);
+                if (converted == null) {
+                    continue;
+                }
                 if (opened == false) {
                     builder.beginPositionEntry();
                     opened = true;
                 }
-                builder.appendBytesRef(convertValue(block, bytes, scratch));
+                builder.appendBytesRef(converted);
             }
             if (opened) {
                 builder.endPositionEntry();
@@ -385,7 +395,8 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
             }
         }
 
-        /** Converts one value of {@code block}. */
+        /** Converts one value of {@code block}, or returns {@code null} for a value with nothing to convert to, which is left out. */
+        @Nullable
         protected BytesRef convertValue(BytesRefBlock block, BytesRef value, BytesRef scratch) {
             return valueConverter.apply(value, scratch);
         }

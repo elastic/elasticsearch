@@ -780,6 +780,24 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         assertThat(plan.collect(HashJoin.class), hasSize(containerFunctions() ? 1 : 0));
     }
 
+    /**
+     * A scalar reading no source stays an expression over a {@code without} aggregate too, which keeps its labels in the time series
+     * metadata, instead of a join that reads the source once more for the scalar where the command has no time range.
+     */
+    public void testConstantScalarBesideWithoutAggregateIsAnExpression() {
+        assumeTrue("PromQL label container functions are required", containerFunctions());
+        for (String expression : List.of(
+            "sum without (pod) (rate(network.eth0.tx[5m])) * 100",
+            "100 * sum without (pod) (rate(network.eth0.tx[5m]))",
+            "sum without (pod) (rate(network.eth0.tx[5m])) * time()",
+            "topk without (pod) (1, network.eth0.tx) * 2"
+        )) {
+            var plan = planPromql("PROMQL index=k8s step=5m result=(" + expression + ")");
+            assertThat(expression, plan.collect(HashJoin.class), hasSize(0));
+            assertThat(expression, plan.collect(EsRelation.class), hasSize(1));
+        }
+    }
+
     private static List<Duration> instantBuckets(LogicalPlan plan) {
         return plan.collect(TimeSeriesAggregate.class)
             .stream()

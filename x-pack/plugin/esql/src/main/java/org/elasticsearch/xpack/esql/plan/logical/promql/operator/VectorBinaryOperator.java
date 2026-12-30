@@ -414,21 +414,24 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     /**
      * Whether operands that one aggregate could compute join as pipelines of their own instead. With the time series metadata
      * functions they share an aggregate only where they would without them, see {@link PromqlCommand#sharesAggregate}, and
-     * where no operand joins pipelines of its own beside another one that is not a scalar reading no source. Every other
-     * shape takes the join, which computes any operand. So do different metrics: nothing tells whether two metrics share a
-     * series, since a source may keep each metric, or each set of metrics written together, in series of its own, so they
-     * match on their labels without the metric name.
+     * where no operand joins pipelines of its own. A scalar reading no source never joins: it is an expression over the other
+     * operand's rows, whatever that operand groups by or joins. Every other shape takes the join, which computes any operand.
+     * So do different metrics: nothing tells whether two metrics share a series, since a source may keep each metric, or each
+     * set of metrics written together, in series of its own, so they match on their labels without the metric name.
      */
     private boolean joinsOperands() {
         if (enableTsMetaFunctions == false) {
             return false;
         }
-        return PromqlCommand.readsDifferentMetrics(this)
-            && (hasTimeSeriesMetadata(left().output()) || hasTimeSeriesMetadata(right().output()))
-            || PromqlCommand.sharesAggregate(this) == false
-            || PromqlCommand.isConstantScalar(left()) == false
-                && PromqlCommand.isConstantScalar(right()) == false
-                && (joinsBelow(left()) || joinsBelow(right()));
+        if (PromqlCommand.readsDifferentMetrics(this)
+            && (hasTimeSeriesMetadata(left().output()) || hasTimeSeriesMetadata(right().output()))) {
+            return true;
+        }
+        // A scalar reading no source is an expression over the other operand's rows, whatever that operand joins or groups by.
+        if (PromqlCommand.isConstantScalar(left()) || PromqlCommand.isConstantScalar(right())) {
+            return false;
+        }
+        return PromqlCommand.sharesAggregate(this) == false || joinsBelow(left()) || joinsBelow(right());
     }
 
     /** Whether this operator joins its operands rather than computing them in one aggregate. */

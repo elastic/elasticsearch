@@ -1681,6 +1681,25 @@ result:double | _timeseries:keyword
 1296.25       | "{""cluster"":""staging"",""region"":""us""}"
 ;
 
+// A scalar reading no source is an expression over a without aggregate, as over any other operand: the values of the aggregate
+// times it, without a join.
+constant_scalar_beside_without_aggregate
+required_capability: promql_command_v0
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(100 * sum without (pod) (last_over_time(network.eth0.tx[5m])))
+| KEEP result, step, _timeseries
+| SORT step, TO_STRING(_timeseries);
+
+result:double | step:datetime            | _timeseries:keyword
+106800.0      | 2024-05-10T00:10:00.000Z | "{""cluster"":""prod"",""region"":[""eu"",""us""]}"
+191400.0      | 2024-05-10T00:10:00.000Z | "{""cluster"":""qa""}"
+126600.0      | 2024-05-10T00:10:00.000Z | "{""cluster"":""staging"",""region"":""us""}"
+267600.0      | 2024-05-10T00:20:00.000Z | "{""cluster"":""prod"",""region"":[""eu"",""us""]}"
+415700.0      | 2024-05-10T00:20:00.000Z | "{""cluster"":""qa""}"
+251600.0      | 2024-05-10T00:20:00.000Z | "{""cluster"":""staging"",""region"":""us""}"
+;
+
 // A topk without over a match ranks within the labels of the result but the listed ones, and the kept series keep them all.
 topk_without_over_group_left
 required_capability: promql_command_v0

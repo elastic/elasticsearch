@@ -26,6 +26,21 @@ import java.io.IOException;
 public final class OrdinalBytesRefVector extends AbstractBlockRefCounted implements BytesRefVector {
     private final IntVector ordinals;
     private final BytesRefVector bytes;
+    /**
+     * Set by producers of label containers and packed keys: operators keep this dictionary however small its entries,
+     * because the functions above re-read every value they get flat. In memory only.
+     */
+    private boolean retained;
+
+    /** Marks the dictionary as one operators must not copy out to the rows, see {@link #isRetained()}. */
+    public OrdinalBytesRefVector retain() {
+        this.retained = true;
+        return this;
+    }
+
+    public boolean isRetained() {
+        return retained;
+    }
 
     public OrdinalBytesRefVector(IntVector ordinals, BytesRefVector bytes) {
         this.ordinals = ordinals;
@@ -88,7 +103,8 @@ public final class OrdinalBytesRefVector extends AbstractBlockRefCounted impleme
 
     @Override
     public OrdinalBytesRefBlock asBlock() {
-        return new OrdinalBytesRefBlock(ordinals.asBlock(), bytes);
+        OrdinalBytesRefBlock block = new OrdinalBytesRefBlock(ordinals.asBlock(), bytes);
+        return retained ? block.retain() : block;
     }
 
     @Override
@@ -141,7 +157,8 @@ public final class OrdinalBytesRefVector extends AbstractBlockRefCounted impleme
         }
         IntVector slicedOrdinals = ordinals.slice(beginInclusive, endExclusive);
         bytes.incRef();
-        return new OrdinalBytesRefVector(slicedOrdinals, bytes);
+        OrdinalBytesRefVector sliced = new OrdinalBytesRefVector(slicedOrdinals, bytes);
+        return retained ? sliced.retain() : sliced;
     }
 
     @Override

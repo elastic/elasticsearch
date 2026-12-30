@@ -59,7 +59,10 @@ A limited GET may defer the error until the final read.
   Propagate forwarding and cancellation failures; never fall back to DELETE.
 
 Secured DELETE remains disabled. Expiry does not guarantee disk cleanup or
-repair a stream left `RUNNING` after writer failure.
+repair a stream left `RUNNING` after writer failure. A cancel that finds no
+task has no writer to wait for and relies on one realtime read: just after the
+task ends, that read can find the final status on the primary while a replica
+still has `RUNNING`.
 
 ## Branch plan
 
@@ -68,7 +71,7 @@ test each against its immediate base. Added lines include tests; `~` marks estim
 
 | Branch | Added LOC | Scope |
 | --- | ---: | --- |
-| `stream-cancel-1-core` | 690 | Implement cancellation and share authorization and writer waits with DELETE. Test the service and a real writer. No request, action or endpoint. |
+| `stream-cancel-1-core` | 703 | Implement cancellation and share authorization and writer waits with DELETE. Test the service and a real writer. No request, action or endpoint. |
 | `stream-cancel-2-rest` | ~1,045 | Add the request, transport action and REST handler. Register them only with security disabled. Test serialization, routing and retained results. Verify secured clusters expose neither the action nor the route. |
 | `stream-cancel-3-rbac` | ~175 | Add `RBACEngine` support, operator classification and secured tests. Remove the temporary security guard. |
 

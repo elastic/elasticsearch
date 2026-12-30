@@ -522,14 +522,38 @@ public class FramedRunTests extends ComputeTestCase {
             try {
                 awaitFuture(future);
             } catch (Exception e) {
-                Throwable cause = ExceptionsHelper.unwrapCause(e);
-                assertTrue(cause.toString(), cause instanceof TaskCancelledException || cause instanceof IllegalStateException);
+                // cancelled at a chunk boundary, refused as failed earlier, or its chunk refused by the aborted backend writer
+                Throwable cause = e;
+                while ((cause instanceof UncategorizedExecutionException
+                    || cause instanceof ExecutionException
+                    || cause instanceof IOException) && cause.getCause() != null) {
+                    cause = cause.getCause();
+                }
+                cause = ExceptionsHelper.unwrapCause(cause);
+                assertTrue(
+                    ExceptionsHelper.stackTrace(e),
+                    cause instanceof TaskCancelledException || cause instanceof IllegalStateException
+                );
             }
         }
         assertThat(this.<FramedRun>awaitFailure(writer::finish), instanceOf(IllegalStateException.class));
         assertThat(scope.bytesInUse(), equalTo(0L));
+        // an append the abort overtook completes after it, and the store holds its chunk until then
+        awaitStoreIdle();
         assertThat(breaker.getUsed(), equalTo(0L));
         await(scope::close);
+    }
+
+    /** Delivers what the store has accepted and not completed yet, a held completion included. */
+    private void awaitStoreIdle() {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(DEADLINE_SECONDS);
+        while (store.pendingOperations() > 0) {
+            store.releaseRandom();
+            Thread.onSpinWait();
+            if (System.nanoTime() > deadline) {
+                fail("the store did not go idle; held [" + store.heldOperations() + "] pending [" + store.pendingOperations() + "]");
+            }
+        }
     }
 
     public void testCancellationDuringDecodingReleasesEverything() {

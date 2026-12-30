@@ -62,6 +62,11 @@ public class CollectionSchemaTests extends ESTestCase {
         assertThat(e.getMessage(), equalTo("the nested child [parts] needs the schema of its elements"));
     }
 
+    public void testAChildNeedsANameAndAType() {
+        expectThrows(NullPointerException.class, () -> Child.of(null, DataType.LONG));
+        expectThrows(NullPointerException.class, () -> Child.of("qty", null));
+    }
+
     public void testOnlyANestedChildHasASchema() {
         IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> new Child("qty", DataType.LONG, PARTS));
         assertThat(e.getMessage(), equalTo("the child [qty] of type [long] has no elements to describe"));

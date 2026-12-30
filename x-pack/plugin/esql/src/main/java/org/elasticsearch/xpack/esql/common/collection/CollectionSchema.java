@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 
 /**
@@ -62,6 +63,8 @@ public record CollectionSchema(List<Child> children) implements ChildTypes {
          * @throws IllegalArgumentException if a {@link DataType#NESTED} child has no schema, or another child has one
          */
         public Child {
+            Objects.requireNonNull(name, "name");
+            Objects.requireNonNull(type, "type");
             if (type == DataType.NESTED && schema == null) {
                 throw new IllegalArgumentException("the nested child [" + name + "] needs the schema of its elements");
             }

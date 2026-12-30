@@ -25,6 +25,7 @@ import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.search.Weight;
 import org.elasticsearch.columnar.numeric.NumericBinaryPayload;
 import org.elasticsearch.columnar.numeric.NumericColumnSource;
+import org.elasticsearch.columnar.numeric.NumericColumnValues;
 
 import java.io.IOException;
 import java.util.Objects;
@@ -32,8 +33,8 @@ import java.util.Objects;
 /**
  * A range query matching documents whose ColumNAR numeric value falls in {@code [lowerValue, upperValue]}.
  * It reads the column at the binary surface and drives its {@link NumericColumnSource#rangeIterator},
- * falling back to a per-document scan for sparse or multi-valued columns. Bounds are signed {@code long}s in
- * the column's stored encoding (sortable-long for doubles).
+ * falling back to testing the values of each document for multi-valued columns. Bounds are signed
+ * {@code long}s in the column's stored encoding (sortable-long for doubles).
  */
 public final class ColumnarNumericRangeQuery extends Query {
 
@@ -61,15 +62,25 @@ public final class ColumnarNumericRangeQuery extends Query {
                     return null;
                 }
 
-                // Fast path: a dense single-valued column serves the vectorized, skipper-aware iterator.
                 if (values instanceof NumericColumnSource column) {
+                    // Fast path: a single-valued column serves the vectorized, skipper-aware
+                    // iterator.
                     final DocIdSetIterator iterator = column.rangeIterator(lowerValue, upperValue);
                     if (iterator != null) {
                         return ConstantScoreScorerSupplier.fromIterator(iterator, score(), scoreMode, reader.maxDoc());
                     }
+                    // A multi-valued column: test each document's values straight off the column,
+                    // stopping at the first match, without copying any data.
+                    return ConstantScoreScorerSupplier.fromIterator(
+                        TwoPhaseIterator.asDocIdSetIterator(anyValueInRange(column.directValues())),
+                        score(),
+                        scoreMode,
+                        reader.maxDoc()
+                    );
                 }
 
-                // Fallback: a per-document scan of the decoded payloads, correct for every shape.
+                // Doc values that are not a column are read a document at a time, correct for
+                // every shape.
                 final long[][] decoded = { new long[8] };
                 final TwoPhaseIterator twoPhase = new TwoPhaseIterator(values) {
                     @Override
@@ -95,6 +106,26 @@ public final class ColumnarNumericRangeQuery extends Query {
                     scoreMode,
                     reader.maxDoc()
                 );
+            }
+
+            private TwoPhaseIterator anyValueInRange(NumericColumnValues cursor) {
+                return new TwoPhaseIterator(cursor) {
+                    @Override
+                    public boolean matches() throws IOException {
+                        for (int remaining = cursor.valueCount(); remaining > 0; remaining--) {
+                            final long value = cursor.nextValue();
+                            if (value >= lowerValue && value <= upperValue) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+
+                    @Override
+                    public float matchCost() {
+                        return 2f;
+                    }
+                };
             }
 
             @Override

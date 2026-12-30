@@ -172,15 +172,13 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
 
     @Override
     public void bulkAddRaw(long[] key1s, long[] key2s, int[] rawIds, int length) {
-        if (bigCore == null || nextGrowSize <= bulkThreshold) {
+        // Fall back to scalar insertion when the worst-case batch could reach nextGrowSize so duplicate-only
+        // batches never trigger speculative growth or breaker trips where scalar add() would succeed.
+        if (bigCore == null || nextGrowSize <= bulkThreshold || nextGrowSize <= (long) size + length) {
             for (int i = 0; i < length; i++) {
                 rawIds[i] = Math.toIntExact(add(key1s[i], key2s[i]));
             }
             return;
-        }
-        final long needed = (long) size + length;
-        if (nextGrowSize <= needed) {
-            bigCore.grow(Math.toIntExact(needed + 1));
         }
         bigCore.batchAddRaw(key1s, key2s, rawIds, length);
     }

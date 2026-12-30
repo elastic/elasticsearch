@@ -219,19 +219,17 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
 
     /**
      * Adds {@code length} keys in bulk, writing raw signed ids into {@code rawIds}.
-     * Uses batched software prefetching when {@link #shouldPrefetch()} holds; otherwise falls back to scalar {@link #add(long)}.
+     * Uses batched software prefetching when {@link #shouldPrefetch()} holds and the batch stays strictly below
+     * {@code nextGrowSize}; otherwise falls back to scalar {@link #add(long)} so duplicate-only batches near a
+     * growth boundary do not speculatively grow or trip the circuit breaker.
      */
     @Override
     public void bulkAddRaw(long[] keys, int[] rawIds, int length) {
-        if (shouldPrefetch() == false) {
+        if (shouldPrefetch() == false || nextGrowSize <= (long) size + length) {
             for (int i = 0; i < length; i++) {
                 rawIds[i] = Math.toIntExact(add(keys[i]));
             }
             return;
-        }
-        final long needed = (long) size + length;
-        if (nextGrowSize <= needed) {
-            bigCore.grow(Math.toIntExact(needed + 1));
         }
         bigCore.batchAddRaw(keys, rawIds, length, ensureBatchHashes());
     }

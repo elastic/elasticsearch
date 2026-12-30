@@ -8,15 +8,21 @@
 package org.elasticsearch.xpack.stateless.recovery;
 
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.admin.indices.refresh.TransportUnpromotableShardRefreshAction;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.cluster.action.shard.FailedShardEntry;
 import org.elasticsearch.cluster.action.shard.ShardStateAction;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.node.ShutdownPrepareService;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.xpack.stateless.AbstractStatelessPluginIntegTestCase;
 
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitCount;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
@@ -176,5 +182,51 @@ public class RefreshDuringPrimaryRelocationIT extends AbstractStatelessPluginInt
             () -> assertThat(findSearchShard(indexName).routingEntry().allocationId().getId(), not(equalTo(searchShardAllocationId)))
         );
         ensureGreen(indexName);
+    }
+
+    public void testShutdownWaitsForWriteWithPendingRefresh() {
+        startMasterOnlyNode();
+        final var sourceNode = startIndexNode();
+        final var searchNode = startSearchNode();
+        final var indexName = randomIdentifier();
+        createIndex(indexName, indexSettings(1, 1).build());
+        ensureGreen(indexName);
+
+        final var refreshReachedSearchNode = new CountDownLatch(1);
+        final var releaseRefresh = new CountDownLatch(1);
+        MockTransportService.getInstance(searchNode)
+            .addRequestHandlingBehavior(UNPROMOTABLE_REFRESH_ACTION, (handler, request, channel, task) -> {
+                refreshReachedSearchNode.countDown();
+                safeAwait(releaseRefresh);
+                handler.messageReceived(request, channel, task);
+            });
+        final var bulkFuture = client(searchNode).prepareBulk()
+            .add(client(searchNode).prepareIndex(indexName).setId("1").setOpType(DocWriteRequest.OpType.CREATE).setSource("field", "value"))
+            .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+            .execute();
+        safeAwait(refreshReachedSearchNode);
+
+        final var shutdownFuture = new PlainActionFuture<Void>();
+        try {
+            final var targetNode = startIndexNode();
+            updateIndexSettings(Settings.builder().put("index.routing.allocation.exclude._name", sourceNode), indexName);
+            ensureGreen(indexName);
+            assertThat(findIndexShard(indexName).routingEntry().currentNodeId(), equalTo(getNodeId(targetNode)));
+
+            // shut down the source node like on a `SIGTERM`
+            final var shutdownPrepareService = internalCluster().getInstance(ShutdownPrepareService.class, sourceNode);
+            new Thread(() -> ActionListener.run(shutdownFuture, l -> {
+                shutdownPrepareService.prepareForShutdown();
+                l.onResponse(null);
+            }), "prepare-for-shutdown-" + sourceNode).start();
+
+            // the bulk is still waiting for the search shard, so the shutdown must not complete
+            expectThrows(TimeoutException.class, () -> shutdownFuture.get(1, TimeUnit.SECONDS));
+            assertFalse(bulkFuture.isDone());
+        } finally {
+            releaseRefresh.countDown();
+        }
+        assertNoFailures(safeGet(bulkFuture));
+        safeGet(shutdownFuture);
     }
 }

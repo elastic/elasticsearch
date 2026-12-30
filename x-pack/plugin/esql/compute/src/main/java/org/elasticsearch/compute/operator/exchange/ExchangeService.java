@@ -29,6 +29,7 @@ import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockStreamInput;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.CpuTracker;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
@@ -52,6 +53,7 @@ import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.transport.Transports;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -62,6 +64,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BooleanSupplier;
 
 /**
  * {@link ExchangeService} is responsible for exchanging pages between exchange sinks and sources on the same or different nodes.
@@ -82,6 +85,7 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     private static final String OPEN_EXCHANGE_ACTION_NAME_FOR_CCS = "cluster:internal:data/read/esql/open_exchange";
 
     public static final String BATCH_EXCHANGE_STATUS_ACTION_NAME = "internal:data/read/esql/batch_exchange_status";
+    public static final String STOP_SINK_INPUTS_ACTION_NAME = "internal:data/read/esql/exchange_stop_inputs";
 
     /**
      * The time interval for an exchange sink handler to be considered inactive and subsequently
@@ -149,6 +153,13 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     private final Map<String, Long> fetchCancelledSinks = ConcurrentCollections.newConcurrentMap();
     private static final long SOURCES_FINISHED_REMEMBER_NANOS = TimeUnit.MINUTES.toNanos(5);
     private final Map<String, ExchangeSourceHandler> exchangeSources = ConcurrentCollections.newConcurrentMap();
+    /** The stop hooks of the drivers that fill a sink, by the id of its exchange, see {@link #addSinkStopHooks}. */
+    private final Map<String, List<BooleanSupplier>> sinkStopHooks = ConcurrentCollections.newConcurrentMap();
+    /**
+     * The exchanges whose sinks were asked to stop their inputs, until they finish, with whether that stopped a driver. A driver
+     * that was stopped is still running while its sink drains, so asking again answers the same.
+     */
+    private final Map<String, Boolean> stoppedSinks = ConcurrentCollections.newConcurrentMap();
     private final Map<String, LocalExchange> localExchanges = ConcurrentCollections.newConcurrentMap();
     // Registry for bidirectional batch exchange servers, keyed by serverToClientId
     private final Map<String, BidirectionalBatchExchangeServer> batchExchangeServers = ConcurrentCollections.newConcurrentMap();
@@ -226,6 +237,12 @@ public final class ExchangeService extends AbstractLifecycleComponent {
             new OpenExchangeRequestHandler(transportService)
         );
 
+        transportService.registerRequestHandler(
+            STOP_SINK_INPUTS_ACTION_NAME,
+            this.executor,
+            StopSinkInputsRequest::new,
+            (request, channel, task) -> channel.sendResponse(new StopSinkInputsResponse(stopSinkInputs(request.exchangeId)))
+        );
         // Register batch exchange status handler once (singleton pattern)
         // This handler routes requests to the appropriate server based on exchangeId
         transportService.registerRequestHandler(
@@ -377,6 +394,9 @@ public final class ExchangeService extends AbstractLifecycleComponent {
         if (unclaimedOpener != null) {
             logger.debug("removing exchange [{}]: the connection of its opener closed before it was claimed", exchangeId);
         }
+        stoppedSinks.remove(exchangeId);
+        // Their drivers remove them when they are done. This is for a compute that failed before it ran them.
+        sinkStopHooks.remove(exchangeId);
         if (sinkHandler == null) {
             return;
         }
@@ -610,6 +630,111 @@ public final class ExchangeService extends AbstractLifecycleComponent {
         return true;
     }
 
+    /**
+     * Asks the nodes that feed the exchange source of {@code sessionId} to stop what feeds their sinks, and leaves the exchange
+     * open, so that the drivers which can stop on their own still deliver what they finish with, see {@link RemoteSink#stopInputs}.
+     *
+     * @param listener told whether any driver was stopped. If none was, the caller should {@link #finishSessionEarly}.
+     */
+    public void stopSessionInputs(String sessionId, ActionListener<Boolean> listener) {
+        ExchangeSourceHandler exchangeSource = exchangeSources.get(sessionId);
+        if (exchangeSource == null) {
+            listener.onResponse(false);
+            return;
+        }
+        exchangeSource.stopInputs(listener);
+    }
+
+    /**
+     * Registers the stop hooks of the drivers that fill the sink of {@code exchangeId} on this node, which run when the source of
+     * the exchange asks the sink to stop its inputs. If it already has, they run right away.
+     *
+     * @return removes the hooks, once their drivers are done
+     */
+    public Releasable addSinkStopHooks(String exchangeId, List<BooleanSupplier> hooks) {
+        sinkStopHooks.compute(exchangeId, (id, registered) -> {
+            List<BooleanSupplier> all = registered == null ? new ArrayList<>() : new ArrayList<>(registered);
+            all.addAll(hooks);
+            return all;
+        });
+        if (stoppedSinks.containsKey(exchangeId) && runStopHooks(hooks)) {
+            stoppedSinks.computeIfPresent(exchangeId, (id, stopped) -> true);
+        }
+        return () -> sinkStopHooks.computeIfPresent(exchangeId, (id, registered) -> {
+            List<BooleanSupplier> remaining = new ArrayList<>(registered);
+            remaining.removeAll(hooks);
+            return remaining.isEmpty() ? null : remaining;
+        });
+    }
+
+    /**
+     * Runs the stop hooks of the sink of {@code exchangeId}, and returns whether any of them stopped a driver, now or when the
+     * sink was asked before: such a driver is winding down, and its sink has to stay open for what it finishes with.
+     */
+    boolean stopSinkInputs(String exchangeId) {
+        if (sinks.containsKey(exchangeId) == false) {
+            return false;
+        }
+        // Recorded first, for the drivers that are not created yet
+        stoppedSinks.putIfAbsent(exchangeId, false);
+        List<BooleanSupplier> hooks = sinkStopHooks.get(exchangeId);
+        boolean stoppedNow = hooks != null && runStopHooks(hooks);
+        if (stoppedNow) {
+            stoppedSinks.computeIfPresent(exchangeId, (id, stopped) -> true);
+        }
+        // What the hooks said counts on its own: the driver that was stopped can finish its sink before the record is read back
+        boolean stopped = stoppedNow || stoppedSinks.getOrDefault(exchangeId, false);
+        if (sinks.containsKey(exchangeId) == false) {
+            // The sink finished in between, and its exchange was removed before this recorded the stop
+            stoppedSinks.remove(exchangeId);
+        }
+        return stopped;
+    }
+
+    private static boolean runStopHooks(List<BooleanSupplier> hooks) {
+        boolean stopped = false;
+        for (BooleanSupplier hook : hooks) {
+            stopped |= hook.getAsBoolean();
+        }
+        return stopped;
+    }
+
+    static final class StopSinkInputsRequest extends AbstractTransportRequest {
+        private final String exchangeId;
+
+        StopSinkInputsRequest(String exchangeId) {
+            this.exchangeId = exchangeId;
+        }
+
+        StopSinkInputsRequest(StreamInput in) throws IOException {
+            super(in);
+            this.exchangeId = in.readString();
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            super.writeTo(out);
+            out.writeString(exchangeId);
+        }
+    }
+
+    static final class StopSinkInputsResponse extends ActionResponse {
+        private final boolean stopped;
+
+        StopSinkInputsResponse(boolean stopped) {
+            this.stopped = stopped;
+        }
+
+        StopSinkInputsResponse(StreamInput in) throws IOException {
+            this.stopped = in.readBoolean();
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            out.writeBoolean(stopped);
+        }
+    }
+
     static final class OpenExchangeRequest extends AbstractTransportRequest {
         private final String sessionId;
         private final int exchangeBuffer;
@@ -795,7 +920,15 @@ public final class ExchangeService extends AbstractLifecycleComponent {
                             sinkHandler.addCompletionListener(ActionListener.running(() -> ActionListener.respondAndRelease(l, response)));
                         });
                 }
-                sinkHandler.fetchPageAsync(request.sourcesFinished(), listener);
+                final CpuTracker cpuTracker = sinkHandler.cpuTracker();
+                if (cpuTracker == null) {
+                    sinkHandler.fetchPageAsync(request.sourcesFinished(), listener);
+                } else {
+                    // A batch exchange: its owner bills this tracker. The listener is wrapped too, because a driver thread can complete
+                    // it later, and writing the page is part of the work.
+                    final ActionListener<ExchangeResponse> metered = cpuTracker.meteredCpu(listener);
+                    cpuTracker.meteredCpu(() -> sinkHandler.fetchPageAsync(request.sourcesFinished(), metered));
+                }
             }
         }
     }
@@ -910,6 +1043,20 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     }
 
     /**
+     * As {@link #newRemoteSink(Task, String, TransportService, Transport.Connection)}, and the CPU time of reading the pages and of the
+     * callbacks of every fetch is counted in {@code cpuTracker}.
+     */
+    RemoteSink newRemoteSink(
+        Task parentTask,
+        String exchangeId,
+        TransportService transportService,
+        Transport.Connection conn,
+        CpuTracker cpuTracker
+    ) {
+        return new TransportRemoteSink(transportService, blockFactory, conn, parentTask, exchangeId, executor, cpuTracker);
+    }
+
+    /**
      * Creates a new {@link RemoteSink} that fetches pages from an exchange sink located on the remote node.
      *
      * @param parentTask       the parent task that initialized the ESQL request
@@ -935,6 +1082,9 @@ public final class ExchangeService extends AbstractLifecycleComponent {
         final Task parentTask;
         final String exchangeId;
         final Executor responseExecutor;
+        /** Counts the CPU time of reading pages and of the callbacks of the fetches, or {@code null} when nobody bills it. */
+        @Nullable
+        final CpuTracker cpuTracker;
 
         final AtomicLong estimatedPageSizeInBytes = new AtomicLong(0L);
         final AtomicReference<SubscribableListener<Void>> completionListenerRef = new AtomicReference<>(null);
@@ -947,6 +1097,19 @@ public final class ExchangeService extends AbstractLifecycleComponent {
             String exchangeId,
             Executor responseExecutor
         ) {
+            this(transportService, blockFactory, connection, parentTask, exchangeId, responseExecutor, null);
+        }
+
+        TransportRemoteSink(
+            TransportService transportService,
+            BlockFactory blockFactory,
+            Transport.Connection connection,
+            Task parentTask,
+            String exchangeId,
+            Executor responseExecutor,
+            @Nullable CpuTracker cpuTracker
+        ) {
+            this.cpuTracker = cpuTracker;
             this.transportService = transportService;
             this.blockFactory = blockFactory;
             this.connection = connection;
@@ -956,7 +1119,8 @@ public final class ExchangeService extends AbstractLifecycleComponent {
         }
 
         @Override
-        public void fetchPageAsync(boolean allSourcesFinished, ActionListener<ExchangeResponse> listener) {
+        public void fetchPageAsync(boolean allSourcesFinished, ActionListener<ExchangeResponse> unmetered) {
+            final ActionListener<ExchangeResponse> listener = cpuTracker == null ? unmetered : cpuTracker.meteredCpu(unmetered);
             if (allSourcesFinished) {
                 close(listener.map(unused -> new ExchangeResponse(null, true)));
                 return;
@@ -995,17 +1159,11 @@ public final class ExchangeService extends AbstractLifecycleComponent {
                 parentTask,
                 TransportRequestOptions.EMPTY,
                 new ActionListenerResponseHandler<>(listener, in -> {
-                    try (BlockStreamInput bsi = new BlockStreamInput(in, blockFactory)) {
-                        final ExchangeResponse resp = new ExchangeResponse(bsi);
-                        final long responseBytes = resp.ramBytesUsedByPage();
-                        estimatedPageSizeInBytes.getAndUpdate(curr -> Math.max(responseBytes, curr / 2));
-                        // Old remotes send ESQL warnings as transport response headers on every exchange
-                        // page fetch. Strip them here — warnings are delivered through the structured
-                        // DriverCompletionInfo.warnings path, and leaving them in the thread context would
-                        // cause duplicates when ResponseHeadersCollector merges them back later.
-                        transportService.getThreadPool().getThreadContext().takeResponseHeaders("Warning");
-                        return resp;
+                    if (cpuTracker == null) {
+                        return readResponse(in);
                     }
+                    // Runs on a transport worker.
+                    return cpuTracker.meteredCpu(() -> readResponse(in));
                 }, responseExecutor) {
                     /** The bytes of the response that have arrived. Its pieces arrive one after another on a transport worker. */
                     private long arrivedBytes;
@@ -1025,6 +1183,36 @@ public final class ExchangeService extends AbstractLifecycleComponent {
                         return Releasables.assertOnce(() -> blockFactory.breaker().addWithoutBreaking(-uncovered));
                     }
                 }
+            );
+        }
+
+        private ExchangeResponse readResponse(StreamInput in) throws IOException {
+            try (BlockStreamInput bsi = new BlockStreamInput(in, blockFactory)) {
+                final ExchangeResponse resp = new ExchangeResponse(bsi);
+                final long responseBytes = resp.ramBytesUsedByPage();
+                estimatedPageSizeInBytes.getAndUpdate(curr -> Math.max(responseBytes, curr / 2));
+                // Old remotes send ESQL warnings as transport response headers on every exchange
+                // page fetch. Strip them here — warnings are delivered through the structured
+                // DriverCompletionInfo.warnings path, and leaving them in the thread context would
+                // cause duplicates when ResponseHeadersCollector merges them back later.
+                transportService.getThreadPool().getThreadContext().takeResponseHeaders("Warning");
+                return resp;
+            }
+        }
+
+        @Override
+        public void stopInputs(ActionListener<Boolean> listener) {
+            transportService.sendChildRequest(
+                connection,
+                STOP_SINK_INPUTS_ACTION_NAME,
+                new StopSinkInputsRequest(exchangeId),
+                parentTask,
+                TransportRequestOptions.EMPTY,
+                new ActionListenerResponseHandler<>(
+                    listener.map(response -> response.stopped),
+                    StopSinkInputsResponse::new,
+                    responseExecutor
+                )
             );
         }
 

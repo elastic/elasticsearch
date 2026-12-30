@@ -42,34 +42,29 @@ public class ActiveReaders {
         return relocationMap.putIfAbsent(relocatedContextId, mappingKey);
     }
 
+    /** Finds the reader of {@code contextId}, whether it was relocated or not. */
     ReaderContext get(ShardSearchContextId contextId) {
-        if (sessionId.equals(contextId.getSessionId())) {
-            return activeReaders.get(contextId.getId());
-        } else {
-            // the reader context was opened in another session, get it via the relocation mapping
-            Long activeReaderKey = relocationMap.get(contextId);
-            if (activeReaderKey != null) {
-                return activeReaders.get(activeReaderKey);
-            } else {
-                return null;
+        final Long relocatedKey = relocationMap.get(contextId);
+        if (relocatedKey != null) {
+            final ReaderContext relocated = activeReaders.get(relocatedKey);
+            if (relocated != null) {
+                return relocated;
             }
         }
+        return sessionId.equals(contextId.getSessionId()) ? activeReaders.get(contextId.getId()) : null;
     }
 
+    /** Removes the reader of {@code contextId} and its relocation mapping, if it has one. */
     ReaderContext remove(ShardSearchContextId contextId) {
-        if (sessionId.equals(contextId.getSessionId())) {
-            return activeReaders.remove(contextId.getId());
-        } else {
-            // reader context relocated from another node, also remove the relocation mapping
-            final Long activeReaderKey = relocationMap.get(contextId);
-            if (activeReaderKey != null) {
-                // remove the mapping
-                relocationMap.remove(contextId);
-                return activeReaders.remove(activeReaderKey);
-            } else {
-                return null;
+        final Long relocatedKey = relocationMap.get(contextId);
+        if (relocatedKey != null) {
+            relocationMap.remove(contextId, relocatedKey);
+            final ReaderContext relocated = activeReaders.remove(relocatedKey);
+            if (relocated != null) {
+                return relocated;
             }
         }
+        return sessionId.equals(contextId.getSessionId()) ? activeReaders.remove(contextId.getId()) : null;
     }
 
     int size() {

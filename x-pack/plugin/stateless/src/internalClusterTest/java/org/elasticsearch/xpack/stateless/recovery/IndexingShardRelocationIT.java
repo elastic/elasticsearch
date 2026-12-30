@@ -94,6 +94,7 @@ import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeoutCalculationS
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
 import org.elasticsearch.xpack.stateless.cache.WarmingRatioProvider;
+import org.elasticsearch.xpack.stateless.cache.WarmingType;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.BlobUploadSource;
@@ -129,6 +130,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.function.LongSupplier;
@@ -1426,18 +1428,19 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
             ) {
                 @Override
                 protected void warmCacheForShardOpen(
-                    Type type,
+                    WarmingType type,
                     IndexShard indexShard,
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,
                     boolean preWarmForIdLookup,
+                    BooleanSupplier recoveryCancelled,
                     ActionListener<Void> listener
                 ) {
                     // Makes sure recovery warming is completed before continuing with the shard recovery, so that when the test checks
                     // the number of written regions in cache after the shard is started we are sure no other regions are likely to be
                     // warmed afterward.
                     var subscribableListener = new SubscribableListener<Void>();
-                    super.warmCacheForShardOpen(type, indexShard, commit, directory, false, subscribableListener);
+                    super.warmCacheForShardOpen(type, indexShard, commit, directory, false, recoveryCancelled, subscribableListener);
                     safeAwait(subscribableListener);
                     subscribableListener.addListener(listener);
                 }
@@ -1449,6 +1452,7 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
                     BlobStoreCacheDirectory directory,
                     WarmingRatioProvider warmingRatioProvider,
                     @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+                    BooleanSupplier recoveryCancelled,
                     ActionListener<Void> listener
                 ) {
                     var subscribableListener = new SubscribableListener<Void>();
@@ -1458,6 +1462,7 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
                         directory,
                         warmingRatioProvider,
                         endTargetsToWarm,
+                        recoveryCancelled,
                         subscribableListener
                     );
                     safeAwait(subscribableListener);

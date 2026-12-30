@@ -26,7 +26,6 @@ import org.elasticsearch.cluster.routing.IndexRoutingTable;
 import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
 import org.elasticsearch.cluster.routing.RoutingNode;
 import org.elasticsearch.cluster.routing.RoutingTable;
-import org.elasticsearch.cluster.routing.ShardAllocationId;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.UnassignedInfo;
 import org.elasticsearch.cluster.routing.allocation.AllocateUnassignedDecision;
@@ -175,15 +174,7 @@ public abstract class ShardsAvailabilityHealthIndicatorService implements Health
         var state = clusterService.state();
         var shutdown = state.getMetadata().custom(NodesShutdownMetadata.TYPE, NodesShutdownMetadata.EMPTY);
         var status = createNewStatus(state.getMetadata(), maxAffectedResourcesCount);
-        updateShardAllocationStatus(
-            status,
-            state,
-            shutdown,
-            verbose,
-            primaryInactiveBufferTime,
-            replicaInactiveBufferTime,
-            healthInfo.localRecoveryRetriesHealthInfoByNode()
-        );
+        updateShardAllocationStatus(status, state, shutdown, verbose, primaryInactiveBufferTime, replicaInactiveBufferTime);
         return createIndicator(
             status.getStatus(),
             status.getSymptom(),
@@ -199,8 +190,7 @@ public abstract class ShardsAvailabilityHealthIndicatorService implements Health
         NodesShutdownMetadata shutdown,
         boolean verbose,
         TimeValue primaryInactiveBufferTime,
-        TimeValue replicaInactiveBufferTime,
-        Map<String, LocalRecoveryRetriesHealthInfo> localRecoveryRetriesHealthInfoByNode
+        TimeValue replicaInactiveBufferTime
     ) {
         for (Map.Entry<ProjectId, RoutingTable> entries : state.globalRoutingTable().routingTables().entrySet()) {
             ProjectId projectId = entries.getKey();
@@ -209,25 +199,9 @@ public abstract class ShardsAvailabilityHealthIndicatorService implements Health
             for (IndexRoutingTable indexShardRouting : projectRoutingTable.indicesRouting().values()) {
                 for (int i = 0; i < indexShardRouting.size(); i++) {
                     IndexShardRoutingTable shardRouting = indexShardRouting.shard(i);
-                    status.addPrimary(
-                        projectId,
-                        shardRouting.primaryShard(),
-                        state,
-                        shutdown,
-                        verbose,
-                        primaryInactiveBufferTime,
-                        localRecoveryRetriesHealthInfoByNode
-                    );
+                    status.addPrimary(projectId, shardRouting.primaryShard(), state, shutdown, verbose, primaryInactiveBufferTime);
                     for (ShardRouting replicaShard : shardRouting.replicaShards()) {
-                        status.addReplica(
-                            projectId,
-                            replicaShard,
-                            state,
-                            shutdown,
-                            verbose,
-                            replicaInactiveBufferTime,
-                            localRecoveryRetriesHealthInfoByNode
-                        );
+                        status.addReplica(projectId, replicaShard, state, shutdown, verbose, replicaInactiveBufferTime);
                     }
                 }
             }
@@ -387,19 +361,11 @@ public abstract class ShardsAvailabilityHealthIndicatorService implements Health
             ClusterState state,
             NodesShutdownMetadata shutdowns,
             boolean verbose,
-            TimeValue inactiveBufferTime,
-            Map<String, LocalRecoveryRetriesHealthInfo> localRecoveryRetriesHealthInfoByNode
+            TimeValue inactiveBufferTime
         ) {
             ProjectIndexName projectIndex = new ProjectIndexName(projectId, routing.getIndexName());
             Settings indexSettings = state.metadata().getProject(projectId).index(routing.index()).getSettings();
-            boolean isProvisionallyInactive = isProvisionallyInactive(
-                projectId,
-                routing,
-                state,
-                inactiveBufferTime,
-                localRecoveryRetriesHealthInfoByNode,
-                Instant.now()
-            );
+            boolean isProvisionallyInactive = isProvisionallyInactive(projectId, routing, state, inactiveBufferTime, Instant.now());
             boolean shardHasNoActiveCopyOfThisType = hasNoActiveCopyOfThisType(projectId, routing, state);
             boolean isRestarting = isUnassignedDueToTimelyRestart(routing, shutdowns);
 
@@ -482,7 +448,6 @@ public abstract class ShardsAvailabilityHealthIndicatorService implements Health
         ShardRouting routing,
         ClusterState state,
         TimeValue inactiveBufferTime,
-        Map<String, LocalRecoveryRetriesHealthInfo> localRecoveryRetriesHealthInfoByNode,
         Instant now
     ) {
         if (routing.active()) {
@@ -490,15 +455,13 @@ public abstract class ShardsAvailabilityHealthIndicatorService implements Health
         }
         // If the primary is inactive for unexceptional events in the cluster lifecycle, both the primary and the replica are considered
         // provisionally inactive:
-        int localRecoveryRetries = localRecoveryRetries(routing, localRecoveryRetriesHealthInfoByNode);
         if (routing.primary()) {
-            if (getInactivePrimaryHealth(routing, localRecoveryRetries > 0) == ClusterHealthStatus.YELLOW) {
+            if (getInactivePrimaryHealth(routing) == ClusterHealthStatus.YELLOW) {
                 return true;
             }
         } else {
             ShardRouting primary = state.routingTable(projectId).shardRoutingTable(routing.shardId()).primaryShard();
-            int localRecoveryRetriesForPrimary = localRecoveryRetries(primary, localRecoveryRetriesHealthInfoByNode);
-            if (!primary.active() && getInactivePrimaryHealth(primary, localRecoveryRetriesForPrimary > 0) == ClusterHealthStatus.YELLOW) {
+            if (!primary.active() && getInactivePrimaryHealth(primary) == ClusterHealthStatus.YELLOW) {
                 return true;
             }
             // A target shard replica doesn't start serving search requests until the target shard is in the SPLIT state
@@ -517,24 +480,10 @@ public abstract class ShardsAvailabilityHealthIndicatorService implements Health
         UnassignedInfo unassignedInfo = routing.unassignedInfo();
         return unassignedInfo != null
             && unassignedInfo.failedAllocations() == 0
-            && localRecoveryRetries == 0
             && unassignedInfo.lastAllocationStatus() != UnassignedInfo.AllocationStatus.DECIDERS_NO
             && unassignedInfo.reason().isExpectedTransient()
             && (inactiveBufferTime.millis() > 0)
             && (now.toEpochMilli() - unassignedInfo.unassignedTimeMillis() <= inactiveBufferTime.millis());
-    }
-
-    private static int localRecoveryRetries(
-        ShardRouting routing,
-        Map<String, LocalRecoveryRetriesHealthInfo> localRecoveryRetriesHealthInfoByNode
-    ) {
-        if (routing.currentNodeId() == null) {
-            // Unassigned shards are not being recovered on any node, so cannot have local retries:
-            return 0;
-        }
-        return localRecoveryRetriesHealthInfoByNode.getOrDefault(routing.currentNodeId(), LocalRecoveryRetriesHealthInfo.EMPTY)
-            .localRetries()
-            .getOrDefault(ShardAllocationId.fromRouting(routing), 0);
     }
 
     private static boolean isUnassignedDueToTimelyRestart(ShardRouting routing, NodesShutdownMetadata shutdowns) {
@@ -815,18 +764,9 @@ public abstract class ShardsAvailabilityHealthIndicatorService implements Health
             ClusterState state,
             NodesShutdownMetadata shutdowns,
             boolean verbose,
-            TimeValue primaryInactiveBufferTime,
-            Map<String, LocalRecoveryRetriesHealthInfo> localRecoveryRetriesHealthInfoByNode
+            TimeValue primaryInactiveBufferTime
         ) {
-            primaries.increment(
-                projectId,
-                routing,
-                state,
-                shutdowns,
-                verbose,
-                primaryInactiveBufferTime,
-                localRecoveryRetriesHealthInfoByNode
-            );
+            primaries.increment(projectId, routing, state, shutdowns, verbose, primaryInactiveBufferTime);
         }
 
         void addReplica(
@@ -835,18 +775,9 @@ public abstract class ShardsAvailabilityHealthIndicatorService implements Health
             ClusterState state,
             NodesShutdownMetadata shutdowns,
             boolean verbose,
-            TimeValue replicaInactiveBufferTime,
-            Map<String, LocalRecoveryRetriesHealthInfo> localRecoveryRetriesHealthInfoByNode
+            TimeValue replicaInactiveBufferTime
         ) {
-            replicas.increment(
-                projectId,
-                routing,
-                state,
-                shutdowns,
-                verbose,
-                replicaInactiveBufferTime,
-                localRecoveryRetriesHealthInfoByNode
-            );
+            replicas.increment(projectId, routing, state, shutdowns, verbose, replicaInactiveBufferTime);
         }
 
         void updateSearchableSnapshotsOfAvailableIndices() {

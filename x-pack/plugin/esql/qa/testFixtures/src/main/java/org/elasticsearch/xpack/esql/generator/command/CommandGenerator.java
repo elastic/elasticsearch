@@ -15,11 +15,17 @@ import org.elasticsearch.xpack.esql.generator.EsqlQueryGenerator;
 import org.elasticsearch.xpack.esql.generator.GenerationContext;
 import org.elasticsearch.xpack.esql.generator.LookupIdx;
 import org.elasticsearch.xpack.esql.generator.QueryExecutor;
+import org.elasticsearch.xpack.esql.generator.command.source.FromGenerator;
 
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import static org.elasticsearch.xpack.esql.generator.FunctionGenerator.isUnmappedFieldsEnabled;
 
@@ -143,11 +149,15 @@ public interface CommandGenerator {
      * the previous columns come first, unchanged and in order, followed by the appended ones. The {@code _unmapped_fields} column
      * that {@code unmapped_fields="load_all"} adds is left out on both sides, see {@link #withoutUnmappedFieldsColumn}.
      *
-     * @param commandName  the command's name, used in the messages
-     * @param prefix       the prefix of the appended columns
-     * @param outputFields the appended columns without the prefix, in output order, mapped to their types
+     * @param previousCommands the commands before this one, see {@link #undoFlattenedSubfieldMoves}
+     * @param command          this command
+     * @param commandName      the command's name, used in the messages
+     * @param prefix           the prefix of the appended columns
+     * @param outputFields     the appended columns without the prefix, in output order, mapped to their types
      */
     static ValidationResult validateAppendedColumns(
+        List<CommandDescription> previousCommands,
+        CommandDescription command,
         String commandName,
         String prefix,
         Map<String, String> outputFields,
@@ -155,7 +165,12 @@ public interface CommandGenerator {
         List<Column> outputColumns
     ) {
         List<Column> previousColumns = withoutNoFieldsColumn(withoutUnmappedFieldsColumn(previousOutputColumns));
-        List<Column> columns = withoutUnmappedFieldsColumn(outputColumns);
+        List<Column> columns = undoFlattenedSubfieldMoves(
+            previousCommands,
+            command,
+            previousColumns,
+            withoutUnmappedFieldsColumn(outputColumns)
+        );
 
         int expectedColumns = outputFields.size();
         int expectedTotal = previousColumns.size() + expectedColumns;
@@ -245,6 +260,7 @@ public interface CommandGenerator {
 
     static ValidationResult expectSameColumns(
         List<CommandDescription> previousCommands,
+        CommandDescription command,
         List<Column> previousColumns,
         List<Column> columns
     ) {
@@ -266,6 +282,7 @@ public interface CommandGenerator {
             );
         }
 
+        columns = undoFlattenedSubfieldMoves(previousCommands, command, previousColumns, columns);
         List<String> prevColNames = previousColumns.stream().map(Column::name).toList();
         List<String> newColNames = columns.stream().map(Column::name).toList();
         if (prevColNames.equals(newColNames) == false) {
@@ -276,6 +293,89 @@ public interface CommandGenerator {
         }
 
         return VALIDATION_OK;
+    }
+
+    /**
+     * Puts the subquery columns that a command moved next to their {@code flattened} parent, such as {@code attributes.host} next
+     * to {@code attributes}, back where {@code previousColumns} has them. Naming such a column moves it there, so only the columns
+     * that {@code command} writes out are put back, see {@link #mentionsColumn}. Returns {@code columns} unchanged for a query without
+     * a subquery, and when the two lists differ in any other way.
+     * This looks like https://github.com/elastic/elasticsearch/issues/170923: a sub-field that the query names is added to every
+     * index that has the flattened parent.
+     * TODO: remove this once that issue is fixed.
+     */
+    static List<Column> undoFlattenedSubfieldMoves(
+        List<CommandDescription> previousCommands,
+        CommandDescription command,
+        List<Column> previousColumns,
+        List<Column> columns
+    ) {
+        if (previousCommands == null || previousCommands.isEmpty()) {
+            return columns;
+        }
+        if (previousCommands.get(0).context().get(FromGenerator.SUBQUERY_COLUMNS) instanceof Map<?, ?> subqueryColumns) {
+            Map<String, Column> byName = new LinkedHashMap<>();
+            columns.forEach(c -> byName.put(c.name(), c));
+            // The previous columns in their previous order, then the ones the command appended
+            List<Column> restored = new ArrayList<>(columns.size());
+            for (Column previous : previousColumns) {
+                Column column = byName.remove(previous.name());
+                if (column == null) {
+                    return columns;
+                }
+                restored.add(column);
+            }
+            restored.addAll(byName.values());
+            if (restored.size() != columns.size()) {
+                return columns;
+            }
+
+            Set<String> flattened = columns.stream()
+                .filter(c -> "flattened".equals(c.type()))
+                .map(Column::name)
+                .collect(Collectors.toSet());
+            Set<String> moved = new HashSet<>();
+            for (int i = 0; i < columns.size(); i++) {
+                String name = columns.get(i).name();
+                if (subqueryColumns.containsKey(name)
+                    && mentionsColumn(command.commandString(), name)
+                    && followsFlattenedParent(columns, i, flattened)
+                    && followsFlattenedParent(restored, restored.indexOf(columns.get(i)), flattened) == false) {
+                    moved.add(name);
+                }
+            }
+            if (moved.isEmpty() == false && withoutNames(columns, moved).equals(withoutNames(restored, moved))) {
+                return restored;
+            }
+        }
+        return columns;
+    }
+
+    /** Whether {@code query} writes out the column {@code name}, and not only a longer name that starts or ends with it. */
+    public static boolean mentionsColumn(String query, String name) {
+        return Pattern.compile("(?<![\\w.@])" + Pattern.quote(name) + "(?![\\w.])").matcher(query).find();
+    }
+
+    /** Whether the column at {@code index} comes right after its flattened parent, or after other subfields of that parent. */
+    private static boolean followsFlattenedParent(List<Column> columns, int index, Set<String> flattened) {
+        String name = columns.get(index).name();
+        for (int dot = name.indexOf('.'); dot >= 0; dot = name.indexOf('.', dot + 1)) {
+            String parent = name.substring(0, dot);
+            if (flattened.contains(parent)) {
+                int i = index - 1;
+                while (i >= 0 && columns.get(i).name().startsWith(parent + ".")) {
+                    i--;
+                }
+                if (i >= 0 && columns.get(i).name().equals(parent)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static List<Column> withoutNames(List<Column> columns, Set<String> excluded) {
+        return columns.stream().filter(c -> excluded.contains(c.name()) == false).toList();
     }
 
     /**

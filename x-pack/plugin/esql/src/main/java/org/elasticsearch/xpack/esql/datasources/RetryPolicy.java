@@ -287,9 +287,16 @@ class RetryPolicy {
      * <b>Non-throttle arm:</b> attempt count is the primary bound; the time budget is a secondary check.
      */
     RetryDecision decide(Throwable e, int attempt, long startNanos) {
+        return decide(e, attempt, startNanos, false);
+    }
+
+    RetryDecision decide(Throwable e, int attempt, long startNanos, boolean stopOnThrottle) {
         boolean isThrottle = isThrottlingError(e);
         boolean isTransient = isThrottle || isTransientStorageError(e);
         if (isTransient == false) {
+            return RetryDecision.GIVE_UP;
+        }
+        if (isThrottle && stopOnThrottle) {
             return RetryDecision.GIVE_UP;
         }
 
@@ -374,6 +381,17 @@ class RetryPolicy {
      */
     <T> T execute(IOSupplier<T> operation, String operationName, StoragePath path, Runnable onRetry, RetryTelemetry telemetry)
         throws IOException {
+        return execute(operation, operationName, path, onRetry, telemetry, false);
+    }
+
+    <T> T execute(
+        IOSupplier<T> operation,
+        String operationName,
+        StoragePath path,
+        Runnable onRetry,
+        RetryTelemetry telemetry,
+        boolean stopOnThrottle
+    ) throws IOException {
         if (maxRetries == 0 && throttleMaxRetries == 0) {
             // Retries disabled: run the operation once, but still fire the lifecycle so a terminal failure is
             // surfaced to telemetry (there was no backoff, so the cumulative stall is 0). Mirror the retry loop's
@@ -401,7 +419,7 @@ class RetryPolicy {
             } catch (IOException | ExternalUnavailableException e) {
                 // ExternalUnavailableException is an unchecked QlException (it maps to a 503), so it is caught
                 // explicitly alongside the checked transport IOExceptions; both flow through the one decision point.
-                RetryDecision decision = decide(e, attempt, startNanos);
+                RetryDecision decision = decide(e, attempt, startNanos, stopOnThrottle);
                 if (decision.retry() == false) {
                     telemetry.onGiveUp(e, totalBackoffMillis);
                     throw e;

@@ -56,8 +56,9 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Streams an {@code INTO} query's pages through one {@link EscfBulkWriter}. Each driver has
- * its own producer. The writer bounds the bulks in flight with the node's {@link EscfBulkService#defaultPolicy()} and
- * charges the query breaker and coordinating indexing pressure. Rows are written with {@code create} unless
+ * its own producer. The writer sends bulks of whole pages, bounded by the node's {@link EscfBulkService#defaultPolicy()}, except
+ * that a page much larger than a normal one is added in ranges of about a normal page. It charges the query breaker and
+ * coordinating indexing pressure. Rows are written with {@code create} unless
  * {@link IntoOptions#collisions()} is {@link IntoOptions.Collisions#REPLACE}, which overwrites the row with the same {@code _id} in the
  * shard that receives the write, so not one that custom routing put in another shard. A {@code _id} column sets each document's id
  * instead of being auto-generated in bulk indexing.
@@ -67,6 +68,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * silently lose data. A row whose {@code _id} already exists is handled by the {@linkplain IntoOptions#collisions() collisions
  * policy} and is never a refusal: {@code abort} fails the run, even when {@code keep_going} is set, {@code keep} leaves the
  * document and counts a version conflict, and {@code replace} overwrites it and counts an update.
+ * An async {@code STOP} sends nothing more: the rows not sent yet are dropped, the bulks in flight settle, and the run reports
+ * what they wrote.
  */
 public final class IntoPageWriter {
 
@@ -106,6 +109,8 @@ public final class IntoPageWriter {
         private final boolean writesToDataStream;
         @Nullable
         private final EscfBulkWriter writer;
+        /** The size of a normal page, which a page much larger than it is split to. */
+        private final long pageBytes;
         /** Position of the {@code _id} column in {@link #columns}, or {@code -1} when the destination assigns every id. */
         private final int idColumnPosition;
         private final DocWriteRequest.OpType opType;
@@ -130,7 +135,8 @@ public final class IntoPageWriter {
             List<Attribute> output,
             Indexing indexing,
             IntoOptions options,
-            boolean writesToDataStream
+            boolean writesToDataStream,
+            long pageBytes
         ) {
             return new Factory(
                 bulks,
@@ -141,7 +147,8 @@ public final class IntoPageWriter {
                 output.stream().map(Attribute::dataType).toList(),
                 indexing,
                 options,
-                writesToDataStream
+                writesToDataStream,
+                pageBytes
             );
         }
 
@@ -154,7 +161,8 @@ public final class IntoPageWriter {
             List<DataType> types,
             Indexing indexing,
             IntoOptions options,
-            boolean writesToDataStream
+            boolean writesToDataStream,
+            long pageBytes
         ) {
             this.destination = destination;
             this.columns = columns;
@@ -164,13 +172,25 @@ public final class IntoPageWriter {
             this.idColumnPosition = columns.indexOf(IdFieldMapper.NAME);
             this.collisions = options.collisions();
             this.opType = collisions.opType();
+            this.pageBytes = pageBytes;
             this.writer = indexing == Indexing.INDEX
-                ? bulks.newWriter(client, breaker, destination, bulks.defaultPolicy(), this::onResponse, this::onCapacity)
+                ? bulks.newWriter(
+                    client,
+                    breaker,
+                    destination,
+                    bulks.defaultPolicy().alignedToPages(pageBytes),
+                    this::onResponse,
+                    this::onCapacity
+                )
                 : null;
         }
 
         String destination() {
             return destination;
+        }
+
+        long pageBytes() {
+            return pageBytes;
         }
 
         public IntoPageWriter create(DriverContext driverContext) {
@@ -406,7 +426,18 @@ public final class IntoPageWriter {
     // The factory's counters are query-wide, so only one driver reports them; the merge step sums every driver's row.
     private final boolean reportsStats;
 
+    // The page that is split to ranges of about the target size, and the position of its next range. The driver thread slices and
+    // releases it, as the blocks belong to the driver's breaker, so the thread that wakes the writer only reads whether it is held.
+    @Nullable
+    private volatile Page splitting;
+    private int nextPosition;
+    private int rowsPerRange;
+
+    // Set by finish(), which completes once the page being split has been added, as its rows are sent through the producer.
+    private boolean finishing;
     private boolean finished;
+    // Set by an async STOP, on the thread that stops the query, and read by the driver.
+    private volatile boolean stopped;
     private boolean producerClosed;
     private final AtomicBoolean asyncAction = new AtomicBoolean();
     // null whenever no driver is blocked on this writer; allocated in isBlocked() and cleared in wake().
@@ -421,7 +452,38 @@ public final class IntoPageWriter {
         if (producer == null) {
             // Nothing is written, so there is nothing to settle.
             producerClosed = true;
+        } else {
+            driverContext.addStopHook(this::stop);
         }
+    }
+
+    /**
+     * An async {@code STOP}: nothing more is sent to the destination. The pages offered from now on are dropped, and so are the
+     * rows that were taken but not sent yet, so that the query can answer as soon as the bulks already in flight settle, with the
+     * statistics of the rows those wrote. What reaches this writer after a stop is also not what the query was asked to store,
+     * such as an aggregation over the rows that were read by then.
+     *
+     * <p>A write that has taken all its pages counts as cut too while its bulks have not settled, as the caller has to wait for
+     * their statistics.
+     *
+     * @return whether this cut a write that had not settled
+     */
+    private boolean stop() {
+        synchronized (this) {
+            if (stopped || (finished && sink.settled)) {
+                return false;
+            }
+            stopped = true;
+        }
+        // The writer is shared by the drivers of the node, which are all stopped
+        sink.writer.stop();
+        wake();
+        return true;
+    }
+
+    /** Whether an async {@code STOP} cut this write, which then has to be {@linkplain #finish() finished} without waiting for its input. */
+    boolean stopped() {
+        return stopped;
     }
 
     IntoStats stats() {
@@ -435,24 +497,98 @@ public final class IntoPageWriter {
     }
 
     public void consume(Page page) {
+        boolean held = false;
         try {
-            if (producer != null && page.getPositionCount() > 0 && sink.failure.get() == null) {
-                int[] rows = rowsWithValidIds(page);
-                if (rows == null || rows.length > 0) {
-                    if (asyncAction.compareAndSet(false, true)) {
-                        driverContext.addAsyncAction();
-                    }
-                    producer.add(
-                        new PageRows(page, sink.columns, sink.types, sink.destination, sink.idColumnPosition, sink.opType, rows),
-                        false
-                    );
-                    Exception failed = sink.writer.failure();
-                    if (failed != null) {
-                        throw ExceptionsHelper.convertToRuntime(sink.recordWriterFailure(failed));
-                    }
+            if (producer != null && stopped == false && page.getPositionCount() > 0 && sink.failure.get() == null) {
+                int rows = rowsPerRange(page);
+                if (rows < page.getPositionCount()) {
+                    held = true;
+                    split(page, rows);
+                } else {
+                    add(page);
                 }
             }
         } finally {
+            if (held == false) {
+                page.releaseBlocks();
+            }
+        }
+    }
+
+    /**
+     * How many rows of {@code page} make about a normal page, at least one, or all of them for a page that is not much larger than
+     * that, which is not split. The size of a row is the average of the page's, so uneven rows overshoot.
+     */
+    private int rowsPerRange(Page page) {
+        long bytes = page.ramBytesUsedByBlocks();
+        if (bytes <= 2 * sink.pageBytes) {
+            return page.getPositionCount();
+        }
+        return (int) Math.clamp((double) sink.pageBytes * page.getPositionCount() / bytes, 1, page.getPositionCount());
+    }
+
+    private void add(Page page) {
+        int[] rows = rowsWithValidIds(page);
+        if (rows == null || rows.length > 0) {
+            if (asyncAction.compareAndSet(false, true)) {
+                driverContext.addAsyncAction();
+            }
+            producer.add(new PageRows(page, sink.columns, sink.types, sink.destination, sink.idColumnPosition, sink.opType, rows), false);
+            Exception failed = sink.writer.failure();
+            if (failed != null) {
+                throw ExceptionsHelper.convertToRuntime(sink.recordWriterFailure(failed));
+            }
+        }
+    }
+
+    /**
+     * Holds {@code page} and adds its ranges while the producer has capacity, so that a large page does not queue all its rows ahead
+     * of the bulks in flight. The driver goes on with the rest when {@link #isBlocked()} is done.
+     */
+    private void split(Page page, int rows) {
+        assert splitting == null : "a page is held already";
+        splitting = page;
+        nextPosition = 0;
+        rowsPerRange = rows;
+        addRanges();
+    }
+
+    private void addRanges() {
+        try {
+            while (splitting != null) {
+                if (stopped || sink.failure.get() != null) {
+                    releaseSplitting();
+                } else if (producer.hasCapacity()) {
+                    addNextRange();
+                } else {
+                    return;
+                }
+            }
+        } catch (RuntimeException e) {
+            releaseSplitting();
+            throw e;
+        }
+    }
+
+    private void addNextRange() {
+        Page page = splitting;
+        int end = Math.min(page.getPositionCount(), nextPosition + rowsPerRange);
+        Page range = page.slice(nextPosition, end);
+        nextPosition = end;
+        try {
+            add(range);
+        } finally {
+            range.releaseBlocks();
+        }
+        if (nextPosition == page.getPositionCount()) {
+            releaseSplitting();
+        }
+    }
+
+    private void releaseSplitting() {
+        Page page = splitting;
+        if (page != null) {
+            splitting = null;
             page.releaseBlocks();
         }
     }
@@ -575,11 +711,23 @@ public final class IntoPageWriter {
     }
 
     public void finish() {
-        closeProducer();
-        wake(() -> finished = true);
+        finishing = true;
+        advance();
+    }
+
+    /** Adds the ranges of the held page that the producer has room for, and finishes once it has none. Runs on the driver thread. */
+    private void advance() {
+        addRanges();
+        if (finishing && splitting == null) {
+            closeProducer();
+            synchronized (this) {
+                finished = true;
+            }
+        }
     }
 
     public void close() {
+        releaseSplitting();
         // finish() keeps the async action until the bulks settle. A failure never calls finish().
         if (producerClosed == false) {
             // Closing without finish() means the driver failed or was cancelled, so drop the rows not sent yet instead of
@@ -603,7 +751,7 @@ public final class IntoPageWriter {
 
     private void settled() {
         releaseAsyncAction();
-        wake(() -> {});
+        wake();
     }
 
     private void releaseAsyncAction() {
@@ -613,13 +761,8 @@ public final class IntoPageWriter {
     }
 
     private void wake() {
-        wake(() -> {});
-    }
-
-    private void wake(Runnable change) {
         SubscribableListener<Void> release = null;
         synchronized (this) {
-            change.run();
             if (mayContinue()) {
                 release = waiting;
                 waiting = null;
@@ -630,14 +773,25 @@ public final class IntoPageWriter {
         }
     }
 
-    public synchronized IsBlockedResult isBlocked() {
-        if (mayContinue()) {
-            return Operator.NOT_BLOCKED;
+    /** Continues the held page, so it runs on the driver thread. It is blocked until the page is added and the writer may go on. */
+    public IsBlockedResult isBlocked() {
+        while (true) {
+            advance();
+            synchronized (this) {
+                boolean ready = mayContinue();
+                if (ready && splitting != null) {
+                    // the capacity came back after the ranges were added
+                    continue;
+                }
+                if (ready) {
+                    return Operator.NOT_BLOCKED;
+                }
+                if (waiting == null) {
+                    waiting = new SubscribableListener<>();
+                }
+                return new IsBlockedResult(waiting, "INTO " + sink.destination);
+            }
         }
-        if (waiting == null) {
-            waiting = new SubscribableListener<>();
-        }
-        return new IsBlockedResult(waiting, "INTO " + sink.destination);
     }
 
     private boolean mayContinue() {
@@ -647,7 +801,10 @@ public final class IntoPageWriter {
         if (producer == null) {
             return true;
         }
-        return finished ? sink.settled : producer.hasCapacity();
+        if (splitting != null) {
+            return stopped || sink.failure.get() != null || producer.hasCapacity();
+        }
+        return finished ? sink.settled : stopped || producer.hasCapacity();
     }
 
     public synchronized boolean isFinished() {

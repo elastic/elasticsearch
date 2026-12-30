@@ -12,6 +12,7 @@ package org.elasticsearch.rest.action.admin.cluster;
 import org.elasticsearch.action.ClusterStatsLevel;
 import org.elasticsearch.action.NodeStatsLevel;
 import org.elasticsearch.action.admin.cluster.node.stats.NodesStatsRequestParameters.Metric;
+import org.elasticsearch.action.admin.indices.stats.CommonStatsFlags;
 import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.rest.RestRequest;
@@ -25,6 +26,7 @@ import java.util.HashSet;
 import java.util.Set;
 
 import static org.hamcrest.CoreMatchers.containsString;
+import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.object.HasToString.hasToString;
 import static org.mockito.Mockito.mock;
 
@@ -35,6 +37,14 @@ public class RestNodesStatsActionTests extends ESTestCase {
     @Before
     public void initAction() throws Exception {
         action = new RestNodesStatsAction(() -> ProjectId.DEFAULT);
+    }
+
+    /**
+     * The coordination load of the indices is not a REST metric, so no index metric can ask for it.
+     */
+    public void testCoordinatorLoadIsNotAnIndexMetric() {
+        assertThat(RestNodesStatsAction.FLAGS.containsKey(null), equalTo(false));
+        assertThat(RestNodesStatsAction.FLAGS.size(), equalTo(CommonStatsFlags.Flag.values().length - 1));
     }
 
     public void testUnrecognizedMetric() {

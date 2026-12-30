@@ -118,8 +118,15 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
         return switch (randomInt(20)) {
             case 0, 1 -> createRandomDisjunction(depth, useScripts);
             case 2, 3 -> createRandomCombine(depth, useScripts);
+            case 4 -> createRandomBetween(depth, useScripts);
             default -> createRandomMatch(depth + 1, useScripts);
         };
+    }
+
+    static IntervalsSourceProvider.Between createRandomBetween(int depth, boolean useScripts) {
+        Integer start = randomBoolean() ? randomIntBetween(0, 50) : null;
+        Integer end = start == null || randomBoolean() ? randomIntBetween(start == null ? 0 : start, 100) : null;
+        return new IntervalsSourceProvider.Between(createRandomSource(depth + 1, useScripts), start, end);
     }
 
     static IntervalsSourceProvider.Disjunction createRandomDisjunction(int depth, boolean useScripts) {
@@ -524,6 +531,126 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
             )
         );
         assertEquals(expected, builder.toQuery(createSearchExecutionContext()));
+    }
+
+    public void testBetweenInterval() throws IOException {
+        String json = Strings.format("""
+            {
+              "intervals": {
+                "%s": {
+                  "between": {
+                    "end_position": 3,
+                    "intervals": {
+                      "match": {
+                        "query": "Hello world",
+                        "ordered": true
+                      }
+                    }
+                  }
+                }
+              }
+            }""", TEXT_FIELD_NAME);
+        IntervalQueryBuilder builder = (IntervalQueryBuilder) parseQuery(json);
+        Query expected = expectedQuery(
+            TEXT_FIELD_NAME,
+            new IntervalsSourceProvider.BetweenIntervalsSource(Intervals.ordered(Intervals.term("hello"), Intervals.term("world")), 0, 3)
+        );
+        assertEquals(expected, builder.toQuery(createSearchExecutionContext()));
+
+        // any rule can be restricted, and a restricted rule can be combined with others
+        json = Strings.format("""
+            {
+              "intervals": {
+                "%s": {
+                  "all_of": {
+                    "ordered": true,
+                    "intervals": [
+                      { "between": { "start_position": 2, "intervals": { "prefix": { "prefix": "hel" } } } },
+                      { "match": { "query": "world" } }
+                    ]
+                  }
+                }
+              }
+            }""", TEXT_FIELD_NAME);
+        builder = (IntervalQueryBuilder) parseQuery(json);
+        expected = expectedQuery(
+            TEXT_FIELD_NAME,
+            Intervals.ordered(
+                new IntervalsSourceProvider.BetweenIntervalsSource(
+                    Intervals.prefix(new BytesRef("hel"), IndexSearcher.getMaxClauseCount()),
+                    2,
+                    Integer.MAX_VALUE
+                ),
+                Intervals.term("world")
+            )
+        );
+        assertEquals(expected, builder.toQuery(createSearchExecutionContext()));
+
+        // a restricted rule can be a filter
+        json = Strings.format("""
+            {
+              "intervals": {
+                "%s": {
+                  "match": {
+                    "query": "world",
+                    "filter": {
+                      "contained_by": {
+                        "between": {
+                          "start_position": 1,
+                          "end_position": 5,
+                          "intervals": { "match": { "query": "hello world", "max_gaps": 2 } }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }""", TEXT_FIELD_NAME);
+        builder = (IntervalQueryBuilder) parseQuery(json);
+        expected = expectedQuery(
+            TEXT_FIELD_NAME,
+            Intervals.containedBy(
+                Intervals.term("world"),
+                new IntervalsSourceProvider.BetweenIntervalsSource(
+                    Intervals.maxgaps(2, Intervals.unordered(Intervals.term("hello"), Intervals.term("world"))),
+                    1,
+                    5
+                )
+            )
+        );
+        assertEquals(expected, builder.toQuery(createSearchExecutionContext()));
+    }
+
+    public void testBetweenIntervalParsing() {
+        assertBetweenParseError(
+            "{ \"intervals\": { \"match\": { \"query\": \"hello\" } } }",
+            "[between] requires at least one of [start_position] and [end_position]"
+        );
+        assertBetweenParseError("{ \"end_position\": 2 }", "[intervals]");
+        int negative = randomIntBetween(-10, -1);
+        assertBetweenParseError(
+            "{ \"start_position\": " + negative + ", \"intervals\": { \"match\": { \"query\": \"hello\" } } }",
+            "[start_position] of the [between] rule must be >= 0, got [" + negative + "]"
+        );
+        assertBetweenParseError(
+            "{ \"end_position\": " + negative + ", \"intervals\": { \"match\": { \"query\": \"hello\" } } }",
+            "[end_position] of the [between] rule must be >= 0, got [" + negative + "]"
+        );
+        assertBetweenParseError(
+            "{ \"start_position\": 3, \"end_position\": 2, \"intervals\": { \"match\": { \"query\": \"hello\" } } }",
+            "[end_position] of the [between] rule must be >= [start_position], got [2] and [3]"
+        );
+    }
+
+    private void assertBetweenParseError(String between, String expectedMessage) {
+        String json = Strings.format("""
+            { "intervals": { "%s": { "between": %s } } }""", TEXT_FIELD_NAME, between);
+        Exception e = expectThrows(Exception.class, () -> parseQuery(json));
+        StringBuilder messages = new StringBuilder();
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            messages.append(t.getMessage()).append('\n');
+        }
+        assertThat(messages.toString(), containsString(expectedMessage));
     }
 
     public void testNonIndexedFields() throws IOException {
@@ -1311,6 +1438,35 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
     }
 
     /**
+     * A variable-width alternative only expands the combinations it is part of, see
+     * https://github.com/elastic/elasticsearch/issues/170860. The fixed-width alternatives make 2 x 1 grouped
+     * combinations, and the variable-width one adds 1 x 2, rather than expanding everything into 4 x 2. With a single
+     * fixed-width alternative on its side, the other side stays grouped: 1 x 1 + 1 x 2 rather than 2 x 2.
+     */
+    public void testVariableWidthAlternativeOnlyExpandsItsOwnCombinations() throws IOException {
+        IntervalsSourceProvider variable = new IntervalsSourceProvider.Combine(List.of(phrase("opec"), phrase("quota")), false, 2, null);
+        IntervalsSourceProvider right = anyOf(phrase("central bank"), phrase("interest rate"));
+        SearchExecutionContext context = createSearchExecutionContext();
+        TextFamilyFieldType fieldType = textFieldType(context);
+        IntervalsSourceProvider bothSides = new IntervalsSourceProvider.Combine(
+            List.of(anyOf(phrase("oil"), phrase("crude oil"), phrase("natural gas"), variable), right),
+            false,
+            9,
+            null
+        );
+        assertEquals(8, bothSides.getUngroupedSource(context, fieldType).pullUpDisjunctions().size());
+        assertEquals(4, bothSides.getSource(context, fieldType).pullUpDisjunctions().size());
+        IntervalsSourceProvider oneSide = new IntervalsSourceProvider.Combine(
+            List.of(anyOf(phrase("oil"), variable), right),
+            false,
+            9,
+            null
+        );
+        assertEquals(4, oneSide.getUngroupedSource(context, fieldType).pullUpDisjunctions().size());
+        assertEquals(3, oneSide.getSource(context, fieldType).pullUpDisjunctions().size());
+    }
+
+    /**
      * A nested {@code any_of}, also when wrapped in a single-child {@code all_of}, must build the same source as the
      * flat one, so that an unordered {@code all_of} over them deduplicates them and needs separate intervals, as it
      * did before alternatives were grouped by width.
@@ -1372,6 +1528,27 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
         String text = "prefix red apple marker green pear pie";
         // in a phrase
         assertMatches(block(phrase("prefix"), redOrGreenPie), text);
+        // as an alternative next to grouped ones, also twice, it is not expanded either, so only [4,6] follows "prefix",
+        // 3 gaps away
+        for (IntervalsSourceProvider beans : List.of(
+            anyOf(phrase("black bean"), phrase("white bean"), redOrGreenPie),
+            anyOf(phrase("black bean"), phrase("white bean"), redOrGreenPie, redOrGreenPie)
+        )) {
+            assertMatches(new IntervalsSourceProvider.Combine(List.of(phrase("prefix"), beans), true, 1, null), text, 0);
+        }
+        // two occurrences of "red apple" count as 4 positions, so [1,6] has 2 gaps, which "prefix" adds to
+        IntervalsSourceProvider twice = new IntervalsSourceProvider.Combine(
+            List.of(phrase("red apple"), phrase("red apple")),
+            true,
+            -1,
+            null
+        );
+        IntervalsSourceProvider beans = anyOf(phrase("black bean"), phrase("white bean"), twice);
+        assertMatches(
+            new IntervalsSourceProvider.Combine(List.of(phrase("prefix"), beans), true, 1, null),
+            "prefix red apple x x red apple",
+            0
+        );
         // filtered by what it contains
         IntervalsSourceProvider.IntervalFilter containing = new IntervalsSourceProvider.IntervalFilter(marker, "containing");
         assertMatches(new IntervalsSourceProvider.Combine(List.of(group, pie), true, -1, containing), text);
@@ -1436,6 +1613,9 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
             TextFamilyFieldType fieldType = textFieldType(context);
             assertEquals(4, inBatches.getUngroupedSource(context, fieldType).pullUpDisjunctions().size());
             assertNotNull(block(x, whole).getSource(context, fieldType));
+            // a variable-width alternative is only expanded in a combination that needs it
+            IntervalsSourceProvider near = new IntervalsSourceProvider.Combine(List.of(anyOf(ab, cd), endings), false, 2, null);
+            assertNotNull(anyOf(near, x).getSource(context, fieldType));
             for (IntervalsSourceProvider query : List.of(
                 new IntervalsSourceProvider.Combine(List.of(whole, inBatches), false, -1, null),
                 new IntervalsSourceProvider.Combine(List.of(x, whole), true, 1, null)

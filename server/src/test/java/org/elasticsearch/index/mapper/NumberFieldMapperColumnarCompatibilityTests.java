@@ -207,7 +207,14 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
         assertColumnarMatchesXContent(
             mapping(b -> b.startObject(FIELD).field("type", "double").endObject()),
             columnarSettings(),
-            batch("double from long", 1L, doc("d1", 1L, "{\"f\":5}"), doc("d2", 2L, "{}"), doc("d3", 3L, "{\"f\":-100}"))
+            batch("double from long", 1L, doc("d1", 1L, "{\"f\":5}"), doc("d2", 2L, "{}"), doc("d3", 3L, "{\"f\":-100}")),
+            batch(
+                "double from spelled double and long",
+                1L,
+                doc("d1", 1L, "{\"f\":1.50}"),
+                doc("d2", 2L, "{\"f\":5}"),
+                doc("d3", 3L, "{\"f\":2e0}")
+            )
         );
     }
 

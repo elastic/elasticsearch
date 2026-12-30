@@ -195,13 +195,20 @@ public class SubqueryJoinParserTests extends AbstractStatementParserTests {
 
     /**
      * {@code LEFT JOIN} is a join on a subquery, not a {@code LOOKUP JOIN}, so a {@code LOOKUP JOIN} qualifier doesn't parse.
-     * {@code RIGHT JOIN} is still rejected.
      */
     public void testLeftJoinIsNotLookupJoin() {
         assumeDevVersion();
         expectError("FROM left | LEFT JOIN right AS r ON key", "mismatched input 'AS'");
-        expectError("FROM left | RIGHT JOIN right ON key", "only LOOKUP JOIN available, RIGHT JOIN unsupported at the moment");
-        expectError("FROM left | RIGHT JOIN (FROM right) ON key", "mismatched input '('");
+    }
+
+    /** All RIGHT JOIN forms should point to the unsupported command, regardless of the target. */
+    public void testRightJoinIsUnsupported() {
+        assumeDevVersion();
+        String error = "line 1:13: RIGHT JOIN unsupported at the moment";
+        expectError("FROM left | RIGHT JOIN right ON key", error);
+        expectError("FROM left | RIGHT JOIN (FROM right) ON key", error);
+        expectError("FROM left | RIGHT OUTER JOIN right ON key", error);
+        expectError("FROM left | RIGHT OUTER JOIN (FROM right) ON key", error);
     }
 
     /**

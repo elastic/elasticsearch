@@ -18,6 +18,7 @@ import org.elasticsearch.xcontent.DeprecationHandler;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xcontent.XContentString;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.support.MapXContentParser;
 
@@ -64,6 +65,26 @@ public class KeyValueWriterTests extends ESTestCase {
         writer.writeNullField("n");
         assertKvEquals("""
             {"i":42,"l":10000000000,"d":1.5,"s":"hello","t":true,"f":false,"n":null}""", writer.toBytes());
+    }
+
+    public void testDoubleFieldWithLexicalForm() throws IOException {
+        KeyValueWriter writer = KeyValueWriter.forObjectPayload();
+        writer.writeDoubleField("plain", 1.5, null);
+        byte[] spelling = "1.50".getBytes(UTF_8);
+        writer.writeDoubleField("spelled", 1.5, new XContentString.UTF8Bytes(spelling, 0, spelling.length));
+        byte[] bytes = writer.toBytes();
+        // identical to what the parser path packs for the same spellings
+        assertKvEquals("""
+            {"plain":1.5,"spelled":1.50}""", bytes);
+        KeyValueReader reader = new KeyValueReader(bytes);
+        assertTrue(reader.next());
+        assertEquals(SourceValueType.DOUBLE, reader.type());
+        assertEquals(1.5, reader.doubleValue(), 0.0);
+        assertTrue(reader.next());
+        assertEquals(SourceValueType.DOUBLE_TEXT, reader.type());
+        assertEquals(1.5, reader.doubleValue(), 0.0);
+        assertEquals("1.50", reader.stringValue());
+        assertFalse(reader.next());
     }
 
     public void testNestedObjectField() throws IOException {

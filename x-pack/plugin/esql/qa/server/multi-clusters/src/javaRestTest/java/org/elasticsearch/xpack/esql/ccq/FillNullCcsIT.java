@@ -163,20 +163,33 @@ public class FillNullCcsIT extends ESRestTestCase {
     public void testMixedTypeFieldWithStarIsLeftUnchanged() throws IOException {
         // The query keeps mixed in its output: a column that a later command drops is never resolved, so FILLNULL would not
         // see it to report it. Every other kept column is a keyword, which DEFAULT can fill, so the warning names mixed and
-        // nothing else. The filled "" in local_only for l2 and both remote rows proves ON * did run.
-        // A coordinator that predates the warning (the oldToNew BWC run) leaves mixed unchanged without one.
+        // nothing else. The filled "" in local_only for l2 and both remote rows proves ON * did run. The message depends on the
+        // coordinator version: mixed is an unsupported type conflict that no value can fill, so a coordinator that separates the
+        // advice reports it without "provide an explicit value"; one that reports unsupported columns but predates that split still
+        // adds the advice; and one that predates reporting them at all leaves mixed unchanged without any warning.
+        boolean adviceOnlyWhenFillable = hasCapabilities(
+            adminClient(),
+            List.of(EsqlCapabilities.Cap.FILLNULL_DEFAULT_ADVICE_ONLY_WHEN_FILLABLE.capabilityName())
+        );
         boolean reportsUnsupported = hasCapabilities(
             adminClient(),
             List.of(EsqlCapabilities.Cap.FILLNULL_REPORTS_UNSUPPORTED_COLUMNS.capabilityName())
         );
-        AssertWarnings warnings = reportsUnsupported
-            ? new AssertWarnings.ExactStrings(
+        AssertWarnings warnings;
+        if (adviceOnlyWhenFillable) {
+            warnings = new AssertWarnings.ExactStrings(
+                List.of("Line 2:3: [FILLNULL] the following fields cannot be filled with any value and were left unchanged: [mixed]")
+            );
+        } else if (reportsUnsupported) {
+            warnings = new AssertWarnings.ExactStrings(
                 List.of(
                     "Line 2:3: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: "
                         + "[mixed]; provide an explicit value"
                 )
-            )
-            : new AssertWarnings.NoWarnings();
+            );
+        } else {
+            warnings = new AssertWarnings.NoWarnings();
+        }
         Map<String, Object> result = runEsql(Strings.format("""
             FROM %s,*:%s
             | FILLNULL DEFAULT ON *

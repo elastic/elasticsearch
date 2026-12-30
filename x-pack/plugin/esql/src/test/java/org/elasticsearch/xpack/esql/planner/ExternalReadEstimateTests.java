@@ -47,16 +47,16 @@ public class ExternalReadEstimateTests extends ESTestCase {
 
     public void testNoExternalSourceReturnsZero() {
         LocalSourceExec local = new LocalSourceExec(Source.EMPTY, List.of(attr()), EmptyLocalSupplier.EMPTY);
-        assertThat(ExternalReadEstimate.of(local, pragmas(4), Settings.EMPTY), equalTo(0L));
+        assertThat(ExternalReadEstimate.of(local, pragmas(4), Settings.EMPTY, false), equalTo(0L));
     }
 
     public void testSplitCountAndConcurrencyScaleEstimate() {
         ExternalSourceExec oneSplit = source(splits(1));
         ExternalSourceExec manySplits = source(splits(8));
 
-        long singleEstimate = ExternalReadEstimate.of(oneSplit, pragmas(4), Settings.EMPTY);
-        long manyLowConcurrency = ExternalReadEstimate.of(manySplits, pragmas(2), Settings.EMPTY);
-        long manyHighConcurrency = ExternalReadEstimate.of(manySplits, pragmas(4), Settings.EMPTY);
+        long singleEstimate = ExternalReadEstimate.of(oneSplit, pragmas(4), Settings.EMPTY, false);
+        long manyLowConcurrency = ExternalReadEstimate.of(manySplits, pragmas(2), Settings.EMPTY, false);
+        long manyHighConcurrency = ExternalReadEstimate.of(manySplits, pragmas(4), Settings.EMPTY, false);
 
         // Even a single split can be subdivided across the per-reader open-segment window.
         long expectedSingle = 10L * LocalExecutionPlanner.EXTERNAL_SOURCE_PAGE_BYTES_BUDGET
@@ -83,10 +83,10 @@ public class ExternalReadEstimateTests extends ESTestCase {
         );
 
         QueryPragmas p = pragmas(4);
-        long fullEstimate = ExternalReadEstimate.of(fullScan, p, Settings.EMPTY);
-        long limitEstimate = ExternalReadEstimate.of(pushedLimit, p, Settings.EMPTY);
-        long pushedFilterLimitEstimate = ExternalReadEstimate.of(pushedFilterLimit, p, Settings.EMPTY);
-        long observedLimitEstimate = ExternalReadEstimate.of(observedLimitOverFilter, p, Settings.EMPTY);
+        long fullEstimate = ExternalReadEstimate.of(fullScan, p, Settings.EMPTY, false);
+        long limitEstimate = ExternalReadEstimate.of(pushedLimit, p, Settings.EMPTY, false);
+        long pushedFilterLimitEstimate = ExternalReadEstimate.of(pushedFilterLimit, p, Settings.EMPTY, false);
+        long observedLimitEstimate = ExternalReadEstimate.of(observedLimitOverFilter, p, Settings.EMPTY, false);
 
         assertThat(limitEstimate, lessThan(fullEstimate));
         // Pushed limit 100 reduces drivers to 1, buffer pages to 2, and skips parallel parsing (1 open segment).
@@ -117,7 +117,7 @@ public class ExternalReadEstimateTests extends ESTestCase {
         ExternalSourceExec pagedReducing = source(List.of()).withListingContinuation(
             new ListingContinuation(seed, new ListingResume("tok-1", 0, 0)).withReducing(true)
         );
-        long estimate = ExternalReadEstimate.of(pagedReducing, pragmas(3), Settings.EMPTY);
+        long estimate = ExternalReadEstimate.of(pagedReducing, pragmas(3), Settings.EMPTY, false);
         // 3 drivers, 10 buffer pages each, and refill feeds all 3 drivers up to the per-reader segment window.
         assertThat(
             estimate,
@@ -126,13 +126,19 @@ public class ExternalReadEstimateTests extends ESTestCase {
                     * SourceOperatorContext.DEFAULT_MAX_CONCURRENT_OPEN_SEGMENTS * ExternalReadEstimate.FOOTER_ALLOWANCE_BYTES
             )
         );
+        // Remote dynamic pull starts taskConcurrency drivers even with zero initial splits and no continuation.
+        ExternalSourceExec dynamicWorker = source(List.of());
+        assertThat(ExternalReadEstimate.of(dynamicWorker, pragmas(3), Settings.EMPTY, true), equalTo(estimate));
     }
 
     public void testEstimateCappedAtMaxEstimateBytes() {
         int manyDrivers = 64;
         int manySplits = manyDrivers * SourceOperatorContext.DEFAULT_MAX_CONCURRENT_OPEN_SEGMENTS * 2;
         ExternalSourceExec huge = source(splits(manySplits));
-        assertThat(ExternalReadEstimate.of(huge, pragmas(manyDrivers), Settings.EMPTY), equalTo(ExternalReadEstimate.MAX_ESTIMATE_BYTES));
+        assertThat(
+            ExternalReadEstimate.of(huge, pragmas(manyDrivers), Settings.EMPTY, false),
+            equalTo(ExternalReadEstimate.MAX_ESTIMATE_BYTES)
+        );
     }
 
     public void testNonDefaultMaxConcurrentOpenSegmentsPragmaScalesFooterWindow() {
@@ -149,11 +155,11 @@ public class ExternalReadEstimateTests extends ESTestCase {
         QueryPragmas highCap = pragmas(2, 6);
         long fullBufferBytes = 2L * 10L * LocalExecutionPlanner.EXTERNAL_SOURCE_PAGE_BYTES_BUDGET;
         assertThat(
-            ExternalReadEstimate.of(fullScan, lowCap, Settings.EMPTY),
+            ExternalReadEstimate.of(fullScan, lowCap, Settings.EMPTY, false),
             equalTo(fullBufferBytes + 2L * ExternalReadEstimate.FOOTER_ALLOWANCE_BYTES)
         );
         assertThat(
-            ExternalReadEstimate.of(fullScan, highCap, Settings.EMPTY),
+            ExternalReadEstimate.of(fullScan, highCap, Settings.EMPTY, false),
             equalTo(fullBufferBytes + 12L * ExternalReadEstimate.FOOTER_ALLOWANCE_BYTES)
         );
 
@@ -161,11 +167,11 @@ public class ExternalReadEstimateTests extends ESTestCase {
         // 8.
         long filteredBufferBytes = 4L * 10L * LocalExecutionPlanner.EXTERNAL_SOURCE_PAGE_BYTES_BUDGET;
         assertThat(
-            ExternalReadEstimate.of(observedFilteredLimit, pragmas(4, 1), Settings.EMPTY),
+            ExternalReadEstimate.of(observedFilteredLimit, pragmas(4, 1), Settings.EMPTY, false),
             equalTo(filteredBufferBytes + 4L * ExternalReadEstimate.FOOTER_ALLOWANCE_BYTES)
         );
         assertThat(
-            ExternalReadEstimate.of(observedFilteredLimit, pragmas(4, 8), Settings.EMPTY),
+            ExternalReadEstimate.of(observedFilteredLimit, pragmas(4, 8), Settings.EMPTY, false),
             equalTo(
                 filteredBufferBytes + 4L * AsyncExternalSourceOperatorFactory.FILTERED_LIMIT_SEGMENT_WINDOW
                     * ExternalReadEstimate.FOOTER_ALLOWANCE_BYTES

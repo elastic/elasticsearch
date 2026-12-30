@@ -796,4 +796,42 @@ public class DataSourceUsageAccumulatorTests extends ESTestCase {
         );
         assertNull(ExternalSourceMetrics.NOOP.usageAccumulator());
     }
+
+    public void testWarmingCountersAndPopulate() {
+        DataSourceUsageAccumulator acc = new DataSourceUsageAccumulator();
+        acc.recordWarmingEntry(DataSourceUsageAccumulator.WARMING_ENTRY_LISTING, 2L);
+        acc.recordWarmingEntry(DataSourceUsageAccumulator.WARMING_ENTRY_FOOTER_BYTES, 5L);
+        acc.recordWarmingEntry(DataSourceUsageAccumulator.WARMING_ENTRY_PARSED_FOOTER, 4L);
+        acc.recordWarmingEntry(DataSourceUsageAccumulator.WARMING_ENTRY_SCHEMA, 1L);
+        acc.recordWarmingEntry(DataSourceUsageAccumulator.WARMING_ENTRY_LISTING, -3L);
+        acc.recordWarmingRun(4096L, 7L, 25L);
+        acc.recordWarmingRun(-10L, -2L, -1L);
+        acc.recordWarmingAborted(DataSourceUsageAccumulator.WARMING_ABORT_DISABLED);
+        acc.recordWarmingAborted(DataSourceUsageAccumulator.WARMING_ABORT_DATASET_CLOSED);
+        acc.recordWarmingAborted(DataSourceUsageAccumulator.WARMING_ABORT_BUDGET);
+        acc.recordWarmingAborted(DataSourceUsageAccumulator.WARMING_ABORT_BREAKER);
+        acc.recordWarmingAborted(DataSourceUsageAccumulator.WARMING_ABORT_TTL);
+        acc.recordWarmingAborted(DataSourceUsageAccumulator.WARMING_ABORT_ERROR);
+
+        expectThrows(IllegalArgumentException.class, () -> acc.recordWarmingEntry(-1, 1L));
+        expectThrows(IllegalArgumentException.class, () -> acc.recordWarmingEntry(DataSourceUsageAccumulator.WARMING_ENTRY_COUNT, 1L));
+        expectThrows(IllegalArgumentException.class, () -> acc.recordWarmingAborted(-1));
+        expectThrows(IllegalArgumentException.class, () -> acc.recordWarmingAborted(DataSourceUsageAccumulator.WARMING_ABORT_COUNT));
+
+        Counters counters = new Counters();
+        DataSourceCounters.populate(acc, counters);
+        assertThat(counters.get("datasources.warming.entries.total.listing"), equalTo(2L));
+        assertThat(counters.get("datasources.warming.entries.total.footer_bytes"), equalTo(5L));
+        assertThat(counters.get("datasources.warming.entries.total.parsed_footer"), equalTo(4L));
+        assertThat(counters.get("datasources.warming.entries.total.schema"), equalTo(1L));
+        assertThat(counters.get("datasources.warming.bytes_read.total"), equalTo(4096L));
+        assertThat(counters.get("datasources.warming.requests.total"), equalTo(7L));
+        assertThat(counters.get("datasources.warming.duration_ms.total"), equalTo(25L));
+        assertThat(counters.get("datasources.warming.aborted.total.disabled"), equalTo(1L));
+        assertThat(counters.get("datasources.warming.aborted.total.dataset_closed"), equalTo(1L));
+        assertThat(counters.get("datasources.warming.aborted.total.budget"), equalTo(1L));
+        assertThat(counters.get("datasources.warming.aborted.total.breaker"), equalTo(1L));
+        assertThat(counters.get("datasources.warming.aborted.total.ttl"), equalTo(1L));
+        assertThat(counters.get("datasources.warming.aborted.total.error"), equalTo(1L));
+    }
 }

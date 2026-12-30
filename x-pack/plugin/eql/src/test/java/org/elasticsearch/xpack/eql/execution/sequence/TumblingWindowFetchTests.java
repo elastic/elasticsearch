@@ -10,6 +10,7 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.search.SearchHit;
@@ -32,6 +33,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.elasticsearch.index.query.QueryBuilders.matchAllQuery;
 
@@ -186,6 +188,44 @@ public class TumblingWindowFetchTests extends ESTestCase {
         assertNotEquals(onShard0, onShard1);
         assertEquals(onShard0, new HitReference("logs", "e", new EventDocReference(SHARD, 7)));
         assertTrue(onShard0.ramBytesUsed() > new HitReference("logs", "e").ramBytesUsed());
+    }
+
+    public void testFetchedSequencesTakeTheChargeOfTheFetchedHits() {
+        Releasable charge = () -> {};
+        QueryClient client = new FetchStepQueryClient() {
+            @Override
+            public Releasable takeFetchCharge() {
+                return charge;
+            }
+        };
+
+        Payload payload = window(client, new boolean[] { false, false }, false, true).sequencesFromFetch(
+            completed(sequence("k", "1", "2")),
+            List.of(List.of(new SearchHit(1, "k"), new SearchHit(2, "k-2")))
+        );
+
+        assertEquals(1, payload.values().size());
+        assertSame(charge, payload.takeFetchCharge());
+    }
+
+    public void testSequencesDroppedByAMissedFetchLeaveTheChargeToTheClient() {
+        AtomicBoolean taken = new AtomicBoolean();
+        QueryClient client = new FetchStepQueryClient() {
+            @Override
+            public Releasable takeFetchCharge() {
+                taken.set(true);
+                return () -> {};
+            }
+        };
+
+        Payload payload = window(client, new boolean[] { false, false }, false, false).sequencesFromFetch(
+            completed(sequence("kept", "1", "2"), sequence("lost", "3", "4")),
+            List.of(List.of(new SearchHit(1, "kept"), new SearchHit(2, "kept-2")), Arrays.asList(new SearchHit(3, "lost"), null))
+        );
+
+        assertEquals(0, payload.values().size());
+        assertNull(payload.takeFetchCharge());
+        assertFalse(taken.get());
     }
 
     private static QueryClient externalPointInTimeClient() {

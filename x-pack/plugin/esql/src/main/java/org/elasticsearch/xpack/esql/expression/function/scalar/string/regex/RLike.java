@@ -14,6 +14,7 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.index.query.RegexpFlag;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -188,7 +189,8 @@ public class RLike extends RegexMatch<RLikePattern> implements AnyNullIsNull {
         return FieldValueQueries.textFamily(fieldType)
             .regexpLikeQuery(
                 pattern().asJavaRegex(),
-                RegExp.ALL,
+                // The regexp query's default flags, so ~ is the complement operator, as on the other RLIKE paths
+                RegexpFlag.ALL.value(),
                 caseInsensitive() ? RegExp.CASE_INSENSITIVE : 0,
                 Operations.DEFAULT_DETERMINIZE_WORK_LIMIT,
                 constantScoreRewrite,

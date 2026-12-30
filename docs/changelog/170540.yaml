@@ -1,6 +1,0 @@
-pr: 170540
-issues:
-  - 170539
-area: Machine Learning
-type: bug
-summary: Keep writing anomaly detection result input fields that are under `event.*`

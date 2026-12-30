@@ -28,6 +28,23 @@ public class ExpansionRequestTests extends ESTestCase {
         assertTrue(request.produces("orders.items.qty"));
         assertFalse(request.produces("orders.items.price"));
         assertFalse(request.produces("orders.id"));
+        // A name below the list is covered whether it is read or not; a name that only starts the same way is not.
+        assertTrue(request.covers("orders.items"));
+        assertTrue(request.covers("orders.items.price"));
+        assertFalse(request.covers("orders.items2"));
+        assertFalse(request.covers("orders.id"));
+    }
+
+    public void testReadingKeepsTheNamedChildren() {
+        DatasetField price = DatasetField.value("price", DataType.DOUBLE, true);
+        ExpansionRequest request = ExpansionRequest.of(listOf(Map.of("qty", QTY, "price", price)));
+        String list = request.column();
+        ExpansionRequest some = request.reading(List.of(list + ".qty", "other"));
+        assertEquals(List.of(list + ".qty"), List.copyOf(some.children().keySet()));
+        ExpansionRequest none = request.reading(List.of());
+        assertEquals(list, none.column());
+        assertTrue(none.children().isEmpty());
+        assertEquals(2, request.children().size());
     }
 
     /** As for a count. */

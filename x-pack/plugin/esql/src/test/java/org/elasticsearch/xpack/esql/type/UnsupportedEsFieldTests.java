@@ -40,4 +40,13 @@ public class UnsupportedEsFieldTests extends AbstractEsFieldTypeTests<Unsupporte
         }
         return new UnsupportedEsField(name, originalTypes, inherited, properties);
     }
+
+    public void testTheParentOfNestedObjectsOnAnOlderNodeIsACollection() {
+        assertTrue(new UnsupportedEsField("items", List.of("nested")).isCollection());
+        assertFalse(new UnsupportedEsField("shape", List.of("geo_shape")).isCollection());
+        // a column that is nested in one subquery and a value in another is a type conflict
+        assertFalse(new UnsupportedEsField("items", List.of("nested", "keyword")).isCollection());
+        // a field under an unsupported parent inherits its types, and is no parent itself
+        assertFalse(new UnsupportedEsField("items.qty", List.of("nested"), "items", Map.of()).isCollection());
+    }
 }

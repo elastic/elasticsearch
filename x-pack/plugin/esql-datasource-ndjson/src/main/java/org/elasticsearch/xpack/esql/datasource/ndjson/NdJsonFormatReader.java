@@ -41,6 +41,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
+import org.elasticsearch.xpack.esql.datasources.spi.TextObjectCheck;
 import org.elasticsearch.xpack.esql.datasources.spi.WidenedColumn;
 import org.elasticsearch.xpack.esql.datasources.spi.WithinFileWideningWarnings;
 
@@ -49,6 +50,7 @@ import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PushbackInputStream;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -393,6 +395,7 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
         List<DatasetField> attributes,
         StorageObject object,
         boolean skipFirstLine,
+        boolean firstSplit,
         Consumer<String> warningSink,
         int maxRecordBytes
     ) throws IOException {
@@ -406,7 +409,11 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
         InputStream stream = openForSchemaInference(object, skipFirstLine, schemaSampleBytes);
         boolean drain = false;
         try {
-            CountingInputStream counted = new CountingInputStream(stream);
+            CountingInputStream counted = new CountingInputStream(
+                firstSplit
+                    ? TextObjectCheck.require(stream, StandardCharsets.UTF_8, object.path(), "NDJSON", schemaSampleBytes, "", false)
+                    : stream
+            );
             InputStream limited = Streams.limitStream(counted, schemaSampleBytes);
             List<NdJsonSchemaInferrer.Widening> widenings = new ArrayList<>();
             NdJsonSchemaInferrer.SampledSchema sampled = NdJsonSchemaInferrer.inferSampledSchema(
@@ -638,7 +645,9 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
         // A failure aborts it: the rest of the range is not part of the sample.
         boolean drain = false;
         try {
-            CountingInputStream counted = new CountingInputStream(stream);
+            CountingInputStream counted = new CountingInputStream(
+                TextObjectCheck.require(stream, StandardCharsets.UTF_8, object.path(), "NDJSON", schemaSampleBytes, "", false)
+            );
             InputStream limited = Streams.limitStream(counted, schemaSampleBytes);
             List<NdJsonSchemaInferrer.Widening> widenings = new ArrayList<>();
             NdJsonSchemaInferrer.SampledSchema sampled = NdJsonSchemaInferrer.inferSampledSchema(
@@ -790,10 +799,17 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
         //
         // A bound schema is used as given. It must NOT be supplemented by inferring here: this method is
         // handed storage that may be a single-use stream, and opening it again for inference both breaks
-        // that contract and re-reads the file on every chunk. Whoever owns the file's leading bytes resolves
-        // any facts the projection does not carry before the read starts.
+        // that contract and re-reads the file on every chunk. Non-empty planner-bound reads skip per-file
+        // inference altogether, and only the projected columns are decoded.
         List<DatasetField> effectiveSchema = context.readSchema() == null
-            ? inferSchemaIfNeeded(resolvedSchema, object, skipFirstLine, context.informationalWarningSink(), context.maxRecordBytes())
+            ? inferSchemaIfNeeded(
+                resolvedSchema,
+                object,
+                skipFirstLine,
+                context.firstSplit(),
+                context.informationalWarningSink(),
+                context.maxRecordBytes()
+            )
             : mergeBoundWithProjection(context.readSchema(), resolvedSchema);
         // Whole-file read: first + last split, no parallel slicing. See CsvFormatReader.read for the
         // rationale. mtime is pinned here at open-time so a mid-scan file replacement cannot pair a
@@ -832,6 +848,7 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
             context.rowLimit(),
             blockFactory,
             skipFirstLine,
+            context.firstSplit(),
             trimLastPartialLine,
             effectiveSchema,
             errorPolicy,

@@ -1,7 +1,7 @@
 {
   "security.query_role": {
     "documentation": {
-      "url": "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-query-role",
+      "url": "https://www.elastic.co/docs/api/elasticsearch/operation/operation-security-query-role",
       "description": "Find roles with a query"
     },
     "stability": "stable",

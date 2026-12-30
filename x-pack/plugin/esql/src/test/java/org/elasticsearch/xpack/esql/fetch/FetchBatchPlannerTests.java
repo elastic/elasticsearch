@@ -19,6 +19,7 @@ import org.elasticsearch.search.internal.ShardSearchContextId;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -38,7 +39,7 @@ public class FetchBatchPlannerTests extends ComputeTestCase {
             page(new Ref(N1_S0, 0, 4), new Ref(N1_S1, 0, 7), new Ref(N1_S0, 1, 2))
         );
         try {
-            FetchBatchPlanner.Batch batch = FetchBatchPlanner.plan(pages, 0);
+            FetchBatchPlanner.Batch batch = FetchBatchPlanner.plan(pages, 0, true);
 
             assertThat(batch.nodes().stream().map(FetchBatchPlanner.NodeBatch::nodeId).toList(), equalTo(List.of("n2", "n1")));
             FetchBatchPlanner.NodeBatch n1 = batch.nodes().get(1);
@@ -66,11 +67,26 @@ public class FetchBatchPlannerTests extends ComputeTestCase {
     public void testEveryNodeFreesTheContextsOfItsRequest() {
         List<Page> pages = List.of(page(new Ref(N1_S0, 0, 1), new Ref(N1_S1, 0, 2)), page(new Ref(N2_S2, 0, 3), new Ref(N1_S0, 0, 4)));
         try {
-            FetchBatchPlanner.Batch batch = FetchBatchPlanner.plan(pages, 0);
+            FetchBatchPlanner.Batch batch = FetchBatchPlanner.plan(pages, 0, true);
 
             List<FetchRequest.ShardDocs> shards = batch.nodes().stream().flatMap(node -> node.shards().stream()).toList();
             assertThat(shards.stream().map(FetchRequest.ShardDocs::contextId).distinct().count(), equalTo((long) shards.size()));
             assertThat(shards.stream().map(FetchRequest.ShardDocs::freeAfterFetch).toList(), equalTo(List.of(true, true, true)));
+        } finally {
+            pages.forEach(Page::releaseBlocks);
+        }
+    }
+
+    /**
+     * The readers of a query's snapshot stay open until the query ends, so no node frees them after the fetch.
+     */
+    public void testNoNodeFreesTheReadersOfTheQuerySnapshot() {
+        List<Page> pages = List.of(page(new Ref(N1_S0, 0, 1), new Ref(N1_S1, 0, 2)), page(new Ref(N2_S2, 0, 3)));
+        try {
+            FetchBatchPlanner.Batch batch = FetchBatchPlanner.plan(pages, 0, false);
+
+            List<FetchRequest.ShardDocs> shards = batch.nodes().stream().flatMap(node -> node.shards().stream()).toList();
+            assertThat(shards.stream().map(FetchRequest.ShardDocs::freeAfterFetch).toList(), equalTo(List.of(false, false, false)));
         } finally {
             pages.forEach(Page::releaseBlocks);
         }
@@ -82,7 +98,7 @@ public class FetchBatchPlannerTests extends ComputeTestCase {
     public void testAsksForADocumentOnce() {
         List<Page> pages = List.of(page(new Ref(N1_S0, 1, 3), new Ref(N1_S0, 1, 3), new Ref(N1_S0, 0, 8)));
         try {
-            FetchBatchPlanner.Batch batch = FetchBatchPlanner.plan(pages, 0);
+            FetchBatchPlanner.Batch batch = FetchBatchPlanner.plan(pages, 0, true);
 
             assertShard(batch.nodes().getFirst().shards().getFirst(), new int[] { 0, 1 }, new int[] { 8, 3 });
             assertThat(batch.responseRows(), equalTo(new int[] { 1, 1, 0 }));
@@ -99,7 +115,7 @@ public class FetchBatchPlannerTests extends ComputeTestCase {
         int maxDoc = Integer.MAX_VALUE - 1;
         List<Page> pages = List.of(page(new Ref(N1_S0, 70_000, 0), new Ref(N1_S0, 1, maxDoc), new Ref(N1_S0, 2, 0), new Ref(N1_S0, 1, 5)));
         try {
-            FetchBatchPlanner.Batch batch = FetchBatchPlanner.plan(pages, 0);
+            FetchBatchPlanner.Batch batch = FetchBatchPlanner.plan(pages, 0, true);
 
             assertShard(batch.nodes().getFirst().shards().getFirst(), new int[] { 1, 1, 2, 70_000 }, new int[] { 5, maxDoc, 0, 0 });
             assertThat(batch.responseRows(), equalTo(new int[] { 3, 1, 2, 0 }));
@@ -111,7 +127,7 @@ public class FetchBatchPlannerTests extends ComputeTestCase {
     public void testEmptyCutAsksForNothing() {
         List<Page> pages = List.of(page());
         try {
-            FetchBatchPlanner.Batch batch = FetchBatchPlanner.plan(pages, 0);
+            FetchBatchPlanner.Batch batch = FetchBatchPlanner.plan(pages, 0, true);
             assertThat(batch.nodes(), equalTo(List.of()));
             assertThat(batch.responseRows().length, equalTo(0));
         } finally {
@@ -127,7 +143,7 @@ public class FetchBatchPlannerTests extends ComputeTestCase {
         List<Ref> rows = new ArrayList<>();
         List<Page> pages = randomCut(origins, rows);
         try {
-            FetchBatchPlanner.Batch batch = FetchBatchPlanner.plan(pages, 0);
+            FetchBatchPlanner.Batch batch = FetchBatchPlanner.plan(pages, 0, true);
 
             List<Ref> responses = responses(batch, origins);
             assertThat("each document once", responses.stream().distinct().count(), equalTo((long) responses.size()));
@@ -143,7 +159,10 @@ public class FetchBatchPlannerTests extends ComputeTestCase {
         BlockFactory blockFactory = blockFactory();
         Page page = new Page(blockFactory.newConstantIntBlockWith(1, 2));
         try {
-            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> FetchBatchPlanner.plan(List.of(page), 0));
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> FetchBatchPlanner.plan(List.of(page), 0, randomBoolean())
+            );
             assertThat(e.getMessage(), containsString("expected documents that left their node in channel [0]"));
         } finally {
             page.releaseBlocks();
@@ -160,7 +179,10 @@ public class FetchBatchPlannerTests extends ComputeTestCase {
             page = new Page(builder.appendShard(0).appendSegment(0).appendDoc(0).build());
         }
         try {
-            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> FetchBatchPlanner.plan(List.of(page), 0));
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> FetchBatchPlanner.plan(List.of(page), 0, randomBoolean())
+            );
             assertThat(e.getMessage(), containsString("expected documents that left their node in channel [0]"));
         } finally {
             page.releaseBlocks();
@@ -248,5 +270,35 @@ public class FetchBatchPlannerTests extends ComputeTestCase {
             new ShardId("index", "uuid", between(0, 10)),
             new ShardSearchContextId(randomAlphaOfLength(6), randomNonNegativeLong())
         );
+    }
+
+    /**
+     * Without the responses of a cluster, its rows read nothing, and the others read the rows the remaining responses hold.
+     */
+    public void testResponseRowsWithoutTheResponsesOfACluster() {
+        FetchBatchPlanner.Batch batch = new FetchBatchPlanner.Batch(
+            List.of(node("remote", 2), node("", 3), node("remote", 1), node("other", 2)),
+            // the rows of the cut, in an order of their own
+            new int[] { 5, 0, 4, 7, 2, 1, 6, 3, 4 },
+            true
+        );
+        assertThat(batch.responseRowsWithout(Set.of("remote")), equalTo(new int[] { -1, -1, 2, 4, 0, -1, 3, 1, 2 }));
+        assertThat(batch.responseRowsWithout(Set.of("", "other")), equalTo(new int[] { 2, 0, -1, -1, -1, 1, -1, -1, -1 }));
+        assertThat(batch.responseRowsWithout(Set.of()), equalTo(batch.responseRows()));
+    }
+
+    private static FetchBatchPlanner.NodeBatch node(String clusterAlias, int docs) {
+        int[] ids = new int[docs];
+        for (int d = 0; d < docs; d++) {
+            ids[d] = d;
+        }
+        FetchRequest.ShardDocs shard = new FetchRequest.ShardDocs(
+            new ShardId("index", "uuid", 0),
+            new ShardSearchContextId("session", 1),
+            false,
+            new int[docs],
+            ids
+        );
+        return new FetchBatchPlanner.NodeBatch(clusterAlias, "node", List.of(shard));
     }
 }

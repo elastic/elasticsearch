@@ -37,6 +37,14 @@ public class BinaryShapeDocValuesField extends CustomDocValuesField {
         this.centroidCalculator.add(geometry);
     }
 
+    /**
+     * True once a geometry with tessellated fields was added. Without any, there is no triangle tree to encode, so the
+     * field must not be written.
+     */
+    public boolean hasFields() {
+        return fields.isEmpty() == false;
+    }
+
     @Override
     public BytesRef binaryValue() {
         try {

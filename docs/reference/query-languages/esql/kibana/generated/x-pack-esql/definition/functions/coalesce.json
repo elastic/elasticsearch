@@ -146,6 +146,24 @@
       "params" : [
         {
           "name" : "first",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Expression to evaluate."
+        },
+        {
+          "name" : "rest",
+          "type" : "double",
+          "optional" : true,
+          "description" : "Other expression to evaluate."
+        }
+      ],
+      "variadic" : true,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "first",
           "type" : "double_range",
           "optional" : false,
           "description" : "Expression to evaluate."

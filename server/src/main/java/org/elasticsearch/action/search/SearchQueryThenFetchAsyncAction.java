@@ -153,6 +153,11 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
             trackTotalHitsUpTo,
             super.buildShardSearchRequest(shardIt, listener.requestIndex)
         );
+        // if we already received a search result we can inform the shard that it
+        // can return a null response if the request rewrites to match none rather
+        // than creating an empty response in the search thread pool.
+        // Note that, we have to disable this shortcut for queries that create a context (scroll and search context).
+        request.canReturnNullResponseIfMatchNoDocs(hasShardResponse() && request.scroll() == null);
         getSearchTransport().sendExecuteQuery(connection, request, getTask(), listener);
     }
 
@@ -333,6 +338,7 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
         private final int totalShards;
         private final long absoluteStartMillis;
         private final String localClusterAlias;
+        private final boolean enableShardResultsSkipRequest;
 
         // package-private for testing
         NodeQueryRequest(SearchRequest searchRequest, int totalShards, long absoluteStartMillis, String localClusterAlias) {
@@ -342,6 +348,8 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
             this.totalShards = totalShards;
             this.absoluteStartMillis = absoluteStartMillis;
             this.localClusterAlias = localClusterAlias;
+            // Coordinators always rebuild the ShardSearchRequest, so data nodes omit it from shard results.
+            this.enableShardResultsSkipRequest = true;
         }
 
         private NodeQueryRequest(StreamInput in) throws IOException {
@@ -352,6 +360,19 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
             this.totalShards = in.readVInt();
             this.absoluteStartMillis = in.readLong();
             this.localClusterAlias = in.readOptionalString();
+            if (in.getTransportVersion().supports(ShardSearchRequest.SHARD_RESULTS_SKIP_SHARD_SEARCH_REQUEST)) {
+                // Data nodes adapt their response, hence skip including the shard search request in their results whenever possible,
+                // depending on the version of the coordinating node. This can't be a simple version check though, because it needs
+                // to account for the cross-cluster scenario where the shard request / response is proxied via a node that supports
+                // the feature back to a coordinating node that does not. The version of the channel that the data node writes the
+                // response back to supports the feature, but the coordinating node that originated the request does not set the flag
+                // if it is on an older version that does not support rebuilding the shard search request from its own data.
+                // Batched execution requires the flag to be set to NodeQueryRequest, as the shard search requests are created on the
+                // data nodes for each shard upon receiving the batch request.
+                this.enableShardResultsSkipRequest = in.readBoolean();
+            } else {
+                this.enableShardResultsSkipRequest = false;
+            }
         }
 
         @Override
@@ -368,6 +389,9 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
             out.writeVInt(totalShards);
             out.writeLong(absoluteStartMillis);
             out.writeOptionalString(localClusterAlias);
+            if (out.getTransportVersion().supports(ShardSearchRequest.SHARD_RESULTS_SKIP_SHARD_SEARCH_REQUEST)) {
+                out.writeBoolean(enableShardResultsSkipRequest);
+            }
         }
 
         @Override
@@ -675,7 +699,8 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
     }
 
     /**
-     * Builds an request for the initial search phase.
+     * Builds a shard search request for the query phase on each data node, upon receiving
+     * a {@link NodeQueryRequest} from the coordinating node.
      *
      * @param shardIndex the index of the shard that is used in the coordinator node to
      *                   tiebreak results with identical sort values
@@ -692,7 +717,8 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
         SearchRequest searchRequest,
         int totalShardCount,
         long absoluteStartMillis,
-        boolean hasResponse
+        boolean hasResponse,
+        boolean enableShardResultsSkipRequest
     ) {
         ShardSearchRequest shardRequest = new ShardSearchRequest(
             originalIndices,
@@ -705,7 +731,8 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
             absoluteStartMillis,
             clusterAlias,
             searchContextId,
-            searchContextKeepAlive
+            searchContextKeepAlive,
+            enableShardResultsSkipRequest
         );
         // if we already received a search result we can inform the shard that it
         // can return a null response if the request rewrites to match none rather
@@ -743,7 +770,8 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
                             searchRequest,
                             nodeQueryRequest.totalShards,
                             nodeQueryRequest.absoluteStartMillis,
-                            state.hasResponse.getAcquire()
+                            state.hasResponse.getAcquire(),
+                            nodeQueryRequest.enableShardResultsSkipRequest
                         )
                     ),
                     state.task,

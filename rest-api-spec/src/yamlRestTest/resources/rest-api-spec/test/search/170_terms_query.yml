@@ -56,6 +56,13 @@
 
 ---
 "Terms lookup repeated across many bool clauses is bounded by max_terms_count":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_search
+          capabilities: [ terms_lookup_values_cap ]
+      reason: The terms lookups of a request are counted together against index.max_terms_count.
   - do:
       indices.create:
           index: lookup_test_index
@@ -82,7 +89,7 @@
               - '{"index": {"_index": "lookup_test_index", "_id": "u3"}}'
               - '{"user": "u3", "followers": ["u1"]}'
 
-  # Several identical lookup clauses that resolve within the limit return the same result as a single clause.
+  # A lookup clause that resolves within the limit.
   - do:
       search:
           rest_total_hits_as_int: true
@@ -92,10 +99,23 @@
               bool:
                 should:
                   - terms: { user: { index: lookup_test_index, id: within_limit, path: followers } }
-                  - terms: { user: { index: lookup_test_index, id: within_limit, path: followers } }
-                  - terms: { user: { index: lookup_test_index, id: within_limit, path: followers } }
-                  - terms: { user: { index: lookup_test_index, id: within_limit, path: followers } }
   - match: { hits.total: 2 }
+
+  # Every clause counts its own values, even one that looks up the same document as another, since each clause keeps its own
+  # copy of the values. Identical clauses that each resolve within the limit, but go over it together, are rejected.
+  - do:
+      catch: bad_request
+      search:
+          rest_total_hits_as_int: true
+          index: lookup_test_index
+          body:
+            query:
+              bool:
+                should:
+                  - terms: { user: { index: lookup_test_index, id: within_limit, path: followers } }
+                  - terms: { user: { index: lookup_test_index, id: within_limit, path: followers } }
+  - match: { error.root_cause.0.type: illegal_argument_exception }
+  - match: { error.root_cause.0.reason: "/.*fetched.by.the.terms.lookups.of.the.request.has.exceeded.the.allowed.maximum.of..2.*/" }
 
   # The same lookup repeated across many clauses, resolving above the limit, is rejected rather than expanded per clause.
   - do:

@@ -249,7 +249,8 @@ public class CanMatchNodeRequest extends TransportRequest implements IndicesRequ
             r.keepAlive,
             r.waitForCheckpoint,
             waitForCheckpointsTimeout,
-            false
+            false,
+            true
         );
         shardSearchRequest.setParentTask(getParentTask());
         return shardSearchRequest;

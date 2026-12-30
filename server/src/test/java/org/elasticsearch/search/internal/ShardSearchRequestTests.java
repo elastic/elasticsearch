@@ -47,11 +47,13 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import static org.elasticsearch.common.bytes.BytesReferenceTestUtils.equalBytes;
 import static org.elasticsearch.index.query.AbstractQueryBuilder.parseTopLevelQuery;
 import static org.elasticsearch.index.query.QueryBuilders.termQuery;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
@@ -113,7 +115,8 @@ public class ShardSearchRequestTests extends AbstractSearchTestCase {
             Math.abs(randomLong()),
             randomAlphaOfLengthBetween(3, 10),
             shardSearchContextId,
-            keepAlive
+            keepAlive,
+            randomBoolean()
         );
         req.canReturnNullResponseIfMatchNoDocs(randomBoolean());
         if (randomBoolean()) {
@@ -189,7 +192,8 @@ public class ShardSearchRequestTests extends AbstractSearchTestCase {
         assertEquals(orig.indexBoost(), copy.indexBoost(), 0.0f);
         assertEquals(orig.getClusterAlias(), copy.getClusterAlias());
         assertEquals(orig.allowPartialSearchResults(), copy.allowPartialSearchResults());
-        assertEquals(orig.canReturnNullResponseIfMatchNoDocs(), orig.canReturnNullResponseIfMatchNoDocs());
+        assertEquals(orig.canReturnNullResponseIfMatchNoDocs(), copy.canReturnNullResponseIfMatchNoDocs());
+        assertEquals(orig.enableShardResultsSkipRequest(), copy.enableShardResultsSkipRequest());
     }
 
     public static CompressedXContent filter(QueryBuilder filterBuilder) throws IOException {
@@ -218,6 +222,44 @@ public class ShardSearchRequestTests extends AbstractSearchTestCase {
                 return parseTopLevelQuery(parser);
             }
         }, indexMetadata, aliasNames);
+    }
+
+    public void testEnableShardResultsSkipRequestBwcSerialization() throws Exception {
+        ShardId shardId = new ShardId("index", "uuid", 0);
+        SearchRequest searchRequest = new SearchRequest().allowPartialSearchResults(true);
+        ShardSearchRequest request = new ShardSearchRequest(
+            new OriginalIndices(searchRequest),
+            searchRequest,
+            shardId,
+            0,
+            1,
+            AliasFilter.EMPTY,
+            1.0f,
+            randomNonNegativeLong(),
+            null,
+            null,
+            null,
+            true
+        );
+        assertTrue(request.enableShardResultsSkipRequest());
+
+        // At pre-feature transport version the flag is not serialized and reads back as false,
+        // meaning an old data node will include the SSR in its result (expected old behaviour).
+        TransportVersion preFeatureVersion = TransportVersionUtils.randomVersionNotSupporting(
+            random(),
+            ShardSearchRequest.SHARD_RESULTS_SKIP_SHARD_SEARCH_REQUEST
+        );
+        ShardSearchRequest deserializedOld = copyWriteable(request, namedWriteableRegistry, ShardSearchRequest::new, preFeatureVersion);
+        assertFalse(deserializedOld.enableShardResultsSkipRequest());
+
+        // At current transport version the flag is serialized faithfully.
+        ShardSearchRequest deserializedCurrent = copyWriteable(
+            request,
+            namedWriteableRegistry,
+            ShardSearchRequest::new,
+            TransportVersion.current()
+        );
+        assertTrue(deserializedCurrent.enableShardResultsSkipRequest());
     }
 
     public void testChannelVersion() throws Exception {
@@ -274,5 +316,21 @@ public class ShardSearchRequestTests extends AbstractSearchTestCase {
         out.setTransportVersion(TransportVersions.V_8_3_0);
         Exception e = expectThrows(IllegalArgumentException.class, () -> shardRequest.writeTo(out));
         assertEquals(e.getMessage(), "force_synthetic_source is not supported before 8.4.0");
+    }
+
+    /**
+     * The key is the SHA-256 digest of what the request and its differentiator write, so what the differentiator writes changes it.
+     */
+    public void testCacheKeyDigestsWhatIsWritten() throws IOException {
+        ShardSearchRequest request = createShardSearchRequest();
+        var key = request.cacheKey(null);
+        assertThat(key.length(), equalTo(32));
+        assertThat(request.cacheKey(null), equalBytes(key));
+        assertThat(request.cacheKey((r, out) -> {}), equalBytes(key));
+
+        String written = randomAlphaOfLength(10);
+        var differentiated = request.cacheKey((r, out) -> out.writeString(written));
+        assertThat(differentiated, not(equalBytes(key)));
+        assertThat(request.cacheKey((r, out) -> out.writeString(written)), equalBytes(differentiated));
     }
 }

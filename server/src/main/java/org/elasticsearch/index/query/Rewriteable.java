@@ -11,6 +11,7 @@ package org.elasticsearch.index.query;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 
@@ -85,7 +86,14 @@ public interface Rewriteable<T> {
      * {@link #rewriteAndFetch(Rewriteable, QueryRewriteContext, Executor, ActionListener)} instead.
      */
     static <T extends Rewriteable<T>> void rewriteAndFetch(T original, QueryRewriteContext context, ActionListener<T> rewriteResponse) {
-        rewriteAndFetch(original, context, rewriteResponse, 0);
+        // The values that lookups resolve stay charged at least until the rewrite completes, see LookupReservation
+        final LookupReservation lookups = context.lookupReservation();
+        if (lookups == null) {
+            rewriteAndFetch(original, context, rewriteResponse, 0);
+        } else {
+            Releasable hold = lookups.hold();
+            rewriteAndFetch(original, context, ActionListener.runBefore(rewriteResponse, hold::close), 0);
+        }
     }
 
     /**
@@ -109,7 +117,7 @@ public interface Rewriteable<T> {
         // Thread context is passed as null, meaning the listener will execute in the thread context
         // of the completing thread rather than capturing the caller's context. This is consistent
         // with the behavior of rewriteAndFetch(original, context, listener)
-        SubscribableListener.<T>newForked(l -> rewriteAndFetch(original, context, l, 0))
+        SubscribableListener.<T>newForked(l -> rewriteAndFetch(original, context, l))
             .addListener(rewriteResponse, Objects.requireNonNull(responseExecutor), null);
     }
 

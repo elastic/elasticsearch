@@ -57,6 +57,8 @@ public final class SearchCapabilities {
     private static final String HIGHLIGHT_MAX_ANALYZED_OFFSET_DEFAULT = "highlight_max_analyzed_offset_default";
     /** A composite aggregation with a non-positive {@code size} is rejected with a 400 instead of failing with an NPE. */
     private static final String COMPOSITE_AGG_REJECTS_NON_POSITIVE_SIZE = "composite_agg_rejects_non_positive_size";
+    /** The {@code terms} lookups of a request fetch at most {@code index.max_terms_count} values together. */
+    private static final String TERMS_LOOKUP_VALUES_CAP = "terms_lookup_values_cap";
 
     public static final Set<String> CAPABILITIES;
     static {
@@ -83,6 +85,7 @@ public final class SearchCapabilities {
         capabilities.add(REJECT_INVALID_REVERSE_NESTING);
         capabilities.add(HIGHLIGHT_MAX_ANALYZED_OFFSET_DEFAULT);
         capabilities.add(COMPOSITE_AGG_REJECTS_NON_POSITIVE_SIZE);
+        capabilities.add(TERMS_LOOKUP_VALUES_CAP);
         CAPABILITIES = Set.copyOf(capabilities);
     }
 }

@@ -1,0 +1,5 @@
+area: Machine Learning
+issues: []
+pr: 170800
+summary: Add `max_tokens` task setting to OpenAI chat completion endpoints
+type: enhancement

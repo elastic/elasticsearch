@@ -171,6 +171,7 @@ public class TransportUpdateInferenceModelAction extends TransportMasterNodeActi
                 validateConsumedUpdateSettings(service.get(), serviceName, newServiceSettingsMap, newTaskSettingsMap);
 
                 Model mergedParsedModel = service.get().buildModelFromConfigAndSecrets(mergedModelConfigurations, mergedModelSecrets);
+                TaskSettingsClusterSupport.ensureAllNodesSupportTaskSettings(mergedParsedModel, state);
                 if (mergedParsedModel.equals(existingParsedModel)) {
                     // if there are no changes to the model, return early without updating
                     listener.onResponse(true);

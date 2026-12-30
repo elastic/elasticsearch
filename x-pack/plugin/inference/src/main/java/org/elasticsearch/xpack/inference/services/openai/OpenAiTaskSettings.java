@@ -91,6 +91,8 @@ public abstract class OpenAiTaskSettings<T extends OpenAiTaskSettings<T>> implem
             builder.field(HEADERS, taskSettings.headers());
         }
 
+        addAdditionalFields(builder);
+
         builder.endObject();
 
         return builder;
@@ -117,6 +119,12 @@ public abstract class OpenAiTaskSettings<T extends OpenAiTaskSettings<T>> implem
         var headersToUse = updatedSettings.headers() == null ? taskSettings.headers() : updatedSettings.headers();
         return create(userToUse, headersToUse);
     }
+
+    /**
+     * Hook for subclasses that carry settings beyond {@code user} and {@code headers}. Called from within the task settings object
+     * written by {@link #toXContent}.
+     */
+    protected void addAdditionalFields(XContentBuilder builder) throws IOException {}
 
     protected abstract T create(@Nullable String user, @Nullable Map<String, String> headers);
 

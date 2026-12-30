@@ -50,6 +50,8 @@ public final class FramedRunLayout {
     public static final int KIND_PAGE = 1;
     public static final int KIND_VALUE = 2;
     public static final int KIND_SLICE = 3;
+    /** Rows sorted by their key, in frames of many rows: {@link SortedRunWriter}. */
+    public static final int KIND_SORTED = 4;
 
     private FramedRunLayout() {}
 

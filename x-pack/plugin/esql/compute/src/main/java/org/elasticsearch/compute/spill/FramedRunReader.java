@@ -41,6 +41,20 @@ public final class FramedRunReader implements Releasable {
 
     private static final int INDEX_BLOCK_ENTRIES = 4096;
     private static final int INDEX_CACHE_BLOCKS = 4;
+    /** What a decoded index entry is charged: its offset, length and partition. */
+    private static final int INDEX_ENTRY_CHARGE = Integer.BYTES + Long.BYTES + Integer.BYTES;
+
+    /**
+     * The most a reader of a one-partition run of {@code records} records holds for its index at once: the cached blocks
+     * and the one inserted before the oldest is evicted, the raw bytes of a block being decoded, and the directory with
+     * its raw bytes. For callers that budget several open readers; the read window and the records copied out are theirs
+     * to add.
+     */
+    public static long indexBytesHeld(long records) {
+        long cached = Math.min(records, (long) (INDEX_CACHE_BLOCKS + 1) * INDEX_BLOCK_ENTRIES);
+        long loading = Math.min(records, INDEX_BLOCK_ENTRIES);
+        return cached * INDEX_ENTRY_CHARGE + loading * FramedRunLayout.INDEX_ENTRY_BYTES + 2L * FramedRunLayout.DIRECTORY_ENTRY_BYTES;
+    }
 
     private final String name;
     private final SpillObject object;
@@ -393,7 +407,7 @@ public final class FramedRunReader implements Releasable {
         long bytes = (long) entries * FramedRunLayout.INDEX_ENTRY_BYTES;
         readFully(object, at, bytes, breaker, listener.delegateFailureAndWrap((l, raw) -> {
             IndexBlock block;
-            long charge = (long) entries * (Integer.BYTES + Long.BYTES + Integer.BYTES);
+            long charge = (long) entries * INDEX_ENTRY_CHARGE;
             try (raw) {
                 breaker.addEstimateBytesAndMaybeBreak(charge, "spill run index block");
                 try {

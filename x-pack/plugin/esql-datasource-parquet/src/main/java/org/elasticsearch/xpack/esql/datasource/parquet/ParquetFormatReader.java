@@ -347,6 +347,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return footerBytes;
     }
 
+    /** Total weight of the cached split ranges. Test assertions only. */
+    long splitRangesWeightBytesForTests() {
+        return splitRanges.weightBytes();
+    }
+
     @Override
     public double maxCacheFillRatio() {
         double max = fillRatio(footerBytes.weightBytes(), footerBytes.maxWeightBytes());

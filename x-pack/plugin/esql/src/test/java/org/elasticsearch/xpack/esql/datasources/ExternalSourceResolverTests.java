@@ -9975,6 +9975,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
         assertEquals("the probe must retain every file's entry", files, probe.count());
         assertEquals("every entry must weigh the same as the anchor that sizes admission", 0L, probe.weightBytes() % files);
         assertEquals("a warm re-resolve must read no file", 0L, probe.warmReads());
+        assertWideGathers(probe, files, 0, 2);
         long entryBytes = probe.weightBytes() / files;
         long bareBytes = SchemaCacheEntry.from(new SimpleSourceMetadata(wideSchema(columns), "parquet", PREFIX + "part-0000.parquet"))
             .estimatedBytes();
@@ -9990,22 +9991,43 @@ public class ExternalSourceResolverTests extends ESTestCase {
         );
 
         // The schema slice is a fifth of esql.external.cache.size; the budget assertions keep that share honest.
-        WideFanOut refused = wideFanOut(columns, files, (files * entryBytes - 1) * 5, false);
+        WideFanOut refused = wideFanOut(columns, files, (files * entryBytes - 1) * 5, true);
         assertEquals(files * entryBytes - 1, refused.budgetBytes());
         assertEquals("one byte under the boundary the fan-out is refused", 1L, refused.refused());
         assertEquals(0L, refused.count());
+        // union_by_name needs every file, so a refused gather never stops early: the warm pass, refused again, reads them all.
+        assertEquals("a refused fan-out leaves nothing for a warm re-resolve", files, refused.warmReads());
+        assertWideGathers(refused, files, 2, 2);
         WideFanOut admitted = wideFanOut(columns, files, files * entryBytes * 5, false);
         assertEquals(files * entryBytes, admitted.budgetBytes());
         assertEquals("exactly at the boundary the fan-out is admitted", 0L, admitted.refused());
         assertEquals(files, admitted.count());
+        assertWideGathers(admitted, files, 0, 1);
+    }
+
+    /** Every gather resolves every file, from storage or the schema cache, and each refusal reaches the node registry. */
+    private static void assertWideGathers(WideFanOut fanOut, int files, long refusals, int gathers) {
+        assertEquals("refusals on the node registry", refusals, fanOut.meteredRefusals());
+        assertEquals("files resolved per gather", Collections.nCopies(gathers, (long) files), fanOut.meteredFilesResolved());
     }
 
     private static List<DatasetField> wideSchema(int columns) {
         return IntStream.range(0, columns).mapToObj(c -> attr(String.format(Locale.ROOT, "c%03d", c), DataType.LONG)).toList();
     }
 
-    /** {@link #wideFanOut} outcome; cache figures are taken after the cold pass, {@code warmReads} is -1 when not run. */
-    private record WideFanOut(long warmReads, long count, long weightBytes, long refused, long budgetBytes) {}
+    /**
+     * {@link #wideFanOut} outcome; cache figures are taken after the cold pass, {@code warmReads} is -1 when not run. The
+     * node metrics ({@code meteredRefusals}, {@code meteredFilesResolved}: one sample per gather) span both passes.
+     */
+    private record WideFanOut(
+        long warmReads,
+        long count,
+        long weightBytes,
+        long refused,
+        long budgetBytes,
+        long meteredRefusals,
+        List<Long> meteredFilesResolved
+    ) {}
 
     /**
      * Cold (and optionally warm) union_by_name resolve of {@code files} zero-padded, equal-sized Parquet-stub files
@@ -10067,19 +10089,24 @@ public class ExternalSourceResolverTests extends ESTestCase {
             .put("esql.external.cache.enabled", true)
             .put("esql.external.cache.listing.ttl", "30s")
             .build();
+        RecordingMeterRegistry meterRegistry = new RecordingMeterRegistry();
         try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(settings)) {
             ExternalSourceResolver resolver = createResolverWithReader(
                 new StubStorageProvider(Map.of(PREFIX, listing), schemas),
                 reader,
-                cacheService
+                cacheService,
+                Settings.EMPTY,
+                meterRegistry
             );
             Map<String, Object> config = configFor(FormatReader.SchemaResolution.UNION_BY_NAME);
-            resolveWide(resolver, config);
+            assertWideRowCount(resolveWide(resolver, config), files);
             Map<String, Object> stats = cacheService.usageStats();
             long warmReads = -1;
             if (warm) {
                 reads.set(0);
-                Map<String, Object> warmStats = resolveWide(resolver, config).metadata().sourceMetadata();
+                ExternalSourceResolution.ResolvedSource warmSource = resolveWide(resolver, config);
+                assertWideRowCount(warmSource, files);
+                Map<String, Object> warmStats = warmSource.metadata().sourceMetadata();
                 for (DatasetField field : schema) {
                     String name = field.name();
                     assertEquals(name + " warm minimum", 1L, warmStats.get(SourceStatisticsSerializer.columnMinKey(name)));
@@ -10092,9 +10119,16 @@ public class ExternalSourceResolverTests extends ESTestCase {
                 ((Number) stats.get("schema_cache.count")).longValue(),
                 ((Number) stats.get("schema_cache.weight_bytes")).longValue(),
                 ((Number) stats.get("schema_fan_out.refused")).longValue(),
-                ((Number) stats.get("schema_budget_bytes")).longValue()
+                ((Number) stats.get("schema_budget_bytes")).longValue(),
+                ndFanOutRefusals(meterRegistry),
+                ndFilesResolved(meterRegistry).stream().map(Measurement::getLong).toList()
             );
         }
+    }
+
+    /** {@code COUNT(*)} folds from the per-file row counts (100 each), whether or not the fan-out was admitted. */
+    private static void assertWideRowCount(ExternalSourceResolution.ResolvedSource source, int files) {
+        assertEquals(100L * files, source.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
     }
 
     private ExternalSourceResolution.ResolvedSource resolveWide(ExternalSourceResolver resolver, Map<String, Object> config)
@@ -13111,6 +13145,16 @@ public class ExternalSourceResolverTests extends ESTestCase {
         ExternalSourceCacheService cacheService,
         Settings settings
     ) {
+        return createResolverWithReader(storageProvider, formatReader, cacheService, settings, null);
+    }
+
+    private ExternalSourceResolver createResolverWithReader(
+        StorageProvider storageProvider,
+        FormatReader formatReader,
+        ExternalSourceCacheService cacheService,
+        Settings settings,
+        @Nullable MeterRegistry meterRegistry
+    ) {
         DataSourcePlugin plugin = new DataSourcePlugin() {
             @Override
             public Set<String> supportedSchemes() {
@@ -13142,7 +13186,11 @@ public class ExternalSourceResolverTests extends ESTestCase {
             blockFactory,
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
             new DataSourceCredentials(ENCRYPTION_SERVICE),
-            () -> false
+            () -> false,
+            null,
+            null,
+            null,
+            meterRegistry
         );
 
         return new ExternalSourceResolver(EsExecutors.DIRECT_EXECUTOR_SERVICE, module, settings, cacheService);

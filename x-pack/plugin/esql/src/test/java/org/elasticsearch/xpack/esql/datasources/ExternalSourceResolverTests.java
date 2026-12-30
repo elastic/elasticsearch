@@ -4653,12 +4653,13 @@ public class ExternalSourceResolverTests extends ESTestCase {
     }
 
     /**
-     * Cold vs warm cache parity for Hive-only paged {@code EAGER_STATS}:
+     * Cold vs warm cache parity for Hive-only paged {@code FULL_LISTING}:
      * heterogeneous datasets ({@code p=1,p=us} and {@code p=1,q=us}) must resolve the same
      * sample-derived schema cold and after an unpaged resolve warms the {@code UNBOUNDED} cache,
      * while clean homogeneous datasets ({@code p=1,p=2}) reuse the cached {@code UNBOUNDED} listing
-     * with zero extra LISTs or metadata reads. Also pins that {@code ROWS} and
-     * {@code SCHEMA_DISCOVERY} never enter the {@code EAGER_STATS} sample listener / cache backoff.
+     * with zero extra LISTs or metadata reads. {@code EAGER_STATS} lists fully on Hive instead of
+     * keeping the sample bound. Also pins that {@code ROWS} and {@code SCHEMA_DISCOVERY} never enter
+     * the sample listener / cache backoff.
      */
     public void testHiveColdVsWarmSchemaParityAndCleanCacheReuse() throws Exception {
         String typeHetGlob = "s3://bucket/het_type/*/*.csv";

@@ -16,6 +16,7 @@ import org.elasticsearch.search.aggregations.bucket.terms.StringTerms;
 import org.elasticsearch.search.aggregations.bucket.terms.Terms;
 import org.elasticsearch.search.aggregations.metrics.Max;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.junit.Before;
 
 import java.io.ByteArrayOutputStream;
@@ -50,6 +51,7 @@ public class AggregationToJsonProcessorTests extends ESTestCase {
 
     private long keyValuePairsWritten = 0;
     private long documentsWritten = 0;
+    private Map<Long, DataExtractor.DocCounts> docCounts = Map.of();
     private String timeField = "time";
     private boolean includeDocCount = true;
     private long startTime = 0;
@@ -694,6 +696,78 @@ public class AggregationToJsonProcessorTests extends ESTestCase {
             {"time":2000,"doc_count":7}"""));
     }
 
+    public void testDocCountsShouldShowTheDocumentsATermsSizeDroppedAsInScopeOnly() throws IOException {
+        // The histogram bucket holds 10 documents. The terms aggregation returned the 2 largest terms, which hold 5.
+        aggToString(
+            Sets.newHashSet("time", "my_field"),
+            createHistogramBucket(
+                1000L,
+                10,
+                Arrays.asList(createMax("time", 1100), createTerms("my_field", new Term("a", 3), new Term("b", 2)))
+            )
+        );
+
+        assertThat(totalInScope(), equalTo(10L));
+        assertThat(totalSent(), equalTo(5L));
+        assertThat(docCounts.keySet().stream().filter(t -> t >= 2000).count(), equalTo(0L));
+    }
+
+    public void testDocCountsShouldCountDocumentsWithoutTheTermsFieldAsInScopeOnly() throws IOException {
+        aggToString(
+            Sets.newHashSet("time", "my_field"),
+            Arrays.asList(
+                createHistogramBucket(
+                    1000L,
+                    3,
+                    Arrays.asList(createMax("time", 1100), createTerms("my_field", new Term("a", 2), new Term("b", 1)))
+                ),
+                // Four documents without the field give a bucket with no term.
+                createHistogramBucket(2000L, 4, Arrays.asList(createMax("time", 2200), createTerms("my_field")))
+            )
+        );
+
+        assertThat(totalInScope(), equalTo(7L));
+        assertThat(totalSent(), equalTo(3L));
+    }
+
+    public void testDocCountsShouldShowMoreDocumentsSentThanInScopeForAMultiValuedTermsField() throws IOException {
+        // One document with two values is in two terms buckets.
+        aggToString(
+            Sets.newHashSet("time", "my_field"),
+            createHistogramBucket(
+                1000L,
+                3,
+                Arrays.asList(createMax("time", 1100), createTerms("my_field", new Term("a", 2), new Term("b", 2)))
+            )
+        );
+
+        assertThat(totalInScope(), equalTo(3L));
+        assertThat(totalSent(), equalTo(4L));
+    }
+
+    public void testDocCountsShouldNotCountHistogramBucketsBeforeTheStartTime() throws IOException {
+        startTime = 2000L;
+
+        aggToString(
+            Sets.newHashSet("time"),
+            Arrays.asList(
+                createHistogramBucket(1000L, 3, Collections.singletonList(createMax("time", 1100))),
+                createHistogramBucket(2000L, 5, Collections.singletonList(createMax("time", 2100)))
+            )
+        );
+
+        assertThat(totalInScope(), equalTo(5L));
+        assertThat(totalSent(), equalTo(5L));
+    }
+
+    private long totalInScope() {
+        return docCounts.values().stream().mapToLong(DataExtractor.DocCounts::inScope).sum();
+    }
+
+    private long totalSent() {
+        return docCounts.values().stream().mapToLong(DataExtractor.DocCounts::sent).sum();
+    }
+
     private String aggToString(Set<String> fields, InternalHistogram.Bucket bucket) throws IOException {
         return aggToString(fields, Collections.singletonList(bucket));
     }
@@ -717,6 +791,7 @@ public class AggregationToJsonProcessorTests extends ESTestCase {
         processor.writeAllDocsCancellable(_timestamp -> false, outputStream);
         keyValuePairsWritten = processor.getKeyValueCount();
         documentsWritten = processor.getWrittenDocumentCount();
+        docCounts = processor.getDocCounts();
         return outputStream.toString(StandardCharsets.UTF_8);
     }
 

@@ -10,6 +10,7 @@ import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.xpack.core.esql.action.EsqlClusterInfo;
 import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQueryParam;
 import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.ExecutionMetadata;
 import org.elasticsearch.xpack.core.esql.action.EsqlQueryResponse;
@@ -113,7 +114,7 @@ public final class EsqlBucketEventCounter implements BucketEventCounter {
     }
 
     @Override
-    public Map<Long, Long> currentBucketEventCounts(long start, long end) {
+    public BucketEventCounts countBucketEvents(long start, long end) {
         String query = bucketEventCountQuery(esqlQuery, summaryCountFieldName != null);
         QueryBuilder filter = EsqlDataExtractorQueryUtils.timeRangeFilter(timeField, start, end);
         List<EsqlQueryParam> params = new ArrayList<>();
@@ -123,8 +124,14 @@ public final class EsqlBucketEventCounter implements BucketEventCounter {
         params.add(new EsqlQueryParam("timeField", timeField, IDENTIFIER));
         params.add(new EsqlQueryParam("bucketSpan", bucketSpan, VALUE));
         try (EsqlQueryResponse response = EsqlQueryRunner.runWithSingleRetry(queryRunner, query, filter, params, () -> false, jobId)) {
-            return parseBucketCounts(response.response());
+            EsqlResponse esqlResponse = response.response();
+            return new BucketEventCounts(parseBucketCounts(esqlResponse), isComplete(esqlResponse));
         }
+    }
+
+    /** A cluster that is partial, skipped or failed did not contribute all its events, so the counts can be too low. */
+    private static boolean isComplete(EsqlResponse esqlResponse) {
+        return esqlResponse.clusters().stream().allMatch(cluster -> cluster.status() == EsqlClusterInfo.Status.SUCCESSFUL);
     }
 
     private Map<Long, Long> parseBucketCounts(EsqlResponse esqlResponse) {

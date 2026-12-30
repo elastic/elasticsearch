@@ -1,0 +1,5 @@
+area: Machine Learning
+issues: []
+pr: 171423
+summary: Separate late documents from other gaps in the delayed data check
+type: enhancement

@@ -33,6 +33,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
@@ -127,8 +128,14 @@ abstract class AbstractAggregationDataExtractor implements DataExtractor {
             aggregationToJsonProcessor.getWrittenDocumentCount() > 0
                 ? Optional.of(new ByteArrayInputStream(outputStream.toByteArray()))
                 : Optional.empty(),
-            lastLinkedClusterStates
+            lastLinkedClusterStates,
+            countsDocuments() ? aggregationToJsonProcessor.getDocCounts() : Map.of()
         );
+    }
+
+    /** Returns {@code false} if the doc_count of the aggregation buckets is not the number of documents in the datafeed scope. */
+    protected boolean countsDocuments() {
+        return true;
     }
 
     private InternalAggregations search() {

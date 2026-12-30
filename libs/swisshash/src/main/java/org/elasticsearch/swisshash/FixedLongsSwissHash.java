@@ -32,8 +32,8 @@ import java.util.Arrays;
  *
  * <p>Keys live in {@code id}-indexed {@code long[][]} pages owned directly by this instance (never released on grow),
  * while {@code SmallCore}/{@code BigCore} hold only slot-indexed metadata so rehash copies {@code (id, hash32, control)}
- * without touching key pages. Partitioning carries {@code (hash32, control)} across {@code splitPartition -> combinePartition}
- * with zero key rehashing.
+ * without touching key pages. Partitioning stores only keys (and null masks when present) and recomputes hashes on
+ * {@code splitPartition}/{@code combinePartition} to avoid carrying extra per-key hash/control arrays.
  */
 public class FixedLongsSwissHash extends SwissHash implements Accountable, PartitionedHashTable, Releasable {
 
@@ -471,7 +471,7 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
             return new FixedLongsPartitionedHashKeys(breaker, wordCount, useLongNullMask, false, new int[NUM_PARTITIONS]);
         }
         // Stream keyPages sequentially (zero temp arrays, zero random writes) to count per-partition sizes
-        // and scatter keys + (hash32, control) directly into FixedLongsPartitionedHashKeys.
+        // and scatter keys directly into FixedLongsPartitionedHashKeys.
         final int[] counts = new int[NUM_PARTITIONS];
         if (seenNull == false && wordCount == 2) {
             int remaining = totalKeys;
@@ -572,8 +572,6 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
         final long[] partKeys = part.partitionKeys[partitionIndex];
         final byte[] partNullBytes = part.partitionNullBytes != null ? part.partitionNullBytes[partitionIndex] : null;
         final long[] partNullLongs = part.partitionNullLongs != null ? part.partitionNullLongs[partitionIndex] : null;
-        final int[] partHashes = part.partitionHashes[partitionIndex];
-        final byte[] partControls = part.partitionControls[partitionIndex];
 
         final int preSize = size;
         final long needed = (long) preSize + count;
@@ -618,7 +616,10 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
         if (nextGrowSize < needed) {
             bigCore.grow(Math.toIntExact(needed));
         }
-        return bigCore.mergeWithHashes(partKeys, partNullBytes, partNullLongs, partHashes, partControls, count, resultIds);
+        if (partNullBytes == null && partNullLongs == null && wordCount == 2) {
+            return bigCore.mergeWithKeys2(partKeys, count, resultIds);
+        }
+        return bigCore.mergeWithKeys(partKeys, partNullBytes, partNullLongs, count, resultIds);
     }
 
     private void ensureKeyCapacity(int minEntries) {
@@ -1111,10 +1112,8 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
         }
 
         int addImpl(long[] key, int off, long nullMask, long hash) {
-            return addImplWithHash32Control(key, off, nullMask, storedHash(hash), control(hash));
-        }
-
-        int addImplWithHash32Control(long[] key, int off, long nullMask, int storedHash, byte ctrl) {
+            final byte ctrl = control(hash);
+            final int storedHash = storedHash(hash);
             int group = storedHash & mask;
             for (;;) {
                 final ByteVector vec = ByteVector.fromArray(BS, controlData, group);
@@ -1242,35 +1241,93 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
             SINK_HANDLE.setOpaque(this, dummy);
         }
 
-        boolean mergeWithHashes(
-            long[] partKeys,
-            byte[] partNullBytes,
-            long[] partNullLongs,
-            int[] partHashes,
-            byte[] partControls,
-            int len,
-            int[] resultIds
-        ) {
+        boolean mergeWithKeys2(long[] partKeys, int len, int[] resultIds) {
             final int preSize = size;
             if (preSize == 0) {
                 for (int i = 0; i < len; i++) {
-                    final long nm = partNullBytes != null
-                        ? Byte.toUnsignedLong(partNullBytes[i])
-                        : (partNullLongs != null ? partNullLongs[i] : 0L);
-                    storeKey(i, partKeys, i * wordCount, nm);
-                    insert(partHashes[i], partControls[i], i);
+                    final int off = i << 1;
+                    final long w0 = partKeys[off];
+                    final long w1 = partKeys[off + 1];
+                    storeKey2(i, w0, w1, 0L);
+                    final long h64 = hash64(w0, w1, 0L);
+                    insert(storedHash(h64), control(h64), i);
                     resultIds[i] = i;
                 }
                 size = len;
                 return true;
             }
-            for (int i = 0; i < len; i++) {
-                final long nm = partNullBytes != null
-                    ? Byte.toUnsignedLong(partNullBytes[i])
-                    : (partNullLongs != null ? partNullLongs[i] : 0L);
-                final int id = addImplWithHash32Control(partKeys, i * wordCount, nm, partHashes[i], partControls[i]);
-                resultIds[i] = id >= 0 ? id : -1 - id;
+            int offset = 0;
+            long dummy = 0;
+            while (offset < len) {
+                final int chunkSize = Math.min(len - offset, CHUNK_SIZE);
+                for (int i = 0; i < chunkSize; i++) {
+                    final int off = (offset + i) << 1;
+                    final long h = hash64(partKeys[off], partKeys[off + 1], 0L);
+                    batchHashes[i] = h;
+                    batchPageRefs[i] = idPages[((int) h & mask) >> ID_PAGE_SHIFT];
+                }
+                for (int i = 0; i < chunkSize; i++) {
+                    final int group = (int) batchHashes[i] & mask;
+                    dummy ^= controlData[group];
+                    dummy ^= batchPageRefs[i][(int) (idOffset(group) & PAGE_MASK)];
+                }
+                for (int i = 0; i < chunkSize; i++) {
+                    final int idx = offset + i;
+                    final int off = idx << 1;
+                    final int id = addImpl2(partKeys[off], partKeys[off + 1], 0L, batchHashes[i]);
+                    resultIds[idx] = id >= 0 ? id : -1 - id;
+                }
+                offset += chunkSize;
             }
+            SINK_HANDLE.setOpaque(this, dummy);
+            return size == preSize + len;
+        }
+
+        boolean mergeWithKeys(long[] partKeys, byte[] partNullBytes, long[] partNullLongs, int len, int[] resultIds) {
+            final int preSize = size;
+            if (preSize == 0) {
+                for (int i = 0; i < len; i++) {
+                    final int off = i * wordCount;
+                    final long nm = partNullBytes != null
+                        ? Byte.toUnsignedLong(partNullBytes[i])
+                        : (partNullLongs != null ? partNullLongs[i] : 0L);
+                    storeKey(i, partKeys, off, nm);
+                    final long h64 = hash64(partKeys, off, wordCount, nm);
+                    insert(storedHash(h64), control(h64), i);
+                    resultIds[i] = i;
+                }
+                size = len;
+                return true;
+            }
+            int offset = 0;
+            long dummy = 0;
+            while (offset < len) {
+                final int chunkSize = Math.min(len - offset, CHUNK_SIZE);
+                for (int i = 0; i < chunkSize; i++) {
+                    final int idx = offset + i;
+                    final long nm = partNullBytes != null
+                        ? Byte.toUnsignedLong(partNullBytes[idx])
+                        : (partNullLongs != null ? partNullLongs[idx] : 0L);
+                    final long h = hash64(partKeys, idx * wordCount, wordCount, nm);
+                    batchHashes[i] = h;
+                    batchPageRefs[i] = idPages[((int) h & mask) >> ID_PAGE_SHIFT];
+                }
+                for (int i = 0; i < chunkSize; i++) {
+                    final int group = (int) batchHashes[i] & mask;
+                    dummy ^= controlData[group];
+                    dummy ^= batchPageRefs[i][(int) (idOffset(group) & PAGE_MASK)];
+                }
+                for (int i = 0; i < chunkSize; i++) {
+                    final int idx = offset + i;
+                    final long nm = partNullBytes != null
+                        ? Byte.toUnsignedLong(partNullBytes[idx])
+                        : (partNullLongs != null ? partNullLongs[idx] : 0L);
+                    final int id = addImpl(partKeys, idx * wordCount, nm, batchHashes[i]);
+                    resultIds[idx] = id >= 0 ? id : -1 - id;
+                }
+                offset += chunkSize;
+            }
+            SINK_HANDLE.setOpaque(this, dummy);
             return size == preSize + len;
         }
 
@@ -1384,8 +1441,6 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
         private final long[][] partitionKeys;
         private final byte[][] partitionNullBytes;
         private final long[][] partitionNullLongs;
-        private final int[][] partitionHashes;
-        private final byte[][] partitionControls;
         private final long[] partitionReservedBytes;
 
         FixedLongsPartitionedHashKeys(CircuitBreaker breaker, int wordCount, boolean useLongNullMask, boolean hasNulls, int[] counts) {
@@ -1395,8 +1450,6 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
             this.partitionKeys = new long[NUM_PARTITIONS][];
             this.partitionNullBytes = (hasNulls && useLongNullMask == false) ? new byte[NUM_PARTITIONS][] : null;
             this.partitionNullLongs = (hasNulls && useLongNullMask) ? new long[NUM_PARTITIONS][] : null;
-            this.partitionHashes = new int[NUM_PARTITIONS][];
-            this.partitionControls = new byte[NUM_PARTITIONS][];
             this.partitionReservedBytes = new long[NUM_PARTITIONS];
 
             boolean success = false;
@@ -1407,7 +1460,7 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
                         continue;
                     }
                     final long nullBytes = hasNulls ? (long) c * (useLongNullMask ? Long.BYTES : Byte.BYTES) : 0L;
-                    final long bytes = (long) c * ((long) wordCount * Long.BYTES + Integer.BYTES + Byte.BYTES) + nullBytes;
+                    final long bytes = (long) c * ((long) wordCount * Long.BYTES) + nullBytes;
                     breaker.addEstimateBytesAndMaybeBreak(bytes, "FixedLongsSwissHash#partition");
                     partitionReservedBytes[p] = bytes;
                     partitionKeys[p] = new long[Math.multiplyExact(c, wordCount)];
@@ -1416,8 +1469,6 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
                     } else if (partitionNullLongs != null) {
                         partitionNullLongs[p] = new long[c];
                     }
-                    partitionHashes[p] = new int[c];
-                    partitionControls[p] = new byte[c];
                 }
                 success = true;
             } finally {
@@ -1439,21 +1490,13 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
                     final int base = p * PARTITION_WRITE_BATCH;
                     final int dstBase = partitionOffsets[p];
                     final long[] dstKeys = partitionKeys[p];
-                    final int[] dstHashes = partitionHashes[p];
-                    final byte[] dstControls = partitionControls[p];
                     for (int i = 0; i < c; i++) {
                         final int id = idOffset + (shiftedIds[base + i] & 0xFFFF);
                         final long[] page = srcKeyPages[id >>> ENTRIES_PER_PAGE_SHIFT];
                         final int srcOff = (id & ENTRIES_PER_PAGE_MASK) << 1;
-                        final long w0 = page[srcOff];
-                        final long w1 = page[srcOff + 1];
-                        final int dstIdx = dstBase + i;
-                        final int dstOff = dstIdx << 1;
-                        dstKeys[dstOff] = w0;
-                        dstKeys[dstOff + 1] = w1;
-                        final long h64 = hash64(w0, w1, 0L);
-                        dstHashes[dstIdx] = storedHash(h64);
-                        dstControls[dstIdx] = control(h64);
+                        final int dstOff = (dstBase + i) << 1;
+                        dstKeys[dstOff] = page[srcOff];
+                        dstKeys[dstOff + 1] = page[srcOff + 1];
                     }
                 }
                 return;
@@ -1468,8 +1511,6 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
                 final long[] dstKeys = partitionKeys[p];
                 final byte[] dstNullBytes = partitionNullBytes != null ? partitionNullBytes[p] : null;
                 final long[] dstNullLongs = partitionNullLongs != null ? partitionNullLongs[p] : null;
-                final int[] dstHashes = partitionHashes[p];
-                final byte[] dstControls = partitionControls[p];
                 for (int i = 0; i < c; i++) {
                     final int id = idOffset + (shiftedIds[base + i] & 0xFFFF);
                     final int pIdx = id >>> ENTRIES_PER_PAGE_SHIFT;
@@ -1485,15 +1526,14 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
                     } else {
                         System.arraycopy(srcPage, srcOff, dstKeys, dstOff, wordCount);
                     }
-                    final long nm = hasNulls ? src.getNullMask(id) : 0L;
-                    if (dstNullBytes != null) {
-                        dstNullBytes[dstIdx] = (byte) nm;
-                    } else if (dstNullLongs != null) {
-                        dstNullLongs[dstIdx] = nm;
+                    if (hasNulls) {
+                        final long nm = src.getNullMask(id);
+                        if (dstNullBytes != null) {
+                            dstNullBytes[dstIdx] = (byte) nm;
+                        } else if (dstNullLongs != null) {
+                            dstNullLongs[dstIdx] = nm;
+                        }
                     }
-                    final long h64 = hash64(srcPage, srcOff, wordCount, nm);
-                    dstHashes[dstIdx] = storedHash(h64);
-                    dstControls[dstIdx] = control(h64);
                 }
             }
         }
@@ -1515,8 +1555,6 @@ public class FixedLongsSwissHash extends SwissHash implements Accountable, Parti
                 if (partitionNullLongs != null) {
                     partitionNullLongs[partition] = null;
                 }
-                partitionHashes[partition] = null;
-                partitionControls[partition] = null;
                 breaker.addWithoutBreaking(-bytes);
             }
         }

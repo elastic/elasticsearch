@@ -2688,7 +2688,9 @@ public class ExternalSourceResolver {
         };
         if ((demand.requiresUnboundedListing() && extents.boundsFileSet()) == false) {
             ActionListener<FileList> runListener = hiveStatsSampleSize > 0
-                ? listener.map(fullListing -> overlayHiveSampleMetadata(fullListing, hiveStatsSampleSize, config, planningReservation))
+                ? listener.map(
+                    fullListing -> overlayHiveSampleMetadata(fullListing, hiveStatsSampleSize, config, path, planningReservation)
+                )
                 : listener;
             attempt.run(extents, planningMemory(), runListener);
             return;
@@ -2734,7 +2736,7 @@ public class ExternalSourceResolver {
                 folderRange
             )) {
             ActionListener<FileList> fullListener = keepHiveSampleSchema
-                ? listener.map(fullListing -> overlayHiveSampleMetadata(fullListing, extents.maxFiles(), config, planningReservation))
+                ? listener.map(fullListing -> overlayHiveSampleMetadata(fullListing, extents.maxFiles(), config, path, planningReservation))
                 : listener;
             attempt.run(ListingExtents.UNBOUNDED, planningMemory(), fullListener);
             return;
@@ -2748,7 +2750,9 @@ public class ExternalSourceResolver {
                 PartitionMetadata sampleMeta = keepHiveSampleSchema ? listing.partitionMetadata() : null;
                 Releasables.close(sampleRun);
                 ActionListener<FileList> fullListener = sampleMeta != null
-                    ? listener.map(fullListing -> withHiveSamplePartitionMetadata(fullListing, sampleMeta, config))
+                    ? listener.map(
+                        fullListing -> withHiveSamplePartitionMetadata(fullListing, sampleMeta, config, path, planningReservation)
+                    )
                     : listener;
                 attempt.run(ListingExtents.UNBOUNDED, planningMemory(), fullListener);
                 return;
@@ -2801,19 +2805,22 @@ public class ExternalSourceResolver {
         FileList fullListing,
         int sampleSize,
         Map<String, Object> config,
+        String location,
         @Nullable ExternalPlanningReservation reservation
     ) {
         if (fullListing.isTruncated() || fullListing.fileCount() <= sampleSize) {
             return fullListing;
         }
         PartitionMetadata sampleMeta = detectHiveSampleMetadata(fullListing, sampleSize, config, reservation);
-        return withHiveSamplePartitionMetadata(fullListing, sampleMeta, config);
+        return withHiveSamplePartitionMetadata(fullListing, sampleMeta, config, location, reservation);
     }
 
     private static FileList withHiveSamplePartitionMetadata(
         FileList fullListing,
         PartitionMetadata sampleMeta,
-        Map<String, Object> config
+        Map<String, Object> config,
+        String location,
+        @Nullable ExternalPlanningReservation reservation
     ) {
         Map<String, DataType> fullCols = fullListing.partitionMetadata() == null
             ? Map.of()
@@ -2821,24 +2828,68 @@ public class ExternalSourceResolver {
         if (sampleMeta.partitionColumns().equals(fullCols)) {
             return fullListing;
         }
-        PartitionMetadata overlaid = sampleMeta.isEmpty() ? null : sampleMeta.valuedOver(fullListing, PartitionConfig.fromConfig(config));
-        FileList wrapped = new PartitionMetadataOverlayFileList(fullListing, overlaid);
+        PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
+        final PartitionMetadata overlaid;
+        final List<String> extraWarnings;
+        if (sampleMeta.isEmpty()) {
+            overlaid = null;
+            extraWarnings = List.of();
+        } else {
+            try (ExternalPlanningReservation.Run overlayRun = reservation != null ? reservation.openRun() : null) {
+                if (overlayRun != null) {
+                    long overlayBytes = PartitionMetadata.estimatedValuedOverBytes(
+                        sampleMeta.partitionColumns().size(),
+                        fullListing.fileCount()
+                    );
+                    overlayRun.reserve(overlayBytes);
+                }
+                overlaid = sampleMeta.valuedOver(fullListing, partitionConfig);
+            }
+            extraWarnings = overlaid == null || overlaid.isEmpty()
+                ? List.of()
+                : FileSplitProvider.collectPartitionValueFitWarnings(overlaid, fullListing, partitionConfig, true, location, null);
+        }
+        FileList wrapped = new PartitionMetadataOverlayFileList(fullListing, overlaid, extraWarnings);
         FileList.CanonicalListingProvenance provenance = fullListing.canonicalListingProvenance();
         return provenance != null ? FileList.withCanonicalListingProvenance(wrapped, provenance) : wrapped;
     }
 
     /**
      * Forwarding wrapper applying sample-inferred Hive {@link PartitionMetadata} to a full listing
-     * without mutating the cached entry.
+     * without mutating the cached entry. Retains the delegate's original partition arrays alongside
+     * the overlay arrays, so {@link #planningBytes()} accounts for both.
      */
     private static final class PartitionMetadataOverlayFileList implements FileList {
         private final FileList delegate;
         @Nullable
         private final PartitionMetadata partitionMetadata;
+        private final List<String> listingWarnings;
+        private final long extraWarningBytes;
 
-        private PartitionMetadataOverlayFileList(FileList delegate, @Nullable PartitionMetadata partitionMetadata) {
+        private PartitionMetadataOverlayFileList(
+            FileList delegate,
+            @Nullable PartitionMetadata partitionMetadata,
+            List<String> extraWarnings
+        ) {
             this.delegate = delegate;
             this.partitionMetadata = partitionMetadata;
+            if (extraWarnings.isEmpty()) {
+                this.listingWarnings = delegate.listingWarnings();
+                this.extraWarningBytes = 0L;
+            } else {
+                List<String> base = delegate.listingWarnings();
+                List<String> merged = new ArrayList<>(base.size() + extraWarnings.size());
+                merged.addAll(base);
+                long addedBytes = 0L;
+                for (String warning : extraWarnings) {
+                    if (merged.contains(warning) == false) {
+                        merged.add(warning);
+                        addedBytes += HeapEstimates.stringBytes(warning);
+                    }
+                }
+                this.listingWarnings = List.copyOf(merged);
+                this.extraWarningBytes = addedBytes;
+            }
         }
 
         @Override
@@ -2911,10 +2962,11 @@ public class ExternalSourceResolver {
 
         @Override
         public long planningBytes() {
+            long base = delegate.planningBytes() + extraWarningBytes;
             if (partitionMetadata == null || partitionMetadata.isEmpty()) {
-                return delegate.estimatedBytes();
+                return base;
             }
-            return delegate.estimatedBytes() + partitionMetadata.planningBytes();
+            return base + partitionMetadata.planningBytes();
         }
 
         @Override
@@ -2925,12 +2977,12 @@ public class ExternalSourceResolver {
 
         @Override
         public List<String> listingWarnings() {
-            return delegate.listingWarnings();
+            return listingWarnings;
         }
 
         @Override
         public long listingWarningBytes() {
-            return delegate.listingWarningBytes();
+            return delegate.listingWarningBytes() + extraWarningBytes;
         }
     }
 

@@ -131,6 +131,7 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -4737,9 +4738,31 @@ public class ExternalSourceResolverTests extends ESTestCase {
             // EAGER_STATS lists fully on Hive while preserving the sample-inferred schema even on a warm cache hit.
             PlainActionFuture<ExternalSourceResolution> eagerTypeFut = new PlainActionFuture<>();
             resolver.resolve(List.of(typeHetSpec), null, null, Set.of(typeHetSpec), Set.of(), null, true, eagerTypeFut);
-            ExternalSourceResolution.ResolvedSource eagerType = soleResolvedSource(eagerTypeFut.actionGet(), typeHetGlob);
+            ExternalSourceResolution eagerTypeRes = eagerTypeFut.actionGet();
+            ExternalSourceResolution.ResolvedSource eagerType = soleResolvedSource(eagerTypeRes, typeHetGlob);
             assertFalse(eagerType.fileList().isTruncated());
             assertEquals(Map.of("p", DataType.INTEGER), eagerType.fileList().partitionMetadata().partitionColumns());
+            assertTrue(
+                "warm type-mismatch overlay must warn: " + eagerTypeRes.warnings(),
+                eagerTypeRes.warnings()
+                    .stream()
+                    .anyMatch(w -> w.contains("partition values outside the sampled paths do not fit the type the sample produced"))
+            );
+
+            // Cold EAGER_STATS on a fresh resolver must emit the same type-mismatch warning.
+            PlainActionFuture<ExternalSourceResolution> coldEagerTypeFut = new PlainActionFuture<>();
+            newResolver(module).resolve(List.of(typeHetSpec), null, null, Set.of(typeHetSpec), Set.of(), null, true, coldEagerTypeFut);
+            ExternalSourceResolution coldEagerTypeRes = coldEagerTypeFut.actionGet();
+            assertEquals(
+                Map.of("p", DataType.INTEGER),
+                soleResolvedSource(coldEagerTypeRes, typeHetGlob).fileList().partitionMetadata().partitionColumns()
+            );
+            assertTrue(
+                "cold type-mismatch overlay must warn: " + coldEagerTypeRes.warnings(),
+                coldEagerTypeRes.warnings()
+                    .stream()
+                    .anyMatch(w -> w.contains("partition values outside the sampled paths do not fit the type the sample produced"))
+            );
 
             // 2. Heterogeneous keys (p=1, q=us): FULL_LISTING keeps Hive sample bound; EAGER_STATS lists fully and keeps p from sample.
             ExternalSourceSpec keyHetSpec = new ExternalSourceSpec(keyHetGlob, hiveConfig);
@@ -4762,11 +4785,31 @@ public class ExternalSourceResolverTests extends ESTestCase {
 
             PlainActionFuture<ExternalSourceResolution> eagerKeyFut = new PlainActionFuture<>();
             resolver.resolve(List.of(keyHetSpec), null, null, Set.of(keyHetSpec), Set.of(), null, true, eagerKeyFut);
-            ExternalSourceResolution.ResolvedSource eagerKey = soleResolvedSource(eagerKeyFut.actionGet(), keyHetGlob);
+            ExternalSourceResolution eagerKeyRes = eagerKeyFut.actionGet();
+            ExternalSourceResolution.ResolvedSource eagerKey = soleResolvedSource(eagerKeyRes, keyHetGlob);
             assertFalse(eagerKey.fileList().isTruncated());
             assertEquals(Map.of("p", DataType.INTEGER), eagerKey.fileList().partitionMetadata().partitionColumns());
             assertEquals(1, eagerKey.fileList().partitionMetadata().valuesAsMap(0).get("p"));
             assertNull(eagerKey.fileList().partitionMetadata().valuesAsMap(1).get("p"));
+            assertTrue(
+                "warm missing-key overlay must warn: " + eagerKeyRes.warnings(),
+                eagerKeyRes.warnings().stream().anyMatch(w -> w.contains("files past the partition sample have no [p] key in their path"))
+            );
+
+            // Cold EAGER_STATS on a fresh resolver must emit the same missing-key warning.
+            PlainActionFuture<ExternalSourceResolution> coldEagerKeyFut = new PlainActionFuture<>();
+            newResolver(module).resolve(List.of(keyHetSpec), null, null, Set.of(keyHetSpec), Set.of(), null, true, coldEagerKeyFut);
+            ExternalSourceResolution coldEagerKeyRes = coldEagerKeyFut.actionGet();
+            assertEquals(
+                Map.of("p", DataType.INTEGER),
+                soleResolvedSource(coldEagerKeyRes, keyHetGlob).fileList().partitionMetadata().partitionColumns()
+            );
+            assertTrue(
+                "cold missing-key overlay must warn: " + coldEagerKeyRes.warnings(),
+                coldEagerKeyRes.warnings()
+                    .stream()
+                    .anyMatch(w -> w.contains("files past the partition sample have no [p] key in their path"))
+            );
 
             // 3. Clean homogeneous dataset (p=1, p=2): warm paged FULL_LISTING reuses cached UNBOUNDED listing with 0 extra LISTs/reads.
             ExternalSourceSpec cleanSpec = new ExternalSourceSpec(cleanGlob, hiveConfig);
@@ -11537,6 +11580,89 @@ public class ExternalSourceResolverTests extends ESTestCase {
         // built. So a trip on the top-up leaves the walk's own reservation held - those entries really were in
         // heap - and closing the reservation is what returns them.
         assertThat(trippedReservation.queryHeld(), greaterThan(0L));
+        trippedReservation.close();
+        assertEquals(0L, trippedReservation.queryHeld());
+        assertEquals(tripBaseline, narrow.getUsed());
+    }
+
+    /**
+     * Deep-layout Hive overlay retains the delegate's original partition arrays alongside the new
+     * full-file overlay arrays: {@link FileList#planningBytes()} must account for both (plus any
+     * overlay warning bytes), and a breaker below the pre-allocated overlay charge must trip before
+     * {@link PartitionMetadata#valuedOver} allocates.
+     */
+    public void testHiveSampleOverlayAccountsDelegateAndOverlayAndTripsLowBreaker() throws Exception {
+        int colCount = 6;
+        int fileCount = 24;
+        String glob = "s3://bucket/deep/*/*/*/*/*/*/*.parquet";
+        List<StorageEntry> entries = new ArrayList<>(fileCount);
+        Map<String, List<DatasetField>> schemas = new HashMap<>();
+        for (int i = 0; i < fileCount; i++) {
+            String fVal = i == 0 ? "1" : "text" + i;
+            String file = String.format(Locale.ROOT, "s3://bucket/deep/a=%d/b=2/c=3/d=4/e=5/f=%s/part-%02d.parquet", i, fVal, i);
+            entries.add(entry(file, 100));
+            schemas.put(file, List.of(attr("id", DataType.INTEGER)));
+        }
+        Map<String, List<StorageEntry>> listings = Map.of("s3://bucket/deep/", entries);
+        Map<String, Object> config = new HashMap<>(configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS));
+        config.put("partition_detection", "hive");
+        config.put("partition_sample_size", 1);
+
+        // Compute the delegate's standalone planningBytes without overlay (all files widen f to KEYWORD).
+        PartitionMetadata fullDelegateMeta = HivePartitionDetector.of(Map.of()).detect(entries, ignored -> {});
+        assertEquals(DataType.KEYWORD, fullDelegateMeta.partitionColumns().get("f"));
+        long delegateMetaBytes = fullDelegateMeta.planningBytes();
+        long overlayMetaBytes = PartitionMetadata.estimatedValuedOverBytes(colCount, fileCount);
+
+        ExternalSourceSpec spec = new ExternalSourceSpec(glob, config);
+        CircuitBreaker wide = requestBreaker("1gb");
+        AtomicInteger metadataReads = new AtomicInteger();
+        ExternalSourceResolver resolver = planningResolver(schemas, listings, wide, metadataReads);
+        EsqlExecutionInfo info = new EsqlExecutionInfo(Predicates.always(), EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        ExternalPlanningReservation reservation = bindPlanning(resolver, info, wide);
+        long baseline = wide.getUsed();
+
+        PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+        resolver.resolve(List.of(spec), null, null, Set.of(spec), Set.of(), null, true, future);
+        ExternalSourceResolution resolution = future.actionGet();
+        FileList listing = soleResolvedSource(resolution, glob).fileList();
+        assertEquals(DataType.INTEGER, listing.partitionMetadata().partitionColumns().get("f"));
+        assertTrue(
+            "expected overlay type-mismatch warning: " + resolution.warnings(),
+            resolution.warnings()
+                .stream()
+                .anyMatch(w -> w.contains("partition values outside the sampled paths do not fit the type the sample produced"))
+        );
+
+        long expectedMinPlanningBytes = listing.estimatedBytes() + delegateMetaBytes + overlayMetaBytes;
+        assertThat(
+            "overlay planningBytes must retain delegate partition arrays as well as overlay arrays",
+            listing.planningBytes(),
+            greaterThanOrEqualTo(expectedMinPlanningBytes)
+        );
+        long expectedCharge = ExternalSourceResolver.listingPlanningCharge(listing);
+        assertEquals(baseline + expectedCharge, wide.getUsed());
+        assertEquals(expectedCharge, reservation.queryHeld());
+
+        // Set breaker above the walk's listing reservation but below walk + overlay pre-reservation.
+        long walkFloor = (long) fileCount * FileList.LISTING_BYTES_PER_ENTRY;
+        long narrowLimit = walkFloor + overlayMetaBytes - 1;
+        CircuitBreaker narrow = requestBreaker(narrowLimit + "b");
+        long tripBaseline = narrow.getUsed();
+        AtomicInteger trippedReads = new AtomicInteger();
+        ExternalSourceResolver tripped = planningResolver(schemas, listings, narrow, trippedReads);
+        EsqlExecutionInfo trippedInfo = new EsqlExecutionInfo(Predicates.always(), EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        ExternalPlanningReservation trippedReservation = bindPlanning(tripped, trippedInfo, narrow);
+        PlainActionFuture<ExternalSourceResolution> trippedFuture = new PlainActionFuture<>();
+        tripped.resolve(List.of(spec), null, null, Set.of(spec), Set.of(), null, true, trippedFuture);
+        CircuitBreakingException broke = expectThrows(CircuitBreakingException.class, trippedFuture::actionGet);
+        assertThat(broke.getMessage(), containsString(EsqlExecutionInfo.EXTERNAL_PLANNING_LABEL));
+        assertTrue(
+            "breaker must trip before valuedOver allocates inside withHiveSamplePartitionMetadata",
+            Arrays.stream(broke.getStackTrace()).anyMatch(f -> f.getMethodName().equals("withHiveSamplePartitionMetadata"))
+        );
+        // FIRST_FILE_WINS may have launched at most one speculative anchor read during listing.
+        assertThat(trippedReads.get(), lessThanOrEqualTo(1));
         trippedReservation.close();
         assertEquals(0L, trippedReservation.queryHeld());
         assertEquals(tripBaseline, narrow.getUsed());

@@ -9,11 +9,14 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionFuture;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.CancelTasksRequest;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.TransportCancelTasksAction;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
@@ -761,6 +764,136 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         }
         assertThat("key-mismatch EAGER_STATS lists fully in Phase 1", CountingStorageProvider.listingPages(), equalTo(0L));
         awaitRequestBreakerZero(coordinator);
+    }
+
+    /**
+     * Eager Hive sample overlay must surface the same missing-key and type-mismatch warnings as
+     * {@code WHERE TRUE} on both cold and warm runs, including when Phase 2 is completely skipped
+     * by metadata folding.
+     */
+    public void testHiveSampleOverlayEmitsWarningsColdWarmAndMetadataFolded() throws Exception {
+        String coordinator = internalCluster().getNodeNames()[0];
+
+        // 1. Missing-key CSV (p=1 vs q=us, partition_sample_size=1): cold and warm EAGER_STATS warn.
+        Path keyRoot = createTempDir();
+        Path kp = keyRoot.resolve("p=1");
+        Path kq = keyRoot.resolve("q=us");
+        Files.createDirectories(kp);
+        Files.createDirectories(kq);
+        Files.writeString(kp.resolve("a.csv"), "id,v\n1,a\n", StandardCharsets.UTF_8);
+        Files.writeString(kq.resolve("b.csv"), "id,v\n2,b\n", StandardCharsets.UTF_8);
+        String keyDs = registerDataset(
+            "overlay_warn_key_csv",
+            CountingStorageProvider.location(keyRoot) + "/*/*.csv",
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+        QueryWarningResult coldKey = queryWithWarnings(
+            coordinator,
+            "FROM " + keyDs + " | STATS c = COUNT(p), n = COUNT(*)",
+            pagedReducers()
+        );
+        assertThat(coldKey.values(), equalTo(List.of(List.of(1L, 2L))));
+        assertTrue(
+            "cold missing-key EAGER_STATS must warn: " + coldKey.warnings(),
+            coldKey.warnings().stream().anyMatch(w -> w.contains("files past the partition sample have no [p] key in their path"))
+        );
+        QueryWarningResult warmKey = queryWithWarnings(
+            coordinator,
+            "FROM " + keyDs + " | STATS c = COUNT(p), n = COUNT(*)",
+            pagedReducers()
+        );
+        assertThat(warmKey.values(), equalTo(List.of(List.of(1L, 2L))));
+        assertTrue(
+            "warm missing-key EAGER_STATS must warn: " + warmKey.warnings(),
+            warmKey.warnings().stream().anyMatch(w -> w.contains("files past the partition sample have no [p] key in their path"))
+        );
+
+        // 2. Type-mismatch CSV (p=1 vs p=us, partition_sample_size=1): cold and warm EAGER_STATS warn.
+        Path typeRoot = createTempDir();
+        Path tp1 = typeRoot.resolve("p=1");
+        Path tpus = typeRoot.resolve("p=us");
+        Files.createDirectories(tp1);
+        Files.createDirectories(tpus);
+        Files.writeString(tp1.resolve("a.csv"), "id,v\n1,a\n", StandardCharsets.UTF_8);
+        Files.writeString(tpus.resolve("b.csv"), "id,v\n2,b\n", StandardCharsets.UTF_8);
+        String typeDs = registerDataset(
+            "overlay_warn_type_csv",
+            CountingStorageProvider.location(typeRoot) + "/*/*.csv",
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+        QueryWarningResult coldType = queryWithWarnings(
+            coordinator,
+            "FROM " + typeDs + " | STATS c = COUNT(p), n = COUNT(*)",
+            pagedReducers()
+        );
+        assertThat(coldType.values(), equalTo(List.of(List.of(1L, 2L))));
+        assertTrue(
+            "cold type-mismatch EAGER_STATS must warn: " + coldType.warnings(),
+            coldType.warnings()
+                .stream()
+                .anyMatch(w -> w.contains("partition values outside the sampled paths do not fit the type the sample produced"))
+        );
+        QueryWarningResult warmType = queryWithWarnings(
+            coordinator,
+            "FROM " + typeDs + " | STATS c = COUNT(p), n = COUNT(*)",
+            pagedReducers()
+        );
+        assertThat(warmType.values(), equalTo(List.of(List.of(1L, 2L))));
+        assertTrue(
+            "warm type-mismatch EAGER_STATS must warn: " + warmType.warnings(),
+            warmType.warnings()
+                .stream()
+                .anyMatch(w -> w.contains("partition values outside the sampled paths do not fit the type the sample produced"))
+        );
+
+        // 3. Fully metadata-folded Parquet query (zero splits scanned, Phase 2 skipped completely).
+        Path foldRoot = createTempDir();
+        Path fp1 = foldRoot.resolve("p=1");
+        Path fq = foldRoot.resolve("q=us");
+        Files.createDirectories(fp1);
+        Files.createDirectories(fq);
+        String pqSchema = "message test { required int64 id; }";
+        writeParquet(fp1.resolve("a.parquet"), pqSchema, 2, 16 * 1024, (g, r) -> g.add("id", (long) r));
+        writeParquet(fq.resolve("b.parquet"), pqSchema, 3, 16 * 1024, (g, r) -> g.add("id", (long) r + 10));
+        String foldDs = registerDataset(
+            "overlay_warn_folded_pq",
+            CountingStorageProvider.location(foldRoot) + "/*/*.parquet",
+            Map.of("format", "parquet", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+        QueryWarningResult coldFold = queryWithWarnings(coordinator, "FROM " + foldDs + " | STATS c = COUNT(*)", pagedReducers());
+        assertThat(coldFold.values(), equalTo(List.of(List.of(5L))));
+        assertThat("cold COUNT(*) on Parquet must fold completely without scanning splits", coldFold.profile().splitsScanned(), equalTo(0));
+        assertTrue(
+            "cold metadata-folded query must warn on missing partition key: " + coldFold.warnings(),
+            coldFold.warnings().stream().anyMatch(w -> w.contains("files past the partition sample have no [p] key in their path"))
+        );
+        QueryWarningResult warmFold = queryWithWarnings(coordinator, "FROM " + foldDs + " | STATS c = COUNT(*)", pagedReducers());
+        assertThat(warmFold.values(), equalTo(List.of(List.of(5L))));
+        assertThat("warm COUNT(*) on Parquet must fold completely without scanning splits", warmFold.profile().splitsScanned(), equalTo(0));
+        assertTrue(
+            "warm metadata-folded query must warn on missing partition key: " + warmFold.warnings(),
+            warmFold.warnings().stream().anyMatch(w -> w.contains("files past the partition sample have no [p] key in their path"))
+        );
+        awaitRequestBreakerZero(coordinator);
+    }
+
+    private record QueryWarningResult(List<List<Object>> values, List<String> warnings, EsqlQueryProfile profile) {}
+
+    private QueryWarningResult queryWithWarnings(String coordinator, String esql, QueryPragmas pragmas) throws Exception {
+        EsqlQueryRequest request = syncEsqlQueryRequest(esql).pragmas(pragmas).acceptedPragmaRisks(true).profile(true);
+        ThreadContext threadContext = internalCluster().getInstance(TransportService.class, coordinator).getThreadPool().getThreadContext();
+        PlainActionFuture<QueryWarningResult> future = new PlainActionFuture<>();
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            client(coordinator).execute(EsqlQueryAction.INSTANCE, request, ActionListener.wrap(response -> {
+                List<String> warnings = threadContext.getResponseHeaders()
+                    .getOrDefault("Warning", List.of())
+                    .stream()
+                    .map(w -> HeaderWarning.decodeAndUnescape(HeaderWarning.extractWarningValueFromWarningHeader(w, false)))
+                    .toList();
+                future.onResponse(new QueryWarningResult(getValuesList(response), warnings, response.getExecutionInfo().queryProfile()));
+            }, future::onFailure));
+        }
+        return future.actionGet();
     }
 
     public void testExactSampleSizeEqualityWhenEofKnownKeepsCompleteListingShortcut() throws Exception {

@@ -86,6 +86,23 @@ public class GroupedLimitOperatorTests extends OperatorTestCase {
         }
     }
 
+    /**
+     * The operator reports what it holds on the breaker: the key hash and the counts.
+     */
+    public void testRamBytesUsed() {
+        DriverContext ctx = driverContext();
+        BlockFactory blockFactory = ctx.blockFactory();
+        try (GroupedLimitOperator op = new GroupedLimitOperator(1, new int[] { 0 }, List.of(ElementType.LONG), blockFactory)) {
+            int pages = between(1, 10);
+            for (int p = 0; p < pages; p++) {
+                long[] keys = LongStream.range(p * 1000L, (p + 1) * 1000L).toArray();
+                op.addInput(new Page(blockFactory.newLongArrayVector(keys, keys.length).asBlock()));
+                op.getOutput().releaseBlocks();
+                assertThat(op.ramBytesUsed(), greaterThanOrEqualTo(blockFactory.breaker().getUsed()));
+            }
+        }
+    }
+
     public void testNeedInput() {
         DriverContext ctx = driverContext();
         BlockFactory blockFactory = ctx.blockFactory();

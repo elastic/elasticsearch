@@ -13,7 +13,6 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xcontent.XContentBuilder;
-import org.elasticsearch.xpack.inference.services.TaskSettingsRequiringTransportVersion;
 import org.elasticsearch.xpack.inference.services.openai.OpenAiTaskSettings;
 
 import java.io.IOException;
@@ -30,9 +29,7 @@ import static org.elasticsearch.xpack.inference.services.openai.OpenAiServiceFie
  * In addition to {@code user} and {@code headers}, an endpoint can define a default {@code max_tokens} that is sent to the
  * (OpenAI compatible) model. A {@code max_tokens} passed in the unified completion request itself takes precedence.
  */
-public class OpenAiChatCompletionTaskSettings extends OpenAiTaskSettings<OpenAiChatCompletionTaskSettings>
-    implements
-        TaskSettingsRequiringTransportVersion {
+public class OpenAiChatCompletionTaskSettings extends OpenAiTaskSettings<OpenAiChatCompletionTaskSettings> {
 
     public static final String NAME = "openai_completion_task_settings";
 
@@ -108,11 +105,11 @@ public class OpenAiChatCompletionTaskSettings extends OpenAiTaskSettings<OpenAiC
 
     /**
      * Nodes that do not know about {@code max_tokens} would silently drop it when reading this object, so an endpoint that sets it must
-     * only be created or updated once every node in the cluster supports it.
+     * only be created or updated once every node in the cluster supports it. Settings without it remain readable by any node.
      */
     @Override
-    public TransportVersion requiredTransportVersion() {
-        return maxTokens == null ? TransportVersion.minimumCompatible() : INFERENCE_API_OPENAI_MAX_TOKENS;
+    public boolean supportsVersion(TransportVersion version) {
+        return maxTokens == null || version.supports(INFERENCE_API_OPENAI_MAX_TOKENS);
     }
 
     @Override

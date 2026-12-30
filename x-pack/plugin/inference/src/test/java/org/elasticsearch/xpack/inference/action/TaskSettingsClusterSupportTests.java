@@ -10,13 +10,13 @@ package org.elasticsearch.xpack.inference.action;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.ClusterState;
-import org.elasticsearch.inference.EmptyTaskSettings;
 import org.elasticsearch.inference.Model;
 import org.elasticsearch.inference.ModelConfigurations;
 import org.elasticsearch.inference.ServiceSettings;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.inference.services.amazonbedrock.embeddings.AmazonBedrockEmbeddingsTaskSettings;
 import org.elasticsearch.xpack.inference.services.openai.completion.OpenAiChatCompletionModel;
 import org.elasticsearch.xpack.inference.services.openai.completion.OpenAiChatCompletionTaskSettings;
 
@@ -58,16 +58,20 @@ public class TaskSettingsClusterSupportTests extends ESTestCase {
     }
 
     /**
-     * Task settings that don't opt in must never be asked for a version: some implementations throw from getMinimalSupportedVersion.
+     * Bedrock task settings assert that getMinimalSupportedVersion is never called (they override supportsVersion instead), so this
+     * fails with an AssertionError if the guard ever calls it.
      */
-    public void testIgnoresTaskSettingsThatDoNotRequireATransportVersion() {
+    public void testBedrockTaskSettings_AreCheckedViaSupportsVersionOnly() {
         var model = new Model(
-            new ModelConfigurations("id", TaskType.TEXT_EMBEDDING, "service", mock(ServiceSettings.class), EmptyTaskSettings.INSTANCE)
+            new ModelConfigurations(
+                "id",
+                TaskType.TEXT_EMBEDDING,
+                "service",
+                mock(ServiceSettings.class),
+                AmazonBedrockEmbeddingsTaskSettings.EMPTY
+            )
         );
-        TaskSettingsClusterSupport.ensureAllNodesSupportTaskSettings(
-            model,
-            stateWithMinTransportVersion(TransportVersion.minimumCompatible())
-        );
+        TaskSettingsClusterSupport.ensureAllNodesSupportTaskSettings(model, stateWithMinTransportVersion(TransportVersion.current()));
     }
 
     private static OpenAiChatCompletionModel modelWithMaxTokens() {

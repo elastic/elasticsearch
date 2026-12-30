@@ -11,7 +11,6 @@ import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.inference.Model;
 import org.elasticsearch.rest.RestStatus;
-import org.elasticsearch.xpack.inference.services.TaskSettingsRequiringTransportVersion;
 
 /**
  * Prevents endpoints from being created or updated with task settings that not every node in a (mixed version) cluster can read.
@@ -23,8 +22,8 @@ final class TaskSettingsClusterSupport {
     private TaskSettingsClusterSupport() {}
 
     static void ensureAllNodesSupportTaskSettings(Model model, ClusterState state) {
-        if (model.getTaskSettings() instanceof TaskSettingsRequiringTransportVersion restricted
-            && state.getMinTransportVersion().supports(restricted.requiredTransportVersion()) == false) {
+        var taskSettings = model.getTaskSettings();
+        if (taskSettings != null && taskSettings.supportsVersion(state.getMinTransportVersion()) == false) {
             throw new ElasticsearchStatusException(
                 "The task settings of inference endpoint [{}] are not supported by all nodes in the cluster; "
                     + "please complete upgrades before using these task settings",
